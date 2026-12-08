@@ -96,11 +96,14 @@ class ShiftExecutionInput:
     is_consolidation: bool = False
     reset_session: bool = False
     shift_timeout_seconds: float = 300.0
+    finalize_timeout_seconds: float = 45.0
     session_scope: str = "main"
     shift_kind: ShiftKind = "standard"
     wake_context_md: str = ""
     cold_start_hydration_md: str = ""
+    deferred_context_md: str = ""
     role: str = ""
+    run_token: str = ""
     consolidation_digest: bytes | None = None
     consolidation_outcomes_digest: bytes | None = None
     consolidation_feedback_digest: bytes | None = None
@@ -122,6 +125,7 @@ class ShiftExecutionResult:
     receipt: ShiftReceipt | None = None
     sync_conflict_branch: str | None = None
     consolidation_diverted_branch: str | None = None
+    cleanup_incomplete: bool = False
 
 
 @dataclass(frozen=True, slots=True)

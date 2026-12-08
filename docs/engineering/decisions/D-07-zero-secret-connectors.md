@@ -18,7 +18,7 @@ External services introduce tool-poisoning rug pulls, webhook forgery, DNS-rebin
 
 ## Accepted Trade-Offs
 - Benign upstream MCP tool schema updates fail closed until explicitly re-approved (`expected_pins`), while runtime `pin_verify_ttl_seconds` eliminates redundant per-call `tools/list` round-trips and invalidates immediately on `notifications/tools/list_changed` or Board `sync`.
-- Top-level `meta.provenance` on connector errors and non-refusing `:8000` Delivery Budget (`artifacts` table `#21`) remain tracked in [RFC 02](../rfcs/02-composable-connectors-and-delivery-budget.md) (§2.4).
+- High-volume connector responses spill cleanly into `artifacts(kind='delivery_spill')` via the unified `:8000` Delivery Budget (`32 KiB`) with top-level `meta.provenance` preserved across success, error, and `artifact.read` paging (see [D-13](D-13-delivery-budget-and-retry.md)).
 
 ## Reconsideration Trigger
-High-volume response truncation beyond `24 KiB` or error-path provenance parity across all connector transports (tracked in [RFC 02](../rfcs/02-composable-connectors-and-delivery-budget.md) §2.4).
+Introduction of new external channel protocols beyond Streamable HTTP MCP, signed HTTP webhooks, SSE streams, and read-through views that cannot compose cleanly under the 3-channel SPI.

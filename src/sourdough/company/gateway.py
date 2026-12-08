@@ -166,6 +166,25 @@ def _extract_connector_name(action: str, args: Mapping[str, Any] | None = None) 
     return None
 
 
+def _resolve_result_provenance(
+    request: ActionCallRequest, data: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """Resolve top-level meta.provenance for connector actions, connector views & artifact reads."""
+    conn_name = _extract_connector_name(request.action, request.args)
+    if conn_name is not None:
+        return {"trust": "untrusted_external", "source": f"connector:{conn_name}"}
+    raw_prov = data.get("provenance")
+    if isinstance(raw_prov, Mapping):
+        return dict(raw_prov)
+    if data.get("trust") == "untrusted_external" and isinstance(data.get("source"), str):
+        prov: dict[str, Any] = {"trust": "untrusted_external", "source": data["source"]}
+        raw_sources = data.get("sources")
+        if isinstance(raw_sources, list):
+            prov["sources"] = list(raw_sources)
+        return prov
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class ActionGatewayHooks:
     """Optional audit & live action observer hooks injected at construction."""
@@ -314,7 +333,11 @@ class ActionGateway:
         resource: str,
         context: Mapping[str, Any],
         handler: Callable[[ActionCallRequest], Awaitable[Mapping[str, Any]]],
+        mutating: bool | None = None,
     ) -> ActionCallResult:
+        eff_mutating = (
+            descriptor.mutating if mutating is None else mutating
+        ) and not request.dry_run
         try:
             self._policies.require_allowed(
                 actor_id=request.actor_id,
@@ -341,7 +364,7 @@ class ActionGateway:
                 request,
                 ShiftActionTrace(
                     action=request.action,
-                    mutating=descriptor.mutating,
+                    mutating=eff_mutating,
                     outcome="denied",
                     error_code=exc.code.value,
                     resource=resource,
@@ -349,11 +372,16 @@ class ActionGateway:
             )
             raise
         except SourdoughError as exc:
+            conn_name = _extract_connector_name(request.action, request.args)
+            if conn_name is not None:
+                exc.with_provenance(
+                    {"trust": "untrusted_external", "source": f"connector:{conn_name}"}
+                )
             self._record_shift_action(
                 request,
                 ShiftActionTrace(
                     action=request.action,
-                    mutating=descriptor.mutating,
+                    mutating=eff_mutating,
                     outcome="error",
                     error_code=exc.code.value,
                     resource=resource,
@@ -364,7 +392,7 @@ class ActionGateway:
             request,
             ShiftActionTrace(
                 action=request.action,
-                mutating=descriptor.mutating,
+                mutating=eff_mutating,
                 outcome="allowed",
                 resource=resource,
             ),
@@ -373,6 +401,8 @@ class ActionGateway:
             action=request.action,
             data=data,
             trace_id=request.trace_id or current_trace_id(),
+            mutating=eff_mutating,
+            provenance=_resolve_result_provenance(request, data),
         )
 
     def _check_shift_fencing(self, request: ActionCallRequest, spec: ActionSpec | None) -> None:
@@ -424,12 +454,14 @@ class ActionGateway:
         if spec is not None:
             resource = spec.resource_fn(request) if spec.resource_fn else "*"
             context = spec.context_fn(request) if spec.context_fn else {}
+            is_ro = spec.is_read_only_fn is not None and bool(spec.is_read_only_fn(request.args))
             return await self._run_authorized(
                 request,
                 descriptor=spec.descriptor,
                 resource=resource,
                 context=context,
                 handler=spec.handler,
+                mutating=spec.descriptor.mutating and not is_ro,
             )
 
         if self._connectors is not None:

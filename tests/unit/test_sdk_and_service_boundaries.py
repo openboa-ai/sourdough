@@ -609,7 +609,8 @@ def test_req_ref_13_sdk_frozen_responses_and_status_error_mapping() -> None:
             (422, "validation_error", False),
             (429, "rate_limited", True),
             (503, "paused", False),
-            (500, "outcome_unknown", True),
+            (504, "outcome_unknown", False),
+            (500, "outcome_unknown", False),
         ]
         _StatusTestHandler.mode = "error"
         for status, expected_code, expected_retryable in matrix:
@@ -900,32 +901,35 @@ def test_req_ref_15_alembic_0005_board_ack_upgrade_idempotent_and_downgrade(
     eng = sa.create_engine(f"sqlite:///{db_path}")
     try:
         tables_head = set(sa.inspect(eng).get_table_names()) - {"alembic_version"}
-        assert len(tables_head) == 19
+        assert len(tables_head) == 20
         assert "board_state" in tables_head
+        assert "artifacts" in tables_head
 
-        # Downgrading to 0004 drops board_state cleanly (18 tables).
+        # Downgrading to 0004 drops artifacts & board_state cleanly (18 tables).
         command.downgrade(cfg, "0004_work_centric_os")
         tables_down = set(sa.inspect(eng).get_table_names()) - {"alembic_version"}
         assert "board_state" not in tables_down
+        assert "artifacts" not in tables_down
         assert len(tables_down) == 18
 
-        # Upgrading back from 0004 -> 0005 recreates board_state cleanly (19 tables).
+        # Upgrading back from 0004 -> head recreates board_state & artifacts cleanly (20 tables).
         command.upgrade(cfg, "head")
         tables_reup = set(sa.inspect(eng).get_table_names()) - {"alembic_version"}
-        assert len(tables_reup) == 19
+        assert len(tables_reup) == 20
         assert "board_state" in tables_reup
+        assert "artifacts" in tables_reup
 
         # Idempotent check: stamping 0004 while board_state already exists & upgrading to head.
         command.stamp(cfg, "0004_work_centric_os")
         command.upgrade(cfg, "head")
         tables_idem = set(sa.inspect(eng).get_table_names()) - {"alembic_version"}
-        assert len(tables_idem) == 19
+        assert len(tables_idem) == 20
         assert "board_state" in tables_idem
 
         command.downgrade(cfg, "0001_core_20_tables")
         command.upgrade(cfg, "head")
         tables_full = set(sa.inspect(eng).get_table_names()) - {"alembic_version"}
-        assert len(tables_full) == 19
+        assert len(tables_full) == 20
         assert "board_state" in tables_full
     finally:
         eng.dispose()

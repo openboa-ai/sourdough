@@ -4,11 +4,35 @@ from __future__ import annotations
 
 import json
 import pathlib
+from collections.abc import Sequence
 
 from sourdough.foundation.contracts.execution import ShiftExecutionInput
 from sourdough.foundation.scrubbing import scrub_value
 
 MAX_SHIFT_PROMPT_BYTES = 32 * 1024
+
+
+def _summarize_capabilities_o1(authorized_actions: Sequence[str]) -> str:
+    """Build a constant-size (O(1)) capability summary preserving Layer 1 KV-cache stability."""
+    core_categories: set[str] = set()
+    has_connectors = False
+    for action in authorized_actions:
+        namespace = action.split(".", 1)[0].strip()
+        if not namespace:
+            continue
+        if namespace == "connector":
+            has_connectors = True
+        else:
+            core_categories.add(namespace)
+    parts: list[str] = []
+    if core_categories:
+        parts.append("core categories: " + ", ".join(sorted(core_categories)))
+    if has_connectors:
+        parts.append(
+            "external connectors: authorized "
+            "(discover via `sd call connector.list` or `sd actions --namespace connector`)"
+        )
+    return "; ".join(parts) if parts else "(discover via `sd actions`)"
 
 
 class AgentStateDir:
@@ -26,8 +50,8 @@ class AgentStateDir:
 
 
 def render_layer1_system_md(shift: ShiftExecutionInput) -> bytes:
-    """Build KV-cache stable Layer 1 system rules staged outside /repo (zero timestamps)."""
-    actions_csv = ", ".join(sorted(shift.authorized_actions)) or "(discover via sd actions)"
+    """Build KV-cache stable Layer 1 system rules staged outside /repo (O(1), zero timestamps)."""
+    capability_summary = _summarize_capabilities_o1(shift.authorized_actions)
     mission = shift.mission.strip() or "Deliver CHARTER.md within your authorized policy boundary."
     role_line = f"- Role: `{shift.role}`\n" if shift.role.strip() else ""
     text = (
@@ -53,7 +77,7 @@ def render_layer1_system_md(shift: ShiftExecutionInput) -> bytes:
         "`work.children_completed` / `work.completed` / `work.review_requested`), exit your shift "
         "immediately—do NOT busy-poll waiting for other employees or send duplicate `@mention` "
         "reminders. If no action is needed and your workspace is clean, exit cleanly (`NO_OP`).\n"
-        f"5. Active Capability Summary: {actions_csv}\n\n"
+        f"5. Active Capability Summary: {capability_summary}\n\n"
         "## Core Action Cheat-Sheet\n"
         "- `work.list`: `{status?, assignee_id?, parent_id?, kind?, limit?}`\n"
         "- `work.get`: `{work_id}`\n"
@@ -219,6 +243,12 @@ def render_shift_prompt(shift: ShiftExecutionInput, *, warm_sandbox: bool = Fals
             )
         payload_json = json.dumps(safe_payload, sort_keys=True, ensure_ascii=False)
         parts.append(f"{trust_banner}```json\n{payload_json}\n```\n")
+    if shift.deferred_context_md.strip():
+        deferred = shift.deferred_context_md.strip()
+        if deferred.startswith("#"):
+            parts.append(f"\n{deferred}\n")
+        else:
+            parts.append(f"\n## Deferred Context\n{deferred}\n")
     encoded = "".join(parts).encode("utf-8")
     if len(encoded) <= MAX_SHIFT_PROMPT_BYTES:
         return encoded

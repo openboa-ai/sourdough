@@ -9,43 +9,151 @@ import urllib.parse
 import urllib.request
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal, TypedDict, Unpack
+
+RetryClass = Literal["same_call", "change_first", "never", "unknown_outcome"]
 
 DEFAULT_TIMEOUT_SECONDS = 30.0
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
-_HTTP_STATUS_CODE_MAP: dict[int, tuple[str, bool]] = {
-    401: ("unauthorized", False),
-    403: ("policy_denied", False),
-    404: ("not_found", False),
-    409: ("precondition_failed", False),
-    422: ("validation_error", False),
-    429: ("rate_limited", True),
-    503: ("paused", False),
+_VALID_RETRY_CLASSES: frozenset[str] = frozenset(
+    {"same_call", "change_first", "never", "unknown_outcome"}
+)
+
+_HTTP_STATUS_CODE_MAP: dict[int, tuple[str, RetryClass]] = {
+    401: ("unauthorized", "never"),
+    403: ("policy_denied", "never"),
+    404: ("not_found", "never"),
+    409: ("precondition_failed", "change_first"),
+    422: ("validation_error", "change_first"),
+    429: ("rate_limited", "same_call"),
+    503: ("paused", "never"),
+    504: ("outcome_unknown", "unknown_outcome"),
+}
+
+_DEFAULT_CODE_RETRY_CLASS: dict[str, RetryClass] = {
+    "unauthorized": "never",
+    "shift_fenced": "never",
+    "paused": "never",
+    "policy_denied": "never",
+    "thrashing_detected": "change_first",
+    "validation_error": "change_first",
+    "not_found": "never",
+    "version_conflict": "change_first",
+    "precondition_failed": "change_first",
+    "outcome_unknown": "unknown_outcome",
+    "rate_limited": "same_call",
 }
 
 
-@dataclass(frozen=True, slots=True)
+class ClientErrorOptions(TypedDict, total=False):
+    """Optional structured error metadata accepted by ActionClientError."""
+
+    hint: str
+    retryable: bool | None
+    retry_class: RetryClass | None
+    trace_id: str
+    status_code: int
+    recovery: Sequence[Mapping[str, Any]]
+    details: Mapping[str, Any] | None
+    provenance: Mapping[str, Any] | None
+
+
+def _coerce_retry_class(raw: object) -> RetryClass | None:
+    if isinstance(raw, str) and raw in _VALID_RETRY_CLASSES:
+        return raw  # type: ignore[return-value]
+    return None
+
+
+def _resolve_client_retry_class(
+    code: str,
+    *,
+    retry_class: RetryClass | None,
+    retryable: bool | None,
+) -> RetryClass:
+    coerced = _coerce_retry_class(retry_class)
+    if coerced is not None:
+        return coerced
+    if retryable is True:
+        return "same_call"
+    default_rc = _DEFAULT_CODE_RETRY_CLASS.get(code, "never")
+    if retryable is False:
+        return "never" if default_rc == "same_call" else default_rc
+    return default_rc
+
+
+@dataclass(frozen=True, slots=True, init=False)
 class ActionClientError(Exception):
     """Structured error raised when :8000 /v1/actions* rejects or fails a call."""
 
     code: str
     message: str
-    hint: str = ""
-    retryable: bool = False
-    trace_id: str = ""
-    status_code: int = 0
+    hint: str
+    retry_class: RetryClass
+    retryable: bool
+    trace_id: str
+    status_code: int
+    recovery: tuple[Mapping[str, Any], ...]
+    details: Mapping[str, Any] | None
+    provenance: Mapping[str, Any] | None
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        **opts: Unpack[ClientErrorOptions],
+    ) -> None:
+        super().__init__(message)
+        rc = _resolve_client_retry_class(
+            code,
+            retry_class=opts.get("retry_class"),
+            retryable=opts.get("retryable"),
+        )
+        raw_recovery = opts.get("recovery")
+        raw_details = opts.get("details")
+        raw_prov = opts.get("provenance")
+        object.__setattr__(self, "code", code)
+        object.__setattr__(self, "message", message)
+        object.__setattr__(self, "hint", opts.get("hint") or "")
+        object.__setattr__(self, "retry_class", rc)
+        object.__setattr__(self, "retryable", rc == "same_call")
+        object.__setattr__(self, "trace_id", opts.get("trace_id") or "")
+        object.__setattr__(self, "status_code", int(opts.get("status_code") or 0))
+        object.__setattr__(
+            self,
+            "recovery",
+            tuple(dict(item) for item in raw_recovery) if raw_recovery else (),
+        )
+        object.__setattr__(
+            self,
+            "details",
+            dict(raw_details) if raw_details is not None else None,
+        )
+        object.__setattr__(
+            self,
+            "provenance",
+            dict(raw_prov) if raw_prov is not None else None,
+        )
 
     def to_payload(self) -> dict[str, Any]:
+        err_obj: dict[str, Any] = {
+            "code": self.code,
+            "message": self.message,
+            "hint": self.hint,
+            "retry_class": self.retry_class,
+            "retryable": self.retryable,
+        }
+        if self.recovery:
+            err_obj["recovery"] = [dict(step) for step in self.recovery]
+        if self.details is not None:
+            err_obj["details"] = dict(self.details)
+        meta: dict[str, Any] = {"trace_id": self.trace_id}
+        if self.provenance is not None:
+            meta["provenance"] = dict(self.provenance)
         return {
             "ok": False,
-            "error": {
-                "code": self.code,
-                "message": self.message,
-                "hint": self.hint,
-                "retryable": self.retryable,
-            },
-            "meta": {"trace_id": self.trace_id},
+            "error": err_obj,
+            "meta": meta,
         }
 
 
@@ -159,12 +267,14 @@ class SourdoughClient:
                 code="precondition_failed",
                 message="SOURDOUGH_GATEWAY_URL is not configured.",
                 hint="Set SOURDOUGH_GATEWAY_URL or pass gateway_url explicitly.",
+                retry_class="change_first",
             )
         if not token:
             raise ActionClientError(
                 code="unauthorized",
                 message="SOURDOUGH_SHIFT_TOKEN is not configured.",
                 hint="Shift token must be injected by Plane 1 sandbox execution.",
+                retry_class="never",
             )
         self._base_url = raw_url
         self._token = token
@@ -195,6 +305,7 @@ class SourdoughClient:
                     raise ActionClientError(
                         code="precondition_failed",
                         message="Gateway response exceeded maximum allowed byte limit.",
+                        retry_class="change_first",
                         status_code=resp.status,
                     )
                 try:
@@ -204,7 +315,7 @@ class SourdoughClient:
                         code="outcome_unknown",
                         message=f"Gateway returned malformed JSON response: {exc}",
                         hint="Do not blind-retry mutating calls; verify state before retrying.",
-                        retryable=False,
+                        retry_class="unknown_outcome",
                         status_code=resp.status,
                     ) from None
                 return parsed if isinstance(parsed, dict) else {"ok": True, "data": parsed}
@@ -215,7 +326,7 @@ class SourdoughClient:
                 code="outcome_unknown",
                 message=f"Gateway transport error: {exc.reason}",
                 hint="Do not blind-retry mutating calls; verify state before retrying.",
-                retryable=False,
+                retry_class="unknown_outcome",
             ) from None
 
     def list_actions(
@@ -262,17 +373,34 @@ class SourdoughClient:
         return _parse_action_response(result, ActionCallResponse)
 
 
-def _default_error_for_status(status: int) -> tuple[str, bool]:
+def _default_error_for_status(status: int) -> tuple[str, RetryClass]:
     if status in _HTTP_STATUS_CODE_MAP:
         return _HTTP_STATUS_CODE_MAP[status]
     if status >= 500:
-        return ("outcome_unknown", True)
-    return ("precondition_failed", False)
+        return ("outcome_unknown", "unknown_outcome")
+    return ("precondition_failed", "change_first")
+
+
+def _extract_recovery(raw: object) -> tuple[dict[str, Any], ...]:
+    if not isinstance(raw, list):
+        return ()
+    return tuple(dict(item) for item in raw if isinstance(item, Mapping))
+
+
+def _resolve_parsed_retry_class(obj: Mapping[str, Any], default_rc: RetryClass) -> RetryClass:
+    explicit = _coerce_retry_class(obj.get("retry_class"))
+    if explicit is not None:
+        return explicit
+    if "retryable" in obj and isinstance(obj["retryable"], bool):
+        if obj["retryable"]:
+            return "same_call"
+        return "never" if default_rc == "same_call" else default_rc
+    return default_rc
 
 
 def _parse_http_error(exc: urllib.error.HTTPError) -> ActionClientError:
     raw = exc.read(MAX_RESPONSE_BYTES)
-    default_code, default_retryable = _default_error_for_status(exc.code)
+    default_code, default_rc = _default_error_for_status(exc.code)
     try:
         parsed = json.loads(raw.decode("utf-8"))
     except UnicodeDecodeError, json.JSONDecodeError:
@@ -281,27 +409,41 @@ def _parse_http_error(exc: urllib.error.HTTPError) -> ActionClientError:
         err = parsed["error"]
         raw_meta = parsed.get("meta")
         meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+        raw_details = err.get("details")
+        raw_prov = meta.get("provenance")
+        code = str(err.get("code") or default_code)
+        code_default_rc = _DEFAULT_CODE_RETRY_CLASS.get(code, default_rc)
         return ActionClientError(
-            code=str(err.get("code") or default_code),
+            code=code,
             message=str(err.get("message") or f"HTTP {exc.code}"),
             hint=str(err.get("hint", "")),
-            retryable=bool(err.get("retryable", default_retryable)),
+            retry_class=_resolve_parsed_retry_class(err, code_default_rc),
             trace_id=str(meta.get("trace_id", "")),
             status_code=exc.code,
+            recovery=_extract_recovery(err.get("recovery")),
+            details=dict(raw_details) if isinstance(raw_details, Mapping) else None,
+            provenance=dict(raw_prov) if isinstance(raw_prov, Mapping) else None,
         )
     if isinstance(parsed, dict) and ("detail" in parsed or "title" in parsed):
+        raw_details = parsed.get("details")
+        raw_prov = parsed.get("provenance")
+        code = str(parsed.get("code") or default_code)
+        code_default_rc = _DEFAULT_CODE_RETRY_CLASS.get(code, default_rc)
         return ActionClientError(
-            code=str(parsed.get("code") or default_code),
+            code=code,
             message=str(parsed.get("detail") or parsed.get("title") or f"HTTP {exc.code}"),
             hint=str(parsed.get("hint", "")),
-            retryable=bool(parsed.get("retryable", default_retryable)),
+            retry_class=_resolve_parsed_retry_class(parsed, code_default_rc),
             trace_id=str(parsed.get("trace_id", "")),
             status_code=exc.code,
+            recovery=_extract_recovery(parsed.get("recovery")),
+            details=dict(raw_details) if isinstance(raw_details, Mapping) else None,
+            provenance=dict(raw_prov) if isinstance(raw_prov, Mapping) else None,
         )
     return ActionClientError(
         code=default_code,
         message=f"Gateway returned HTTP {exc.code}.",
-        retryable=default_retryable,
+        retry_class=default_rc,
         status_code=exc.code,
     )
 

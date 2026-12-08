@@ -90,6 +90,7 @@ class ShiftBuildParams:
     consolidation_outcomes_digest: bytes | None = None
     consolidation_feedback_digest: bytes | None = None
     max_turns: int = 0
+    run_token: str = ""
 
 
 def build_sandbox_policy(config: RuntimeConfig) -> SandboxPolicy:
@@ -236,6 +237,7 @@ def build_shift_input(params: ShiftBuildParams) -> ShiftExecutionInput:
         consolidation_outcomes_digest=params.consolidation_outcomes_digest,
         consolidation_feedback_digest=params.consolidation_feedback_digest,
         max_turns=params.max_turns,
+        run_token=params.run_token,
     )
 
 
@@ -285,6 +287,7 @@ def build_shift_finished_spec(
             "attempt_count": max_attempt,
             "next_attempt_at_ns": next_attempt_ns,
             "no_op": result.no_op,
+            "cleanup_incomplete": result.cleanup_incomplete,
         },
     )
 

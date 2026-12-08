@@ -1,7 +1,7 @@
 # RFC 03: FastAPI `:8080` Admin API, Generated Typed Client & 6-Workspace Company Factory IA
 
 - **Status:** Proposed
-- **Target Schema Impact:** **0 new Core tables** (consumes live 19-table Core schema plus RFC 02 and RFC 04).
+- **Target Schema Impact:** **0 new Core tables** (consumes live 20-table Core schema plus RFC 04).
 - **Owning Wiki Pages (on merge):** `platform/board-client.md`, `reference/control-plane-api.md`, `decisions/D-12-optional-board-client-host.md`.
 
 ---
@@ -28,7 +28,7 @@
 - Generate typed API contracts via **`openapi-typescript`** + **`openapi-fetch`**, retiring hand-maintained `src/api/{types,client}.ts`.
 - Adopt **`@tanstack/react-query`** backed by SSE query-key invalidation, retiring monolithic `snapshotStore.tsx`.
 - Keep pure TypeScript domain projections (`state/graph.ts`, `deskViewportModel.ts`) as lightweight domain code (do NOT introduce heavyweight graph-canvas libraries).
-- Delete `apps/client/src/connectors/repoWidgets.ts` once Plane 1 `AppViewRegistry` (RFC 02) serves typed view payloads.
+- Delete `apps/client/src/connectors/repoWidgets.ts` once the migrated Board Client consumes Plane 1 `AppViewRegistry` typed view payloads exclusively.
 
 ### 2.3 Six-Workspace Company Factory IA (`<= 6` Primary Nav Items)
 Preserve `@openboa/yogurt` (`1.0.0`) visual craft and keep primary navigation strictly at **6 workspaces** (with `System` as a compact utility item in `SidebarFooter`):

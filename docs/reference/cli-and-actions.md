@@ -1,6 +1,6 @@
 # CLI, Built-In Actions & Error Reference
 
-This page is the single authoritative inventory for both CLIs, all **30 built-in actions** (`26` static Core actions + `2` connector discovery/view actions + `2` Plane 1 Company App View read actions), and all **11 canonical error codes**.
+This page is the single authoritative inventory for both CLIs, all **31 built-in actions** (`27` static Core actions + `2` connector discovery/view actions + `2` Plane 1 Company App View read actions), and all **11 canonical error codes**.
 
 ---
 
@@ -33,7 +33,7 @@ Stdlib-only Plane 2 CLI talking exclusively to `:8000 /v1/actions*`:
 
 ---
 
-## 3. Built-In Action Catalog (30 Total)
+## 3. Built-In Action Catalog (31 Total)
 
 | Domain | Action | Mutating | Handler Owner |
 |---|---|---|---|
@@ -63,6 +63,7 @@ Stdlib-only Plane 2 CLI talking exclusively to `:8000 /v1/actions*`:
 | **Oversight** | `usage.report` | No | `company/handlers/oversight.py` |
 | | `outbox.list` | No | `company/handlers/oversight.py` |
 | | `audit.list` | No | `company/handlers/oversight.py` |
+| **Artifacts** | `artifact.read` | No | `company/handlers/artifacts.py` |
 | **Connectors** | `connector.list` | No | `company/connectors/catalog.py` |
 | | `connector.view` | No | `company/connectors/catalog.py` |
 | **App Views** | `view.list` | No | `company/connectors/catalog.py` |
@@ -72,20 +73,20 @@ Stdlib-only Plane 2 CLI talking exclusively to `:8000 /v1/actions*`:
 
 ---
 
-## 4. Canonical Error Codes (`src/sourdough/foundation/errors.py`)
+## 4. Canonical Error Codes & 4-Way `retry_class` (`src/sourdough/foundation/errors.py`)
 
-| `ErrorCode` | HTTP Status | Meaning |
-|---|---|---|
-| `unauthorized` | `401` | Missing, invalid, or revoked `ShiftToken` / actor auth |
-| `policy_denied` | `403` | Denied by company guardrail, explicit deny, boundary, or default-deny |
-| `not_found` | `404` | Target entity, route, action, or file does not exist |
-| `shift_fenced` | `409` | Stale `fencing_token` from an expired or superseded shift |
-| `version_conflict` | `409` | Optimistic concurrency (`expected_version` or `base_hash`) mismatch |
-| `precondition_failed` | `409` | Domain invariant or idempotency conflict (`idempotency_key_conflict`, `SchemaDriftError`, SoD not satisfied) |
-| `validation_error` | `422` | Input schema or field validation failure |
-| `thrashing_detected` | `429` | Intra-shift Tool-Repeat Guard tripped (`>= 3` consecutive identical calls) |
-| `rate_limited` | `429` | Upstream rate limit or daily budget ceiling reached |
-| `outcome_unknown` | `502` / `504` | External dispatch ended with ambiguous commit status; reconcile before retrying |
-| `paused` | `503` | Blocked by active `Operational Pause` scope |
+Every `SourdoughError` and `ActionClientError` (`sdk/client.py`) carries a 4-way `retry_class` (`same_call | change_first | never | unknown_outcome`) enforcing `retryable == (retry_class == "same_call")`, optional structured `recovery` suggestions, optional smallest-first bounded `details` (with `omitted_details` when packed), and top-level `meta.provenance` on external connector errors:
 
-*(Upgrade to 4-valued `retry_class` — `same_call | change_first | never | unknown_outcome` — and unified `sdk/client.py` mapping is specified in [RFC 02](../engineering/rfcs/02-composable-connectors-and-delivery-budget.md).)*
+| `ErrorCode` | HTTP Status | Default `retry_class` | Meaning |
+|---|---|---|---|
+| `unauthorized` | `401` | `never` | Missing, invalid, or revoked `ShiftToken` / actor auth |
+| `policy_denied` | `403` | `never` | Denied by company guardrail, explicit deny, boundary, or default-deny |
+| `not_found` | `404` | `never` | Target entity, route, action, or file does not exist |
+| `shift_fenced` | `409` | `never` | Stale `fencing_token` from an expired or superseded shift |
+| `version_conflict` | `409` | `change_first` | Optimistic concurrency (`expected_version` or `base_hash`) mismatch — re-read and update version |
+| `precondition_failed` | `409` | `change_first` | Domain invariant or idempotency conflict (`idempotency_key_conflict`, `SchemaDriftError`, SoD not satisfied) |
+| `validation_error` | `422` | `change_first` | Input schema or field validation failure (emits concise 1-sentence Teaching Refusals never echoing caller values) |
+| `thrashing_detected` | `429` | `change_first` | Intra-shift Tool-Repeat Guard tripped (`>= 3` consecutive identical calls) |
+| `rate_limited` | `429` | `same_call` | Upstream rate limit or daily budget ceiling reached (`retryable=True`) |
+| `outcome_unknown` | `502` / `504` | `unknown_outcome` | External dispatch ended with ambiguous commit status (`ExternalTransportError`); reconcile before retrying |
+| `paused` | `503` | `never` | Blocked by active `Operational Pause` scope (`CircuitBreakerOpenError` uses `503` with `retry_class="same_call"`) |

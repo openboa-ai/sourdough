@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -72,6 +73,11 @@ _DEFAULT_PROVIDER_META: dict[str, tuple[str, str, str]] = {
 }
 
 _CODEX_SUBSCRIPTION_BASE_URL = "https://chatgpt.com/backend-api/codex"
+
+
+def generate_run_token() -> str:
+    """Generate a unique per-process run token stamped onto acquired sandboxes."""
+    return f"run_{uuid.uuid4().hex[:16]}"
 
 
 @dataclass(frozen=True, slots=True)

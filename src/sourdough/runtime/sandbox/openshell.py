@@ -17,6 +17,7 @@ from sourdough.foundation.contracts.sandbox import (
     SandboxSpec,
 )
 from sourdough.foundation.errors import DomainRefused, ValidationFailedError
+from sourdough.foundation.telemetry import get_logger
 
 
 def build_openshell_policy_dict(policy: SandboxPolicy) -> dict[str, Any]:
@@ -104,6 +105,7 @@ class OpenShellSandboxRuntime:
         self._cluster = cluster
         self._landlock = landlock_compatibility
         self._injected_client = client
+        self._logger = get_logger("sourdough.sandbox.openshell")
 
     def _client(self) -> Any:
         if self._injected_client is not None:
@@ -159,6 +161,34 @@ class OpenShellSandboxRuntime:
             preserved_sandboxes=preserved,
         )
 
+    def reconcile_orphans(self, *, instance_id: str, active_run_token: str) -> list[str]:
+        """Remove ONLY sessions matching instance_id whose run_token != active_run_token."""
+        if not instance_id or not active_run_token:
+            return []
+        cli = self._client()
+        sessions = cli.list_sessions(
+            workspace=self._workspace,
+            labels={"sourdough.instance_id": instance_id},
+        )
+        removed: list[str] = []
+        for sess in sessions:
+            labels = getattr(sess, "labels", {}) or {}
+            if labels.get("sourdough.instance_id") != instance_id:
+                continue
+            if labels.get("sourdough.run_token") == active_run_token:
+                continue
+            sid = str(sess.sandbox_id)
+            try:
+                cli.delete_session(sid)
+                cli.wait_deleted(expected_sandbox_id=sid)
+            except Exception as exc:
+                self._logger.warning(
+                    "reconcile_orphan_remove_failed", sandbox_id=sid, error=str(exc)
+                )
+                continue
+            removed.append(sid)
+        return removed
+
     def acquire(self, spec: SandboxSpec) -> SandboxHandle:
         cli = self._client()
         name = f"sd-{spec.instance_id}-{spec.agent_id}"
@@ -168,6 +198,7 @@ class OpenShellSandboxRuntime:
             if (
                 existing.state == "running"
                 and labels.get("sourdough.policy_sha") == spec.policy_sha
+                and (not spec.run_token or labels.get("sourdough.run_token") == spec.run_token)
             ):
                 return SandboxHandle(
                     sandbox_id=str(existing.sandbox_id),
@@ -191,6 +222,7 @@ class OpenShellSandboxRuntime:
                 **dict(spec.labels),
                 "sourdough.instance_id": spec.instance_id,
                 "sourdough.agent_id": spec.agent_id,
+                "sourdough.run_token": spec.run_token,
                 "sourdough.policy_sha": spec.policy_sha,
                 "sourdough.ephemeral": "true" if spec.ephemeral else "false",
             },

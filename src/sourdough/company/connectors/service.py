@@ -46,6 +46,7 @@ from sourdough.company.connectors.outbox import (
     OutboxCallTarget,
     OutboxDispatchDeps,
     compute_request_hash,
+    connector_provenance,
     reconcile_outbox_record,
 )
 from sourdough.company.connectors.startup_reconcile import (
@@ -95,7 +96,7 @@ from sourdough.foundation.contracts.secrets import SecretStore
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import ConnectorRecord
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
-from sourdough.foundation.errors import NotFoundError, PreconditionFailedError
+from sourdough.foundation.errors import NotFoundError, PreconditionFailedError, SourdoughError
 
 
 @dataclass(slots=True)
@@ -587,23 +588,37 @@ class ConnectorService:
                 request, connectors=self.list_connectors(), policies=self._policies, deps=deps
             )
         if request.action == "connector.view":
-            return await invoke_connector_view_action(
-                request, get_connector=self.get_connector, fetch_view=self.fetch_view
+            raw_name = request.args.get("connector_name")
+            cname = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+            try:
+                return await invoke_connector_view_action(
+                    request, get_connector=self.get_connector, fetch_view=self.fetch_view
+                )
+            except SourdoughError as exc:
+                if cname is not None:
+                    exc.with_provenance(connector_provenance(cname))
+                raise
+        parts = request.action.split(".", 2)
+        conn_name = parts[1] if len(parts) == 3 and parts[0] == "connector" else None
+        try:
+            return await invoke_outbound_connector_action(
+                request=request,
+                resolve_target=self._resolve_target,
+                hydrate_actions=self._hydrate_static_actions,
+                prepare_http_auth=self._prepare_http_and_auth,
+                outbox_deps=OutboxDispatchDeps(
+                    self._state, self._transport, self._clock, self._ids, self._record_schema_drift
+                ),
+                in_flight_ids=self._inflight_outbox_ids,
+                session_callbacks=OutboundSessionCallbacks(
+                    build_context=self._build_session_context,
+                    record_update=self._record_session_update,
+                ),
             )
-        return await invoke_outbound_connector_action(
-            request=request,
-            resolve_target=self._resolve_target,
-            hydrate_actions=self._hydrate_static_actions,
-            prepare_http_auth=self._prepare_http_and_auth,
-            outbox_deps=OutboxDispatchDeps(
-                self._state, self._transport, self._clock, self._ids, self._record_schema_drift
-            ),
-            in_flight_ids=self._inflight_outbox_ids,
-            session_callbacks=OutboundSessionCallbacks(
-                build_context=self._build_session_context,
-                record_update=self._record_session_update,
-            ),
-        )
+        except SourdoughError as exc:
+            if conn_name is not None:
+                exc.with_provenance(connector_provenance(conn_name))
+            raise
 
     async def reconcile_outbox(
         self, name: str, *, idempotency_key: str, actor_id: str = "board:owner"

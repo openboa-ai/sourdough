@@ -756,13 +756,13 @@ async def test_iam_partial_eval_zero_scope_leak_across_all_surfaces(
         ).data
         assert nv_detail["connectors"][0]["views"] == []
 
-        # Surface 4: Layer 1 prompt
+        # Surface 4: Layer 1 prompt (O(1) capability summary, zero connector leakage)
         layer1 = render_layer1_system_md(
             _sample_shift_input(
                 "sh-l1", agent_id=worker_id, authorized_actions=tuple(d.name for d in listed)
             )
         ).decode("utf-8")
-        assert "connector.alpha.read_item" in layer1
+        assert "external connectors: authorized" in layer1
         assert "connector.beta" not in layer1
         assert "connector.live_svc" not in layer1
         assert "connector.alpha.write_item" not in layer1

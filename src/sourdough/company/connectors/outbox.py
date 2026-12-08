@@ -46,10 +46,14 @@ from sourdough.foundation.errors import (
 )
 from sourdough.foundation.scrubbing import scrub_value
 
-MAX_CONNECTOR_RESPONSE_BYTES = 24 * 1024
 OUTBOX_RECONCILE_BACKOFF_SECONDS: tuple[int, ...] = (15, 30, 60, 120, 300, 600)
 INITIAL_OUTBOX_RECONCILE_DELAY_NS = OUTBOX_RECONCILE_BACKOFF_SECONDS[0] * 1_000_000_000
 MAX_OUTBOX_RECONCILE_ATTEMPTS = 12
+
+
+def connector_provenance(connector_name: str) -> dict[str, str]:
+    """Canonical top-level untrusted_external provenance stamp for connector responses."""
+    return {"trust": "untrusted_external", "source": f"connector:{connector_name}"}
 
 
 def next_outbox_reconcile_delay_ns(attempt_count: int) -> int:
@@ -72,20 +76,13 @@ def compute_request_hash(connector_id: str, action_name: str, args: Mapping[str,
 def frame_untrusted_result(
     connector_name: str,
     payload: Mapping[str, Any],
-    *,
-    max_bytes: int = MAX_CONNECTOR_RESPONSE_BYTES,
 ) -> dict[str, Any]:
-    """Wrap external connector result with untrusted_external framing & byte cap."""
+    """Wrap external connector result with untrusted_external framing (spilled at :8000)."""
     safe = scrub_value(dict(payload))
-    encoded = json.dumps(safe, sort_keys=True, ensure_ascii=False).encode("utf-8")
-    truncated = len(encoded) > max_bytes
-    if truncated:
-        preview = encoded[:max_bytes].decode("utf-8", errors="ignore")
-        safe = {"preview": preview, "truncated_bytes": len(encoded) - max_bytes}
     return {
         "trust": "untrusted_external",
         "source": f"connector:{connector_name}",
-        "truncated": truncated,
+        "truncated": False,
         "result": safe,
     }
 
@@ -139,7 +136,8 @@ def _enforce_outbox_pace_caps(
         if open_count >= pace_caps.max_open_pending:
             raise RateLimitedError(
                 f"Connector '{rec.name}' reached pace cap max_open_pending "
-                f"({open_count}/{pace_caps.max_open_pending})."
+                f"({open_count}/{pace_caps.max_open_pending}).",
+                provenance=connector_provenance(rec.name),
             )
     if pace_caps.max_per_window is not None:
         since_ns = now_ns - (pace_caps.window_seconds * 1_000_000_000)
@@ -147,7 +145,8 @@ def _enforce_outbox_pace_caps(
         if recent >= pace_caps.max_per_window:
             raise RateLimitedError(
                 f"Connector '{rec.name}' reached pace cap max_per_window "
-                f"({recent}/{pace_caps.max_per_window} per {pace_caps.window_seconds}s)."
+                f"({recent}/{pace_caps.max_per_window} per {pace_caps.window_seconds}s).",
+                provenance=connector_provenance(rec.name),
             )
 
 
@@ -221,6 +220,7 @@ async def invoke_via_outbox(
                 )
                 uow.commit()
             await deps.on_schema_drift(rec, request.actor_id, exc.message)
+            exc.with_provenance(connector_provenance(rec.name))
             raise
         except (
             PreconditionFailedError,
@@ -237,6 +237,7 @@ async def invoke_via_outbox(
                     error_code=exc.code.value,
                 )
                 uow.commit()
+            exc.with_provenance(connector_provenance(rec.name))
             raise
         except Exception as exc:
             return await _finalize_outbox(
@@ -262,9 +263,13 @@ def _replay_existing_outbox(connector_name: str, ob: ConnectorOutboxRecord) -> M
         return out
     if ob.state == "outcome_unknown":
         raise OutcomeUnknownError(
-            f"Outbox '{ob.outbox_id}' is outcome_unknown; reconcile before retrying."
+            f"Outbox '{ob.outbox_id}' is outcome_unknown; reconcile before retrying.",
+            provenance=connector_provenance(connector_name),
         )
-    raise PreconditionFailedError(f"Outbox '{ob.outbox_id}' is in state '{ob.state}'.")
+    raise PreconditionFailedError(
+        f"Outbox '{ob.outbox_id}' is in state '{ob.state}'.",
+        provenance=connector_provenance(connector_name),
+    )
 
 
 async def _finalize_outbox(
@@ -300,6 +305,7 @@ async def _finalize_outbox(
                     "Inspect external state and resolve manually; "
                     "external effect may have occurred."
                 ),
+                provenance=connector_provenance(rec.name),
             )
         framed = frame_untrusted_result(rec.name, outcome.data)
         framed["outbox_id"] = ob.outbox_id
@@ -332,6 +338,7 @@ async def _finalize_outbox(
             f"External call 'connector.{rec.name}.{act_name}' outcome unknown "
             f"(outbox={ob.outbox_id}).",
             hint="Inspect outbox.list and reconcile externally; NEVER blind-retry.",
+            provenance=connector_provenance(rec.name),
         )
 
     with deps.state.begin_write() as uow:
@@ -339,9 +346,16 @@ async def _finalize_outbox(
             ob.outbox_id, state="failed", updated_at_ns=fin_ns, error_code=outcome.error_code
         )
         uow.commit()
+    prov = connector_provenance(rec.name)
     if outcome.error_code in {"rate_limited", "http_429"}:
-        raise RateLimitedError(outcome.message or f"{outcome.error_code}: rate limited")
-    raise PreconditionFailedError(f"{outcome.error_code}: {outcome.message}")
+        raise RateLimitedError(
+            outcome.message or f"{outcome.error_code}: rate limited",
+            provenance=prov,
+        )
+    raise PreconditionFailedError(
+        f"{outcome.error_code}: {outcome.message}",
+        provenance=prov,
+    )
 
 
 @dataclass(frozen=True, slots=True)

@@ -66,6 +66,7 @@ class _SandboxEntry:
     handle: SandboxHandle
     root_dir: pathlib.Path
     ephemeral: bool
+    run_token: str = ""
     written_files: dict[str, bytes] = field(default_factory=dict)
 
 
@@ -111,6 +112,19 @@ class FakeSandboxRuntime:
             preserved_sandboxes=preserved,
         )
 
+    def reconcile_orphans(self, *, instance_id: str, active_run_token: str) -> list[str]:
+        removed: list[str] = []
+        for sid in list(self._sandboxes):
+            entry = self._sandboxes[sid]
+            if entry.handle.instance_id != instance_id:
+                continue
+            if entry.run_token == active_run_token:
+                continue
+            shutil.rmtree(entry.root_dir, ignore_errors=True)
+            del self._sandboxes[sid]
+            removed.append(sid)
+        return removed
+
     def acquire(self, spec: SandboxSpec) -> SandboxHandle:
         if not spec.ephemeral:
             for sid, entry in list(self._sandboxes.items()):
@@ -144,7 +158,9 @@ class FakeSandboxRuntime:
             policy_sha=spec.policy_sha,
             reused=False,
         )
-        self._sandboxes[sid] = _SandboxEntry(handle=handle, root_dir=root, ephemeral=spec.ephemeral)
+        self._sandboxes[sid] = _SandboxEntry(
+            handle=handle, root_dir=root, ephemeral=spec.ephemeral, run_token=spec.run_token
+        )
         return handle
 
     def resolve_path(self, handle: SandboxHandle, sandbox_path: str) -> pathlib.Path:

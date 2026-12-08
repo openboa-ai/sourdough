@@ -1,7 +1,7 @@
 # RFC 04: Domain-Agnostic Validation, Dual-Direction Governance, Company Readiness, Effectiveness v2 & Qualitative Signals
 
 - **Status:** Proposed
-- **Target Schema Impact:** **2 new Core tables (`#20: approval_requests`, `#22: operational_signals`)** + additive columns on `work_items`, `policy_statements`, `usage_records` -> **22 total Core tables** (paired with `#21: artifacts` from RFC 02).
+- **Target Schema Impact:** **2 new Core tables (`#20: approval_requests`, `#22: operational_signals`)** + additive columns on `work_items`, `policy_statements`, `usage_records` -> **22 total Core tables** (extending the live 20-table Core schema that includes `artifacts`).
 - **Owning Wiki Pages (on merge):** `capabilities/{company-readiness,missions-and-validation,effectiveness-and-signals,economics-and-budgets}.md`, `security/governance-and-policy.md`, `extend/model-providers.md`, `reference/schema-and-config.md`, `decisions/D-04`, `decisions/D-06`, new `decisions/D-14-readiness-effectiveness-rsi.md`.
 
 ---

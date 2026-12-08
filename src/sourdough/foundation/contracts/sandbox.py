@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
@@ -69,6 +69,7 @@ class SandboxSpec:
     workspace: str = ""
     request_id: str = ""
     ephemeral: bool = False
+    run_token: str = ""
     labels: Mapping[str, str] = field(default_factory=dict)
 
 
@@ -153,6 +154,8 @@ class SandboxRuntime(Protocol):
     def is_available(self) -> tuple[bool, str | None]: ...
 
     def reconcile_instance(self, instance_id: str) -> ReconcileReport: ...
+
+    def reconcile_orphans(self, *, instance_id: str, active_run_token: str) -> Sequence[str]: ...
 
     def acquire(self, spec: SandboxSpec) -> SandboxHandle: ...
 

@@ -10,7 +10,7 @@ from typing import Annotated, Any
 from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 
 from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor
-from sourdough.foundation.errors import ValidationFailedError
+from sourdough.foundation.errors import ValidationFailedError, teaching_refusal
 
 DEFAULT_PAGE_LIMIT = 20
 MAX_PAGE_LIMIT = 100
@@ -40,17 +40,49 @@ class ActionSpec:
     is_read_only_fn: IsReadOnlyFn | None = None
 
 
+_PYDANTIC_EXPECTED_MAP: dict[str, tuple[str, str]] = {
+    "missing": ("required field constraint", "a non-null value for the required field"),
+    "extra_forbidden": ("strict schema constraint", "only documented fields from sd describe"),
+    "string_type": ("type constraint", "a string"),
+    "string_too_short": ("minimum length constraint", "a non-empty string"),
+    "string_too_long": ("maximum length constraint", "a shorter string within schema bounds"),
+    "int_type": ("type constraint", "an integer"),
+    "int_parsing": ("type constraint", "an integer"),
+    "bool_type": ("type constraint", "a boolean (true or false)"),
+    "bool_parsing": ("type constraint", "a boolean (true or false)"),
+    "dict_type": ("type constraint", "a JSON object"),
+    "list_type": ("type constraint", "a JSON array"),
+    "literal_error": ("allowed values constraint", "one of the documented enum values"),
+    "greater_than_equal": ("minimum bound constraint", "a number meeting the minimum bound"),
+    "less_than_equal": ("maximum bound constraint", "a number within the maximum bound"),
+}
+
+
 def format_validation_error(action: str, exc: ValidationError) -> ValidationFailedError:
-    """Convert Pydantic ValidationError into a self-correcting 422 ValidationFailedError."""
-    parts: list[str] = []
-    for err in exc.errors()[:5]:
-        loc = ".".join(str(p) for p in err.get("loc", ()))
-        msg = str(err.get("msg", "invalid value"))
-        parts.append(f"{loc}: {msg}" if loc else msg)
-    detail = "; ".join(parts) or str(exc)
-    return ValidationFailedError(
-        f"Invalid arguments for '{action}': {detail}",
+    """Convert Pydantic ValidationError into a concise 1-sentence Teaching Refusal."""
+    errors = exc.errors()
+    first = errors[0] if errors else None
+    loc = ".".join(str(p) for p in first.get("loc", ())) if first else ""
+    err_type = str(first.get("type", "validation_error")) if first else "validation_error"
+    rule, expected = _PYDANTIC_EXPECTED_MAP.get(
+        err_type,
+        (f"schema rule '{err_type}'", f"a valid value per 'sd describe {action}'"),
+    )
+    if err_type == "literal_error" and first and isinstance(first.get("ctx"), Mapping):
+        exp = first["ctx"].get("expected")
+        if isinstance(exp, str) and exp.strip():
+            expected = f"one of {exp.strip()}"
+    field_path = f"{action}.{loc}" if loc else action
+    return teaching_refusal(
+        field_path,
+        rule,
+        expected,
         hint=f"Run 'sd describe {action}' to inspect the exact JSON schema and required fields.",
+        recovery=[{"action": "describe", "command": f"sd describe {action}"}],
+        details={
+            "action": action,
+            "fields": [".".join(str(p) for p in e.get("loc", ())) or "args" for e in errors[:5]],
+        },
     )
 
 
@@ -93,9 +125,17 @@ def decode_cursor(cursor: str | None) -> int:
         raw = base64.urlsafe_b64decode(cursor.encode("ascii")).decode("ascii")
         offset = int(raw)
     except ValueError as exc:
-        raise ValidationFailedError(f"Invalid pagination cursor '{cursor}'.") from exc
+        raise teaching_refusal(
+            "cursor",
+            "opaque cursor format",
+            "a valid pagination cursor returned by a prior page",
+        ) from exc
     if offset < 0:
-        raise ValidationFailedError("Pagination cursor cannot be negative.")
+        raise teaching_refusal(
+            "cursor",
+            "minimum bound (>= 0)",
+            "a valid non-negative pagination cursor",
+        )
     return offset
 
 

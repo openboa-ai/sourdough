@@ -8,7 +8,7 @@
 
 | SSOT | Physical Location | Authoritative Ownership | Prohibited Contents |
 |---|---|---|---|
-| **SSOT 1 · Core Database (`StateStore`)** | `<data_dir>/company.sqlite` (WAL default) or PostgreSQL | **19 core tables:** agents, policies & bindings, subscriptions, timers, inbox, shifts, work graph, connectors & outbox, immutable audit log, double-entry General Ledger, usage records, and board state. | Raw secrets, file contents/Git mirrors, high-frequency OTel traces, or vertical domain tables. |
+| **SSOT 1 · Core Database (`StateStore`)** | `<data_dir>/company.sqlite` (WAL default) or PostgreSQL | **20 core tables:** agents, policies & bindings, subscriptions, timers, inbox, shifts, work graph, connectors & outbox, immutable audit log, double-entry General Ledger, usage records, board state, and artifact metadata (`artifacts`, backed by content-addressed `0o600` blobs in `<data_dir>/artifacts/<sha256[:2]>/<sha256>`). | Raw secrets, file contents/Git mirrors, high-frequency OTel traces, or vertical domain tables. |
 | **SSOT 2 · Single Company Repo (`RepoStore`)** | `<data_dir>/repo.git` (`LocalGitRepoStore` default) or `GitHubRepoStore` | **All company and employee files:** `CHARTER.md`, root `AGENTS.md`, `.agents/skills/`, `company/**`, `.sourdough/{checks,protected_paths}.json`, and per-employee `agents/<id>/{AGENTS.md, MEMORY.md, memory/, .agents/skills/}`. | Raw credentials, live DB mirrors (`team.yaml` after Day-0 bootstrap), or Plane 1 harness logs. |
 | **SSOT 3 · Harness State (`AgentStateDir`)** | `<data_dir>/state/agents/<id>/` (Plane 1 only) | Raw shift JSONL transcripts, offloaded execution logs, durable Context VM `scope_state.json`, and memory consolidation cursors. | Authoritative company policies, ledger entries, or shared deliverables. |
 
@@ -20,7 +20,7 @@
 
 - **Single-Writer Lock (`foundation/storage/writer_lease.py`):** Plane 1 acquires an exclusive POSIX `flock` (`WriterLease`) over `<data_dir>` at startup so two Control Plane processes can never corrupt a shared local company directory.
 - **Bounded-Context `UnitOfWork` (`foundation/contracts/state.py`):** Write transactions use SQLite `BEGIN IMMEDIATE` (or PostgreSQL transactional isolation); read transactions use `BEGIN DEFERRED` / `READ ONLY`. All external network, sandbox, Git, connector, and model I/O MUST execute strictly **outside** open write transactions.
-- **Database Migrations:** Managed exclusively via Alembic (`foundation/storage/alembic/versions/0001..0008`), automatically applied on startup before serving traffic.
+- **Database Migrations:** Managed exclusively via Alembic (`foundation/storage/alembic/versions/0001..0009`), automatically applied on startup before serving traffic.
 
 ---
 

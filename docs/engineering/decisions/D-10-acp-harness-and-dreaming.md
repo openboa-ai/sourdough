@@ -18,7 +18,7 @@ Building custom vendor-specific coding loops duplicates frontier agent harnesses
 - **Vector Database Memory Mirror:** Adds external stateful infrastructure when Git-native Markdown + native filesystem search already preserves versioned auditability.
 
 ## Accepted Trade-Offs
-- Warm session continuity relies on `acpx` session storage inside the sandbox container; structured cross-rollover handoffs and 4-section anchored compression remain planned in [RFC 02](../rfcs/02-composable-connectors-and-delivery-budget.md).
+- Warm session continuity relies on `acpx` session storage inside the sandbox container; cross-rollover continuity uses 4-section anchored iterative compression (`Intent`, `Artifact & File Trail`, `Decisions & Constraints`, `Next Steps`) bounded within `context_vm.py` alongside two-phase monotonic `Deadline` enforcement and `(instance_id, run_token)` orphan reconciliation (see [D-13](D-13-delivery-budget-and-retry.md)).
 
 ## Reconsideration Trigger
 Emergence of a superior open agent-harness protocol superseding ACP, or non-coding specialist runtimes requiring an additional `AgentAdapter` implementation.

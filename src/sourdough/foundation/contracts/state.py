@@ -1,4 +1,4 @@
-"""Port 3: Bounded-context StateStore & UnitOfWork Protocols (19 Core OS tables)."""
+"""Port 3: Bounded-context StateStore & UnitOfWork Protocols (20 Core OS tables)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ from typing import Literal, Protocol, TypedDict, Unpack
 from sourdough.foundation.contracts.state_models import (
     AgentRecord,
     AgentStatus,
+    ArtifactKind,
+    ArtifactRecord,
     AuditLogRecord,
     AuditOutcome,
     BindingKind,
@@ -379,6 +381,26 @@ class BoardStateStore(Protocol):
     def insert_board_ack_if_absent(self, record: BoardAckRecord) -> bool: ...
 
 
+class ArtifactStore(Protocol):
+    """Durable artifact metadata store (content-addressed blobs and delivery spills)."""
+
+    def insert(self, record: ArtifactRecord) -> ArtifactRecord: ...
+    def get(self, artifact_id: str) -> ArtifactRecord | None: ...
+    def list(
+        self,
+        *,
+        kind: ArtifactKind | None = None,
+        work_id: str | None = None,
+        shift_id: str | None = None,
+        created_by: str | None = None,
+        limit: int = 50,
+    ) -> Sequence[ArtifactRecord]: ...
+    def count_by_sha256(self, sha256: str) -> int: ...
+    def delete_expired_spills(
+        self, *, older_than_ns: int, limit: int = 500
+    ) -> Sequence[ArtifactRecord]: ...
+
+
 class UnitOfWork(Protocol):
     """Transactional unit of work composing all bounded-context Stores."""
 
@@ -398,6 +420,8 @@ class UnitOfWork(Protocol):
     def ledger(self) -> LedgerStore: ...
     @property
     def board(self) -> BoardStateStore: ...
+    @property
+    def artifacts(self) -> ArtifactStore: ...
 
     def __enter__(self) -> UnitOfWork: ...
     def __exit__(
@@ -423,6 +447,9 @@ class StateStore(Protocol):
 __all__ = [
     "AgentRecord",
     "AgentStore",
+    "ArtifactKind",
+    "ArtifactRecord",
+    "ArtifactStore",
     "AuditLogRecord",
     "AuditStore",
     "BoardAckRecord",

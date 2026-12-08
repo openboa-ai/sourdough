@@ -125,6 +125,33 @@ class DockerSandboxRuntime:
             instance_id=instance_id, destroyed_sandboxes=destroyed, preserved_sandboxes=preserved
         )
 
+    def reconcile_orphans(self, *, instance_id: str, active_run_token: str) -> list[str]:
+        """Remove ONLY containers matching instance_id whose run_token != active_run_token."""
+        if not instance_id or not active_run_token:
+            return []
+        cli = self._client()
+        containers = cli.containers.list(
+            all=True, filters={"label": f"sourdough.instance_id={instance_id}"}
+        )
+        removed: list[str] = []
+        for container in containers:
+            labels = getattr(container, "labels", {}) or {}
+            if labels.get("sourdough.instance_id") != instance_id:
+                continue
+            if labels.get("sourdough.run_token") == active_run_token:
+                continue
+            cid = str(container.id)
+            try:
+                container.remove(force=True)
+            except Exception as exc:
+                self._logger.warning(
+                    "reconcile_orphan_remove_failed", sandbox_id=cid, error=str(exc)
+                )
+                continue
+            self._clear_tracking(cid)
+            removed.append(cid)
+        return removed
+
     def _agent_filters(self, instance_id: str, agent_id: str) -> dict[str, list[str]]:
         return {"label": [f"sourdough.instance_id={instance_id}", f"sourdough.agent_id={agent_id}"]}
 
@@ -142,6 +169,7 @@ class DockerSandboxRuntime:
                 if (
                     container.status == "running"
                     and labels.get("sourdough.policy_sha") == spec.policy_sha
+                    and (not spec.run_token or labels.get("sourdough.run_token") == spec.run_token)
                 ):
                     if not self._try_mark_acquired(cid, limits.idle_timeout_seconds):
                         continue
@@ -160,6 +188,7 @@ class DockerSandboxRuntime:
             **dict(spec.labels),
             "sourdough.instance_id": spec.instance_id,
             "sourdough.agent_id": spec.agent_id,
+            "sourdough.run_token": spec.run_token,
             "sourdough.policy_sha": spec.policy_sha,
             "sourdough.ephemeral": "true" if spec.ephemeral else "false",
         }

@@ -223,6 +223,11 @@ class _StubAcpSandbox:
     def reconcile_instance(self, instance_id: str) -> Any:
         return self._inner.reconcile_instance(instance_id)
 
+    def reconcile_orphans(self, *, instance_id: str, active_run_token: str) -> list[str]:
+        return self._inner.reconcile_orphans(
+            instance_id=instance_id, active_run_token=active_run_token
+        )
+
     def acquire(self, spec: Any) -> SandboxHandle:
         return self._inner.acquire(spec)
 

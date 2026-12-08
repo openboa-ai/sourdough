@@ -1,4 +1,4 @@
-"""Immutable Port 3 StateStore record DTOs covering all 19 normalized Core OS tables."""
+"""Immutable Port 3 StateStore record DTOs covering all 20 normalized Core OS tables."""
 
 from __future__ import annotations
 
@@ -41,6 +41,9 @@ AccountStatus = Literal["active", "archived"]
 LedgerTxStatus = Literal["pending", "posted", "voided"]
 EntryDirection = Literal["debit", "credit"]
 BillingMode = Literal["api_usage", "subscription"]
+ArtifactKind = Literal[
+    "repo_commit", "repo_file", "external_ref", "blob", "report", "delivery_spill"
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -367,3 +370,21 @@ class BoardAckRecord:
     ack_at_ns: int
     ack_by: str
     updated_at_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class ArtifactRecord:
+    """Durable artifact metadata record (content-addressed blob or external/repo ref)."""
+
+    artifact_id: str
+    kind: ArtifactKind
+    title: str
+    uri: str
+    sha256: str
+    media_type: str
+    byte_size: int
+    created_by: str
+    created_at_ns: int
+    work_id: str | None = None
+    shift_id: str | None = None
+    metadata_json: str = "{}"
