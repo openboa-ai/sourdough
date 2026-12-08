@@ -80,6 +80,17 @@ curl -fsS -X PATCH "http://127.0.0.1:${PORT}/v1/admin/config" \
           \"billing_mode\":\"subscription\",
           \"context_window_tokens\":200000,
           \"session_rollover_ratio\":0.25
+        },
+        \"ceo\":{
+          \"adapter\":\"acp\",
+          \"provider\":\"openai_codex\",
+          \"model\":\"${MODEL}\",
+          \"reasoning_effort\":\"low\",
+          \"auth_mode\":\"subscription_oauth\",
+          \"secret_ref\":\"file:openai_codex_oauth\",
+          \"billing_mode\":\"subscription\",
+          \"context_window_tokens\":200000,
+          \"session_rollover_ratio\":0.25
         }
       },
       \"sandbox\":{

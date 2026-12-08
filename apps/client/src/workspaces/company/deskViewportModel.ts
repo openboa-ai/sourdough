@@ -368,7 +368,10 @@ export function buildAgentDeskViewport({
     timers: data.timers,
     activePauses,
   });
-  const model = resolveAgentModelProfile(agent, data.usageRecords);
+  const configuredProfiles = (data.configSnapshot?.config?.execution_profiles ?? null) as
+    | Record<string, { provider?: string; model?: string; billing_mode?: string }>
+    | null;
+  const model = resolveAgentModelProfile(agent, data.usageRecords, configuredProfiles);
   const av = avatarPropsForAgent(agentId, data.agents);
   const name = agentDisplayName(agent);
   const role = agentRoleLabel(agent);

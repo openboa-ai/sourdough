@@ -252,7 +252,10 @@ export function EmployeeDeskPage({
   const displayName = agentDisplayName(agent);
   const roleLabel = agentRoleLabel(agent);
   const runtimeLabel = humanRuntimeLabel(agent.provider, agent.adapter);
-  const modelProfile = resolveAgentModelProfile(agent, data.usageRecords);
+  const configuredProfiles = (data.configSnapshot?.config?.execution_profiles ?? null) as
+    | Record<string, { provider?: string; model?: string; billing_mode?: string }>
+    | null;
+  const modelProfile = resolveAgentModelProfile(agent, data.usageRecords, configuredProfiles);
   const badgeLabel = modelProfile.model ? modelProfile.fullLabel : runtimeLabel;
 
   return (

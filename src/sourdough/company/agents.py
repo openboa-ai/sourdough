@@ -232,6 +232,9 @@ class AgentService:
         with self._state.begin_read() as ro:
             return ro.agents.list(status=status)
 
+    def configured_profile_names(self) -> frozenset[str]:
+        return frozenset(self._config_provider().execution_profiles.keys())
+
     def _resolve_policy_id(self, uow: UnitOfWork, ref: str) -> str:
         pol = uow.policies.get_policy(ref) or uow.policies.get_policy_by_name(ref)
         if pol is None:
@@ -492,7 +495,5 @@ class AgentService:
         if self._destroy_sandbox is not None:
             self._destroy_sandbox(agent_id)
         return RetireAgentResult(
-            agent=retired,
-            orphaned_work_ids=orphaned_ids,
-            ceo_active=ceo_active,
+            agent=retired, orphaned_work_ids=orphaned_ids, ceo_active=ceo_active
         )

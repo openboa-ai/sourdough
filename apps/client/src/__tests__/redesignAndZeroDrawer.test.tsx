@@ -534,6 +534,27 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
     expect(finProfile.displayLabel).toBe("claude-sonnet-4-6");
     expect(finProfile.provider).toBe("anthropic");
     expect(finProfile.billingMode).toBe("subscription");
+
+    // Pre-shift fallback: projects configured execution_profiles before first observed usage record.
+    const configuredProfiles = {
+      ceo: { provider: "openai_codex", model: "gpt-6.2-sol", billing_mode: "subscription" },
+      default: { provider: "openai_codex", model: "gpt-6.1-terra", billing_mode: "subscription" },
+    };
+    const ceoPreShift = resolveAgentModelProfile(
+      { ...SAMPLE_AGENTS[0], execution_profile_ref: "ceo" },
+      [],
+      configuredProfiles,
+    );
+    expect(ceoPreShift.displayLabel).toBe("gpt-6.2-sol");
+    expect(ceoPreShift.billingMode).toBe("subscription");
+
+    const workerPreShift = resolveAgentModelProfile(
+      { ...SAMPLE_AGENTS[1], execution_profile_ref: "default" },
+      [],
+      configuredProfiles,
+    );
+    expect(workerPreShift.displayLabel).toBe("gpt-6.1-terra");
+    expect(workerPreShift.billingMode).toBe("subscription");
   });
 
   it("derives deterministic 24h shift rhythm, finance KPIs, peer relays, and Board sign-off pip in buildAgentDeskViewport", () => {

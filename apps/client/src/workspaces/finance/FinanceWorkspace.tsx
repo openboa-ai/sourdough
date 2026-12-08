@@ -201,14 +201,17 @@ export function FinanceWorkspace() {
             }));
           })();
 
+    const configuredProfiles = (data.configSnapshot?.config?.execution_profiles ?? null) as
+      | Record<string, { provider?: string; model?: string; billing_mode?: string }>
+      | null;
     return baseRows
       .map((row) => {
         const agent = data.agents.find((a) => a.agent_id === row.agentId) ?? null;
-        const model = resolveAgentModelProfile(agent, data.usageRecords);
+        const model = resolveAgentModelProfile(agent, data.usageRecords, configuredProfiles);
         return { ...row, model };
       })
       .sort((a, b) => b.apiMinor - a.apiMinor || b.tokens - a.tokens);
-  }, [data.agents, data.usageRecords, data.usageSummary]);
+  }, [data.agents, data.configSnapshot, data.usageRecords, data.usageSummary]);
 
   const totalEmpApiMinor = spendByEmployee.reduce((s, r) => s + r.apiMinor, 0);
   const totalModelApiMinor = modelBreakdown.reduce((s, m) => s + m.apiMinor, 0);

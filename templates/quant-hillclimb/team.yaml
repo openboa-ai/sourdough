@@ -1,0 +1,189 @@
+{
+  "schema_version": 1,
+  "description": "Autonomous Quant Paper Hill-Climbing Organization (CEO=ceo profile, Researcher/Reviewer/Finance=default profile; strict SoD).",
+  "ledger_accounts": [
+    {"code": "asset:cash:operating", "name": "Operating Cash", "account_type": "asset", "currency": "USD", "minor_exponent": 6},
+    {"code": "liability:accounts_payable", "name": "Accounts Payable", "account_type": "liability", "currency": "USD", "minor_exponent": 6},
+    {"code": "equity:capital", "name": "Paid-in Capital", "account_type": "equity", "currency": "USD", "minor_exponent": 6},
+    {"code": "revenue:operations", "name": "Operating Revenue", "account_type": "revenue", "currency": "USD", "minor_exponent": 6},
+    {"code": "expense:ai:api_usage", "name": "AI API Usage Expense", "account_type": "expense", "currency": "USD", "minor_exponent": 6},
+    {"code": "expense:ai:subscription", "name": "AI Subscription Expense", "account_type": "expense", "currency": "USD", "minor_exponent": 6},
+    {"code": "expense:external:fees", "name": "External Service Fees", "account_type": "expense", "currency": "USD", "minor_exponent": 6}
+  ],
+  "policies": [
+    {
+      "name": "founding-ceo-policy",
+      "description": "Executive least-privilege default grant (connector.list only; Board grants external connector actions, ADR-21).",
+      "statements": [
+        {"effect": "allow", "action_pattern": "work.*"},
+        {"effect": "allow", "action_pattern": "timer.*"},
+        {"effect": "allow", "action_pattern": "subscription.*"},
+        {"effect": "allow", "action_pattern": "agent.*"},
+        {"effect": "allow", "action_pattern": "policy.*"},
+        {"effect": "allow", "action_pattern": "company.*"},
+        {"effect": "allow", "action_pattern": "ledger.accounts"},
+        {"effect": "allow", "action_pattern": "ledger.transactions"},
+        {"effect": "allow", "action_pattern": "ledger.report"},
+        {"effect": "allow", "action_pattern": "usage.report"},
+        {"effect": "allow", "action_pattern": "outbox.list"},
+        {"effect": "allow", "action_pattern": "audit.list"},
+        {"effect": "allow", "action_pattern": "connector.list"},
+        {"effect": "deny", "action_pattern": "ledger.post"}
+      ]
+    },
+    {
+      "name": "founding-ceo-boundary",
+      "description": "Executive authority ceiling (excludes ledger.post; permits Board-granted sandbox connector actions).",
+      "statements": [
+        {"effect": "allow", "action_pattern": "work.*"},
+        {"effect": "allow", "action_pattern": "timer.*"},
+        {"effect": "allow", "action_pattern": "subscription.*"},
+        {"effect": "allow", "action_pattern": "agent.*"},
+        {"effect": "allow", "action_pattern": "policy.*"},
+        {"effect": "allow", "action_pattern": "company.*"},
+        {"effect": "allow", "action_pattern": "ledger.accounts"},
+        {"effect": "allow", "action_pattern": "ledger.transactions"},
+        {"effect": "allow", "action_pattern": "ledger.report"},
+        {"effect": "allow", "action_pattern": "usage.report"},
+        {"effect": "allow", "action_pattern": "outbox.list"},
+        {"effect": "allow", "action_pattern": "audit.list"},
+        {"effect": "allow", "action_pattern": "connector.*"},
+        {"effect": "deny", "action_pattern": "ledger.post"}
+      ]
+    },
+    {
+      "name": "founding-finance-boundary",
+      "description": "Finance/Accounting SoD ceiling (Corporate AI cost accounting only; zero paper arena mutations).",
+      "statements": [
+        {"effect": "allow", "action_pattern": "ledger.*"},
+        {"effect": "allow", "action_pattern": "usage.report"},
+        {"effect": "allow", "action_pattern": "outbox.list"},
+        {"effect": "allow", "action_pattern": "audit.list"},
+        {"effect": "allow", "action_pattern": "work.*"},
+        {"effect": "allow", "action_pattern": "timer.*"},
+        {"effect": "allow", "action_pattern": "subscription.*"},
+        {"effect": "allow", "action_pattern": "company.*"},
+        {"effect": "allow", "action_pattern": "connector.list"},
+        {"effect": "deny", "action_pattern": "agent.*"},
+        {"effect": "deny", "action_pattern": "policy.*"}
+      ]
+    },
+    {
+      "name": "specialist-contributor-policy",
+      "description": "Least-privilege baseline grant for quant researchers (Board attaches scoped sandbox connector grants).",
+      "statements": [
+        {"effect": "allow", "action_pattern": "work.*"},
+        {"effect": "allow", "action_pattern": "timer.*"},
+        {"effect": "allow", "action_pattern": "subscription.*"},
+        {"effect": "allow", "action_pattern": "company.*"},
+        {"effect": "allow", "action_pattern": "connector.list"},
+        {"effect": "deny", "action_pattern": "agent.*"},
+        {"effect": "deny", "action_pattern": "policy.*"},
+        {"effect": "deny", "action_pattern": "ledger.post"}
+      ]
+    },
+    {
+      "name": "specialist-contributor-boundary",
+      "description": "Authority ceiling for quant researchers permitting Board-granted sandbox connector actions.",
+      "statements": [
+        {"effect": "allow", "action_pattern": "work.*"},
+        {"effect": "allow", "action_pattern": "timer.*"},
+        {"effect": "allow", "action_pattern": "subscription.*"},
+        {"effect": "allow", "action_pattern": "company.*"},
+        {"effect": "allow", "action_pattern": "connector.*"},
+        {"effect": "deny", "action_pattern": "agent.*"},
+        {"effect": "deny", "action_pattern": "policy.*"},
+        {"effect": "deny", "action_pattern": "ledger.post"}
+      ]
+    },
+    {
+      "name": "independent-reviewer-policy",
+      "description": "Least-privilege baseline grant for independent risk reviewers (read telemetry + peer SoD review).",
+      "statements": [
+        {"effect": "allow", "action_pattern": "work.*"},
+        {"effect": "allow", "action_pattern": "timer.*"},
+        {"effect": "allow", "action_pattern": "subscription.*"},
+        {"effect": "allow", "action_pattern": "company.*"},
+        {"effect": "allow", "action_pattern": "usage.report"},
+        {"effect": "allow", "action_pattern": "audit.list"},
+        {"effect": "allow", "action_pattern": "outbox.list"},
+        {"effect": "allow", "action_pattern": "connector.list"},
+        {"effect": "deny", "action_pattern": "agent.*"},
+        {"effect": "deny", "action_pattern": "policy.*"},
+        {"effect": "deny", "action_pattern": "ledger.post"}
+      ]
+    },
+    {
+      "name": "independent-reviewer-boundary",
+      "description": "Authority ceiling for independent risk reviewers permitting read-only arena diagnostics.",
+      "statements": [
+        {"effect": "allow", "action_pattern": "work.*"},
+        {"effect": "allow", "action_pattern": "timer.*"},
+        {"effect": "allow", "action_pattern": "subscription.*"},
+        {"effect": "allow", "action_pattern": "company.*"},
+        {"effect": "allow", "action_pattern": "usage.report"},
+        {"effect": "allow", "action_pattern": "audit.list"},
+        {"effect": "allow", "action_pattern": "outbox.list"},
+        {"effect": "allow", "action_pattern": "connector.*"},
+        {"effect": "deny", "action_pattern": "agent.*"},
+        {"effect": "deny", "action_pattern": "policy.*"},
+        {"effect": "deny", "action_pattern": "ledger.post"}
+      ]
+    }
+  ],
+  "agents": [
+    {
+      "agent_id": "ceo",
+      "role": "Executive Lead",
+      "execution_profile_ref": "ceo",
+      "mission": "Lead autonomous quant paper hill-climbing under /repo/CHARTER.md: decompose research directives for quant-researcher, enforce independent risk-reviewer audit before strategy promotion, maintain executive Board status updates, and keep paper activity strictly isolated from Corporate Finance.",
+      "grant_policies": ["founding-ceo-policy"],
+      "boundary_policies": ["founding-ceo-boundary"],
+      "subscriptions": [
+        {"label": "sync-conflicts", "topic_pattern": "agent.sync_conflict", "resource_filter": "agent:ceo"},
+        {"label": "outbox-unknown", "topic_pattern": "connector.*.outcome_unknown"},
+        {"label": "consolidation-flags", "topic_pattern": "agent.consolidation_flagged"},
+        {"label": "health-alerts", "topic_pattern": "company.health_alert"},
+        {"label": "paper-windows", "topic_pattern": "connector.nautilus_trader.paper.window_evaluated"}
+      ],
+      "timers": []
+    },
+    {
+      "agent_id": "quant-researcher",
+      "role": "Quant Researcher",
+      "execution_profile_ref": "default",
+      "mission": "Run closed-loop Batch-of-K (3-5 variants) strategy mutations against the paper-only nautilus_trader arena, evaluate Stage 1 anti-overfitting gates (DSR, PBO, 2x cost stress, locked holdout), deploy Stage-1-qualified challengers to isolated live paper portfolios, maintain /repo/company/widgets/hillclimb-notes.md, and propose verified strategy dossiers for independent risk-reviewer approval.",
+      "grant_policies": ["specialist-contributor-policy"],
+      "boundary_policies": ["specialist-contributor-boundary"],
+      "subscriptions": [
+        {"label": "batch-completed", "topic_pattern": "connector.nautilus_trader.tournament.batch_completed"}
+      ],
+      "timers": []
+    },
+    {
+      "agent_id": "risk-reviewer",
+      "role": "Risk Reviewer",
+      "execution_profile_ref": "default",
+      "mission": "Independently audit strategy hypotheses, Stage 1 DSR/PBO/cost-stress diagnostics, drawdown/leverage limits, and Stage 2 sequential verdicts before approving peer merges to /repo/company/strategies/ and /repo/company/widgets/. Reject overfit, unverified, or look-ahead-tainted candidates.",
+      "grant_policies": ["independent-reviewer-policy"],
+      "boundary_policies": ["independent-reviewer-boundary"],
+      "subscriptions": [
+        {"label": "paper-windows", "topic_pattern": "connector.nautilus_trader.paper.window_evaluated"}
+      ],
+      "timers": []
+    },
+    {
+      "agent_id": "finance",
+      "role": "Finance & Accounting",
+      "execution_profile_ref": "default",
+      "mission": "Maintain balanced double-entry Corporate Ledger for real AI compute/subscription costs and explicitly authorized live external settlements only. Never post paper/sandbox arena activity into Corporate Finance.",
+      "grant_policies": ["founding-finance-boundary"],
+      "boundary_policies": ["founding-finance-boundary"],
+      "subscriptions": [
+        {"label": "financial-settled", "topic_pattern": "connector.*.financial.settled"},
+        {"label": "outbox-unknown", "topic_pattern": "connector.*.outcome_unknown"}
+      ],
+      "timers": []
+    }
+  ]
+}

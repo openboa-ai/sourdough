@@ -151,7 +151,7 @@ const FOUNDING_TEAM_SPEC = {
     {
       agent_id: "ceo",
       role: "Executive Lead",
-      execution_profile_ref: "default",
+      execution_profile_ref: "ceo",
       mission:
         "Deliver /repo/CHARTER.md: decompose objectives into shallow work_items (initiatives & works), hire and delegate specialists within boundary, triage exceptions, post status_update briefings, record outcomes, and spawn follow-ups.",
       grant_policies: ["founding-ceo-policy"],
@@ -201,8 +201,16 @@ Operate an autonomous, auditable organization that delivers measurable outcomes 
 `;
 
 export function FoundingWizard() {
-  const { client, baseUrl, appearance, toggleAppearance, disconnect, refreshAll, pushToast } =
+  const { client, data, baseUrl, appearance, toggleAppearance, disconnect, refreshAll, pushToast } =
     useCompany();
+  const profiles = (data.configSnapshot?.config?.execution_profiles ?? {}) as Record<
+    string,
+    { model?: string }
+  >;
+  const hasCeoProfile = Boolean(profiles.ceo);
+  const ceoProfileRef = hasCeoProfile ? "ceo" : "default";
+  const defaultModel = profiles.default?.model ?? "gpt-6.1-terra";
+  const ceoModel = (hasCeoProfile ? profiles.ceo?.model : profiles.default?.model) ?? "gpt-6.2-sol";
   const [charter, setCharter] = useState(DEFAULT_CHARTER);
   const [startKickoff, setStartKickoff] = useState(true);
   const [kickoffMessage, setKickoffMessage] = useState(
@@ -216,9 +224,15 @@ export function FoundingWizard() {
     if (!client) return;
     setSubmitting(true);
     setError(null);
+    const resolvedTeam = {
+      ...FOUNDING_TEAM_SPEC,
+      agents: FOUNDING_TEAM_SPEC.agents.map((agent) =>
+        agent.agent_id === "ceo" ? { ...agent, execution_profile_ref: ceoProfileRef } : agent,
+      ),
+    };
     try {
       await client.bootstrap({
-        team: FOUNDING_TEAM_SPEC,
+        team: resolvedTeam,
         repo_files_b64: {
           "CHARTER.md": encodeUtf8Base64(charter),
           "AGENTS.md": encodeUtf8Base64(DEFAULT_SHARED_AGENTS_MD),
@@ -294,7 +308,7 @@ export function FoundingWizard() {
               <div className="sd-founding-member">
                 <AgentAvatar agent="Kai" state="ready" size={34} />
                 <div className="sd-founding-member-copy">
-                  <span className="sd-label">Executive Lead</span>
+                  <span className="sd-label">Executive Lead · {ceoModel}</span>
                   <span className="sd-muted-small">
                     Strategy, hiring &amp; delegation. Zero ledger writes.
                   </span>
@@ -303,7 +317,7 @@ export function FoundingWizard() {
               <div className="sd-founding-member">
                 <AgentAvatar agent="Sol" state="ready" size={34} />
                 <div className="sd-founding-member-copy">
-                  <span className="sd-label">Finance &amp; Accounting</span>
+                  <span className="sd-label">Finance &amp; Accounting · {defaultModel}</span>
                   <span className="sd-muted-small">
                     Double-entry books &amp; reconciliation. Zero hiring.
                   </span>
