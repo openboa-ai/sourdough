@@ -1,0 +1,89 @@
+# CLI, Built-In Actions & Error Reference
+
+This page is the single authoritative inventory for both CLIs, all **28 built-in actions** (`26` static Core actions + `2` connector discovery/view actions), and all **11 canonical error codes**.
+
+---
+
+## 1. Operator CLI (`sourdough`, `src/sourdough/cli.py`)
+
+Communicates strictly with `:8080` `admin_ingress` (zero direct database imports):
+
+| Command | Purpose |
+|---|---|
+| `sourdough health` | Query `GET /healthz` |
+| `sourdough status` | Query `GET /v1/admin/status` |
+| `sourdough init` | Bootstrap founding company via `POST /v1/admin/bootstrap` |
+| `sourdough export` | Export portable secret-free company template via `POST /v1/admin/export` |
+| `sourdough pause` | Engage `Operational Pause` scope |
+| `sourdough resume` | Lift `Operational Pause` scope |
+| `sourdough config get` | Fetch redacted `RuntimeConfig` and `base_hash` |
+| `sourdough config patch` | Apply CAS `PATCH /v1/admin/config` |
+| `sourdough call <action>` | Invoke any action via `POST /v1/admin/actions/call` |
+
+## 2. Agent-Native Sandbox CLI (`sd`, `src/sourdough/sdk/cli.py`)
+
+Stdlib-only Plane 2 CLI talking exclusively to `:8000 /v1/actions*`:
+
+| Command | Purpose |
+|---|---|
+| `sd actions` | List authorized action names and summaries |
+| `sd describe <action>` | Inspect exact JSON Schema and metadata for an action |
+| `sd call <action> --json '<obj>'` | Execute an action (supports `--idempotency-key`, `--dry-run`, `--fields`) |
+| `sd verify` | Run local `.sourdough/checks.json` commands inside the sandbox |
+
+---
+
+## 3. Built-In Action Catalog (28 Total)
+
+| Domain | Action | Mutating | Handler Owner |
+|---|---|---|---|
+| **Company** | `company.status` | No | `company/handlers/company.py` |
+| | `company.publish` | Yes | `company/handlers/company.py` |
+| | `company.scorecard` | No | `company/handlers/company.py` |
+| **Work** | `work.list` | No | `company/handlers/work.py` |
+| | `work.get` | No | `company/handlers/work.py` |
+| | `work.create` | Yes | `company/handlers/work.py` |
+| | `work.update` | Yes | `company/handlers/work.py` |
+| | `work.comment` | Yes | `company/handlers/work.py` |
+| | `work.record_outcome` | Yes | `company/handlers/work.py` |
+| **Governance** | `agent.list` | No | `company/handlers/governance.py` |
+| | `agent.hire` | Yes | `company/handlers/governance.py` |
+| | `agent.update` | Yes | `company/handlers/governance.py` |
+| | `policy.list` | No | `company/handlers/policies.py` |
+| | `policy.upsert` | Yes | `company/handlers/policies.py` |
+| | `policy.binding` | Yes | `company/handlers/policies.py` |
+| **Scheduling** | `timer.list` | No | `company/handlers/scheduling.py` |
+| | `timer.set` | Yes | `company/handlers/scheduling.py` |
+| | `subscription.list` | No | `company/handlers/scheduling.py` |
+| | `subscription.set` | Yes | `company/handlers/scheduling.py` |
+| **Finance** | `ledger.accounts` | Yes *(list/create)* | `company/handlers/finance.py` |
+| | `ledger.post` | Yes | `company/handlers/finance.py` |
+| | `ledger.transactions` | No | `company/handlers/finance.py` |
+| | `ledger.report` | No | `company/handlers/finance.py` |
+| **Oversight** | `usage.report` | No | `company/handlers/oversight.py` |
+| | `outbox.list` | No | `company/handlers/oversight.py` |
+| | `audit.list` | No | `company/handlers/oversight.py` |
+| **Connectors** | `connector.list` | No | `company/connectors/catalog.py` |
+| | `connector.view` | No | `company/connectors/catalog.py` |
+
+*(Registered external connectors dynamically expose additional `connector.<name>.<tool>` actions gated by `PolicyService` and `ConnectorService`.)*
+
+---
+
+## 4. Canonical Error Codes (`src/sourdough/foundation/errors.py`)
+
+| `ErrorCode` | HTTP Status | Meaning |
+|---|---|---|
+| `unauthorized` | `401` | Missing, invalid, or revoked `ShiftToken` / actor auth |
+| `policy_denied` | `403` | Denied by company guardrail, explicit deny, boundary, or default-deny |
+| `not_found` | `404` | Target entity, route, action, or file does not exist |
+| `shift_fenced` | `409` | Stale `fencing_token` from an expired or superseded shift |
+| `version_conflict` | `409` | Optimistic concurrency (`expected_version` or `base_hash`) mismatch |
+| `precondition_failed` | `409` | Domain invariant or idempotency conflict (`idempotency_key_conflict`, `SchemaDriftError`, SoD not satisfied) |
+| `validation_error` | `422` | Input schema or field validation failure |
+| `thrashing_detected` | `429` | Intra-shift Tool-Repeat Guard tripped (`>= 3` consecutive identical calls) |
+| `rate_limited` | `429` | Upstream rate limit or daily budget ceiling reached |
+| `outcome_unknown` | `502` / `504` | External dispatch ended with ambiguous commit status; reconcile before retrying |
+| `paused` | `503` | Blocked by active `Operational Pause` scope |
+
+*(Upgrade to 4-valued `retry_class` — `same_call | change_first | never | unknown_outcome` — and unified `sdk/client.py` mapping is specified in [RFC 02](../engineering/rfcs/02-composable-connectors-and-delivery-budget.md).)*

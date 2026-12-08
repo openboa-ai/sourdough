@@ -1,0 +1,35 @@
+# Trust & Isolation
+
+**Purpose:** Assume that autonomous employees execute untrusted code, encounter adversarial external content (indirect prompt injection), and can experience compromised dependencies—and enforce containment at kernel, network, and server boundaries rather than relying on model compliance.
+
+---
+
+## 1. Threat Model & Hard Defenses
+
+| Threat Class | Enforced Defense (Never Prompt-Only) |
+|---|---|
+| **Host Escape / Cross-Instance Bleed** | Plane 2 runs inside kernel-isolated containers/microVMs (`SandboxRuntime`) with zero host mounts, isolated `SOURDOUGH_DATA_DIR`, and instance-scoped `reconcile_instance(instance_id)`. Control Plane never mounts raw `/var/run/docker.sock` directly (uses restricted `socket_proxy_url`). |
+| **Credential Exfiltration from Sandbox** | Plane 2 holds zero LLM keys, zero OAuth refresh tokens, zero connector credentials, and zero Git tokens. Only a short-lived in-memory 256-bit `ShiftToken` (SHA-256 digest stored) is injected and revoked synchronously on exit, pause, or restart. |
+| **Direct Data Exfiltration / Unauthorized Egress** | Default-deny Plane 2 egress permits strictly one destination: Plane 1 `:8000` (`sandbox_proxy`). Plane 2 has zero TCP reach to `:8080` (`admin_ingress`) and zero direct internet access. |
+| **Stale Callback / Zombie Shift Replay** | Every shift carries a monotonic `fencing_token`. Any callback with an older token fails closed with `409 shift_fenced`. |
+| **DNS Rebinding & Redirect SSRF** | Plane 1 outbound connector HTTP resolves DNS once, blocks loopback/private/link-local/CGNAT/metadata/IPv4-mapped IPv6 ranges, disables redirects by default, and connects directly to the validated pinned IP. |
+| **MCP Tool Rug Pulls & Webhook Forgery** | Two-step SHA-256 schema pinning (`expected_pins`) fails closed on drift (`409 SchemaDriftError`). Webhooks verify HMAC over exact raw bytes with `hmac.compare_digest` and `<= 300s` replay window. |
+| **Indirect Prompt Injection** | External connector results and inbound webhooks carry `trust: "untrusted_external"` framing and bounded byte caps, backed by hard server IAM walls, `allow_live_connectors=false` default, and Separation of Duties. |
+| **Secret Leakage to Logs, Git, or Audit** | `foundation/scrubbing.py` scrubs all logs, OTLP telemetry, JSONL transcripts, `audit_log` rows, and Git `pre-receive` pushes. `config.json` rejects `__SOURDOUGH_REDACTED__` sentinels on write. |
+
+---
+
+## 2. Operational Pause (Emergency Kill Switch)
+
+`OperationalPauseService` (`company/pause.py`) lives **outside IAM tables** in `<data_dir>/state/pause_state.json` so operators can halt incidents immediately even under database contention:
+
+- **Scopes:** `company:all`, `agent:<id>`, `connector:<name>`.
+- **Immediate Effect (`0ms`):** Engaging pause via `POST /v1/admin/pause` (`sourdough pause`) synchronously revokes matching in-memory `ShiftToken`s, fails closed (`503 paused`) across `:8000` actions/LLM/Git proxy and `:8080` webhook/stream ingress, halts dispatch, and kills active sandboxes on emergency steer.
+- **Resume:** `DELETE /v1/admin/pause/{scope}` (`sourdough resume`) lifts the scope; recurring timers coalesce missed runs rather than firing a backlog storm.
+
+---
+
+## Target Security Hardening (Proposed RFCs)
+
+- Adding `trust_env=False` to `ConnectorHttpPool` (preventing `HTTP_PROXY` SSRF bypass), fixing IAM partial-eval scope leak, and adding `0o600` OAuth PKCE file store: **[RFC 01](../engineering/rfcs/01-core-hardening-and-clean-naming.md)** & **[RFC 02](../engineering/rfcs/02-composable-connectors-and-delivery-budget.md)**.
+- Tagging connector **error** payloads with top-level `meta.provenance` (`untrusted_external`) and enforcing `L5` Readiness gate before `environment="live"` connector promotion: **[RFC 02](../engineering/rfcs/02-composable-connectors-and-delivery-budget.md)** & **[RFC 04](../engineering/rfcs/04-validation-governance-readiness-and-signals.md)**.

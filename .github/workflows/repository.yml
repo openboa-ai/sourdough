@@ -30,6 +30,8 @@ jobs:
         run: python3 -I -m unittest discover -s .github/scripts -p 'test_*.py' -v
       - name: Check branch and PR title or final commit subject
         run: python3 -I .github/scripts/check_conventions.py
+      - name: Check evergreen documentation links, hygiene, and parity
+        run: python3 -I .github/scripts/check_docs.py
       - name: Select product checks
         id: scope
         shell: bash
