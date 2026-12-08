@@ -103,3 +103,42 @@ def apply_rfc7396_patch(
         else:
             merged[key] = patch_val
     return merged
+
+
+_ENV_OVERRIDE_MAP: dict[str, str] = {
+    "SOURDOUGH_INSTANCE_ID": "instance_id",
+    "SOURDOUGH_SANDBOX_RUNTIME": "sandbox.runtime",
+    "SOURDOUGH_SANDBOX_IMAGE": "sandbox.image",
+    "SOURDOUGH_DOCKER_PROXY_URL": "sandbox.docker.socket_proxy_url",
+    "SOURDOUGH_DOCKER_NETWORK": "sandbox.docker.network_name",
+    "SOURDOUGH_SECRETS_BACKEND": "secrets.backend",
+    "SOURDOUGH_SANDBOX_PROXY_BIND_HOST": "sandbox_proxy.bind_host",
+    "SOURDOUGH_SANDBOX_PROXY_BIND_PORT": "sandbox_proxy.bind_port",
+    "SOURDOUGH_SANDBOX_PROXY_ADVERTISED_URL": "sandbox_proxy.advertised_url",
+    "SOURDOUGH_ADMIN_BIND_HOST": "admin_ingress.bind_host",
+    "SOURDOUGH_ADMIN_BIND_PORT": "admin_ingress.bind_port",
+    "NATS_URL": "events.nats.url",
+}
+
+
+def collect_env_overrides(environ: Mapping[str, str]) -> dict[str, str]:
+    """Collect active SOURDOUGH_* environment overrides mapped to config dot-paths."""
+    return {path: environ[var] for var, path in _ENV_OVERRIDE_MAP.items() if environ.get(var)}
+
+
+def apply_env_overrides(raw: dict[str, Any], overrides: Mapping[str, str]) -> dict[str, Any]:
+    """Return a deep copy of raw with dot-path environment overrides applied."""
+    if not overrides:
+        return dict(raw)
+    merged: dict[str, Any] = json.loads(json.dumps(raw))
+    for path, val in overrides.items():
+        parts = path.split(".")
+        cursor = merged
+        for part in parts[:-1]:
+            nxt = cursor.setdefault(part, {})
+            if not isinstance(nxt, dict):
+                nxt = {}
+                cursor[part] = nxt
+            cursor = nxt
+        cursor[parts[-1]] = val
+    return merged

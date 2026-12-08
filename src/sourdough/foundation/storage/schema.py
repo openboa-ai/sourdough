@@ -32,6 +32,7 @@ agents_table = sa.Table(
     sa.Column("status", sa.Text, nullable=False),
     sa.Column("created_at_ns", INT64, nullable=False),
     sa.Column("retired_at_ns", INT64, nullable=True),
+    sa.Column("budget_override_json", sa.Text, nullable=True),
     sa.CheckConstraint("status IN ('active', 'retired')", name="ck_agents_status"),
     sqlite_strict=True,
 )
@@ -304,6 +305,8 @@ connectors_table = sa.Table(
     sa.Column("call_policy_json", sa.Text, nullable=False, server_default="{}"),
     sa.Column("cached_actions_json", sa.Text, nullable=False, server_default="[]"),
     sa.Column("preset_id", sa.Text, nullable=True),
+    sa.Column("stream_cursor", sa.Text, nullable=True),
+    sa.Column("stream_cursor_updated_at_ns", INT64, nullable=True),
     sa.Column("status", sa.Text, nullable=False, server_default="active"),
     sa.Column("created_at_ns", INT64, nullable=False),
     sa.Column("updated_at_ns", INT64, nullable=False),

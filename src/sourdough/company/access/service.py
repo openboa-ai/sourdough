@@ -10,6 +10,7 @@ from sourdough.company.access.delegation import verify_non_escalating_delegation
 from sourdough.company.access.evaluator import (
     AccessDecision,
     AccessRequest,
+    ActionCandidate,
     ResolvedBinding,
     can_action_possibly_be_allowed,
     evaluate_access,
@@ -162,26 +163,37 @@ class PolicyService:
             )
         return decision
 
-    def filter_authorized_actions(
-        self, actor_id: str, candidate_actions: Sequence[str]
-    ) -> list[str]:
-        """Partial evaluation removing unauthorized actions before LLM discovery (REQ-AUTH-05)."""
+    def filter_authorized_candidates(
+        self, actor_id: str, candidates: Sequence[ActionCandidate]
+    ) -> list[ActionCandidate]:
+        """Partial evaluation over ActionCandidates preserving resource & ABAC context."""
         cfg = self._config_provider()
         if is_board_actor(actor_id, cfg):
-            return list(candidate_actions)
+            return list(candidates)
         now_ns = self._clock.now_ns()
         with self._state.begin_read() as ro:
             resolved = load_resolved_bindings(ro, actor_id, now_ns=now_ns)
         return [
-            act
-            for act in candidate_actions
+            cand
+            for cand in candidates
             if can_action_possibly_be_allowed(
-                act,
+                cand,
                 resolved,
                 company_denied_actions=cfg.company.denied_actions,
+                allow_live_connectors=cfg.company.allow_live_connectors,
                 now_ns=now_ns,
             )
         ]
+
+    def filter_authorized_actions(
+        self, actor_id: str, candidate_actions: Sequence[str | ActionCandidate]
+    ) -> list[str]:
+        """Partial evaluation removing unauthorized actions before LLM discovery."""
+        normalized = [
+            act if isinstance(act, ActionCandidate) else ActionCandidate(action=act)
+            for act in candidate_actions
+        ]
+        return [c.action for c in self.filter_authorized_candidates(actor_id, normalized)]
 
     def upsert_policy(
         self,

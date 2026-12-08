@@ -3,6 +3,7 @@
 from sourdough.company.access import (
     AccessDecision,
     AccessRequest,
+    ActionCandidate,
     BindPolicyInput,
     PolicyService,
     PolicyServiceHooks,
@@ -102,6 +103,7 @@ from sourdough.company.watchdog import HealthAlert, HealthWatchdog, WatchdogConf
 __all__ = [
     "AccessDecision",
     "AccessRequest",
+    "ActionCandidate",
     "ActionGateway",
     "ActionSpec",
     "AddWorkEntryInput",

@@ -59,6 +59,7 @@ class AgentRecord:
     avatar_type: str = ""
     avatar_color: str = ""
     retired_at_ns: int | None = None
+    budget_override_json: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,6 +247,8 @@ class ConnectorRecord:
     webhook_secret_ref: str | None = None
     cached_actions_json: str = "[]"
     preset_id: str | None = None
+    stream_cursor: str | None = None
+    stream_cursor_updated_at_ns: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

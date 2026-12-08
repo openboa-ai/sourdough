@@ -1088,9 +1088,11 @@ async def test_budget_supervisor_subordinate_raise_bounds_and_auto_unpause(
         )
         assert ok.data["budget_override"]["daily_tokens"] == 60_000_000
         assert env["pause"].is_paused(agent_id="worker") is None
-        assert (
-            env["cfg_mgr"].get().config.budgets.agent_overrides["worker"].daily_tokens == 60_000_000
-        )
+        with env["state"].begin_read() as ro:
+            ag_worker = ro.agents.get("worker")
+        assert ag_worker is not None and ag_worker.budget_override_json is not None
+        assert json.loads(ag_worker.budget_override_json)["daily_tokens"] == 60_000_000
+        assert "worker" not in env["cfg_mgr"].get().config.budgets.agent_overrides
         # Once unpaused, Specialist is still strictly denied agent.update by IAM.
         with pytest.raises(PolicyDeniedError):
             await env["gateway"].call_action(

@@ -5,16 +5,18 @@ from __future__ import annotations
 import difflib
 import json
 import threading
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import structlog
 
-from sourdough.company.access import PolicyService
+from sourdough.company.access import ActionCandidate, PolicyService
 from sourdough.company.audit import AuditEventInput, AuditService
 from sourdough.company.handlers import ActionSpec
 from sourdough.company.pause import OperationalPauseService
-from sourdough.foundation.contracts.execution import ShiftActionTrace
+from sourdough.foundation.contracts.execution import ShiftActionSummary, ShiftActionTrace
 from sourdough.foundation.contracts.proxy import (
     ActionCallRequest,
     ActionCallResult,
@@ -38,6 +40,10 @@ class DynamicConnectorBridge(Protocol):
     """Optional bridge supplying runtime-discovered connector.list & connector.<name>.* actions."""
 
     def list_connector_descriptors(self) -> Sequence[ActionDescriptor]: ...
+
+    def list_connector_candidates(
+        self,
+    ) -> Sequence[tuple[ActionDescriptor, str | None, Mapping[str, Any]]]: ...
 
     def resolve_connector_action(
         self, action: str, *, args: Mapping[str, Any] | None = None
@@ -74,28 +80,59 @@ class _ToolRepeatGuard:
             self._state.pop(shift_id, None)
 
 
+@dataclass(slots=True)
+class _ShiftActionBucket:
+    traces: deque[ShiftActionTrace] = field(
+        default_factory=lambda: deque(maxlen=MAX_TRACED_ACTIONS_PER_SHIFT)
+    )
+    total_actions: int = 0
+    mutating_actions: int = 0
+    denied_actions: int = 0
+    omitted_actions: int = 0
+
+
 class _ShiftActionRecorder:
-    """Thread-safe per-shift ActionGateway invocation recorder for ShiftReceipt (ADR-36)."""
+    """Thread-safe per-shift ActionGateway recorder with permanent monotonic counters."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._records: dict[str, list[ShiftActionTrace]] = {}
+        self._buckets: dict[str, _ShiftActionBucket] = {}
 
     def record(self, shift_id: str | None, trace: ShiftActionTrace) -> None:
         if not shift_id:
             return
         with self._lock:
-            items = self._records.setdefault(shift_id, [])
-            if len(items) < MAX_TRACED_ACTIONS_PER_SHIFT:
-                items.append(trace)
+            bucket = self._buckets.setdefault(shift_id, _ShiftActionBucket())
+            if len(bucket.traces) >= MAX_TRACED_ACTIONS_PER_SHIFT:
+                bucket.omitted_actions += 1
+            bucket.traces.append(trace)
+            bucket.total_actions += 1
+            if trace.mutating and trace.outcome == "allowed":
+                bucket.mutating_actions += 1
+            if trace.outcome == "denied":
+                bucket.denied_actions += 1
 
     def get_shift_actions(self, shift_id: str) -> tuple[ShiftActionTrace, ...]:
         with self._lock:
-            return tuple(self._records.get(shift_id, ()))
+            bucket = self._buckets.get(shift_id)
+            return tuple(bucket.traces) if bucket is not None else ()
+
+    def get_shift_summary(self, shift_id: str) -> ShiftActionSummary:
+        with self._lock:
+            bucket = self._buckets.get(shift_id)
+            if bucket is None:
+                return ShiftActionSummary()
+            return ShiftActionSummary(
+                traces=tuple(bucket.traces),
+                total_actions=bucket.total_actions,
+                mutating_actions=bucket.mutating_actions,
+                denied_actions=bucket.denied_actions,
+                omitted_actions=bucket.omitted_actions,
+            )
 
     def clear_shift(self, shift_id: str) -> None:
         with self._lock:
-            self._records.pop(shift_id, None)
+            self._buckets.pop(shift_id, None)
 
 
 def _extract_agent_id(actor_id: str) -> str | None:
@@ -173,23 +210,36 @@ class ActionGateway:
                 )
 
     def get_shift_actions(self, shift_id: str) -> tuple[ShiftActionTrace, ...]:
-        """Return ordered action traces observed during shift_id for ShiftReceipt (ADR-36)."""
+        """Return bounded action traces observed during shift_id."""
         return self._action_recorder.get_shift_actions(shift_id)
+
+    def get_shift_action_summary(self, shift_id: str) -> ShiftActionSummary:
+        """Return permanent shift-wide action counters plus bounded action trace window."""
+        return self._action_recorder.get_shift_summary(shift_id)
 
     def clear_shift(self, shift_id: str) -> None:
         """Reset intra-shift tool-repeat and action-trace tracking on shift settlement."""
         self._repeat_guard.clear_shift(shift_id)
         self._action_recorder.clear_shift(shift_id)
 
-    def _all_descriptors(self) -> list[ActionDescriptor]:
-        items = [spec.descriptor for spec in self._catalog.values()]
+    def _all_candidates(self) -> tuple[list[ActionDescriptor], list[ActionCandidate]]:
+        by_name: dict[str, ActionDescriptor] = {
+            spec.descriptor.name: spec.descriptor for spec in self._catalog.values()
+        }
+        candidates: list[ActionCandidate] = [
+            ActionCandidate(action=spec.descriptor.name) for spec in self._catalog.values()
+        ]
         if self._connectors is not None:
-            items.extend(self._connectors.list_connector_descriptors())
-        return sorted(items, key=lambda d: d.name)
+            for desc, resource, ctx in self._connectors.list_connector_candidates():
+                by_name.setdefault(desc.name, desc)
+                candidates.append(ActionCandidate(action=desc.name, resource=resource, context=ctx))
+        descs = sorted(by_name.values(), key=lambda d: d.name)
+        return descs, candidates
 
     def _authorized_names(self, actor_id: str) -> list[str]:
-        all_names = [d.name for d in self._all_descriptors()]
-        return self._policies.filter_authorized_actions(actor_id, all_names)
+        _, candidates = self._all_candidates()
+        allowed = self._policies.filter_authorized_candidates(actor_id, candidates)
+        return sorted({c.action for c in allowed})
 
     def _fuzzy_unknown_error(self, actor_id: str, action: str) -> NotFoundError:
         if action.startswith("collab."):
@@ -218,10 +268,13 @@ class ActionGateway:
         query: str | None = None,
         namespace: str | None = None,
     ) -> Sequence[ActionDescriptor]:
-        allowed = set(self._authorized_names(actor_id))
+        descs, candidates = self._all_candidates()
+        allowed = {
+            c.action for c in self._policies.filter_authorized_candidates(actor_id, candidates)
+        }
         q = query.strip().lower() if query else None
         out: list[ActionDescriptor] = []
-        for desc in self._all_descriptors():
+        for desc in descs:
             if desc.name not in allowed:
                 continue
             if namespace and desc.namespace != namespace:

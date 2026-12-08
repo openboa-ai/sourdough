@@ -604,7 +604,7 @@ def test_req_ref_13_sdk_frozen_responses_and_status_error_mapping() -> None:
             (409, "precondition_failed", False),
             (422, "validation_error", False),
             (429, "rate_limited", True),
-            (503, "paused", True),
+            (503, "paused", False),
             (500, "outcome_unknown", True),
         ]
         _StatusTestHandler.mode = "error"

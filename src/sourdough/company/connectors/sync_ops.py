@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 from pydantic import BaseModel
 
+from sourdough.company.access import PolicyService
 from sourdough.company.audit import AuditEventInput, AuditService
 from sourdough.company.connectors.catalog import (
     build_patched_connector_record,
@@ -355,6 +356,7 @@ class ConnectorServiceHooks:
     dns_resolver: DnsResolver | None = None
     http_transport: httpx.AsyncBaseTransport | None = None
     pause_guard: PauseGuard | None = None
+    policies: PolicyService | None = None
     presets: Sequence[ConnectorPresetManifest] = ()
 
 

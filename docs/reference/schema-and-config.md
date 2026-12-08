@@ -6,7 +6,7 @@ This page is the single authoritative reference for Sourdough's **19 Core Databa
 
 ## 1. Core Database Tables (19 Tables in `CORE_METADATA`)
 
-Defined via SQLAlchemy 2.0 Core in `src/sourdough/foundation/storage/` and migrated via Alembic (`0001`..`0007`):
+Defined via SQLAlchemy 2.0 Core in `src/sourdough/foundation/storage/` and migrated via Alembic (`0001`..`0008`):
 
 | Bounded Context | Schema Module | Tables (19 Total) |
 |---|---|---|
@@ -34,7 +34,7 @@ Validated strictly with Pydantic v2 (`extra="forbid"`) in `src/sourdough/foundat
 |---|---|---|
 | `instance_id` | `restart_required` | Unique instance scope for sandboxes, secrets, and logs |
 | `company` | `live` | `name`, `admin_ids`, `executive_agent_id`, `max_parallel_agents`, `denied_actions`, `allow_live_connectors`, `max_loop_depth`, `max_review_rounds` |
-| `budgets` | `live` | `enabled`, company and default per-agent daily USD/token limits, and `agent_overrides` |
+| `budgets` | `live` | `enabled`, company and default per-agent daily USD/token limits, and deprecated migration-only `agent_overrides` (runtime overrides persist in `agents.budget_override_json`) |
 | `execution_profiles` | `live` | Named compute/model presets (`adapter`, `provider`, `model`, `reasoning_effort`, `auth_mode`, `secret_ref`, `billing_mode`, context rollover thresholds) |
 | `events` | `restart_required` | Port 5 `EventTransport` backend (`sql`, `nats`) and consumer settings |
 | `sandbox` | `restart_required` | Port 1 `SandboxRuntime` driver (`openshell`, `docker`), default image, `socket_proxy_url`, resource ceilings |

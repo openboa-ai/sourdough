@@ -1,12 +1,16 @@
-"""Port 2 GitHubRepoStore sharing Plane 1 bare cache, native pre-receive gate, and SecretStore."""
+"""Port 2 httpx-backed GitHubRepoStore sharing Plane 1 bare cache, pre-receive gate & secrets."""
 
 from __future__ import annotations
 
 import base64
-import importlib
+import os
 import pathlib
+import subprocess
+import threading
 from collections.abc import Mapping, Sequence
 from typing import Any
+
+import httpx
 
 from sourdough.foundation.config import GitHubRepoConfig
 from sourdough.foundation.contracts.repos import (
@@ -20,12 +24,15 @@ from sourdough.foundation.contracts.repos import (
     UpstreamAuth,
 )
 from sourdough.foundation.contracts.secrets import SecretStore
-from sourdough.foundation.errors import DomainRefused, PreconditionFailedError
+from sourdough.foundation.errors import NotFoundError, PreconditionFailedError
+from sourdough.foundation.scrubbing import scrub_text
 from sourdough.runtime.repos.local_git import LocalGitRepoStore
+
+_DEFAULT_API_BASE_URL = "https://api.github.com"
 
 
 class GitHubRepoStore:
-    """Remote GitHub RepoStore reusing Plane 1 bare mirror + identical pre-receive gate (ADR-22)."""
+    """Remote GitHub RepoStore reusing Plane 1 bare mirror, pre-receive gate & core httpx."""
 
     backend_name = "github"
 
@@ -36,7 +43,8 @@ class GitHubRepoStore:
         config: GitHubRepoConfig,
         secret_store: SecretStore,
         default_branch: str = "main",
-        github_client: Any | None = None,
+        http_client: httpx.Client | None = None,
+        api_base_url: str = _DEFAULT_API_BASE_URL,
     ) -> None:
         self._mirror = LocalGitRepoStore(bare_mirror_path, default_branch=default_branch)
         self._org = config.org
@@ -45,7 +53,9 @@ class GitHubRepoStore:
         self._auth_secret_ref = config.auth_secret_ref
         self._secrets = secret_store
         self._default_branch = default_branch
-        self._injected_client = github_client
+        self._http_client = http_client
+        self._api_base_url = api_base_url.rstrip("/")
+        self._sync_lock = threading.Lock()
 
     @property
     def bare_repo_path(self) -> pathlib.Path:
@@ -54,19 +64,6 @@ class GitHubRepoStore:
     @property
     def repo_write_lock(self) -> Any:
         return self._mirror.repo_write_lock
-
-    def _github(self) -> Any:
-        if self._injected_client is not None:
-            return self._injected_client
-        try:
-            gh_mod = importlib.import_module("githubkit")
-        except ModuleNotFoundError as exc:
-            raise DomainRefused(
-                "GitHub extra is not installed.",
-                hint="Install optional extra: pip install 'sourdough[github]'.",
-            ) from exc
-        token = self._secrets.resolve_secret(self._auth_secret_ref).reveal()
-        return gh_mod.GitHub(token)
 
     def is_available(self) -> tuple[bool, str | None]:
         ok, err = self._mirror.is_available()
@@ -78,13 +75,123 @@ class GitHubRepoStore:
             return False, f"GitHub credential '{self._auth_secret_ref}' is missing in SecretStore."
         return True, None
 
+    def _resolve_token(self) -> str:
+        if not self._auth_secret_ref:
+            raise PreconditionFailedError(
+                "GitHub RepoStore auth_secret_ref is not configured.",
+                hint="Configure repo.github.auth_secret_ref in config.json.",
+            )
+        try:
+            token = self._secrets.resolve_secret(self._auth_secret_ref).reveal().strip()
+        except NotFoundError as exc:
+            raise PreconditionFailedError(
+                f"GitHub RepoStore credential '{self._auth_secret_ref}' is missing in SecretStore.",
+                hint="Store the GitHub token in SecretStore before writing or merging.",
+            ) from exc
+        if not token:
+            raise PreconditionFailedError(
+                f"GitHub RepoStore credential '{self._auth_secret_ref}' is empty."
+            )
+        return token
+
     def resolve_upstream_auth(self) -> UpstreamAuth:
-        token = self._secrets.resolve_secret(self._auth_secret_ref).reveal()
+        token = self._resolve_token()
         encoded = base64.b64encode(f"x-access-token:{token}".encode("ascii")).decode("ascii")
         return UpstreamAuth(
             remote_url=self._remote_url,
             headers={"Authorization": f"Basic {encoded}"},
         )
+
+    def _rev_parse_branch(self, branch: str) -> str | None:
+        if not self.bare_repo_path.is_dir():
+            return None
+        res = subprocess.run(
+            ["git", "rev-parse", "--verify", f"refs/heads/{branch}"],
+            cwd=self.bare_repo_path,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            capture_output=True,
+            check=False,
+            timeout=30.0,
+        )
+        return res.stdout.decode("utf-8").strip() if res.returncode == 0 else None
+
+    def _restore_mirror_ref(self, branch: str, prev_sha: str | None) -> None:
+        cmd = (
+            ["git", "update-ref", f"refs/heads/{branch}", prev_sha]
+            if prev_sha is not None
+            else ["git", "update-ref", "-d", f"refs/heads/{branch}"]
+        )
+        with self._mirror.repo_write_lock:
+            subprocess.run(
+                cmd,
+                cwd=self.bare_repo_path,
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                capture_output=True,
+                check=False,
+                timeout=30.0,
+            )
+
+    def _push_branch_upstream(
+        self,
+        branch: str,
+        auth: UpstreamAuth,
+        *,
+        rollback_sha: str | None = None,
+        rollback_on_fail: bool = True,
+    ) -> None:
+        env: dict[str, str] = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+        if auth.remote_url.startswith(("http://", "https://")) and auth.headers:
+            items = list(auth.headers.items())
+            env["GIT_CONFIG_COUNT"] = str(len(items))
+            for idx, (k, v) in enumerate(items):
+                env[f"GIT_CONFIG_KEY_{idx}"] = "http.extraHeader"
+                env[f"GIT_CONFIG_VALUE_{idx}"] = f"{k}: {v}"
+        res = subprocess.run(
+            ["git", "push", auth.remote_url, f"refs/heads/{branch}:refs/heads/{branch}"],
+            cwd=self.bare_repo_path,
+            env=env,
+            capture_output=True,
+            check=False,
+            timeout=60.0,
+        )
+        if res.returncode != 0:
+            if rollback_on_fail:
+                self._restore_mirror_ref(branch, rollback_sha)
+            detail = scrub_text(res.stderr.decode("utf-8", errors="replace").strip()[:300])
+            raise PreconditionFailedError(
+                f"GitHub RepoStore upstream push failed for branch '{branch}': {detail}",
+                hint="Verify upstream connectivity, branch protection, and GitHub token scopes.",
+            )
+
+    def _create_pull_request(self, request: PublishRequest, *, token: str) -> str:
+        url = f"{self._api_base_url}/repos/{self._org}/{self._repo}/pulls"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        payload = {
+            "title": request.title or f"chore: publish {request.branch}",
+            "body": request.body,
+            "head": request.branch,
+            "base": self._default_branch,
+        }
+        try:
+            if self._http_client is not None:
+                resp = self._http_client.post(url, headers=headers, json=payload)
+            else:
+                with httpx.Client(timeout=30.0) as client:
+                    resp = client.post(url, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as exc:
+            raise PreconditionFailedError(
+                f"Failed to create GitHub PR: {scrub_text(str(exc))}"
+            ) from None
+        pr_url = data.get("html_url") if isinstance(data, dict) else None
+        if not isinstance(pr_url, str) or not pr_url:
+            raise PreconditionFailedError("GitHub PR API response missing 'html_url'.")
+        return pr_url
 
     def ensure_repo(
         self,
@@ -109,12 +216,14 @@ class GitHubRepoStore:
         return self._mirror.get_blob_sha(path, ref=ref)
 
     def write_file(self, request: RepoWriteRequest) -> RepoWriteResult:
-        if self._org and self._repo:
-            raise PreconditionFailedError(
-                "Direct Board file writes are not supported on remote GitHub RepoStore.",
-                hint="Edit repository files via a GitHub PR or use LocalGitRepoStore.",
-            )
-        return self._mirror.write_file(request)
+        auth = self.resolve_upstream_auth()
+        target_branch = (request.branch or self._default_branch).strip() or self._default_branch
+        with self._sync_lock:
+            prev_sha = self._rev_parse_branch(target_branch)
+            result = self._mirror.write_file(request)
+            if result.commit_sha != prev_sha:
+                self._push_branch_upstream(target_branch, auth, rollback_sha=prev_sha)
+            return result
 
     def log(self, *, ref: str = "main", path: str = "", limit: int = 20) -> Sequence[RepoCommit]:
         return self._mirror.log(ref=ref, path=path, limit=limit)
@@ -131,17 +240,29 @@ class GitHubRepoStore:
         actor_email: str,
         reason: str = "",
     ) -> str:
-        return self._mirror.rollback(
-            path_prefix=path_prefix,
-            target_sha=target_sha,
-            actor_name=actor_name,
-            actor_email=actor_email,
-            reason=reason,
-        )
+        auth = self.resolve_upstream_auth()
+        with self._sync_lock:
+            prev_sha = self._rev_parse_branch(self._default_branch)
+            sha = self._mirror.rollback(
+                path_prefix=path_prefix,
+                target_sha=target_sha,
+                actor_name=actor_name,
+                actor_email=actor_email,
+                reason=reason,
+            )
+            self._push_branch_upstream(self._default_branch, auth, rollback_sha=prev_sha)
+            return sha
 
     def publish_change(self, request: PublishRequest) -> PublishResult:
         if request.mode == "merge":
-            return self._mirror.publish_change(request)
+            if request.dry_run:
+                return self._mirror.publish_change(request)
+            auth = self.resolve_upstream_auth()
+            with self._sync_lock:
+                prev_sha = self._rev_parse_branch(self._default_branch)
+                merged = self._mirror.publish_change(request)
+                self._push_branch_upstream(self._default_branch, auth, rollback_sha=prev_sha)
+                return merged
         preview = self._mirror.publish_change(
             PublishRequest(
                 mode="propose",
@@ -155,19 +276,10 @@ class GitHubRepoStore:
         )
         if request.dry_run:
             return preview
-        gh = self._github()
-        try:
-            resp = gh.rest.pulls.create(
-                owner=self._org,
-                repo=self._repo,
-                title=request.title or f"chore: publish {request.branch}",
-                body=request.body,
-                head=request.branch,
-                base=self._default_branch,
-            )
-            pr_url = str(resp.parsed_data.html_url)
-        except Exception as exc:
-            raise PreconditionFailedError(f"Failed to create GitHub PR: {exc}") from None
+        token = self._resolve_token()
+        auth = self.resolve_upstream_auth()
+        self._push_branch_upstream(request.branch, auth, rollback_on_fail=False)
+        pr_url = self._create_pull_request(request, token=token)
         return PublishResult(
             status="proposed",
             branch=request.branch,

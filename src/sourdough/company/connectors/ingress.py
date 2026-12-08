@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
+import json
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -10,7 +11,11 @@ from pydantic import BaseModel
 
 from sourdough.company.connectors.auth import SecretStoreAuthContext
 from sourdough.company.connectors.catalog import resolve_effective_read_only
-from sourdough.company.connectors.http_client import ConnectorCallPolicyConfig
+from sourdough.company.connectors.http_client import (
+    ConnectorCallPolicyConfig,
+    PinnedSsrfHttpClient,
+    parse_call_policy,
+)
 from sourdough.company.connectors.outbox import (
     OutboxCallTarget,
     OutboxDispatchDeps,
@@ -162,6 +167,47 @@ async def dispatch_connector_action(
         in_flight_ids,
     )
     return await invoke_via_outbox(deps=outbox_deps, target=outbox_target, request=request)
+
+
+async def invoke_outbound_connector_action(
+    *,
+    request: ActionCallRequest,
+    resolve_target: Callable[[str], tuple[ConnectorRecord, ConnectorAdapter, BaseModel]],
+    hydrate_actions: Callable[[ConnectorRecord], Sequence[ConnectorActionSpec]],
+    prepare_http_auth: Callable[
+        [ConnectorRecord, ConnectorAdapter, BaseModel],
+        Awaitable[tuple[PinnedSsrfHttpClient, AuthContext | None]],
+    ],
+    outbox_deps: OutboxDispatchDeps,
+    in_flight_ids: set[str],
+) -> Mapping[str, Any]:
+    """Resolve, classify read-only/dry-run, prepare auth, and dispatch connector.<name>.<act>."""
+    _, conn_name, act_name = request.action.split(".", 2)
+    rec, adapter, cfg = resolve_target(conn_name)
+    spec = next((s for s in hydrate_actions(rec) if s.name == act_name), None)
+    read_only = is_read_only_action(
+        spec,
+        connector_name=conn_name,
+        action_name=act_name,
+        requires_explicit_read_only=adapter.capabilities.requires_explicit_read_only_policy,
+        call_policy=parse_call_policy(json.loads(rec.call_policy_json or "{}")),
+    )
+    if request.dry_run:
+        return {
+            "dry_run": True,
+            "connector": conn_name,
+            "action": act_name,
+            "environment": rec.environment,
+        }
+    http, auth = await prepare_http_auth(rec, adapter, cfg)
+    return await dispatch_connector_action(
+        ConnectorHttpTarget(rec=rec, adapter=adapter, cfg=cfg, http=http, auth=auth),
+        act_name=act_name,
+        read_only=read_only,
+        request=request,
+        outbox_deps=outbox_deps,
+        in_flight_ids=in_flight_ids,
+    )
 
 
 async def publish_normalized_inbound_event(

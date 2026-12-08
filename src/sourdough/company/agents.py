@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
-    from sourdough.company.budgets import CompanyBudgetGuard
+    from sourdough.company.budgets import BudgetOverrideRequest, CompanyBudgetGuard
 
 from sourdough.company.access.delegation import verify_non_escalating_delegation
 from sourdough.company.access.matcher import validate_resource_scope
@@ -384,10 +384,12 @@ class AgentService:
         mission: str | None = None,
         role: str | None = None,
         actor_id: str,
+        budget_override: BudgetOverrideRequest | None = None,
     ) -> AgentRecord:
-        """Update execution_profile_ref (same adapter/provider ONLY), mission, and/or role."""
+        """Update same-provider profile/mission/role & optional budget override atomically."""
         cfg = self._config_provider()
         now_ns = self._clock.now_ns()
+        committed_override: tuple[str, dict[str, object]] | None = None
         with self._state.begin_write() as uow:
             existing = uow.agents.get(agent_id)
             if existing is None:
@@ -400,7 +402,7 @@ class AgentService:
                 raise DomainRefused(
                     f"Cannot switch agent '{agent_id}' from "
                     f"{existing.adapter}/{existing.provider} to "
-                    f"{profile.adapter}/{profile.provider} (immutable identity, REQ-AGT-03).",
+                    f"{profile.adapter}/{profile.provider} (immutable identity).",
                     hint="Retire this employee and hire a new employee for a different provider.",
                 )
             next_mission = existing.mission if mission is None else mission
@@ -408,6 +410,13 @@ class AgentService:
             updated = uow.agents.update_profile_and_mission(
                 agent_id, execution_profile_ref=next_ref, mission=next_mission, role=next_role
             )
+            if budget_override is not None:
+                if self._budget_guard is None:
+                    raise DomainRefused("Budget guard is not configured on this Control Plane.")
+                committed_override = self._budget_guard.prepare_override_in_uow(
+                    uow, budget_override, now_ns=now_ns
+                )
+                updated = uow.agents.get(agent_id) or updated
             if self._audit is not None:
                 self._audit.record_in_uow(
                     uow,
@@ -422,7 +431,11 @@ class AgentService:
                     now_ns=now_ns,
                 )
             uow.commit()
-            return updated
+        if committed_override is not None and self._budget_guard is not None:
+            self._budget_guard.after_override_committed(
+                committed_override[0], committed_override[1], actor_id=actor_id, now_ns=now_ns
+            )
+        return updated
 
     def executive_agent_id(self) -> str:
         return resolve_executive_id(self._config_provider())

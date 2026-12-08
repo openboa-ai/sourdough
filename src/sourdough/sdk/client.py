@@ -21,7 +21,7 @@ _HTTP_STATUS_CODE_MAP: dict[int, tuple[str, bool]] = {
     409: ("precondition_failed", False),
     422: ("validation_error", False),
     429: ("rate_limited", True),
-    503: ("paused", True),
+    503: ("paused", False),
 }
 
 

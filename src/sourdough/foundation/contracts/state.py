@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Literal, Protocol
+from typing import Literal, Protocol, TypedDict, Unpack
 
 from sourdough.foundation.contracts.state_models import (
     AgentRecord,
@@ -69,6 +69,9 @@ class AgentStore(Protocol):
         execution_profile_ref: str,
         mission: str,
         role: str | None = None,
+    ) -> AgentRecord: ...
+    def set_budget_override(
+        self, agent_id: str, budget_override_json: str | None
     ) -> AgentRecord: ...
     def retire(self, agent_id: str, *, retired_at_ns: int) -> AgentRecord: ...
 
@@ -275,12 +278,25 @@ class CollabStore(Protocol):
     def get_work_execution_stats(self, work_id: str) -> WorkExecutionStats: ...
 
 
+class OutboxStateOptions(TypedDict, total=False):
+    """Optional fields updated alongside connector_outbox state transitions."""
+
+    external_ref_id: str | None
+    receipt_redacted_json: str | None
+    error_code: str | None
+    next_reconcile_at_ns: int | None
+    increment_attempt: bool
+
+
 class ConnectorStore(Protocol):
     def upsert_connector(self, record: ConnectorRecord) -> None: ...
     def get_connector(self, name: str) -> ConnectorRecord | None: ...
     def get_connector_by_id(self, connector_id: str) -> ConnectorRecord | None: ...
     def list_connectors(self) -> Sequence[ConnectorRecord]: ...
     def delete_connector(self, name: str) -> bool: ...
+    def update_stream_cursor(
+        self, name: str, *, stream_cursor: str | None, updated_at_ns: int
+    ) -> bool: ...
     def prepare_outbox(self, record: ConnectorOutboxRecord) -> ConnectorOutboxRecord: ...
     def get_outbox(self, outbox_id: str) -> ConnectorOutboxRecord | None: ...
     def get_outbox_by_key(self, idempotency_key: str) -> ConnectorOutboxRecord | None: ...
@@ -290,12 +306,13 @@ class ConnectorStore(Protocol):
         *,
         state: OutboxState,
         updated_at_ns: int,
-        external_ref_id: str | None = None,
-        receipt_redacted_json: str | None = None,
-        error_code: str | None = None,
+        **opts: Unpack[OutboxStateOptions],
     ) -> bool: ...
     def list_outbox(
         self, *, states: Sequence[OutboxState] | None = None, limit: int = 50
+    ) -> Sequence[ConnectorOutboxRecord]: ...
+    def list_due_outbox_reconciles(
+        self, now_ns: int, *, limit: int = 20
     ) -> Sequence[ConnectorOutboxRecord]: ...
 
 
@@ -411,6 +428,7 @@ __all__ = [
     "LedgerEntryRecord",
     "LedgerStore",
     "LedgerTransactionRecord",
+    "OutboxStateOptions",
     "PolicyBindingRecord",
     "PolicyRecord",
     "PolicyStatementRecord",

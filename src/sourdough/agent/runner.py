@@ -22,6 +22,7 @@ from sourdough.foundation.contracts.execution import (
     AgentAdapter,
     SessionRecord,
     SessionStore,
+    ShiftActionSummary,
     ShiftActionTrace,
     ShiftExecutionInput,
     ShiftExecutionResult,
@@ -69,9 +70,11 @@ GitPushFn = Callable[[SandboxRuntime, SandboxHandle, RepoMountSpec, str, str, st
 
 @dataclass(frozen=True, slots=True)
 class ShiftRunnerHooks:
-    """Optional DIP telemetry callbacks wired by Tier 2 Composition Root (ADR-36)."""
+    """Optional DIP telemetry callbacks wired by Tier 2 Composition Root."""
 
-    get_shift_actions: Callable[[str], Sequence[ShiftActionTrace]] | None = None
+    get_shift_actions: Callable[[str], Sequence[ShiftActionTrace] | ShiftActionSummary] | None = (
+        None
+    )
     get_shift_usage: Callable[[str], Sequence[UsageRecordInput]] | None = None
     get_shift_pushed_branches: Callable[[str], Sequence[str]] | None = None
     clock: Clock | None = None
@@ -385,15 +388,12 @@ class AgentShiftRunner:
         handle: SandboxHandle,
         ctx: _FinalizeContext,
     ) -> tuple[ShiftExecutionResult, bool]:
-        repo_before = ctx.repo_before
         exec_res = ctx.exec_res
-        sync_conflict = ctx.sync_conflict
-        destroy_sandbox = ctx.destroy_sandbox
         parsed = self._parse_adapter_output(exec_res)
         status, error_code, repo_after, git_status, push = self._classify_outcome(
             shift, handle, ctx, parsed
         )
-        actions = tuple(self._get_actions(shift.shift_id)) if self._get_actions else ()
+        actions = self._get_actions(shift.shift_id) if self._get_actions else ()
         usage = tuple(self._get_usage(shift.shift_id)) if self._get_usage else ()
         pushed_branches = list(
             self._get_pushed_branches(shift.shift_id) if self._get_pushed_branches else ()
@@ -403,8 +403,8 @@ class AgentShiftRunner:
                 pushed_branches.append(shift.repo_mount.branch)
             if push.conflict_branch and push.conflict_branch not in pushed_branches:
                 pushed_branches.append(push.conflict_branch)
-        if sync_conflict and sync_conflict not in pushed_branches:
-            pushed_branches.append(sync_conflict)
+        if ctx.sync_conflict and ctx.sync_conflict not in pushed_branches:
+            pushed_branches.append(ctx.sync_conflict)
 
         receipt = build_shift_receipt(
             shift,
@@ -417,24 +417,20 @@ class AgentShiftRunner:
                 usage=usage,
                 changed_files=push.changed_files if push is not None else (),
                 branches_pushed=pushed_branches,
-                repo_changed=(repo_after != repo_before),
+                repo_changed=(repo_after != ctx.repo_before),
             ),
         )
         cons_divert = (
-            push.conflict_branch
-            if push is not None and push.status == "consolidation_diverted"
-            else None
+            push.conflict_branch if push and push.status == "consolidation_diverted" else None
         )
-        push_conflict = (
-            push.conflict_branch if push is not None and push.status == "conflict" else None
-        )
-        conflict_branch = sync_conflict or push_conflict
+        push_conflict = push.conflict_branch if push and push.status == "conflict" else None
+        conflict_branch = ctx.sync_conflict or push_conflict
         summary = cons_divert or conflict_branch or receipt.outcome_summary or git_status
         result = ShiftExecutionResult(
             shift_id=shift.shift_id,
             status=status,
             sandbox_id=handle.sandbox_id,
-            repo_before_sha=repo_before,
+            repo_before_sha=ctx.repo_before,
             repo_after_sha=repo_after,
             no_op=receipt.no_op,
             error_code=error_code,
@@ -462,7 +458,7 @@ class AgentShiftRunner:
             ),
         )
         should_destroy = (
-            destroy_sandbox
+            ctx.destroy_sandbox
             or exec_res.transport_error
             or exec_res.exit_code < 0
             or status == "timed_out"

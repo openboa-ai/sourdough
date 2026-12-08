@@ -170,6 +170,8 @@ def build_updated_record(
             next_review_at = res.now_ns + res.default_outcome_review_seconds * 1_000_000_000
         if next_outcome_status == "none" and (next_expected or next_review_at is not None):
             next_outcome_status = "pending"
+    elif cur.status != "cancelled" and res.status == "cancelled":
+        next_completed_at = res.now_ns
     return replace(
         cur,
         parent_id=res.parent_id,

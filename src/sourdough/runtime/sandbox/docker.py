@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 import threading
 import time
 from typing import Any
@@ -14,10 +13,9 @@ from sourdough.foundation.contracts.sandbox import (
     SandboxHandle,
     SandboxSpec,
 )
-from sourdough.foundation.errors import ValidationFailedError
 from sourdough.foundation.telemetry import get_logger
 from sourdough.runtime.sandbox.docker_exec import DockerExecHandle, write_container_file
-from sourdough.runtime.sandbox.docker_http import HttpDockerClient
+from sourdough.runtime.sandbox.docker_http import HttpDockerClient, validate_socket_proxy_url
 
 _AGENT_UID = 1000
 _AGENT_GID = 1000
@@ -36,9 +34,7 @@ class DockerSandboxRuntime:
         network_name: str = "sourdough_sandbox_internal",
         client: Any | None = None,
     ) -> None:
-        if not socket_proxy_url:
-            raise ValidationFailedError("DockerSandboxRuntime requires socket_proxy_url.")
-        self._socket_proxy_url = socket_proxy_url
+        self._socket_proxy_url = validate_socket_proxy_url(socket_proxy_url)
         self._network_name = network_name
         self._injected_client = client
         self._idle_lock = threading.Lock()
@@ -83,11 +79,7 @@ class DockerSandboxRuntime:
     def _client(self) -> Any:
         if self._injected_client is not None:
             return self._injected_client
-        try:
-            docker_mod = importlib.import_module("docker")
-        except ModuleNotFoundError:
-            return HttpDockerClient(base_url=self._socket_proxy_url)
-        return docker_mod.DockerClient(base_url=self._socket_proxy_url)
+        return HttpDockerClient(base_url=self._socket_proxy_url)
 
     def capabilities(self) -> SandboxCapabilities:
         return SandboxCapabilities(

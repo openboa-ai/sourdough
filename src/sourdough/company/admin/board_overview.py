@@ -110,7 +110,7 @@ class BoardOverviewReadModel:
             return []
 
     async def get_overview(self) -> BoardOverviewDto:
-        cfg = self._deps.config_mgr.get().config
+        cfg = self._deps.config_mgr.current_config()
         with self._deps.state.begin_read() as ro:
             agents = ro.agents.list()
             work_items = ro.collab.list_work_items(limit=5000)

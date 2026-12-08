@@ -47,6 +47,7 @@ def _row_to_agent(row: RowMapping) -> AgentRecord:
         status=row["status"],
         created_at_ns=int(row["created_at_ns"]),
         retired_at_ns=int(row["retired_at_ns"]) if row["retired_at_ns"] is not None else None,
+        budget_override_json=row.get("budget_override_json"),
     )
 
 
@@ -141,6 +142,7 @@ class SqlAgentStore:
                         status=record.status,
                         created_at_ns=record.created_at_ns,
                         retired_at_ns=record.retired_at_ns,
+                        budget_override_json=record.budget_override_json,
                     )
                 )
         except IntegrityError as exc:
@@ -169,6 +171,16 @@ class SqlAgentStore:
             raise NotFoundError(f"Agent '{agent_id}' not found.")
         updated = self.get(agent_id)
         if updated is None:
+            raise NotFoundError(f"Agent '{agent_id}' not found.")
+        return updated
+
+    def set_budget_override(self, agent_id: str, budget_override_json: str | None) -> AgentRecord:
+        res = self._conn.execute(
+            sa.update(agents_table)
+            .where(agents_table.c.agent_id == agent_id)
+            .values(budget_override_json=budget_override_json)
+        )
+        if res.rowcount == 0 or (updated := self.get(agent_id)) is None:
             raise NotFoundError(f"Agent '{agent_id}' not found.")
         return updated
 

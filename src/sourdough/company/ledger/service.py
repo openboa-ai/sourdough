@@ -24,7 +24,13 @@ from sourdough.foundation.contracts.state_models import (
     LedgerTxStatus,
     UsageRecord,
 )
-from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
+from sourdough.foundation.contracts.types import (
+    Clock,
+    IdGenerator,
+    SystemClock,
+    UuidIdGenerator,
+    normalize_usd_micro,
+)
 from sourdough.foundation.errors import (
     NotFoundError,
     PreconditionFailedError,
@@ -110,6 +116,11 @@ class LedgerService:
         self._config_provider = config_provider
         self._clock: Clock = clock or SystemClock()
         self._ids: IdGenerator = ids or UuidIdGenerator()
+        self._on_usage_recorded: Callable[[str, int, int, int], None] | None = None
+
+    def set_on_usage_recorded(self, callback: Callable[[str, int, int, int], None] | None) -> None:
+        """Attach an optional O(1) observer notified on newly committed usage rows."""
+        self._on_usage_recorded = callback
 
     def create_account(
         self,
@@ -380,6 +391,18 @@ class LedgerService:
                         ],
                     )
             uow.commit()
+        if inserted and self._on_usage_recorded is not None:
+            usd_micro = (
+                normalize_usd_micro(cost_minor, currency, minor_exp)
+                if usage.billing_mode == "api_usage" and cost_minor
+                else 0
+            )
+            self._on_usage_recorded(
+                usage.agent_id,
+                usd_micro,
+                usage.input_tokens + usage.output_tokens,
+                now_ns,
+            )
 
     def post_external_settlement(
         self,

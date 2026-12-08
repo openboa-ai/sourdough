@@ -307,6 +307,8 @@ def build_patched_connector_record(
         webhook_secret_ref=wh_ref,
         cached_actions_json=next_cached_actions,
         preset_id=preset_id,
+        stream_cursor=existing.stream_cursor,
+        stream_cursor_updated_at_ns=existing.stream_cursor_updated_at_ns,
     )
 
 

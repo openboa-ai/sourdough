@@ -24,8 +24,19 @@ class ShiftActionTrace:
 
 
 @dataclass(frozen=True, slots=True)
+class ShiftActionSummary:
+    """Permanent shift-wide action counters alongside the bounded action trace buffer."""
+
+    traces: tuple[ShiftActionTrace, ...] = ()
+    total_actions: int = 0
+    mutating_actions: int = 0
+    denied_actions: int = 0
+    omitted_actions: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class ShiftReceipt:
-    """Boundary-parsed single source of truth for one settled Shift (ADR-36)."""
+    """Boundary-parsed single source of truth for one settled Shift."""
 
     shift_id: str
     agent_id: str
@@ -35,6 +46,9 @@ class ShiftReceipt:
     no_op: bool
     error_code: str | None = None
     mutating_action_count: int = 0
+    total_actions: int = 0
+    denied_actions: int = 0
+    omitted_actions: int = 0
     actions: tuple[ShiftActionTrace, ...] = ()
     llm_requests: int = 0
     input_tokens: int = 0

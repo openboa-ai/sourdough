@@ -71,7 +71,7 @@ class BoardRecoveryOps:
         self._ids: IdGenerator = deps.ids or UuidIdGenerator()
         self._publisher: PublishCoordinator = deps.publish_coordinator or PublishCoordinator(
             state=deps.state,
-            config_provider=lambda: deps.config_mgr.get().config,
+            config_provider=deps.config_mgr.current_config,
             repo=deps.repo,
             work_board=deps.work_board,
             transport=deps.transport,
@@ -144,7 +144,9 @@ class BoardRecoveryOps:
                     )
                 )
             except PreconditionFailedError as exc:
-                owner = item.assignee_id or resolve_executive_id(self._deps.config_mgr.get().config)
+                owner = item.assignee_id or resolve_executive_id(
+                    self._deps.config_mgr.current_config()
+                )
                 raise PreconditionFailedError(
                     f"Merge conflict merging '{branch}' for work '{work_id}'.",
                     hint=f"Send back to {owner} to rebase '{branch}' onto main.",
@@ -337,7 +339,7 @@ class BoardRecoveryOps:
     ) -> ConnectorPatchDto:
         prev = self._deps.connectors.get_connector(name)
         rec = self._deps.connectors.patch_connector(name, payload, actor_id=actor_id)
-        cfg = self._deps.config_mgr.get().config
+        cfg = self._deps.config_mgr.current_config()
         targets = resolve_active_executive_targets(self._deps.state, cfg)
         ev_payload = {
             "name": rec.name,

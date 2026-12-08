@@ -16,6 +16,7 @@ from sourdough.foundation.contracts.state_models import (
     WorkItemRecord,
 )
 from sourdough.foundation.contracts.types import Clock
+from sourdough.foundation.coverage import BoundedList
 from sourdough.foundation.errors import NotFoundError
 from sourdough.foundation.inbox_payload import extract_inbox_work_id
 from sourdough.foundation.scrubbing import scrub_text
@@ -67,12 +68,19 @@ def _summarize_diffstat(diff_text: str) -> str:
             removed += 1
     if cur_file is not None:
         stats.append(f"  - `{cur_file}` (+{added} / -{removed})")
-    return "\n".join(stats[:20])
+    bounded = BoundedList.from_sequence(stats, limit=20)
+    lines = list(bounded.items)
+    if bounded.omitted_count > 0:
+        lines.append(f"  - ... (+{bounded.omitted_count} omitted)")
+    return "\n".join(lines)
 
 
 def _format_entries(entries: Sequence[WorkEntryRecord], *, limit: int) -> list[str]:
+    bounded = BoundedList.from_sequence(entries, limit=limit, take_tail=True)
     out: list[str] = []
-    for e in list(entries)[-limit:]:
+    if bounded.omitted_count > 0:
+        out.append(f"  - ... (+{bounded.omitted_count} omitted)")
+    for e in bounded.items:
         preview = e.body.strip().replace("\n", " ")[:_MAX_ENTRY_CHARS]
         reply_tag = f" -> #{e.reply_to_entry_id}" if e.reply_to_entry_id is not None else ""
         out.append(f"  - `[#{e.entry_id} {e.kind}{reply_tag} · {e.author_id}]` {preview}")
@@ -85,7 +93,8 @@ def _render_branch_diffs(
     if repo is None:
         return []
     lines: list[str] = []
-    for branch in extract_work_branches(links_json)[:2]:
+    bounded = BoundedList.from_sequence(extract_work_branches(links_json), limit=2)
+    for branch in bounded.items:
         try:
             stat = _summarize_diffstat(repo.diff(default_branch, branch))
         except Exception:
@@ -93,20 +102,28 @@ def _render_branch_diffs(
         if stat:
             lines.append(f"- branch `{branch}` diffstat (`{default_branch}..{branch}`):")
             lines.append(stat)
+    if bounded.omitted_count > 0:
+        lines.append(f"- additional branches: (+{bounded.omitted_count} omitted)")
     return lines
 
 
 def _render_relations(ro: UnitOfWork, work_id: str) -> list[str]:
     outgoing, incoming = ro.collab.list_relations(work_id)
     lines: list[str] = []
-    blockers = [r.source_work_id for r in incoming if r.relation_kind == "blocks"]
-    dependents = [r.target_work_id for r in outgoing if r.relation_kind == "blocks"]
-    follows_up = [r.target_work_id for r in outgoing if r.relation_kind == "follows_up"]
-    if blockers:
-        lines.append(f"- blocked_by: `{', '.join(blockers[:8])}`")
-    if dependents:
-        lines.append(f"- blocks: `{', '.join(dependents[:8])}`")
-    for prior_id in follows_up[:3]:
+    blockers = BoundedList.from_sequence(
+        [r.source_work_id for r in incoming if r.relation_kind == "blocks"], limit=8
+    )
+    dependents = BoundedList.from_sequence(
+        [r.target_work_id for r in outgoing if r.relation_kind == "blocks"], limit=8
+    )
+    follows_up = BoundedList.from_sequence(
+        [r.target_work_id for r in outgoing if r.relation_kind == "follows_up"], limit=3
+    )
+    if blockers.items:
+        lines.append(f"- blocked_by: `{', '.join(blockers.items)}`{blockers.omitted_suffix()}")
+    if dependents.items:
+        lines.append(f"- blocks: `{', '.join(dependents.items)}`{dependents.omitted_suffix()}")
+    for prior_id in follows_up.items:
         prior = ro.collab.get_work_item(prior_id)
         if prior is not None and prior.outcome_summary:
             lines.append(
@@ -115,6 +132,8 @@ def _render_relations(ro: UnitOfWork, work_id: str) -> list[str]:
             )
         else:
             lines.append(f"- follows_up: `{prior_id}`")
+    if follows_up.omitted_count > 0:
+        lines.append(f"- follows_up: (+{follows_up.omitted_count} omitted)")
     return lines
 
 
@@ -124,10 +143,14 @@ def _render_children_summary(ro: UnitOfWork, work_id: str) -> list[str]:
         return []
     done = sum(1 for c in children if c.status == "done")
     lines = [f"- children: `{done}/{len(children)}` done"]
-    pending = [c for c in children if c.status not in ("done", "cancelled")]
-    for c in pending[:6]:
+    pending = BoundedList.from_sequence(
+        [c for c in children if c.status not in ("done", "cancelled")], limit=6
+    )
+    for c in pending.items:
         owner = c.assignee_id or "unassigned"
         lines.append(f"  - `[{c.status} v{c.version}]` `{c.work_id}` ({owner}): {c.title[:80]}")
+    if pending.omitted_count > 0:
+        lines.append(f"  - ... (+{pending.omitted_count} omitted)")
     return lines
 
 
@@ -135,14 +158,17 @@ def _render_open_elicitations(ro: UnitOfWork, work_id: str) -> list[str]:
     open_els = ro.collab.list_open_elicitations(work_id=work_id)
     if not open_els:
         return []
+    bounded = BoundedList.from_sequence(open_els, limit=3)
     lines = ["- OPEN ELICITATIONS (reply via work.comment with reply_to_entry_id):"]
-    for el in open_els[:3]:
+    for el in bounded.items:
         meta = json.loads(el.meta_json or "{}")
         tgt = meta.get("target_id", "-") if isinstance(meta, dict) else "-"
         lines.append(
             f"  - `[#{el.entry_id} from {el.author_id} -> {tgt}]` "
             f"{el.body.strip().replace(chr(10), ' ')[:_MAX_ENTRY_CHARS]}"
         )
+    if bounded.omitted_count > 0:
+        lines.append(f"  - ... (+{bounded.omitted_count} omitted)")
     return lines
 
 
@@ -180,13 +206,14 @@ def _render_work_section_db(ro: UnitOfWork, work_id: str) -> tuple[list[str], st
     if item.outcome_summary.strip():
         lines.append(f"- outcome_summary: {item.outcome_summary.strip()[:300]}")
     if links:
-        lines.append(f"- links: `{', '.join(str(x) for x in links[:8])}`")
+        b_links = BoundedList.from_sequence([str(x) for x in links], limit=8)
+        lines.append(f"- links: `{', '.join(b_links.items)}`{b_links.omitted_suffix()}")
     lines.extend(_render_children_summary(ro, work_id))
     lines.extend(_render_relations(ro, work_id))
     if item.description.strip():
         lines.append(f"- description: {item.description.strip()[:_MAX_DESC_CHARS]}")
     lines.extend(_render_open_elicitations(ro, work_id))
-    entries = ro.collab.list_recent_work_entries(work_id, limit=8)
+    entries = ro.collab.list_recent_work_entries(work_id, limit=50)
     if entries:
         lines.append("- recent work entries (latest 8):")
         lines.extend(_format_entries(entries, limit=8))
@@ -194,10 +221,12 @@ def _render_work_section_db(ro: UnitOfWork, work_id: str) -> tuple[list[str], st
 
 
 def _fmt_radar_items(items: Sequence[WorkItemRecord], *, limit: int) -> str:
-    return "; ".join(
+    bounded = BoundedList.from_sequence(items, limit=limit)
+    joined = "; ".join(
         f"`{w.work_id}` [v{w.version} {w.status} p{w.priority}] {w.title[:48]}"
-        for w in items[:limit]
+        for w in bounded.items
     )
+    return f"{joined}{bounded.omitted_suffix()}"
 
 
 def _render_actionable_radar(
@@ -365,11 +394,12 @@ def _render_institutional_pulse(
         ]
     recent_done.sort(key=lambda w: w.updated_at_ns, reverse=True)
     if recent_done:
+        b_done = BoundedList.from_sequence(recent_done, limit=3)
         out_str = "; ".join(
             f"`{w.work_id}` ({w.outcome_status}): {(w.outcome_summary or w.title)[:90]}"
-            for w in recent_done[:3]
+            for w in b_done.items
         )
-        lines.append(f"- recent company outcomes: {out_str}")
+        lines.append(f"- recent company outcomes: {out_str}{b_done.omitted_suffix()}")
     if repo is not None:
         try:
             charter = repo.read_file("CHARTER.md", ref=default_branch).decode(
@@ -390,20 +420,21 @@ def _render_institutional_pulse(
 
 def _collect_work_and_radar(
     state: StateStore, work_ids: Sequence[str], opts: WakeContextOptions
-) -> tuple[list[tuple[list[str], str]], str]:
+) -> tuple[list[tuple[list[str], str]], int, str]:
+    bounded = BoundedList.from_sequence(work_ids, limit=5)
     work_snapshots: list[tuple[list[str], str]] = []
     with state.begin_read() as ro:
-        for wid in work_ids[:5]:
+        for wid in bounded.items:
             snap = _render_work_section_db(ro, wid)
             if snap is not None:
                 work_snapshots.append(snap)
         radar = _render_actionable_radar(
             ro,
             agent_id=opts.agent_id,
-            exclude_ids=set(work_ids[:5]),
+            exclude_ids=set(bounded.items),
             include_org_radar=opts.include_org_radar,
         )
-    return work_snapshots, radar
+    return work_snapshots, bounded.omitted_count, radar
 
 
 def build_wake_context_md(
@@ -421,13 +452,16 @@ def build_wake_context_md(
     if rollover_handoff_md.strip():
         sections.append(rollover_handoff_md.strip())
 
-    work_snapshots, radar = _collect_work_and_radar(state, _extract_batch_work_ids(batch), opts)
-    # Render Git branch diffs strictly outside SQLite begin_read() (REQ-REF-10).
+    work_snapshots, omitted_works, radar = _collect_work_and_radar(
+        state, _extract_batch_work_ids(batch), opts
+    )
     if work_snapshots:
         snapshot_parts: list[str] = ["## Wake Context Snapshot"]
         for lines, links_json in work_snapshots:
             lines.extend(_render_branch_diffs(repo, links_json, default_branch=default_branch))
             snapshot_parts.append("\n".join(lines))
+        if omitted_works > 0:
+            snapshot_parts.append(f"- additional work items: (+{omitted_works} omitted)")
         sections.append("\n\n".join(snapshot_parts))
     if radar:
         sections.append(radar)

@@ -5,12 +5,31 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
+from sourdough.foundation.errors import ValidationFailedError
 from sourdough.runtime.sandbox.docker_exec import demux_docker_stream
 
 DEFAULT_MAX_EXEC_OUTPUT_BYTES = 4 * 1024 * 1024
+
+
+def validate_socket_proxy_url(socket_proxy_url: str) -> str:
+    """Ensure DockerSandboxRuntime talks only over http(s) restricted socket proxy."""
+    cleaned = socket_proxy_url.strip()
+    parsed = urlparse(cleaned)
+    if (
+        not cleaned
+        or parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or "docker.sock" in cleaned.lower()
+    ):
+        raise ValidationFailedError(
+            "DockerSandboxRuntime requires an http(s):// restricted socket_proxy_url "
+            "(direct docker.sock access is prohibited)."
+        )
+    return cleaned
 
 
 def _parse_mem_limit(value: Any) -> int | None:
@@ -268,4 +287,9 @@ class HttpDockerClient:
         return True
 
 
-__all__ = ["DEFAULT_MAX_EXEC_OUTPUT_BYTES", "HttpDockerClient", "demux_docker_stream"]
+__all__ = [
+    "DEFAULT_MAX_EXEC_OUTPUT_BYTES",
+    "HttpDockerClient",
+    "demux_docker_stream",
+    "validate_socket_proxy_url",
+]

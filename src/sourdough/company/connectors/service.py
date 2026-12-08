@@ -19,7 +19,8 @@ from sourdough.company.connectors.catalog import (
 )
 from sourdough.company.connectors.discovery import (
     ConnectorDiscoveryDeps,
-    build_connector_list_payload,
+    build_connector_action_candidates,
+    invoke_connector_list_action,
     invoke_connector_view_action,
 )
 from sourdough.company.connectors.http_client import PinnedSsrfHttpClient
@@ -27,10 +28,9 @@ from sourdough.company.connectors.ingress import (
     ConnectorHttpTarget,
     ConnectorWebhookTarget,
     WebhookIngressDeps,
-    dispatch_connector_action,
     dispatch_webhook_ingress,
     fetch_connector_view,
-    is_read_only_action,
+    invoke_outbound_connector_action,
     publish_normalized_inbound_event,
 )
 from sourdough.company.connectors.oauth_tokens import OAuthTokenManager
@@ -43,6 +43,7 @@ from sourdough.company.connectors.outbox import (
 from sourdough.company.connectors.startup_reconcile import (
     StartupOutboxReconcileReport,
     StartupReconcileDeps,
+    reconcile_due_outbox_batch,
     reconcile_pending_outbox_on_startup,
 )
 from sourdough.company.connectors.stream_runner import (
@@ -107,6 +108,7 @@ class ConnectorService:
         self._presets = tuple(h.presets)
         self._audit = h.audit
         self._pause_guard = h.pause_guard
+        self._policies = h.policies
         self._clock: Clock = h.clock or SystemClock()
         self._ids: IdGenerator = h.ids or UuidIdGenerator()
         self._resolver = h.dns_resolver
@@ -121,9 +123,17 @@ class ConnectorService:
                 resolve_stream_target=self._resolve_stream_target,
                 on_event=self._publish_stream_event,
                 pause_guard=self._pause_guard,
+                persist_cursor=self._persist_stream_cursor,
                 clock=self._clock,
             )
         )
+
+    def _persist_stream_cursor(self, name: str, cursor: str, updated_at_ns: int) -> None:
+        with self._state.begin_write() as uow:
+            uow.connectors.update_stream_cursor(
+                name, stream_cursor=cursor, updated_at_ns=updated_at_ns
+            )
+            uow.commit()
 
     @property
     def secret_store(self) -> SecretStore:
@@ -207,9 +217,7 @@ class ConnectorService:
         http = self._build_http(rec)
         if rec.auth_kind == "oauth2" and rec.secret_ref:
             await self._oauth_tokens.ensure_fresh_token(
-                secret_ref=rec.secret_ref,
-                oauth=self._adapter_oauth_config(adapter, cfg),
-                http=http,
+                secret_ref=rec.secret_ref, oauth=self._adapter_oauth_config(adapter, cfg), http=http
             )
         return http, self._build_auth(rec)
 
@@ -262,14 +270,10 @@ class ConnectorService:
 
     def list_connector_views(self, target: ConnectorRecord | str) -> list[dict[str, str]]:
         if isinstance(target, ConnectorRecord):
-            adapter = self._adapters.get(target.adapter_type)
-            return (
-                describe_adapter_views(adapter, self._parse_config(target, adapter))
-                if adapter is not None
-                else []
-            )
-        adapter = self._adapters.get(target)
-        return describe_adapter_views(adapter) if adapter is not None else []
+            ad = self._adapters.get(target.adapter_type)
+            return describe_adapter_views(ad, self._parse_config(target, ad)) if ad else []
+        ad = self._adapters.get(target)
+        return describe_adapter_views(ad) if ad else []
 
     def list_connectors(self) -> Sequence[ConnectorRecord]:
         with self._state.begin_read() as ro:
@@ -362,6 +366,15 @@ class ConnectorService:
             adapters=self._adapters,
         )
 
+    def list_connector_candidates(
+        self,
+    ) -> Sequence[tuple[ActionDescriptor, str | None, Mapping[str, Any]]]:
+        return build_connector_action_candidates(
+            self.list_connectors(),
+            hydrate_actions=self._hydrate_static_actions,
+            adapters=self._adapters,
+        )
+
     def resolve_connector_action(
         self, action: str, *, args: Mapping[str, Any] | None = None
     ) -> tuple[ActionDescriptor, str, Mapping[str, Any]] | None:
@@ -394,36 +407,18 @@ class ConnectorService:
             deps = ConnectorDiscoveryDeps(
                 self._adapters, self._presets, self._hydrate_static_actions, self._parse_config
             )
-            return build_connector_list_payload(
-                self.list_connectors(), detail=bool(request.args.get("detail", False)), deps=deps
+            return invoke_connector_list_action(
+                request, connectors=self.list_connectors(), policies=self._policies, deps=deps
             )
         if request.action == "connector.view":
             return await invoke_connector_view_action(
                 request, get_connector=self.get_connector, fetch_view=self.fetch_view
             )
-        _, conn_name, act_name = request.action.split(".", 2)
-        rec, adapter, cfg = self._resolve_target(conn_name)
-        spec = next((s for s in self._hydrate_static_actions(rec) if s.name == act_name), None)
-        read_only = is_read_only_action(
-            spec,
-            connector_name=conn_name,
-            action_name=act_name,
-            requires_explicit_read_only=adapter.capabilities.requires_explicit_read_only_policy,
-            call_policy=call_policy_from_record(rec),
-        )
-        if request.dry_run:
-            return {
-                "dry_run": True,
-                "connector": conn_name,
-                "action": act_name,
-                "environment": rec.environment,
-            }
-        http, auth = await self._prepare_http_and_auth(rec, adapter, cfg)
-        return await dispatch_connector_action(
-            ConnectorHttpTarget(rec=rec, adapter=adapter, cfg=cfg, http=http, auth=auth),
-            act_name=act_name,
-            read_only=read_only,
+        return await invoke_outbound_connector_action(
             request=request,
+            resolve_target=self._resolve_target,
+            hydrate_actions=self._hydrate_static_actions,
+            prepare_http_auth=self._prepare_http_and_auth,
             outbox_deps=OutboxDispatchDeps(
                 self._state, self._transport, self._clock, self._ids, self._record_schema_drift
             ),
@@ -452,17 +447,10 @@ class ConnectorService:
         received_at_ns: int,
     ) -> WebhookDispatchResult:
         rec, adapter, cfg = self._resolve_target(connector_name)
+        deps = WebhookIngressDeps(self._secrets, self._transport, self._ids, self._pause_guard)
+        raw = RawWebhookRequest(headers=headers, raw_body=raw_body, received_at_ns=received_at_ns)
         return await dispatch_webhook_ingress(
-            ConnectorWebhookTarget(rec=rec, adapter=adapter, cfg=cfg),
-            deps=WebhookIngressDeps(
-                secrets=self._secrets,
-                transport=self._transport,
-                ids=self._ids,
-                pause_guard=self._pause_guard,
-            ),
-            raw=RawWebhookRequest(
-                headers=headers, raw_body=raw_body, received_at_ns=received_at_ns
-            ),
+            ConnectorWebhookTarget(rec=rec, adapter=adapter, cfg=cfg), deps=deps, raw=raw
         )
 
     async def fetch_view(
@@ -478,14 +466,25 @@ class ConnectorService:
             target, view_id=view_id, params=params, refresh=refresh, view_cache=self._view_cache
         )
 
-    async def reconcile_pending_on_startup(self) -> StartupOutboxReconcileReport:
+    def _reconcile_deps(self) -> StartupReconcileDeps:
         async def _prep(conn_name: str) -> OutboxCallTarget:
             return self._outbox_target(await self._prepare_target(conn_name), "reconcile")
 
-        deps = StartupReconcileDeps(
-            self._state, self._transport, self._clock, self._ids, _prep, self._audit
+        return StartupReconcileDeps(
+            self._state,
+            self._transport,
+            self._clock,
+            self._ids,
+            _prep,
+            self._audit,
+            self._pause_guard,
         )
-        return await reconcile_pending_outbox_on_startup(deps)
+
+    async def reconcile_pending_on_startup(self) -> StartupOutboxReconcileReport:
+        return await reconcile_pending_outbox_on_startup(self._reconcile_deps())
+
+    async def reconcile_due_outbox(self, *, limit: int = 20) -> int:
+        return await reconcile_due_outbox_batch(self._reconcile_deps(), limit=limit)
 
 
 __all__ = [

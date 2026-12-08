@@ -426,7 +426,11 @@ class WorkBoardService:
             )
             uow.commit()
 
-        if saved.status in {"done", "cancelled"} and self._on_work_closed is not None:
+        if (
+            cur.status != saved.status
+            and saved.status in {"done", "cancelled"}
+            and self._on_work_closed is not None
+        ):
             self._on_work_closed(saved.work_id)
         for env in emitted_events:
             await self._transport.publish(env)

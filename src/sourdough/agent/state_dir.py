@@ -54,7 +54,7 @@ def render_layer1_system_md(shift: ShiftExecutionInput) -> bytes:
         "immediately—do NOT busy-poll waiting for other employees or send duplicate `@mention` "
         "reminders. If no action is needed and your workspace is clean, exit cleanly (`NO_OP`).\n"
         f"5. Active Capability Summary: {actions_csv}\n\n"
-        "## Core Action Cheat-Sheet (ADR-49)\n"
+        "## Core Action Cheat-Sheet\n"
         "- `work.list`: `{status?, assignee_id?, parent_id?, kind?, limit?}`\n"
         "- `work.get`: `{work_id}`\n"
         "- `work.create`: `{title, kind?, parent_id?, description?, assignee_id?, reviewer_id?, "
@@ -175,7 +175,7 @@ def render_shift_prompt(shift: ShiftExecutionInput, *, warm_sandbox: bool = Fals
     parts = [header]
     if shift.is_consolidation:
         parts.append(
-            "## 3-Stage Dreaming & Technical Skill Growth Protocol (ADR-19 / ADR-43 / ADR-48)\n"
+            "## 3-Stage Dreaming & Technical Skill Growth Protocol\n"
             "Inspect `/tmp/consolidation_input/recent_shifts.jsonl` and (when present) "
             "`/tmp/consolidation_input/recent_outcomes.jsonl` and "
             "`/tmp/consolidation_input/recent_feedback.jsonl` (review critiques, escalations, "
@@ -222,6 +222,6 @@ def render_shift_prompt(shift: ShiftExecutionInput, *, warm_sandbox: bool = Fals
     encoded = "".join(parts).encode("utf-8")
     if len(encoded) <= MAX_SHIFT_PROMPT_BYTES:
         return encoded
-    marker = b'\n\n{"truncated": true, "note": "Shift prompt capped at 32 KiB (REQ-CEXT-08)."}\n'
+    marker = b'\n\n{"truncated": true, "note": "Shift prompt capped at 32 KiB."}\n'
     keep = MAX_SHIFT_PROMPT_BYTES - len(marker)
     return encoded[:keep].decode("utf-8", errors="ignore").encode("utf-8") + marker
