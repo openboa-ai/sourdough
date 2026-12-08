@@ -30,6 +30,7 @@ class VerificationGateContext:
     changed_files: Sequence[str]
     now_ns: int
     branch_verifier: BranchVerifier | None
+    head_sha: str | None = None
 
 
 def _has_authoritative_verification(
@@ -109,12 +110,14 @@ async def enforce_plane1_verification_gate(ctx: VerificationGateContext) -> str 
     manifest = parse_checks_manifest(raw_checks)
     if not manifest.require_verification_for_merge:
         return None
-    commits = ctx.repo.log(ref=ctx.branch, limit=1)
-    if not commits or not commits[0].sha:
-        raise PreconditionFailedError(
-            f"Cannot verify branch '{ctx.branch}': failed to resolve branch head commit SHA."
-        )
-    head_sha = commits[0].sha
+    head_sha = (ctx.head_sha or "").strip()
+    if not head_sha:
+        commits = ctx.repo.log(ref=ctx.branch, limit=1)
+        if not commits or not commits[0].sha:
+            raise PreconditionFailedError(
+                f"Cannot verify branch '{ctx.branch}': failed to resolve branch head commit SHA."
+            )
+        head_sha = commits[0].sha
     if _has_authoritative_verification(ctx.state, work_id=ctx.work_id, commit_sha=head_sha):
         return head_sha
     if ctx.branch_verifier is None:

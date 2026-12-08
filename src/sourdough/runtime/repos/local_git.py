@@ -250,6 +250,7 @@ class LocalGitRepoStore:
                 status="dry_run" if request.dry_run else "proposed",
                 branch=request.branch,
                 base_branch=self.default_branch,
+                commit_sha=head_sha,
                 changed_files=changed_files,
             )
 

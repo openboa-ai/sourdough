@@ -9,6 +9,11 @@ import {
   humanActorName,
 } from "../../state/format";
 
+function formatMillionsDraft(raw: number): string {
+  if (!Number.isFinite(raw) || raw <= 0) return "0";
+  return String(Number((raw / 1_000_000).toFixed(6)));
+}
+
 export function BudgetGuardrailsCard({
   budgetStatus,
 }: {
@@ -24,10 +29,10 @@ export function BudgetGuardrailsCard({
 
   useEffect(() => {
     if (!budgetStatus || editing) return;
-    setCompanyUsd(String(Math.round(budgetStatus.company.usd_limit_minor / 1_000_000)));
-    setCompanyTokensM(String(Math.round(budgetStatus.company.tokens_limit / 1_000_000)));
-    setAgentUsd(String(Math.round(budgetStatus.defaults.agent_daily_usd_minor / 1_000_000)));
-    setAgentTokensM(String(Math.round(budgetStatus.defaults.agent_daily_tokens / 1_000_000)));
+    setCompanyUsd(formatMillionsDraft(budgetStatus.company.usd_limit_minor));
+    setCompanyTokensM(formatMillionsDraft(budgetStatus.company.tokens_limit));
+    setAgentUsd(formatMillionsDraft(budgetStatus.defaults.agent_daily_usd_minor));
+    setAgentTokensM(formatMillionsDraft(budgetStatus.defaults.agent_daily_tokens));
   }, [budgetStatus, editing]);
 
   if (!budgetStatus) return null;

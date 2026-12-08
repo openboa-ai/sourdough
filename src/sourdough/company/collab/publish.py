@@ -285,6 +285,7 @@ class PublishCoordinator:
                         changed_files=preview.changed_files,
                         now_ns=self._clock.now_ns(),
                         branch_verifier=self._branch_verifier,
+                        head_sha=preview.commit_sha,
                     )
                 )
 
