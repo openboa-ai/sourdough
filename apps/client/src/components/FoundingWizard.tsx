@@ -207,8 +207,10 @@ export function FoundingWizard() {
     string,
     { model?: string }
   >;
-  const ceoModel = profiles.ceo?.model ?? "gpt-6.2-sol";
+  const hasCeoProfile = Boolean(profiles.ceo);
+  const ceoProfileRef = hasCeoProfile ? "ceo" : "default";
   const defaultModel = profiles.default?.model ?? "gpt-6.1-terra";
+  const ceoModel = (hasCeoProfile ? profiles.ceo?.model : profiles.default?.model) ?? "gpt-6.2-sol";
   const [charter, setCharter] = useState(DEFAULT_CHARTER);
   const [startKickoff, setStartKickoff] = useState(true);
   const [kickoffMessage, setKickoffMessage] = useState(
@@ -222,9 +224,15 @@ export function FoundingWizard() {
     if (!client) return;
     setSubmitting(true);
     setError(null);
+    const resolvedTeam = {
+      ...FOUNDING_TEAM_SPEC,
+      agents: FOUNDING_TEAM_SPEC.agents.map((agent) =>
+        agent.agent_id === "ceo" ? { ...agent, execution_profile_ref: ceoProfileRef } : agent,
+      ),
+    };
     try {
       await client.bootstrap({
-        team: FOUNDING_TEAM_SPEC,
+        team: resolvedTeam,
         repo_files_b64: {
           "CHARTER.md": encodeUtf8Base64(charter),
           "AGENTS.md": encodeUtf8Base64(DEFAULT_SHARED_AGENTS_MD),

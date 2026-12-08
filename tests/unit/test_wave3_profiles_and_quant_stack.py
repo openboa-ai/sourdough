@@ -23,7 +23,7 @@ from tests.fakes.sandbox import FakeSandboxRuntime
 from sourdough.company import BootstrapDeps, BootstrapRequest, load_template_bundle, run_bootstrap
 from sourdough.foundation.config import ExecutionProfileConfig, RuntimeConfig
 from sourdough.foundation.contracts.repos import PublishRequest
-from sourdough.foundation.errors import PolicyDeniedError
+from sourdough.foundation.errors import NotFoundError, PolicyDeniedError
 from sourdough.runtime.events import SqlEventTransport
 from sourdough.server import ControlPlaneRuntime, build_control_plane
 
@@ -359,6 +359,29 @@ def _build_file_secret_control_plane(
     return rt, uv_srv, uv_thread
 
 
+def _seed_test_env_connector(mod: Any, admin_url: str, arena_url: str) -> Any:
+    """Pre-register nautilus_trader in 'test' env to verify bootstrap normalizes to 'sandbox'."""
+    api = mod.AdminHttpClient(admin_url)
+    presets = api.require("GET", "/v1/admin/connectors/catalog").get("presets", ())
+    preset = next(p for p in presets if p.get("preset_id") == "nautilus_trader")
+    api.require(
+        "POST",
+        "/v1/admin/connectors",
+        {
+            "name": "nautilus_trader",
+            "preset_id": "nautilus_trader",
+            "adapter_type": preset["adapter_type"],
+            "environment": "test",
+            "auth_kind": "none",
+            "inbound_mode": "webhook",
+            "config": {**preset["default_config"], "base_url": arena_url},
+            "call_policy": {**preset["default_call_policy"], "allowed_hosts": ["127.0.0.1"]},
+        },
+        ok_codes=(200, 201),
+    )
+    return api
+
+
 def test_bootstrap_quant_stack_script_idempotent_and_enforces_least_privilege_grants(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -374,10 +397,28 @@ def test_bootstrap_quant_stack_script_idempotent_and_enforces_least_privilege_gr
         sys.modules["bootstrap_quant_stack"] = mod
         mod_spec.loader.exec_module(mod)
 
+        admin_url = f"http://127.0.0.1:{admin_port}"
         arena_url = f"http://127.0.0.1:{arena_port}"
         wh_secret = "whsec_" + base64.b64encode(b"wave3-unit-test-webhook").decode("ascii")
+
+        # Missing shared webhook secret MUST fail closed.
+        with pytest.raises(ValueError, match="Missing shared webhook secret"):
+            mod.bootstrap_quant_stack(
+                mod.BootstrapStackConfig(
+                    admin_url=admin_url,
+                    doughnut_internal_url=arena_url,
+                    doughnut_health_url=f"{arena_url}/healthz",
+                    template_dir=QUANT_TEMPLATE,
+                    webhook_secret="",
+                )
+            )
+        with pytest.raises(SystemExit) as exc_cli:
+            mod.main(["--admin-url", admin_url, "--webhook-secret", ""])
+        assert exc_cli.value.code == 2
+
+        pre_api = _seed_test_env_connector(mod, admin_url, arena_url)
         boot_cfg = mod.BootstrapStackConfig(
-            admin_url=f"http://127.0.0.1:{admin_port}",
+            admin_url=admin_url,
             doughnut_internal_url=arena_url,
             doughnut_health_url=f"{arena_url}/healthz",
             template_dir=QUANT_TEMPLATE,
@@ -389,20 +430,87 @@ def test_bootstrap_quant_stack_script_idempotent_and_enforces_least_privilege_gr
             webhook_secret=wh_secret,
         )
         res1 = mod.bootstrap_quant_stack(boot_cfg)
-        assert res1["ok"] is True
-        assert res1["connector_health"]["ok"] is True
+        assert res1["ok"] is True and res1["connector_health"]["ok"] is True
         assert res1["profiles"]["ceo"] == "gpt-6.2-sol"
         assert res1["profiles"]["default"] == "gpt-6.1-terra"
+        conns = pre_api.require("GET", "/v1/admin/connectors").get("connectors", ())
+        assert next(c for c in conns if c["name"] == "nautilus_trader")["environment"] == "sandbox"
 
         res2 = mod.bootstrap_quant_stack(boot_cfg)
-        assert res2["ok"] is True
-        assert res2["bootstrap"]["agents_created"] == 0
+        assert res2["ok"] is True and res2["bootstrap"]["agents_created"] == 0
         _assert_role_connector_grants(rt)
     finally:
         uv_srv.should_exit = True
         uv_thread.join(timeout=5.0)
         arena_srv.shutdown()
         arena_srv.server_close()
+        rt.state.close()
+        if isinstance(rt.events, SqlEventTransport):
+            rt.events.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_default_only_config_bootstraps_founding_ceo_and_rejects_unknown_profiles(
+    tmp_path: pathlib.Path,
+) -> None:
+    """REQ-W3-01: Legacy default-only configs fall back 'ceo' -> 'default'; others fail closed."""
+    data_dir = tmp_path / "legacy-inst"
+    data_dir.mkdir()
+    # Persist a pre-Wave-3 config.json defining ONLY execution_profiles.default.
+    (data_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "execution_profiles": {
+                    "default": {
+                        "adapter": "acp",
+                        "provider": "openai_codex",
+                        "model": "gpt-6.1-terra",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    rt = build_control_plane(data_dir, sandbox_override=FakeSandboxRuntime(tmp_path / "sbx"))
+    try:
+        assert set(rt.config_manager.get().config.execution_profiles.keys()) == {"default"}
+        deps = BootstrapDeps(
+            state=rt.state,
+            repo=rt.repo,
+            policies=rt.policies,
+            agents=rt.agents,
+            work_board=rt.work_board,
+            timers=rt.timer_scheduler,
+            audit=rt.audit,
+        )
+        spec, files = load_template_bundle(FOUNDING_TEMPLATE)
+        res = await run_bootstrap(
+            deps, BootstrapRequest(template_spec=spec, repo_files=files, actor_id="board:owner")
+        )
+        assert res["agents_created"] == 2
+        assert rt.agents.get("ceo").execution_profile_ref == "default"
+        assert rt.agents.get("finance").execution_profile_ref == "default"
+
+        # Unknown custom profile reference MUST still fail closed!
+        bad_spec = {
+            **spec,
+            "agents": [
+                {
+                    "agent_id": "bad-agent",
+                    "role": "Analyst",
+                    "execution_profile_ref": "nonexistent-profile",
+                    "mission": "Should fail closed.",
+                    "grant_policies": [],
+                    "boundary_policies": [],
+                }
+            ],
+        }
+        with pytest.raises(NotFoundError, match="nonexistent-profile"):
+            await run_bootstrap(
+                deps,
+                BootstrapRequest(template_spec=bad_spec, repo_files={}, actor_id="board:owner"),
+            )
+    finally:
         rt.state.close()
         if isinstance(rt.events, SqlEventTransport):
             rt.events.close()

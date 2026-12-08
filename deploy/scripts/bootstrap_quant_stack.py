@@ -15,7 +15,6 @@ import base64
 import json
 import os
 import pathlib
-import secrets
 import sys
 import time
 import urllib.error
@@ -227,6 +226,7 @@ def register_nautilus_connector(
             "PATCH",
             f"/v1/admin/connectors/{connector_name}",
             {
+                "environment": "sandbox",
                 "config": cfg,
                 "call_policy": call_policy,
                 "inbound_mode": "webhook",
@@ -324,6 +324,12 @@ class BootstrapStackConfig:
 
 
 def bootstrap_quant_stack(cfg: BootstrapStackConfig) -> dict[str, Any]:
+    wh_secret = (cfg.webhook_secret or "").strip()
+    if not wh_secret:
+        raise ValueError(
+            "Missing shared webhook secret: pass --webhook-secret or set DOUGHNUT_WEBHOOK_SECRET "
+            "to match the DOUGHNUT_WEBHOOK_SECRET configured on nautilus-arena."
+        )
     api = AdminHttpClient(cfg.admin_url, admin_token=cfg.admin_token)
     if not cfg.skip_health_wait:
         wait_for_health(f"{cfg.admin_url.rstrip('/')}/healthz", label="sourdough-server")
@@ -353,7 +359,7 @@ def bootstrap_quant_stack(cfg: BootstrapStackConfig) -> dict[str, Any]:
     health_res = register_nautilus_connector(
         api,
         doughnut_internal_url=cfg.doughnut_internal_url,
-        webhook_secret=cfg.webhook_secret,
+        webhook_secret=wh_secret,
     )
     grants = grant_role_scoped_access(api)
     return {
@@ -389,9 +395,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-health-wait", action="store_true")
     args = parser.parse_args(argv)
 
-    wh_secret = args.webhook_secret.strip() or (
-        "whsec_" + base64.b64encode(secrets.token_bytes(24)).decode("ascii")
-    )
+    wh_secret = args.webhook_secret.strip()
+    if not wh_secret:
+        parser.error(
+            "--webhook-secret (or DOUGHNUT_WEBHOOK_SECRET) is required and must match the "
+            "DOUGHNUT_WEBHOOK_SECRET configured on the running nautilus-arena container."
+        )
     result = bootstrap_quant_stack(
         BootstrapStackConfig(
             admin_url=args.admin_url,

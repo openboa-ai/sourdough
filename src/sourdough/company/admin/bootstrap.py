@@ -140,6 +140,17 @@ def _seed_policies(deps: BootstrapDeps, spec: Mapping[str, Any], actor_id: str) 
     return by_name
 
 
+def _resolve_bootstrap_profile_ref(requested_ref: str, configured_profiles: frozenset[str]) -> str:
+    """Fall back legacy pre-Wave-3 configs (only 'default' configured) from 'ceo' to 'default'."""
+    if (
+        requested_ref == "ceo"
+        and requested_ref not in configured_profiles
+        and "default" in configured_profiles
+    ):
+        return "default"
+    return requested_ref
+
+
 def _seed_agents_and_schedules(
     deps: BootstrapDeps,
     spec: Mapping[str, Any],
@@ -148,6 +159,7 @@ def _seed_agents_and_schedules(
 ) -> tuple[int, list[str]]:
     created = 0
     agent_ids: list[str] = []
+    configured_profiles = deps.agents.configured_profile_names()
     for raw in spec.get("agents", ()):
         aid = str(raw["agent_id"])
         agent_ids.append(aid)
@@ -159,6 +171,10 @@ def _seed_agents_and_schedules(
                 policy_ids[p] for p in raw.get("boundary_policies", ()) if p in policy_ids
             )
             raw_av = raw.get("avatar") if isinstance(raw.get("avatar"), Mapping) else None
+            profile_ref = _resolve_bootstrap_profile_ref(
+                str(raw.get("execution_profile_ref", "default")),
+                configured_profiles,
+            )
             deps.agents.hire(
                 HireAgentInput(
                     agent_id=aid,
@@ -167,7 +183,7 @@ def _seed_agents_and_schedules(
                     avatar_type=str(raw_av["type"]) if raw_av and raw_av.get("type") else None,
                     avatar_color=str(raw_av["color"]) if raw_av and raw_av.get("color") else None,
                     mission=str(raw.get("mission", "")),
-                    execution_profile_ref=str(raw.get("execution_profile_ref", "default")),
+                    execution_profile_ref=profile_ref,
                     actor_id=actor_id,
                     grant_policy_ids=grants,
                     boundary_policy_ids=bounds,

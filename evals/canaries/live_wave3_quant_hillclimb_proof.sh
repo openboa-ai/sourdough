@@ -146,6 +146,8 @@ print("  Created mandate:", out["data"]["work_id"])
 PY
 
 echo "[6/7] Waiting for unattended multi-agent execution (CEO -> quant-researcher -> Doughnut webhook -> deploy -> risk-reviewer merge)..."
+READY_REACHED=0
+STATE=""
 for tick in $(seq 1 150); do
   STATE=$(python3 - "${ADMIN_PORT}" "${DOUGHNUT_PORT}" <<'PY'
 import json, sys, urllib.request
@@ -170,10 +172,16 @@ PY
 )
   echo "  [${tick}] ${STATE}"
   if [[ "${STATE}" == READY:* ]]; then
+    READY_REACHED=1
     break
   fi
   sleep 4
 done
+
+if [[ "${READY_REACHED}" != "1" ]]; then
+  echo "ERROR: Readiness deadline expired before READY state (last: ${STATE})" >&2
+  exit 1
+fi
 
 echo "[7/7] Running independent DB, Git, Doughnut Arena, View API & Token Usage audit..."
 python3 - "${ADMIN_PORT}" "${DOUGHNUT_PORT}" "${CEO_MODEL}" "${DEFAULT_MODEL}" <<'PY'
@@ -206,12 +214,21 @@ notes = get(f"http://127.0.0.1:{ap}/v1/admin/repos/file?path=company/widgets/hil
 
 # Verify all 5 read-through connector views via Plane 1 :8080 proxy!
 views_ok = {}
+arena_items = []
 for vid in ("arena_kpis", "equity_curves", "strategy_leaderboard", "live_positions_fills", "hillclimb_lineage"):
     vdata = get(f"http://127.0.0.1:{ap}/v1/connectors/nautilus_trader/views/{vid}?refresh=true")
     views_ok[vid] = vdata.get("layout")
+    if vid == "arena_kpis":
+        arena_items = vdata.get("data", {}).get("items", [])
+
+metrics = {m["label"]: m["value"] for m in arena_items}
+active_strats = int(str(metrics.get("Active Paper Strategies", "0")).split()[0])
+ok_agents = sorted({s["agent_id"] for s in shifts if s.get("status") == "succeeded"})
+failed_shifts = [(s["agent_id"], s.get("error_code")) for s in shifts if s.get("status") == "failed"]
 
 print("VIEWS_LAYOUTS:", json.dumps(views_ok))
-print("SHIFTS_TOTAL:", len(shifts), "SUCCEEDED:", sum(1 for s in shifts if s.get("status") == "succeeded"))
+print("SHIFTS_TOTAL:", len(shifts), "SUCCEEDED:", sum(1 for s in shifts if s.get("status") == "succeeded"), "FAILED:", failed_shifts)
+print("ACTIVE_PAPER_STRATEGIES:", active_strats)
 print("OUTBOX_COUNT:", len(outbox), [f"{e.get('actor_id')}:{e.get('action_name')}:{e.get('state')}" for e in outbox])
 print("LEDGER_TX_COUNT:", len(ledger))
 
@@ -231,6 +248,9 @@ for (aid, model, bm), stats in sorted(by_agent_model.items()):
 ceo_models = {m for (aid, m, _) in by_agent_model if aid == "ceo"}
 qr_models = {m for (aid, m, _) in by_agent_model if aid == "quant-researcher"}
 rr_models = {m for (aid, m, _) in by_agent_model if aid == "risk-reviewer"}
+assert failed_shifts == [], f"Unexpected failed shifts: {failed_shifts}"
+assert {"ceo", "quant-researcher", "risk-reviewer"} <= set(ok_agents), f"Missing succeeded agent shifts: {ok_agents}"
+assert active_strats >= 1, f"Expected >= 1 active paper strategy in Doughnut arena, observed {active_strats}"
 assert ceo_model in ceo_models, f"Expected CEO on {ceo_model}, observed {ceo_models}"
 assert default_model in qr_models, f"Expected quant-researcher on {default_model}, observed {qr_models}"
 assert default_model in rr_models, f"Expected risk-reviewer on {default_model}, observed {rr_models}"
