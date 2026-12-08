@@ -639,6 +639,31 @@ describe("Six-Workspace Company Factory IA, Legacy Redirects & React Query SSE",
     expect(readyReport.level).toBe("L5");
     expect(readyReport.failingChecks).toHaveLength(0);
 
+    // Unused root-level protected_paths.json alone MUST NOT satisfy the verification contract check.
+    const rootOnlyReport = computeCompanyReadiness({
+      ...minimalData,
+      repoFiles: [
+        { path: "CHARTER.md", kind: "file", size_bytes: 10 },
+        { path: "agents/ceo/AGENTS.md", kind: "file", size_bytes: 10 },
+        { path: "protected_paths.json", kind: "file", size_bytes: 10 },
+      ],
+    });
+    expect(rootOnlyReport.failingChecks.map((c) => c.id)).toContain("contracts.checks");
+
+    // Overview unresolved totals fail readiness even when recent-100 outbox/inbox arrays are empty.
+    const overviewBlockedReport = computeCompanyReadiness({
+      ...minimalData,
+      overview: {
+        ...minimalData.overview!,
+        outcome_unknown_count: 2,
+        dead_letter_count: 1,
+      },
+    });
+    expect(overviewBlockedReport.level).not.toBe("L5");
+    expect(overviewBlockedReport.failingChecks.map((c) => c.id)).toEqual(
+      expect.arrayContaining(["connectors.views", "hygiene.clean"]),
+    );
+
     const { fetchMock, state } = createControlPlaneFetchMock({ includeConflictBranch: true });
     vi.stubGlobal("fetch", fetchMock);
 

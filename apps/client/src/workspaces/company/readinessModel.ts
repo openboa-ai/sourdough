@@ -67,6 +67,12 @@ export function computeCompanyReadiness(data: CompanyDataState): CompanyReadines
   const conflictBranches = data.repoBranches.filter(
     (b) => b.kind === "conflict" || b.kind === "consolidation",
   );
+  const deadLetterCount = Math.max(deadLetters.length, data.overview?.dead_letter_count ?? 0);
+  const unknownOutboxCount = Math.max(
+    unknownOutbox.length,
+    data.overview?.outcome_unknown_count ?? 0,
+  );
+  const conflictBranchCount = conflictBranches.length;
   const failedWidgetCount = data.repoWidgets.filter((w) => Boolean(w.parseError)).length;
   const missingConnectorSecrets = data.connectors.filter(
     (c) => c.auth_kind !== "none" && c.secret_present === false,
@@ -78,9 +84,7 @@ export function computeCompanyReadiness(data: CompanyDataState): CompanyReadines
 
   const hasCharter = filePaths.has("CHARTER.md");
   const hasChecksContract =
-    filePaths.has(".sourdough/checks.json") ||
-    filePaths.has(".sourdough/protected_paths.json") ||
-    filePaths.has("protected_paths.json");
+    filePaths.has(".sourdough/checks.json") || filePaths.has(".sourdough/protected_paths.json");
   const hasCompanyNamed = Boolean(
     data.overview?.company_name && data.overview.company_name.trim().length > 0,
   );
@@ -248,12 +252,12 @@ export function computeCompanyReadiness(data: CompanyDataState): CompanyReadines
         {
           id: "connectors.views",
           title: "Company App View manifests parse cleanly",
-          passed: failedWidgetCount === 0 && unknownOutbox.length === 0,
-          severity: unknownOutbox.length > 0 ? "danger" : "warning",
+          passed: failedWidgetCount === 0 && unknownOutboxCount === 0,
+          severity: unknownOutboxCount > 0 ? "danger" : "warning",
           detail:
-            failedWidgetCount === 0 && unknownOutbox.length === 0
+            failedWidgetCount === 0 && unknownOutboxCount === 0
               ? `${data.repoWidgets.length} Company App View(s) healthy, 0 unconfirmed outbox holds.`
-              : `${failedWidgetCount} manifest parse error(s), ${unknownOutbox.length} unconfirmed outbox hold(s).`,
+              : `${failedWidgetCount} manifest parse error(s), ${unknownOutboxCount} unconfirmed outbox hold(s).`,
           targetPath: "company/widgets/",
           remediationPrompt:
             "Repair malformed manifests under company/widgets/ and document reconciliation steps for any outcome_unknown outbox holds.",
@@ -287,18 +291,18 @@ export function computeCompanyReadiness(data: CompanyDataState): CompanyReadines
           id: "hygiene.clean",
           title: "No unresolved dead-letters, branch conflicts, or danger alerts",
           passed:
-            deadLetters.length === 0 &&
-            conflictBranches.length === 0 &&
+            deadLetterCount === 0 &&
+            conflictBranchCount === 0 &&
             !hasDangerAlerts &&
             !isGloballyPaused,
           severity: "danger",
           detail:
-            deadLetters.length === 0 &&
-            conflictBranches.length === 0 &&
+            deadLetterCount === 0 &&
+            conflictBranchCount === 0 &&
             !hasDangerAlerts &&
             !isGloballyPaused
               ? "Operations clear: 0 dead-letters, 0 conflicts, 0 critical alerts."
-              : `${deadLetters.length} dead-letter(s), ${conflictBranches.length} conflict branch(es), ${activeAlerts.length} alert(s)${isGloballyPaused ? ", company paused" : ""}.`,
+              : `${deadLetterCount} dead-letter(s), ${conflictBranchCount} conflict branch(es), ${activeAlerts.length} alert(s)${isGloballyPaused ? ", company paused" : ""}.`,
           remediationPrompt:
             "Triage and resolve outstanding dead-letter wake items, conflict branches, and operational alerts to restore clean steady-state operations.",
         },
