@@ -139,9 +139,14 @@ def _parse_repo_file_source(
     except ValidationFailedError as exc:
         return None, exc.message
     raw_fmt = raw.get("format")
-    if raw_fmt is not None and raw_fmt not in {"json", "markdown"}:
-        return None, f"unsupported repo_file format '{raw_fmt}'; expected 'json' or 'markdown'"
-    fmt: Literal["json", "markdown"] | None = raw_fmt if raw_fmt in {"json", "markdown"} else None
+    fmt: Literal["json", "markdown"] | None = None
+    if raw_fmt is not None:
+        if raw_fmt == "json":
+            fmt = "json"
+        elif raw_fmt == "markdown":
+            fmt = "markdown"
+        else:
+            return None, f"unsupported repo_file format '{raw_fmt}'; expected 'json' or 'markdown'"
     return ParsedWidgetSource(kind="repo_file", path=clean_path, format=fmt), None
 
 

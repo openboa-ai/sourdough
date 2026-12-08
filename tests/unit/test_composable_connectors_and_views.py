@@ -887,6 +887,27 @@ async def test_plane1_app_view_registry_default_branch_iam_metrics_and_admin_end
                 v for v in client.get("/v1/admin/views").json()["views"] if v["id"] == "trav"
             )
             assert trav["parse_error"] is not None and trav["blocks"] == []
+            for bad_fmt in ({"nested": 1}, ["json"]):
+                bad_summary, bad_blocks = parse_company_widget_manifest(
+                    "company/widgets/bad_fmt.json",
+                    json.dumps(
+                        {
+                            "id": "bad-fmt",
+                            "blocks": [
+                                {
+                                    "id": "b1",
+                                    "layout": "json",
+                                    "source": {
+                                        "kind": "repo_file",
+                                        "path": "company/brief.md",
+                                        "format": bad_fmt,
+                                    },
+                                }
+                            ],
+                        }
+                    ).encode("utf-8"),
+                )
+                assert bad_summary.parse_error is not None and bad_blocks == ()
     finally:
         await connectors.aclose()
         state.close()
