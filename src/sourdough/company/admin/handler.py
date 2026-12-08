@@ -320,7 +320,7 @@ class CompanyAdminHandler:
         if rec.status == "active" and (
             auto_sync or not self._deps.connectors.adapter_supports_pinning(rec.adapter_type)
         ):
-            cfg = self._deps.config_mgr.get().config
+            cfg = self._deps.config_mgr.current_config()
             await self._publish_admin_event(
                 topic="connector.ready",
                 actor_id=actor_id,
@@ -362,7 +362,7 @@ class CompanyAdminHandler:
         )
         actions_out = tuple(f"connector.{name}.{s.name}" for s in res.actions)
         if res.approved or (not preview and actions_out):
-            cfg = self._deps.config_mgr.get().config
+            cfg = self._deps.config_mgr.current_config()
             await self._publish_admin_event(
                 topic="connector.ready",
                 actor_id=actor_id,

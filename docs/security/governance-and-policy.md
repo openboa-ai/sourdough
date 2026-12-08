@@ -14,8 +14,9 @@ Authorization is evaluated in a pure, side-effect-free function (zero I/O, zero 
 4. **Permissions Boundary Intersection:** If the actor holds one or more active `binding_kind = 'boundary'` bindings, **every** active boundary MUST explicitly allow the `(action, resource, context)` tuple—otherwise **DENY**.
 5. **Standing / Time-Bounded Grant:** At least one active `binding_kind = 'grant'` binding MUST match `(action, resource, context)`—otherwise **default DENY**.
 
-### ABAC Conditions (`condition_json`)
+### ABAC Conditions (`condition_json`) & Partial-Eval Discovery
 - Supports structured equality/membership predicates including `env` (`sandbox`, `test`, `live`) and `is_self` (e.g., allowing an employee to manage only their own timers or inspect their own scorecard).
+- `can_action_possibly_be_allowed()` evaluates `ActionCandidate(action, resource, context)` with `allow_live_connectors`, `company_denied_actions`, `binding.resource_scope`, `stmt.resource_pattern`, and known `condition_json` keys uniformly across `/v1/actions`, `sd describe`, `connector.list`, and Layer 1 prompt rendering.
 - Every boundary denial is appended synchronously to `audit_log` with the active W3C `trace_id`.
 
 ---
@@ -39,5 +40,4 @@ When an executive employee creates policies (`policy.upsert`) or attaches bindin
 
 ## Target Evolution (Proposed RFCs)
 
-- Fixing `can_action_possibly_be_allowed` partial evaluation to enforce `allow_live_connectors`, `env`, `resource_scope`, and `condition_json` across all four discovery surfaces: **[RFC 01](../engineering/rfcs/01-core-hardening-and-clean-naming.md)**.
 - **Two-Direction Managed Controls** (Top-Down Hard Controls vs. Bottom-Up clamped Operating Defaults), **Testable Policy Rules** verified by `pre-receive`, **6-Step Monotonic `require_approval` Lattice** (`deny > require_approval > allow > default_deny`) with `approval_requests` table, and **`StageConfigChanges`** Board approval cards: **[RFC 04](../engineering/rfcs/04-validation-governance-readiness-and-signals.md)**.

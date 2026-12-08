@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import subprocess
-from types import SimpleNamespace
-from typing import Any
 
+import httpx
 import pytest
 from tests.fakes.sandbox import FakeSandboxRuntime
 
@@ -16,6 +16,7 @@ from sourdough.foundation.contracts.repos import PublishRequest, RepoWriteReques
 from sourdough.foundation.contracts.sandbox import RepoMountSpec, SandboxPolicy, SandboxSpec
 from sourdough.foundation.errors import (
     PolicyDeniedError,
+    PreconditionFailedError,
     ValidationFailedError,
     VersionConflictError,
 )
@@ -388,45 +389,298 @@ def test_git_sync_reconciles_stale_branch_and_preserves_dirty_agent_edits(
     )
 
 
-def test_github_repo_store_auth_and_pr_creation(tmp_path: pathlib.Path) -> None:
+def _setup_github_store_with_upstream(
+    tmp_path: pathlib.Path,
+    *,
+    http_client: httpx.Client | None = None,
+) -> tuple[GitHubRepoStore, pathlib.Path, EnvSecretStore, str]:
     secrets = EnvSecretStore(prefix="GH_TEST_", environ={})
     ref = secrets.put_secret("gh_token", "fake-token-value")
-
-    class _FakePulls:
-        def create(self, **kwargs: Any) -> Any:
-            return SimpleNamespace(
-                parsed_data=SimpleNamespace(html_url="https://github.com/openboa-ai/co/pull/7")
-            )
-
-    fake_gh = SimpleNamespace(rest=SimpleNamespace(pulls=_FakePulls()))
+    upstream_bare = tmp_path / "upstream.git"
+    upstream_bare.mkdir()
+    assert _git_run(upstream_bare, "init", "--bare", "--initial-branch=main").returncode == 0
     store = GitHubRepoStore(
         bare_mirror_path=tmp_path / "mirror.git",
-        config=GitHubRepoConfig(org="openboa-ai", repo="co", auth_secret_ref=ref),
+        config=GitHubRepoConfig(
+            org="openboa-ai",
+            repo="co",
+            remote_url=str(upstream_bare),
+            auth_secret_ref=ref,
+        ),
         secret_store=secrets,
-        github_client=fake_gh,
+        http_client=http_client,
     )
-    assert store.is_available() == (True, None)
-    auth = store.resolve_upstream_auth()
-    assert auth.remote_url == "https://github.com/openboa-ai/co.git"
-    assert auth.headers["Authorization"].startswith("Basic ")
-
     store.ensure_repo(initial_files={"CHARTER.md": b"# Init\n"})
-    clone = tmp_path / "cl"
-    _git_run(tmp_path, "clone", str(store.bare_repo_path), str(clone))
-    _git_run(clone, "checkout", "-b", "work/ceo/update")
-    (clone / "company").mkdir()
-    (clone / "company/note.md").write_text("hi\n", encoding="utf-8")
+    assert (
+        _git_run(
+            store.bare_repo_path, "push", str(upstream_bare), "refs/heads/main:refs/heads/main"
+        ).returncode
+        == 0
+    )
+    return store, upstream_bare, secrets, ref
+
+
+def _push_feature_branch(
+    tmp_path: pathlib.Path, bare_repo: pathlib.Path, branch: str, rel_path: str, content: str
+) -> None:
+    clone = tmp_path / f"cl_{branch.replace('/', '_')}"
+    _git_run(tmp_path, "clone", str(bare_repo), str(clone))
+    _git_run(clone, "checkout", "-b", branch)
+    dest = clone / rel_path
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(content, encoding="utf-8")
     _git_run(clone, "add", ".")
     _git_run(clone, "-c", "user.name=CEO", "-c", "user.email=ceo@sd", "commit", "-m", "note")
-    _git_run(
-        clone,
-        "push",
-        "origin",
-        "work/ceo/update",
-        env_extra={"SOURDOUGH_BYPASS_HOOK": "1"},
+    assert (
+        _git_run(
+            clone, "push", "origin", branch, env_extra={"SOURDOUGH_BYPASS_HOOK": "1"}
+        ).returncode
+        == 0
     )
-    res = store.publish_change(
-        PublishRequest(mode="propose", branch="work/ceo/update", actor_id="agent:ceo")
+
+
+def test_github_repo_store_write_and_merge_upstream_sync(tmp_path: pathlib.Path) -> None:
+    """GitHubRepoStore write_file() and publish_change(mode='merge') push commits upstream."""
+    store, upstream_bare, _, _ = _setup_github_store_with_upstream(tmp_path)
+    assert store.is_available() == (True, None)
+    auth = store.resolve_upstream_auth()
+    assert auth.remote_url == str(upstream_bare)
+    assert auth.headers["Authorization"].startswith("Basic ")
+
+    blob0 = store.get_blob_sha("CHARTER.md")
+    assert blob0 is not None
+    wr = store.write_file(
+        RepoWriteRequest(
+            path="CHARTER.md",
+            content=b"# Charter v2\n",
+            expected_blob_sha=blob0,
+            message="board update",
+            author_name="board:owner",
+            author_email="board@sd",
+        )
     )
-    assert res.status == "proposed"
-    assert res.pr_url == "https://github.com/openboa-ai/co/pull/7"
+    assert wr.blob_sha != blob0
+    assert _git_run(upstream_bare, "show", "main:CHARTER.md").stdout == "# Charter v2\n"
+    assert _git_run(upstream_bare, "rev-parse", "refs/heads/main").stdout.strip() == wr.commit_sha
+
+    _push_feature_branch(
+        tmp_path, store.bare_repo_path, "work/ceo/update", "company/note.md", "hi\n"
+    )
+    merged = store.publish_change(
+        PublishRequest(mode="merge", branch="work/ceo/update", actor_id="board:owner")
+    )
+    assert merged.status == "merged"
+    assert _git_run(upstream_bare, "show", "main:company/note.md").stdout == "hi\n"
+    assert (
+        _git_run(upstream_bare, "rev-parse", "refs/heads/main").stdout.strip() == merged.commit_sha
+    )
+
+
+def test_github_repo_store_httpx_pr_and_conflict(tmp_path: pathlib.Path) -> None:
+    """Port 2 parity: propose pushes head branch upstream, httpx PR API & CAS conflicts."""
+    pr_requests: list[tuple[str, str, str, dict[str, object]]] = []
+    pr_status = 201
+
+    def _mock_github_api(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        pr_requests.append(
+            (request.method, str(request.url), request.headers.get("authorization", ""), body)
+        )
+        if pr_status != 201:
+            return httpx.Response(pr_status, json={"message": "PR already exists"})
+        return httpx.Response(201, json={"html_url": "https://github.com/openboa-ai/co/pull/7"})
+
+    http_client = httpx.Client(transport=httpx.MockTransport(_mock_github_api))
+    try:
+        store, upstream_bare, _, _ = _setup_github_store_with_upstream(
+            tmp_path, http_client=http_client
+        )
+        _push_feature_branch(
+            tmp_path, store.bare_repo_path, "work/ceo/pr", "company/pr.md", "draft\n"
+        )
+        res = store.publish_change(
+            PublishRequest(
+                mode="propose",
+                branch="work/ceo/pr",
+                actor_id="agent:ceo",
+                title="Add pr",
+                body="Summary",
+            )
+        )
+        assert res.status == "proposed"
+        assert res.pr_url == "https://github.com/openboa-ai/co/pull/7"
+        assert _git_run(upstream_bare, "show", "refs/heads/work/ceo/pr:company/pr.md").stdout == (
+            "draft\n"
+        )
+        assert pr_requests == [
+            (
+                "POST",
+                "https://api.github.com/repos/openboa-ai/co/pulls",
+                "Bearer fake-token-value",
+                {"title": "Add pr", "body": "Summary", "head": "work/ceo/pr", "base": "main"},
+            )
+        ]
+        pr_status = 422
+        with pytest.raises(PreconditionFailedError, match="Failed to create GitHub PR"):
+            store.publish_change(
+                PublishRequest(mode="propose", branch="work/ceo/pr", actor_id="agent:ceo")
+            )
+        with pytest.raises(VersionConflictError):
+            store.write_file(
+                RepoWriteRequest(
+                    path="CHARTER.md", content=b"# Conflict\n", expected_blob_sha="0" * 40
+                )
+            )
+        assert _git_run(upstream_bare, "show", "main:CHARTER.md").stdout == "# Init\n"
+    finally:
+        http_client.close()
+
+
+def test_github_repo_store_rollback_on_push_failure(tmp_path: pathlib.Path) -> None:
+    """Upstream push failures roll back mirror refs & skip PR API; rollback() syncs upstream."""
+    pr_calls = 0
+
+    def _mock_github_api(_request: httpx.Request) -> httpx.Response:
+        nonlocal pr_calls
+        pr_calls += 1
+        return httpx.Response(201, json={"html_url": "https://github.com/openboa-ai/co/pull/8"})
+
+    http_client = httpx.Client(transport=httpx.MockTransport(_mock_github_api))
+    try:
+        store, upstream_bare, secrets, ref = _setup_github_store_with_upstream(
+            tmp_path, http_client=http_client
+        )
+        _push_feature_branch(
+            tmp_path, store.bare_repo_path, "work/ceo/pr", "company/pr.md", "draft\n"
+        )
+        bad_store = GitHubRepoStore(
+            bare_mirror_path=store.bare_repo_path,
+            config=GitHubRepoConfig(
+                org="openboa-ai",
+                repo="co",
+                remote_url=str(tmp_path / "missing-upstream.git"),
+                auth_secret_ref=ref,
+            ),
+            secret_store=secrets,
+            http_client=http_client,
+        )
+        with pytest.raises(PreconditionFailedError, match="upstream push failed"):
+            bad_store.publish_change(
+                PublishRequest(mode="propose", branch="work/ceo/pr", actor_id="agent:ceo")
+            )
+        assert pr_calls == 0
+        assert _git_run(
+            store.bare_repo_path, "rev-parse", "--verify", "refs/heads/work/ceo/pr"
+        ).stdout.strip()
+
+        before_sha = _git_run(store.bare_repo_path, "rev-parse", "refs/heads/main").stdout.strip()
+        with pytest.raises(PreconditionFailedError, match="upstream push failed"):
+            bad_store.write_file(RepoWriteRequest(path="CHARTER.md", content=b"# Diverged\n"))
+        assert (
+            _git_run(store.bare_repo_path, "rev-parse", "refs/heads/main").stdout.strip()
+            == before_sha
+        )
+        assert store.read_file("CHARTER.md") == b"# Init\n"
+
+        with pytest.raises(PreconditionFailedError, match="upstream push failed"):
+            bad_store.publish_change(
+                PublishRequest(mode="merge", branch="work/ceo/pr", actor_id="board:owner")
+            )
+        assert (
+            _git_run(store.bare_repo_path, "rev-parse", "refs/heads/main").stdout.strip()
+            == before_sha
+        )
+        # Successful rollback pushes reverted tree upstream as well.
+        v2 = store.write_file(RepoWriteRequest(path="CHARTER.md", content=b"# v2\n"))
+        assert _git_run(upstream_bare, "show", "main:CHARTER.md").stdout == "# v2\n"
+        rb_sha = store.rollback(
+            path_prefix="CHARTER.md",
+            target_sha=before_sha,
+            actor_name="board",
+            actor_email="board@sd",
+            reason="revert",
+        )
+        assert rb_sha != v2.commit_sha
+        assert _git_run(upstream_bare, "show", "main:CHARTER.md").stdout == "# Init\n"
+        assert _git_run(upstream_bare, "rev-parse", "refs/heads/main").stdout.strip() == rb_sha
+    finally:
+        http_client.close()
+
+
+def test_github_repo_store_push_timeout_rolls_back_mirror_for_retry(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TimeoutExpired during git push rolls back local mirror ref so retry still pushes upstream."""
+    store, upstream_bare, _secrets, _ref = _setup_github_store_with_upstream(tmp_path)
+    before_sha = _git_run(store.bare_repo_path, "rev-parse", "refs/heads/main").stdout.strip()
+    real_run = subprocess.run
+    timed_out_once = {"done": False}
+
+    def _timeout_first_push(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        cmd = args[0] if args else kwargs.get("args")
+        if (
+            not timed_out_once["done"]
+            and isinstance(cmd, list)
+            and len(cmd) >= 3
+            and cmd[0] == "git"
+            and cmd[1] == "push"
+            and cmd[2] == str(upstream_bare)
+        ):
+            timed_out_once["done"] = True
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=60.0)
+        return real_run(*args, **kwargs)  # type: ignore[call-overload,no-any-return]
+
+    monkeypatch.setattr("sourdough.runtime.repos.github.subprocess.run", _timeout_first_push)
+    with pytest.raises(PreconditionFailedError, match="upstream push failed"):
+        store.write_file(RepoWriteRequest(path="CHARTER.md", content=b"# Retried\n"))
+
+    # Local mirror MUST be rolled back to before_sha so a retry does not silently no-op.
+    assert (
+        _git_run(store.bare_repo_path, "rev-parse", "refs/heads/main").stdout.strip() == before_sha
+    )
+    assert _git_run(upstream_bare, "show", "main:CHARTER.md").stdout == "# Init\n"
+
+    # Retrying the identical write_file now commits and pushes cleanly to upstream.
+    retried = store.write_file(RepoWriteRequest(path="CHARTER.md", content=b"# Retried\n"))
+    assert retried.commit_sha != before_sha
+    assert _git_run(upstream_bare, "show", "main:CHARTER.md").stdout == "# Retried\n"
+
+
+def test_github_repo_store_cas_rollback_preserves_concurrent_commit(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CAS git update-ref rollback never clobbers a concurrent commit that advanced the branch."""
+    store, upstream_bare, _secrets, _ref = _setup_github_store_with_upstream(tmp_path)
+    real_run = subprocess.run
+    concurrent_sha: dict[str, str] = {}
+
+    def _advance_during_push(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        cmd = args[0] if args else kwargs.get("args")
+        if (
+            not concurrent_sha
+            and isinstance(cmd, list)
+            and len(cmd) >= 3
+            and cmd[0] == "git"
+            and cmd[1] == "push"
+            and cmd[2] == str(upstream_bare)
+        ):
+            # Simulate a concurrent mirror push advancing main before upstream push fails.
+            res_conc = store._mirror.write_file(
+                RepoWriteRequest(path="CONCURRENT.md", content=b"concurrent\n")
+            )
+            concurrent_sha["sha"] = res_conc.commit_sha
+            return subprocess.CompletedProcess(cmd, 1, b"", b"simulated upstream rejection")
+        return real_run(*args, **kwargs)  # type: ignore[call-overload,no-any-return]
+
+    monkeypatch.setattr("sourdough.runtime.repos.github.subprocess.run", _advance_during_push)
+    with pytest.raises(PreconditionFailedError, match="upstream push failed"):
+        store.write_file(RepoWriteRequest(path="CHARTER.md", content=b"# Board Write\n"))
+
+    assert concurrent_sha["sha"]
+    assert (
+        _git_run(store.bare_repo_path, "rev-parse", "refs/heads/main").stdout.strip()
+        == concurrent_sha["sha"]
+    )
+    assert store.read_file("CONCURRENT.md") == b"concurrent\n"

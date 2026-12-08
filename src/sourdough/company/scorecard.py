@@ -17,10 +17,18 @@ from sourdough.foundation.contracts.state_models import (
     WorkItemRecord,
 )
 from sourdough.foundation.contracts.types import Clock, SystemClock, normalize_agent_id
+from sourdough.foundation.coverage import BoundedList, CoverageAccumulator
 
 _DAY_NS = 24 * 60 * 60 * 1_000_000_000
 MAX_SCORECARD_WINDOW_DAYS = 90
 _OUTCOME_KEYS = ("exceeded", "met", "missed", "mixed", "pending", "none")
+_SHIFTS_QUERY_LIMIT = 5000
+_USAGE_QUERY_LIMIT = 5000
+_AUDITS_QUERY_LIMIT = 2000
+_WORKS_QUERY_LIMIT = 5000
+_ENTRIES_QUERY_LIMIT = 5000
+_ELICIT_REPLY_LIMIT = 500
+_ELICIT_REPLIES_QUERY_LIMIT = 5000
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +42,7 @@ class _ScorecardData:
     replies_by_root: Mapping[int, list[WorkEntryRecord]]
     since_ns: int
     until_ns: int
+    coverage: dict[str, Any]
 
 
 def _ratio(num: int | float, den: int | float) -> float | None:
@@ -47,40 +56,50 @@ def _clean_id(raw: str | None) -> str:
 def _load_window_data(
     ro: UnitOfWork, *, target_agent_id: str | None, since_ns: int, until_ns: int
 ) -> _ScorecardData:
+    cov = CoverageAccumulator()
     all_agents = list(ro.agents.list())
     agents = (
         [a for a in all_agents if a.agent_id == target_agent_id]
         if target_agent_id is not None
         else all_agents
     )
-    shifts = [
-        s
-        for s in ro.scheduler.list_shifts(agent_id=target_agent_id, limit=5000)
-        if s.started_at_ns >= since_ns and s.started_at_ns <= until_ns
-    ]
-    usage = [
-        u
-        for u in ro.ledger.list_usage(agent_id=target_agent_id, limit=5000)
-        if u.recorded_at_ns >= since_ns and u.recorded_at_ns <= until_ns
-    ]
+    raw_shifts = list(ro.scheduler.list_shifts(agent_id=target_agent_id, limit=_SHIFTS_QUERY_LIMIT))
+    cov.observe_bounded_query("shifts", returned=len(raw_shifts), limit=_SHIFTS_QUERY_LIMIT)
+    shifts = [s for s in raw_shifts if since_ns <= s.started_at_ns <= until_ns]
+
+    raw_usage = list(ro.ledger.list_usage(agent_id=target_agent_id, limit=_USAGE_QUERY_LIMIT))
+    cov.observe_bounded_query("usage", returned=len(raw_usage), limit=_USAGE_QUERY_LIMIT)
+    usage = [u for u in raw_usage if since_ns <= u.recorded_at_ns <= until_ns]
+
     actor_filter = f"agent:{target_agent_id}" if target_agent_id is not None else None
-    denied_audits = [
-        a
-        for a in ro.audit.list_entries(actor_id=actor_filter, outcome="denied", limit=2000)
-        if a.occurred_at_ns >= since_ns and a.occurred_at_ns <= until_ns
-    ]
-    works = list(ro.collab.list_work_items(limit=5000))
+    raw_audits = list(
+        ro.audit.list_entries(actor_id=actor_filter, outcome="denied", limit=_AUDITS_QUERY_LIMIT)
+    )
+    cov.observe_bounded_query("denied_audits", returned=len(raw_audits), limit=_AUDITS_QUERY_LIMIT)
+    denied_audits = [a for a in raw_audits if since_ns <= a.occurred_at_ns <= until_ns]
+
+    works = list(ro.collab.list_work_items(limit=_WORKS_QUERY_LIMIT))
+    cov.observe_bounded_query("work_items", returned=len(works), limit=_WORKS_QUERY_LIMIT)
+
     entries = list(
         ro.collab.list_entries_by_kinds(
-            ("review_feedback", "escalation", "elicitation"), limit=5000
+            ("review_feedback", "escalation", "elicitation"), limit=_ENTRIES_QUERY_LIMIT
         )
     )
+    cov.observe_bounded_query("work_entries", returned=len(entries), limit=_ENTRIES_QUERY_LIMIT)
+
     elicit_ids = [
         e.entry_id for e in entries if e.kind == "elicitation" and e.created_at_ns >= since_ns
     ]
+    bounded_elicits = BoundedList.from_sequence(elicit_ids, limit=_ELICIT_REPLY_LIMIT)
+    cov.observe_bounded_list("elicitation_replies", bounded_elicits)
     replies_by_root: dict[int, list[WorkEntryRecord]] = {}
-    if elicit_ids:
-        for rep in ro.collab.list_entry_replies(elicit_ids[:500]):
+    if bounded_elicits.items:
+        replies = list(ro.collab.list_entry_replies(bounded_elicits.items))
+        cov.observe_bounded_query(
+            "elicitation_reply_rows", returned=len(replies), limit=_ELICIT_REPLIES_QUERY_LIMIT
+        )
+        for rep in replies:
             if rep.reply_to_entry_id is not None:
                 replies_by_root.setdefault(rep.reply_to_entry_id, []).append(rep)
     return _ScorecardData(
@@ -93,6 +112,7 @@ def _load_window_data(
         replies_by_root=replies_by_root,
         since_ns=since_ns,
         until_ns=until_ns,
+        coverage=cov.to_dict(),
     )
 
 
@@ -312,6 +332,7 @@ def compute_scorecard(
         "since_ns": since_ns,
         "until_ns": until_ns,
         "scope": f"agent:{target}" if target else "company",
+        "coverage": data.coverage,
         "company_totals": company_totals,
         "by_agent": by_agent,
     }

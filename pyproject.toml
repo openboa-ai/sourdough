@@ -22,9 +22,6 @@ dependencies = [
 
 [project.optional-dependencies]
 openshell = ["openshell>=0.1.11,<1"]
-docker = ["docker>=7.2.0,<8"]
-github = ["githubkit>=0.17.1,<1"]
-mcp = ["mcp>=2.3.0,<3"]
 postgres = ["psycopg[binary]>=3.2,<4"]
 nats = ["nats-py>=2.9,<3"]
 otel = [
@@ -32,7 +29,7 @@ otel = [
     "opentelemetry-exporter-otlp-proto-http>=1.30,<2",
 ]
 all = [
-    "sourdough[openshell,docker,github,mcp,postgres,nats,otel]",
+    "sourdough[openshell,postgres,nats,otel]",
 ]
 dev = [
     "ruff>=0.17.0,<1",

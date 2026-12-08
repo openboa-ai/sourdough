@@ -47,6 +47,7 @@ class StreamPassOptions:
     last_event_id: str | None = None
     max_events: int | None = None
     on_connected: Callable[[], None] | None = None
+    on_cursor: Callable[[str], None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,9 +58,12 @@ class StreamManagerDeps:
     resolve_stream_target: Callable[[ConnectorRecord], Awaitable[StreamTarget]]
     on_event: InboundEventSink
     pause_guard: PauseGuard | None = None
+    persist_cursor: Callable[[str, str, int], None] | None = None
     clock: Clock | None = None
     eof_backoff_seconds: float = 1.0
     pause_poll_seconds: float = 0.5
+    cursor_flush_interval_seconds: float = 2.0
+    cursor_flush_event_threshold: int = 10
 
 
 async def run_connector_stream_once(
@@ -90,8 +94,6 @@ async def run_connector_stream_once(
         headers=open_spec.headers,
         on_connected=opts.on_connected,
     ):
-        if ev_id:
-            cursor = ev_id
         if opts.pause_guard is not None and opts.pause_guard.is_paused(
             connector_name=target.rec.name
         ):
@@ -106,9 +108,20 @@ async def run_connector_stream_once(
         if ev is not None:
             await on_event(target.rec, ev)
             dispatched += 1
-            if opts.max_events is not None and dispatched >= opts.max_events:
-                break
+        if ev_id:
+            cursor = ev_id
+            if opts.on_cursor is not None:
+                opts.on_cursor(ev_id)
+        if ev is not None and opts.max_events is not None and dispatched >= opts.max_events:
+            break
     return dispatched, cursor
+
+
+def _current_task_safe() -> asyncio.Task[object] | None:
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        return None
 
 
 class ConnectorStreamManager:
@@ -118,9 +131,13 @@ class ConnectorStreamManager:
         self._deps = deps
         self._clock: Clock = deps.clock or SystemClock()
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._flush_tasks: dict[str, asyncio.Task[None]] = {}
         self._task_sigs: dict[str, tuple[str, str | None, str, str]] = {}
         self._status: dict[str, str] = {}
         self._cursors: dict[str, str] = {}
+        self._persisted_cursors: dict[str, str] = {}
+        self._dirty_events: dict[str, int] = {}
+        self._last_flush_ns: dict[str, int] = {}
         self._running = False
 
     @staticmethod
@@ -139,14 +156,83 @@ class ConnectorStreamManager:
             and self._deps.pause_guard.is_paused(connector_name=name)
         )
 
+    def _cancel_flush_task(self, name: str) -> None:
+        task = self._flush_tasks.pop(name, None)
+        if task is not None and task is not _current_task_safe():
+            task.cancel()
+
+    def _schedule_delayed_flush(self, name: str, *, delay_seconds: float) -> None:
+        existing = self._flush_tasks.get(name)
+        if existing is not None and not existing.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._flush_tasks[name] = loop.create_task(
+            self._delayed_flush(name, delay_seconds),
+            name=f"sourdough-stream-cursor-flush-{name}",
+        )
+
+    async def _delayed_flush(self, name: str, delay_seconds: float) -> None:
+        try:
+            if delay_seconds > 0:
+                await asyncio.sleep(delay_seconds)
+            self._flush_cursor(name, force=True)
+        finally:
+            if self._flush_tasks.get(name) is _current_task_safe():
+                self._flush_tasks.pop(name, None)
+
     def forget_connector(self, name: str) -> None:
         """Cancel any active task and clear status & cursor state for a deleted connector."""
         task = self._tasks.pop(name, None)
         self._task_sigs.pop(name, None)
         if task is not None:
             task.cancel()
+        self._cancel_flush_task(name)
         self._status.pop(name, None)
         self._cursors.pop(name, None)
+        self._persisted_cursors.pop(name, None)
+        self._dirty_events.pop(name, None)
+        self._last_flush_ns.pop(name, None)
+
+    def _flush_cursor(self, name: str, *, force: bool = False) -> None:
+        if self._deps.persist_cursor is None:
+            return
+        cursor = self._cursors.get(name)
+        if not cursor or cursor == self._persisted_cursors.get(name):
+            self._cancel_flush_task(name)
+            return
+        now_ns = self._clock.now_ns()
+        interval_ns = int(max(0.0, self._deps.cursor_flush_interval_seconds) * 1_000_000_000)
+        threshold = max(1, self._deps.cursor_flush_event_threshold)
+        dirty = self._dirty_events.get(name, 0)
+        last_ns = self._last_flush_ns.get(name, 0)
+        if not force and dirty < threshold and (now_ns - last_ns) < interval_ns:
+            remaining_s = max(0.0, (interval_ns - (now_ns - last_ns)) / 1_000_000_000)
+            self._schedule_delayed_flush(name, delay_seconds=remaining_s)
+            return
+        try:
+            self._deps.persist_cursor(name, cursor, now_ns)
+        except Exception as exc:
+            _log.warning("connector_stream_cursor_flush_failed", connector=name, error=str(exc))
+            return
+        self._persisted_cursors[name] = cursor
+        self._dirty_events[name] = 0
+        self._last_flush_ns[name] = now_ns
+        self._cancel_flush_task(name)
+
+    def _on_cursor_observed(self, name: str, cursor: str) -> None:
+        if not cursor:
+            return
+        self._cursors[name] = cursor
+        self._dirty_events[name] = self._dirty_events.get(name, 0) + 1
+        self._flush_cursor(name, force=False)
+
+    def flush_all_cursors(self) -> None:
+        """Flush all dirty in-memory SSE cursors durably to SQLite."""
+        for name in list(self._cursors):
+            self._flush_cursor(name, force=True)
 
     async def start(self) -> None:
         self._running = True
@@ -154,8 +240,9 @@ class ConnectorStreamManager:
 
     async def stop(self) -> None:
         self._running = False
-        tasks = list(self._tasks.values())
+        tasks = list(self._tasks.values()) + list(self._flush_tasks.values())
         self._tasks.clear()
+        self._flush_tasks.clear()
         self._task_sigs.clear()
         for task in tasks:
             task.cancel()
@@ -166,18 +253,30 @@ class ConnectorStreamManager:
                 pass
             except Exception as exc:
                 _log.warning("connector_stream_stop_failed", error=str(exc))
+        self.flush_all_cursors()
+
+    def _sync_cursors(self, all_connectors: list[ConnectorRecord]) -> None:
+        known_names = {c.name for c in all_connectors}
+        for stale_cursor in [k for k in self._cursors if k not in known_names]:
+            self._cancel_flush_task(stale_cursor)
+            self._cursors.pop(stale_cursor, None)
+            self._persisted_cursors.pop(stale_cursor, None)
+            self._dirty_events.pop(stale_cursor, None)
+            self._last_flush_ns.pop(stale_cursor, None)
+        for c in all_connectors:
+            if c.stream_cursor and c.name not in self._cursors:
+                self._cursors[c.name] = c.stream_cursor
+                self._persisted_cursors[c.name] = c.stream_cursor
 
     def reconcile(self) -> None:
         """Align running stream supervisor tasks with active inbound_mode='stream' connectors."""
         if not self._running:
             return
         all_connectors = self._deps.list_connectors()
-        known_names = {c.name for c in all_connectors}
+        self._sync_cursors(all_connectors)
         active = {
             c.name: c for c in all_connectors if c.status == "active" and c.inbound_mode == "stream"
         }
-        for stale_cursor in [k for k in self._cursors if k not in known_names]:
-            self._cursors.pop(stale_cursor, None)
         for stale in list(self._tasks):
             if stale not in active:
                 self._tasks.pop(stale).cancel()
@@ -222,6 +321,7 @@ class ConnectorStreamManager:
             clock=self._clock,
             last_event_id=self._cursors.get(rec.name),
             on_connected=lambda: self._mark_connected(rec.name),
+            on_cursor=lambda cid: self._on_cursor_observed(rec.name, cid),
         )
         stream_task = asyncio.create_task(
             run_connector_stream_once(target, on_event=self._deps.on_event, options=opts)
@@ -256,6 +356,7 @@ class ConnectorStreamManager:
                         await stream_task
         if cur:
             self._cursors[rec.name] = cur
+            self._flush_cursor(rec.name, force=True)
         return True, dispatched
 
     async def _supervise(self, rec: ConnectorRecord) -> None:
@@ -276,11 +377,14 @@ class ConnectorStreamManager:
                     await asyncio.sleep(eof_backoff)
                     eof_backoff = min(eof_backoff * 2.0, 30.0)
             except asyncio.CancelledError:
+                self._flush_cursor(rec.name, force=True)
                 raise
             except PausedError:
+                self._flush_cursor(rec.name, force=True)
                 self._status[rec.name] = "paused"
                 await asyncio.sleep(max(0.05, self._deps.pause_poll_seconds))
             except Exception as exc:
+                self._flush_cursor(rec.name, force=True)
                 self._status[rec.name] = f"error:{type(exc).__name__}"
                 _log.warning("connector_stream_error", connector=rec.name, error=str(exc))
                 await asyncio.sleep(err_backoff)

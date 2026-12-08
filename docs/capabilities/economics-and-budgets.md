@@ -32,7 +32,7 @@ Core owns three immutable accounting tables (`foundation/storage/schema_ledger.p
 ## 2. AI Usage Metering & Dual Budget Thermostat
 
 - **Shift-Settled `usage_records`:** Plane 1's `:8000 /v1/llm/*` proxy meters input, output, cached-read, and cache-write tokens and computes integer `cost_usd_minor` from declarative `llm.rate_cards` in `config.json`. Records strictly separate `billing_mode="api_usage"` (variable compute posted to AI expense) from `billing_mode="subscription"` (usage tracked without double-counting fixed subscription invoices).
-- **Dual Daily Caps (`company/budgets.py`):** Enforces both **USD** and **token** daily ceilings at company-wide and per-agent scopes (`budgets.company_daily_usd_minor`, `budgets.company_daily_tokens`, `budgets.agent_daily_*`).
+- **Dual Daily Caps (`company/budgets.py`):** Enforces both **USD** and **token** daily ceilings at company-wide and per-agent scopes (`budgets.company_daily_usd_minor`, `budgets.company_daily_tokens`, `budgets.agent_daily_*`). Hot-path `check_turn()` performs zero disk reads (`ConfigManager.current_config()` `(mtime_ns, size)` cache) and zero per-turn SQL `SUM()` queries—seeding UTC-day totals once at boot/midnight from `LedgerStore` and tracking settled + in-flight spend in O(1) RAM counters with generation fences. Per-agent overrides persist atomically in `agents.budget_override_json` inside the same write `UnitOfWork` as `agent.update` (importing legacy `config.json` `budgets.agent_overrides` once idempotently at startup).
 - **Fail-Closed Enforcement & Resume Semantics:**
   - **Company-wide breach:** Rejects further LLM turns (`429`), engages `company:all` pause **without** an automatic expiry, logs an audit entry, and requires **manual Board resume** (`sourdough resume company:all`) after reviewing or raising the ceiling.
   - **Per-agent breach:** Rejects further LLM turns (`429`), engages an `agent:<id>` pause with an automatic **UTC midnight expiry** (`auto_resume_at_ns`), and can also be lifted immediately when Board or an authorized supervisor grants a bounded per-agent override.
@@ -41,5 +41,4 @@ Core owns three immutable accounting tables (`foundation/storage/schema_ledger.p
 
 ## Target Evolution (Proposed RFCs)
 
-- **Zero-I/O Hot-Path Budgets & Atomic SQLite Overrides:** Eliminating per-turn disk reads / SQL `SUM()` and moving transient `agent_overrides` out of `config.json` into `agents.budget_override_json` is specified in **[RFC 01](../engineering/rfcs/01-core-hardening-and-clean-naming.md)**.
 - **Per-Mission Delivery Budgets & Provider-Agnostic 80% Soft Wrap-Up:** Adding per-work/initiative USD/token/shift budgets and non-cache-breaking soft wrap-up notices via `wake_context` + `ActionGateway` is specified in **[RFC 04](../engineering/rfcs/04-validation-governance-readiness-and-signals.md)**.

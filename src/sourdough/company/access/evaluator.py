@@ -26,6 +26,15 @@ class AccessRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class ActionCandidate:
+    """Discovery candidate with optional known resource & ABAC context for partial evaluation."""
+
+    action: str
+    resource: str | None = None
+    context: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
 class ResolvedBinding:
     """Active PolicyBinding paired with its policy's normalized PolicyStatements."""
 
@@ -116,15 +125,74 @@ def evaluate_access(
     return AccessDecision(allowed=False, reason_code="default_deny")
 
 
+def _condition_possibly_matches(condition: Mapping[str, Any], context: Mapping[str, Any]) -> bool:
+    """Evaluate all known context keys in condition_json; unknown keys remain satisfiable."""
+    if not condition:
+        return True
+    if "__invalid__" in condition:
+        return False
+    for key, rule in condition.items():
+        if key in context and not condition_matches({key: rule}, context):
+            return False
+    return True
+
+
+def _condition_definitely_matches(condition: Mapping[str, Any], context: Mapping[str, Any]) -> bool:
+    """Return True iff condition is unconditionally satisfied by the known candidate context."""
+    if not condition:
+        return True
+    if "__invalid__" in condition:
+        return False
+    return all(key in context for key in condition) and condition_matches(condition, context)
+
+
+def _deny_definitely_matches(
+    binding: PolicyBindingRecord, stmt: PolicyStatementRecord, cand: ActionCandidate
+) -> bool:
+    if stmt.effect != "deny" or not action_matches(stmt.action_pattern, cand.action):
+        return False
+    if cand.resource is None:
+        if binding.resource_scope != "*" or stmt.resource_pattern != "*":
+            return False
+    elif not (
+        resource_matches(binding.resource_scope, cand.resource)
+        and resource_matches(stmt.resource_pattern, cand.resource)
+    ):
+        return False
+    return _condition_definitely_matches(parse_condition_json(stmt.condition_json), cand.context)
+
+
+def _allow_possibly_matches(
+    binding: PolicyBindingRecord, stmt: PolicyStatementRecord, cand: ActionCandidate
+) -> bool:
+    if stmt.effect != "allow" or not action_matches(stmt.action_pattern, cand.action):
+        return False
+    if cand.resource is not None and not (
+        resource_matches(binding.resource_scope, cand.resource)
+        and resource_matches(stmt.resource_pattern, cand.resource)
+    ):
+        return False
+    return _condition_possibly_matches(parse_condition_json(stmt.condition_json), cand.context)
+
+
 def can_action_possibly_be_allowed(
-    action: str,
+    action: str | ActionCandidate,
     bindings: Sequence[ResolvedBinding],
     *,
     company_denied_actions: Sequence[str] = (),
+    allow_live_connectors: bool = False,
     now_ns: int,
 ) -> bool:
-    """Partial evaluator for GET /v1/actions discovery (REQ-AUTH-05)."""
-    if any(action_matches(pat, action) for pat in company_denied_actions):
+    """Resource- and context-aware partial evaluator for discovery across all surfaces."""
+    cand = action if isinstance(action, ActionCandidate) else ActionCandidate(action=action)
+    if any(action_matches(pat, cand.action) for pat in company_denied_actions):
+        return False
+    if (
+        not allow_live_connectors
+        and cand.action.startswith("connector.")
+        and cand.action != "connector.list"
+        and cand.context.get("env") == "live"
+    ):
         return False
     active = [
         rb
@@ -132,26 +200,17 @@ def can_action_possibly_be_allowed(
         if rb.binding.revoked_at_ns is None
         and (rb.binding.expires_at_ns is None or rb.binding.expires_at_ns > now_ns)
     ]
-    # Unconditional wildcard-resource explicit deny removes action completely from discovery.
-    for rb in active:
-        for s in rb.statements:
-            if (
-                s.effect == "deny"
-                and action_matches(s.action_pattern, action)
-                and rb.binding.resource_scope == "*"
-                and s.resource_pattern == "*"
-                and not parse_condition_json(s.condition_json)
-            ):
-                return False
+    if any(
+        _deny_definitely_matches(rb.binding, stmt, cand) for rb in active for stmt in rb.statements
+    ):
+        return False
     for rb in active:
         if rb.binding.binding_kind == "boundary" and not any(
-            s.effect == "allow" and action_matches(s.action_pattern, action) for s in rb.statements
+            _allow_possibly_matches(rb.binding, stmt, cand) for stmt in rb.statements
         ):
             return False
     return any(
         rb.binding.binding_kind == "grant"
-        and any(
-            s.effect == "allow" and action_matches(s.action_pattern, action) for s in rb.statements
-        )
+        and any(_allow_possibly_matches(rb.binding, stmt, cand) for stmt in rb.statements)
         for rb in active
     )

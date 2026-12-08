@@ -38,7 +38,7 @@ Distinguish two distinct operations cleanly:
 | Operation | Mechanism | Included | Excluded |
 |---|---|---|---|
 | **Portable Company Template Export** | `sourdough export` (`POST /v1/admin/export`, `company/admin/export.py`) | Reusable company template (`team.yaml` policies/agents structure + `/repo` snapshot) | **Zero secrets**, zero runtime history, zero ledger/audit/transcript rows |
-| **Operational Backup & Restore** | Stop Control Plane (or run online `sqlite3 .backup` / `pg_dump`) + snapshot `<data_dir>/repo.git` + `config.json` + `<data_dir>/state/` | Full durable institutional state (`company.sqlite` / PG dump, `repo.git`, `events.sqlite`, `config.json`, `state/pause_state.json`, `state/agents/`) so restores preserve active `Operational Pause` kill switches | Ephemeral sandbox containers; handle `secrets/` under separate KMS/encrypted backup controls |
+| **Operational Backup & Restore** | Stop Control Plane (or run online `sqlite3 .backup` / `pg_dump`) + snapshot `<data_dir>/repo.git` + `config.json` + `<data_dir>/state/` | Full durable institutional state (`company.sqlite` / PG dump, `repo.git`, `events.sqlite`, `config.json`, `state/pause_state.json`, `state/agents/`) so restores preserve active `Operational Pause` kill switches and Context VM `scope_state.json` | Ephemeral sandbox containers and transient `state/oauth_pkce/` verifiers; handle `secrets/` under separate KMS/encrypted backup controls |
 
 ---
 
@@ -59,7 +59,7 @@ No special disaster-recovery mode is needed. Restarting `sourdough-server` autom
 2. Runs Alembic migrations and initializes an empty `ShiftTokenRegistry` (invalidating all pre-crash tokens).
 3. Executes `reclaim_expired_shifts()` (`fencing_token++`, re-queues retryable inbox items).
 4. Runs `reconcile_instance(instance_id)` to clean up orphaned sandboxes belonging strictly to this `instance_id`.
-5. Runs startup connector outbox reconciliation for `outcome_unknown` records.
+5. Runs startup connector outbox reconciliation for orphaned `pending` / `outcome_unknown` records and starts the 15-second periodic background reconciler (`next_reconcile_at_ns` exponential backoff up to 12 attempts).
 
 ### Resolving Stuck Outbox Holds (`outcome_unknown`)
 1. Inspect holds via `outbox.list` or Board Client (`System -> Apps & Outbox`).

@@ -7,7 +7,7 @@ import inspect
 import os
 import pathlib
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from sourdough.agent.adapters.acp import AcpAdapter
 from sourdough.agent.consolidation import ConsolidationPlanner
@@ -47,7 +47,7 @@ from sourdough.company.connectors.plugin_loader import (
     discover_connector_plugins,
     resolve_manifest_dirs,
 )
-from sourdough.foundation.config import ConfigManager, RuntimeConfig
+from sourdough.foundation.config import ConfigManager
 from sourdough.foundation.contracts.admin import BackendPortHealthDto
 from sourdough.foundation.contracts.events import EventTransport
 from sourdough.foundation.contracts.repos import RepoStore
@@ -110,8 +110,7 @@ def _build_connectors_service(
     state: SqlStateStore,
     secrets: SecretStore,
     events: EventTransport,
-    audit: AuditService,
-    pause: OperationalPauseService,
+    hooks: ConnectorServiceHooks,
 ) -> tuple[ConnectorService, BackendPortHealthDto]:
     loaded = discover_connector_plugins(manifest_dirs=resolve_manifest_dirs(data_dir))
     if loaded.issues:
@@ -134,7 +133,7 @@ def _build_connectors_service(
         secrets=secrets,
         transport=events,
         adapters=loaded.adapters,
-        hooks=ConnectorServiceHooks(audit=audit, pause_guard=pause, presets=loaded.presets),
+        hooks=replace(hooks, presets=loaded.presets),
     )
     return svc, health
 
@@ -152,7 +151,7 @@ def build_control_plane(
         require_sandbox_available=require_sandbox_available,
     )
     import_legacy_board_ack(state, data_dir)
-    cfg = config_mgr.get().config
+    cfg = config_mgr.current_config()
     tokens = ShiftTokenRegistry()
     audit = AuditService(state)
     pause = OperationalPauseService(
@@ -163,9 +162,7 @@ def build_control_plane(
             audit=audit,
         ),
     )
-
-    def _cfg_provider() -> RuntimeConfig:
-        return config_mgr.get().config
+    _cfg_provider = config_mgr.current_config
 
     policies = PolicyService(
         state=state, config_provider=_cfg_provider, hooks=PolicyServiceHooks(audit=audit)
@@ -204,7 +201,11 @@ def build_control_plane(
     )
     ledger = LedgerService(state=state, config_provider=_cfg_provider)
     connectors, plugin_health = _build_connectors_service(
-        data_dir, state, secrets, events, audit, pause
+        data_dir,
+        state,
+        secrets,
+        events,
+        ConnectorServiceHooks(audit=audit, pause_guard=pause, policies=policies),
     )
     catalog = build_core_action_catalog(
         CoreCatalogDeps(
@@ -245,6 +246,7 @@ def build_control_plane(
             sandbox,
             tokens,
             llm_proxy,
+            ledger,
         )
     )
     runner = AgentShiftRunner(
@@ -254,7 +256,7 @@ def build_control_plane(
         git_pull=git_pull_adapter,
         git_push=git_push_adapter,
         hooks=ShiftRunnerHooks(
-            get_shift_actions=gateway.get_shift_actions,
+            get_shift_actions=gateway.get_shift_action_summary,
             get_shift_usage=llm_proxy.snapshot_shift_usage,
             get_shift_pushed_branches=git_push_tracker.get_shift_branches,
         ),
@@ -282,6 +284,7 @@ def build_control_plane(
             on_shift_settled=_on_shift_settled,
             reconcile_sandboxes=sandbox.reconcile_instance if sandbox_ok else None,
             destroy_agent_sandbox=(destroy_fn if sandbox_ok and callable(destroy_fn) else None),
+            data_dir=data_dir,
         ),
     )
     work_board.set_on_work_closed(company_dispatcher.mark_work_closed)
@@ -304,6 +307,7 @@ def build_control_plane(
             sweep_idle_sandboxes=getattr(sandbox, "sweep_idle", None),
             checkpoint_state=state.checkpoint_wal,
             resume_expired_pauses=pause.resume_expired,
+            reconcile_due_outbox=connectors.reconcile_due_outbox,
         )
     )
     write_lock = getattr(repo, "repo_write_lock", None) or threading.Lock()
@@ -361,7 +365,7 @@ def build_control_plane(
             security=resolve_admin_security(
                 cfg,
                 secrets,
-                admin_ids_provider=lambda: config_mgr.get().config.company.admin_ids,
+                admin_ids_provider=lambda: config_mgr.current_config().company.admin_ids,
             ),
         )
     )

@@ -1,21 +1,25 @@
-"""Dual USD + Token BudgetConfig thermostat with UTC auto-resume & supervisor raise (REQ-CW3-04)."""
+"""Dual USD + Token BudgetConfig thermostat with O(1) daily counters & SQLite overrides."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+import json
+import threading
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
+
+from pydantic import ValidationError
 
 from sourdough.company.access.service import is_board_actor
 from sourdough.company.audit import AuditEventInput, AuditService
 from sourdough.company.executive import resolve_executive_id
 from sourdough.company.ledger.service import compute_api_cost_minor
 from sourdough.company.pause import OperationalPauseService
-from sourdough.foundation.config import ConfigManager, RuntimeConfig
+from sourdough.foundation.config import AgentBudgetOverride, ConfigManager, RuntimeConfig
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.proxy import BudgetCheckDecision, UsageRecordInput
-from sourdough.foundation.contracts.state import StateStore
+from sourdough.foundation.contracts.state import StateStore, UnitOfWork
 from sourdough.foundation.contracts.types import (
     Clock,
     IdGenerator,
@@ -28,7 +32,6 @@ from sourdough.foundation.errors import (
     NotFoundError,
     PolicyDeniedError,
     ValidationFailedError,
-    VersionConflictError,
 )
 from sourdough.foundation.telemetry import get_logger
 
@@ -41,6 +44,17 @@ def utc_day_window_ns(now_ns: int) -> tuple[int, int]:
     start = dt.replace(hour=0, minute=0, second=0, microsecond=0)
     nxt = start + timedelta(days=1)
     return int(start.timestamp() * 1_000_000_000), int(nxt.timestamp() * 1_000_000_000)
+
+
+def parse_agent_budget_override(raw_json: str | None) -> AgentBudgetOverride | None:
+    """Decode durable SQLite agents.budget_override_json into AgentBudgetOverride."""
+    if not raw_json or not raw_json.strip():
+        return None
+    try:
+        parsed = json.loads(raw_json)
+        return AgentBudgetOverride.model_validate(parsed) if isinstance(parsed, dict) else None
+    except json.JSONDecodeError, ValidationError:
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,32 +89,141 @@ def _clamp_cap(candidate: int, company_cap: int) -> int:
     return candidate
 
 
-def _effective_agent_limits(cfg: RuntimeConfig, agent_id: str) -> tuple[int, int]:
+def _effective_agent_limits(
+    cfg: RuntimeConfig, override: AgentBudgetOverride | None
+) -> tuple[int, int]:
     b = cfg.budgets
-    ov = b.agent_overrides.get(agent_id)
-    usd = (
-        ov.daily_usd_minor
-        if (ov is not None and ov.daily_usd_minor is not None)
-        else b.agent_daily_usd_minor
-    )
-    tok = (
-        ov.daily_tokens
-        if (ov is not None and ov.daily_tokens is not None)
-        else b.agent_daily_tokens
-    )
-    return (
-        _clamp_cap(usd, b.company_daily_usd_minor),
-        _clamp_cap(tok, b.company_daily_tokens),
-    )
+    ov_usd = override.daily_usd_minor if override is not None else None
+    ov_tok = override.daily_tokens if override is not None else None
+    usd = ov_usd if ov_usd is not None else b.agent_daily_usd_minor
+    tok = ov_tok if ov_tok is not None else b.agent_daily_tokens
+    return _clamp_cap(usd, b.company_daily_usd_minor), _clamp_cap(tok, b.company_daily_tokens)
+
+
+def _check_ceiling(name: str, value: int | None, ceiling: int) -> None:
+    if value is not None and ceiling > 0 and value > ceiling:
+        raise PolicyDeniedError(f"Override {name}={value} exceeds company ceiling {ceiling}.")
+
+
+def _validate_override_fields(
+    req: BudgetOverrideRequest, cfg: RuntimeConfig, *, clean_aid: str, has_work: bool
+) -> None:
+    if req.daily_usd_minor is None and req.daily_tokens is None:
+        raise ValidationFailedError("Specify daily_usd_minor and/or daily_tokens.")
+    if is_board_actor(req.actor_id, cfg):
+        return
+    if req.actor_id.startswith("agent:") and normalize_agent_id(req.actor_id) == clean_aid:
+        raise PolicyDeniedError(
+            f"Agent '{clean_aid}' cannot raise its own daily budget.",
+            hint="Request a supervisor or Board operator to raise your daily budget.",
+        )
+    if not req.reason.strip():
+        raise ValidationFailedError("Supervisor budget override requires a non-empty 'reason'.")
+    if not req.work_id or not has_work:
+        raise ValidationFailedError(
+            "Supervisor budget override requires an existing 'work_id' justification."
+        )
+    _check_ceiling("daily_usd_minor", req.daily_usd_minor, cfg.budgets.company_daily_usd_minor)
+    _check_ceiling("daily_tokens", req.daily_tokens, cfg.budgets.company_daily_tokens)
 
 
 class CompanyBudgetGuard:
-    """Dual USD + Token daily thermostat enforcing company hard ceilings & UTC auto-resume."""
+    """Dual USD + Token daily thermostat with O(1) RAM counters & atomic SQLite overrides."""
 
     def __init__(self, deps: BudgetGuardDeps) -> None:
         self._deps = deps
         self._clock: Clock = deps.clock or SystemClock()
         self._ids: IdGenerator = deps.ids or UuidIdGenerator()
+        self._lock = threading.Lock()
+        self._cached_day_start_ns: int | None = None
+        self._settled_usd: dict[str, int] = {}
+        self._settled_tok: dict[str, int] = {}
+        self._overrides: dict[str, AgentBudgetOverride | None] | None = None
+        self._usage_gen: int = 0
+        self._override_gen: int = 0
+
+    def import_legacy_overrides(self) -> int:
+        """Import deprecated config.json budgets.agent_overrides into SQLite once idempotently."""
+        cfg = self._deps.config_mgr.current_config()
+        legacy = cfg.budgets.agent_overrides
+        if not legacy:
+            return 0
+        imported = 0
+        migrated_cache: dict[str, AgentBudgetOverride] = {}
+        with self._deps.state.begin_write() as uow:
+            for raw_aid, ov in legacy.items():
+                aid = normalize_agent_id(raw_aid)
+                ag = uow.agents.get(aid)
+                if ag is not None and not ag.budget_override_json:
+                    uow.agents.set_budget_override(aid, ov.model_dump_json())
+                    migrated_cache[aid] = ov
+                    imported += 1
+            uow.commit()
+        if migrated_cache:
+            with self._lock:
+                self._override_gen += 1
+                if self._overrides is not None:
+                    self._overrides.update(migrated_cache)
+        return imported
+
+    def record_settled_usage(
+        self, agent_id: str, *, usd_micro: int, tokens: int, recorded_at_ns: int
+    ) -> None:
+        """Atomically increment O(1) RAM daily counters on LedgerStore usage commit."""
+        day_start_ns, _ = utc_day_window_ns(recorded_at_ns)
+        aid = normalize_agent_id(agent_id)
+        with self._lock:
+            self._usage_gen += 1
+            if self._cached_day_start_ns != day_start_ns:
+                return
+            if tokens:
+                self._settled_tok[aid] = self._settled_tok.get(aid, 0) + tokens
+            if usd_micro:
+                self._settled_usd[aid] = self._settled_usd.get(aid, 0) + usd_micro
+
+    def _apply_seed_locked(
+        self,
+        day_start_ns: int,
+        settled_raw: Mapping[str, tuple[int, int]] | None,
+        agents_raw: Sequence[Any] | None,
+        gens: tuple[int, int],
+    ) -> bool:
+        usage_gen, ov_gen = gens
+        if (
+            settled_raw is not None
+            and self._cached_day_start_ns != day_start_ns
+            and self._usage_gen == usage_gen
+        ):
+            usd_map: dict[str, int] = {}
+            tok_map: dict[str, int] = {}
+            for raw_aid, (api_usd, tot_tok) in settled_raw.items():
+                aid = normalize_agent_id(raw_aid)
+                tok_map[aid] = tok_map.get(aid, 0) + tot_tok
+                if api_usd:
+                    usd_map[aid] = usd_map.get(aid, 0) + api_usd
+            self._settled_usd, self._settled_tok = usd_map, tok_map
+            self._cached_day_start_ns = day_start_ns
+        if agents_raw is not None and self._overrides is None and self._override_gen == ov_gen:
+            self._overrides = {
+                ag.agent_id: parse_agent_budget_override(ag.budget_override_json)
+                for ag in agents_raw
+            }
+        return self._cached_day_start_ns == day_start_ns and self._overrides is not None
+
+    def _ensure_seeded(self, day_start_ns: int) -> None:
+        while True:
+            with self._lock:
+                need_usage = self._cached_day_start_ns != day_start_ns
+                need_overrides = self._overrides is None
+                gens = (self._usage_gen, self._override_gen)
+            if not need_usage and not need_overrides:
+                return
+            with self._deps.state.begin_read() as ro:
+                settled_raw = ro.ledger.summarize_usage_since(day_start_ns) if need_usage else None
+                agents_raw = ro.agents.list() if need_overrides else None
+            with self._lock:
+                if self._apply_seed_locked(day_start_ns, settled_raw, agents_raw, gens):
+                    return
 
     def _aggregate_daily(
         self,
@@ -109,15 +232,10 @@ class CompanyBudgetGuard:
         day_start_ns: int,
         inflight: Sequence[UsageRecordInput],
     ) -> tuple[int, int, dict[str, int], dict[str, int]]:
-        usd_by_agent: dict[str, int] = {}
-        tok_by_agent: dict[str, int] = {}
-        with self._deps.state.begin_read() as ro:
-            settled_by_agent = ro.ledger.summarize_usage_since(day_start_ns)
-        for raw_aid, (api_usd, tot_tok) in settled_by_agent.items():
-            aid = normalize_agent_id(raw_aid)
-            tok_by_agent[aid] = tok_by_agent.get(aid, 0) + tot_tok
-            if api_usd:
-                usd_by_agent[aid] = usd_by_agent.get(aid, 0) + api_usd
+        self._ensure_seeded(day_start_ns)
+        with self._lock:
+            usd_by_agent = dict(self._settled_usd)
+            tok_by_agent = dict(self._settled_tok)
         for live in inflight:
             if live.recorded_at_ns > 0 and live.recorded_at_ns < day_start_ns:
                 continue
@@ -132,6 +250,12 @@ class CompanyBudgetGuard:
             usd_by_agent,
             tok_by_agent,
         )
+
+    def _cached_override(self, agent_id: str) -> AgentBudgetOverride | None:
+        with self._lock:
+            if self._overrides is not None:
+                return self._overrides.get(agent_id)
+        return None
 
     async def _emit_budget_alert(
         self, *, kind: str, scope: str, summary: str, targets: tuple[str, ...], now_ns: int
@@ -160,9 +284,9 @@ class CompanyBudgetGuard:
     async def check_turn(
         self, agent_id: str, *, inflight_usage: Sequence[UsageRecordInput]
     ) -> BudgetCheckDecision:
-        """Evaluate daily USD + token ceilings before forwarding an LLM proxy turn."""
+        """Evaluate daily USD + token ceilings in O(1) RAM before forwarding an LLM turn."""
         self._deps.pause.resume_expired()
-        cfg = self._deps.config_mgr.get().config
+        cfg = self._deps.config_mgr.current_config()
         if not cfg.budgets.enabled:
             return BudgetCheckDecision(allowed=True)
         now_ns = self._clock.now_ns()
@@ -190,7 +314,7 @@ class CompanyBudgetGuard:
             return BudgetCheckDecision(False, "company:all", msg, None)
 
         clean_aid = normalize_agent_id(agent_id)
-        lim_usd, lim_tok = _effective_agent_limits(cfg, clean_aid)
+        lim_usd, lim_tok = _effective_agent_limits(cfg, self._cached_override(clean_aid))
         ag_usd = usd_map.get(clean_aid, 0)
         ag_tok = tok_map.get(clean_aid, 0)
         if (lim_usd > 0 and ag_usd >= lim_usd) or (lim_tok > 0 and ag_tok >= lim_tok):
@@ -217,90 +341,50 @@ class CompanyBudgetGuard:
             return BudgetCheckDecision(False, f"agent:{clean_aid}", msg, next_mid_ns)
         return BudgetCheckDecision(allowed=True)
 
-    def _validate_override(self, req: BudgetOverrideRequest, cfg: RuntimeConfig) -> str:
+    def validate_agent_override(self, req: BudgetOverrideRequest) -> str:
+        """Pre-validate a budget override request before committing sibling agent mutations."""
+        cfg = self._deps.config_mgr.current_config()
         clean_aid = normalize_agent_id(req.agent_id)
         with self._deps.state.begin_read() as ro:
             ag = ro.agents.get(clean_aid)
             work = ro.collab.get_work_item(req.work_id) if req.work_id else None
         if ag is None or ag.status != "active":
             raise NotFoundError(f"Active agent '{clean_aid}' not found.")
-        if req.daily_usd_minor is None and req.daily_tokens is None:
-            raise ValidationFailedError("Specify daily_usd_minor and/or daily_tokens.")
-        if is_board_actor(req.actor_id, cfg):
-            return clean_aid
-        if req.actor_id.startswith("agent:") and normalize_agent_id(req.actor_id) == clean_aid:
-            raise PolicyDeniedError(
-                f"Agent '{clean_aid}' cannot raise its own daily budget.",
-                hint="Request a supervisor or Board operator to raise your daily budget.",
-            )
-        if not req.reason.strip():
-            raise ValidationFailedError("Supervisor budget override requires a non-empty 'reason'.")
-        if not req.work_id or work is None:
-            raise ValidationFailedError(
-                "Supervisor budget override requires an existing 'work_id' justification."
-            )
-        b = cfg.budgets
-        if (
-            req.daily_usd_minor is not None
-            and b.company_daily_usd_minor > 0
-            and req.daily_usd_minor > b.company_daily_usd_minor
-        ):
-            raise PolicyDeniedError(
-                f"Override daily_usd_minor={req.daily_usd_minor} exceeds company ceiling "
-                f"{b.company_daily_usd_minor}."
-            )
-        if (
-            req.daily_tokens is not None
-            and b.company_daily_tokens > 0
-            and req.daily_tokens > b.company_daily_tokens
-        ):
-            raise PolicyDeniedError(
-                f"Override daily_tokens={req.daily_tokens} exceeds company ceiling "
-                f"{b.company_daily_tokens}."
-            )
+        _validate_override_fields(req, cfg, clean_aid=clean_aid, has_work=work is not None)
         return clean_aid
 
-    def validate_agent_override(self, req: BudgetOverrideRequest) -> str:
-        """Pre-validate a budget override request before committing sibling agent mutations."""
-        return self._validate_override(req, self._deps.config_mgr.get().config)
-
-    def set_agent_override(self, req: BudgetOverrideRequest) -> dict[str, Any]:
-        """Persist audited per-agent budget override and clear auto-pause on headroom."""
-        now_ns = self._clock.now_ns()
-        for attempt in range(3):
-            snap = self._deps.config_mgr.get()
-            cfg = snap.config
-            clean_aid = self._validate_override(req, cfg)
-            prev = cfg.budgets.agent_overrides.get(clean_aid)
-            next_usd = (
+    def prepare_override_in_uow(
+        self, uow: UnitOfWork, req: BudgetOverrideRequest, *, now_ns: int
+    ) -> tuple[str, dict[str, Any]]:
+        """Validate & write agents.budget_override_json + audit inside an active write UoW."""
+        cfg = self._deps.config_mgr.current_config()
+        clean_aid = normalize_agent_id(req.agent_id)
+        ag = uow.agents.get(clean_aid)
+        if ag is None or ag.status != "active":
+            raise NotFoundError(f"Active agent '{clean_aid}' not found.")
+        work = uow.collab.get_work_item(req.work_id) if req.work_id else None
+        _validate_override_fields(req, cfg, clean_aid=clean_aid, has_work=work is not None)
+        prev = parse_agent_budget_override(ag.budget_override_json)
+        entry: dict[str, Any] = {
+            "daily_usd_minor": (
                 req.daily_usd_minor
                 if req.daily_usd_minor is not None
                 else (prev.daily_usd_minor if prev else None)
-            )
-            next_tok = (
+            ),
+            "daily_tokens": (
                 req.daily_tokens
                 if req.daily_tokens is not None
                 else (prev.daily_tokens if prev else None)
-            )
-            entry = {
-                "daily_usd_minor": next_usd,
-                "daily_tokens": next_tok,
-                "updated_by": req.actor_id,
-                "reason": req.reason.strip(),
-                "work_id": req.work_id,
-                "updated_at_ns": now_ns,
-            }
-            try:
-                updated_snap = self._deps.config_mgr.patch(
-                    {"budgets": {"agent_overrides": {clean_aid: entry}}},
-                    base_hash=snap.base_hash,
-                )
-                break
-            except VersionConflictError:
-                if attempt >= 2:
-                    raise
+            ),
+            "updated_by": req.actor_id,
+            "reason": req.reason.strip(),
+            "work_id": req.work_id,
+            "updated_at_ns": now_ns,
+        }
+        uow.agents.set_budget_override(clean_aid, json.dumps(entry, sort_keys=True))
         if self._deps.audit is not None:
-            self._deps.audit.record(
+            self._deps.audit.record_in_uow(
+                uow,
                 AuditEventInput(
                     actor_id=req.actor_id,
                     action="agent.budget_override",
@@ -308,29 +392,52 @@ class CompanyBudgetGuard:
                     outcome="allowed",
                     reason_code="budget_override_updated",
                     metadata=entry,
-                )
+                ),
+                now_ns=now_ns,
             )
+        return clean_aid, entry
+
+    def after_override_committed(
+        self, agent_id: str, entry: Mapping[str, Any], *, actor_id: str, now_ns: int
+    ) -> None:
+        """Update RAM override cache and clear auto-pause when new ceiling restores headroom."""
+        clean_aid = normalize_agent_id(agent_id)
+        parsed = AgentBudgetOverride.model_validate(dict(entry))
+        with self._lock:
+            self._override_gen += 1
+            if self._overrides is not None:
+                self._overrides[clean_aid] = parsed
         paused = self._deps.pause.is_paused(agent_id=clean_aid)
-        if paused is not None and paused.scope == f"agent:{clean_aid}" and paused.auto_resume_at_ns:
-            day_start_ns, _ = utc_day_window_ns(now_ns)
-            inflight = self._deps.inflight_provider() if self._deps.inflight_provider else ()
-            _, _, usd_map, tok_map = self._aggregate_daily(
-                updated_snap.config, day_start_ns=day_start_ns, inflight=inflight
+        if paused is None or paused.scope != f"agent:{clean_aid}" or not paused.auto_resume_at_ns:
+            return
+        cfg = self._deps.config_mgr.current_config()
+        day_start_ns, _ = utc_day_window_ns(now_ns)
+        inflight = self._deps.inflight_provider() if self._deps.inflight_provider else ()
+        _, _, usd_map, tok_map = self._aggregate_daily(
+            cfg, day_start_ns=day_start_ns, inflight=inflight
+        )
+        lim_usd, lim_tok = _effective_agent_limits(cfg, parsed)
+        if (lim_usd <= 0 or usd_map.get(clean_aid, 0) < lim_usd) and (
+            lim_tok <= 0 or tok_map.get(clean_aid, 0) < lim_tok
+        ):
+            self._deps.pause.resume(
+                f"agent:{clean_aid}",
+                reason=f"Budget override raised by {actor_id}",
+                actor_id=actor_id,
             )
-            lim_usd, lim_tok = _effective_agent_limits(updated_snap.config, clean_aid)
-            usd_ok = lim_usd <= 0 or usd_map.get(clean_aid, 0) < lim_usd
-            tok_ok = lim_tok <= 0 or tok_map.get(clean_aid, 0) < lim_tok
-            if usd_ok and tok_ok:
-                self._deps.pause.resume(
-                    f"agent:{clean_aid}",
-                    reason=f"Budget override raised by {req.actor_id}",
-                    actor_id=req.actor_id,
-                )
+
+    def set_agent_override(self, req: BudgetOverrideRequest) -> dict[str, Any]:
+        """Persist audited per-agent budget override atomically in SQLite & refresh pause."""
+        now_ns = self._clock.now_ns()
+        with self._deps.state.begin_write() as uow:
+            clean_aid, entry = self.prepare_override_in_uow(uow, req, now_ns=now_ns)
+            uow.commit()
+        self.after_override_committed(clean_aid, entry, actor_id=req.actor_id, now_ns=now_ns)
         return entry
 
     def snapshot(self) -> dict[str, Any]:
         """Return authoritative daily budget status for :8080 Board overview & Finance UI."""
-        cfg = self._deps.config_mgr.get().config
+        cfg = self._deps.config_mgr.current_config()
         now_ns = self._clock.now_ns()
         day_start_ns, next_mid_ns = utc_day_window_ns(now_ns)
         inflight = self._deps.inflight_provider() if self._deps.inflight_provider else ()
@@ -341,8 +448,8 @@ class CompanyBudgetGuard:
             agents = ro.agents.list(status="active")
         by_agent = []
         for ag in agents:
-            lim_usd, lim_tok = _effective_agent_limits(cfg, ag.agent_id)
-            ov = cfg.budgets.agent_overrides.get(ag.agent_id)
+            ov = parse_agent_budget_override(ag.budget_override_json)
+            lim_usd, lim_tok = _effective_agent_limits(cfg, ov)
             paused = self._deps.pause.is_paused(agent_id=ag.agent_id)
             by_agent.append(
                 {
@@ -376,4 +483,10 @@ class CompanyBudgetGuard:
         }
 
 
-__all__ = ["BudgetGuardDeps", "BudgetOverrideRequest", "CompanyBudgetGuard", "utc_day_window_ns"]
+__all__ = [
+    "BudgetGuardDeps",
+    "BudgetOverrideRequest",
+    "CompanyBudgetGuard",
+    "parse_agent_budget_override",
+    "utc_day_window_ns",
+]

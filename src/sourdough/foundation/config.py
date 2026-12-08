@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import tempfile
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -14,7 +16,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from sourdough.foundation.config_patch import (
     LOCAL_PROXY_HOSTS,
+    apply_env_overrides,
     apply_rfc7396_patch,
+    collect_env_overrides,
     compute_config_hash,
     validate_secret_ref,
 )
@@ -102,7 +106,7 @@ class NatsConfig(_StrictModel):
 
 
 class EventsConfig(_StrictModel):
-    transport: Literal["sql", "nats", "cloudflare"] = Field(
+    transport: Literal["sql", "nats"] = Field(
         default="sql", json_schema_extra={"reload": "restart_required"}
     )
     nats: NatsConfig = Field(default_factory=NatsConfig)
@@ -319,41 +323,21 @@ class ConfigSnapshot:
     env_overrides: dict[str, str]
 
 
-def _collect_env_overrides(environ: Mapping[str, str]) -> dict[str, str]:
-    mapping = {
-        "SOURDOUGH_INSTANCE_ID": "instance_id",
-        "SOURDOUGH_SANDBOX_RUNTIME": "sandbox.runtime",
-        "SOURDOUGH_SANDBOX_IMAGE": "sandbox.image",
-        "SOURDOUGH_DOCKER_PROXY_URL": "sandbox.docker.socket_proxy_url",
-        "SOURDOUGH_DOCKER_NETWORK": "sandbox.docker.network_name",
-        "SOURDOUGH_SECRETS_BACKEND": "secrets.backend",
-        "SOURDOUGH_SANDBOX_PROXY_BIND_HOST": "sandbox_proxy.bind_host",
-        "SOURDOUGH_SANDBOX_PROXY_BIND_PORT": "sandbox_proxy.bind_port",
-        "SOURDOUGH_SANDBOX_PROXY_ADVERTISED_URL": "sandbox_proxy.advertised_url",
-        "SOURDOUGH_ADMIN_BIND_HOST": "admin_ingress.bind_host",
-        "SOURDOUGH_ADMIN_BIND_PORT": "admin_ingress.bind_port",
-        "NATS_URL": "events.nats.url",
-    }
-    return {path: environ[var] for var, path in mapping.items() if environ.get(var)}
+_RUNTIME_CONFIG_JSON_SCHEMA: dict[str, Any] = RuntimeConfig.model_json_schema()
 
 
-def _apply_env_overrides(raw: dict[str, Any], overrides: Mapping[str, str]) -> dict[str, Any]:
-    merged: dict[str, Any] = json.loads(json.dumps(raw))
-    for path, val in overrides.items():
-        parts = path.split(".")
-        cursor = merged
-        for part in parts[:-1]:
-            nxt = cursor.setdefault(part, {})
-            if not isinstance(nxt, dict):
-                nxt = {}
-                cursor[part] = nxt
-            cursor = nxt
-        cursor[parts[-1]] = val
-    return merged
+@dataclass(frozen=True, slots=True)
+class _CachedConfigState:
+    mtime_ns: int
+    size: int
+    env_key: tuple[tuple[str, str], ...]
+    authored: dict[str, Any]
+    base_hash: str
+    effective: RuntimeConfig
 
 
 class ConfigManager:
-    """Manages atomic persistence, CAS updates, and env-override resolution for config.json."""
+    """Manages atomic persistence, stat-cached reads, CAS updates & env-override resolution."""
 
     def __init__(
         self,
@@ -363,6 +347,20 @@ class ConfigManager:
     ) -> None:
         self._path = config_path
         self._environ = os.environ if environ is None else environ
+        self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._cache: _CachedConfigState | None = None
+
+    @property
+    def config_path(self) -> pathlib.Path:
+        return self._path
+
+    def _stat_key(self) -> tuple[int, int]:
+        try:
+            st = self._path.stat()
+        except FileNotFoundError:
+            return (-1, -1)
+        return (st.st_mtime_ns, st.st_size)
 
     def _read_authored(self) -> dict[str, Any]:
         if not self._path.exists():
@@ -374,36 +372,77 @@ class ConfigManager:
             raise ValidationFailedError("config.json contains reserved redaction sentinel.")
         return RuntimeConfig.model_validate(parsed).model_dump(mode="json")
 
+    def _build_effective(
+        self, authored: dict[str, Any], env_overrides: Mapping[str, str]
+    ) -> RuntimeConfig:
+        effective_raw = apply_env_overrides(authored, env_overrides)
+        try:
+            return RuntimeConfig.model_validate(effective_raw)
+        except ValidationError as exc:
+            raise ValidationFailedError(f"Invalid effective RuntimeConfig: {exc}") from None
+
+    def _load_cached(self) -> tuple[_CachedConfigState, dict[str, str]]:
+        env_overrides = collect_env_overrides(self._environ)
+        env_key = tuple(sorted(env_overrides.items()))
+        mtime_ns, size = self._stat_key()
+        with self._lock:
+            cached = self._cache
+            if (
+                cached is not None
+                and cached.mtime_ns == mtime_ns
+                and cached.size == size
+                and cached.env_key == env_key
+            ):
+                return cached, env_overrides
+        authored = self._read_authored()
+        base_hash = compute_config_hash(authored)
+        effective = self._build_effective(authored, env_overrides)
+        mtime_after, size_after = self._stat_key()
+        state = _CachedConfigState(
+            mtime_ns=mtime_ns,
+            size=size,
+            env_key=env_key,
+            authored=authored,
+            base_hash=base_hash,
+            effective=effective,
+        )
+        if mtime_after == mtime_ns and size_after == size:
+            with self._lock:
+                self._cache = state
+        return state, env_overrides
+
     def _atomic_write(self, data: Mapping[str, Any]) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        tmp = self._path.with_suffix(".json.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd, tmp_name = tempfile.mkstemp(dir=self._path.parent, prefix=".config-", suffix=".tmp")
+        tmp = pathlib.Path(tmp_name)
+        fd_owned = True
         try:
+            os.fchmod(fd, 0o600)
+            fd_owned = False
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(data, handle, indent=2, sort_keys=True, ensure_ascii=False)
                 handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp, self._path)
-            os.chmod(self._path, 0o600)
         except Exception:
+            if fd_owned:
+                os.close(fd)
             tmp.unlink(missing_ok=True)
             raise
 
+    def current_config(self) -> RuntimeConfig:
+        """Return stat-cached effective RuntimeConfig with zero disk reads on steady-state paths."""
+        state, _ = self._load_cached()
+        return state.effective
+
     def get(self) -> ConfigSnapshot:
-        """Load effective RuntimeConfig alongside authored base_hash and JSON Schema."""
-        authored = self._read_authored()
-        base_hash = compute_config_hash(authored)
-        env_overrides = _collect_env_overrides(self._environ)
-        effective_raw = _apply_env_overrides(authored, env_overrides)
-        try:
-            effective = RuntimeConfig.model_validate(effective_raw)
-        except ValidationError as exc:
-            raise ValidationFailedError(f"Invalid effective RuntimeConfig: {exc}") from None
+        """Load effective RuntimeConfig alongside authored base_hash and precomputed JSON Schema."""
+        state, env_overrides = self._load_cached()
         return ConfigSnapshot(
-            config=effective,
-            base_hash=base_hash,
-            json_schema=RuntimeConfig.model_json_schema(),
+            config=state.effective,
+            base_hash=state.base_hash,
+            json_schema=_RUNTIME_CONFIG_JSON_SCHEMA,
             env_overrides=env_overrides,
         )
 
@@ -414,21 +453,29 @@ class ConfigManager:
         base_hash: str,
         replace_paths: Sequence[str] = (),
     ) -> ConfigSnapshot:
-        """Apply CAS-guarded RFC 7396 Merge Patch and persist atomically."""
-        authored = self._read_authored()
-        current_hash = compute_config_hash(authored)
-        if base_hash != current_hash:
-            raise VersionConflictError(
-                "Configuration changed concurrently (stale base_hash).",
-                hint="Call GET /v1/admin/config to refresh base_hash before retrying.",
-            )
-        merged = apply_rfc7396_patch(authored, patch, replace_paths=replace_paths)
-        try:
-            validated = RuntimeConfig.model_validate(merged).model_dump(mode="json")
-        except ValidationError as exc:
-            raise ValidationFailedError(
-                f"RuntimeConfig validation failed: {exc}",
-                hint="Verify field types, SecretRef syntax, and values against json_schema.",
-            ) from None
-        self._atomic_write(validated)
-        return self.get()
+        """Apply CAS-guarded RFC 7396 Merge Patch, persist atomically, and refresh cache."""
+        with self._write_lock:
+            authored = self._read_authored()
+            if base_hash != compute_config_hash(authored):
+                raise VersionConflictError(
+                    "Configuration changed concurrently (stale base_hash).",
+                    hint="Call GET /v1/admin/config to refresh base_hash before retrying.",
+                )
+            merged = apply_rfc7396_patch(authored, patch, replace_paths=replace_paths)
+            try:
+                validated = RuntimeConfig.model_validate(merged).model_dump(mode="json")
+            except ValidationError as exc:
+                raise ValidationFailedError(
+                    f"RuntimeConfig validation failed: {exc}",
+                    hint="Verify field types, SecretRef syntax, and values against json_schema.",
+                ) from None
+            self._atomic_write(validated)
+            env_overrides = collect_env_overrides(self._environ)
+            env_key = tuple(sorted(env_overrides.items()))
+            mtime_ns, size = self._stat_key()
+            next_hash = compute_config_hash(validated)
+            effective = self._build_effective(validated, env_overrides)
+            state = _CachedConfigState(mtime_ns, size, env_key, validated, next_hash, effective)
+            with self._lock:
+                self._cache = state
+            return ConfigSnapshot(effective, next_hash, _RUNTIME_CONFIG_JSON_SCHEMA, env_overrides)

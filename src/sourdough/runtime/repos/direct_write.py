@@ -27,7 +27,7 @@ class LocalRepoWriteCtx:
     """Internal handle binding LocalGitRepoStore primitives for direct repo mutations."""
 
     bare_repo_path: pathlib.Path
-    repo_write_lock: threading.Lock
+    repo_write_lock: threading.Lock | threading.RLock
     default_branch: str
     run_git: GitRunner
     commit_and_push: Callable[..., str]

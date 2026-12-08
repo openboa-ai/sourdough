@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Unpack
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection, RowMapping
 
+from sourdough.foundation.contracts.state import OutboxStateOptions
 from sourdough.foundation.contracts.state_models import (
     ConnectorOutboxRecord,
     ConnectorRecord,
@@ -19,6 +21,8 @@ from sourdough.foundation.storage.schema import connector_outbox_table, connecto
 
 def _row_to_connector(row: RowMapping) -> ConnectorRecord:
     raw_preset = row.get("preset_id")
+    raw_cursor = row.get("stream_cursor")
+    raw_cursor_ts = row.get("stream_cursor_updated_at_ns")
     return ConnectorRecord(
         connector_id=row["connector_id"],
         name=row["name"],
@@ -32,6 +36,8 @@ def _row_to_connector(row: RowMapping) -> ConnectorRecord:
         call_policy_json=row["call_policy_json"],
         cached_actions_json=str(row.get("cached_actions_json") or "[]"),
         preset_id=str(raw_preset) if isinstance(raw_preset, str) and raw_preset else None,
+        stream_cursor=str(raw_cursor) if isinstance(raw_cursor, str) and raw_cursor else None,
+        stream_cursor_updated_at_ns=int(raw_cursor_ts) if raw_cursor_ts is not None else None,
         status=row["status"],
         created_at_ns=int(row["created_at_ns"]),
         updated_at_ns=int(row["updated_at_ns"]),
@@ -82,6 +88,8 @@ class SqlConnectorStore:
                     call_policy_json=record.call_policy_json,
                     cached_actions_json=record.cached_actions_json,
                     preset_id=record.preset_id,
+                    stream_cursor=record.stream_cursor,
+                    stream_cursor_updated_at_ns=record.stream_cursor_updated_at_ns,
                     status=record.status,
                     created_at_ns=record.created_at_ns,
                     updated_at_ns=record.updated_at_ns,
@@ -154,6 +162,19 @@ class SqlConnectorStore:
         )
         return res.rowcount > 0
 
+    def update_stream_cursor(
+        self, name: str, *, stream_cursor: str | None, updated_at_ns: int
+    ) -> bool:
+        res = self._conn.execute(
+            sa.update(connectors_table)
+            .where(connectors_table.c.name == name)
+            .values(
+                stream_cursor=stream_cursor,
+                stream_cursor_updated_at_ns=updated_at_ns,
+            )
+        )
+        return bool(res.rowcount)
+
     def prepare_outbox(self, record: ConnectorOutboxRecord) -> ConnectorOutboxRecord:
         inserted = insert_or_ignore(
             self._conn,
@@ -222,23 +243,28 @@ class SqlConnectorStore:
         *,
         state: OutboxState,
         updated_at_ns: int,
-        external_ref_id: str | None = None,
-        receipt_redacted_json: str | None = None,
-        error_code: str | None = None,
+        **opts: Unpack[OutboxStateOptions],
     ) -> bool:
+        values: dict[str, object] = {
+            "state": state,
+            "updated_at_ns": updated_at_ns,
+            "external_ref_id": opts.get("external_ref_id"),
+            "receipt_redacted_json": opts.get("receipt_redacted_json"),
+            "error_code": opts.get("error_code"),
+        }
+        if state in {"succeeded", "failed"}:
+            values["next_reconcile_at_ns"] = None
+        elif "next_reconcile_at_ns" in opts:
+            values["next_reconcile_at_ns"] = opts["next_reconcile_at_ns"]
+        if opts.get("increment_attempt"):
+            values["attempt_count"] = connector_outbox_table.c.attempt_count + 1
         res = self._conn.execute(
             sa.update(connector_outbox_table)
             .where(
                 connector_outbox_table.c.outbox_id == outbox_id,
                 connector_outbox_table.c.state.notin_(["succeeded", "failed"]),
             )
-            .values(
-                state=state,
-                updated_at_ns=updated_at_ns,
-                external_ref_id=external_ref_id,
-                receipt_redacted_json=receipt_redacted_json,
-                error_code=error_code,
-            )
+            .values(**values)
         )
         return bool(res.rowcount)
 
@@ -251,4 +277,25 @@ class SqlConnectorStore:
         if states:
             stmt = stmt.where(connector_outbox_table.c.state.in_(list(states)))
         stmt = stmt.limit(max(1, min(limit, 5000)))
+        return [_row_to_outbox(r) for r in self._conn.execute(stmt).mappings()]
+
+    def list_due_outbox_reconciles(
+        self,
+        now_ns: int,
+        *,
+        limit: int = 20,
+        exclude_connector_ids: Sequence[str] | None = None,
+    ) -> Sequence[ConnectorOutboxRecord]:
+        stmt = sa.select(connector_outbox_table).where(
+            connector_outbox_table.c.state == "outcome_unknown",
+            connector_outbox_table.c.next_reconcile_at_ns.is_not(None),
+            connector_outbox_table.c.next_reconcile_at_ns <= now_ns,
+        )
+        if exclude_connector_ids:
+            stmt = stmt.where(
+                connector_outbox_table.c.connector_id.notin_(list(exclude_connector_ids))
+            )
+        stmt = stmt.order_by(connector_outbox_table.c.next_reconcile_at_ns.asc()).limit(
+            max(1, min(limit, MAX_STORAGE_ROWS))
+        )
         return [_row_to_outbox(r) for r in self._conn.execute(stmt).mappings()]

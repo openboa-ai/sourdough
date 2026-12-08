@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -283,17 +284,19 @@ async def _agent_update(
             reason=args.reason,
             work_id=args.work_id,
         )
-        agents.budget_guard.validate_agent_override(override_req)
     updated = agents.update(
         args.agent_id,
         execution_profile_ref=args.execution_profile_ref,
         mission=args.mission,
         role=args.role,
         actor_id=req.actor_id,
+        budget_override=override_req,
     )
-    budget_override: dict[str, Any] | None = None
-    if override_req is not None and agents.budget_guard is not None:
-        budget_override = agents.budget_guard.set_agent_override(override_req)
+    budget_override: dict[str, Any] | None = (
+        json.loads(updated.budget_override_json)
+        if override_req is not None and updated.budget_override_json
+        else None
+    )
     exec_id = agents.executive_agent_id()
     targets: tuple[str, ...] = (
         (exec_id,) if args.mission is not None and updated.agent_id != exec_id else ()

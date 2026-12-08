@@ -47,7 +47,7 @@ class LocalGitRepoStore:
     def __init__(self, bare_repo_path: pathlib.Path, *, default_branch: str = "main") -> None:
         self.bare_repo_path = bare_repo_path
         self.default_branch = default_branch
-        self.repo_write_lock = threading.Lock()
+        self.repo_write_lock = threading.RLock()
 
     def _git(
         self,

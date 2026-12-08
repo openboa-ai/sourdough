@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pathlib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
@@ -95,6 +96,7 @@ class DispatcherHooks:
     on_shift_settled: Callable[[str], None] | None = None
     reconcile_sandboxes: Callable[[str], ReconcileReport] | None = None
     destroy_agent_sandbox: Callable[[str, str], int] | None = None
+    data_dir: pathlib.Path | None = None
     clock: Clock | None = None
     ids: IdGenerator | None = None
 

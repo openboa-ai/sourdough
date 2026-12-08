@@ -88,7 +88,10 @@ class CompanyAdminProductionOps:
             )
         )
         self._oauth = ConnectorOAuthService(
-            connectors=deps.connectors, audit=deps.audit, clock=deps.clock
+            connectors=deps.connectors,
+            audit=deps.audit,
+            clock=deps.clock,
+            state_dir=deps.config_mgr.config_path.parent / "state" / "oauth_pkce",
         )
 
     async def get_overview(self) -> BoardOverviewDto:

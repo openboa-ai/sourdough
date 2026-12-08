@@ -185,7 +185,7 @@ def init_ports(
 ) -> tuple[ConfigManager, SqlStateStore, SecretStore, RepoStore, SandboxRuntime, EventTransport]:
     """Instantiate all 5 Pluggable Ports inside data_dir."""
     config_mgr = ConfigManager(data_dir / "config.json")
-    cfg: RuntimeConfig = config_mgr.get().config
+    cfg: RuntimeConfig = config_mgr.current_config()
     configure_telemetry(
         TelemetryConfig(
             service_name="sourdough-server",
@@ -264,7 +264,7 @@ class AdminStackInput:
 
 @dataclass(frozen=True, slots=True)
 class Wave3GuardsInput:
-    """Bundled Composition-Root inputs for Wave 3 audit, verify & budget guards."""
+    """Bundled Composition-Root inputs for audit, verify & budget guards."""
 
     state: SqlStateStore
     config_mgr: ConfigManager
@@ -277,17 +277,18 @@ class Wave3GuardsInput:
     sandbox: SandboxRuntime
     tokens: ShiftTokenRegistry
     llm_proxy: LlmProxyService
+    ledger: LedgerService | None = None
 
 
 def wire_wave3_runtime_guards(inp: Wave3GuardsInput) -> CompanyBudgetGuard:
-    """Attach Wave 3 audit, Plane 1 verification, and dual-budget thermostat guards."""
+    """Attach audit, Plane 1 verification, and dual-budget thermostat guards."""
     inp.gateway.set_audit_service(inp.audit)
     inp.publish_coordinator.set_branch_verifier(
         SandboxBranchVerifier(
             BranchVerifierDeps(
                 sandbox=inp.sandbox,
                 tokens=inp.tokens,
-                config_provider=lambda: inp.config_mgr.get().config,
+                config_provider=inp.config_mgr.current_config,
             )
         )
     )
@@ -301,6 +302,13 @@ def wire_wave3_runtime_guards(inp: Wave3GuardsInput) -> CompanyBudgetGuard:
             inflight_provider=inp.llm_proxy.snapshot_all_usage,
         )
     )
+    budget_guard.import_legacy_overrides()
+    if inp.ledger is not None:
+        inp.ledger.set_on_usage_recorded(
+            lambda aid, usd, tok, ts: budget_guard.record_settled_usage(
+                aid, usd_micro=usd, tokens=tok, recorded_at_ns=ts
+            )
+        )
     inp.llm_proxy.set_budget_guard(budget_guard)
     inp.agents.set_budget_guard(budget_guard)
     return budget_guard
@@ -377,7 +385,7 @@ def build_admin_stack(
                 work_board=inp.work_board,
                 timers=inp.timers,
                 audit=inp.audit,
-                config_provider=lambda: inp.config_mgr.get().config,
+                config_provider=inp.config_mgr.current_config,
             ),
             event_hub=event_hub,
             transport=inp.events,
@@ -400,7 +408,7 @@ def build_admin_stack(
             pause_guard=inp.pause,
             revoke_shift_token=inp.tokens.revoke_shift,
             interrupt_shift=inp.interrupt_shift,
-            config_provider=lambda: inp.config_mgr.get().config,
+            config_provider=inp.config_mgr.current_config,
         )
     )
     admin_prod = CompanyAdminProductionOps(

@@ -9,7 +9,9 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from sourdough.company.access import ActionCandidate, PolicyService
 from sourdough.company.connectors.catalog import (
+    connector_action_descriptor,
     connector_list_descriptor,
     connector_view_descriptor,
     describe_adapter_views,
@@ -28,7 +30,7 @@ from sourdough.foundation.contracts.connector import (
     ConnectorPresetManifest,
     SelfDescribingConnectorAdapter,
 )
-from sourdough.foundation.contracts.proxy import ActionCallRequest
+from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor
 from sourdough.foundation.contracts.state_models import ConnectorRecord
 from sourdough.foundation.errors import PreconditionFailedError, ValidationFailedError
 from sourdough.foundation.scrubbing import scrub_text
@@ -97,7 +99,109 @@ def _resolve_agent_guide(
     return _truncate_utf8(scrub_text(chosen), MAX_AGENT_GUIDE_BYTES)
 
 
-def _format_detail_entry(rec: ConnectorRecord, deps: ConnectorDiscoveryDeps) -> dict[str, Any]:
+@dataclass(frozen=True, slots=True)
+class ConnectorVisibility:
+    """Per-connector authorized action names and connector.view visibility for non-Board actors."""
+
+    allowed_actions: frozenset[str]
+    can_view: bool
+
+
+def _requires_explicit_ro(
+    adapters: Mapping[str, ConnectorAdapter] | None, adapter_type: str
+) -> bool:
+    if adapters is None:
+        return False
+    adapter = adapters.get(adapter_type)
+    if adapter is None:
+        return True
+    return bool(adapter.capabilities.requires_explicit_read_only_policy)
+
+
+def build_connector_action_candidates(
+    connectors: Sequence[ConnectorRecord],
+    *,
+    hydrate_actions: Callable[[ConnectorRecord], Sequence[ConnectorActionSpec]],
+    adapters: Mapping[str, ConnectorAdapter] | None = None,
+) -> list[tuple[ActionDescriptor, str | None, Mapping[str, Any]]]:
+    """Assemble (descriptor, resource, context) candidates for partial IAM evaluation."""
+    items: list[tuple[ActionDescriptor, str | None, Mapping[str, Any]]] = [
+        (connector_list_descriptor(), "connector:*", {})
+    ]
+    active = [rec for rec in connectors if rec.status == "active"]
+    view_desc = connector_view_descriptor()
+    if not active:
+        items.append((view_desc, None, {}))
+        return items
+    for rec in active:
+        res = f"connector:{rec.name}"
+        ctx: Mapping[str, Any] = {"env": rec.environment}
+        items.append((view_desc, res, ctx))
+        pol = parse_call_policy(json.loads(rec.call_policy_json or "{}"))
+        req_ro = _requires_explicit_ro(adapters, rec.adapter_type)
+        for spec in hydrate_actions(rec):
+            items.append(
+                (
+                    connector_action_descriptor(
+                        rec.name,
+                        spec,
+                        requires_explicit_read_only=req_ro,
+                        call_policy=pol,
+                    ),
+                    res,
+                    ctx,
+                )
+            )
+    return items
+
+
+def filter_connectors_for_actor(
+    connectors: Sequence[ConnectorRecord],
+    *,
+    actor_id: str,
+    policies: PolicyService | None,
+    hydrate_actions: Callable[[ConnectorRecord], Sequence[ConnectorActionSpec]],
+) -> tuple[list[ConnectorRecord], dict[str, ConnectorVisibility] | None]:
+    """Filter connectors for non-Board actors to those with >=1 authorized action or view."""
+    if policies is None or policies.is_board_actor(actor_id):
+        return list(connectors), None
+    candidates: list[ActionCandidate] = []
+    action_names_by_conn: dict[str, list[str]] = {}
+    for rec in connectors:
+        res = f"connector:{rec.name}"
+        ctx = {"env": rec.environment}
+        candidates.append(ActionCandidate(action="connector.view", resource=res, context=ctx))
+        names: list[str] = []
+        for spec in hydrate_actions(rec):
+            full = f"connector.{rec.name}.{spec.name}"
+            names.append(full)
+            candidates.append(ActionCandidate(action=full, resource=res, context=ctx))
+        action_names_by_conn[rec.name] = names
+    allowed = {
+        (c.action, c.resource) for c in policies.filter_authorized_candidates(actor_id, candidates)
+    }
+    visible: list[ConnectorRecord] = []
+    visibility: dict[str, ConnectorVisibility] = {}
+    for rec in connectors:
+        res = f"connector:{rec.name}"
+        can_view = ("connector.view", res) in allowed
+        allowed_acts = frozenset(
+            name for name in action_names_by_conn[rec.name] if (name, res) in allowed
+        )
+        if can_view or allowed_acts:
+            visible.append(rec)
+            visibility[rec.name] = ConnectorVisibility(
+                allowed_actions=allowed_acts, can_view=can_view
+            )
+    return visible, visibility
+
+
+def _format_detail_entry(
+    rec: ConnectorRecord,
+    deps: ConnectorDiscoveryDeps,
+    *,
+    visibility: ConnectorVisibility | None = None,
+) -> dict[str, Any]:
     adapter = deps.adapters.get(rec.adapter_type)
     preset = next((p for p in deps.presets if rec.preset_id and p.preset_id == rec.preset_id), None)
     pol = parse_call_policy(json.loads(rec.call_policy_json or "{}"))
@@ -117,9 +221,10 @@ def _format_detail_entry(rec: ConnectorRecord, deps: ConnectorDiscoveryDeps) -> 
             "input_schema": dict(spec.input_schema),
         }
         for spec in deps.hydrate_actions(rec)
+        if visibility is None or f"connector.{rec.name}.{spec.name}" in visibility.allowed_actions
     ]
     views: list[dict[str, str]] = []
-    if adapter is not None:
+    if adapter is not None and (visibility is None or visibility.can_view):
         try:
             views = describe_adapter_views(adapter, deps.parse_config(rec, adapter))
         except Exception:
@@ -162,6 +267,7 @@ def build_connector_list_payload(
     *,
     detail: bool = False,
     deps: ConnectorDiscoveryDeps | None = None,
+    visibility: Mapping[str, ConnectorVisibility] | None = None,
 ) -> dict[str, Any]:
     """Serialize connectors for connector.list (compact default or rich detail=True)."""
     if not detail or deps is None:
@@ -176,7 +282,39 @@ def build_connector_list_payload(
                 for c in connectors
             ]
         }
-    return {"connectors": [_format_detail_entry(c, deps) for c in connectors]}
+    empty_vis = ConnectorVisibility(allowed_actions=frozenset(), can_view=False)
+    return {
+        "connectors": [
+            _format_detail_entry(
+                c,
+                deps,
+                visibility=visibility.get(c.name, empty_vis) if visibility is not None else None,
+            )
+            for c in connectors
+        ]
+    }
+
+
+def invoke_connector_list_action(
+    request: ActionCallRequest,
+    *,
+    connectors: Sequence[ConnectorRecord],
+    policies: PolicyService | None,
+    deps: ConnectorDiscoveryDeps,
+) -> dict[str, Any]:
+    """Filter connectors by actor policy and serialize compact or detailed discovery payload."""
+    visible, visibility = filter_connectors_for_actor(
+        connectors,
+        actor_id=request.actor_id,
+        policies=policies,
+        hydrate_actions=deps.hydrate_actions,
+    )
+    return build_connector_list_payload(
+        visible,
+        detail=bool(request.args.get("detail", False)),
+        deps=deps,
+        visibility=visibility,
+    )
 
 
 async def invoke_connector_view_action(
@@ -215,8 +353,12 @@ async def invoke_connector_view_action(
 
 __all__ = [
     "ConnectorDiscoveryDeps",
+    "ConnectorVisibility",
+    "build_connector_action_candidates",
     "build_connector_list_payload",
     "connector_list_descriptor",
     "connector_view_descriptor",
+    "filter_connectors_for_actor",
+    "invoke_connector_list_action",
     "invoke_connector_view_action",
 ]

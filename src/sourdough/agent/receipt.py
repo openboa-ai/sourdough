@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from sourdough.foundation.contracts.execution import (
+    ShiftActionSummary,
     ShiftActionTrace,
     ShiftExecutionInput,
     ShiftReceipt,
@@ -17,7 +18,7 @@ from sourdough.foundation.contracts.state_models import ShiftStatus
 from sourdough.foundation.scrubbing import scrub_text, scrub_value
 
 MAX_SUMMARY_CHARS = 800
-MAX_STORED_ACTIONS = 64
+MAX_STORED_ACTIONS = 128
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,7 +38,7 @@ class ReceiptBuildInput:
     error_code: str | None
     git_status: str
     parsed_output: ParsedAgentOutput
-    actions: Sequence[ShiftActionTrace] = ()
+    actions: Sequence[ShiftActionTrace] | ShiftActionSummary = ()
     usage: Sequence[UsageRecordInput] = ()
     changed_files: Sequence[str] = ()
     branches_pushed: Sequence[str] = ()
@@ -143,10 +144,32 @@ def parse_acp_ndjson(stdout: bytes, stderr: bytes = b"") -> ParsedAgentOutput:
     )
 
 
+def _resolve_action_stats(
+    actions: Sequence[ShiftActionTrace] | ShiftActionSummary,
+) -> tuple[tuple[ShiftActionTrace, ...], int, int, int, int]:
+    if isinstance(actions, ShiftActionSummary):
+        stored = tuple(actions.traces[:MAX_STORED_ACTIONS])
+        extra_omitted = max(0, len(actions.traces) - len(stored))
+        return (
+            stored,
+            actions.total_actions,
+            actions.mutating_actions,
+            actions.denied_actions,
+            actions.omitted_actions + extra_omitted,
+        )
+    all_traces = tuple(actions)
+    stored = all_traces[:MAX_STORED_ACTIONS]
+    mutating = sum(1 for a in all_traces if a.mutating and a.outcome == "allowed")
+    denied = sum(1 for a in all_traces if a.outcome == "denied")
+    omitted = len(all_traces) - len(stored)
+    return stored, len(all_traces), mutating, denied, omitted
+
+
 def build_shift_receipt(shift: ShiftExecutionInput, details: ReceiptBuildInput) -> ShiftReceipt:
     """Assemble one authoritative ShiftReceipt and compute exact no_op semantics."""
-    action_tuple = tuple(details.actions[:MAX_STORED_ACTIONS])
-    mutating_count = sum(1 for a in details.actions if a.mutating and a.outcome == "allowed")
+    action_tuple, total_actions, mutating_count, denied_actions, omitted_actions = (
+        _resolve_action_stats(details.actions)
+    )
     pushed = tuple(dict.fromkeys(b for b in details.branches_pushed if b))
     no_op = (
         details.status == "succeeded"
@@ -171,6 +194,9 @@ def build_shift_receipt(shift: ShiftExecutionInput, details: ReceiptBuildInput) 
         no_op=no_op,
         error_code=details.error_code,
         mutating_action_count=mutating_count,
+        total_actions=total_actions,
+        denied_actions=denied_actions,
+        omitted_actions=omitted_actions,
         actions=action_tuple,
         llm_requests=sum(u.request_count for u in details.usage),
         input_tokens=sum(u.input_tokens for u in details.usage),
@@ -195,6 +221,9 @@ def serialize_receipt(receipt: ShiftReceipt) -> dict[str, Any]:
         "no_op": receipt.no_op,
         "error_code": receipt.error_code,
         "mutating_action_count": receipt.mutating_action_count,
+        "total_actions": receipt.total_actions,
+        "denied_actions": receipt.denied_actions,
+        "omitted_actions": receipt.omitted_actions,
         "actions": [
             {
                 "action": a.action,

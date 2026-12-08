@@ -2,17 +2,16 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 
 import httpx
 
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
-from sourdough.foundation.contracts.oauth import normalize_secret_key
 from sourdough.foundation.contracts.proxy import LlmAuthAlert, RefreshedLlmCredential
 from sourdough.foundation.contracts.secrets import SecretStore
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
 from sourdough.foundation.errors import SourdoughError, UnauthorizedError
+from sourdough.foundation.oauth import SingleFlightRefresher, normalize_secret_key
 from sourdough.foundation.telemetry import get_logger
 from sourdough.runtime.proxy.llm_codec import ProviderEndpoint
 from sourdough.runtime.proxy.llm_refreshers import (
@@ -76,15 +75,14 @@ class LlmCredentialManager:
         self._clock: Clock = clock or SystemClock()
         self._ids: IdGenerator = UuidIdGenerator()
         self._proactive_skew_ns = max(0, proactive_skew_ns)
-        self._locks: dict[str, asyncio.Lock] = {}
+        self._flight = SingleFlightRefresher()
         self._cache: dict[str, str] = {}
         self._broken: dict[str, LlmAuthAlert] = {}
-        self._generations: dict[str, int] = {}
 
     def invalidate(self, key_or_ref: str) -> None:
         """Clear cached token, clear breaker, and bump generation to fence in-flight refreshes."""
         key = normalize_secret_key(key_or_ref)
-        self._generations[key] = self._generations.get(key, 0) + 1
+        self._flight.bump_generation(key)
         self._cache.pop(key, None)
         self._broken.pop(key, None)
 
@@ -152,8 +150,7 @@ class LlmCredentialManager:
         self, endpoint: ProviderEndpoint, *, failed_secret: str | None, proactive: bool
     ) -> str | None:
         key = normalize_secret_key(endpoint.secret_ref)
-        lock = self._locks.setdefault(key, asyncio.Lock())
-        async with lock:
+        async with self._flight.lock_for(key):
             if alert := self._broken.get(key):
                 raise UnauthorizedError(
                     f"LLM OAuth credential '{key}' requires Board re-login ({alert.reason_code})."
@@ -182,11 +179,11 @@ class LlmCredentialManager:
         current: str,
         now_ns: int,
     ) -> str:
-        gen_before = self._generations.get(key, 0)
+        gen_before = self._flight.generation(key)
         try:
             refreshed = await self._invoke_refresher(refresher, endpoint, current, now_ns)
         except LlmOAuthRefreshError as exc:
-            if self._generations.get(key, 0) != gen_before:
+            if self._flight.generation(key) != gen_before:
                 return self._secrets.resolve_secret(endpoint.secret_ref).reveal()
             if exc.permanent:
                 await self._trip_breaker(key, endpoint.provider, exc, now_ns)
@@ -196,7 +193,7 @@ class LlmCredentialManager:
                     hint=f"Rotate credential via PUT /v1/admin/secrets/{key}.",
                 ) from exc
             raise
-        if self._generations.get(key, 0) != gen_before:
+        if self._flight.generation(key) != gen_before:
             _log.info("llm_oauth_refresh_discarded_stale_generation", secret_key=key)
             return self._secrets.resolve_secret(endpoint.secret_ref).reveal()
         self._cache[key] = refreshed.raw_secret

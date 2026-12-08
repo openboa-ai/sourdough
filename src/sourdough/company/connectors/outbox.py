@@ -41,6 +41,15 @@ from sourdough.foundation.errors import (
 from sourdough.foundation.scrubbing import scrub_value
 
 MAX_CONNECTOR_RESPONSE_BYTES = 24 * 1024
+OUTBOX_RECONCILE_BACKOFF_SECONDS: tuple[int, ...] = (15, 30, 60, 120, 300, 600)
+INITIAL_OUTBOX_RECONCILE_DELAY_NS = OUTBOX_RECONCILE_BACKOFF_SECONDS[0] * 1_000_000_000
+MAX_OUTBOX_RECONCILE_ATTEMPTS = 12
+
+
+def next_outbox_reconcile_delay_ns(attempt_count: int) -> int:
+    """Return exponential backoff delay in ns for the given 1-based reconcile attempt count."""
+    idx = max(0, min(attempt_count - 1, len(OUTBOX_RECONCILE_BACKOFF_SECONDS) - 1))
+    return OUTBOX_RECONCILE_BACKOFF_SECONDS[idx] * 1_000_000_000
 
 
 def compute_request_hash(connector_id: str, action_name: str, args: Mapping[str, Any]) -> str:
@@ -239,6 +248,7 @@ async def _finalize_outbox(
                 state="outcome_unknown",
                 updated_at_ns=fin_ns,
                 error_code="outcome_unknown",
+                next_reconcile_at_ns=fin_ns + INITIAL_OUTBOX_RECONCILE_DELAY_NS,
             )
             uow.commit()
         await deps.transport.publish(
@@ -319,8 +329,17 @@ def _apply_reconcile_outcome(
         | ReconcileStillPending
     ),
     audit: AuditService | None,
-) -> tuple[str, str | None, str]:
+) -> tuple[str, str | None, str, bool]:
     disp = _compute_reconcile_disposition(ctx.ob, outcome)
+    next_attempts = ctx.ob.attempt_count + 1
+    exhausted = False
+    next_reconcile_ns: int | None = None
+    if disp.new_state == "outcome_unknown":
+        if next_attempts >= MAX_OUTBOX_RECONCILE_ATTEMPTS:
+            exhausted = True
+            next_reconcile_ns = None
+        else:
+            next_reconcile_ns = ctx.now_ns + next_outbox_reconcile_delay_ns(next_attempts)
     with state.begin_write() as uow:
         updated = uow.connectors.update_outbox_state(
             ctx.ob.outbox_id,
@@ -329,6 +348,8 @@ def _apply_reconcile_outcome(
             external_ref_id=disp.external_ref_id,
             error_code=disp.error_code,
             receipt_redacted_json=disp.receipt_json,
+            next_reconcile_at_ns=next_reconcile_ns,
+            increment_attempt=True,
         )
         current = None if updated else uow.connectors.get_outbox(ctx.ob.outbox_id)
         final_state = current.state if current is not None else disp.new_state
@@ -352,8 +373,8 @@ def _apply_reconcile_outcome(
             )
         uow.commit()
     if current is not None:
-        return current.state, current.external_ref_id, "already_terminal"
-    return disp.new_state, disp.external_ref_id, disp.detail
+        return current.state, current.external_ref_id, "already_terminal", False
+    return disp.new_state, disp.external_ref_id, disp.detail, exhausted
 
 
 async def reconcile_outbox_record(
@@ -394,23 +415,39 @@ async def reconcile_outbox_record(
         target.cfg, idempotency_key, http=target.http, auth=target.auth
     )
     if isinstance(outcome, ReconcileUnsupported):
-        if audit is not None:
-            audit.record(
-                AuditEventInput(
-                    actor_id=actor_id,
-                    action=f"connector.{rec.name}.reconcile",
-                    resource=f"outbox:{ob.outbox_id}",
-                    outcome="denied",
-                    reason_code="reconcile_unsupported",
-                    metadata={"idempotency_key": idempotency_key, "reason": outcome.reason},
+        now_ns = clock.now_ns()
+        with state.begin_write() as uow:
+            if ob.state == "outcome_unknown":
+                uow.connectors.update_outbox_state(
+                    ob.outbox_id,
+                    state="outcome_unknown",
+                    updated_at_ns=now_ns,
+                    external_ref_id=ob.external_ref_id,
+                    receipt_redacted_json=ob.receipt_redacted_json,
+                    error_code="reconcile_unsupported",
+                    next_reconcile_at_ns=None,
+                    increment_attempt=True,
                 )
-            )
+            if audit is not None:
+                audit.record_in_uow(
+                    uow,
+                    AuditEventInput(
+                        actor_id=actor_id,
+                        action=f"connector.{rec.name}.reconcile",
+                        resource=f"outbox:{ob.outbox_id}",
+                        outcome="denied",
+                        reason_code="reconcile_unsupported",
+                        metadata={"idempotency_key": idempotency_key, "reason": outcome.reason},
+                    ),
+                    now_ns=now_ns,
+                )
+            uow.commit()
         raise PreconditionFailedError(
             outcome.reason or f"Connector '{rec.name}' does not support reconcile().",
             hint="Verify external state manually and resolve via Board governance.",
         )
 
-    new_state, ext_ref, detail = _apply_reconcile_outcome(
+    new_state, ext_ref, detail, exhausted = _apply_reconcile_outcome(
         state=state,
         ctx=_ReconcileContext(
             ob=ob,
@@ -430,4 +467,5 @@ async def reconcile_outbox_record(
         "state": new_state,
         "external_ref_id": ext_ref,
         "detail": detail,
+        "exhausted": exhausted,
     }

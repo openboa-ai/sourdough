@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 from collections.abc import Mapping
@@ -10,11 +9,6 @@ from typing import Any
 from urllib.parse import urlencode, urlparse
 
 from sourdough.foundation.contracts.connector import HttpClient, OAuthConfig
-from sourdough.foundation.contracts.oauth import (
-    OAuthTokenEnvelope,
-    normalize_secret_key,
-    parse_oauth_envelope,
-)
 from sourdough.foundation.contracts.secrets import SecretStore
 from sourdough.foundation.contracts.types import Clock, SystemClock
 from sourdough.foundation.errors import (
@@ -22,6 +16,13 @@ from sourdough.foundation.errors import (
     NotFoundError,
     PreconditionFailedError,
     ValidationFailedError,
+)
+from sourdough.foundation.oauth import (
+    OAuthTokenEnvelope,
+    SingleFlightRefresher,
+    compute_expiry_ns,
+    normalize_secret_key,
+    parse_oauth_envelope,
 )
 
 REFRESH_SKEW_NS = 60 * 1_000_000_000
@@ -44,10 +45,7 @@ def _parse_token_response(
     if not isinstance(body, dict) or not isinstance(body.get("access_token"), str):
         err = body.get("error_description") or body.get("error") if isinstance(body, dict) else ""
         raise PreconditionFailedError(f"OAuth token endpoint returned no access_token ({err}).")
-    expires_at_ns: int | None = None
-    exp_in = body.get("expires_in")
-    if isinstance(exp_in, (int, float)) and not isinstance(exp_in, bool) and exp_in > 0:
-        expires_at_ns = now_ns + int(exp_in * 1_000_000_000)
+    expires_at_ns = compute_expiry_ns(body.get("expires_in"), now_ns=now_ns)
     refresh = body.get("refresh_token")
     refresh_tok = (
         refresh.strip() if isinstance(refresh, str) and refresh.strip() else fallback_refresh
@@ -157,19 +155,12 @@ def _secret_key_from_ref(secret_ref: str) -> str:
 
 
 class OAuthTokenManager:
-    """Single-writer pre-dispatch OAuth 2.1 refresher keyed by secret_ref (REQ-CONN-02)."""
+    """Single-writer pre-dispatch OAuth 2.1 refresher keyed by secret_ref."""
 
     def __init__(self, secrets: SecretStore, *, clock: Clock | None = None) -> None:
         self._secrets = secrets
         self._clock: Clock = clock or SystemClock()
-        self._locks: dict[str, asyncio.Lock] = {}
-
-    def _lock_for(self, secret_ref: str) -> asyncio.Lock:
-        lock = self._locks.get(secret_ref)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._locks[secret_ref] = lock
-        return lock
+        self._flight = SingleFlightRefresher()
 
     async def ensure_fresh_token(
         self,
@@ -183,7 +174,7 @@ class OAuthTokenManager:
             return False
         if not self._needs_refresh(secret_ref):
             return False
-        async with self._lock_for(secret_ref):
+        async with self._flight.lock_for(secret_ref):
             env = self._load_envelope(secret_ref)
             now_ns = self._clock.now_ns()
             if env is None or env.expires_at_ns is None or not env.refresh_token:

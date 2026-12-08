@@ -15,7 +15,8 @@
 | **DNS Rebinding & Redirect SSRF** | Plane 1 outbound connector HTTP resolves DNS once, blocks loopback/private/link-local/CGNAT/metadata/IPv4-mapped IPv6 ranges, disables redirects by default, and connects directly to the validated pinned IP. |
 | **MCP Tool Rug Pulls & Webhook Forgery** | Two-step SHA-256 schema pinning (`expected_pins`) fails closed on drift (`409 SchemaDriftError`). Webhooks verify HMAC over exact raw bytes with `hmac.compare_digest` and `<= 300s` replay window. |
 | **Indirect Prompt Injection** | External connector results and inbound webhooks carry `trust: "untrusted_external"` framing and bounded byte caps, backed by hard server IAM walls, `allow_live_connectors=false` default, and Separation of Duties. |
-| **Secret Leakage to Logs, Git, or Audit** | `foundation/scrubbing.py` scrubs all logs, OTLP telemetry, JSONL transcripts, `audit_log` rows, and Git `pre-receive` pushes. `config.json` rejects `__SOURDOUGH_REDACTED__` sentinels on write. |
+| **Secret Leakage to Logs, Git, or Audit** | `foundation/scrubbing.py` scrubs all logs, OTLP telemetry, JSONL transcripts, `audit_log` rows, and Git `pre-receive` pushes. `config.json` rejects `__SOURDOUGH_REDACTED__` sentinels on write. Pending OAuth 2.1 PKCE flows persist in `0o600` `O_NOFOLLOW` files under `<data_dir>/state/oauth_pkce/` (atomic unlink consume, 600s TTL, excluded from SQLite/`SecretStore`/`export.py`). |
+| **Unauthorized Tool Discovery** | Resource-, environment-, and ABAC-aware IAM partial evaluation (`ActionCandidate`) filters `/v1/actions`, `sd describe`, `connector.list`, and Layer 1 prompts fail-closed before tool names reach employees. |
 
 ---
 
@@ -31,5 +32,5 @@
 
 ## Target Security Hardening (Proposed RFCs)
 
-- Adding `trust_env=False` to `ConnectorHttpPool` (preventing `HTTP_PROXY` SSRF bypass), fixing IAM partial-eval scope leak, and adding `0o600` OAuth PKCE file store: **[RFC 01](../engineering/rfcs/01-core-hardening-and-clean-naming.md)** & **[RFC 02](../engineering/rfcs/02-composable-connectors-and-delivery-budget.md)**.
-- Tagging connector **error** payloads with top-level `meta.provenance` (`untrusted_external`) and enforcing `L5` Readiness gate before `environment="live"` connector promotion: **[RFC 02](../engineering/rfcs/02-composable-connectors-and-delivery-budget.md)** & **[RFC 04](../engineering/rfcs/04-validation-governance-readiness-and-signals.md)**.
+- Adding `trust_env=False` to `ConnectorHttpPool` (preventing `HTTP_PROXY` SSRF bypass) and tagging connector **error** payloads with top-level `meta.provenance` (`untrusted_external`): **[RFC 02](../engineering/rfcs/02-composable-connectors-and-delivery-budget.md)**.
+- Enforcing the `L5` Company Readiness hard gate (with audited Board override) before `environment="live"` connector promotion: **[RFC 04](../engineering/rfcs/04-validation-governance-readiness-and-signals.md)**.

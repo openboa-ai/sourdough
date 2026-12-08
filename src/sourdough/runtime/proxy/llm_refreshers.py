@@ -9,9 +9,9 @@ from typing import Any, Protocol
 
 import httpx
 
-from sourdough.foundation.contracts.oauth import extract_jwt_claims, extract_jwt_exp_ns
 from sourdough.foundation.contracts.proxy import RefreshedLlmCredential
 from sourdough.foundation.contracts.secrets import SecretStore
+from sourdough.foundation.oauth import compute_expiry_ns, extract_jwt_claims, extract_jwt_exp_ns
 from sourdough.runtime.proxy.llm_codec import ProviderEndpoint
 
 DEFAULT_CODEX_REFRESH_URL = "https://auth.openai.com/oauth/token"
@@ -118,10 +118,7 @@ def _derive_account_id(*tokens: object) -> str | None:
 
 
 def _compute_expiry_ns(body: dict[str, Any], new_access: str, now_ns: int) -> int | None:
-    exp_in = body.get("expires_in")
-    if isinstance(exp_in, (int, float)) and not isinstance(exp_in, bool) and exp_in > 0:
-        return now_ns + int(exp_in * 1_000_000_000)
-    return extract_jwt_exp_ns(new_access)
+    return compute_expiry_ns(body.get("expires_in"), now_ns=now_ns, fallback_token=new_access)
 
 
 def _resolve_codex_client_id(endpoint: ProviderEndpoint, src: dict[str, Any]) -> str:

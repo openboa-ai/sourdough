@@ -87,7 +87,7 @@ class CompanyDispatcher:
         self._clock: Clock = h.clock or SystemClock()
         self._ids: IdGenerator = h.ids or UuidIdGenerator()
         self._inbox = h.inbox or InboxCoordinator(state, clock=self._clock)
-        self._context_vm = SessionLifecycleTracker(sessions=h.sessions)
+        self._context_vm = SessionLifecycleTracker(sessions=h.sessions, data_dir=h.data_dir)
         self._active_shifts: dict[str, str] = {}
         self._logger = get_logger("sourdough.dispatcher")
 
@@ -204,8 +204,10 @@ class CompanyDispatcher:
             profile_ref = resolve_execution_profile_ref(agent, cfg, is_consolidation=is_cons)
             profile = resolve_execution_profile(agent, cfg, is_consolidation=is_cons)
             primary_work_id = extract_primary_work_id(batch, is_consolidation=is_cons)
-            if primary_work_id and uow.collab.get_work_item(primary_work_id) is None:
+            primary_work = uow.collab.get_work_item(primary_work_id) if primary_work_id else None
+            if primary_work is None:
                 primary_work_id = None
+            work_completed_at_ns = primary_work.completed_at_ns if primary_work else None
             scope = resolve_session_scope(batch, is_consolidation=is_cons)
             snapshot = json.dumps(profile.model_dump(mode="json"), sort_keys=True)
             uow.scheduler.insert_shift(
@@ -222,7 +224,12 @@ class CompanyDispatcher:
             )
             uow.commit()
         decision = self._context_vm.decide(
-            agent_id, batch, is_consolidation=is_cons, profile=profile, agent_dir=agent.agent_dir
+            agent_id,
+            batch,
+            is_consolidation=is_cons,
+            profile=profile,
+            agent_dir=agent.agent_dir,
+            work_completed_at_ns=work_completed_at_ns,
         )
         return (
             ClaimedShift(
@@ -336,11 +343,7 @@ class CompanyDispatcher:
         try:
             self._on_shift_settled(shift_id)
         except Exception as exc:
-            self._logger.warning(
-                "on_shift_settled_callback_failed",
-                shift_id=shift_id,
-                error=str(exc),
-            )
+            self._logger.warning("on_shift_settled_failed", shift_id=shift_id, error=str(exc))
 
     async def dispatch_agent(
         self,
@@ -421,15 +424,14 @@ class CompanyDispatcher:
         result: ShiftExecutionResult,
         cons_plan: ConsolidationPlan | None = None,
     ) -> None:
-        agent_id, shift_id, fencing_token, batch = (
+        agent_id, shift_id, fencing_token = (
             claimed.agent.agent_id,
             claimed.shift_id,
             claimed.fencing,
-            claimed.batch,
         )
         finished_ns = self._clock.now_ns()
         disp = compute_settlement_disposition(
-            batch,
+            claimed.batch,
             shift_status=result.status,
             finished_ns=finished_ns,
             max_inbox_attempts=MAX_INBOX_ATTEMPTS,
@@ -453,12 +455,7 @@ class CompanyDispatcher:
             )
         )
         if not settled_ok:
-            self._logger.warning(
-                "stale_shift_settlement_fenced",
-                agent_id=agent_id,
-                shift_id=shift_id,
-                fencing_token=fencing_token,
-            )
+            self._logger.warning("stale_shift_fenced", agent_id=agent_id, shift_id=shift_id)
             return
         self._context_vm.record_outcome(
             agent_id=agent_id,

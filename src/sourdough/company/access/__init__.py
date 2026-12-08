@@ -9,6 +9,7 @@ from sourdough.company.access.delegation import (
 from sourdough.company.access.evaluator import (
     AccessDecision,
     AccessRequest,
+    ActionCandidate,
     ResolvedBinding,
     can_action_possibly_be_allowed,
     evaluate_access,
@@ -24,6 +25,7 @@ from sourdough.company.access.service import (
 __all__ = [
     "AccessDecision",
     "AccessRequest",
+    "ActionCandidate",
     "BindPolicyInput",
     "PolicyService",
     "PolicyServiceHooks",
