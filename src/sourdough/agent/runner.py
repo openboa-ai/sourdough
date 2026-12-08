@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import threading
 from collections.abc import Callable, Sequence
@@ -66,7 +67,7 @@ class GitPushResult:
 GitPullFn = Callable[
     [SandboxRuntime, SandboxHandle, RepoMountSpec, str, str, str], GitPullResult | str
 ]
-GitPushFn = Callable[[SandboxRuntime, SandboxHandle, RepoMountSpec, str, str, str], GitPushResult]
+GitPushFn = Callable[..., GitPushResult]
 
 
 @dataclass(frozen=True, slots=True)
@@ -424,7 +425,39 @@ class AgentShiftRunner:
                 "finalize_deadline_expired",
                 None,
             )
-        push = self._git_push(
+        try:
+            push = self._invoke_git_push(handle, shift, ctx.deadline)
+        except TimeoutError:
+            self._logger.warning(
+                "shift_finalize_deadline_expired_during_push", shift_id=shift.shift_id
+            )
+            return (
+                "failed",
+                "finalize_deadline_expired",
+                repo_before,
+                "finalize_deadline_expired",
+                None,
+            )
+        return "succeeded", None, push.commit_sha or repo_before, push.status, push
+
+    def _invoke_git_push(
+        self, handle: SandboxHandle, shift: ShiftExecutionInput, deadline: Deadline
+    ) -> GitPushResult:
+        try:
+            accepts_deadline = "deadline" in inspect.signature(self._git_push).parameters
+        except TypeError, ValueError:
+            accepts_deadline = False
+        if accepts_deadline:
+            return self._git_push(
+                self._sandbox,
+                handle,
+                shift.repo_mount,
+                shift.shift_token,
+                shift.agent_id,
+                shift.shift_id,
+                deadline=deadline,
+            )
+        return self._git_push(
             self._sandbox,
             handle,
             shift.repo_mount,
@@ -432,7 +465,6 @@ class AgentShiftRunner:
             shift.agent_id,
             shift.shift_id,
         )
-        return "succeeded", None, push.commit_sha or repo_before, push.status, push
 
     def _finalize(
         self,

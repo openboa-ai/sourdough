@@ -238,8 +238,9 @@ def test_docker_sandbox_reconcile_seeds_idle_in_use_guard_and_retry_on_remove_er
     assert idle_only.removed is True
     assert preserved.removed is False
 
-    # 3. Failed release(destroy=True) retains container in _idle_since for next sweep_idle retry.
-    rt.release(handle, destroy=True)
+    # 3. Failed release(destroy=True) raises for caller cleanup tracking AND retains for retry.
+    with pytest.raises(RuntimeError, match="Failed to destroy Docker sandbox"):
+        rt.release(handle, destroy=True)
     assert preserved.removed is False
     assert rt.sweep_idle(now_monotonic=10**12) == 1
     assert preserved.removed is True

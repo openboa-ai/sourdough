@@ -2208,3 +2208,143 @@ async def test_pass1_review_regressions_finalize_preserve_db_fallback_fields_and
         / "FoundingWizard.tsx"
     ).read_text(encoding="utf-8")
     assert wizard_src.count('action_pattern: "artifact.read"') == 7
+
+
+@pytest.mark.asyncio
+async def test_git_push_adapter_propagates_finalize_deadline(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify git_push_adapter bounds exec_git by Deadline and preserves sandbox on timeout."""
+    from dataclasses import replace
+
+    from sourdough.composition import git_push_adapter
+
+    seen_req_timeouts: list[float] = []
+    seen_wait_timeouts: list[float | None] = []
+    release_flags: list[bool] = []
+
+    class _TimingOutGitExecHandle:
+        def __init__(self, is_git: bool) -> None:
+            self._is_git = is_git
+
+        def wait(
+            self,
+            *,
+            cancel_event: Any = None,
+            timeout_seconds: float | None = None,
+        ) -> ExecResult:
+            del cancel_event
+            if self._is_git:
+                seen_wait_timeouts.append(timeout_seconds)
+                return ExecResult(exit_code=124, stdout=b"", stderr=b"", timed_out=True)
+            return ExecResult(exit_code=0, stdout=b"", stderr=b"")
+
+        def kill(self) -> None:
+            return None
+
+    class _GitBudgetSandbox(_FailingReleaseSandbox):
+        def start_exec(self, handle: SandboxHandle, request: ExecRequest) -> Any:
+            del handle
+            is_git = bool(request.argv and request.argv[0] == "git")
+            if is_git:
+                seen_req_timeouts.append(request.timeout_seconds)
+            return _TimingOutGitExecHandle(is_git)
+
+        def release(self, handle: SandboxHandle, *, destroy: bool = False) -> None:
+            del handle
+            release_flags.append(destroy)
+
+    runner = AgentShiftRunner(
+        sandbox=_GitBudgetSandbox(),
+        adapter=_StubAdapter(),
+        sessions=JsonlSessionStore(tmp_path / "sessions_git_fin"),
+        git_pull=lambda *_: GitPullResult(commit_sha="a" * 40),
+        git_push=git_push_adapter,
+    )
+    res = await runner.run_shift(replace(_sample_shift_input(), finalize_timeout_seconds=12.0))
+    assert seen_req_timeouts and all(0.0 < t <= 12.0 for t in seen_req_timeouts)
+    assert seen_wait_timeouts and all(t is not None and 0.0 < t <= 12.0 for t in seen_wait_timeouts)
+    assert res.status == "failed"
+    assert res.error_code == "finalize_deadline_expired"
+    assert res.cleanup_incomplete is True
+    assert release_flags == [False]
+
+
+class _FailingDockerContainer:
+    id = "cid-fail-destroy"
+    status = "running"
+
+    def __init__(self) -> None:
+        self.labels = {
+            "sourdough.instance_id": "inst-1",
+            "sourdough.agent_id": "worker",
+            "sourdough.run_token": "run-cur",
+        }
+        self.fail_once = True
+        self.removed = False
+
+    def put_archive(self, path: str, data: bytes) -> bool:
+        del path, data
+        return True
+
+    def exec_run(self, *_args: object, **_kwargs: object) -> tuple[int, bytes]:
+        return 0, b""
+
+    def remove(self, *, force: bool = False) -> None:
+        del force
+        if self.fail_once:
+            self.fail_once = False
+            raise RuntimeError("docker daemon busy")
+        self.removed = True
+
+
+@pytest.mark.asyncio
+async def test_docker_destroy_failure_surfaces_cleanup_incomplete(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify DockerSandboxRuntime.release(destroy=True) surfaces remove failure & retains retry."""
+    ctr = _FailingDockerContainer()
+
+    class _DockerApi:
+        def exec_create(self, *_args: object, **_kwargs: object) -> dict[str, str]:
+            return {"Id": "ex-1"}
+
+        def exec_start(self, *_args: object, **_kwargs: object) -> Any:
+            return iter([(b"", b"")])
+
+        def exec_inspect(self, *_args: object, **_kwargs: object) -> dict[str, Any]:
+            return {"Running": False, "ExitCode": 137}
+
+    class _DockerContainers:
+        def list(self, *, all: bool = False, filters: Any = None) -> list[Any]:
+            del all, filters
+            return []
+
+        def run(self, *_args: object, **_kwargs: object) -> Any:
+            return ctr
+
+        def get(self, cid: str) -> Any:
+            assert cid == ctr.id
+            return ctr
+
+    class _DockerClient:
+        api = _DockerApi()
+        containers = _DockerContainers()
+
+    dk_rt = DockerSandboxRuntime(
+        socket_proxy_url="http://docker-proxy:2375", client=_DockerClient()
+    )
+    dk_runner = AgentShiftRunner(
+        sandbox=dk_rt,
+        adapter=_StubAdapter(),
+        sessions=JsonlSessionStore(tmp_path / "sessions_dk_fail"),
+        git_pull=lambda *_: GitPullResult(commit_sha="a" * 40),
+        git_push=lambda *_: GitPushResult(status="clean", commit_sha="a" * 40),
+    )
+    dk_res = await dk_runner.run_shift(_sample_shift_input(run_token="run-cur"))
+    assert dk_res.status == "failed"
+    assert dk_res.cleanup_incomplete is True
+    assert ctr.removed is False
+    # Container remains tracked for sweep_idle retry once the daemon recovers.
+    assert dk_rt.sweep_idle(now_monotonic=10**12) == 1
+    assert ctr.removed is True

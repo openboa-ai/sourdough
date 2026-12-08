@@ -258,13 +258,17 @@ class DockerSandboxRuntime:
         with self._idle_lock:
             self._idle_since.pop(cid, None)
             self._sweeping.add(cid)
-        self._remove_tracked(
+        removed = self._remove_tracked(
             cli,
             cid,
             fallback_at=0.0,
             timeout_s=idle_s,
             log_event="sandbox_destroy_failed",
         )
+        if not removed:
+            raise RuntimeError(
+                f"Failed to destroy Docker sandbox '{cid}'; retained for sweep_idle retry."
+            )
 
     def sweep_idle(self, *, now_monotonic: float | None = None) -> int:
         """Destroy warm sandboxes that have exceeded their configured idle_timeout_seconds."""
