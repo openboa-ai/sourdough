@@ -137,12 +137,11 @@ def _check_feature_branch_policy(req: PushEvaluationInput) -> PreReceiveDecision
                     "(use $SOURDOUGH_REPO_ROOT), not relative to your personal directory."
                 ),
             )
-        doc_guard = _check_personal_doc_guards(req)
-        if doc_guard is not None:
-            return doc_guard
-        skill_guard = check_shared_skill_redaction_gate(req.new_file_contents)
-        if skill_guard is not None:
-            return skill_guard
+        return (
+            _check_personal_doc_guards(req)
+            or check_shared_skill_redaction_gate(req.new_file_contents)
+            or PreReceiveDecision(allowed=True)
+        )
     return PreReceiveDecision(allowed=True)
 
 
@@ -179,8 +178,11 @@ def evaluate_push_policy(req: PushEvaluationInput) -> PreReceiveDecision:
             ),
             hint=f"Push to 'work/{req.agent_id}/<slug>' and run 'sd call company.publish'.",
         )
-    doc_guard = _check_personal_doc_guards(req)
-    return doc_guard if doc_guard is not None else PreReceiveDecision(allowed=True)
+    return (
+        _check_personal_doc_guards(req)
+        or check_shared_skill_redaction_gate(req.new_file_contents)
+        or PreReceiveDecision(allowed=True)
+    )
 
 
 def _inspect_git_update(
@@ -207,7 +209,7 @@ def _inspect_git_update(
     contents: dict[str, bytes] = {}
     targets = {f"{agent_dir}/AGENTS.md", f"{agent_dir}/MEMORY.md"}
     for path in files:
-        if path in targets or path.startswith(".agents/skills/"):
+        if path in targets or "/.agents/skills/" in f"/{path}":
             p = subprocess.run(
                 ["git", "show", f"{new_sha}:{path}"], capture_output=True, timeout=15.0
             )

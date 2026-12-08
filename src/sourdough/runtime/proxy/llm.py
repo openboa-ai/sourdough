@@ -9,6 +9,7 @@ from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
 
 from sourdough.foundation.contracts.proxy import (
+    BudgetGuard,
     PauseGuard,
     ShiftPrincipal,
     UsageRecordInput,
@@ -33,6 +34,8 @@ from sourdough.runtime.proxy.llm_codec import (
 from sourdough.runtime.proxy.llm_usage import (
     BoundedUsageCapture,
     ShiftUsageTracker,
+    bounded_http_send,
+    budget_exceeded_response,
     llm_transport_error_response,
     shift_turn_limit_response,
 )
@@ -70,27 +73,32 @@ class LlmProxyService:
             self._cred_mgr = None
         self._max_requests_per_shift: int | Callable[[], int] = 0
         self._tracker = ShiftUsageTracker(usage_sink=usage_sink)
+        self._budget_guard: BudgetGuard | None = None
+
+    def set_budget_guard(self, guard: BudgetGuard | None) -> None:
+        self._budget_guard = guard
+
+    def snapshot_all_usage(self) -> tuple[UsageRecordInput, ...]:
+        return self._tracker.snapshot_all()
 
     def set_credential_manager(self, manager: LlmCredentialManager | None) -> None:
-        """Attach or replace the Plane 1 single-flight LlmCredentialManager."""
         self._cred_mgr = manager
 
     def set_max_requests_per_shift(self, limit: int | Callable[[], int]) -> None:
-        """Configure operational per-shift LLM request ceiling (`0` disables, ADR-37.3)."""
         self._max_requests_per_shift = limit
 
     def set_on_turn_usage(
         self, callback: Callable[[str, str, str, int, int], object] | None
     ) -> None:
-        """Attach an optional live progress observer fired on each recorded LLM turn."""
         self._tracker.set_on_turn_usage(callback)
 
     def _effective_turn_limit(self, principal: ShiftPrincipal) -> int:
-        base = (
-            max(0, int(self._max_requests_per_shift()))
+        raw = (
+            self._max_requests_per_shift()
             if callable(self._max_requests_per_shift)
-            else max(0, int(self._max_requests_per_shift))
+            else self._max_requests_per_shift
         )
+        base = max(0, int(raw))
         if principal.max_llm_requests > 0:
             return min(base, principal.max_llm_requests) if base > 0 else principal.max_llm_requests
         return base
@@ -118,11 +126,9 @@ class LlmProxyService:
         return None if force_refresh else self._secrets.resolve_secret(endpoint.secret_ref).reveal()
 
     def snapshot_shift_usage(self, shift_id: str) -> tuple[UsageRecordInput, ...]:
-        """Return non-destructive usage snapshot for ShiftReceipt assembly."""
         return self._tracker.snapshot_shift(shift_id)
 
     def flush_shift_usage(self, shift_id: str) -> list[UsageRecordInput]:
-        """Flush accumulated token totals for one settled shift into UsageSink."""
         return self._tracker.flush_shift(shift_id)
 
     async def _open_stream(
@@ -164,7 +170,7 @@ class LlmProxyService:
             raise
         out_headers = {k: v for k, v in resp.headers.items() if k.lower() not in _HOP_BY_HOP}
         media_type = resp.headers.get("content-type") or "text/event-stream"
-        capture = BoundedUsageCapture()
+        capture = _BoundedUsageCapture()
 
         async def _iter() -> AsyncIterator[bytes]:
             try:
@@ -222,6 +228,12 @@ class LlmProxyService:
             endpoint = self._resolve_endpoint(provider, profile_ref=principal.profile_ref)
             if endpoint is None:
                 raise NotFoundError(f"LLM proxy provider '{provider}' is not configured.")
+            if self._budget_guard is not None:
+                verdict = await self._budget_guard.check_turn(
+                    principal.agent_id, inflight_usage=self._tracker.snapshot_all()
+                )
+                if not verdict.allowed:
+                    return budget_exceeded_response(verdict)
             limit = self._effective_turn_limit(principal)
             if not self._tracker.acquire_turn(principal.shift_id, max_requests=limit):
                 return shift_turn_limit_response(shift_id=principal.shift_id, limit=limit)
@@ -268,24 +280,9 @@ class LlmProxyService:
     async def _send(
         self, method: str, url: str, headers: dict[str, str], content: bytes
     ) -> httpx.Response:
-        async def _bounded_fetch(cli: httpx.AsyncClient) -> httpx.Response:
-            async with cli.stream(method, url, headers=headers, content=content) as r:
-                buf = bytearray()
-                async for chunk in r.aiter_bytes():
-                    if (rem := MAX_LLM_BODY_BYTES - len(buf)) <= 0:
-                        break
-                    buf.extend(chunk[:rem])
-                hdrs = {
-                    k: v
-                    for k, v in r.headers.items()
-                    if k.lower() not in {"content-encoding", "content-length"}
-                }
-                return httpx.Response(r.status_code, headers=hdrs, content=bytes(buf))
-
-        if self._http is not None:
-            return await _bounded_fetch(self._http)
-        async with httpx.AsyncClient(timeout=180.0) as client:
-            return await _bounded_fetch(client)
+        return await bounded_http_send(
+            self._http, method=method, url=url, headers=headers, content=content
+        )
 
 
 __all__ = ["LlmProxyService", "ProviderEndpoint"]

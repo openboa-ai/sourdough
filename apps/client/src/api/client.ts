@@ -3,6 +3,7 @@ import type {
   AdminStatus,
   BoardDigest,
   BriefingItem,
+  CompanyScorecardResponse,
   ConfigSnapshot,
   ConnectorCatalogEntry,
   ConnectorItem,
@@ -13,6 +14,7 @@ import type {
   RepoCommitItem,
   RepoFileContent,
   RepoFileEntry,
+  RepoFileWriteResponse,
   ShiftItem,
   ShiftTranscript,
 } from "./types";
@@ -364,6 +366,29 @@ export class SourdoughAdminClient {
   readRepoFile(path: string, ref = "main", opts?: RequestOptions): Promise<RepoFileContent> {
     const q = new URLSearchParams({ path, ref });
     return this.request(`/v1/admin/repos/file?${q.toString()}`, undefined, opts);
+  }
+
+  writeRepoFile(payload: {
+    path: string;
+    content: string;
+    expected_blob_sha?: string;
+    message?: string;
+  }): Promise<RepoFileWriteResponse> {
+    return this.request("/v1/admin/repos/file", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getScorecard(
+    agentId?: string,
+    windowDays = 7,
+    opts?: RequestOptions,
+  ): Promise<CompanyScorecardResponse> {
+    const args: Record<string, unknown> = { window_days: windowDays };
+    if (agentId) args.agent_id = agentId;
+    return this.callAction<CompanyScorecardResponse>("company.scorecard", args, opts);
   }
 
   listRepoLog(

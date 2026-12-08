@@ -161,6 +161,7 @@ class ShiftRecord:
     finished_at_ns: int | None = None
     work_id: str | None = None
     session_scope: str = "ops"
+    no_op: bool = False
 
 
 @dataclass(frozen=True, slots=True)

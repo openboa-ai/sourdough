@@ -15,7 +15,11 @@ from sourdough.foundation.contracts.state_models import (
     WorkStatus,
 )
 from sourdough.foundation.contracts.types import IdGenerator
-from sourdough.foundation.errors import NotFoundError, ValidationFailedError
+from sourdough.foundation.errors import (
+    NotFoundError,
+    PreconditionFailedError,
+    ValidationFailedError,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,6 +32,18 @@ class ResolvedWorkUpdate:
     reviewer_id: str | None
     links_json: str
     now_ns: int
+    default_outcome_review_seconds: int = 86400
+
+
+def resolve_outcome_review_at_ns(
+    explicit_ns: int | None, after_seconds: int | None, *, now_ns: int
+) -> int | None:
+    """Resolve explicit timestamp or relative delay into an outcome review timestamp."""
+    if explicit_ns is not None:
+        return explicit_ns
+    if after_seconds is not None and after_seconds > 0:
+        return now_ns + after_seconds * 1_000_000_000
+    return None
 
 
 def validate_create_input(req: CreateWorkInput) -> None:
@@ -97,21 +113,61 @@ def apply_relation_edits(
         )
 
 
+def resolve_claim_and_status(
+    uow: UnitOfWork,
+    cur: WorkItemRecord,
+    req: UpdateWorkInput,
+    *,
+    unresolved: list[str],
+) -> tuple[WorkStatus, str | None]:
+    """Resolve target status/assignee enforcing atomic agent-only pull claim invariants."""
+    if not req.claim:
+        next_assignee = (
+            clean_agent_id(req.assignee_id) if req.assignee_id is not None else cur.assignee_id
+        )
+        next_status = req.status or cur.status
+        if cur.status == "triage" and next_status == "open" and unresolved:
+            next_status = "blocked"
+        return next_status, next_assignee
+    if cur.status != "open":
+        raise PreconditionFailedError(
+            f"Cannot claim work '{cur.work_id}' in status '{cur.status}'."
+        )
+    if not req.actor_id.startswith("agent:"):
+        raise PreconditionFailedError(f"Only agent actors can claim open work '{cur.work_id}'.")
+    caller = clean_agent_id(req.actor_id)
+    if not caller:
+        raise PreconditionFailedError("Invalid agent actor_id for work claim.")
+    if cur.assignee_id is not None and cur.assignee_id != caller:
+        raise PreconditionFailedError(
+            f"Work '{cur.work_id}' is already assigned to '{cur.assignee_id}'."
+        )
+    if unresolved and not req.override_blockers:
+        raise PreconditionFailedError(
+            f"Work '{cur.work_id}' is blocked by unresolved items: {unresolved}.",
+            hint="Wait for blockers to reach 'done' or pass override_blockers=true.",
+        )
+    return "in_progress", caller
+
+
 def build_updated_record(
     cur: WorkItemRecord, req: UpdateWorkInput, res: ResolvedWorkUpdate
 ) -> WorkItemRecord:
     next_expected = (
         req.expected_outcome.strip() if req.expected_outcome is not None else cur.expected_outcome
     )
+    resolved_req_review = resolve_outcome_review_at_ns(
+        req.outcome_review_at_ns, req.outcome_review_after_seconds, now_ns=res.now_ns
+    )
     next_review_at = (
-        req.outcome_review_at_ns
-        if req.outcome_review_at_ns is not None
-        else cur.outcome_review_at_ns
+        resolved_req_review if resolved_req_review is not None else cur.outcome_review_at_ns
     )
     next_completed_at = cur.completed_at_ns
     next_outcome_status = cur.outcome_status
     if cur.status != "done" and res.status == "done":
         next_completed_at = res.now_ns
+        if next_review_at is None and next_expected and res.default_outcome_review_seconds > 0:
+            next_review_at = res.now_ns + res.default_outcome_review_seconds * 1_000_000_000
         if next_outcome_status == "none" and (next_expected or next_review_at is not None):
             next_outcome_status = "pending"
     return replace(

@@ -148,6 +148,28 @@ class PauseState:
     reason: str
     engaged_by: str
     engaged_at_ns: int
+    auto_resume_at_ns: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetCheckDecision:
+    """Pre-turn daily USD + token budget evaluation decision (REQ-CW3-04)."""
+
+    allowed: bool
+    scope: str = ""
+    reason: str = ""
+    resets_at_ns: int | None = None
+
+
+class BudgetGuard(Protocol):
+    """DIP Port evaluating daily USD + token ceilings before an LLM proxy turn (REQ-CW3-04)."""
+
+    async def check_turn(
+        self,
+        agent_id: str,
+        *,
+        inflight_usage: Sequence[UsageRecordInput],
+    ) -> BudgetCheckDecision: ...
 
 
 class PauseGuard(Protocol):
@@ -176,6 +198,7 @@ class UsageRecordInput:
     cached_tokens: int = 0
     reasoning_tokens: int = 0
     peak_context_tokens: int = 0
+    recorded_at_ns: int = 0
 
 
 class UsageSink(Protocol):

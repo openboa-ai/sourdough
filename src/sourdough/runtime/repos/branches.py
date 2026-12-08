@@ -5,9 +5,11 @@ from __future__ import annotations
 import os
 import pathlib
 import subprocess
+from collections.abc import Callable
 from typing import Literal
 
 from sourdough.foundation.contracts.repos import RepoBranch
+from sourdough.foundation.errors import NotFoundError, PreconditionFailedError
 
 
 def _branch_kind(name: str) -> Literal["work", "consolidation", "conflict", "other"]:
@@ -94,3 +96,27 @@ def list_git_branches(
             )
         )
     return tuple(branches)
+
+
+def branch_changed_files_and_sha(
+    branch: str,
+    *,
+    default_branch: str,
+    run_git: Callable[..., subprocess.CompletedProcess[bytes]],
+) -> tuple[tuple[str, ...], str]:
+    """Resolve branch head SHA and changed files relative to default_branch."""
+    rev = run_git(["rev-parse", "--verify", f"refs/heads/{branch}"], check=False)
+    if rev.returncode != 0:
+        raise NotFoundError(f"Feature branch '{branch}' does not exist.")
+    head_sha = rev.stdout.decode("utf-8").strip()
+    diff_cmd = ["-c", "core.quotepath=false", "diff", "--no-renames", "--name-only"]
+    diff_res = run_git([*diff_cmd, f"{default_branch}...{head_sha}"], check=False)
+    if diff_res.returncode != 0:
+        raise PreconditionFailedError(
+            f"Could not compute diff for branch '{branch}' against '{default_branch}'."
+        )
+    raw = diff_res.stdout.decode("utf-8")
+    changed = tuple(p for p in raw.splitlines() if p)
+    if not changed:
+        raise PreconditionFailedError(f"Branch '{branch}' has no diff against main.")
+    return changed, head_sha

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -37,6 +37,7 @@ class ConfigResponseDto:
     json_schema: Mapping[str, Any]
     env_overrides: Mapping[str, str]
     backend_health: Mapping[str, BackendPortHealthDto]
+    secret_presence: Mapping[str, bool] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,6 +261,8 @@ class BoardOverviewDto:
     pending_branch_count: int
     next_scheduled_wake_ns: int | None
     board_ack_at_ns: int | None
+    active_alerts: tuple[Mapping[str, Any], ...] = ()
+    budget_status: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)

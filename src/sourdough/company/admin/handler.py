@@ -64,6 +64,7 @@ class AdminHandlerDeps:
     sandbox_backend_name: str = "docker"
     plugin_health: BackendPortHealthDto | None = None
     on_secret_mutated: Callable[[str], None] | None = None
+    has_secret_fn: Callable[[str], bool] | None = None
     audit: AuditService | None = None
     clock: Clock | None = None
     ids: IdGenerator | None = None
@@ -148,12 +149,24 @@ class CompanyAdminHandler:
         }
         if self._deps.plugin_health is not None:
             backend_health["connector_plugins"] = self._deps.plugin_health
+        secret_presence: dict[str, bool] = {}
+        if self._deps.has_secret_fn is not None:
+            refs = {
+                *(p.secret_ref for p in snap.config.execution_profiles.values() if p.secret_ref),
+                *(p.secret_ref for p in snap.config.llm.providers.values() if p.secret_ref),
+            }
+            for ref in sorted(refs):
+                try:
+                    secret_presence[ref] = bool(self._deps.has_secret_fn(ref))
+                except Exception:
+                    secret_presence[ref] = False
         return ConfigResponseDto(
             config=snap.config.model_dump(mode="json"),
             base_hash=snap.base_hash,
             json_schema=snap.json_schema,
             env_overrides=snap.env_overrides,
             backend_health=backend_health,
+            secret_presence=secret_presence,
         )
 
     async def patch_config(

@@ -6,6 +6,7 @@ import {
   DisclosureRow,
   Notice,
   Status,
+  TextField,
   Textarea,
 } from "@openboa/yogurt";
 import { AdminApiError } from "../../api/client";
@@ -23,6 +24,34 @@ export function SystemSettingsTab() {
   const [isDirty, setIsDirty] = useState(false);
   const [configConflict, setConfigConflict] = useState<string | null>(null);
   const [savingConfig, setSavingConfig] = useState(false);
+  const [secretDrafts, setSecretDrafts] = useState<Record<string, string>>({});
+  const [rotatingKey, setRotatingKey] = useState<string | null>(null);
+
+  const secretPresenceEntries = useMemo(
+    () => Object.entries(data.configSnapshot?.secret_presence ?? {}),
+    [data.configSnapshot],
+  );
+
+  const handleRotateSecret = async (secretRef: string) => {
+    if (!client) return;
+    const rawVal = (secretDrafts[secretRef] ?? "").trim();
+    if (!rawVal) {
+      pushToast("Enter a new credential value before rotating.");
+      return;
+    }
+    const key = secretRef.includes(":") ? secretRef.split(":", 2)[1] : secretRef;
+    setRotatingKey(secretRef);
+    try {
+      await client.putSecret(key, rawVal);
+      setSecretDrafts((prev) => ({ ...prev, [secretRef]: "" }));
+      pushToast(`Rotated credential for ${key}.`);
+      await refreshAll();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Could not rotate credential.");
+    } finally {
+      setRotatingKey(null);
+    }
+  };
 
   const snapshotHash = data.configSnapshot?.base_hash ?? null;
   const serverChangedWhileDirty = Boolean(
@@ -185,6 +214,59 @@ export function SystemSettingsTab() {
             )}
           </div>
         </Notice>
+      )}
+
+      {secretPresenceEntries.length > 0 && (
+        <div className="sd-settings-section" aria-label="Provider credentials rotation">
+          <header className="sd-settings-section-head">
+            <div className="sd-attention-top">
+              <span>Provider Credentials (Write-Only)</span>
+              <span className="sd-muted-small">Values are never read back to the browser</span>
+            </div>
+          </header>
+          {secretPresenceEntries.map(([ref, present]) => (
+            <div
+              key={ref}
+              className="sd-policy-rule-row"
+              style={{
+                justifyContent: "space-between",
+                padding: "10px 14px",
+                gap: 12,
+                flexWrap: "wrap",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <Status
+                  tone={present ? "success" : "danger"}
+                  label={present ? "Configured" : "Missing"}
+                />
+                <span className="sd-mono">{ref}</span>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <TextField
+                  label={`New secret for ${ref}`}
+                  hiddenLabel
+                  type="password"
+                  size="compact"
+                  placeholder="Paste new token or JSON…"
+                  value={secretDrafts[ref] ?? ""}
+                  onChange={(e) =>
+                    setSecretDrafts((prev) => ({ ...prev, [ref]: e.target.value }))
+                  }
+                />
+                <Button
+                  type="button"
+                  size="compact"
+                  emphasis="soft"
+                  disabled={rotatingKey === ref}
+                  onClick={() => void handleRotateSecret(ref)}
+                >
+                  {rotatingKey === ref ? "Rotating…" : "Rotate"}
+                </Button>
+              </div>
+            </div>
+          ))}
+        </div>
       )}
 
       {data.configSnapshot && Object.keys(data.configSnapshot.env_overrides).length > 0 && (

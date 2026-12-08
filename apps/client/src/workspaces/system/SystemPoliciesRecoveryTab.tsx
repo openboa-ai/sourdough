@@ -26,8 +26,37 @@ export function SystemPoliciesRecoveryTab() {
     }
   };
 
+  const activeAlerts = data.overview?.active_alerts ?? [];
+
   return (
     <div className="sd-system-wide">
+      {activeAlerts.length > 0 && (
+        <section>
+          <div className="sd-section-head">
+            <span className="sd-section-title">
+              Active operational alerts ({activeAlerts.length})
+            </span>
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {activeAlerts.map((al, idx) => (
+              <div
+                key={`${al.kind}-${al.resource_ref}-${idx}`}
+                className="sd-policy-rule-row"
+                style={{ justifyContent: "space-between", padding: "10px 14px" }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <Badge tone={al.severity === "danger" ? "danger" : "warning"}>
+                    {al.kind.replace(/_/g, " ")}
+                  </Badge>
+                  <span className="sd-mono">{al.resource_ref}</span>
+                  <span>{al.summary}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       <section>
         <div className="sd-section-head">
           <span className="sd-section-title">

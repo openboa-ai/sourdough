@@ -320,6 +320,9 @@ class SqlSchedulerStore:
         return settle_shift_inbox_rows(self._conn, update)
 
     def insert_shift(self, shift: ShiftRecord) -> None:
+        no_op_val: int | bool = (
+            (1 if shift.no_op else 0) if self._conn.dialect.name == "sqlite" else bool(shift.no_op)
+        )
         self._conn.execute(
             sa.insert(shifts_table).values(
                 shift_id=shift.shift_id,
@@ -331,6 +334,7 @@ class SqlSchedulerStore:
                 repo_after_sha=shift.repo_after_sha,
                 status=shift.status,
                 error_code=shift.error_code,
+                no_op=no_op_val,
                 work_id=shift.work_id,
                 session_scope=shift.session_scope,
                 started_at_ns=shift.started_at_ns,
@@ -376,12 +380,17 @@ class SqlSchedulerStore:
         *,
         sandbox_id: str | None = None,
         repo_before_sha: str | None = None,
+        no_op: bool | None = None,
     ) -> None:
         values: dict[str, object] = {}
         if sandbox_id is not None:
             values["sandbox_id"] = sandbox_id
         if repo_before_sha is not None:
             values["repo_before_sha"] = repo_before_sha
+        if no_op is not None:
+            values["no_op"] = (
+                (1 if no_op else 0) if self._conn.dialect.name == "sqlite" else bool(no_op)
+            )
         if values:
             self._conn.execute(
                 sa.update(shifts_table).where(shifts_table.c.shift_id == shift_id).values(**values)

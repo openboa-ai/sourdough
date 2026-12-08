@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from sourdough.company.budgets import CompanyBudgetGuard
 
 from sourdough.company.access.delegation import verify_non_escalating_delegation
 from sourdough.company.access.matcher import validate_resource_scope
@@ -190,6 +193,14 @@ class AgentService:
         self._audit = h.audit
         self._clock: Clock = h.clock or SystemClock()
         self._ids: IdGenerator = h.ids or UuidIdGenerator()
+        self._budget_guard: CompanyBudgetGuard | None = None
+
+    def set_budget_guard(self, guard: CompanyBudgetGuard | None) -> None:
+        self._budget_guard = guard
+
+    @property
+    def budget_guard(self) -> CompanyBudgetGuard | None:
+        return self._budget_guard
 
     def get(self, agent_id: str) -> AgentRecord:
         with self._state.begin_read() as ro:

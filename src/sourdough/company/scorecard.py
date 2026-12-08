@@ -1,0 +1,344 @@
+"""Quantitative per-agent and company scorecard derived from Core SQL tables (REQ-CW3-01)."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from sourdough.foundation.contracts.state import StateStore, UnitOfWork
+from sourdough.foundation.contracts.state_models import (
+    AgentRecord,
+    AuditLogRecord,
+    ShiftRecord,
+    UsageRecord,
+    WorkEntryRecord,
+    WorkItemRecord,
+)
+from sourdough.foundation.contracts.types import Clock, SystemClock, normalize_agent_id
+
+_DAY_NS = 24 * 60 * 60 * 1_000_000_000
+MAX_SCORECARD_WINDOW_DAYS = 90
+_OUTCOME_KEYS = ("exceeded", "met", "missed", "mixed", "pending", "none")
+
+
+@dataclass(frozen=True, slots=True)
+class _ScorecardData:
+    agents: Sequence[AgentRecord]
+    shifts: Sequence[ShiftRecord]
+    usage: Sequence[UsageRecord]
+    denied_audits: Sequence[AuditLogRecord]
+    works: Sequence[WorkItemRecord]
+    entries: Sequence[WorkEntryRecord]
+    replies_by_root: Mapping[int, list[WorkEntryRecord]]
+    since_ns: int
+    until_ns: int
+
+
+def _ratio(num: int | float, den: int | float) -> float | None:
+    return round(float(num) / float(den), 4) if den > 0 else None
+
+
+def _clean_id(raw: str | None) -> str:
+    return normalize_agent_id(raw) if raw else ""
+
+
+def _load_window_data(
+    ro: UnitOfWork, *, target_agent_id: str | None, since_ns: int, until_ns: int
+) -> _ScorecardData:
+    all_agents = list(ro.agents.list())
+    agents = (
+        [a for a in all_agents if a.agent_id == target_agent_id]
+        if target_agent_id is not None
+        else all_agents
+    )
+    shifts = [
+        s
+        for s in ro.scheduler.list_shifts(agent_id=target_agent_id, limit=5000)
+        if s.started_at_ns >= since_ns and s.started_at_ns <= until_ns
+    ]
+    usage = [
+        u
+        for u in ro.ledger.list_usage(agent_id=target_agent_id, limit=5000)
+        if u.recorded_at_ns >= since_ns and u.recorded_at_ns <= until_ns
+    ]
+    actor_filter = f"agent:{target_agent_id}" if target_agent_id is not None else None
+    denied_audits = [
+        a
+        for a in ro.audit.list_entries(actor_id=actor_filter, outcome="denied", limit=2000)
+        if a.occurred_at_ns >= since_ns and a.occurred_at_ns <= until_ns
+    ]
+    works = list(ro.collab.list_work_items(limit=5000))
+    entries = list(
+        ro.collab.list_entries_by_kinds(
+            ("review_feedback", "escalation", "elicitation"), limit=5000
+        )
+    )
+    elicit_ids = [
+        e.entry_id for e in entries if e.kind == "elicitation" and e.created_at_ns >= since_ns
+    ]
+    replies_by_root: dict[int, list[WorkEntryRecord]] = {}
+    if elicit_ids:
+        for rep in ro.collab.list_entry_replies(elicit_ids[:500]):
+            if rep.reply_to_entry_id is not None:
+                replies_by_root.setdefault(rep.reply_to_entry_id, []).append(rep)
+    return _ScorecardData(
+        agents=agents,
+        shifts=shifts,
+        usage=usage,
+        denied_audits=denied_audits,
+        works=works,
+        entries=entries,
+        replies_by_root=replies_by_root,
+        since_ns=since_ns,
+        until_ns=until_ns,
+    )
+
+
+def _compute_shift_metrics(shifts: Sequence[ShiftRecord]) -> dict[str, Any]:
+    settled = [s for s in shifts if s.status != "running"]
+    succeeded = [s for s in settled if s.status == "succeeded"]
+    noop_count = sum(1 for s in settled if s.no_op)
+    errors: dict[str, int] = {}
+    for s in settled:
+        if s.status != "succeeded":
+            code = (s.error_code or s.status).strip()
+            errors[code] = errors.get(code, 0) + 1
+    return {
+        "shifts_total": len(settled),
+        "shifts_succeeded": len(succeeded),
+        "shift_success_rate": _ratio(len(succeeded), len(settled)),
+        "error_counts_by_code": dict(sorted(errors.items())),
+        "noop_shifts": noop_count,
+        "noop_ratio": _ratio(noop_count, len(settled)),
+    }
+
+
+def _compute_usage_metrics(
+    usage: Sequence[UsageRecord],
+    *,
+    work_shift_ids: set[str],
+    shifts_total: int,
+    works_completed: int,
+) -> dict[str, Any]:
+    total_reqs = sum(u.request_count for u in usage)
+    in_tok = sum(u.input_tokens for u in usage)
+    out_tok = sum(u.output_tokens for u in usage)
+    cached_tok = sum(u.cached_tokens for u in usage)
+    api_cost = sum(u.cost_minor or 0 for u in usage if u.billing_mode == "api_usage")
+    direct_tok = sum(
+        u.input_tokens + u.output_tokens
+        for u in usage
+        if u.shift_id and u.shift_id in work_shift_ids
+    )
+    all_tokens = in_tok + out_tok
+    return {
+        "total_llm_requests": total_reqs,
+        "avg_llm_requests_per_shift": _ratio(total_reqs, shifts_total),
+        "total_input_tokens": in_tok,
+        "total_output_tokens": out_tok,
+        "total_cached_tokens": cached_tok,
+        "cache_hit_ratio": _ratio(cached_tok, in_tok),
+        "api_cost_minor": api_cost,
+        "direct_work_tokens": direct_tok,
+        "all_in_tokens_per_completed_work": (
+            round(all_tokens / works_completed, 1) if works_completed > 0 else None
+        ),
+    }
+
+
+def _compute_work_and_review_metrics(
+    data: _ScorecardData, *, agent_id: str | None
+) -> dict[str, Any]:
+    completed = [
+        w
+        for w in data.works
+        if w.status == "done"
+        and (w.completed_at_ns or w.updated_at_ns) >= data.since_ns
+        and (w.completed_at_ns or w.updated_at_ns) <= data.until_ns
+    ]
+    authored = (
+        [w for w in completed if _clean_id(w.assignee_id) == agent_id]
+        if agent_id is not None
+        else completed
+    )
+    reviewed = (
+        [w for w in completed if _clean_id(w.reviewer_id) == agent_id]
+        if agent_id is not None
+        else [w for w in completed if (w.reviewer_id or "").strip()]
+    )
+
+    fb_by_work: dict[str, int] = {}
+    esc_works: set[str] = set()
+    reviewer_fb_works: dict[str, set[str]] = {}
+    for e in data.entries:
+        if e.kind == "review_feedback":
+            fb_by_work[e.work_id] = fb_by_work.get(e.work_id, 0) + 1
+            reviewer_fb_works.setdefault(e.work_id, set()).add(_clean_id(e.author_id))
+        elif e.kind == "escalation":
+            esc_works.add(e.work_id)
+            try:
+                meta = json.loads(e.meta_json or "{}")
+            except json.JSONDecodeError:
+                meta = {}
+            if isinstance(meta, dict) and (
+                "review_round" in meta
+                or meta.get("reason") in {"review_round_exceeded", "repeated_review_feedback"}
+            ):
+                fb_by_work[e.work_id] = fb_by_work.get(e.work_id, 0) + 1
+                reviewer_fb_works.setdefault(e.work_id, set()).add(_clean_id(e.author_id))
+
+    first_pass = sum(1 for w in authored if fb_by_work.get(w.work_id, 0) == 0)
+    total_rounds = sum(fb_by_work.get(w.work_id, 0) for w in authored)
+    escalated = sum(1 for w in authored if w.work_id in esc_works)
+    verdicts = {k: 0 for k in _OUTCOME_KEYS}
+    for w in authored:
+        key = w.outcome_status if w.outcome_status in verdicts else "none"
+        verdicts[key] += 1
+
+    changes_req = sum(
+        1
+        for w in reviewed
+        if (
+            agent_id in reviewer_fb_works.get(w.work_id, set())
+            if agent_id is not None
+            else fb_by_work.get(w.work_id, 0) > 0
+        )
+    )
+    post_merge_miss = sum(1 for w in reviewed if w.outcome_status in {"missed", "mixed"})
+    return {
+        "works_completed": len(authored),
+        "first_pass_review_rate": _ratio(first_pass, len(authored)),
+        "avg_review_rounds": _ratio(total_rounds, len(authored)),
+        "escalation_rate": _ratio(escalated, len(authored)),
+        "outcome_verdicts": verdicts,
+        "reviews_completed": len(reviewed),
+        "changes_requested_rate": _ratio(changes_req, len(reviewed)),
+        "post_merge_miss_rate": _ratio(post_merge_miss, len(reviewed)),
+    }
+
+
+def _compute_elicitation_turnaround_s(
+    data: _ScorecardData, *, agent_id: str | None
+) -> float | None:
+    durations_s: list[float] = []
+    for e in data.entries:
+        if e.kind != "elicitation" or e.created_at_ns < data.since_ns:
+            continue
+        try:
+            meta = json.loads(e.meta_json or "{}")
+        except json.JSONDecodeError:
+            meta = {}
+        target = _clean_id(str(meta.get("target_id") or "")) if isinstance(meta, dict) else ""
+        if agent_id is not None and target != agent_id:
+            continue
+        replies = data.replies_by_root.get(e.entry_id) or []
+        matching = [r for r in replies if not target or _clean_id(r.author_id) == target] or replies
+        if not matching:
+            continue
+        earliest = min(r.created_at_ns for r in matching)
+        if earliest >= e.created_at_ns:
+            durations_s.append((earliest - e.created_at_ns) / 1_000_000_000)
+    if not durations_s:
+        return None
+    return round(sum(durations_s) / len(durations_s), 2)
+
+
+def _compute_audit_metrics(
+    audits: Sequence[AuditLogRecord], *, agent_id: str | None
+) -> dict[str, int]:
+    rows = (
+        [a for a in audits if _clean_id(a.actor_id) == agent_id]
+        if agent_id is not None
+        else list(audits)
+    )
+    thrashing = sum(1 for a in rows if a.reason_code == "thrashing_detected")
+    return {"policy_denials": len(rows) - thrashing, "thrashing_count": thrashing}
+
+
+def _build_metrics_row(data: _ScorecardData, *, agent: AgentRecord | None) -> dict[str, Any]:
+    aid = agent.agent_id if agent is not None else None
+    shifts = [s for s in data.shifts if aid is None or s.agent_id == aid]
+    usage = [u for u in data.usage if aid is None or _clean_id(u.agent_id) == aid]
+    work_shift_ids = {s.shift_id for s in shifts if s.work_id}
+    shift_m = _compute_shift_metrics(shifts)
+    work_m = _compute_work_and_review_metrics(data, agent_id=aid)
+    usage_m = _compute_usage_metrics(
+        usage,
+        work_shift_ids=work_shift_ids,
+        shifts_total=shift_m["shifts_total"],
+        works_completed=work_m["works_completed"],
+    )
+    audit_m = _compute_audit_metrics(data.denied_audits, agent_id=aid)
+    row: dict[str, Any] = {
+        **shift_m,
+        **usage_m,
+        **audit_m,
+        **work_m,
+        "elicitation_turnaround_s": _compute_elicitation_turnaround_s(data, agent_id=aid),
+    }
+    if agent is not None:
+        return {
+            "agent_id": agent.agent_id,
+            "name": agent.name,
+            "role": agent.role,
+            "status": agent.status,
+            **row,
+        }
+    return row
+
+
+def compute_scorecard(
+    state: StateStore,
+    *,
+    agent_id: str | None = None,
+    window_days: int = 7,
+    clock: Clock | None = None,
+) -> dict[str, Any]:
+    """Compute bounded quantitative scorecard strictly from authoritative Core SQL tables."""
+    days = max(1, min(int(window_days), MAX_SCORECARD_WINDOW_DAYS))
+    until_ns = (clock or SystemClock()).now_ns()
+    since_ns = max(0, until_ns - days * _DAY_NS)
+    target = normalize_agent_id(agent_id) if agent_id and agent_id.strip() else None
+    with state.begin_read() as ro:
+        data = _load_window_data(ro, target_agent_id=target, since_ns=since_ns, until_ns=until_ns)
+    by_agent = [_build_metrics_row(data, agent=ag) for ag in data.agents]
+    company_totals = (
+        by_agent[0] if (target is not None and by_agent) else _build_metrics_row(data, agent=None)
+    )
+    return {
+        "window_days": days,
+        "since_ns": since_ns,
+        "until_ns": until_ns,
+        "scope": f"agent:{target}" if target else "company",
+        "company_totals": company_totals,
+        "by_agent": by_agent,
+    }
+
+
+def _fmt_pct(val: Any) -> str:
+    return f"{round(float(val) * 100)}%" if isinstance(val, (int, float)) else "n/a"
+
+
+def format_scorecard_pulse(row: Mapping[str, Any], *, window_days: int = 7) -> str:
+    """Format a compact 2-line quantitative self-scorecard summary for Dreaming/Pulse."""
+    succ = row.get("shift_success_rate")
+    cache = row.get("cache_hit_ratio")
+    fpr = row.get("first_pass_review_rate")
+    noop = row.get("noop_ratio")
+    line1 = (
+        f"- 7d execution ({window_days}d): shifts={row.get('shifts_total', 0)} "
+        f"(success={_fmt_pct(succ)}, noop={_fmt_pct(noop)}), "
+        f"cache_hit={_fmt_pct(cache)}, avg_llm_reqs={row.get('avg_llm_requests_per_shift') or 0}"
+    )
+    line2 = (
+        f"- 7d quality & safety: works_done={row.get('works_completed', 0)} "
+        f"(first_pass={_fmt_pct(fpr)}, avg_rounds={row.get('avg_review_rounds') or 0}), "
+        f"policy_denials={row.get('policy_denials', 0)}, "
+        f"thrashing={row.get('thrashing_count', 0)}"
+    )
+    return f"{line1}\n{line2}"
+
+
+__all__ = ["MAX_SCORECARD_WINDOW_DAYS", "compute_scorecard", "format_scorecard_pulse"]

@@ -242,8 +242,9 @@ def build_wake_context_options(
     is_cons: bool,
     authorized_actions: Sequence[str],
     executive_agent_id: str = DEFAULT_EXECUTIVE_AGENT_ID,
+    clock: Clock | None = None,
 ) -> WakeContextOptions:
-    """Build WakeContextOptions for employee radar & fresh-session MEMORY.md hydration (ADR-49)."""
+    """Build WakeContextOptions for employee radar, Institutional Pulse & MEMORY.md hydration."""
     return WakeContextOptions(
         agent_id=agent.agent_id,
         agent_dir=agent.agent_dir,
@@ -251,6 +252,8 @@ def build_wake_context_options(
         include_org_radar=(
             agent.agent_id == executive_agent_id or "agent.hire" in authorized_actions
         ),
+        include_institutional_pulse=decision.session_scope in {"ops", "consolidation"},
+        clock=clock,
     )
 
 

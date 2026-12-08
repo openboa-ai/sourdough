@@ -11,6 +11,7 @@ from typing import Any, Protocol
 import structlog
 
 from sourdough.company.access import PolicyService
+from sourdough.company.audit import AuditEventInput, AuditService
 from sourdough.company.handlers import ActionSpec
 from sourdough.company.pause import OperationalPauseService
 from sourdough.foundation.contracts.execution import ShiftActionTrace
@@ -145,6 +146,11 @@ class ActionGateway:
         self._repeat_guard = _ToolRepeatGuard(threshold=repeat_threshold)
         self._action_recorder = _ShiftActionRecorder()
         self._on_shift_action: Callable[[str, str, ShiftActionTrace], object] | None = None
+        self._audit: AuditService | None = None
+
+    def set_audit_service(self, audit: AuditService | None) -> None:
+        """Attach optional AuditService for recording ThrashingDetectedError denials."""
+        self._audit = audit
 
     def set_on_shift_action(
         self, callback: Callable[[str, str, ShiftActionTrace], object] | None
@@ -261,6 +267,17 @@ class ActionGateway:
             self._repeat_guard.check_and_record(request.shift_id, request.action, request.args)
             data = await handler(request)
         except (PolicyDeniedError, ThrashingDetectedError) as exc:
+            if isinstance(exc, ThrashingDetectedError) and self._audit is not None:
+                self._audit.record(
+                    AuditEventInput(
+                        actor_id=request.actor_id,
+                        action=request.action,
+                        resource=resource,
+                        outcome="denied",
+                        reason_code="thrashing_detected",
+                        shift_id=request.shift_id,
+                    )
+                )
             self._record_shift_action(
                 request,
                 ShiftActionTrace(

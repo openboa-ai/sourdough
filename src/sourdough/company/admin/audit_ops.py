@@ -75,6 +75,7 @@ def _serialize_shift(
         "fencing_token": shift.fencing_token,
         "status": shift.status,
         "error_code": shift.error_code,
+        "no_op": shift.no_op,
         "sandbox_id": shift.sandbox_id,
         "repo_before_sha": shift.repo_before_sha,
         "repo_after_sha": shift.repo_after_sha,

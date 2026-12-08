@@ -37,6 +37,7 @@ class ShiftSettlementRequest:
     repo_after_sha: str | None = None
     error_code: str | None = None
     max_attempts: int | None = None
+    no_op: bool = False
 
 
 class InboxCoordinator:
@@ -115,6 +116,7 @@ class InboxCoordinator:
                 req.shift_id,
                 sandbox_id=req.sandbox_id,
                 repo_before_sha=req.repo_before_sha,
+                no_op=req.no_op,
             )
             settled = uow.scheduler.settle_inbox_shift_fenced(
                 InboxSettlementUpdate(

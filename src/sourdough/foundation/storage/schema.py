@@ -195,6 +195,7 @@ shifts_table = sa.Table(
     sa.Column("repo_after_sha", sa.Text, nullable=True),
     sa.Column("status", sa.Text, nullable=False),
     sa.Column("error_code", sa.Text, nullable=True),
+    sa.Column("no_op", BOOL_COL, nullable=False, server_default="0"),
     sa.Column("work_id", sa.Text, sa.ForeignKey("work_items.work_id"), nullable=True),
     sa.Column("session_scope", sa.Text, nullable=False, server_default="ops"),
     sa.Column("started_at_ns", INT64, nullable=False),

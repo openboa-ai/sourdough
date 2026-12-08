@@ -90,6 +90,7 @@ def row_to_shift(row: RowMapping) -> ShiftRecord:
         finished_at_ns=int(row["finished_at_ns"]) if row["finished_at_ns"] is not None else None,
         work_id=row["work_id"],
         session_scope=str(row["session_scope"] or "ops"),
+        no_op=bool(row["no_op"]) if "no_op" in row else False,
     )
 
 

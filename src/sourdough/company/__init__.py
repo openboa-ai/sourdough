@@ -29,6 +29,12 @@ from sourdough.company.admin import (
 )
 from sourdough.company.agents import AgentService, AgentServiceHooks, HireAgentInput
 from sourdough.company.audit import AuditEventInput, AuditService
+from sourdough.company.budgets import (
+    BudgetGuardDeps,
+    BudgetOverrideRequest,
+    CompanyBudgetGuard,
+    utc_day_window_ns,
+)
 from sourdough.company.collab import (
     AddWorkEntryInput,
     CreateWorkInput,
@@ -90,6 +96,7 @@ from sourdough.company.scheduler import (
     ScheduleTimerInput,
     TimerScheduler,
 )
+from sourdough.company.scorecard import compute_scorecard, format_scorecard_pulse
 from sourdough.company.watchdog import HealthAlert, HealthWatchdog, WatchdogConfig
 
 __all__ = [
@@ -111,10 +118,13 @@ __all__ = [
     "BootstrapDeps",
     "BootstrapRequest",
     "BoundedViewCache",
+    "BudgetGuardDeps",
+    "BudgetOverrideRequest",
     "ClaimedShiftBatch",
     "CompanyAdminAuditOps",
     "CompanyAdminHandler",
     "CompanyAdminProductionOps",
+    "CompanyBudgetGuard",
     "CompanyDispatcher",
     "ConnectorService",
     "ConnectorServiceHooks",
@@ -166,14 +176,17 @@ __all__ = [
     "can_action_possibly_be_allowed",
     "compute_api_cost_minor",
     "compute_request_hash",
+    "compute_scorecard",
     "deterministic_external_idempotency_key",
     "evaluate_access",
+    "format_scorecard_pulse",
     "is_board_escalated_work",
     "load_identity_catalog",
     "load_template_bundle",
     "resolve_recipients",
     "resolve_session_scope",
     "run_bootstrap",
+    "utc_day_window_ns",
     "validate_or_allocate_identity",
     "verify_non_escalating_delegation",
     "work_scope_name",

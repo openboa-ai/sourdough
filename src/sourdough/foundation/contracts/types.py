@@ -54,3 +54,27 @@ class UuidIdGenerator:
     def new_id(self, prefix: str = "") -> str:
         raw = str(uuid.uuid7()) if hasattr(uuid, "uuid7") else str(uuid.uuid4())
         return f"{prefix}_{raw}" if prefix else raw
+
+
+def normalize_usd_micro(
+    amount_minor: int,
+    currency: str | None,
+    minor_exponent: int | None,
+) -> int:
+    """Normalize a USD minor amount at any exponent (0..9) to USD millionths (exponent 6)."""
+    if amount_minor <= 0:
+        return 0
+    curr = (currency or "USD").strip().upper()
+    if curr != "USD":
+        raise ValueError(
+            f"Budget USD guardrails only support USD rate cards; got unsupported currency '{curr}'."
+        )
+    exp = 6 if minor_exponent is None else int(minor_exponent)
+    if exp < 0 or exp > 9:
+        raise ValueError(f"Unsupported minor_exponent '{exp}' for USD budget normalization.")
+    if exp == 6:
+        return int(amount_minor)
+    if exp < 6:
+        return int(amount_minor) * int(10 ** (6 - exp))
+    divisor = int(10 ** (exp - 6))
+    return (int(amount_minor) + divisor - 1) // divisor

@@ -62,6 +62,7 @@ class PublishRequest:
     complete_work: bool = False
     expected_work_version: int | None = None
     is_board_actor: bool = False
+    expected_head_sha: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +109,42 @@ class PreReceiveDecision:
     reason: str = ""
     hint: str = ""
     divert_branch: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BranchCheckOutcome:
+    """Result of one Plane 1 isolated verification check executed against a candidate branch."""
+
+    name: str
+    passed: bool
+    exit_code: int
+    timed_out: bool = False
+    duration_ms: int = 0
+    output_tail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class BranchVerificationReport:
+    """Authoritative Plane 1 verification report for a specific branch head commit SHA."""
+
+    branch: str
+    commit_sha: str
+    passed: bool
+    checks: tuple[BranchCheckOutcome, ...] = ()
+    summary: str = ""
+
+
+class BranchVerifier(Protocol):
+    """DIP Port verifying a candidate branch commit inside an isolated ro sandbox (REQ-CW3-02)."""
+
+    def verify_branch(
+        self,
+        *,
+        branch: str,
+        commit_sha: str,
+        checks_manifest_raw: bytes,
+        changed_files: Sequence[str],
+    ) -> BranchVerificationReport: ...
 
 
 class RepoStore(Protocol):

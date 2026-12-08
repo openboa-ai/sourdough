@@ -25,7 +25,7 @@ from sourdough.foundation.errors import (
     PreconditionFailedError,
     ValidationFailedError,
 )
-from sourdough.runtime.repos.branches import list_git_branches
+from sourdough.runtime.repos.branches import branch_changed_files_and_sha, list_git_branches
 from sourdough.runtime.repos.direct_write import (
     LocalRepoWriteCtx,
     get_local_blob_sha,
@@ -221,52 +221,48 @@ class LocalGitRepoStore:
             reason=reason,
         )
 
-    def _branch_changed_files(self, branch: str) -> tuple[str, ...]:
-        rev = self._git(["rev-parse", "--verify", f"refs/heads/{branch}"], check=False)
-        if rev.returncode != 0:
-            raise NotFoundError(f"Feature branch '{branch}' does not exist.")
-        diff_cmd = ["-c", "core.quotepath=false", "diff", "--no-renames", "--name-only"]
-        diff_res = self._git([*diff_cmd, f"{self.default_branch}...{branch}"], check=False)
-        if diff_res.returncode != 0:
-            raise PreconditionFailedError(
-                f"Could not compute diff for branch '{branch}' against '{self.default_branch}'."
-            )
-        raw = diff_res.stdout.decode("utf-8")
-        changed = tuple(p for p in raw.splitlines() if p)
-        if not changed:
-            raise PreconditionFailedError(f"Branch '{branch}' has no diff against main.")
-        return changed
+    def _branch_changed_files(self, branch: str) -> tuple[tuple[str, ...], str]:
+        return branch_changed_files_and_sha(
+            branch, default_branch=self.default_branch, run_git=self._git
+        )
 
-    def _check_merge_guards(self, request: PublishRequest, changed_files: tuple[str, ...]) -> None:
+    def _check_merge_guards(
+        self, request: PublishRequest, changed_files: tuple[str, ...], head_sha: str
+    ) -> None:
         prot = self._git(
             ["show", f"{self.default_branch}:{PROTECTED_PATHS_CONFIG_FILE}"], check=False
         )
         check_local_merge_guards(
-            request, changed_files, prot.stdout if prot.returncode == 0 else None
+            request,
+            changed_files,
+            prot.stdout if prot.returncode == 0 else None,
+            actual_head_sha=head_sha,
         )
 
     def publish_change(self, request: PublishRequest) -> PublishResult:
         if not request.branch.startswith("work/"):
             raise ValidationFailedError(f"Branch '{request.branch}' must start with 'work/<id>/'.")
         if request.dry_run or request.mode == "propose":
-            changed_files = self._branch_changed_files(request.branch)
+            changed_files, head_sha = self._branch_changed_files(request.branch)
             if request.mode == "merge":
-                self._check_merge_guards(request, changed_files)
+                self._check_merge_guards(request, changed_files, head_sha)
             return PublishResult(
                 status="dry_run" if request.dry_run else "proposed",
                 branch=request.branch,
                 base_branch=self.default_branch,
+                commit_sha=head_sha,
                 changed_files=changed_files,
             )
 
         with self.repo_write_lock, tempfile.TemporaryDirectory() as tmp:
-            changed_files = self._branch_changed_files(request.branch)
-            self._check_merge_guards(request, changed_files)
+            changed_files, head_sha = self._branch_changed_files(request.branch)
+            self._check_merge_guards(request, changed_files, head_sha)
             wt = pathlib.Path(tmp) / "merge"
             self._git(
                 ["clone", "--branch", self.default_branch, str(self.bare_repo_path), str(wt)],
                 cwd=pathlib.Path(tmp),
             )
+            merge_target = request.expected_head_sha or f"origin/{request.branch}"
             merge_cmd = [
                 "-c",
                 f"user.name={request.actor_id}",
@@ -274,7 +270,7 @@ class LocalGitRepoStore:
                 "user.email=reviewer@sourdough.local",
                 "merge",
                 "--no-ff",
-                f"origin/{request.branch}",
+                merge_target,
                 "-m",
                 request.title or f"merge: {request.branch}",
             ]

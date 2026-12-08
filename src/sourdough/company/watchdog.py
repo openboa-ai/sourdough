@@ -336,6 +336,11 @@ class HealthWatchdog:
         self._ids: IdGenerator = ids or UuidIdGenerator()
         self._last_check_ns: int | None = None
         self._emitted_keys: OrderedDict[str, None] = OrderedDict()
+        self._last_alerts: tuple[HealthAlert, ...] = ()
+
+    def active_alerts(self) -> tuple[HealthAlert, ...]:
+        """Return alerts observed on the latest health scan for :8080 Board overview."""
+        return self._last_alerts
 
     def _record_emitted(self, key: str) -> None:
         self._emitted_keys[key] = None
@@ -386,6 +391,7 @@ class HealthWatchdog:
                 work_items, open_elicitations, active_ids, now_ns=now_ns, stall_ns=stall_ns
             ),
         ]
+        self._last_alerts = tuple(alerts)
 
         exec_id = resolve_executive_from_provider(self._cfg.config_provider)
         targets: tuple[str, ...] = (exec_id,) if exec_id in active_ids else ()

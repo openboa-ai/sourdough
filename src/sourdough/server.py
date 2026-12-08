@@ -7,7 +7,6 @@ import inspect
 import os
 import pathlib
 import threading
-from collections.abc import Callable
 from dataclasses import dataclass
 
 from sourdough.agent.adapters.acp import AcpAdapter
@@ -60,8 +59,6 @@ from sourdough.runtime.proxy import (
     AdminIngressDeps,
     DualListenerServer,
     GitPushTracker,
-    LlmCredentialManager,
-    LlmProxyService,
     SandboxProxyDeps,
     ShiftTokenRegistry,
     create_admin_ingress_app,
@@ -69,12 +66,15 @@ from sourdough.runtime.proxy import (
 )
 from sourdough.server_wiring import (
     AdminStackInput,
+    Wave3GuardsInput,
+    build_active_alerts_provider,
     build_admin_stack,
+    build_llm_proxy,
     git_pull_adapter,
     git_push_adapter,
     init_ports,
     resolve_admin_security,
-    resolve_llm_endpoint,
+    wire_wave3_runtime_guards,
 )
 
 
@@ -137,28 +137,6 @@ def _build_connectors_service(
         hooks=ConnectorServiceHooks(audit=audit, pause_guard=pause, presets=loaded.presets),
     )
     return svc, health
-
-
-def _build_llm_proxy(
-    secrets: SecretStore,
-    events: EventTransport,
-    ledger: LedgerService,
-    cfg_provider: Callable[[], RuntimeConfig],
-) -> tuple[LlmProxyService, LlmCredentialManager]:
-    creds = LlmCredentialManager(secrets, transport=events)
-    proxy = LlmProxyService(
-        endpoints={},
-        secret_store=secrets,
-        usage_sink=ledger,
-        oauth_refresher=creds,
-        endpoint_resolver=lambda prov, profile_ref="": resolve_llm_endpoint(
-            cfg_provider(), prov, profile_ref=profile_ref
-        ),
-    )
-    proxy.set_max_requests_per_shift(
-        lambda: cfg_provider().sandbox.policy.max_llm_requests_per_shift
-    )
-    return proxy, creds
 
 
 def build_control_plane(
@@ -253,7 +231,22 @@ def build_control_plane(
     )
     sessions = JsonlSessionStore(data_dir)
     git_push_tracker = GitPushTracker()
-    llm_proxy, llm_credentials = _build_llm_proxy(secrets, events, ledger, _cfg_provider)
+    llm_proxy, llm_credentials = build_llm_proxy(secrets, events, ledger, _cfg_provider)
+    budget_guard = wire_wave3_runtime_guards(
+        Wave3GuardsInput(
+            state,
+            config_mgr,
+            pause,
+            events,
+            audit,
+            gateway,
+            agents,
+            publish_coordinator,
+            sandbox,
+            tokens,
+            llm_proxy,
+        )
+    )
     runner = AgentShiftRunner(
         sandbox=sandbox,
         adapter=AcpAdapter(),
@@ -310,6 +303,7 @@ def build_control_plane(
             watchdog=watchdog,
             sweep_idle_sandboxes=getattr(sandbox, "sweep_idle", None),
             checkpoint_state=state.checkpoint_wal,
+            resume_expired_pauses=pause.resume_expired,
         )
     )
     write_lock = getattr(repo, "repo_write_lock", None) or threading.Lock()
@@ -336,6 +330,11 @@ def build_control_plane(
             llm_proxy=llm_proxy,
             plugin_health=plugin_health,
             on_secret_mutated=llm_credentials.invalidate,
+            has_secret_fn=secrets.has_secret,
+            alerts_provider=build_active_alerts_provider(
+                watchdog=watchdog, llm_credentials=llm_credentials, plugin_health=plugin_health
+            ),
+            budget_status_provider=budget_guard.snapshot,
         )
     )
     sandbox_app = create_sandbox_proxy_app(

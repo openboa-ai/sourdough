@@ -67,11 +67,18 @@ class OperationalPauseService:
             return
         for scope, item in raw.items():
             if isinstance(item, dict):
+                raw_auto = item.get("auto_resume_at_ns")
+                auto_ns = (
+                    int(raw_auto)
+                    if isinstance(raw_auto, int) and not isinstance(raw_auto, bool)
+                    else None
+                )
                 self._active[str(scope)] = PauseState(
                     scope=str(item.get("scope", scope)),
                     reason=str(item.get("reason", "")),
                     engaged_by=str(item.get("engaged_by", "board:owner")),
                     engaged_at_ns=int(item.get("engaged_at_ns", 0)),
+                    auto_resume_at_ns=auto_ns,
                 )
 
     def _persist_locked(self) -> None:
@@ -85,6 +92,7 @@ class OperationalPauseService:
                 "reason": st.reason,
                 "engaged_by": st.engaged_by,
                 "engaged_at_ns": st.engaged_at_ns,
+                "auto_resume_at_ns": st.auto_resume_at_ns,
             }
             for scope, st in sorted(self._active.items())
         }
@@ -95,7 +103,14 @@ class OperationalPauseService:
             os.fsync(handle.fileno())
         os.replace(tmp, self._state_path)
 
-    def engage(self, scope: str, *, reason: str, actor_id: str) -> tuple[PauseState, int]:
+    def engage(
+        self,
+        scope: str,
+        *,
+        reason: str,
+        actor_id: str,
+        auto_resume_at_ns: int | None = None,
+    ) -> tuple[PauseState, int]:
         """Engage pause on scope, persist atomically, revoke affected ShiftTokens, and audit."""
         clean_scope = validate_pause_scope(scope)
         now_ns = self._clock.now_ns()
@@ -104,6 +119,7 @@ class OperationalPauseService:
             reason=reason.strip() or "Operator operational pause",
             engaged_by=actor_id,
             engaged_at_ns=now_ns,
+            auto_resume_at_ns=auto_resume_at_ns,
         )
         with self._lock:
             self._active[clean_scope] = state
@@ -123,7 +139,11 @@ class OperationalPauseService:
                     resource=clean_scope,
                     outcome="allowed",
                     reason_code="pause_engaged",
-                    metadata={"reason": state.reason, "revoked_tokens": revoked},
+                    metadata={
+                        "reason": state.reason,
+                        "revoked_tokens": revoked,
+                        "auto_resume_at_ns": auto_resume_at_ns,
+                    },
                 )
             )
         return state, revoked
@@ -147,6 +167,39 @@ class OperationalPauseService:
             )
         return removed
 
+    def resume_expired(self) -> list[str]:
+        """Auto-clear pauses whose auto_resume_at_ns <= now_ns (UTC window reset, REQ-CW3-04)."""
+        now_ns = self._clock.now_ns()
+        expired: list[str] = []
+        with self._lock:
+            for scope, st in list(self._active.items()):
+                if st.auto_resume_at_ns is not None and st.auto_resume_at_ns <= now_ns:
+                    self._active.pop(scope, None)
+                    expired.append(scope)
+            if expired:
+                self._persist_locked()
+        if self._audit is not None:
+            for scope in expired:
+                self._audit.record(
+                    AuditEventInput(
+                        actor_id="system",
+                        action="company.resume",
+                        resource=scope,
+                        outcome="allowed",
+                        reason_code="budget_window_auto_resume",
+                        metadata={"reason": "Daily budget window reset at UTC midnight."},
+                    )
+                )
+        return expired
+
+    def _active_if_unexpired(self, scope: str, now_ns: int) -> PauseState | None:
+        st = self._active.get(scope)
+        if st is None:
+            return None
+        if st.auto_resume_at_ns is not None and st.auto_resume_at_ns <= now_ns:
+            return None
+        return st
+
     def is_paused(
         self,
         *,
@@ -154,19 +207,28 @@ class OperationalPauseService:
         connector_name: str | None = None,
     ) -> PauseState | None:
         """PauseGuard check: company:all -> agent:<id> -> connector:<name>."""
+        now_ns = self._clock.now_ns()
         with self._lock:
-            if "company:all" in self._active:
-                return self._active["company:all"]
-            if agent_id is not None:
-                st = self._active.get(f"agent:{agent_id}")
-                if st is not None:
-                    return st
-            if connector_name is not None:
-                st = self._active.get(f"connector:{connector_name}")
-                if st is not None:
-                    return st
+            if (st := self._active_if_unexpired("company:all", now_ns)) is not None:
+                return st
+            if (
+                agent_id is not None
+                and (st := self._active_if_unexpired(f"agent:{agent_id}", now_ns)) is not None
+            ):
+                return st
+            if (
+                connector_name is not None
+                and (st := self._active_if_unexpired(f"connector:{connector_name}", now_ns))
+                is not None
+            ):
+                return st
             return None
 
     def list_active(self) -> Mapping[str, PauseState]:
+        now_ns = self._clock.now_ns()
         with self._lock:
-            return dict(self._active)
+            return {
+                scope: st
+                for scope, st in self._active.items()
+                if st.auto_resume_at_ns is None or st.auto_resume_at_ns > now_ns
+            }

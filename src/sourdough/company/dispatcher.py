@@ -12,7 +12,8 @@ from sourdough.company.context_vm import (
     resolve_session_scope,
 )
 from sourdough.company.dispatch_consolidation import (
-    finalize_consolidation_outcome,
+    PostShiftConsolidationInput,
+    collect_post_shift_consolidation_specs,
     plan_agent_consolidation,
 )
 from sourdough.company.dispatch_inputs import (
@@ -273,6 +274,7 @@ class CompanyDispatcher:
                 is_cons=claimed.is_cons,
                 authorized_actions=authorized_actions,
                 executive_agent_id=resolve_executive_id(cfg),
+                clock=self._clock,
             ),
         )
         cold_hydration = (
@@ -447,6 +449,7 @@ class CompanyDispatcher:
                 repo_after_sha=result.repo_after_sha,
                 error_code=result.error_code,
                 max_attempts=disp.max_attempts,
+                no_op=result.no_op,
             )
         )
         if not settled_ok:
@@ -473,16 +476,19 @@ class CompanyDispatcher:
                 next_attempt_ns=disp.next_attempt_at_ns,
             )
         )
-        flagged_spec = finalize_consolidation_outcome(
-            consolidation=self._consolidation,
-            agent_id=agent_id,
-            shift_id=shift_id,
-            result=result,
-            cons_plan=cons_plan,
-            finished_ns=finished_ns,
+        post_inp = PostShiftConsolidationInput(
+            self._state,
+            self._sessions,
+            self._consolidation,
+            claimed.is_cons,
+            agent_id,
+            shift_id,
+            result,
+            cons_plan,
+            finished_ns,
         )
-        if flagged_spec is not None:
-            await self._publish_lifecycle(flagged_spec)
+        for spec in collect_post_shift_consolidation_specs(post_inp):
+            await self._publish_lifecycle(spec)
         conflict_spec = build_sync_conflict_spec(
             agent_id=agent_id,
             shift_id=shift_id,
