@@ -195,6 +195,7 @@ function makeWave3Fetch(options?: {
       return jsonResponse({ files: [{ path: "CHARTER.md", kind: "file", size_bytes: 50 }] });
     }
     if (url.includes("/v1/admin/repos/branches")) return jsonResponse({ prefix: "", branches: [] });
+    if (url.includes("/v1/admin/views")) return jsonResponse({ branch: "main", views: [] });
     if (url.includes("/v1/admin/repos/log")) return jsonResponse({ commits: [] });
     if (url.includes("/v1/admin/briefings")) return jsonResponse({ briefings: [], next_cursor: null });
     if (url.includes("/v1/admin/inbox")) return jsonResponse({ items: [] });

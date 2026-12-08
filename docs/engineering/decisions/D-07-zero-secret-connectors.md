@@ -7,17 +7,18 @@
 External services introduce tool-poisoning rug pulls, webhook forgery, DNS-rebinding SSRF, idempotency misuse, indirect prompt injection, and vertical schema bloat—yet third-party integrations must remain simple to add without compromising Core OS isolation.
 
 ## Chosen Boundary
-1. **Zero-Secret, Zero-Raw-Network `external/` Package:** Connector drivers live strictly outside `src/sourdough/` (`entry_points("sourdough.connectors")`), depend only on `pydantic` and `foundation/contracts/connector.py`, and receive Plane 1's SSRF `HttpClient` and opaque `AuthContext`.
-2. **Two Lean Protocol Drivers + Declarative Presets:** `mcp` (Streamable HTTP with TOCTOU-safe two-step SHA-256 schema pinning) and `http_webhook` (raw-body HMAC verification, `<= 300s` replay window, multi-secret rotation), paired with starter presets (`github`, `mcp`, `http_webhook`).
-3. **Plane 1 Guardrails:** Atomic resolve-and-pin SSRF client, `connector_outbox.request_hash` idempotency conflict rejection, `untrusted_external` framing, non-live connector Finance isolation, and bounded Plane 1 LRU+TTL Read-Through view cache (`stale-while-error`, 6 neutral layouts).
+1. **Zero-Secret, Zero-Raw-Network `external/` Package:** Connector plugins and channel drivers live strictly outside `src/sourdough/` (`entry_points("sourdough.connectors")`), depend only on `pydantic` and `foundation/contracts/connector.py`, and receive Plane 1's SSRF `HttpClient` and opaque `AuthContext`.
+2. **Composable 3-Channel SPI + Two Lean Protocol Drivers:** `foundation/contracts/connector.py` separates `OutboundDriver` (`mcp`, `http_json`), `InboundDriver` (`webhook`, `sse_generic`, `mcp_sse`), and `ViewDriver` (`http_view`, `mcp_resource_view`) while remaining 100% backward-compatible with `v1` `ConnectorAdapter` configs. One `connectors` row composes all three channels under a single IAM scope, secret scope, and outbox namespace—demonstrated by the unified `v2` `github` preset (`outbound: mcp` + `inbound: webhook` + `views: http_view`), alongside generic `mcp` and `http_webhook` presets.
+3. **Plane 1 Pooled SSRF Transport & Resilience Guardrails:** `SsrfPooledTransport` wraps `httpcore.AsyncConnectionPool` with `SsrfPinningNetworkBackend` and unconditional `trust_env=False` (preserving DNS pinning, TLS SNI, X.509 verification, and Keep-Alive reuse), paired with per-connector concurrency caps, RPM rate limiting, 3-state circuit breakers, outbox Pace Caps, `connector_outbox.request_hash` idempotency conflict rejection, `untrusted_external` framing, non-live connector Finance isolation, bounded Plane 1 LRU+TTL Read-Through view cache (`stale-while-error`, 6 neutral layouts), and Plane 1 `AppViewRegistry`.
 
 ## Rejected Alternatives
 - **Importing `external/` or Third-Party HTTP/Webhook SDKs Holding Raw Secrets Inside Plugins:** Breaks zero-secret and SSRF guarantees (`tests/unit/test_architecture.py`).
+- **Single Monolithic Driver Binding Per Connector Row:** Forces multi-channel services (like GitHub needing MCP actions + signed webhooks + REST table views) to split across fragmented connector identities and IAM policies.
 - **Turing-Complete REST Templating DSLs or External Vertical Tables Inside Core DB:** Creates unmaintainable DSLs and couples Core OS to specific industries.
 
 ## Accepted Trade-Offs
-- Benign upstream MCP tool schema updates fail closed until explicitly re-approved (`expected_pins`).
-- Single-driver binding per connector row is being generalized into a composable 3-channel SPI (`Outbound` / `Inbound` / `View`) in [RFC 02](../rfcs/02-composable-connectors-and-delivery-budget.md).
+- Benign upstream MCP tool schema updates fail closed until explicitly re-approved (`expected_pins`), while runtime `pin_verify_ttl_seconds` eliminates redundant per-call `tools/list` round-trips and invalidates immediately on `notifications/tools/list_changed` or Board `sync`.
+- Top-level `meta.provenance` on connector errors and non-refusing `:8000` Delivery Budget (`artifacts` table `#21`) remain tracked in [RFC 02](../rfcs/02-composable-connectors-and-delivery-budget.md) (§2.4).
 
 ## Reconsideration Trigger
-Multi-channel external apps needing simultaneous MCP tools, signed webhooks, and REST views under one connector identity (addressed in [RFC 02](../rfcs/02-composable-connectors-and-delivery-budget.md)).
+High-volume response truncation beyond `24 KiB` or error-path provenance parity across all connector transports (tracked in [RFC 02](../rfcs/02-composable-connectors-and-delivery-budget.md) §2.4).

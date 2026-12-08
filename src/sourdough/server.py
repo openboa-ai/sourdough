@@ -139,7 +139,13 @@ def _build_connectors_service(
         secrets=secrets,
         transport=events,
         adapters=loaded.adapters,
-        hooks=replace(hooks, presets=loaded.presets),
+        hooks=replace(
+            hooks,
+            presets=loaded.presets,
+            outbound_drivers=loaded.outbound_drivers,
+            inbound_drivers=loaded.inbound_drivers,
+            view_drivers=loaded.view_drivers,
+        ),
     )
     return svc, health
 
@@ -254,7 +260,14 @@ def build_control_plane(
         state,
         secrets,
         events,
-        ConnectorServiceHooks(audit=audit, pause_guard=pause, policies=policies),
+        ConnectorServiceHooks(
+            audit=audit,
+            pause_guard=pause,
+            policies=policies,
+            repo=repo,
+            config_provider=_cfg_provider,
+            budget_status_provider=budget_guard.snapshot,
+        ),
     )
     catalog = build_core_action_catalog(
         CoreCatalogDeps(
@@ -485,6 +498,10 @@ async def _serve_with_orchestrator(runtime: ControlPlaneRuntime, *, run_loop: bo
             await runtime.connectors.stream_manager.stop()
         except Exception as exc:
             logger.warning("connector_stream_stop_failed", error=str(exc))
+        try:
+            await runtime.connectors.aclose()
+        except Exception as exc:
+            logger.warning("connector_pool_close_failed", error=str(exc))
         try:
             await runtime.event_hub.stop()
         except Exception as exc:

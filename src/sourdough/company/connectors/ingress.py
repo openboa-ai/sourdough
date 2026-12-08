@@ -10,10 +10,13 @@ from typing import Any
 from pydantic import BaseModel
 
 from sourdough.company.connectors.auth import SecretStoreAuthContext
-from sourdough.company.connectors.catalog import resolve_effective_read_only
+from sourdough.company.connectors.catalog import (
+    action_accepts_idempotency_key,
+    resolve_effective_read_only,
+)
+from sourdough.company.connectors.composite import CompositeConnectorAdapter
 from sourdough.company.connectors.http_client import (
     ConnectorCallPolicyConfig,
-    PinnedSsrfHttpClient,
     parse_call_policy,
 )
 from sourdough.company.connectors.outbox import (
@@ -28,11 +31,14 @@ from sourdough.foundation.contracts.connector import (
     AuthContext,
     ConnectorActionSpec,
     ConnectorAdapter,
+    ConnectorViewSpec,
     HttpClient,
     InvokeSucceeded,
     InvokeUnknown,
     NormalizedInboundEvent,
+    OutboundSessionContext,
     RawWebhookRequest,
+    SessionAwareConnectorAdapter,
     WebhookParseResult,
 )
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
@@ -49,6 +55,7 @@ from sourdough.foundation.errors import (
     OutcomeUnknownError,
     PausedError,
     PreconditionFailedError,
+    RateLimitedError,
     SchemaDriftError,
 )
 from sourdough.foundation.scrubbing import scrub_value
@@ -63,6 +70,18 @@ class ConnectorHttpTarget:
     cfg: BaseModel
     http: HttpClient
     auth: AuthContext | None = None
+    session_ctx: OutboundSessionContext | None = None
+    on_session_update: Callable[[str | None], None] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class OutboundSessionCallbacks:
+    """Runtime session_id & TTL pin-verification hooks supplied by ConnectorService."""
+
+    build_context: Callable[
+        [ConnectorRecord, ConnectorAdapter, BaseModel, str, bool], OutboundSessionContext
+    ]
+    record_update: Callable[[str, str | None], None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,13 +135,22 @@ async def invoke_read_only_action(
     on_schema_drift: Callable[[ConnectorRecord, str, str], Awaitable[None]],
 ) -> dict[str, Any]:
     """Execute a verified read-only connector action outside the outbox with untrusted framing."""
+    invoke_req = ActionInvokeRequest(action_name=act_name, args=request.args)
     try:
-        outcome = await target.adapter.invoke(
-            target.cfg,
-            ActionInvokeRequest(action_name=act_name, args=request.args),
-            http=target.http,
-            auth=target.auth,
-        )
+        if isinstance(target.adapter, SessionAwareConnectorAdapter):
+            outcome, next_sid = await target.adapter.invoke_with_session(
+                target.cfg,
+                invoke_req,
+                http=target.http,
+                auth=target.auth,
+                session_ctx=target.session_ctx,
+            )
+            if target.on_session_update is not None:
+                target.on_session_update(next_sid)
+        else:
+            outcome = await target.adapter.invoke(
+                target.cfg, invoke_req, http=target.http, auth=target.auth
+            )
     except SchemaDriftError as exc:
         await on_schema_drift(target.rec, request.actor_id, exc.message)
         raise
@@ -130,6 +158,8 @@ async def invoke_read_only_action(
         return frame_untrusted_result(target.rec.name, outcome.data)
     if isinstance(outcome, InvokeUnknown):
         raise OutcomeUnknownError(outcome.message or "External read outcome unknown.")
+    if outcome.error_code in {"rate_limited", "http_429"}:
+        raise RateLimitedError(outcome.message or f"{outcome.error_code}: rate limited")
     raise PreconditionFailedError(f"{outcome.error_code}: {outcome.message}")
 
 
@@ -165,6 +195,8 @@ async def dispatch_connector_action(
         target.auth,
         act_name,
         in_flight_ids,
+        session_ctx=target.session_ctx,
+        on_session_update=target.on_session_update,
     )
     return await invoke_via_outbox(deps=outbox_deps, target=outbox_target, request=request)
 
@@ -176,20 +208,26 @@ async def invoke_outbound_connector_action(
     hydrate_actions: Callable[[ConnectorRecord], Sequence[ConnectorActionSpec]],
     prepare_http_auth: Callable[
         [ConnectorRecord, ConnectorAdapter, BaseModel],
-        Awaitable[tuple[PinnedSsrfHttpClient, AuthContext | None]],
+        Awaitable[tuple[HttpClient, AuthContext | None]],
     ],
     outbox_deps: OutboxDispatchDeps,
     in_flight_ids: set[str],
+    session_callbacks: OutboundSessionCallbacks | None = None,
 ) -> Mapping[str, Any]:
     """Resolve, classify read-only/dry-run, prepare auth, and dispatch connector.<name>.<act>."""
     _, conn_name, act_name = request.action.split(".", 2)
     rec, adapter, cfg = resolve_target(conn_name)
     spec = next((s for s in hydrate_actions(rec) if s.name == act_name), None)
+    req_explicit_ro = (
+        adapter.requires_explicit_read_only_for_config(cfg)
+        if isinstance(adapter, CompositeConnectorAdapter)
+        else adapter.capabilities.requires_explicit_read_only_policy
+    )
     read_only = is_read_only_action(
         spec,
         connector_name=conn_name,
         action_name=act_name,
-        requires_explicit_read_only=adapter.capabilities.requires_explicit_read_only_policy,
+        requires_explicit_read_only=req_explicit_ro,
         call_policy=parse_call_policy(json.loads(rec.call_policy_json or "{}")),
     )
     if request.dry_run:
@@ -200,8 +238,27 @@ async def invoke_outbound_connector_action(
             "environment": rec.environment,
         }
     http, auth = await prepare_http_auth(rec, adapter, cfg)
+    accepts_idem = action_accepts_idempotency_key(spec)
+    session_ctx = (
+        session_callbacks.build_context(rec, adapter, cfg, act_name, accepts_idem)
+        if session_callbacks is not None
+        else OutboundSessionContext(accepts_idempotency_key=accepts_idem)
+    )
+    on_update: Callable[[str | None], None] | None = (
+        (lambda sid: session_callbacks.record_update(rec.name, sid))
+        if session_callbacks is not None
+        else None
+    )
     return await dispatch_connector_action(
-        ConnectorHttpTarget(rec=rec, adapter=adapter, cfg=cfg, http=http, auth=auth),
+        ConnectorHttpTarget(
+            rec=rec,
+            adapter=adapter,
+            cfg=cfg,
+            http=http,
+            auth=auth,
+            session_ctx=session_ctx,
+            on_session_update=on_update,
+        ),
         act_name=act_name,
         read_only=read_only,
         request=request,
@@ -296,6 +353,20 @@ async def dispatch_webhook_ingress(
     )
 
 
+def resolve_connector_view_spec(
+    adapter: ConnectorAdapter, cfg: BaseModel, *, connector_name: str, view_id: str
+) -> ConnectorViewSpec:
+    """Resolve declared ConnectorViewSpec for connector_name/view_id or raise NotFoundError."""
+    try:
+        views = adapter.list_views(cfg)
+    except TypeError:
+        views = adapter.list_views()
+    spec = next((v for v in views if v.view_id == view_id), None)
+    if spec is None:
+        raise NotFoundError(f"View '{view_id}' not found on connector '{connector_name}'.")
+    return spec
+
+
 async def fetch_connector_view(
     target: ConnectorHttpTarget,
     *,
@@ -304,18 +375,17 @@ async def fetch_connector_view(
     refresh: bool,
     view_cache: BoundedViewCache,
 ) -> Mapping[str, Any]:
-    """Validate view_id against instance-aware adapter contract and serve via BoundedViewCache."""
-    try:
-        views = target.adapter.list_views(target.cfg)
-    except TypeError:
-        views = target.adapter.list_views()
-    spec = next((v for v in views if v.view_id == view_id), None)
-    if spec is None:
-        raise NotFoundError(f"View '{view_id}' not found on connector '{target.rec.name}'.")
+    """Validate status & view_id, enforce auth_mode on Plane 1, and serve via BoundedViewCache."""
+    if target.rec.status != "active":
+        raise PreconditionFailedError(f"Connector '{target.rec.name}' is disabled.")
+    spec = resolve_connector_view_spec(
+        target.adapter, target.cfg, connector_name=target.rec.name, view_id=view_id
+    )
+    eff_auth = target.auth if spec.auth_mode == "shared" else None
 
     async def _fetch() -> Mapping[str, Any]:
         return await target.adapter.fetch_view(
-            target.cfg, view_id, params, http=target.http, auth=target.auth
+            target.cfg, view_id, params, http=target.http, auth=eff_auth
         )
 
     return await view_cache.get_or_fetch_with_ttl(

@@ -19,7 +19,6 @@ import {
 import { ConnectorAccessPanel } from "../connectors/ConnectorAccessPanel";
 import { CompanyWidgetView } from "../connectors/CompanyWidgetView";
 import { ViewBlockRenderer } from "../connectors/ViewBlockRenderer";
-import { clampWidgetRefreshSeconds, parseCompanyWidgetManifest } from "../connectors/repoWidgets";
 import { ExternalAppWorkspace } from "../workspaces/ExternalAppWorkspace";
 import { SystemAppsOutboxTab } from "../workspaces/system/SystemAppsOutboxTab";
 
@@ -402,16 +401,13 @@ describe("P1-6 & P2: Widget refresh clamp/TTL, instance cache reset, 2-step sync
     vi.useRealTimers();
   });
 
-  it("clamps widget refresh_seconds in [5, 3600] and polls with refresh=false", async () => {
-    expect(clampWidgetRefreshSeconds(1)).toBe(5);
-    expect(clampWidgetRefreshSeconds(99_999)).toBe(3600);
-    expect(clampWidgetRefreshSeconds(0)).toBeUndefined();
-    expect(clampWidgetRefreshSeconds(-10)).toBeUndefined();
-    expect(clampWidgetRefreshSeconds(30)).toBe(30);
-
-    const parsed: LoadedRepoWidget = parseCompanyWidgetManifest(
-      "company/widgets/ops.widget.json",
-      JSON.stringify({
+  it("renders CompanyWidgetView via Plane 1 renderAppView and polls clamped refresh_seconds with refresh=false", async () => {
+    const widget: LoadedRepoWidget = {
+      id: "ops",
+      path: "company/widgets/ops.widget.json",
+      title: "Ops",
+      manifest: {
+        id: "ops",
         title: "Ops",
         refresh_seconds: 1,
         blocks: [
@@ -422,23 +418,35 @@ describe("P1-6 & P2: Widget refresh clamp/TTL, instance cache reset, 2-step sync
             source: { kind: "connector_view", connector: "nt", view_id: "summary" },
           },
         ],
-      }),
-    );
-    expect(parsed.manifest?.refresh_seconds).toBe(5);
+      },
+    };
 
     vi.useFakeTimers();
-    const fetchConnectorView = vi.fn(async () => ({
-      connector: "nt",
-      view_id: "summary",
-      layout: "metrics" as const,
-      cached_at_ns: 1_700_000_000_000_000_000,
-      stale: false,
-      data: { items: [{ label: "NAV", value: "100" }] },
+    const renderAppView = vi.fn(async () => ({
+      id: "ops",
+      path: "company/widgets/ops.widget.json",
+      title: "Ops",
+      refresh_seconds: 5,
+      rendered_at_ns: 1_700_000_000_000_000_000,
+      blocks: [
+        {
+          id: "b1",
+          title: "Summary",
+          layout: "metrics" as const,
+          source_kind: "connector_view" as const,
+          source_label: "connector:nt/summary",
+          connector: "nt",
+          view_id: "summary",
+          cached_at_ns: 1_700_000_000_000_000_000,
+          stale: false,
+          data: { items: [{ label: "NAV", value: "100" }] },
+        },
+      ],
     }));
     mockUseCompany.mockReturnValue(
       makeCompanyCtx({
-        client: { ...makeCompanyCtx().client, fetchConnectorView },
-        data: { ...makeCompanyCtx().data, repoWidgets: [parsed] },
+        client: { ...makeCompanyCtx().client, renderAppView },
+        data: { ...makeCompanyCtx().data, repoWidgets: [widget] },
       }),
     );
 
@@ -451,15 +459,99 @@ describe("P1-6 & P2: Widget refresh clamp/TTL, instance cache reset, 2-step sync
     await act(async () => {
       await Promise.resolve();
     });
-    expect(fetchConnectorView).toHaveBeenCalledWith("nt", "summary", false);
+    expect(renderAppView).toHaveBeenCalledWith("ops", false);
 
-    // Advance 5 seconds -> periodic poll MUST call with refresh=false (never bypass TTL cache!).
+    // Advance 5 seconds -> periodic poll MUST call Plane 1 renderAppView with refresh=false.
     await act(async () => {
       vi.advanceTimersByTime(5000);
       await Promise.resolve();
     });
-    expect(fetchConnectorView).toHaveBeenCalledTimes(2);
-    expect(fetchConnectorView).toHaveBeenNthCalledWith(2, "nt", "summary", false);
+    expect(renderAppView).toHaveBeenCalledTimes(2);
+    expect(renderAppView).toHaveBeenNthCalledWith(2, "ops", false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh all" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(renderAppView).toHaveBeenNthCalledWith(3, "ops", true);
+  });
+
+  it("CompanyWidgetView keeps rendered blocks stable across repoWidgets reference updates and shows refresh error notices", async () => {
+    let callCount = 0;
+    const renderAppView = vi.fn(async () => {
+      callCount += 1;
+      if (callCount === 2) {
+        throw new Error("Control Plane unreachable");
+      }
+      return {
+        id: "ops",
+        path: "company/widgets/ops.widget.json",
+        title: "Ops",
+        rendered_at_ns: 1_700_000_000_000_000_000,
+        blocks: [
+          {
+            id: "b1",
+            title: "Summary",
+            layout: "metrics" as const,
+            source_kind: "core_metric" as const,
+            source_label: "core:work_summary",
+            cached_at_ns: 1_700_000_000_000_000_000,
+            stale: false,
+            data: { items: [{ label: "Total Work", value: 4 }] },
+          },
+        ],
+      };
+    });
+    const makeWidget = (): LoadedRepoWidget => ({
+      id: "ops",
+      path: "company/widgets/ops.widget.json",
+      title: "Ops",
+      manifest: { id: "ops", title: "Ops", blocks: [] },
+    });
+    const baseClient = { ...makeCompanyCtx().client, renderAppView };
+    mockUseCompany.mockReturnValue(
+      makeCompanyCtx({
+        client: baseClient,
+        data: { ...makeCompanyCtx().data, repoWidgets: [makeWidget()] },
+      }),
+    );
+
+    const { rerender } = render(
+      <Yogurt appearance="light">
+        <CompanyWidgetView widgetPath="company/widgets/ops.widget.json" />
+      </Yogurt>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(renderAppView).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Total Work")).toBeTruthy();
+
+    // Background snapshot update replaces widget object reference -> MUST NOT re-fetch or wipe!
+    mockUseCompany.mockReturnValue(
+      makeCompanyCtx({
+        client: baseClient,
+        data: { ...makeCompanyCtx().data, repoWidgets: [makeWidget()] },
+      }),
+    );
+    rerender(
+      <Yogurt appearance="light">
+        <CompanyWidgetView widgetPath="company/widgets/ops.widget.json" />
+      </Yogurt>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(renderAppView).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Total Work")).toBeTruthy();
+
+    // Manual refresh failure shows danger Notice even while prior blocks remain rendered.
+    fireEvent.click(screen.getByRole("button", { name: "Refresh all" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Control Plane unreachable")).toBeTruthy();
+    expect(screen.getByText("Total Work")).toBeTruthy();
   });
 
   it("ExternalAppWorkspace resets cache on instance_id change, caps header badges <= 2, and gates manual outbox resolution", async () => {

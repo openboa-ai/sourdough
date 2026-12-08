@@ -222,3 +222,27 @@ async def handle_callback_connector_oauth(request: Request, deps: AdminIngressDe
         )
     except SourdoughError as exc:
         return problem_response(exc, request)
+
+
+async def handle_list_app_views(request: Request, deps: AdminIngressDeps) -> JSONResponse:
+    if deps.admin_prod is None:
+        return problem_response(NotFoundError("App views endpoint not enabled."), request)
+    try:
+        return dataclass_to_json_response(await deps.admin_prod.list_app_views())
+    except SourdoughError as exc:
+        return problem_response(exc, request)
+
+
+async def handle_render_app_view(request: Request, deps: AdminIngressDeps) -> JSONResponse:
+    if deps.admin_prod is None:
+        return problem_response(NotFoundError("App views render endpoint not enabled."), request)
+    try:
+        view_id = str(request.path_params["view_id"])
+        raw_refresh = request.query_params.get("refresh", "false").strip().lower()
+        refresh = raw_refresh in {"1", "true", "yes"}
+        actor = extract_admin_actor(request, deps)
+        return dataclass_to_json_response(
+            await deps.admin_prod.render_app_view(view_id, actor_id=actor, refresh=refresh)
+        )
+    except SourdoughError as exc:
+        return problem_response(exc, request)

@@ -9,6 +9,10 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
+from sourdough.company.connectors.composite import (
+    CompositeConnectorAdapter,
+    is_v2_channel_config,
+)
 from sourdough.company.connectors.http_client import (
     ConnectorCallPolicyConfig,
     parse_call_policy,
@@ -160,8 +164,31 @@ def resolve_effective_read_only(
     return bool(spec.read_only_hint)
 
 
+def resolve_effective_adapter(
+    adapters: Mapping[str, ConnectorAdapter] | None,
+    adapter_type: str,
+    raw_config: Mapping[str, Any] | None = None,
+) -> ConnectorAdapter | None:
+    """Resolve v2 channel config to CompositeConnectorAdapter or v1 config to adapter_type."""
+    if adapters is None:
+        return None
+    if is_v2_channel_config(raw_config) and "composite" in adapters:
+        return adapters["composite"]
+    return adapters.get(adapter_type)
+
+
+def action_accepts_idempotency_key(spec: ConnectorActionSpec | None) -> bool:
+    """Return True if persisted ConnectorActionSpec declares an idempotency_key argument."""
+    if spec is None:
+        return False
+    props = spec.input_schema.get("properties")
+    return isinstance(props, Mapping) and "idempotency_key" in props
+
+
 def validate_adapter_config(adapter: ConnectorAdapter, raw_config: Mapping[str, Any]) -> str:
     """Validate connector config against adapter Pydantic schema, returning canonical JSON."""
+    if isinstance(adapter, CompositeConnectorAdapter):
+        return adapter.validate_raw_config(raw_config)
     try:
         validated = adapter.config_schema().model_validate(dict(raw_config))
     except ValidationError as exc:
@@ -224,6 +251,18 @@ def reconcile_cached_actions_on_config_change(
     merged_cfg: Mapping[str, Any],
 ) -> str:
     """Keep cached_actions_json aligned whenever config changes outbound actions or pins."""
+    if isinstance(adapter, CompositeConnectorAdapter):
+        validated = adapter.config_schema().model_validate(dict(merged_cfg))
+        if adapter.has_static_outbound(validated):
+            return serialize_action_specs(adapter.static_actions(validated))
+        if adapter.supports_pinning_for_raw(merged_cfg):
+            pinned = adapter.extract_pinned_hashes(merged_cfg)
+            specs = [s for s in deserialize_action_specs(existing_cached) if s.name in pinned]
+            return serialize_action_specs(specs)
+        channels = merged_cfg.get("channels")
+        if not isinstance(channels, Mapping) or channels.get("outbound") is None:
+            return "[]"
+        return existing_cached
     if isinstance(adapter, StaticActionAdapter):
         validated = adapter.config_schema().model_validate(dict(merged_cfg))
         return serialize_action_specs(adapter.static_actions(validated))
@@ -351,6 +390,44 @@ def connector_view_descriptor() -> ActionDescriptor:
     )
 
 
+def view_list_descriptor() -> ActionDescriptor:
+    """Canonical ActionDescriptor for listing Plane 1 Company App Views."""
+    return ActionDescriptor(
+        name="view.list",
+        namespace="view",
+        summary=(
+            "List Company App Views discovered from /repo/company/widgets/*.json "
+            "on the repository default branch."
+        ),
+        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+        mutating=False,
+        supports_dry_run=False,
+    )
+
+
+def view_render_descriptor() -> ActionDescriptor:
+    """Canonical ActionDescriptor for rendering one Plane 1 Company App View."""
+    return ActionDescriptor(
+        name="view.render",
+        namespace="view",
+        summary=(
+            "Render a Company App View on Plane 1 with IAM enforcement, "
+            "bounded repo reads, and allowlisted core metrics."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "view_id": {"type": "string", "minLength": 1},
+                "refresh": {"type": "boolean", "default": False},
+            },
+            "required": ["view_id"],
+            "additionalProperties": False,
+        },
+        mutating=False,
+        supports_dry_run=False,
+    )
+
+
 def connector_action_descriptor(
     conn_name: str,
     spec: ConnectorActionSpec,
@@ -389,14 +466,26 @@ def format_connector_list_payload(connectors: Sequence[ConnectorRecord]) -> dict
     }
 
 
-def _requires_explicit_ro(
-    adapters: Mapping[str, ConnectorAdapter] | None, adapter_type: str
+def requires_explicit_read_only_for_record(
+    adapters: Mapping[str, ConnectorAdapter] | None, rec: ConnectorRecord
 ) -> bool:
+    """Resolve instance-aware requires_explicit_read_only_policy for v1 & v2 connectors."""
     if adapters is None:
         return False
-    adapter = adapters.get(adapter_type)
+    raw_cfg: Any = json.loads(rec.config_json or "{}")
+    adapter = resolve_effective_adapter(
+        adapters, rec.adapter_type, raw_cfg if isinstance(raw_cfg, Mapping) else None
+    )
     if adapter is None:
         return True
+    if isinstance(adapter, CompositeConnectorAdapter):
+        try:
+            cfg = adapter.config_schema().model_validate(
+                raw_cfg if isinstance(raw_cfg, Mapping) else {}
+            )
+        except ValidationError:
+            return True
+        return adapter.requires_explicit_read_only_for_config(cfg)
     return bool(adapter.capabilities.requires_explicit_read_only_policy)
 
 
@@ -407,8 +496,17 @@ def resolve_connector_action_spec(
     action: str,
     adapters: Mapping[str, ConnectorAdapter] | None = None,
     args: Mapping[str, Any] | None = None,
+    app_views_enabled: bool = False,
 ) -> tuple[ActionDescriptor, str, Mapping[str, Any]] | None:
-    """Resolve connector.list, connector.view, or connector.<name>.<action>."""
+    """Resolve view.list, view.render, connector.list, connector.view, or connector.<n>.<a>."""
+    if app_views_enabled and action == "view.list":
+        return view_list_descriptor(), "view:*", {}
+    if app_views_enabled and action == "view.render":
+        raw_vid = args.get("view_id") if isinstance(args, Mapping) else None
+        res = (
+            f"view:{raw_vid.strip()}" if isinstance(raw_vid, str) and raw_vid.strip() else "view:*"
+        )
+        return view_render_descriptor(), res, {}
     if action == "connector.list":
         return connector_list_descriptor(), "connector:*", {}
     if action == "connector.view":
@@ -436,7 +534,7 @@ def resolve_connector_action_spec(
         connector_action_descriptor(
             rec.name,
             spec,
-            requires_explicit_read_only=_requires_explicit_ro(adapters, rec.adapter_type),
+            requires_explicit_read_only=requires_explicit_read_only_for_record(adapters, rec),
             call_policy=pol,
         ),
         f"connector:{rec.name}",
@@ -449,14 +547,17 @@ def build_all_connector_descriptors(
     *,
     hydrate_actions: Any,
     adapters: Mapping[str, ConnectorAdapter] | None = None,
+    app_views_enabled: bool = False,
 ) -> list[ActionDescriptor]:
-    """Assemble full ActionDescriptor catalog across all active connectors."""
+    """Assemble full ActionDescriptor catalog across all active connectors and app views."""
     descs: list[ActionDescriptor] = [connector_list_descriptor(), connector_view_descriptor()]
+    if app_views_enabled:
+        descs.extend([view_list_descriptor(), view_render_descriptor()])
     for rec in connectors:
         if rec.status != "active":
             continue
         pol = parse_call_policy(json.loads(rec.call_policy_json or "{}"))
-        req_ro = _requires_explicit_ro(adapters, rec.adapter_type)
+        req_ro = requires_explicit_read_only_for_record(adapters, rec)
         descs.extend(
             connector_action_descriptor(
                 rec.name,
@@ -470,6 +571,7 @@ def build_all_connector_descriptors(
 
 
 __all__ = [
+    "action_accepts_idempotency_key",
     "build_all_connector_descriptors",
     "build_patched_connector_record",
     "connector_action_descriptor",
@@ -481,8 +583,12 @@ __all__ = [
     "deserialize_action_specs",
     "format_connector_list_payload",
     "reconcile_cached_actions_on_config_change",
+    "requires_explicit_read_only_for_record",
     "resolve_connector_action_spec",
+    "resolve_effective_adapter",
     "resolve_effective_read_only",
     "serialize_action_specs",
     "validate_adapter_config",
+    "view_list_descriptor",
+    "view_render_descriptor",
 ]

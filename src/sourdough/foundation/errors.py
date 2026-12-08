@@ -204,6 +204,19 @@ class ExternalTransportError(OutcomeUnknownError):
     """Normalized outbound HTTP/transport failure whose remote side effect is ambiguous."""
 
 
+class CircuitBreakerOpenError(SourdoughError):
+    """Fail-fast local rejection when a connector circuit breaker is open (no bytes sent)."""
+
+    def __init__(self, message: str, *, hint: str = "") -> None:
+        super().__init__(
+            ErrorCode.PRECONDITION_FAILED,
+            message,
+            hint=hint or "Wait for the connector circuit breaker recovery window before retrying.",
+            retryable=True,
+            status_code=503,
+        )
+
+
 class RateLimitedError(SourdoughError):
     def __init__(self, message: str, *, hint: str = "") -> None:
         super().__init__(ErrorCode.RATE_LIMITED, message, hint=hint, retryable=True)

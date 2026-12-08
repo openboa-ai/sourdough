@@ -8,6 +8,8 @@ from typing import Any, Literal, Protocol
 
 from sourdough.foundation.contracts.admin import (
     AgentSteerDto,
+    AppViewListDto,
+    AppViewRenderDto,
     BoardAckDto,
     BoardDigestDto,
     BoardOverviewDto,
@@ -460,3 +462,13 @@ class AdminProductionHandler(Protocol):
         redirect_uri: str | None = None,
         actor_id: str = "board:owner",
     ) -> OAuthCallbackDto: ...
+
+    async def list_app_views(self) -> AppViewListDto: ...
+
+    async def render_app_view(
+        self,
+        view_id: str,
+        *,
+        actor_id: str = "board:owner",
+        refresh: bool = False,
+    ) -> AppViewRenderDto: ...

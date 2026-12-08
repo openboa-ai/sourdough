@@ -245,6 +245,9 @@ function makeSeededFetch(options?: {
     if (url.includes("/v1/admin/repos/log")) {
       return jsonResponse({ commits: [] });
     }
+    if (url.includes("/v1/admin/views")) {
+      return jsonResponse({ branch: "main", views: [] });
+    }
     if (url.includes("/v1/admin/shifts")) {
       return jsonResponse({ shifts: [], next_cursor: null });
     }

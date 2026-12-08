@@ -1,12 +1,10 @@
-"""Atomic resolve-and-pin SSRF-enforcing HttpClient for ConnectorService."""
+"""Atomic resolve-and-pin SSRF-enforcing HttpClient backed by SsrfPooledTransport."""
 
 from __future__ import annotations
 
 import asyncio
-import fnmatch
-import ipaddress
-import socket
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+import ssl
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -14,6 +12,14 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError
 
+from sourdough.company.connectors.transport import (
+    DnsResolver,
+    SsrfPooledTransport,
+    check_host_allowlist,
+    default_dns_resolve,
+    is_blocked_ip,
+    resolve_and_validate_ips,
+)
 from sourdough.foundation.contracts.connector import HttpResponse
 from sourdough.foundation.errors import (
     ExternalTransportError,
@@ -22,22 +28,8 @@ from sourdough.foundation.errors import (
 )
 from sourdough.foundation.telemetry import current_trace_id
 
-DnsResolver = Callable[[str, int], Sequence[str]]
-
 _MAX_REDIRECTS = 5
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
-_BLOCKED_NETS = (
-    ipaddress.ip_network("0.0.0.0/8"),
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("100.64.0.0/10"),
-    ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("169.254.0.0/16"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("::1/128"),
-    ipaddress.ip_network("fc00::/7"),
-    ipaddress.ip_network("fe80::/10"),
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +52,16 @@ class ActionPolicyOverride(BaseModel):
     outbox_required: StrictBool | None = None
 
 
+class OutboxPaceCapConfig(BaseModel):
+    """Per-connector external mutating outbox pace caps enforced before external dispatch."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_per_window: StrictInt | None = Field(default=None, ge=1, le=100_000)
+    window_seconds: StrictInt = Field(default=60, ge=1, le=86_400)
+    max_open_pending: StrictInt | None = Field(default=None, ge=1, le=10_000)
+
+
 class ConnectorCallPolicyConfig(BaseModel):
     """Strict validated schema for connector call_policy JSON."""
 
@@ -71,6 +73,11 @@ class ConnectorCallPolicyConfig(BaseModel):
     allow_redirects: StrictBool = False
     max_response_bytes: StrictInt = Field(default=256 * 1024, gt=0, le=10 * 1024 * 1024)
     action_policies: dict[str, ActionPolicyOverride] = Field(default_factory=dict)
+    max_concurrency: StrictInt = Field(default=8, ge=1, le=256)
+    rate_limit_rpm: StrictInt = Field(default=120, ge=1, le=60_000)
+    circuit_breaker_failure_threshold: StrictInt = Field(default=5, ge=1, le=100)
+    circuit_breaker_recovery_seconds: StrictInt = Field(default=30, ge=1, le=3600)
+    pace_caps: OutboxPaceCapConfig | None = None
 
     def to_ssrf_policy(self) -> SsrfPolicy:
         return SsrfPolicy(
@@ -90,50 +97,8 @@ def parse_call_policy(raw: Mapping[str, Any] | None) -> ConnectorCallPolicyConfi
         raise ValidationFailedError(f"Invalid connector call_policy: {exc}") from exc
 
 
-def _default_resolve(host: str, port: int) -> list[str]:
-    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    ips: list[str] = []
-    for _fam, _typ, _proto, _canon, sockaddr in infos:
-        ip = str(sockaddr[0])
-        if ip not in ips:
-            ips.append(ip)
-    return ips
-
-
-def _is_blocked_addr(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if isinstance(addr, ipaddress.IPv6Address):
-        if addr.ipv4_mapped is not None and _is_blocked_addr(addr.ipv4_mapped):
-            return True
-        if addr.sixtofour is not None and _is_blocked_addr(addr.sixtofour):
-            return True
-        if addr.teredo is not None and (
-            _is_blocked_addr(addr.teredo[0]) or _is_blocked_addr(addr.teredo[1])
-        ):
-            return True
-    if (
-        addr.is_private
-        or addr.is_loopback
-        or addr.is_link_local
-        or addr.is_multicast
-        or addr.is_reserved
-        or addr.is_unspecified
-    ):
-        return True
-    return any(addr in net for net in _BLOCKED_NETS)
-
-
-def is_blocked_ip(ip_str: str) -> bool:
-    """Return True if ip_str (or mapped IPv4) belongs to private, loopback, or metadata ranges."""
-    return _is_blocked_addr(ipaddress.ip_address(ip_str))
-
-
-def validate_and_pin_target(
-    url: str,
-    policy: SsrfPolicy,
-    *,
-    resolver: DnsResolver = _default_resolve,
-) -> tuple[str, str, int, str]:
-    """Validate scheme/host, resolve DNS ONCE, reject private/metadata IPs, return pinned IP."""
+def validate_target_policy(url: str, policy: SsrfPolicy) -> tuple[str, str, int]:
+    """Validate URL scheme, plaintext policy, hostname & allowlist synchronously."""
     parsed = urlparse(url)
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
@@ -141,28 +106,27 @@ def validate_and_pin_target(
     if scheme == "http" and not policy.allow_http:
         raise PolicyDeniedError(f"Plaintext http:// blocked by SSRF policy for '{url}'.")
     host = (parsed.hostname or "").lower()
-    if not host:
-        raise ValidationFailedError("Connector URL missing hostname.")
-    if policy.allowed_hosts and not any(
-        fnmatch.fnmatchcase(host, pat.lower()) for pat in policy.allowed_hosts
-    ):
-        raise PolicyDeniedError(
-            f"Host '{host}' is not in connector allowed_hosts ({list(policy.allowed_hosts)})."
-        )
+    check_host_allowlist(host, policy.allowed_hosts)
     port = parsed.port or (443 if scheme == "https" else 80)
-    try:
-        resolved_ips = list(resolver(host, port))
-    except OSError as exc:
-        raise ExternalTransportError(f"DNS resolution failed for host '{host}': {exc}") from exc
-    if not resolved_ips:
-        raise PolicyDeniedError(f"DNS resolution returned no addresses for '{host}'.")
-    if not policy.allow_private_ips:
-        for ip in resolved_ips:
-            if is_blocked_ip(ip):
-                raise PolicyDeniedError(
-                    f"SSRF blocked resolved non-public IP '{ip}' for host '{host}'."
-                )
-    return scheme, host, port, resolved_ips[0]
+    return scheme, host, port
+
+
+def validate_and_pin_target(
+    url: str,
+    policy: SsrfPolicy,
+    *,
+    resolver: DnsResolver = default_dns_resolve,
+) -> tuple[str, str, int, str]:
+    """Validate scheme/host, resolve DNS ONCE, reject private/metadata IPs, return pinned IP."""
+    scheme, host, port = validate_target_policy(url, policy)
+    pinned_ip = resolve_and_validate_ips(
+        host,
+        port,
+        allowed_hosts=policy.allowed_hosts,
+        allow_private_ips=policy.allow_private_ips,
+        resolver=resolver,
+    )
+    return scheme, host, port, pinned_ip
 
 
 async def _read_capped_stream(resp: httpx.Response, max_bytes: int) -> bytes:
@@ -246,19 +210,6 @@ async def _iter_sse_frames(
         yield ev_id, ev_name, "\n".join(data_lines)
 
 
-def _pinned_request_target(
-    url: str, *, scheme: str, host: str, port: int, pinned_ip: str, req_headers: dict[str, str]
-) -> tuple[str, dict[str, Any]]:
-    parsed = urlparse(url)
-    ip_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
-    path_q = parsed.path or "/"
-    if parsed.query:
-        path_q = f"{path_q}?{parsed.query}"
-    req_headers["Host"] = parsed.netloc
-    extensions: dict[str, Any] = {"sni_hostname": host} if scheme == "https" else {}
-    return f"{scheme}://{ip_host}:{port}{path_q}", extensions
-
-
 def _url_origin(url: str) -> tuple[str, str, int]:
     parsed = urlparse(url)
     scheme = parsed.scheme.lower()
@@ -293,8 +244,21 @@ def _advance_redirect(
     return next_url, next_method, drop_body
 
 
+class _BorrowedTransport(httpx.AsyncBaseTransport):
+    """Non-owning transport wrapper so transient SSE clients never close caller transports."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+        self._inner = inner
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return await self._inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        return None
+
+
 class PinnedSsrfHttpClient:
-    """HttpClient enforcing single-resolve IP pinning, bounded redirect hops & byte caps."""
+    """Pooled HttpClient enforcing DNS IP pinning, TLS SNI/X.509, trust_env=False & byte caps."""
 
     def __init__(
         self,
@@ -302,10 +266,21 @@ class PinnedSsrfHttpClient:
         *,
         resolver: DnsResolver | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+        max_connections: int = 20,
+        max_keepalive_connections: int = 10,
+        keepalive_expiry: float = 30.0,
     ) -> None:
         self._policy = policy
-        self._resolver: DnsResolver = resolver or _default_resolve
-        self._transport = transport
+        self._resolver: DnsResolver = resolver or default_dns_resolve
+        self._custom_transport = transport
+        self._ssl_context = ssl_context
+        self._max_connections = max_connections
+        self._max_keepalive_connections = max_keepalive_connections
+        self._keepalive_expiry = keepalive_expiry
+        self._client: httpx.AsyncClient | None = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
+        self._owned_transport: SsrfPooledTransport | None = None
 
     @property
     def policy(self) -> SsrfPolicy:
@@ -314,6 +289,54 @@ class PinnedSsrfHttpClient:
     @property
     def resolver(self) -> DnsResolver:
         return self._resolver
+
+    @property
+    def pooled_transport(self) -> SsrfPooledTransport | None:
+        return self._owned_transport
+
+    def _build_pooled_transport(
+        self, *, max_connections: int, max_keepalive: int, keepalive_expiry: float
+    ) -> SsrfPooledTransport:
+        return SsrfPooledTransport(
+            allowed_hosts=self._policy.allowed_hosts,
+            allow_private_ips=self._policy.allow_private_ips,
+            resolver=self._resolver,
+            ssl_context=self._ssl_context,
+            max_connections=max_connections,
+            max_keepalive_connections=max_keepalive,
+            keepalive_expiry=keepalive_expiry,
+        )
+
+    def _ensure_request_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if self._client is not None and self._client_loop is loop and not self._client.is_closed:
+            return self._client
+        if self._custom_transport is not None:
+            transport: httpx.AsyncBaseTransport = self._custom_transport
+            self._owned_transport = None
+        else:
+            self._owned_transport = self._build_pooled_transport(
+                max_connections=self._max_connections,
+                max_keepalive=self._max_keepalive_connections,
+                keepalive_expiry=self._keepalive_expiry,
+            )
+            transport = self._owned_transport
+        self._client = httpx.AsyncClient(
+            transport=transport,
+            follow_redirects=False,
+            trust_env=False,
+        )
+        self._client_loop = loop
+        return self._client
+
+    async def aclose(self) -> None:
+        """Close the pooled AsyncClient and underlying httpcore connections cleanly."""
+        client = self._client
+        self._client = None
+        self._client_loop = None
+        self._owned_transport = None
+        if client is not None and not client.is_closed:
+            await client.aclose()
 
     async def _send_single_hop(
         self,
@@ -325,37 +348,22 @@ class PinnedSsrfHttpClient:
         content: bytes | None,
         timeout_seconds: float,
     ) -> tuple[int, dict[str, str], bytes]:
-        scheme, host, port, pinned_ip = await asyncio.to_thread(
-            validate_and_pin_target, url, self._policy, resolver=self._resolver
-        )
-        hop_headers = dict(req_headers)
-        target_url = url
-        extensions: dict[str, Any] = {}
-        if self._transport is None:
-            target_url, extensions = _pinned_request_target(
-                url,
-                scheme=scheme,
-                host=host,
-                port=port,
-                pinned_ip=pinned_ip,
-                req_headers=hop_headers,
+        if self._custom_transport is not None:
+            await asyncio.to_thread(
+                validate_and_pin_target, url, self._policy, resolver=self._resolver
             )
+        else:
+            validate_target_policy(url, self._policy)
+        client = self._ensure_request_client()
         try:
-            async with (
-                httpx.AsyncClient(
-                    transport=self._transport,
-                    follow_redirects=False,
-                    timeout=timeout_seconds,
-                ) as client,
-                client.stream(
-                    method,
-                    target_url,
-                    headers=hop_headers,
-                    json=json_body,
-                    content=content,
-                    extensions=extensions or None,
-                ) as resp,
-            ):
+            async with client.stream(
+                method,
+                url,
+                headers=dict(req_headers),
+                json=json_body,
+                content=content,
+                timeout=timeout_seconds,
+            ) as resp:
                 status_code = resp.status_code
                 resp_headers = dict(resp.headers)
                 if 300 <= status_code < 400 and not self._policy.allow_redirects:
@@ -414,32 +422,28 @@ class PinnedSsrfHttpClient:
         timeout_seconds: float = 60.0,
         on_connected: Callable[[], None] | None = None,
     ) -> AsyncIterator[tuple[str | None, str, str]]:
-        """Stream bounded Server-Sent Events via SSRF-pinned GET -> (event_id, event_type, data)."""
-        scheme, host, port, pinned_ip = await asyncio.to_thread(
-            validate_and_pin_target, url, self._policy, resolver=self._resolver
-        )
-        req_headers = {"Accept": "text/event-stream", **dict(headers or {})}
-        target_url, extensions = (
-            _pinned_request_target(
-                url,
-                scheme=scheme,
-                host=host,
-                port=port,
-                pinned_ip=pinned_ip,
-                req_headers=req_headers,
+        """Stream bounded SSE via an isolated unpooled SSRF transport (never shares req pool)."""
+        if self._custom_transport is not None:
+            await asyncio.to_thread(
+                validate_and_pin_target, url, self._policy, resolver=self._resolver
             )
-            if self._transport is None
-            else (url, {})
-        )
+            sse_transport: httpx.AsyncBaseTransport = _BorrowedTransport(self._custom_transport)
+        else:
+            validate_target_policy(url, self._policy)
+            sse_transport = self._build_pooled_transport(
+                max_connections=2, max_keepalive=0, keepalive_expiry=0.0
+            )
+        req_headers = {"Accept": "text/event-stream", **dict(headers or {})}
         timeout = httpx.Timeout(timeout_seconds, read=None)
         try:
             async with (
                 httpx.AsyncClient(
-                    transport=self._transport, follow_redirects=False, timeout=timeout
+                    transport=sse_transport,
+                    follow_redirects=False,
+                    timeout=timeout,
+                    trust_env=False,
                 ) as client,
-                client.stream(
-                    "GET", target_url, headers=req_headers, extensions=extensions or None
-                ) as resp,
+                client.stream("GET", url, headers=req_headers) as resp,
             ):
                 if not (200 <= resp.status_code < 300):
                     raise ExternalTransportError(f"SSE stream returned HTTP {resp.status_code}.")
@@ -453,3 +457,17 @@ class PinnedSsrfHttpClient:
             raise TimeoutError(f"SSE stream timed out: {exc}") from exc
         except httpx.TransportError as exc:
             raise ExternalTransportError(f"SSE transport error: {exc}") from exc
+
+
+__all__ = [
+    "ActionPolicyOverride",
+    "ConnectorCallPolicyConfig",
+    "DnsResolver",
+    "OutboxPaceCapConfig",
+    "PinnedSsrfHttpClient",
+    "SsrfPolicy",
+    "is_blocked_ip",
+    "parse_call_policy",
+    "validate_and_pin_target",
+    "validate_target_policy",
+]

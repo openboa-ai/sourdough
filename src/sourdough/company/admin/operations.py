@@ -37,12 +37,14 @@ from sourdough.company.admin.recovery import (
 from sourdough.company.admin.recovery import (
     write_repo_file as _write_repo_file,
 )
-from sourdough.company.connectors import ConnectorService
+from sourdough.company.connectors import AppViewRegistry, AppViewRegistryDeps, ConnectorService
 from sourdough.company.governance import AuditEventInput, AuditService, OperationalPauseService
 from sourdough.company.work import PublishCoordinator, WorkBoardService
 from sourdough.foundation.config import ConfigManager, RuntimeConfig
 from sourdough.foundation.contracts.admin import (
     AgentSteerDto,
+    AppViewListDto,
+    AppViewRenderDto,
     BoardAckDto,
     BoardDigestDto,
     BoardOverviewDto,
@@ -488,6 +490,18 @@ class CompanyAdminProductionOps:
             clock=deps.clock,
             state_dir=deps.config_mgr.config_path.parent / "state" / "oauth_pkce",
         )
+        self._app_views: AppViewRegistry = deps.connectors.app_views or AppViewRegistry(
+            AppViewRegistryDeps(
+                repo=deps.repo,
+                state=deps.state,
+                config_provider=deps.config_mgr.current_config,
+                get_connector=deps.connectors.get_connector,
+                fetch_connector_view=deps.connectors.fetch_view,
+                pause_guard=deps.pause,
+                budget_status_provider=deps.budget_status_provider,
+                clock=deps.clock,
+            )
+        )
 
     async def get_overview(self) -> BoardOverviewDto:
         return await self._overview.get_overview()
@@ -565,6 +579,18 @@ class CompanyAdminProductionOps:
         return await self._oauth.finish_callback(
             name, code=code, state_param=state, redirect_uri=redirect_uri, actor_id=actor_id
         )
+
+    async def list_app_views(self) -> AppViewListDto:
+        return self._app_views.list_views()
+
+    async def render_app_view(
+        self,
+        view_id: str,
+        *,
+        actor_id: str = "board:owner",
+        refresh: bool = False,
+    ) -> AppViewRenderDto:
+        return await self._app_views.render_view(view_id, actor_id=actor_id, refresh=refresh)
 
 
 __all__ = [

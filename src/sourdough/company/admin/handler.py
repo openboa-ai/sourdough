@@ -325,7 +325,8 @@ class CompanyAdminHandler:
             specs = await self._deps.connectors.sync_actions(rec.name, actor_id=actor_id)
             synced = [f"connector.{rec.name}.{s.name}" for s in specs]
         if rec.status == "active" and (
-            auto_sync or not self._deps.connectors.adapter_supports_pinning(rec.adapter_type)
+            auto_sync
+            or not self._deps.connectors.adapter_supports_pinning(rec.adapter_type, req.config)
         ):
             cfg = self._deps.config_mgr.current_config()
             await self._publish_admin_event(
