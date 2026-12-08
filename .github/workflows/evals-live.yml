@@ -1,3 +1,8 @@
+# Async non-blocking live LLM rehearsal workflow (ADR-29).
+# Security contract: OPENAI_CODEX_AUTH_JSON MUST be stored exclusively in the
+# protected `live-evals` GitHub Environment with deployment branches restricted
+# to `main` (never as a repository-wide secret), so branch-controlled dispatches
+# cannot read live credentials.
 name: Async live evals
 
 on:
@@ -7,9 +12,11 @@ on:
         description: Lightweight live evaluation model tier
         required: false
         default: gpt-6-luna
-        type: string
+        type: choice
+        options:
+          - gpt-6-luna
       timeout_sec:
-        description: Maximum live rehearsal wall-clock timeout (seconds)
+        description: Maximum live rehearsal wall-clock timeout in seconds (60-900)
         required: false
         default: "420"
         type: string
@@ -26,11 +33,37 @@ concurrency:
 jobs:
   live-luna-rehearsal:
     name: Live North-Star rehearsal (non-blocking)
+    environment: live-evals
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      - name: Validate workflow inputs
+        id: params
+        env:
+          RAW_MODEL: ${{ inputs.model || 'gpt-6-luna' }}
+          RAW_TIMEOUT_SEC: ${{ inputs.timeout_sec || '420' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$RAW_MODEL" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || [[ "$RAW_MODEL" != "gpt-6-luna" ]]; then
+            echo "ERROR: Invalid model input; only lightweight gpt-6-luna is allowed." >&2
+            exit 1
+          fi
+          if [[ ! "$RAW_TIMEOUT_SEC" =~ ^[0-9]{1,4}$ ]]; then
+            echo "ERROR: timeout_sec must be 1 to 4 ASCII decimal digits." >&2
+            exit 1
+          fi
+          timeout_sec=$((10#$RAW_TIMEOUT_SEC))
+          if (( timeout_sec < 60 || timeout_sec > 900 )); then
+            echo "ERROR: timeout_sec must be between 60 and 900 seconds." >&2
+            exit 1
+          fi
+          echo "model=$RAW_MODEL" >> "$GITHUB_OUTPUT"
+          echo "timeout_sec=$timeout_sec" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: main
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
@@ -47,7 +80,7 @@ jobs:
             {
               echo "## Async Live Evals — Skipped"
               echo ""
-              echo "Secret \`OPENAI_CODEX_AUTH_JSON\` is not configured in this repository; live LLM rehearsal was skipped without failing CI (\`ADR-29\`)."
+              echo "Secret \`OPENAI_CODEX_AUTH_JSON\` is not configured in the protected \`live-evals\` GitHub Environment; live LLM rehearsal was skipped without failing CI (\`ADR-29\`)."
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
@@ -67,12 +100,12 @@ jobs:
           .venv/bin/pip install --no-build-isolation --no-deps ./external
           docker build -f deploy/control-plane.Dockerfile -t sourdough-server:dev .
           docker build -f deploy/agent-sandbox.Dockerfile -t sourdough-agent:dev .
-      - name: Run live gpt-6-luna rehearsal and publish scorecard summary
+      - name: Run live gpt-6-luna rehearsal, grade authoritative outcomes, and publish summary
         if: ${{ steps.auth.outputs.enabled == 'true' }}
         env:
           SOURDOUGH_CODEX_AUTH_PATH: ${{ steps.auth.outputs.auth_file }}
-          SOURDOUGH_REHEARSAL_MODEL: ${{ inputs.model || 'gpt-6-luna' }}
-          SOURDOUGH_REHEARSAL_TIMEOUT_SEC: ${{ inputs.timeout_sec || '420' }}
+          SOURDOUGH_REHEARSAL_MODEL: ${{ steps.params.outputs.model }}
+          SOURDOUGH_REHEARSAL_TIMEOUT_SEC: ${{ steps.params.outputs.timeout_sec }}
         shell: bash
         run: |
           set -euo pipefail
@@ -84,22 +117,66 @@ jobs:
           raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
           start_tag = "REHEARSAL_SUMMARY_JSON_START"
           end_tag = "REHEARSAL_SUMMARY_JSON_END"
-          if start_tag in raw and end_tag in raw:
-              blob = raw.split(start_tag, 1)[1].split(end_tag, 1)[0].strip()
-              data = json.loads(blob)
-              econ = data.get("economics", {})
-              sc = (data.get("scorecard") or {}).get("company_totals") or {}
-              lines = [
-                  "## Async Live Evals — North-Star Rehearsal",
-                  "",
-                  f"- **Provider / Model:** `{econ.get('provider')}` / `{econ.get('model')}`",
-                  f"- **Shifts:** `{data.get('shifts_count')}` (`success_rate={sc.get('shift_success_rate')}`, `noop_ratio={sc.get('noop_ratio')}`)",
-                  f"- **Tokens:** `{econ.get('total_tokens')}` (in=`{econ.get('total_input_tokens')}`, cached=`{econ.get('total_cached_tokens')}`, out=`{econ.get('total_output_tokens')}`, cache_hit=`{econ.get('cache_hit_ratio')}`)",
-                  f"- **CEO Share:** `{econ.get('ceo_token_share')}` · **Orphan Branches:** `{len(data.get('orphan_work_branches', []))}` · **Denied Audits:** `{len(data.get('denied_audits', []))}`",
-                  "",
-              ]
+          if start_tag not in raw or end_tag not in raw:
               with open(sys.argv[2], "a", encoding="utf-8") as handle:
-                  handle.write("\n".join(lines))
+                  handle.write("## Async Live Evals — FAIL\n\nMissing authoritative REHEARSAL_SUMMARY_JSON block.\n")
+              sys.exit(1)
+
+          blob = raw.split(start_tag, 1)[1].split(end_tag, 1)[0].strip()
+          data = json.loads(blob)
+          econ = data.get("economics") or {}
+          sc = (data.get("scorecard") or {}).get("company_totals") or {}
+          parent_id = data.get("parent_id", "")
+          parent_item = next(
+              (w for w in data.get("work_items", []) if w.get("work_id") == parent_id),
+              None,
+          )
+          parent_status = parent_item.get("status") if parent_item else "missing"
+          main_files = set(data.get("main_company_files") or [])
+          required_files = {"company/ops-brief.md", "company/quality-checklist.md"}
+          orphans = data.get("orphan_work_branches") or []
+          dead_letters = data.get("inbox_dead_letters") or []
+          shifts_count = int(data.get("shifts_count") or 0)
+          shifts_ok = int((data.get("shifts_by_status") or {}).get("succeeded", 0))
+          total_tokens = int(econ.get("total_tokens") or 0)
+
+          failures = []
+          if parent_status != "done":
+              failures.append(f"Parent mandate `{parent_id}` did not converge (status=`{parent_status}`).")
+          missing_files = sorted(required_files - main_files)
+          if missing_files:
+              failures.append(f"Missing expected deliverables on `main`: `{missing_files}`.")
+          if orphans:
+              failures.append(f"Orphan unmerged `work/*` branches remain: `{orphans}`.")
+          if dead_letters:
+              failures.append(f"Inbox dead-letter items recorded: `{len(dead_letters)}`.")
+          if shifts_count == 0 or shifts_ok != shifts_count:
+              failures.append(f"Non-succeeded shifts detected (`{shifts_ok}/{shifts_count}` succeeded).")
+          if total_tokens > 3_500_000:
+              failures.append(f"Token budget exceeded: `{total_tokens:,}` > `3,500,000`.")
+
+          verdict = "PASS" if not failures else "FAIL"
+          lines = [
+              f"## Async Live Evals — North-Star Rehearsal ({verdict})",
+              "",
+              f"- **Verdict:** **{verdict}** · **Parent Mandate:** `{parent_id}` (`status={parent_status}`) · **Elapsed:** `{data.get('elapsed_seconds')}s`",
+              f"- **Deliverables on `main`:** `{sorted(main_files)}`",
+              f"- **Provider / Model:** `{econ.get('provider')}` / `{econ.get('model')}`",
+              f"- **Shifts:** `{shifts_ok}/{shifts_count}` succeeded (`success_rate={sc.get('shift_success_rate')}`, `noop_ratio={sc.get('noop_ratio')}`)",
+              f"- **Tokens:** `{total_tokens:,}` (in=`{econ.get('total_input_tokens')}`, cached=`{econ.get('total_cached_tokens')}`, out=`{econ.get('total_output_tokens')}`, cache_hit=`{econ.get('cache_hit_ratio')}`)",
+              f"- **CEO Share:** `{econ.get('ceo_token_share')}` · **Orphan Branches:** `{len(orphans)}` · **Dead Letters:** `{len(dead_letters)}` · **Denied Audits:** `{len(data.get('denied_audits', []))}`",
+              "",
+          ]
+          if failures:
+              lines.append("### Failure Reasons")
+              lines.extend(f"- {reason}" for reason in failures)
+              lines.append("")
+          with open(sys.argv[2], "a", encoding="utf-8") as handle:
+              handle.write("\n".join(lines))
+          if failures:
+              for reason in failures:
+                  print(f"FAIL: {reason}", file=sys.stderr)
+              sys.exit(1)
           PY
       - name: Clean up ephemeral credentials
         if: ${{ always() && steps.auth.outputs.auth_file != '' }}
