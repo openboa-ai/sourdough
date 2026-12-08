@@ -11,6 +11,7 @@ from sourdough.foundation.contracts.sandbox import (
     SandboxHandle,
     SandboxRuntime,
 )
+from sourdough.foundation.deadline import Deadline
 from sourdough.foundation.errors import PreconditionFailedError
 
 
@@ -30,9 +31,28 @@ def exec_git(
     argv: tuple[str, ...],
     cwd: str,
     env: dict[str, str],
+    timeout_seconds: float | None = None,
+    deadline: Deadline | None = None,
 ) -> tuple[int, str, str]:
     """Run one git CLI command inside Plane 2 sandbox and return (exit_code, stdout, stderr)."""
-    res = runtime.start_exec(handle, ExecRequest(argv=argv, cwd=cwd, env=env)).wait()
+    if deadline is not None:
+        if deadline.expired():
+            raise TimeoutError("Git operation aborted: shift finalize deadline expired.")
+        req_timeout = deadline.clamp_timeout(
+            timeout_seconds if timeout_seconds is not None else 30.0
+        )
+        res = runtime.start_exec(
+            handle, ExecRequest(argv=argv, cwd=cwd, env=env, timeout_seconds=req_timeout)
+        ).wait(timeout_seconds=req_timeout)
+        if res.timed_out:
+            subcmd = " ".join(argv[:2])
+            raise TimeoutError(f"Git command '{subcmd}' timed out within finalize budget.")
+    elif timeout_seconds is not None:
+        res = runtime.start_exec(
+            handle, ExecRequest(argv=argv, cwd=cwd, env=env, timeout_seconds=timeout_seconds)
+        ).wait(timeout_seconds=timeout_seconds)
+    else:
+        res = runtime.start_exec(handle, ExecRequest(argv=argv, cwd=cwd, env=env)).wait()
     return (
         res.exit_code,
         res.stdout.decode("utf-8", errors="replace").strip(),

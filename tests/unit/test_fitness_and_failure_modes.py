@@ -604,6 +604,10 @@ class _FaultyCleanupSandbox:
     def reconcile_instance(self, instance_id: str) -> ReconcileReport:
         return ReconcileReport(instance_id=instance_id)
 
+    def reconcile_orphans(self, *, instance_id: str, active_run_token: str) -> list[str]:
+        del instance_id, active_run_token
+        return []
+
     def acquire(self, spec: SandboxSpec) -> SandboxHandle:
         return SandboxHandle("sbx-1", "faulty", spec.instance_id, spec.agent_id, spec.policy_sha)
 

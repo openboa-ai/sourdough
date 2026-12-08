@@ -1,20 +1,21 @@
 # Schema & Configuration Reference
 
-This page is the single authoritative reference for Sourdough's **19 Core Database Tables** (`CORE_METADATA`), **3 Transport-Private Tables**, and **`RuntimeConfig` (`config.json`)**.
+This page is the single authoritative reference for Sourdough's **20 Core Database Tables** (`CORE_METADATA`), **3 Transport-Private Tables**, and **`RuntimeConfig` (`config.json`)**.
 
 ---
 
-## 1. Core Database Tables (19 Tables in `CORE_METADATA`)
+## 1. Core Database Tables (20 Tables in `CORE_METADATA`)
 
-Defined via SQLAlchemy 2.0 Core in `src/sourdough/foundation/storage/` and migrated via Alembic (`0001`..`0008`):
+Defined via SQLAlchemy 2.0 Core in `src/sourdough/foundation/storage/` and migrated via Alembic (`0001`..`0009`):
 
-| Bounded Context | Schema Module | Tables (19 Total) |
+| Bounded Context | Schema Module | Tables (20 Total) |
 |---|---|---|
 | **Org & Identity** | `schema.py` | `agents` |
 | **Dynamic IAM** | `schema.py` | `policies`, `policy_statements`, `policy_bindings` |
 | **Scheduling & Execution** | `schema.py` | `event_subscriptions`, `timers`, `inbox`, `shifts` |
 | **Work & Collaboration** | `schema.py`, `schema_work.py` | `work_items`, `work_entries`, `work_relations` |
 | **External Connectors** | `schema.py` | `connectors`, `connector_outbox` |
+| **Artifacts & Spills** | `schema.py` | `artifacts` *(content-addressed `0o600` blobs under `<data_dir>/artifacts/<sha256[:2]>/<sha256>`)* |
 | **Audit & Board State** | `schema.py` | `audit_log`, `board_state` |
 | **Ledger & AI Usage** | `schema_ledger.py` | `ledger_accounts`, `ledger_transactions`, `ledger_entries`, `usage_records` |
 
@@ -22,7 +23,7 @@ Defined via SQLAlchemy 2.0 Core in `src/sourdough/foundation/storage/` and migra
 Owned exclusively by `SqlEventTransport` (`foundation/storage/event_stream.py`, `transport_metadata`):
 - `event_stream`, `event_consumer_offsets`, `event_outbox`.
 
-*(Planned additive evolution to **22 Core Tables** — adding only `approval_requests`, `artifacts`, and `operational_signals` — is specified across [RFC 02](../engineering/rfcs/02-composable-connectors-and-delivery-budget.md) and [RFC 04](../engineering/rfcs/04-validation-governance-readiness-and-signals.md).)*
+*(Planned additive evolution to **22 Core Tables** — adding only `approval_requests` and `operational_signals` — is specified in [RFC 04](../engineering/rfcs/04-validation-governance-readiness-and-signals.md).)*
 
 ---
 

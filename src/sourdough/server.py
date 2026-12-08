@@ -19,7 +19,9 @@ from sourdough.company import (
     AdminEventHub,
     AgentService,
     AgentServiceHooks,
+    ArtifactService,
     AuditService,
+    CompanyDeliveryBudget,
     CompanyDispatcher,
     ConnectorService,
     ConnectorServiceHooks,
@@ -57,6 +59,7 @@ from sourdough.composition import (
     build_admin_stack,
     build_llm_proxy,
     build_runtime_guards,
+    generate_run_token,
     git_pull_adapter,
     git_push_adapter,
     init_ports,
@@ -102,6 +105,7 @@ class ControlPlaneRuntime:
     work_board: WorkBoardService
     connectors: ConnectorService
     ledger: LedgerService
+    artifacts: ArtifactService
     gateway: ActionGateway
     event_router: EventRouter
     timer_scheduler: TimerScheduler
@@ -109,6 +113,7 @@ class ControlPlaneRuntime:
     orchestrator: ControlPlaneOrchestrator
     event_hub: AdminEventHub
     server: DualListenerServer
+    run_token: str = ""
 
 
 def _build_connectors_service(
@@ -269,6 +274,8 @@ def build_control_plane(
             budget_status_provider=budget_guard.snapshot,
         ),
     )
+    artifacts = ArtifactService(state=state, data_dir=data_dir)
+    delivery_budget = CompanyDeliveryBudget(artifacts=artifacts)
     catalog = build_core_action_catalog(
         CoreCatalogDeps(
             state=state,
@@ -282,6 +289,7 @@ def build_control_plane(
             ledger=ledger,
             publish_coordinator=publish_coordinator,
             transport=events,
+            artifacts=artifacts,
         )
     )
     inbox_coordinator = InboxCoordinator(state)
@@ -318,6 +326,7 @@ def build_control_plane(
         git_push_tracker.clear_shift(shift_id)
 
     sandbox_ok, _ = sandbox.is_available()
+    run_token = generate_run_token()
     consolidation_planner = ConsolidationPlanner(data_dir)
     company_dispatcher = CompanyDispatcher(
         state=state,
@@ -334,7 +343,17 @@ def build_control_plane(
             inbox=inbox_coordinator,
             on_shift_settled=_on_shift_settled,
             reconcile_sandboxes=sandbox.reconcile_instance if sandbox_ok else None,
+            reconcile_orphans=(
+                (
+                    lambda inst, tok: sandbox.reconcile_orphans(
+                        instance_id=inst, active_run_token=tok
+                    )
+                )
+                if sandbox_ok
+                else None
+            ),
             destroy_agent_sandbox=(destroy_fn if sandbox_ok and callable(destroy_fn) else None),
+            run_token=run_token,
             data_dir=data_dir,
         ),
     )
@@ -355,6 +374,7 @@ def build_control_plane(
             gateway=gateway,
             watchdog=watchdog,
             sweep_idle_sandboxes=getattr(sandbox, "sweep_idle", None),
+            sweep_expired_artifacts=artifacts.sweep_expired_spills,
             checkpoint_state=state.checkpoint_wal,
             resume_expired_pauses=pause.resume_expired,
             reconcile_due_outbox=connectors.reconcile_due_outbox,
@@ -400,6 +420,7 @@ def build_control_plane(
             llm_proxy=llm_proxy,
             default_branch=cfg.repo.default_branch,
             git_push_tracker=git_push_tracker,
+            delivery_budget=delivery_budget,
         )
     )
     admin_app = create_admin_ingress_app(
@@ -439,6 +460,7 @@ def build_control_plane(
         work_board=work_board,
         connectors=connectors,
         ledger=ledger,
+        artifacts=artifacts,
         gateway=gateway,
         event_router=event_router,
         timer_scheduler=timer_scheduler,
@@ -446,6 +468,7 @@ def build_control_plane(
         orchestrator=orchestrator,
         event_hub=event_hub,
         server=server,
+        run_token=run_token,
     )
 
 

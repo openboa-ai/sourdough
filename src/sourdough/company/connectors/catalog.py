@@ -352,17 +352,22 @@ def build_patched_connector_record(
 
 
 def connector_list_descriptor() -> ActionDescriptor:
-    """Canonical ActionDescriptor for the built-in connector.list discovery action."""
+    """Canonical ActionDescriptor for the built-in paginated connector.list discovery action."""
     return ActionDescriptor(
         name="connector.list",
         namespace="connector",
         summary=(
-            "List registered external connectors; pass detail=true for actions, views, "
-            "event_topics, permission_presets, and scrubbed agent_guide."
+            "List registered external connectors with cursor pagination; pass name/detail=true "
+            "for actions, views, event_topics, permission_presets, and scrubbed agent_guide."
         ),
         input_schema={
             "type": "object",
-            "properties": {"detail": {"type": "boolean", "default": False}},
+            "properties": {
+                "name": {"type": "string", "minLength": 1},
+                "detail": {"type": "boolean", "default": False},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+                "cursor": {"type": "string"},
+            },
             "additionalProperties": False,
         },
     )

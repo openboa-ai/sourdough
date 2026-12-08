@@ -1,15 +1,17 @@
-"""Focused domain action handler catalog assembling all 25 Core Company OS actions."""
+"""Focused domain action handler catalog assembling all 27 Core Company OS actions."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from sourdough.company.artifacts import ArtifactService
 from sourdough.company.governance import (
     AgentService,
     OperationalPauseService,
     PolicyService,
 )
+from sourdough.company.handlers.artifacts import build_artifact_actions
 from sourdough.company.handlers.common import ActionSpec, paginate_items
 from sourdough.company.handlers.company import build_company_actions
 from sourdough.company.handlers.finance import build_finance_and_oversight_actions
@@ -28,7 +30,7 @@ from sourdough.foundation.contracts.types import Clock, IdGenerator
 
 @dataclass(frozen=True, slots=True)
 class CoreCatalogDeps:
-    """Bounded-context services wired into the 25-action Core catalog."""
+    """Bounded-context services wired into the 27-action Core catalog."""
 
     state: StateStore
     config_provider: Callable[[], RuntimeConfig]
@@ -41,14 +43,16 @@ class CoreCatalogDeps:
     ledger: LedgerService | None = None
     publish_coordinator: PublishCoordinator | None = None
     transport: EventTransport | None = None
+    artifacts: ArtifactService | None = None
     clock: Clock | None = None
     ids: IdGenerator | None = None
 
 
 def build_core_action_catalog(deps: CoreCatalogDeps) -> dict[str, ActionSpec]:
-    """Assemble the exact 25 workflow-consolidated Core actions."""
+    """Assemble the exact 27 workflow-consolidated Core actions."""
     specs: list[ActionSpec] = [
         *build_work_actions(deps.work_board),
+        *build_artifact_actions(artifacts=deps.artifacts, policies=deps.policies),
         *build_scheduling_actions(
             state=deps.state, timers=deps.timers, clock=deps.clock, ids=deps.ids
         ),

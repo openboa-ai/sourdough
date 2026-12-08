@@ -31,6 +31,7 @@ const FOUNDING_TEAM_SPEC = {
         "Executive least-privilege default grant (connector.list only; Board grants external connector actions, ADR-21).",
       statements: [
         { effect: "allow", action_pattern: "work.*" },
+        { effect: "allow", action_pattern: "artifact.read" },
         { effect: "allow", action_pattern: "timer.*" },
         { effect: "allow", action_pattern: "subscription.*" },
         { effect: "allow", action_pattern: "agent.*" },
@@ -52,6 +53,7 @@ const FOUNDING_TEAM_SPEC = {
         "Executive authority ceiling (strictly excludes ledger.post mutations; permits hiring specialists with connector.* boundaries and Board-granted connector actions, ADR-21, REQ-CONN-05).",
       statements: [
         { effect: "allow", action_pattern: "work.*" },
+        { effect: "allow", action_pattern: "artifact.read" },
         { effect: "allow", action_pattern: "timer.*" },
         { effect: "allow", action_pattern: "subscription.*" },
         { effect: "allow", action_pattern: "agent.*" },
@@ -76,6 +78,7 @@ const FOUNDING_TEAM_SPEC = {
         { effect: "allow", action_pattern: "outbox.list" },
         { effect: "allow", action_pattern: "audit.list" },
         { effect: "allow", action_pattern: "work.*" },
+        { effect: "allow", action_pattern: "artifact.read" },
         { effect: "allow", action_pattern: "timer.*" },
         { effect: "allow", action_pattern: "subscription.*" },
         { effect: "allow", action_pattern: "company.*" },
@@ -89,6 +92,7 @@ const FOUNDING_TEAM_SPEC = {
       description: "Reusable least-privilege default grant for specialist individual contributors (zero hiring/policy/ledger mutations, ADR-40).",
       statements: [
         { effect: "allow", action_pattern: "work.*" },
+        { effect: "allow", action_pattern: "artifact.read" },
         { effect: "allow", action_pattern: "timer.*" },
         { effect: "allow", action_pattern: "subscription.*" },
         { effect: "allow", action_pattern: "company.*" },
@@ -103,6 +107,7 @@ const FOUNDING_TEAM_SPEC = {
       description: "Reusable authority ceiling for specialist contributors permitting Board-granted connector actions (REQ-CONN-05).",
       statements: [
         { effect: "allow", action_pattern: "work.*" },
+        { effect: "allow", action_pattern: "artifact.read" },
         { effect: "allow", action_pattern: "timer.*" },
         { effect: "allow", action_pattern: "subscription.*" },
         { effect: "allow", action_pattern: "company.*" },
@@ -117,6 +122,7 @@ const FOUNDING_TEAM_SPEC = {
       description: "Reusable least-privilege default grant for independent reviewers and QA auditors (read telemetry + atomic publish review, ADR-40).",
       statements: [
         { effect: "allow", action_pattern: "work.*" },
+        { effect: "allow", action_pattern: "artifact.read" },
         { effect: "allow", action_pattern: "timer.*" },
         { effect: "allow", action_pattern: "subscription.*" },
         { effect: "allow", action_pattern: "company.*" },
@@ -134,6 +140,7 @@ const FOUNDING_TEAM_SPEC = {
       description: "Reusable authority ceiling for independent reviewers permitting Board-granted connector inspection (REQ-CONN-05).",
       statements: [
         { effect: "allow", action_pattern: "work.*" },
+        { effect: "allow", action_pattern: "artifact.read" },
         { effect: "allow", action_pattern: "timer.*" },
         { effect: "allow", action_pattern: "subscription.*" },
         { effect: "allow", action_pattern: "company.*" },

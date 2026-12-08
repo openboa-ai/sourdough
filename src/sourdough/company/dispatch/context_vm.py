@@ -10,7 +10,7 @@ import tempfile
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypedDict, Unpack
 
 from sourdough.foundation.config import ExecutionProfileConfig
 from sourdough.foundation.contracts.execution import (
@@ -26,8 +26,26 @@ from sourdough.foundation.telemetry import get_logger
 _SCOPE_SANITIZE_RE = re.compile(r"[^a-zA-Z0-9_-]")
 _ABNORMAL_STATUSES = frozenset({"failed", "timed_out", "interrupted"})
 _MAX_HANDOFF_SUMMARY_CHARS = 500
+_DEFAULT_MAX_HANDOFF_BYTES = 4096
+_MAX_ITEMS_PER_SECTION = 8
+_ANCHORED_HEADINGS: tuple[str, ...] = (
+    "### Intent",
+    "### Artifact & File Trail",
+    "### Decisions & Constraints",
+    "### Next Steps",
+)
 _MAX_TRACKED_SCOPES = 2048
 _log = get_logger("sourdough.context_vm")
+
+
+class RolloverHandoffOptions(TypedDict, total=False):
+    """Optional iterative anchored compression inputs for build_rollover_handoff_md()."""
+
+    prior_handoff_md: str
+    artifacts: Sequence[str]
+    decisions: Sequence[str]
+    next_steps: Sequence[str]
+    max_bytes: int
 
 
 def work_scope_name(work_id: str) -> str:
@@ -68,6 +86,90 @@ def resolve_session_scope(
     return "ops"
 
 
+def _parse_anchored_sections(prior_md: str) -> dict[str, list[str]]:
+    """Extract bullet items under the 4 canonical anchored headings from a prior handoff."""
+    sections: dict[str, list[str]] = {h: [] for h in _ANCHORED_HEADINGS}
+    if not prior_md.strip():
+        return sections
+    current: str | None = None
+    for raw_line in prior_md.splitlines():
+        line = raw_line.strip()
+        if line in sections:
+            current = line
+            continue
+        if line.startswith("## ") or line.startswith("### "):
+            current = None
+            continue
+        if current is not None and line.startswith("- "):
+            item = line[2:].strip()
+            if item and item != "(none recorded yet)":
+                sections[current].append(item)
+    return sections
+
+
+def _merge_bounded_bullets(
+    prior: Sequence[str],
+    incoming: Sequence[str],
+    *,
+    max_items: int = _MAX_ITEMS_PER_SECTION,
+) -> list[str]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for raw in (*prior, *incoming):
+        clean = " ".join(str(raw).split()).strip()
+        if not clean or clean in seen:
+            continue
+        seen.add(clean)
+        merged.append(clean)
+    return merged[-max_items:]
+
+
+def _render_anchored_handoff(header: str, sections: Mapping[str, list[str]]) -> str:
+    blocks = [header]
+    for heading in _ANCHORED_HEADINGS:
+        items = sections.get(heading) or ["(none recorded yet)"]
+        body = "\n".join(f"- {item}" for item in items)
+        blocks.append(f"{heading}\n{body}")
+    return "\n\n".join(blocks)
+
+
+def _shrink_bullet(text: str) -> str | None:
+    """Shorten a bullet strictly in UTF-8 bytes so trimming always terminates monotonically."""
+    orig_bytes = len(text.encode("utf-8"))
+    if orig_bytes <= 4:
+        return None
+    if len(text) > 4:
+        keep = max(1, min(len(text) - 4, len(text) // 2))
+        cand = text[:keep].rstrip() + "..."
+        if len(cand.encode("utf-8")) < orig_bytes:
+            return cand
+    if len(text) > 1:
+        return text[:-1]
+    return None
+
+
+def _trim_sections_to_budget(header: str, sections: dict[str, list[str]], *, max_bytes: int) -> str:
+    eff_header = (
+        "## Session Rollover Handoff" if len(header.encode("utf-8")) > max_bytes // 2 else header
+    )
+    rendered = _render_anchored_handoff(eff_header, sections)
+    while len(rendered.encode("utf-8")) > max_bytes:
+        longest = max(_ANCHORED_HEADINGS, key=lambda h: len(sections[h]))
+        if len(sections[longest]) > 1:
+            sections[longest].pop(0)
+        else:
+            widest = max(
+                _ANCHORED_HEADINGS,
+                key=lambda h: len(sections[h][0].encode("utf-8")) if sections[h] else 0,
+            )
+            shrunk = _shrink_bullet(sections[widest][0]) if sections[widest] else None
+            if shrunk is None:
+                break
+            sections[widest][0] = shrunk
+        rendered = _render_anchored_handoff(eff_header, sections)
+    return rendered
+
+
 def build_rollover_handoff_md(
     *,
     session_scope: str,
@@ -76,20 +178,42 @@ def build_rollover_handoff_md(
     threshold_tokens: int,
     prior_summary: str,
     agent_dir: str,
+    **opts: Unpack[RolloverHandoffOptions],
 ) -> str:
-    """Build bounded Session Rollover Handoff block injected into /tmp/shift_prompt.md."""
+    """Build 4-section anchored iterative Session Rollover Handoff within bounded budget."""
     trimmed = prior_summary.strip()[:_MAX_HANDOFF_SUMMARY_CHARS] or "(no text summary recorded)"
     clean_dir = agent_dir.strip("/")
-    return (
-        "## Session Rollover Handoff\n"
-        f"- Scope `{session_scope}` rolled over cleanly after shift `{prior_shift_id}` "
-        f"reached peak context `{peak_context_tokens:,}` tokens "
-        f"(rollover threshold `{threshold_tokens:,}`).\n"
-        f"- Prior shift summary: {trimmed}\n"
-        f"- Review `/repo/{clean_dir}/MEMORY.md` and "
+    prior_sections = _parse_anchored_sections(opts.get("prior_handoff_md") or "")
+    max_bytes = max(512, int(opts.get("max_bytes") or _DEFAULT_MAX_HANDOFF_BYTES))
+
+    intent_in = [f"Scope `{session_scope}` (shift `{prior_shift_id}`): {trimmed}"]
+    artifacts_in = [str(a).strip() for a in (opts.get("artifacts") or ()) if str(a).strip()]
+    decisions_in = [str(d).strip() for d in (opts.get("decisions") or ()) if str(d).strip()]
+    default_next = (
+        f"Review `/repo/{clean_dir}/MEMORY.md` and "
         f"`/repo/{clean_dir}/memory/daily/YYYY-MM-DD.md` "
         "for detailed durable notes before continuing."
     )
+    next_in = [str(n).strip() for n in (opts.get("next_steps") or ()) if str(n).strip()]
+    next_in.append(default_next)
+
+    merged: dict[str, list[str]] = {
+        "### Intent": _merge_bounded_bullets(prior_sections["### Intent"], intent_in),
+        "### Artifact & File Trail": _merge_bounded_bullets(
+            prior_sections["### Artifact & File Trail"], artifacts_in
+        ),
+        "### Decisions & Constraints": _merge_bounded_bullets(
+            prior_sections["### Decisions & Constraints"], decisions_in
+        ),
+        "### Next Steps": _merge_bounded_bullets(prior_sections["### Next Steps"], next_in),
+    }
+    header = (
+        "## Session Rollover Handoff\n"
+        f"- Scope `{session_scope}` rolled over cleanly after shift `{prior_shift_id}` "
+        f"reached peak context `{peak_context_tokens:,}` tokens "
+        f"(rollover threshold `{threshold_tokens:,}`)."
+    )
+    return _trim_sections_to_budget(header, merged, max_bytes=max_bytes)
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +277,7 @@ class _ScopeEntry:
     seen: bool = False
     tainted: bool = False
     rollover_handoff_md: str = ""
+    last_handoff_md: str = ""
     last_reset_at_ns: int = 0
     hydrated: bool = False
 
@@ -161,12 +286,14 @@ class _ScopeEntry:
             "seen": self.seen,
             "tainted": self.tainted,
             "rollover_handoff_md": self.rollover_handoff_md,
+            "last_handoff_md": self.last_handoff_md,
             "last_reset_at_ns": self.last_reset_at_ns,
         }
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> _ScopeEntry:
         handoff = raw.get("rollover_handoff_md")
+        last_handoff = raw.get("last_handoff_md")
         raw_reset = raw.get("last_reset_at_ns", 0)
         reset_ns = (
             raw_reset
@@ -177,6 +304,7 @@ class _ScopeEntry:
             seen=bool(raw.get("seen")),
             tainted=bool(raw.get("tainted")),
             rollover_handoff_md=handoff if isinstance(handoff, str) else "",
+            last_handoff_md=last_handoff if isinstance(last_handoff, str) else "",
             last_reset_at_ns=reset_ns,
             hydrated=True,
         )
@@ -358,6 +486,7 @@ class SessionLifecycleTracker:
         if entry is not None and entry.tainted:
             entry.tainted = False
             entry.rollover_handoff_md = ""
+            entry.last_handoff_md = ""
             if work_completed_at_ns is not None and work_completed_at_ns > last_reset:
                 entry.last_reset_at_ns = work_completed_at_ns
             return SessionDecision(scope, True, "", "tainted", True), True
@@ -371,6 +500,7 @@ class SessionLifecycleTracker:
             if work_completed_at_ns is not None:
                 entry.last_reset_at_ns = max(last_reset, work_completed_at_ns)
             entry.rollover_handoff_md = ""
+            entry.last_handoff_md = ""
             return SessionDecision(scope, True, "", "work_closed", True), True
         if entry is not None and entry.rollover_handoff_md:
             handoff = entry.rollover_handoff_md
@@ -427,6 +557,7 @@ class SessionLifecycleTracker:
             if result.status in _ABNORMAL_STATUSES:
                 entry.tainted = True
                 entry.rollover_handoff_md = ""
+                entry.last_handoff_md = ""
             elif result.status == "succeeded" and profile.session_rollover_ratio > 0:
                 peak = result.receipt.peak_context_tokens if result.receipt is not None else 0
                 threshold = int(profile.context_window_tokens * profile.session_rollover_ratio)
@@ -436,14 +567,24 @@ class SessionLifecycleTracker:
                         if result.receipt is not None
                         else result.summary
                     )
-                    entry.rollover_handoff_md = build_rollover_handoff_md(
+                    artifact_refs: list[str] = []
+                    if result.receipt is not None:
+                        artifact_refs.extend(result.receipt.changed_files)
+                        artifact_refs.extend(
+                            f"branch:{br}" for br in result.receipt.branches_pushed
+                        )
+                    handoff = build_rollover_handoff_md(
                         session_scope=session_scope,
                         prior_shift_id=result.shift_id,
                         peak_context_tokens=peak,
                         threshold_tokens=threshold,
                         prior_summary=summary,
                         agent_dir=agent_dir,
+                        prior_handoff_md=entry.last_handoff_md or entry.rollover_handoff_md,
+                        artifacts=artifact_refs,
                     )
+                    entry.rollover_handoff_md = handoff
+                    entry.last_handoff_md = handoff
         self._persist_agent(agent_id)
 
     def mark_work_closed(self, work_id: str) -> None:

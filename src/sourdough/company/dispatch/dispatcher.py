@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import pathlib
+import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, Protocol
 
 from sourdough.company.dispatch.consolidation import (
@@ -108,7 +109,9 @@ class DispatcherHooks:
     inbox: InboxCoordinator | None = None
     on_shift_settled: Callable[[str], None] | None = None
     reconcile_sandboxes: Callable[[str], ReconcileReport] | None = None
+    reconcile_orphans: Callable[[str, str], Sequence[str]] | None = None
     destroy_agent_sandbox: Callable[[str, str], int] | None = None
+    run_token: str = ""
     data_dir: pathlib.Path | None = None
     clock: Clock | None = None
     ids: IdGenerator | None = None
@@ -201,15 +204,22 @@ class CompanyDispatcher:
         self._consolidation = h.consolidation
         self._on_shift_settled = h.on_shift_settled
         self._reconcile_sandboxes = h.reconcile_sandboxes
+        self._reconcile_orphans = h.reconcile_orphans
         self._destroy_agent_sandbox = h.destroy_agent_sandbox
         self._clock: Clock = h.clock or SystemClock()
         self._ids: IdGenerator = h.ids or UuidIdGenerator()
+        self._run_token: str = h.run_token.strip() or f"run_{uuid.uuid4().hex[:16]}"
         self._inbox = h.inbox or InboxCoordinator(state, clock=self._clock)
         self._context_vm = context_vm or SessionLifecycleTracker(
             sessions=h.sessions, data_dir=h.data_dir
         )
         self._active_shifts: dict[str, str] = {}
         self._logger = get_logger("sourdough.dispatcher")
+
+    @property
+    def run_token(self) -> str:
+        """Per-process run_token stamped onto acquired sandboxes for orphan reconciliation."""
+        return self._run_token
 
     def mark_work_closed(self, work_id: str) -> None:
         """Mark a completed/cancelled work item's session scope for fresh reset on next touch."""
@@ -235,6 +245,40 @@ class CompanyDispatcher:
         except Exception as exc:
             self._logger.warning("lifecycle_event_publish_failed", topic=spec.topic, error=str(exc))
 
+    def _reconcile_startup_sandboxes(
+        self, instance_id: str, agents_to_destroy: set[str]
+    ) -> ReconcileReport | None:
+        if self._destroy_agent_sandbox is not None:
+            for agent_id in sorted(agents_to_destroy):
+                try:
+                    self._destroy_agent_sandbox(instance_id, agent_id)
+                except Exception as exc:
+                    self._logger.warning(
+                        "startup_destroy_sandbox_failed", agent_id=agent_id, error=str(exc)
+                    )
+        orphans_removed: list[str] = []
+        if self._reconcile_orphans is not None:
+            try:
+                orphans_removed = list(self._reconcile_orphans(instance_id, self._run_token))
+            except Exception as exc:
+                self._logger.warning(
+                    "startup_reconcile_orphans_failed",
+                    instance_id=instance_id,
+                    error=str(exc),
+                )
+        report: ReconcileReport | None = None
+        if self._reconcile_sandboxes is not None:
+            report = self._reconcile_sandboxes(instance_id)
+            if orphans_removed:
+                report = replace(
+                    report, destroyed_sandboxes=report.destroyed_sandboxes + len(orphans_removed)
+                )
+        elif orphans_removed:
+            report = ReconcileReport(
+                instance_id=instance_id, destroyed_sandboxes=len(orphans_removed)
+            )
+        return report
+
     def startup_reconcile(self) -> tuple[Sequence[str], ReconcileReport | None]:
         """Reclaim all pre-crash running shifts immediately and reconcile instance sandboxes."""
         reclaimed: list[str] = []
@@ -253,18 +297,7 @@ class CompanyDispatcher:
             if len(pairs) < 64:
                 break
         cfg = self._config_provider()
-        if self._destroy_agent_sandbox is not None:
-            for agent_id in sorted(agents_to_destroy):
-                try:
-                    self._destroy_agent_sandbox(cfg.instance_id, agent_id)
-                except Exception as exc:
-                    self._logger.warning(
-                        "startup_destroy_sandbox_failed", agent_id=agent_id, error=str(exc)
-                    )
-        report: ReconcileReport | None = None
-        if self._reconcile_sandboxes is not None:
-            report = self._reconcile_sandboxes(cfg.instance_id)
-        return reclaimed, report
+        return reclaimed, self._reconcile_startup_sandboxes(cfg.instance_id, agents_to_destroy)
 
     async def reclaim_expired_shifts(self) -> list[str]:
         """Reclaim expired running leases, revoke tokens, and interrupt superseded shifts."""
@@ -454,6 +487,7 @@ class CompanyDispatcher:
                     cons_plan.feedback_digest_bytes if cons_plan else None
                 ),
                 max_turns=max_turns,
+                run_token=self._run_token,
             )
         )
 

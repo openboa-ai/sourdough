@@ -25,7 +25,7 @@ Every page in this wiki documents **currently implemented, verified behavior** a
 ### Core Engineer (Building & Evolving Sourdough)
 1. [Platform Architecture](platform/architecture.md) — Three Planes, 5 Pluggable Ports, Dual-Listener Proxy, and 5-Layer Factory loop.
 2. [Package Topology & Naming Canon](engineering/package-topology.md) — Strict 3-tier acyclic DIP and naming conventions.
-3. [Custody & State](platform/custody-and-state.md) — 3-SSOT partition, 19-table core schema, and single-writer durability.
+3. [Custody & State](platform/custody-and-state.md) — 3-SSOT partition, 20-table core schema, and single-writer durability.
 4. [Engineering Standards](engineering/standards.md) — Functional Core / Imperative Shell, mechanical CI gates, and cohesion rules.
 5. [Testing & Black-Box Evals](engineering/testing-and-evals.md) — Two-loop `$0` deterministic verification and async evals.
 6. [Active Architecture Decisions](engineering/decisions/README.md) · [Proposed RFCs](engineering/rfcs/README.md) · [Contributing](engineering/contributing.md).

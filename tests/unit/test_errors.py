@@ -35,11 +35,14 @@ def test_action_error_envelope_and_retryability() -> None:
             "code": "version_conflict",
             "message": "Work item W-12 was updated concurrently.",
             "hint": "Run 'sd call work.get' first.",
-            "retryable": True,
+            "retry_class": "change_first",
+            "retryable": False,
         },
         "meta": {"trace_id": "4bf92f3577b34da6a3ce929d0e0e4736"},
     }
     assert err.status_code == 409
+    assert err.retry_class == "change_first"
+    assert err.retryable is False
 
 
 def test_outcome_unknown_is_never_retryable_by_default() -> None:

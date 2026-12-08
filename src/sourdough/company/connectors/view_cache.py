@@ -163,7 +163,8 @@ class BoundedViewCache:
             raise ExternalTransportError(
                 f"Upstream connector view '{connector_name}/{view_id}' failed: {exc}",
                 status_code=504 if is_timeout else 502,
-                retryable=True,
+                retry_class="unknown_outcome",
+                provenance={"trust": "untrusted_external", "source": f"connector:{connector_name}"},
             ) from exc
 
         eff_ttl_ns = (

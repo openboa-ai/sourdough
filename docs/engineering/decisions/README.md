@@ -18,3 +18,4 @@ Each decision records: **Context & Forces**, **Chosen Boundary**, **Rejected Alt
 | **[D-10](D-10-acp-harness-and-dreaming.md)** | Unified ACP Harness (`acpx --ttl 2`), Warm Sessions, Context VM & 3-Stage Dreaming | [Agent Harness](../../platform/agent-harness.md) |
 | **[D-11](D-11-two-loop-blackbox-evals.md)** | Two-Loop Verification & Zero-Import Black-Box Evals | [Testing & Evals](../testing-and-evals.md) |
 | **[D-12](D-12-optional-board-client-host.md)** | Headless-First Control Plane & Optional Attach-First Board Client / Desktop Host | [Board Client](../../platform/board-client.md) |
+| **[D-13](D-13-delivery-budget-and-retry.md)** | Non-Refusing `:8000` Delivery Budget, 4-Way `retry_class`, `O(1)` Prompt & Two-Phase Deadlines | [Tools & Gateway](../../platform/tools-and-gateway.md) |

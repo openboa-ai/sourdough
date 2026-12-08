@@ -26,11 +26,9 @@ from sourdough.company.connectors.catalog import (
     view_render_descriptor,
 )
 from sourdough.company.connectors.http_client import parse_call_policy
-from sourdough.company.connectors.outbox import (
-    MAX_CONNECTOR_RESPONSE_BYTES,
-    frame_untrusted_result,
-)
+from sourdough.company.connectors.outbox import frame_untrusted_result
 from sourdough.company.governance import ActionCandidate, PolicyService
+from sourdough.company.handlers.common import paginate_items
 from sourdough.foundation.contracts.connector import (
     MAX_AGENT_GUIDE_BYTES,
     ConnectorActionSpec,
@@ -41,8 +39,13 @@ from sourdough.foundation.contracts.connector import (
 )
 from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor
 from sourdough.foundation.contracts.state_models import ConnectorRecord
-from sourdough.foundation.errors import PreconditionFailedError, ValidationFailedError
-from sourdough.foundation.scrubbing import scrub_text
+from sourdough.foundation.errors import (
+    PreconditionFailedError,
+    teaching_refusal,
+)
+from sourdough.foundation.scrubbing import scrub_text, scrub_value
+
+_ALLOWED_CONNECTOR_LIST_KEYS = frozenset({"name", "detail", "limit", "cursor"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,6 +255,8 @@ def _format_detail_entry(
         "status": rec.status,
         "preset_id": rec.preset_id,
         "inbound_mode": rec.inbound_mode,
+        "action_prefix": f"connector.{rec.name}.*",
+        "action_count": len(actions),
         "actions": actions,
         "views": views,
         "event_topics": _merge_event_topics(adapter, preset, inst_guide),
@@ -263,36 +268,126 @@ def _format_detail_entry(
     return entry
 
 
+def _summary_action_count(
+    rec: ConnectorRecord,
+    deps: ConnectorDiscoveryDeps | None,
+    vis: ConnectorVisibility | None,
+) -> int:
+    if vis is not None:
+        return len(vis.allowed_actions)
+    if deps is not None:
+        return len(deps.hydrate_actions(rec))
+    return 0
+
+
+def _parse_connector_list_args(
+    args: Mapping[str, Any],
+) -> tuple[str | None, bool, int | None, str | None]:
+    unknown = sorted(set(args.keys()) - _ALLOWED_CONNECTOR_LIST_KEYS)
+    if unknown:
+        raise teaching_refusal(
+            f"connector.list.{unknown[0]}",
+            "strict schema constraint",
+            "only name, detail, limit, or cursor",
+        )
+    raw_name = args.get("name")
+    name: str | None = None
+    if raw_name is not None:
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise teaching_refusal("connector.list.name", "type constraint", "a non-empty string")
+        name = raw_name.strip()
+    raw_detail = args.get("detail", False)
+    if not isinstance(raw_detail, bool):
+        raise teaching_refusal("connector.list.detail", "type constraint", "a boolean")
+    raw_limit = args.get("limit")
+    limit: int | None = None
+    if raw_limit is not None:
+        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int):
+            raise teaching_refusal(
+                "connector.list.limit", "type constraint", "an integer between 1 and 100"
+            )
+        limit = max(1, min(raw_limit, 100))
+    raw_cursor = args.get("cursor")
+    cursor: str | None = None
+    if raw_cursor is not None:
+        if not isinstance(raw_cursor, str):
+            raise teaching_refusal("connector.list.cursor", "type constraint", "a cursor string")
+        cursor = raw_cursor.strip() or None
+    return name, raw_detail, limit, cursor
+
+
 def build_connector_list_payload(
     connectors: Sequence[ConnectorRecord],
     *,
     detail: bool = False,
     deps: ConnectorDiscoveryDeps | None = None,
     visibility: Mapping[str, ConnectorVisibility] | None = None,
+    name: str | None = None,
+    limit: int | None = None,
+    cursor: str | None = None,
 ) -> dict[str, Any]:
-    """Serialize connectors for connector.list (compact default or rich detail=True)."""
-    if not detail or deps is None:
-        return {
-            "connectors": [
-                {
-                    "name": c.name,
-                    "adapter_type": c.adapter_type,
-                    "environment": c.environment,
-                    "status": c.status,
-                }
-                for c in connectors
-            ]
-        }
+    """Serialize connectors for connector.list with deterministic cursor pagination."""
+    filtered = [c for c in connectors if name is None or c.name == name]
     empty_vis = ConnectorVisibility(allowed_actions=frozenset(), can_view=False)
-    return {
-        "connectors": [
+
+    if detail and deps is not None and name is not None:
+        if not filtered:
+            return {
+                "connectors": [],
+                "items": [],
+                "total_count": 0,
+                "has_more": False,
+                "next_cursor": None,
+            }
+        rec = filtered[0]
+        vis = visibility.get(rec.name, empty_vis) if visibility is not None else None
+        entry = _format_detail_entry(rec, deps, visibility=vis)
+        all_actions: list[dict[str, Any]] = entry["actions"]
+        paged_actions, next_cursor = paginate_items(all_actions, cursor=cursor, limit=limit)
+        entry["actions"] = paged_actions
+        entry["actions_total_count"] = len(all_actions)
+        entry["actions_has_more"] = next_cursor is not None
+        entry["actions_next_cursor"] = next_cursor
+        return {
+            "connectors": [entry],
+            "items": paged_actions,
+            "total_count": len(all_actions),
+            "has_more": next_cursor is not None,
+            "next_cursor": next_cursor,
+        }
+
+    page, next_cursor = paginate_items(filtered, cursor=cursor, limit=limit)
+    if not detail or deps is None:
+        entries: list[dict[str, Any]] = [
+            {
+                "name": c.name,
+                "adapter_type": c.adapter_type,
+                "environment": c.environment,
+                "status": c.status,
+                "action_prefix": f"connector.{c.name}.*",
+                "action_count": _summary_action_count(
+                    c,
+                    deps,
+                    visibility.get(c.name, empty_vis) if visibility is not None else None,
+                ),
+            }
+            for c in page
+        ]
+    else:
+        entries = [
             _format_detail_entry(
                 c,
                 deps,
                 visibility=visibility.get(c.name, empty_vis) if visibility is not None else None,
             )
-            for c in connectors
+            for c in page
         ]
+    return {
+        "connectors": entries,
+        "items": entries,
+        "total_count": len(filtered),
+        "has_more": next_cursor is not None,
+        "next_cursor": next_cursor,
     }
 
 
@@ -303,7 +398,8 @@ def invoke_connector_list_action(
     policies: PolicyService | None,
     deps: ConnectorDiscoveryDeps,
 ) -> dict[str, Any]:
-    """Filter connectors by actor policy and serialize compact or detailed discovery payload."""
+    """Filter connectors by actor policy and serialize compact or detailed paginated payload."""
+    name, detail, limit, cursor = _parse_connector_list_args(request.args)
     visible, visibility = filter_connectors_for_actor(
         connectors,
         actor_id=request.actor_id,
@@ -312,9 +408,12 @@ def invoke_connector_list_action(
     )
     return build_connector_list_payload(
         visible,
-        detail=bool(request.args.get("detail", False)),
+        detail=detail,
         deps=deps,
         visibility=visibility,
+        name=name,
+        limit=limit,
+        cursor=cursor,
     )
 
 
@@ -328,17 +427,23 @@ async def invoke_connector_view_action(
     raw_name = request.args.get("connector_name")
     raw_view = request.args.get("view_id")
     if not isinstance(raw_name, str) or not raw_name.strip():
-        raise ValidationFailedError("connector.view requires non-empty string 'connector_name'.")
+        raise teaching_refusal(
+            "connector.view.connector_name", "required field constraint", "a non-empty string"
+        )
     if not isinstance(raw_view, str) or not raw_view.strip():
-        raise ValidationFailedError("connector.view requires non-empty string 'view_id'.")
+        raise teaching_refusal(
+            "connector.view.view_id", "required field constraint", "a non-empty string"
+        )
     raw_params = request.args.get("params", {})
     if raw_params is None:
         raw_params = {}
     if not isinstance(raw_params, Mapping):
-        raise ValidationFailedError("connector.view 'params' must be a JSON object.")
+        raise teaching_refusal("connector.view.params", "type constraint", "a JSON object")
     raw_refresh = request.args.get("refresh", False)
     if not isinstance(raw_refresh, bool):
-        raise ValidationFailedError("connector.view 'refresh' must be a boolean.")
+        raise teaching_refusal(
+            "connector.view.refresh", "type constraint", "a boolean (true or false)"
+        )
     conn_name = raw_name.strip()
     rec = get_connector(conn_name)
     if rec.status != "active":
@@ -349,7 +454,7 @@ async def invoke_connector_view_action(
         params=dict(raw_params),
         refresh=raw_refresh,
     )
-    return frame_untrusted_result(conn_name, payload, max_bytes=MAX_CONNECTOR_RESPONSE_BYTES)
+    return frame_untrusted_result(conn_name, payload)
 
 
 async def invoke_app_view_action(
@@ -362,10 +467,14 @@ async def invoke_app_view_action(
         return app_view_list_to_dict(app_views.list_views())
     raw_vid = request.args.get("view_id")
     if not isinstance(raw_vid, str) or not raw_vid.strip():
-        raise ValidationFailedError("view.render requires non-empty string 'view_id'.")
+        raise teaching_refusal(
+            "view.render.view_id", "required field constraint", "a non-empty string"
+        )
     raw_refresh = request.args.get("refresh", False)
     if not isinstance(raw_refresh, bool):
-        raise ValidationFailedError("view.render 'refresh' must be a boolean.")
+        raise teaching_refusal(
+            "view.render.refresh", "type constraint", "a boolean (true or false)"
+        )
     rendered = await app_views.render_view(
         raw_vid.strip(), actor_id=request.actor_id, refresh=raw_refresh
     )
@@ -374,10 +483,15 @@ async def invoke_app_view_action(
         {b.connector for b in rendered.blocks if b.source_kind == "connector_view" and b.connector}
     )
     if ext_connectors:
-        source_name = ext_connectors[0] if len(ext_connectors) == 1 else f"view:{rendered.id}"
-        framed = frame_untrusted_result(
-            source_name, payload, max_bytes=MAX_CONNECTOR_RESPONSE_BYTES
-        )
+        if len(ext_connectors) == 1:
+            framed = frame_untrusted_result(ext_connectors[0], payload)
+        else:
+            framed = {
+                "trust": "untrusted_external",
+                "source": f"view:{rendered.id}",
+                "truncated": False,
+                "result": scrub_value(dict(payload)),
+            }
         framed["sources"] = [f"connector:{name}" for name in ext_connectors]
         return framed
     return payload

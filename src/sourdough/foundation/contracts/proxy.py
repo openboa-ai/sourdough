@@ -124,6 +124,24 @@ class ActionCallResult:
     data: Mapping[str, Any]
     trace_id: str = ""
     truncated: bool = False
+    mutating: bool = False
+    provenance: Mapping[str, Any] | None = None
+
+
+class DeliveryBudgetEnforcer(Protocol):
+    """DIP Port applying the non-refusing :8000 delivery byte budget & error packing."""
+
+    def apply_success(
+        self,
+        envelope: Mapping[str, Any],
+        *,
+        mutating: bool,
+        actor_id: str,
+        shift_id: str | None,
+        action: str,
+    ) -> dict[str, Any]: ...
+
+    def apply_error(self, envelope: Mapping[str, Any]) -> dict[str, Any]: ...
 
 
 class ActionDispatcher(Protocol):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -40,6 +41,7 @@ from sourdough.foundation.contracts.proxy import BudgetGuard
 from sourdough.foundation.contracts.repos import BranchVerifier, RepoStore
 from sourdough.foundation.contracts.sandbox import RepoMountSpec, SandboxHandle, SandboxRuntime
 from sourdough.foundation.contracts.secrets import SecretStore
+from sourdough.foundation.deadline import Deadline
 from sourdough.foundation.errors import NotFoundError
 from sourdough.foundation.storage import SqlStateStore
 from sourdough.foundation.telemetry import TelemetryConfig, configure_telemetry
@@ -72,6 +74,11 @@ _DEFAULT_PROVIDER_META: dict[str, tuple[str, str, str]] = {
 }
 
 _CODEX_SUBSCRIPTION_BASE_URL = "https://chatgpt.com/backend-api/codex"
+
+
+def generate_run_token() -> str:
+    """Generate a unique per-process run token stamped onto acquired sandboxes."""
+    return f"run_{uuid.uuid4().hex[:16]}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,9 +186,17 @@ def git_push_adapter(
     token: str,
     agent_id: str,
     shift_id: str,
+    *,
+    deadline: Deadline | None = None,
 ) -> GitPushResult:
     res = commit_and_push_safety_net(
-        rt, handle, mount, shift_token=token, agent_id=agent_id, shift_id=shift_id
+        rt,
+        handle,
+        mount,
+        shift_token=token,
+        agent_id=agent_id,
+        shift_id=shift_id,
+        deadline=deadline,
     )
     return GitPushResult(
         status=res.status,

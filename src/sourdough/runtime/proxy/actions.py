@@ -10,6 +10,7 @@ from starlette.responses import JSONResponse
 from sourdough.foundation.contracts.proxy import (
     ActionCallRequest,
     ActionDispatcher,
+    DeliveryBudgetEnforcer,
     PauseGuard,
     ShiftPrincipal,
 )
@@ -17,7 +18,7 @@ from sourdough.foundation.errors import (
     PausedError,
     SourdoughError,
     UnauthorizedError,
-    ValidationFailedError,
+    teaching_refusal,
 )
 from sourdough.foundation.telemetry import current_trace_id
 from sourdough.runtime.proxy.body import read_json_object
@@ -52,11 +53,15 @@ def authenticate_shift(
     return principal
 
 
-def error_response(exc: SourdoughError) -> JSONResponse:
-    return JSONResponse(
-        exc.to_action_error_payload(trace_id=current_trace_id()),
-        status_code=exc.status_code,
-    )
+def error_response(
+    exc: SourdoughError,
+    *,
+    delivery_budget: DeliveryBudgetEnforcer | None = None,
+) -> JSONResponse:
+    payload = exc.to_action_error_payload(trace_id=current_trace_id())
+    if delivery_budget is not None:
+        payload = delivery_budget.apply_error(payload)
+    return JSONResponse(payload, status_code=exc.status_code)
 
 
 async def handle_list_actions(
@@ -65,6 +70,7 @@ async def handle_list_actions(
     tokens: ShiftTokenRegistry,
     pause_guard: PauseGuard | None,
     dispatcher: ActionDispatcher,
+    delivery_budget: DeliveryBudgetEnforcer | None = None,
 ) -> JSONResponse:
     try:
         principal = authenticate_shift(request, tokens, pause_guard)
@@ -73,26 +79,33 @@ async def handle_list_actions(
         items = await dispatcher.list_actions(
             f"agent:{principal.agent_id}", query=query, namespace=namespace
         )
-        return JSONResponse(
-            {
-                "ok": True,
-                "data": {
-                    "actions": [
-                        {
-                            "name": a.name,
-                            "namespace": a.namespace,
-                            "summary": a.summary,
-                            "mutating": a.mutating,
-                            "supports_dry_run": a.supports_dry_run,
-                        }
-                        for a in items
-                    ]
-                },
-                "meta": {"trace_id": current_trace_id()},
-            }
-        )
+        envelope: dict[str, Any] = {
+            "ok": True,
+            "data": {
+                "actions": [
+                    {
+                        "name": a.name,
+                        "namespace": a.namespace,
+                        "summary": a.summary,
+                        "mutating": a.mutating,
+                        "supports_dry_run": a.supports_dry_run,
+                    }
+                    for a in items
+                ]
+            },
+            "meta": {"trace_id": current_trace_id()},
+        }
+        if delivery_budget is not None:
+            envelope = delivery_budget.apply_success(
+                envelope,
+                mutating=False,
+                actor_id=f"agent:{principal.agent_id}",
+                shift_id=principal.shift_id,
+                action="actions.list",
+            )
+        return JSONResponse(envelope)
     except SourdoughError as exc:
-        return error_response(exc)
+        return error_response(exc, delivery_budget=delivery_budget)
 
 
 async def handle_describe_action(
@@ -101,28 +114,36 @@ async def handle_describe_action(
     tokens: ShiftTokenRegistry,
     pause_guard: PauseGuard | None,
     dispatcher: ActionDispatcher,
+    delivery_budget: DeliveryBudgetEnforcer | None = None,
 ) -> JSONResponse:
     try:
         principal = authenticate_shift(request, tokens, pause_guard)
         action = str(request.path_params["action"])
         desc = await dispatcher.describe_action(f"agent:{principal.agent_id}", action)
-        return JSONResponse(
-            {
-                "ok": True,
-                "action": desc.name,
-                "data": {
-                    "name": desc.name,
-                    "namespace": desc.namespace,
-                    "summary": desc.summary,
-                    "input_schema": dict(desc.input_schema),
-                    "mutating": desc.mutating,
-                    "supports_dry_run": desc.supports_dry_run,
-                },
-                "meta": {"trace_id": current_trace_id()},
-            }
-        )
+        envelope: dict[str, Any] = {
+            "ok": True,
+            "action": desc.name,
+            "data": {
+                "name": desc.name,
+                "namespace": desc.namespace,
+                "summary": desc.summary,
+                "input_schema": dict(desc.input_schema),
+                "mutating": desc.mutating,
+                "supports_dry_run": desc.supports_dry_run,
+            },
+            "meta": {"trace_id": current_trace_id()},
+        }
+        if delivery_budget is not None:
+            envelope = delivery_budget.apply_success(
+                envelope,
+                mutating=False,
+                actor_id=f"agent:{principal.agent_id}",
+                shift_id=principal.shift_id,
+                action=f"actions.describe:{desc.name}",
+            )
+        return JSONResponse(envelope)
     except SourdoughError as exc:
-        return error_response(exc)
+        return error_response(exc, delivery_budget=delivery_budget)
 
 
 async def handle_call_action(
@@ -131,26 +152,28 @@ async def handle_call_action(
     tokens: ShiftTokenRegistry,
     pause_guard: PauseGuard | None,
     dispatcher: ActionDispatcher,
+    delivery_budget: DeliveryBudgetEnforcer | None = None,
 ) -> JSONResponse:
     try:
         principal = authenticate_shift(request, tokens, pause_guard)
         body = await read_json_object(
             request, max_bytes=MAX_ACTION_BODY_BYTES, label="Action request body"
         )
-        if not isinstance(body.get("action"), str):
-            raise ValidationFailedError("Request body must include string 'action'.")
+        raw_action = body.get("action")
+        if not isinstance(raw_action, str) or not raw_action.strip():
+            raise teaching_refusal("action", "required non-empty string", "an action name string")
         raw_args = body.get("args")
         args: Any = {} if raw_args is None else raw_args
         if not isinstance(args, dict):
-            raise ValidationFailedError("'args' must be a JSON object.")
+            raise teaching_refusal("args", "type constraint", "a JSON object")
         dry_run = body.get("dry_run", False)
         if not isinstance(dry_run, bool):
-            raise ValidationFailedError("'dry_run' must be a boolean.")
+            raise teaching_refusal("dry_run", "type constraint", "a boolean (true or false)")
 
         result = await dispatcher.call_action(
             ActionCallRequest(
                 actor_id=f"agent:{principal.agent_id}",
-                action=body["action"],
+                action=raw_action,
                 args=args,
                 shift_id=principal.shift_id,
                 fencing_token=principal.fencing_token,
@@ -164,16 +187,26 @@ async def handle_call_action(
                 causation_id=principal.causation_id,
             )
         )
-        return JSONResponse(
-            {
-                "ok": True,
-                "action": result.action,
-                "data": dict(result.data),
-                "meta": {
-                    "trace_id": result.trace_id or current_trace_id(),
-                    "truncated": result.truncated,
-                },
-            }
-        )
+        meta: dict[str, Any] = {
+            "trace_id": result.trace_id or current_trace_id(),
+            "truncated": result.truncated,
+        }
+        if result.provenance is not None:
+            meta["provenance"] = dict(result.provenance)
+        envelope: dict[str, Any] = {
+            "ok": True,
+            "action": result.action,
+            "data": dict(result.data),
+            "meta": meta,
+        }
+        if delivery_budget is not None:
+            envelope = delivery_budget.apply_success(
+                envelope,
+                mutating=result.mutating,
+                actor_id=f"agent:{principal.agent_id}",
+                shift_id=principal.shift_id,
+                action=result.action,
+            )
+        return JSONResponse(envelope)
     except SourdoughError as exc:
-        return error_response(exc)
+        return error_response(exc, delivery_budget=delivery_budget)

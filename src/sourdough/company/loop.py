@@ -31,6 +31,7 @@ class OrchestratorDeps:
     gateway: ActionGateway
     watchdog: HealthWatchdog | None = None
     sweep_idle_sandboxes: Callable[[], int] | None = None
+    sweep_expired_artifacts: Callable[[], int] | None = None
     checkpoint_state: Callable[[], object] | None = None
     resume_expired_pauses: Callable[[], object] | None = None
     reconcile_due_outbox: Callable[[], Awaitable[int]] | None = None
@@ -39,6 +40,7 @@ class OrchestratorDeps:
     reclaim_interval_seconds: float = 30.0
     checkpoint_interval_seconds: float = 300.0
     outbox_reconcile_interval_seconds: float = 15.0
+    artifact_sweep_interval_seconds: float = 3600.0
 
 
 class ControlPlaneOrchestrator:
@@ -53,6 +55,7 @@ class ControlPlaneOrchestrator:
         self._last_idle_sweep_ns: int = 0
         self._last_checkpoint_ns: int = 0
         self._last_outbox_reconcile_ns: int = 0
+        self._last_artifact_sweep_ns: int = 0
 
     async def _run_agent_shift(self, agent_id: str) -> DispatchOutcome:
         try:
@@ -99,9 +102,24 @@ class ControlPlaneOrchestrator:
         except Exception as exc:
             self._logger.warning("periodic_outbox_reconcile_error", error=str(exc))
 
+    async def _sweep_expired_artifacts_safe(self, now_ns: int) -> None:
+        if self._deps.sweep_expired_artifacts is None:
+            return
+        interval_ns = int(self._deps.artifact_sweep_interval_seconds * 1_000_000_000)
+        if now_ns - self._last_artifact_sweep_ns < interval_ns:
+            return
+        self._last_artifact_sweep_ns = now_ns
+        try:
+            swept = await asyncio.to_thread(self._deps.sweep_expired_artifacts)
+            if swept > 0:
+                self._logger.info("swept_expired_artifacts", deleted=swept)
+        except Exception as exc:
+            self._logger.warning("sweep_expired_artifacts_error", error=str(exc))
+
     async def _run_periodic_maintenance(self, now_ns: int) -> None:
         self._resume_expired_pauses_safe()
         await self._reconcile_due_outbox_safe(now_ns)
+        await self._sweep_expired_artifacts_safe(now_ns)
         interval_ns = int(self._deps.reclaim_interval_seconds * 1_000_000_000)
         if now_ns - self._last_reclaim_ns >= interval_ns:
             self._last_reclaim_ns = now_ns

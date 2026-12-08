@@ -1,4 +1,4 @@
-"""Authoritative 19-table Core Company OS schema (SQLAlchemy 2.0 Core, SQLite STRICT & PG)."""
+"""Authoritative 20-table Core Company OS schema (SQLAlchemy 2.0 Core, SQLite STRICT & PG)."""
 
 from __future__ import annotations
 
@@ -385,7 +385,7 @@ sa.Index("idx_audit_trace", audit_log_table.c.trace_id)
     usage_records_table,
 ) = build_ledger_tables(CORE_METADATA, int64_type=INT64)
 
-# 8. Durable Board Oversight State (1 table -> 19 Core tables total)
+# 8. Durable Board Oversight State (1 table)
 board_state_table = sa.Table(
     "board_state",
     CORE_METADATA,
@@ -395,3 +395,41 @@ board_state_table = sa.Table(
     sa.Column("updated_at_ns", INT64, nullable=False),
     sqlite_strict=True,
 )
+
+# 9. Durable Artifacts & Delivery Spills (1 table -> 20 Core tables total)
+artifacts_table = sa.Table(
+    "artifacts",
+    CORE_METADATA,
+    sa.Column("artifact_id", sa.Text, primary_key=True),
+    sa.Column(
+        "work_id",
+        sa.Text,
+        sa.ForeignKey("work_items.work_id", ondelete="SET NULL"),
+        nullable=True,
+    ),
+    sa.Column(
+        "shift_id",
+        sa.Text,
+        sa.ForeignKey("shifts.shift_id", ondelete="SET NULL"),
+        nullable=True,
+    ),
+    sa.Column("kind", sa.Text, nullable=False),
+    sa.Column("title", sa.Text, nullable=False, server_default=""),
+    sa.Column("uri", sa.Text, nullable=False),
+    sa.Column("sha256", sa.Text, nullable=False),
+    sa.Column("media_type", sa.Text, nullable=False, server_default="application/octet-stream"),
+    sa.Column("byte_size", INT64, nullable=False),
+    sa.Column("metadata_json", sa.Text, nullable=False, server_default="{}"),
+    sa.Column("created_by", sa.Text, nullable=False),
+    sa.Column("created_at_ns", INT64, nullable=False),
+    sa.CheckConstraint(
+        "kind IN ('repo_commit', 'repo_file', 'external_ref', 'blob', 'report', 'delivery_spill')",
+        name="ck_artifacts_kind",
+    ),
+    sa.CheckConstraint("byte_size >= 0", name="ck_artifacts_byte_size"),
+    sqlite_strict=True,
+)
+sa.Index("idx_artifacts_kind_created", artifacts_table.c.kind, artifacts_table.c.created_at_ns)
+sa.Index("idx_artifacts_work", artifacts_table.c.work_id)
+sa.Index("idx_artifacts_shift", artifacts_table.c.shift_id)
+sa.Index("idx_artifacts_sha256", artifacts_table.c.sha256)

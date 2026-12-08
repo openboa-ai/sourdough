@@ -22,6 +22,7 @@ from sourdough.company.connectors.http_client import (
 from sourdough.company.connectors.outbox import (
     OutboxCallTarget,
     OutboxDispatchDeps,
+    connector_provenance,
     frame_untrusted_result,
     invoke_via_outbox,
 )
@@ -57,6 +58,7 @@ from sourdough.foundation.errors import (
     PreconditionFailedError,
     RateLimitedError,
     SchemaDriftError,
+    SourdoughError,
 )
 from sourdough.foundation.scrubbing import scrub_value
 
@@ -153,14 +155,25 @@ async def invoke_read_only_action(
             )
     except SchemaDriftError as exc:
         await on_schema_drift(target.rec, request.actor_id, exc.message)
+        exc.with_provenance(connector_provenance(target.rec.name))
         raise
+    except SourdoughError as exc:
+        exc.with_provenance(connector_provenance(target.rec.name))
+        raise
+    prov = connector_provenance(target.rec.name)
     if isinstance(outcome, InvokeSucceeded):
         return frame_untrusted_result(target.rec.name, outcome.data)
     if isinstance(outcome, InvokeUnknown):
-        raise OutcomeUnknownError(outcome.message or "External read outcome unknown.")
+        raise OutcomeUnknownError(
+            outcome.message or "External read outcome unknown.",
+            provenance=prov,
+        )
     if outcome.error_code in {"rate_limited", "http_429"}:
-        raise RateLimitedError(outcome.message or f"{outcome.error_code}: rate limited")
-    raise PreconditionFailedError(f"{outcome.error_code}: {outcome.message}")
+        raise RateLimitedError(
+            outcome.message or f"{outcome.error_code}: rate limited",
+            provenance=prov,
+        )
+    raise PreconditionFailedError(f"{outcome.error_code}: {outcome.message}", provenance=prov)
 
 
 async def dispatch_connector_action(

@@ -10,6 +10,7 @@ from sourdough.foundation.contracts.sandbox import (
     SandboxHandle,
     SandboxRuntime,
 )
+from sourdough.foundation.deadline import Deadline
 from sourdough.foundation.errors import PreconditionFailedError
 from sourdough.runtime.repos.git_reconcile import (
     GitSyncContext,
@@ -109,6 +110,7 @@ class _GitExecCtx:
     handle: SandboxHandle
     mount: RepoMountSpec
     env: dict[str, str]
+    deadline: Deadline | None = None
 
 
 def _head_sha(ctx: _GitExecCtx) -> str:
@@ -118,6 +120,7 @@ def _head_sha(ctx: _GitExecCtx) -> str:
         argv=("git", "rev-parse", "HEAD"),
         cwd=ctx.mount.mount_path,
         env=ctx.env,
+        deadline=ctx.deadline,
     )
     return sha
 
@@ -129,6 +132,7 @@ def _unpushed_ahead_count(ctx: _GitExecCtx) -> int:
         argv=("git", "rev-list", "--count", f"origin/{ctx.mount.branch}..HEAD"),
         cwd=ctx.mount.mount_path,
         env=ctx.env,
+        deadline=ctx.deadline,
     )
     return int(out.strip()) if rc == 0 and out.strip().isdigit() else 0
 
@@ -147,6 +151,7 @@ def _divert_branch(
         argv=("git", "push", "origin", f"HEAD:refs/heads/{divert_ref}"),
         cwd=ctx.mount.mount_path,
         env=ctx.env,
+        deadline=ctx.deadline,
     )
     if rc != 0:
         raise PreconditionFailedError(f"Failed to push diversion branch '{divert_ref}': {err}")
@@ -168,16 +173,18 @@ def commit_and_push_safety_net(
     shift_token: str,
     agent_id: str,
     shift_id: str,
+    deadline: Deadline | None = None,
 ) -> SyncResult:
     """Shift-end safety net: push uncommitted/unpushed agents/<id>/ edits on main; never force."""
     env = build_git_auth_env(mount.proxy_url, shift_token)
-    ctx = _GitExecCtx(runtime=runtime, handle=handle, mount=mount, env=env)
+    ctx = _GitExecCtx(runtime=runtime, handle=handle, mount=mount, env=env, deadline=deadline)
     _, branch, _ = exec_git(
         runtime,
         handle,
         argv=("git", "rev-parse", "--abbrev-ref", "HEAD"),
         cwd=mount.mount_path,
         env=env,
+        deadline=deadline,
     )
     if branch != mount.branch:
         return SyncResult(status="skipped_feature_branch", commit_sha=_head_sha(ctx), branch=branch)
@@ -189,11 +196,17 @@ def commit_and_push_safety_net(
         argv=("git", "status", "--porcelain", "--", agent_dir),
         cwd=mount.mount_path,
         env=env,
+        deadline=deadline,
     )
     changed = parse_porcelain_paths(porcelain) if porcelain else ()
     if porcelain:
         exec_git(
-            runtime, handle, argv=("git", "add", "--", agent_dir), cwd=mount.mount_path, env=env
+            runtime,
+            handle,
+            argv=("git", "add", "--", agent_dir),
+            cwd=mount.mount_path,
+            env=env,
+            deadline=deadline,
         )
         author_name = mount.git_author_name or agent_id
         author_email = mount.git_author_email or f"{agent_id}@sourdough.local"
@@ -214,6 +227,7 @@ def commit_and_push_safety_net(
             ),
             cwd=mount.mount_path,
             env=env,
+            deadline=deadline,
         )
         if rc != 0:
             raise PreconditionFailedError(f"Shift-end git commit failed: {err}")
@@ -221,7 +235,12 @@ def commit_and_push_safety_net(
         return SyncResult(status="clean", commit_sha=_head_sha(ctx), branch=branch)
 
     push_rc, _, push_err = exec_git(
-        runtime, handle, argv=("git", "push", "origin", mount.branch), cwd=mount.mount_path, env=env
+        runtime,
+        handle,
+        argv=("git", "push", "origin", mount.branch),
+        cwd=mount.mount_path,
+        env=env,
+        deadline=deadline,
     )
     if push_rc == 0:
         return SyncResult(
@@ -245,6 +264,7 @@ def commit_and_push_safety_net(
         argv=("git", "pull", "--rebase", "origin", mount.branch),
         cwd=mount.mount_path,
         env=env,
+        deadline=deadline,
     )
     if rebase_rc == 0:
         retry_rc, _, retry_err = exec_git(
@@ -253,6 +273,7 @@ def commit_and_push_safety_net(
             argv=("git", "push", "origin", mount.branch),
             cwd=mount.mount_path,
             env=env,
+            deadline=deadline,
         )
         if retry_rc == 0:
             return SyncResult(
@@ -271,7 +292,14 @@ def commit_and_push_safety_net(
             )
         rebase_err = retry_err
     else:
-        exec_git(runtime, handle, argv=("git", "rebase", "--abort"), cwd=mount.mount_path, env=env)
+        exec_git(
+            runtime,
+            handle,
+            argv=("git", "rebase", "--abort"),
+            cwd=mount.mount_path,
+            env=env,
+            deadline=deadline,
+        )
 
     return _divert_branch(
         ctx,

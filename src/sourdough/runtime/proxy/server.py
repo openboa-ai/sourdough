@@ -17,7 +17,11 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from sourdough.foundation.contracts.proxy import ActionDispatcher, PauseGuard
+from sourdough.foundation.contracts.proxy import (
+    ActionDispatcher,
+    DeliveryBudgetEnforcer,
+    PauseGuard,
+)
 from sourdough.foundation.errors import NotFoundError
 from sourdough.runtime.proxy.actions import (
     handle_call_action,
@@ -105,6 +109,7 @@ class SandboxProxyDeps:
     llm_proxy: LlmProxyService | None = None
     default_branch: str = "main"
     git_push_tracker: GitPushTracker | None = None
+    delivery_budget: DeliveryBudgetEnforcer | None = None
 
 
 def create_sandbox_proxy_app(deps: SandboxProxyDeps) -> Starlette:
@@ -112,17 +117,29 @@ def create_sandbox_proxy_app(deps: SandboxProxyDeps) -> Starlette:
 
     async def _list(request: Request) -> JSONResponse:
         return await handle_list_actions(
-            request, tokens=deps.tokens, pause_guard=deps.pause_guard, dispatcher=deps.dispatcher
+            request,
+            tokens=deps.tokens,
+            pause_guard=deps.pause_guard,
+            dispatcher=deps.dispatcher,
+            delivery_budget=deps.delivery_budget,
         )
 
     async def _describe(request: Request) -> JSONResponse:
         return await handle_describe_action(
-            request, tokens=deps.tokens, pause_guard=deps.pause_guard, dispatcher=deps.dispatcher
+            request,
+            tokens=deps.tokens,
+            pause_guard=deps.pause_guard,
+            dispatcher=deps.dispatcher,
+            delivery_budget=deps.delivery_budget,
         )
 
     async def _call(request: Request) -> JSONResponse:
         return await handle_call_action(
-            request, tokens=deps.tokens, pause_guard=deps.pause_guard, dispatcher=deps.dispatcher
+            request,
+            tokens=deps.tokens,
+            pause_guard=deps.pause_guard,
+            dispatcher=deps.dispatcher,
+            delivery_budget=deps.delivery_budget,
         )
 
     async def _llm(request: Request) -> Response:

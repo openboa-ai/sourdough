@@ -16,6 +16,7 @@
       "description": "Executive least-privilege default grant (connector.list + sandbox/test connector delegation; live connectors strictly Board-gated).",
       "statements": [
         {"effect": "allow", "action_pattern": "work.*"},
+        {"effect": "allow", "action_pattern": "artifact.read"},
         {"effect": "allow", "action_pattern": "timer.*"},
         {"effect": "allow", "action_pattern": "subscription.*"},
         {"effect": "allow", "action_pattern": "agent.*"},
@@ -37,6 +38,7 @@
       "description": "Executive authority ceiling (strictly excludes ledger.post mutations; permits hiring specialists with connector.* boundaries and Board-granted connector actions).",
       "statements": [
         {"effect": "allow", "action_pattern": "work.*"},
+        {"effect": "allow", "action_pattern": "artifact.read"},
         {"effect": "allow", "action_pattern": "timer.*"},
         {"effect": "allow", "action_pattern": "subscription.*"},
         {"effect": "allow", "action_pattern": "agent.*"},
@@ -61,6 +63,7 @@
         {"effect": "allow", "action_pattern": "outbox.list"},
         {"effect": "allow", "action_pattern": "audit.list"},
         {"effect": "allow", "action_pattern": "work.*"},
+        {"effect": "allow", "action_pattern": "artifact.read"},
         {"effect": "allow", "action_pattern": "timer.*"},
         {"effect": "allow", "action_pattern": "subscription.*"},
         {"effect": "allow", "action_pattern": "company.*"},
@@ -74,6 +77,7 @@
       "description": "Reusable least-privilege default grant for specialist individual contributors (self-scoped timers/subscriptions/usage, zero hiring/policy/ledger mutations).",
       "statements": [
         {"effect": "allow", "action_pattern": "work.*"},
+        {"effect": "allow", "action_pattern": "artifact.read"},
         {"effect": "allow", "action_pattern": "timer.list"},
         {"effect": "allow", "action_pattern": "timer.set", "condition": {"is_self": true}},
         {"effect": "allow", "action_pattern": "subscription.list"},
@@ -93,6 +97,7 @@
       "description": "Reusable authority ceiling for specialist contributors permitting scoped connector actions and self-managed routines/usage.",
       "statements": [
         {"effect": "allow", "action_pattern": "work.*"},
+        {"effect": "allow", "action_pattern": "artifact.read"},
         {"effect": "allow", "action_pattern": "timer.list"},
         {"effect": "allow", "action_pattern": "timer.set", "condition": {"is_self": true}},
         {"effect": "allow", "action_pattern": "subscription.list"},
@@ -112,6 +117,7 @@
       "description": "Reusable least-privilege default grant for independent reviewers and QA auditors (read telemetry, sandbox/test connector.view, self-scoped routines).",
       "statements": [
         {"effect": "allow", "action_pattern": "work.*"},
+        {"effect": "allow", "action_pattern": "artifact.read"},
         {"effect": "allow", "action_pattern": "timer.list"},
         {"effect": "allow", "action_pattern": "timer.set", "condition": {"is_self": true}},
         {"effect": "allow", "action_pattern": "subscription.list"},
@@ -132,6 +138,7 @@
       "description": "Reusable authority ceiling for independent reviewers permitting scoped connector inspection and self-managed routines.",
       "statements": [
         {"effect": "allow", "action_pattern": "work.*"},
+        {"effect": "allow", "action_pattern": "artifact.read"},
         {"effect": "allow", "action_pattern": "timer.list"},
         {"effect": "allow", "action_pattern": "timer.set", "condition": {"is_self": true}},
         {"effect": "allow", "action_pattern": "subscription.list"},
