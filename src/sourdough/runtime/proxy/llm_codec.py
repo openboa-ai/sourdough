@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import inspect
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from sourdough.foundation.config import LlmOAuthConfig
+from sourdough.foundation.contracts.oauth import extract_jwt_claims
 from sourdough.foundation.contracts.state_models import BillingMode
+from sourdough.foundation.telemetry import inject_traceparent
 
 HOP_BY_HOP_HEADERS = frozenset(
     {
@@ -40,6 +45,18 @@ class ProviderEndpoint:
     auth_header: str = "Authorization"
     auth_prefix: str = "Bearer "
     billing_mode: BillingMode = "subscription"
+    oauth: LlmOAuthConfig | None = None
+
+
+def _extract_chatgpt_account_id(token: str) -> str | None:
+    claims = extract_jwt_claims(token)
+    auth_obj = claims.get("https://api.openai.com/auth")
+    if isinstance(auth_obj, dict):
+        acc = auth_obj.get("chatgpt_account_id")
+        if isinstance(acc, str) and acc.strip():
+            return acc.strip()
+    top = claims.get("chatgpt_account_id")
+    return top.strip() if isinstance(top, str) and top.strip() else None
 
 
 def parse_credential_headers(endpoint: ProviderEndpoint, raw_secret: str) -> dict[str, str]:
@@ -60,6 +77,13 @@ def parse_credential_headers(endpoint: ProviderEndpoint, raw_secret: str) -> dic
             account_id = src.get("account_id")
             if isinstance(account_id, str) and account_id.strip():
                 extra["ChatGPT-Account-Id"] = account_id.strip()
+    if "ChatGPT-Account-Id" not in extra and (
+        endpoint.provider == "openai_codex"
+        or "chatgpt.com/backend-api/codex" in endpoint.upstream_base_url
+    ):
+        derived = _extract_chatgpt_account_id(token)
+        if derived:
+            extra["ChatGPT-Account-Id"] = derived
     extra[endpoint.auth_header] = f"{endpoint.auth_prefix}{token}"
     return extra
 
@@ -140,3 +164,39 @@ def extract_tokens_from_body(body: bytes) -> tuple[str, int, int, int, int] | No
         if candidate[1] or candidate[2] or best is None:
             best = candidate
     return best
+
+
+@dataclass(frozen=True, slots=True)
+class StreamRequest:
+    """Normalized upstream LLM request specification shared across live SSE and buffered paths."""
+
+    method: str
+    url: str
+    headers: dict[str, str]
+    content: bytes
+    agent_id: str
+    shift_id: str
+    endpoint: ProviderEndpoint
+    base_headers: dict[str, str] | None = None
+    initial_cred: str = ""
+
+
+def build_base_upstream_headers(raw_headers: Any) -> dict[str, str]:
+    """Strip hop-by-hop/auth headers, disable upstream compression, and inject traceparent."""
+    headers = {k: v for k, v in raw_headers.items() if k.lower() not in HOP_BY_HOP_HEADERS}
+    headers["Accept-Encoding"] = "identity"
+    inject_traceparent(headers)
+    return headers
+
+
+def resolver_accepts_profile(resolver: Callable[..., ProviderEndpoint | None] | None) -> bool:
+    """Return True if an endpoint_resolver callable accepts a profile_ref parameter."""
+    if resolver is None:
+        return False
+    try:
+        params = list(inspect.signature(resolver).parameters.values())
+    except TypeError, ValueError:
+        return False
+    return len(params) >= 2 or any(
+        p.name == "profile_ref" or p.kind == inspect.Parameter.VAR_KEYWORD for p in params
+    )

@@ -1,4 +1,5 @@
 {
+  "manifest_schema_version": 1,
   "sort_order": 40,
   "preset_id": "http_webhook",
   "adapter_type": "http_webhook",

@@ -299,6 +299,18 @@ class SqlPolicyStore:
             updated_at_ns=policy.updated_at_ns,
         )
 
+    def get_binding(self, binding_id: str) -> PolicyBindingRecord | None:
+        row = (
+            self._conn.execute(
+                sa.select(policy_bindings_table).where(
+                    policy_bindings_table.c.binding_id == binding_id
+                )
+            )
+            .mappings()
+            .first()
+        )
+        return _row_to_binding(row) if row is not None else None
+
     def list_active_bindings(
         self,
         subject_id: str,
@@ -317,6 +329,26 @@ class SqlPolicyStore:
         if binding_kind is not None:
             stmt = stmt.where(policy_bindings_table.c.binding_kind == binding_kind)
         stmt = stmt.limit(MAX_STORAGE_ROWS)
+        return [_row_to_binding(r) for r in self._conn.execute(stmt).mappings()]
+
+    def list_active_bindings_for_policy(
+        self,
+        policy_id: str,
+        *,
+        now_ns: int,
+    ) -> Sequence[PolicyBindingRecord]:
+        stmt = (
+            sa.select(policy_bindings_table)
+            .where(
+                policy_bindings_table.c.policy_id == policy_id,
+                policy_bindings_table.c.revoked_at_ns.is_(None),
+                sa.or_(
+                    policy_bindings_table.c.expires_at_ns.is_(None),
+                    policy_bindings_table.c.expires_at_ns > now_ns,
+                ),
+            )
+            .limit(MAX_STORAGE_ROWS)
+        )
         return [_row_to_binding(r) for r in self._conn.execute(stmt).mappings()]
 
     def bind_policy(self, binding: PolicyBindingRecord) -> None:

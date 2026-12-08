@@ -30,11 +30,12 @@ from sourdough.company.dispatch_inputs import (
     classify_shift_exception,
     compute_settlement_disposition,
     resolve_execution_profile,
+    resolve_execution_profile_ref,
     resolve_shift_max_turns,
 )
 from sourdough.company.events.causal import extract_batch_causal_context
 from sourdough.company.scheduler.inbox import InboxCoordinator, ShiftSettlementRequest
-from sourdough.company.wake_context import build_wake_context_md
+from sourdough.company.wake_context import build_cold_start_hydration_md, build_wake_context_md
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.events import EventEnvelope
 from sourdough.foundation.contracts.execution import (
@@ -198,6 +199,7 @@ class CompanyDispatcher:
             if not batch:
                 return None, "inbox_empty"
             is_cons = any(it.topic == "memory.consolidation_due" for it in batch)
+            profile_ref = resolve_execution_profile_ref(agent, cfg, is_consolidation=is_cons)
             profile = resolve_execution_profile(agent, cfg, is_consolidation=is_cons)
             primary_work_id = extract_primary_work_id(batch, is_consolidation=is_cons)
             if primary_work_id and uow.collab.get_work_item(primary_work_id) is None:
@@ -222,7 +224,16 @@ class CompanyDispatcher:
         )
         return (
             ClaimedShift(
-                agent, profile, shift_id, fencing, now_ns, batch, is_cons, decision, primary_work_id
+                agent,
+                profile,
+                shift_id,
+                fencing,
+                now_ns,
+                batch,
+                is_cons,
+                decision,
+                primary_work_id,
+                profile_ref,
             ),
             "",
         )
@@ -262,6 +273,15 @@ class CompanyDispatcher:
                 authorized_actions=authorized_actions,
             ),
         )
+        cold_hydration = (
+            ""
+            if claimed.is_cons
+            else build_cold_start_hydration_md(
+                self._repo,
+                agent_dir=claimed.agent.agent_dir,
+                default_branch=cfg.repo.default_branch,
+            )
+        )
         ttl_ns = cfg.sandbox_proxy.shift_token_ttl_seconds * 1_000_000_000
         token = self._tokens.mint(
             ShiftPrincipal(
@@ -277,6 +297,7 @@ class CompanyDispatcher:
                 correlation_id=corr_id,
                 causation_id=caus_id,
                 max_llm_requests=max_turns,
+                profile_ref=claimed.profile_ref,
             )
         )
         return build_shift_input(
@@ -293,6 +314,7 @@ class CompanyDispatcher:
                 repo_proxy_url=repo_proxy_url,
                 authorized_actions=authorized_actions,
                 wake_context_md=wake_ctx,
+                cold_start_hydration_md=cold_hydration,
                 consolidation_digest=cons_plan.digest_bytes if cons_plan else None,
                 consolidation_outcomes_digest=(
                     cons_plan.outcome_digest_bytes if cons_plan else None
@@ -407,6 +429,7 @@ class CompanyDispatcher:
             shift_status=result.status,
             finished_ns=finished_ns,
             max_inbox_attempts=MAX_INBOX_ATTEMPTS,
+            error_code=result.error_code,
         )
         settled_ok, _ = self._inbox.try_settle(
             ShiftSettlementRequest(

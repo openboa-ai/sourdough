@@ -6,11 +6,15 @@ import asyncio
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlencode, urlparse
 
 from sourdough.foundation.contracts.connector import HttpClient, OAuthConfig
+from sourdough.foundation.contracts.oauth import (
+    OAuthTokenEnvelope,
+    normalize_secret_key,
+    parse_oauth_envelope,
+)
 from sourdough.foundation.contracts.secrets import SecretStore
 from sourdough.foundation.contracts.types import Clock, SystemClock
 from sourdough.foundation.errors import (
@@ -22,53 +26,6 @@ from sourdough.foundation.errors import (
 
 REFRESH_SKEW_NS = 60 * 1_000_000_000
 _RESOURCE_META_RE = re.compile(r'resource_metadata="([^"]+)"')
-
-
-@dataclass(frozen=True, slots=True)
-class OAuthTokenEnvelope:
-    """Structured OAuth 2.1 token stored inside Plane 1 SecretStore (never leaked to Plane 2)."""
-
-    access_token: str
-    refresh_token: str | None = None
-    expires_at_ns: int | None = None
-    token_type: str = "Bearer"
-    scope: str = ""
-
-    def to_json(self) -> str:
-        payload: dict[str, Any] = {
-            "access_token": self.access_token,
-            "token_type": self.token_type,
-        }
-        if self.refresh_token:
-            payload["refresh_token"] = self.refresh_token
-        if self.expires_at_ns is not None:
-            payload["expires_at_ns"] = self.expires_at_ns
-        if self.scope:
-            payload["scope"] = self.scope
-        return json.dumps(payload, sort_keys=True)
-
-
-def parse_oauth_envelope(raw: str) -> OAuthTokenEnvelope | None:
-    """Parse structured JSON OAuth envelope; return None for plain non-JSON bearer tokens."""
-    stripped = raw.strip()
-    if not stripped.startswith("{"):
-        return None
-    try:
-        obj: Any = json.loads(stripped)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(obj, dict) or not isinstance(obj.get("access_token"), str):
-        return None
-    exp_raw = obj.get("expires_at_ns")
-    exp_ns = int(exp_raw) if isinstance(exp_raw, int) and not isinstance(exp_raw, bool) else None
-    rt = obj.get("refresh_token")
-    return OAuthTokenEnvelope(
-        access_token=obj["access_token"],
-        refresh_token=rt if isinstance(rt, str) and rt.strip() else None,
-        expires_at_ns=exp_ns,
-        token_type=str(obj.get("token_type") or "Bearer"),
-        scope=str(obj.get("scope") or ""),
-    )
 
 
 def parse_www_authenticate_resource_metadata(header_value: str) -> str | None:
@@ -196,7 +153,7 @@ async def exchange_oauth_code(
 
 
 def _secret_key_from_ref(secret_ref: str) -> str:
-    return secret_ref.split(":", 1)[1] if ":" in secret_ref else secret_ref
+    return normalize_secret_key(secret_ref)
 
 
 class OAuthTokenManager:

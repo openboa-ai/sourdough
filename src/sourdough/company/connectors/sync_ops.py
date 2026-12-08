@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+import httpx
 from pydantic import BaseModel
 
 from sourdough.company.audit import AuditEventInput, AuditService
@@ -17,15 +18,21 @@ from sourdough.company.connectors.catalog import (
     serialize_action_specs,
     validate_adapter_config,
 )
-from sourdough.company.connectors.http_client import parse_call_policy
+from sourdough.company.connectors.http_client import (
+    ConnectorCallPolicyConfig,
+    DnsResolver,
+    parse_call_policy,
+)
 from sourdough.foundation.contracts.connector import (
     AuthContext,
     ConnectorActionSpec,
     ConnectorAdapter,
+    ConnectorPresetManifest,
     HttpClient,
     PinnableConnectorAdapter,
 )
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
+from sourdough.foundation.contracts.proxy import PauseGuard
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import (
     ConnectorAuthKind,
@@ -33,7 +40,7 @@ from sourdough.foundation.contracts.state_models import (
     ConnectorInboundMode,
     ConnectorRecord,
 )
-from sourdough.foundation.contracts.types import CONNECTOR_NAME_RE, IdGenerator
+from sourdough.foundation.contracts.types import CONNECTOR_NAME_RE, Clock, IdGenerator
 from sourdough.foundation.errors import NotFoundError, SchemaDriftError, ValidationFailedError
 
 
@@ -338,11 +345,32 @@ def _persist_sync_state(
         uow.commit()
 
 
+@dataclass(frozen=True, slots=True)
+class ConnectorServiceHooks:
+    """Optional hooks for testing, audit, pause, DNS resolution, presets & HTTP transport."""
+
+    audit: AuditService | None = None
+    clock: Clock | None = None
+    ids: IdGenerator | None = None
+    dns_resolver: DnsResolver | None = None
+    http_transport: httpx.AsyncBaseTransport | None = None
+    pause_guard: PauseGuard | None = None
+    presets: Sequence[ConnectorPresetManifest] = ()
+
+
+def call_policy_from_record(rec: ConnectorRecord) -> ConnectorCallPolicyConfig:
+    """Parse ConnectorCallPolicyConfig from ConnectorRecord.call_policy_json."""
+    raw = json.loads(rec.call_policy_json) if rec.call_policy_json else {}
+    return parse_call_policy(raw)
+
+
 __all__ = [
+    "ConnectorServiceHooks",
     "ConnectorSyncContext",
     "DriftAuditDeps",
     "RegisterConnectorInput",
     "SyncResult",
+    "call_policy_from_record",
     "persist_patched_connector",
     "persist_registered_connector",
     "record_schema_drift_event",

@@ -50,7 +50,7 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
         <ViewBlockRenderer
           title="Strategy Leaderboard"
           view={{
-            connector: "nautilus_trader",
+            connector: "demo_service",
             view_id: "leaderboard",
             layout: "table",
             cached_at_ns: 1_700_000_000_000_000_000,
@@ -76,7 +76,7 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
         <ViewBlockRenderer
           title="Cumulative Return Comparison"
           view={{
-            connector: "nautilus_trader",
+            connector: "demo_service",
             view_id: "equity_curve",
             layout: "series",
             cached_at_ns: 1_700_000_000_000_000_000,
@@ -137,7 +137,7 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
         <ViewBlockRenderer
           title="Risk Utilization"
           view={{
-            connector: "nautilus_trader",
+            connector: "demo_service",
             view_id: "risk",
             layout: "progress",
             cached_at_ns: 1_700_000_000_000_000_000,
@@ -182,7 +182,7 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
             title: "Arena KPIs",
             layout: "metrics",
             span: 6,
-            source: { kind: "connector_view", connector: "nautilus_trader", view_id: "summary" },
+            source: { kind: "connector_view", connector: "demo_service", view_id: "summary" },
           },
           {
             id: "notes",
@@ -211,7 +211,7 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
               layout: "metrics",
               span: 6,
               view: {
-                connector: "nautilus_trader",
+                connector: "demo_service",
                 view_id: "p1",
                 layout: "metrics",
                 cached_at_ns: 1_700_000_000_000_000_000,
@@ -241,13 +241,13 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
   it("computes real effective employee access (grant ∩ boundary − deny + live guardrail)", () => {
     const connector: ConnectorItem = {
       connector_id: "c1",
-      name: "nautilus_trader",
+      name: "demo_service",
       adapter_type: "http_webhook",
       environment: "sandbox",
       auth_kind: "bearer",
       inbound_mode: "webhook",
       status: "active",
-      actions: ["connector.nautilus_trader.get_portfolio"],
+      actions: ["connector.demo_service.get_portfolio"],
       views: [],
     };
     const agents: AgentItem[] = [
@@ -311,9 +311,9 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
         binding_id: "b2",
         subject_id: "agent:quant",
         policy_id: "p-grant",
-        policy_name: "connector-access-nautilus_trader-paper",
+        policy_name: "connector-access-demo_service-paper",
         binding_kind: "grant",
-        resource_scope: "connector:nautilus_trader",
+        resource_scope: "connector:demo_service",
         granted_by: "board:owner",
         reason: "",
         expires_at_ns: null,
@@ -321,8 +321,8 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
           {
             statement_id: "s3",
             effect: "allow",
-            action_pattern: "connector.nautilus_trader.*",
-            resource_pattern: "connector:nautilus_trader",
+            action_pattern: "connector.demo_service.*",
+            resource_pattern: "connector:demo_service",
           },
         ],
       },
@@ -342,9 +342,9 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
         binding_id: "b4",
         subject_id: "agent:ceo",
         policy_id: "p-grant",
-        policy_name: "connector-access-nautilus_trader-paper",
+        policy_name: "connector-access-demo_service-paper",
         binding_kind: "grant",
-        resource_scope: "connector:nautilus_trader",
+        resource_scope: "connector:demo_service",
         granted_by: "board:owner",
         reason: "",
         expires_at_ns: null,
@@ -352,8 +352,8 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
           {
             statement_id: "s4",
             effect: "allow",
-            action_pattern: "connector.nautilus_trader.*",
-            resource_pattern: "connector:nautilus_trader",
+            action_pattern: "connector.demo_service.*",
+            resource_pattern: "connector:demo_service",
           },
         ],
       },
@@ -380,8 +380,8 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
 
     // Backend catalog preset schema parity (preset_id + {name} template expansion)
     const backendPreset: ConnectorPresetManifest = {
-      preset_id: "nautilus_trader",
-      display_name: "NautilusTrader",
+      preset_id: "demo_service",
+      display_name: "Demo Service",
       category: "trading",
       description: "Paper arena boundary",
       adapter_type: "http_webhook",
@@ -396,7 +396,7 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
           label: "Webhook Secret",
           required: false,
           target: "webhook_secret_ref",
-          suggested_key: "nautilus_webhook_secret",
+          suggested_key: "demo_webhook_secret",
         },
       ],
       permission_presets: [
@@ -416,6 +416,6 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
     };
     const resolved = resolvePermissionPresetsForConnector(connector, [backendPreset]);
     expect(resolved.map((p) => p.preset_id)).toEqual(["read_only", "standard"]);
-    expect(resolved[0].action_patterns).toEqual(["connector.nautilus_trader.get_diagnostics"]);
+    expect(resolved[0].action_patterns).toEqual(["connector.demo_service.get_diagnostics"]);
   });
 });

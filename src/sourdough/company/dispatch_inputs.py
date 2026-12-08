@@ -30,10 +30,24 @@ from sourdough.foundation.contracts.sandbox import (
 )
 from sourdough.foundation.contracts.state_models import AgentRecord, InboxItemRecord, ShiftStatus
 from sourdough.foundation.contracts.types import Clock, IdGenerator
-from sourdough.foundation.errors import DomainRefused
+from sourdough.foundation.errors import (
+    DomainRefused,
+    PolicyDeniedError,
+    UnauthorizedError,
+    ValidationFailedError,
+)
 from sourdough.foundation.inbox_payload import decode_inbox_payload
 
-MAX_BACKOFF_SECONDS = 300
+TRANSIENT_BACKOFF_SCHEDULE_SECONDS: tuple[int, ...] = (15, 60, 300, 900, 1800)
+MAX_BACKOFF_SECONDS = TRANSIENT_BACKOFF_SCHEDULE_SECONDS[-1]
+PERMANENT_SHIFT_ERROR_CODES = frozenset(
+    {
+        "thrashing_detected",
+        "policy_denied",
+        "validation_failed",
+        "llm_auth_permanent",
+    }
+)
 
 
 class ShiftTokenMinter(Protocol):
@@ -84,13 +98,30 @@ class DispatcherHooks:
     ids: IdGenerator | None = None
 
 
+def is_permanent_shift_error(error_code: str | None) -> bool:
+    """Return True when retrying cannot succeed without operator or policy intervention."""
+    return bool(error_code and error_code in PERMANENT_SHIFT_ERROR_CODES)
+
+
 def retry_backoff_seconds(attempt: int) -> int:
-    delay = 5 * (1 << max(0, attempt - 1))
-    return min(MAX_BACKOFF_SECONDS, delay)
+    """Return multi-minute backoff for transient failures (15s, 60s, 300s, 900s, 1800s)."""
+    idx = max(0, attempt - 1)
+    if idx < len(TRANSIENT_BACKOFF_SCHEDULE_SECONDS):
+        return TRANSIENT_BACKOFF_SCHEDULE_SECONDS[idx]
+    return MAX_BACKOFF_SECONDS
 
 
 def classify_shift_exception(exc: Exception) -> str:
     """Map unexpected provisioning/sync/runner exceptions to stable error codes (ADR-35)."""
+    if isinstance(exc, PolicyDeniedError):
+        return "policy_denied"
+    if isinstance(exc, ValidationFailedError):
+        return "validation_failed"
+    if isinstance(exc, UnauthorizedError):
+        msg_lower = str(exc).lower()
+        if any(tok in msg_lower for tok in ("relogin", "permanent", "invalid_grant", "reused")):
+            return "llm_auth_permanent"
+        return "llm_auth_transient"
     msg = str(exc).lower()
     if any(tok in msg for tok in ("git", "clone", "fetch", "reconcile", "conflict")):
         return "git_sync_error"
@@ -121,14 +152,21 @@ def build_sandbox_policy(config: RuntimeConfig) -> SandboxPolicy:
     )
 
 
-def resolve_execution_profile(
+def resolve_execution_profile_ref(
     agent: AgentRecord, config: RuntimeConfig, *, is_consolidation: bool = False
-) -> ExecutionProfileConfig:
-    ref = (
+) -> str:
+    """Resolve the exact ExecutionProfileConfig key used for one shift."""
+    return (
         config.company.dreaming_profile_ref
         if (is_consolidation and config.company.dreaming_profile_ref)
         else agent.execution_profile_ref
     )
+
+
+def resolve_execution_profile(
+    agent: AgentRecord, config: RuntimeConfig, *, is_consolidation: bool = False
+) -> ExecutionProfileConfig:
+    ref = resolve_execution_profile_ref(agent, config, is_consolidation=is_consolidation)
     profile = config.execution_profiles.get(ref)
     if profile is None:
         raise DomainRefused(f"ExecutionProfile '{ref}' missing for '{agent.agent_id}'.")
@@ -189,6 +227,7 @@ class ShiftBuildParams:
     repo_proxy_url: str | None
     authorized_actions: Sequence[str]
     wake_context_md: str = ""
+    cold_start_hydration_md: str = ""
     consolidation_digest: bytes | None = None
     consolidation_outcomes_digest: bytes | None = None
     consolidation_feedback_digest: bytes | None = None
@@ -247,6 +286,7 @@ def build_shift_input(params: ShiftBuildParams) -> ShiftExecutionInput:
         session_scope=params.decision.session_scope,
         shift_kind="consolidation" if params.is_cons else "standard",
         wake_context_md=params.wake_context_md,
+        cold_start_hydration_md=params.cold_start_hydration_md,
         consolidation_digest=params.consolidation_digest,
         consolidation_outcomes_digest=params.consolidation_outcomes_digest,
         consolidation_feedback_digest=params.consolidation_feedback_digest,
@@ -269,10 +309,13 @@ def compute_settlement_disposition(
     shift_status: ShiftStatus,
     finished_ns: int,
     max_inbox_attempts: int,
+    error_code: str | None = None,
 ) -> SettlementDisposition:
-    """Pure disposition mapping shift outcome & attempt counts to final inbox state."""
+    """Pure disposition mapping shift outcome, error class & attempt counts to inbox state."""
     if shift_status == "succeeded":
         return SettlementDisposition("done", finished_ns, None)
+    if is_permanent_shift_error(error_code):
+        return SettlementDisposition("dead_letter", finished_ns, None)
     max_attempt = max((it.attempt_count for it in batch), default=1)
     all_exhausted = bool(batch) and all(it.attempt_count >= max_inbox_attempts for it in batch)
     if all_exhausted:
@@ -294,6 +337,7 @@ class ClaimedShift:
     is_cons: bool
     decision: SessionDecision
     work_id: str | None = None
+    profile_ref: str = ""
 
 
 def build_shift_started_spec(claimed: ClaimedShift) -> LifecycleEventSpec:

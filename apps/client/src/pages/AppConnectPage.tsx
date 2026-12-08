@@ -394,7 +394,11 @@ export function AppConnectPage() {
         <TextField
           id="app-conn-name"
           label="App name"
-          placeholder="e.g. github, nautilus_trader, or custom_api"
+          placeholder={
+            selectedPreset?.preset_id
+              ? `e.g. ${selectedPreset.preset_id}`
+              : "e.g. github, mcp_server, or custom_api"
+          }
           value={connName}
           onChange={(e) => setConnName(e.target.value)}
           required
@@ -424,7 +428,10 @@ export function AppConnectPage() {
             <TextField
               id="app-conn-secret"
               label="Secret key name"
-              placeholder="e.g. github_pat or nautilus_api_key"
+              placeholder={
+                selectedPreset?.auth_fields.find((f) => f.target === "secret_ref")
+                  ?.suggested_key || "e.g. github_pat or service_api_token"
+              }
               value={secretRef}
               onChange={(e) => setSecretRef(e.target.value)}
             />
@@ -455,7 +462,10 @@ export function AppConnectPage() {
             <TextField
               id="app-conn-wh-secret"
               label="Webhook signing secret name"
-              placeholder="e.g. nautilus_webhook_secret"
+              placeholder={
+                selectedPreset?.auth_fields.find((f) => f.target === "webhook_secret_ref")
+                  ?.suggested_key || "e.g. service_webhook_secret"
+              }
               value={webhookSecretRef}
               onChange={(e) => setWebhookSecretRef(e.target.value)}
             />

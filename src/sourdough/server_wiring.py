@@ -29,6 +29,7 @@ from sourdough.company import (
 )
 from sourdough.company.admin.events import ShiftProgressUpdate
 from sourdough.foundation.config import ConfigManager, RuntimeConfig
+from sourdough.foundation.contracts.admin import BackendPortHealthDto
 from sourdough.foundation.contracts.events import EventTransport
 from sourdough.foundation.contracts.execution import SessionStore, ShiftActionTrace
 from sourdough.foundation.contracts.repos import RepoStore
@@ -63,8 +64,10 @@ _DEFAULT_PROVIDER_META: dict[str, tuple[str, str, str]] = {
 _CODEX_SUBSCRIPTION_BASE_URL = "https://chatgpt.com/backend-api/codex"
 
 
-def resolve_llm_endpoint(cfg: RuntimeConfig, provider: str) -> ProviderEndpoint | None:
-    """Resolve upstream ProviderEndpoint from explicit llm.providers or execution_profiles."""
+def resolve_llm_endpoint(
+    cfg: RuntimeConfig, provider: str, *, profile_ref: str = ""
+) -> ProviderEndpoint | None:
+    """Resolve upstream ProviderEndpoint from explicit llm.providers or shift execution_profile."""
     configured = cfg.llm.providers.get(provider)
     if configured is not None:
         return ProviderEndpoint(
@@ -74,23 +77,31 @@ def resolve_llm_endpoint(cfg: RuntimeConfig, provider: str) -> ProviderEndpoint 
             auth_header=configured.auth_header,
             auth_prefix=configured.auth_prefix,
             billing_mode=configured.billing_mode,
+            oauth=configured.oauth,
         )
     defaults = _DEFAULT_PROVIDER_META.get(provider)
     if defaults is None:
         return None
-    for profile in cfg.execution_profiles.values():
+    candidates = []
+    if profile_ref and profile_ref in cfg.execution_profiles:
+        candidates.append(cfg.execution_profiles[profile_ref])
+    candidates.extend(cfg.execution_profiles.values())
+    for profile in candidates:
         if profile.provider == provider:
+            is_oauth = profile.auth_mode == "subscription_oauth"
             base_url = (
                 _CODEX_SUBSCRIPTION_BASE_URL
-                if provider == "openai_codex" and profile.auth_mode == "subscription_oauth"
+                if provider == "openai_codex" and is_oauth
                 else defaults[0]
             )
+            auth_header = "Authorization" if is_oauth else defaults[1]
+            auth_prefix = "Bearer " if is_oauth else defaults[2]
             return ProviderEndpoint(
                 provider=provider,
                 upstream_base_url=base_url,
                 secret_ref=profile.secret_ref,
-                auth_header=defaults[1],
-                auth_prefix=defaults[2],
+                auth_header=auth_header,
+                auth_prefix=auth_prefix,
                 billing_mode=profile.billing_mode,
             )
     return None
@@ -213,6 +224,8 @@ class AdminStackInput:
     interrupt_shift: Callable[[str, str], Awaitable[bool]]
     gateway: ActionGateway | None = None
     llm_proxy: LlmProxyService | None = None
+    plugin_health: BackendPortHealthDto | None = None
+    on_secret_mutated: Callable[[str], None] | None = None
 
 
 def build_admin_stack(
@@ -243,6 +256,8 @@ def build_admin_stack(
             sandbox_health_fn=inp.sandbox.is_available,
             events_backend_name=inp.cfg.events.transport,
             sandbox_backend_name=inp.cfg.sandbox.runtime,
+            plugin_health=inp.plugin_health,
+            on_secret_mutated=inp.on_secret_mutated,
             audit=inp.audit,
         )
     )

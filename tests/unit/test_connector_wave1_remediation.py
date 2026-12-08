@@ -1146,31 +1146,42 @@ def test_p1_5_file_secret_store_shadowing_fix_and_blank_rejection(tmp_path: path
         EnvSecretStore(environ={}).put_secret("k", "  ")
 
 
-def test_p1_7_external_package_entry_points_and_nautilus_base_url_template() -> None:
-    """P1-7 & external/: entry_points discovery & nautilus_trader base_url + 6 schemas."""
+def test_p1_7_external_package_entry_points_and_http_webhook_base_url_template() -> None:
+    """P1-7 & external/: entry_points discovery & generic http_webhook base_url resolution."""
     adapters, presets = load_connector_plugins()
     assert {"http_webhook", "mcp"}.issubset(adapters.keys())
-    assert [p.preset_id for p in presets] == ["github", "nautilus_trader", "mcp", "http_webhook"]
+    assert [p.preset_id for p in presets] == ["github", "mcp", "http_webhook"]
 
-    nt = next(p for p in discover_declarative_presets() if p.preset_id == "nautilus_trader")
+    hw = next(p for p in discover_declarative_presets() if p.preset_id == "http_webhook")
     cfg = HttpWebhookConfig.model_validate(
-        {**dict(nt.default_config), "base_url": "http://127.0.0.1:9001"}
+        {
+            **dict(hw.default_config),
+            "base_url": "http://127.0.0.1:9001",
+            "outbound_actions": {
+                "submit_job": {
+                    "url": "{base_url}/v1/jobs",
+                    "method": "POST",
+                    "summary": "Submit an async job.",
+                    "read_only": False,
+                    "input_schema": {"type": "object", "properties": {"id": {"type": "string"}}},
+                },
+                "get_status": {
+                    "url": "{base_url}/v1/jobs/status",
+                    "method": "GET",
+                    "summary": "Read job status.",
+                    "read_only": True,
+                    "input_schema": {"type": "object", "properties": {"id": {"type": "string"}}},
+                },
+            },
+        }
     )
-    expected_actions = {
-        "submit_batch_backtest",
-        "get_diagnostics",
-        "deploy_paper",
-        "retire_paper",
-        "promote_champion",
-        "get_job_status",
-    }
+    expected_actions = {"submit_job", "get_status"}
     assert set(cfg.outbound_actions.keys()) == expected_actions
     for act_name in expected_actions:
         resolved = resolve_endpoint_url(cfg.outbound_actions[act_name].url, cfg.base_url)
         assert resolved.startswith("http://127.0.0.1:9001/v1/")
         schema = cfg.outbound_actions[act_name].input_schema
         assert isinstance(schema.get("properties"), dict) and len(schema["properties"]) > 0
-    # Verify adapter static_actions exposes all 6 actions cleanly.
     specs = HttpWebhookAdapter().static_actions(cfg)
     assert {s.name for s in specs} == expected_actions
 

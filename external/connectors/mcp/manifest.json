@@ -1,4 +1,5 @@
 {
+  "manifest_schema_version": 1,
   "sort_order": 30,
   "preset_id": "mcp",
   "adapter_type": "mcp",

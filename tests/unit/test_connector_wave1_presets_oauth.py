@@ -125,10 +125,12 @@ def _start_mock_oauth_server(state: _MockOAuthState) -> tuple[HTTPServer, str]:
     return srv, f"http://127.0.0.1:{srv.server_address[1]}"
 
 
-def test_prebuilt_preset_catalog_ships_exact_four_wave1_presets(tmp_path: pathlib.Path) -> None:
+def test_prebuilt_preset_catalog_ships_generic_domain_neutral_presets(
+    tmp_path: pathlib.Path,
+) -> None:
     presets = discover_connector_presets()
     ids = [p.preset_id for p in presets]
-    assert ids == ["github", "nautilus_trader", "mcp", "http_webhook"]
+    assert ids == ["github", "mcp", "http_webhook"]
     assert all(p.preset_id != "slack" for p in presets)
 
     data_dir = tmp_path / "data"
@@ -141,7 +143,6 @@ def test_prebuilt_preset_catalog_ships_exact_four_wave1_presets(tmp_path: pathli
         body = resp.json()
         assert [p["preset_id"] for p in body["presets"]] == [
             "github",
-            "nautilus_trader",
             "mcp",
             "http_webhook",
         ]
@@ -200,12 +201,12 @@ def test_write_only_secrets_falls_back_to_writable_data_dir_when_mount_readonly(
     try:
         store = FileSecretStore(ro_dir, write_dir=rw_dir)
         assert store.resolve_secret("file:operator_oauth").reveal() == "operator-seed-token"
-        ref = store.put_secret("nautilus_api_key", "paper-secret-123")
-        assert ref == "file:nautilus_api_key"
-        assert store.resolve_secret(ref).reveal() == "paper-secret-123"
-        assert (rw_dir / "nautilus_api_key").is_file()
-        assert store.delete_secret("nautilus_api_key") is True
-        assert not (rw_dir / "nautilus_api_key").exists()
+        ref = store.put_secret("demo_api_key", "sandbox-secret-123")
+        assert ref == "file:demo_api_key"
+        assert store.resolve_secret(ref).reveal() == "sandbox-secret-123"
+        assert (rw_dir / "demo_api_key").is_file()
+        assert store.delete_secret("demo_api_key") is True
+        assert not (rw_dir / "demo_api_key").exists()
     finally:
         ro_dir.chmod(0o700)
 

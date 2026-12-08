@@ -31,9 +31,11 @@ class OrchestratorDeps:
     gateway: ActionGateway
     watchdog: HealthWatchdog | None = None
     sweep_idle_sandboxes: Callable[[], int] | None = None
+    checkpoint_state: Callable[[], object] | None = None
     clock: Clock | None = None
     poll_interval_seconds: float = 0.25
     reclaim_interval_seconds: float = 30.0
+    checkpoint_interval_seconds: float = 300.0
 
 
 class ControlPlaneOrchestrator:
@@ -46,6 +48,7 @@ class ControlPlaneOrchestrator:
         self._in_flight: dict[str, asyncio.Task[DispatchOutcome]] = {}
         self._last_reclaim_ns: int = 0
         self._last_idle_sweep_ns: int = 0
+        self._last_checkpoint_ns: int = 0
 
     async def _run_agent_shift(self, agent_id: str) -> DispatchOutcome:
         try:
@@ -95,6 +98,16 @@ class ControlPlaneOrchestrator:
                     self._logger.info("swept_idle_sandboxes", destroyed=destroyed)
             except Exception as exc:
                 self._logger.exception("sweep_idle_sandboxes_error", error=str(exc))
+        ckpt_interval_ns = int(self._deps.checkpoint_interval_seconds * 1_000_000_000)
+        if (
+            self._deps.checkpoint_state is not None
+            and now_ns - self._last_checkpoint_ns >= ckpt_interval_ns
+        ):
+            self._last_checkpoint_ns = now_ns
+            try:
+                await asyncio.to_thread(self._deps.checkpoint_state)
+            except Exception as exc:
+                self._logger.warning("wal_checkpoint_error", error=str(exc))
 
     async def tick_once(self) -> list[str]:
         """Fire due timers, run bounded maintenance/watchdog, and dispatch eligible shifts."""

@@ -197,7 +197,28 @@ class PolicyService:
         cfg = self._config_provider()
         now_ns = self._clock.now_ns()
         with self._state.begin_write() as uow:
+            existing = uow.policies.get_policy_by_name(name)
             if not is_board_actor(actor_id, cfg):
+                if existing is not None:
+                    if is_board_actor(existing.created_by, cfg):
+                        raise PolicyDeniedError(
+                            f"Non-Board actor '{actor_id}' cannot mutate Board-authored "
+                            f"policy '{name}'.",
+                            hint="Create a new delegated policy or request a Board policy change.",
+                        )
+                    active_bindings = uow.policies.list_active_bindings_for_policy(
+                        existing.policy_id, now_ns=now_ns
+                    )
+                    if any(
+                        b.binding_kind == "boundary"
+                        and (b.subject_id == actor_id or is_board_actor(b.granted_by, cfg))
+                        for b in active_bindings
+                    ):
+                        raise PolicyDeniedError(
+                            f"Non-Board actor '{actor_id}' cannot mutate protected boundary "
+                            f"policy '{name}'.",
+                            hint="Escalate boundary modifications to the Board.",
+                        )
                 delegator = load_resolved_bindings(uow, actor_id, now_ns=now_ns)
                 verify_non_escalating_delegation(
                     delegator_bindings=delegator,
@@ -206,7 +227,6 @@ class PolicyService:
                     company_denied_actions=cfg.company.denied_actions,
                     now_ns=now_ns,
                 )
-            existing = uow.policies.get_policy_by_name(name)
             pid = existing.policy_id if existing else (policy_id or self._ids.new_id("pol"))
             normalized = [
                 PolicyStatementRecord(
@@ -299,9 +319,35 @@ class PolicyService:
             return binding
 
     def revoke_binding(self, binding_id: str, *, actor_id: str) -> bool:
-        """Revoke an active policy binding and log to audit_log."""
+        """Revoke an active policy binding with boundary/Board protection and audit logging."""
+        cfg = self._config_provider()
         now_ns = self._clock.now_ns()
         with self._state.begin_write() as uow:
+            binding = uow.policies.get_binding(binding_id)
+            if binding is not None and not is_board_actor(actor_id, cfg):
+                if binding.binding_kind == "boundary" and binding.subject_id == actor_id:
+                    raise PolicyDeniedError(
+                        f"Actor '{actor_id}' cannot revoke their own boundary binding "
+                        f"'{binding_id}'.",
+                        hint="Boundary bindings can only be revoked by the Board.",
+                    )
+                if is_board_actor(binding.granted_by, cfg):
+                    raise PolicyDeniedError(
+                        f"Non-Board actor '{actor_id}' cannot revoke Board-granted binding "
+                        f"'{binding_id}'.",
+                        hint="Escalate Board-granted binding changes to the Board.",
+                    )
+                if binding.granted_by != actor_id:
+                    stmts = uow.policies.list_statements(binding.policy_id)
+                    delegator = load_resolved_bindings(uow, actor_id, now_ns=now_ns)
+                    verify_non_escalating_delegation(
+                        delegator_bindings=delegator,
+                        candidate_statements=stmts,
+                        candidate_resource_scope=binding.resource_scope,
+                        company_denied_actions=cfg.company.denied_actions,
+                        now_ns=now_ns,
+                        target_binding_kind=binding.binding_kind,
+                    )
             revoked = uow.policies.revoke_binding(binding_id, revoked_at_ns=now_ns)
             if self._audit is not None:
                 self._audit.record_in_uow(

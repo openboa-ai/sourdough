@@ -125,7 +125,7 @@ def _start_mock_mcp_and_http_server(state: _MockMcpServerState) -> tuple[HTTPSer
                     {
                         "jsonrpc": "2.0",
                         "method": "notifications/resources/updated",
-                        "params": {"uri": "nautilus://positions"},
+                        "params": {"uri": "demo://records"},
                     }
                 )
                 ev2 = json.dumps(
@@ -224,7 +224,7 @@ async def test_mcp_streamable_http_two_step_pin_offline_hydration_and_policy_ove
         reg = admin.post(
             "/v1/admin/connectors",
             json={
-                "name": "nautilus_mcp",
+                "name": "demo_mcp",
                 "adapter_type": "mcp",
                 "environment": "sandbox",
                 "auth_kind": "none",
@@ -246,34 +246,32 @@ async def test_mcp_streamable_http_two_step_pin_offline_hydration_and_policy_ove
         assert reg.json()["actions"] == []
 
         # Step 1: Preview returns pending_pins WITHOUT mutating stored pinned_tool_hashes.
-        prev_body = admin.post(
-            "/v1/admin/connectors/nautilus_mcp/sync", json={"preview": True}
-        ).json()
+        prev_body = admin.post("/v1/admin/connectors/demo_mcp/sync", json={"preview": True}).json()
         assert any(
             p["name"] == "place_paper_order" and len(p["sha256"]) == 64
             for p in prev_body["pending_pins"]
         )
         assert prev_body["approved"] is False and mcp_state.initialized is True
         with rt.state.begin_read() as ro:
-            rec = ro.connectors.get_connector("nautilus_mcp")
+            rec = ro.connectors.get_connector("demo_mcp")
             assert rec is not None and not json.loads(rec.config_json).get("pinned_tool_hashes")
 
         # Step 2: Approve writes SHA-256 tool_pins + cached_actions_json and mounts action.
         expected_pins = {p["name"]: p["sha256"] for p in prev_body["pending_pins"]}
         appr_body = admin.post(
-            "/v1/admin/connectors/nautilus_mcp/sync",
+            "/v1/admin/connectors/demo_mcp/sync",
             json={"approve": True, "expected_pins": expected_pins},
         ).json()
         assert appr_body["approved"] is True
-        assert "connector.nautilus_mcp.place_paper_order" in appr_body["actions"]
+        assert "connector.demo_mcp.place_paper_order" in appr_body["actions"]
         desc = await rt.gateway.describe_action(
-            "board:owner", "connector.nautilus_mcp.place_paper_order"
+            "board:owner", "connector.demo_mcp.place_paper_order"
         )
         assert desc.mutating is True
 
         # Rug-pull fails closed with 409 precondition_failed (schema drift) on re-sync.
         mcp_state.rug_pull = True
-        drift = admin.post("/v1/admin/connectors/nautilus_mcp/sync", json={})
+        drift = admin.post("/v1/admin/connectors/demo_mcp/sync", json={})
         assert drift.status_code == 409 and "drift" in drift.json()["detail"].lower()
     finally:
         rt.state.close()
@@ -286,7 +284,7 @@ async def test_mcp_streamable_http_two_step_pin_offline_hydration_and_policy_ove
     )
     try:
         desc_after = await rt_restarted.gateway.describe_action(
-            "board:owner", "connector.nautilus_mcp.place_paper_order"
+            "board:owner", "connector.demo_mcp.place_paper_order"
         )
         assert desc_after.mutating is True
     finally:
@@ -326,7 +324,7 @@ def test_http_webhook_declarative_views_challenge_and_inbound_pause(tmp_path: pa
         reg = admin.post(
             "/v1/admin/connectors",
             json={
-                "name": "nautilus_trader",
+                "name": "demo_service",
                 "adapter_type": "http_webhook",
                 "environment": "sandbox",
                 "auth_kind": "none",
@@ -358,23 +356,23 @@ def test_http_webhook_declarative_views_challenge_and_inbound_pause(tmp_path: pa
         )
         assert reg.status_code == 201
         listed = admin.get("/v1/admin/connectors").json()["connectors"]
-        nt = next(c for c in listed if c["name"] == "nautilus_trader")
+        nt = next(c for c in listed if c["name"] == "demo_service")
         assert {v["view_id"] for v in nt["views"]} == {"portfolio", "broken"}
 
         # 1. Read-through view fetches live JSON cleanly
-        view_ok = admin.get("/v1/connectors/nautilus_trader/views/portfolio")
+        view_ok = admin.get("/v1/connectors/demo_service/views/portfolio")
         assert view_ok.status_code == 200
         assert view_ok.json()["data"]["items"][0]["label"] == "Paper NAV"
 
         # 2. Cold-cache upstream error returns 502/504 (never 409)
-        view_down = admin.get("/v1/connectors/nautilus_trader/views/broken")
+        view_down = admin.get("/v1/connectors/demo_service/views/broken")
         assert view_down.status_code in {502, 504}
 
         # 3. Verified url_verification challenge returns 200 OK {"challenge": ...}
         chal_raw = json.dumps({"type": "url_verification", "challenge": "chal-abc-123"}).encode()
-        assert admin.post("/v1/webhooks/nautilus_trader", content=chal_raw).status_code == 401
+        assert admin.post("/v1/webhooks/demo_service", content=chal_raw).status_code == 401
         chal_ok = admin.post(
-            "/v1/webhooks/nautilus_trader",
+            "/v1/webhooks/demo_service",
             content=chal_raw,
             headers=_std_wh_headers(wh_secret, "msg-chal-1", chal_raw),
         )
@@ -385,13 +383,13 @@ def test_http_webhook_declarative_views_challenge_and_inbound_pause(tmp_path: pa
         assert (
             admin.post(
                 "/v1/admin/pause",
-                json={"scope": "connector:nautilus_trader", "reason": "maintenance"},
+                json={"scope": "connector:demo_service", "reason": "maintenance"},
             ).status_code
             == 200
         )
         ev_raw = json.dumps({"id": "e1", "type": "order.filled"}).encode()
         paused_resp = admin.post(
-            "/v1/webhooks/nautilus_trader",
+            "/v1/webhooks/demo_service",
             content=ev_raw,
             headers=_std_wh_headers(wh_secret, "msg-ev-1", ev_raw),
         )

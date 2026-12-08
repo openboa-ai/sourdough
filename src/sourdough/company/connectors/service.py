@@ -4,13 +4,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from typing import Any
 
-import httpx
 from pydantic import BaseModel
 
-from sourdough.company.audit import AuditService
 from sourdough.company.connectors.auth import SecretStoreAuthContext
 from sourdough.company.connectors.catalog import (
     build_all_connector_descriptors,
@@ -21,12 +18,7 @@ from sourdough.company.connectors.catalog import (
     format_connector_list_payload,
     resolve_connector_action_spec,
 )
-from sourdough.company.connectors.http_client import (
-    ConnectorCallPolicyConfig,
-    DnsResolver,
-    PinnedSsrfHttpClient,
-    parse_call_policy,
-)
+from sourdough.company.connectors.http_client import PinnedSsrfHttpClient
 from sourdough.company.connectors.ingress import (
     ConnectorHttpTarget,
     ConnectorWebhookTarget,
@@ -45,16 +37,23 @@ from sourdough.company.connectors.outbox import (
     invoke_via_outbox,
     reconcile_outbox_record,
 )
+from sourdough.company.connectors.startup_reconcile import (
+    StartupOutboxReconcileReport,
+    StartupReconcileDeps,
+    reconcile_pending_outbox_on_startup,
+)
 from sourdough.company.connectors.stream_runner import (
     ConnectorStreamManager,
     StreamManagerDeps,
     StreamTarget,
 )
 from sourdough.company.connectors.sync_ops import (
+    ConnectorServiceHooks,
     ConnectorSyncContext,
     DriftAuditDeps,
     RegisterConnectorInput,
     SyncResult,
+    call_policy_from_record,
     persist_patched_connector,
     persist_registered_connector,
     record_schema_drift_event,
@@ -64,7 +63,6 @@ from sourdough.company.connectors.view_cache import BoundedViewCache
 from sourdough.foundation.contracts.connector import (
     ConnectorActionSpec,
     ConnectorAdapter,
-    ConnectorPresetManifest,
     HealthStatus,
     NormalizedInboundEvent,
     OAuthConfig,
@@ -77,7 +75,6 @@ from sourdough.foundation.contracts.events import EventTransport
 from sourdough.foundation.contracts.proxy import (
     ActionCallRequest,
     ActionDescriptor,
-    PauseGuard,
     WebhookDispatchResult,
 )
 from sourdough.foundation.contracts.secrets import SecretStore
@@ -85,24 +82,6 @@ from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import ConnectorRecord
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
 from sourdough.foundation.errors import NotFoundError
-
-
-@dataclass(frozen=True, slots=True)
-class ConnectorServiceHooks:
-    """Optional hooks for testing, audit, pause, DNS resolution, presets & HTTP transport."""
-
-    audit: AuditService | None = None
-    clock: Clock | None = None
-    ids: IdGenerator | None = None
-    dns_resolver: DnsResolver | None = None
-    http_transport: httpx.AsyncBaseTransport | None = None
-    pause_guard: PauseGuard | None = None
-    presets: Sequence[ConnectorPresetManifest] = ()
-
-
-def _call_policy_from_record(rec: ConnectorRecord) -> ConnectorCallPolicyConfig:
-    raw = json.loads(rec.call_policy_json) if rec.call_policy_json else {}
-    return parse_call_policy(raw)
 
 
 class ConnectorService:
@@ -187,7 +166,7 @@ class ConnectorService:
 
     def _build_http(self, rec: ConnectorRecord) -> PinnedSsrfHttpClient:
         return PinnedSsrfHttpClient(
-            _call_policy_from_record(rec).to_ssrf_policy(),
+            call_policy_from_record(rec).to_ssrf_policy(),
             resolver=self._resolver,
             transport=self._http_transport,
         )
@@ -243,14 +222,19 @@ class ConnectorService:
             rec, ev, deps=deps, fallback_ns=self._clock.now_ns(), dedupe_prefix="stream"
         )
 
+    def _refresh_caches(self, name: str, *, forget_stream: bool = False) -> None:
+        self._cached_actions.pop(name, None)
+        self._view_cache.invalidate(name)
+        if forget_stream:
+            self._stream_manager.forget_connector(name)
+        self._stream_manager.reconcile()
+
     def register_connector(self, req: RegisterConnectorInput) -> ConnectorRecord:
         adapter = self._adapter_for(req.adapter_type)
         rec = persist_registered_connector(
             self._state, req, adapter=adapter, ids=self._ids, now_ns=self._clock.now_ns()
         )
-        self._cached_actions.pop(req.name, None)
-        self._view_cache.invalidate(req.name)
-        self._stream_manager.reconcile()
+        self._refresh_caches(req.name)
         return rec
 
     def patch_connector(
@@ -264,9 +248,7 @@ class ConnectorService:
             now_ns=self._clock.now_ns(),
             audit_actor=(self._audit, actor_id),
         )
-        self._cached_actions.pop(name, None)
-        self._view_cache.invalidate(name)
-        self._stream_manager.reconcile()
+        self._refresh_caches(name)
         return updated
 
     def list_catalog(self) -> list[dict[str, Any]]:
@@ -302,10 +284,7 @@ class ConnectorService:
             removed = uow.connectors.delete_connector(name)
             uow.commit()
         if removed:
-            self._cached_actions.pop(name, None)
-            self._view_cache.invalidate(name)
-            self._stream_manager.forget_connector(name)
-            self._stream_manager.reconcile()
+            self._refresh_caches(name, forget_stream=True)
         return removed
 
     def _resolve_target(self, name: str) -> tuple[ConnectorRecord, ConnectorAdapter, BaseModel]:
@@ -392,13 +371,13 @@ class ConnectorService:
 
     def _outbox_target(self, target: ConnectorHttpTarget, act_name: str) -> OutboxCallTarget:
         return OutboxCallTarget(
-            rec=target.rec,
-            adapter=target.adapter,
-            cfg=target.cfg,
-            http=target.http,
-            auth=target.auth,
-            act_name=act_name,
-            in_flight_ids=self._inflight_outbox_ids,
+            target.rec,
+            target.adapter,
+            target.cfg,
+            target.http,
+            target.auth,
+            act_name,
+            self._inflight_outbox_ids,
         )
 
     async def _prepare_target(self, name: str) -> ConnectorHttpTarget:
@@ -417,7 +396,7 @@ class ConnectorService:
             connector_name=conn_name,
             action_name=act_name,
             requires_explicit_read_only=adapter.capabilities.requires_explicit_read_only_policy,
-            call_policy=_call_policy_from_record(rec),
+            call_policy=call_policy_from_record(rec),
         )
         if request.dry_run:
             return {
@@ -490,6 +469,15 @@ class ConnectorService:
         return await fetch_connector_view(
             target, view_id=view_id, params=params, refresh=refresh, view_cache=self._view_cache
         )
+
+    async def reconcile_pending_on_startup(self) -> StartupOutboxReconcileReport:
+        async def _prep(conn_name: str) -> OutboxCallTarget:
+            return self._outbox_target(await self._prepare_target(conn_name), "reconcile")
+
+        deps = StartupReconcileDeps(
+            self._state, self._transport, self._clock, self._ids, _prep, self._audit
+        )
+        return await reconcile_pending_outbox_on_startup(deps)
 
 
 __all__ = [

@@ -78,7 +78,8 @@ def build_rollover_handoff_md(
         f"reached peak context `{peak_context_tokens:,}` tokens "
         f"(rollover threshold `{threshold_tokens:,}`).\n"
         f"- Prior shift summary: {trimmed}\n"
-        f"- Review `/repo/{clean_dir}/MEMORY.md` and `/repo/{clean_dir}/memory/YYYY-MM-DD.md` "
+        f"- Review `/repo/{clean_dir}/MEMORY.md` and "
+        f"`/repo/{clean_dir}/memory/daily/YYYY-MM-DD.md` "
         "for detailed durable notes before continuing."
     )
 

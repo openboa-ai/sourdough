@@ -3,6 +3,11 @@
 from sourdough.runtime.proxy.admin_security import AdminSecurityConfig, parse_cors_origins
 from sourdough.runtime.proxy.git import GitPushTracker
 from sourdough.runtime.proxy.llm import LlmProxyService, ProviderEndpoint
+from sourdough.runtime.proxy.llm_auth import (
+    LlmCredentialManager,
+    OpenAICodexOAuthRefresher,
+    StandardOAuth2LlmRefresher,
+)
 from sourdough.runtime.proxy.server import (
     AdminIngressDeps,
     DualListenerServer,
@@ -17,10 +22,13 @@ __all__ = [
     "AdminSecurityConfig",
     "DualListenerServer",
     "GitPushTracker",
+    "LlmCredentialManager",
     "LlmProxyService",
+    "OpenAICodexOAuthRefresher",
     "ProviderEndpoint",
     "SandboxProxyDeps",
     "ShiftTokenRegistry",
+    "StandardOAuth2LlmRefresher",
     "create_admin_ingress_app",
     "create_sandbox_proxy_app",
     "parse_cors_origins",

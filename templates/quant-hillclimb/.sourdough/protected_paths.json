@@ -1,7 +1,0 @@
-{
-  "board_only_merge": [
-    "CHARTER.md",
-    ".sourdough/**",
-    "company/live/**"
-  ]
-}
