@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "description": "Role-free Day-0 Founding Pair (Executive + Finance/Accounting Separation of Duties, ADR-21, ADR-41).",
+  "description": "Role-free Day-0 Founding Pair (Executive + Finance/Accounting Separation of Duties).",
   "ledger_accounts": [
     {"code": "asset:cash:operating", "name": "Operating Cash", "account_type": "asset", "currency": "USD", "minor_exponent": 6},
     {"code": "liability:accounts_payable", "name": "Accounts Payable", "account_type": "liability", "currency": "USD", "minor_exponent": 6},
@@ -13,7 +13,7 @@
   "policies": [
     {
       "name": "founding-ceo-policy",
-      "description": "Executive least-privilege default grant (connector.list + sandbox/test connector delegation; live connectors strictly Board-gated, ADR-21, REQ-CW2-02).",
+      "description": "Executive least-privilege default grant (connector.list + sandbox/test connector delegation; live connectors strictly Board-gated).",
       "statements": [
         {"effect": "allow", "action_pattern": "work.*"},
         {"effect": "allow", "action_pattern": "timer.*"},
@@ -34,7 +34,7 @@
     },
     {
       "name": "founding-ceo-boundary",
-      "description": "Executive authority ceiling (strictly excludes ledger.post mutations; permits hiring specialists with connector.* boundaries and Board-granted connector actions, ADR-21, REQ-CONN-05).",
+      "description": "Executive authority ceiling (strictly excludes ledger.post mutations; permits hiring specialists with connector.* boundaries and Board-granted connector actions).",
       "statements": [
         {"effect": "allow", "action_pattern": "work.*"},
         {"effect": "allow", "action_pattern": "timer.*"},
@@ -54,7 +54,7 @@
     },
     {
       "name": "founding-finance-boundary",
-      "description": "Finance/Accounting SoD ceiling (zero agent/policy mutations, zero mutating external ops, ADR-21).",
+      "description": "Finance/Accounting SoD ceiling (zero agent/policy mutations, zero mutating external ops).",
       "statements": [
         {"effect": "allow", "action_pattern": "ledger.*"},
         {"effect": "allow", "action_pattern": "usage.report"},
@@ -71,7 +71,7 @@
     },
     {
       "name": "specialist-contributor-policy",
-      "description": "Reusable least-privilege default grant for specialist individual contributors (self-scoped timers/subscriptions/usage, zero hiring/policy/ledger mutations, ADR-40, REQ-CW2-02).",
+      "description": "Reusable least-privilege default grant for specialist individual contributors (self-scoped timers/subscriptions/usage, zero hiring/policy/ledger mutations).",
       "statements": [
         {"effect": "allow", "action_pattern": "work.*"},
         {"effect": "allow", "action_pattern": "timer.list"},
@@ -90,7 +90,7 @@
     },
     {
       "name": "specialist-contributor-boundary",
-      "description": "Reusable authority ceiling for specialist contributors permitting scoped connector actions and self-managed routines/usage (REQ-CONN-05, REQ-CW2-02).",
+      "description": "Reusable authority ceiling for specialist contributors permitting scoped connector actions and self-managed routines/usage.",
       "statements": [
         {"effect": "allow", "action_pattern": "work.*"},
         {"effect": "allow", "action_pattern": "timer.list"},
@@ -109,7 +109,7 @@
     },
     {
       "name": "independent-reviewer-policy",
-      "description": "Reusable least-privilege default grant for independent reviewers and QA auditors (read telemetry, sandbox/test connector.view, self-scoped routines, ADR-40, REQ-CW2-02).",
+      "description": "Reusable least-privilege default grant for independent reviewers and QA auditors (read telemetry, sandbox/test connector.view, self-scoped routines).",
       "statements": [
         {"effect": "allow", "action_pattern": "work.*"},
         {"effect": "allow", "action_pattern": "timer.list"},
@@ -129,7 +129,7 @@
     },
     {
       "name": "independent-reviewer-boundary",
-      "description": "Reusable authority ceiling for independent reviewers permitting scoped connector inspection and self-managed routines (REQ-CONN-05, REQ-CW2-02).",
+      "description": "Reusable authority ceiling for independent reviewers permitting scoped connector inspection and self-managed routines.",
       "statements": [
         {"effect": "allow", "action_pattern": "work.*"},
         {"effect": "allow", "action_pattern": "timer.list"},

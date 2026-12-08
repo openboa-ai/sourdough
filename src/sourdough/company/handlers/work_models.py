@@ -1,4 +1,4 @@
-"""Single-source Pydantic v2 input models for the 6 work.* Core actions (REQ-REF-06)."""
+"""Single-source Pydantic v2 input models for the 6 work.* Core actions."""
 
 from __future__ import annotations
 
@@ -6,8 +6,8 @@ from typing import Any, Literal
 
 from pydantic import Field, StrictBool, StrictInt
 
-from sourdough.company.collab import OutcomeAttribution, OutcomeVerdict
 from sourdough.company.handlers.common import ActionArgsModel, NonEmptyStr
+from sourdough.company.work import OutcomeAttribution, OutcomeVerdict
 from sourdough.foundation.contracts.state_models import (
     WorkHealth,
     WorkKind,

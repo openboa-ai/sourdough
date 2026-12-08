@@ -1,0 +1,439 @@
+"""Cohesive connector registration, patching, sync & pin-approval helpers."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+from pydantic import BaseModel
+
+from sourdough.company.connectors.catalog import (
+    build_patched_connector_record,
+    reconcile_cached_actions_on_config_change,
+    serialize_action_specs,
+    validate_adapter_config,
+)
+from sourdough.company.connectors.http_client import (
+    ConnectorCallPolicyConfig,
+    DnsResolver,
+    parse_call_policy,
+)
+from sourdough.company.governance import AuditEventInput, AuditService, PolicyService
+from sourdough.foundation.contracts.connector import (
+    AuthContext,
+    ConnectorActionSpec,
+    ConnectorAdapter,
+    ConnectorPresetManifest,
+    HttpClient,
+    PinnableConnectorAdapter,
+)
+from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
+from sourdough.foundation.contracts.proxy import PauseGuard
+from sourdough.foundation.contracts.state import StateStore
+from sourdough.foundation.contracts.state_models import (
+    ConnectorAuthKind,
+    ConnectorEnv,
+    ConnectorInboundMode,
+    ConnectorRecord,
+)
+from sourdough.foundation.contracts.types import CONNECTOR_NAME_RE, Clock, IdGenerator
+from sourdough.foundation.errors import NotFoundError, SchemaDriftError, ValidationFailedError
+
+
+@dataclass(frozen=True, slots=True)
+class RegisterConnectorInput:
+    """Configuration for registering or updating a named external connector."""
+
+    name: str
+    adapter_type: str
+    environment: ConnectorEnv
+    config: Mapping[str, Any]
+    auth_kind: ConnectorAuthKind = "none"
+    inbound_mode: ConnectorInboundMode = "none"
+    secret_ref: str | None = None
+    webhook_secret_ref: str | None = None
+    call_policy: Mapping[str, Any] | None = None
+    preset_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SyncResult:
+    """Normalized sync outcome supporting preview, approve-and-pin, and strict verify modes."""
+
+    actions: list[ConnectorActionSpec]
+    pending_pins: list[dict[str, Any]]
+    approved: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectorSyncContext:
+    """Bundled target & collaborator inputs for connector sync and schema-drift recording."""
+
+    rec: ConnectorRecord
+    adapter: ConnectorAdapter
+    cfg: BaseModel
+    http: HttpClient
+    auth: AuthContext | None
+    state: StateStore
+    now_ns: int
+    actor_id: str
+    audit: AuditService | None
+    on_schema_drift: Callable[[ConnectorRecord, str, str], Awaitable[None]]
+
+
+@dataclass(frozen=True, slots=True)
+class DriftAuditDeps:
+    """Collaborators for persisting audit_log denial & emitting schema_drift events."""
+
+    now_ns: int
+    ids: IdGenerator
+    transport: EventTransport
+    audit: AuditService | None
+
+
+def validate_connector_name(name: str) -> str:
+    """Validate connector slug strictly against CONNECTOR_NAME_RE (^[a-z][a-z0-9_-]{0,63}$)."""
+    if not isinstance(name, str) or not CONNECTOR_NAME_RE.fullmatch(name):
+        raise ValidationFailedError(
+            f"Invalid connector name '{name}'.",
+            hint="Use lowercase letters, digits, '_' or '-', starting with a letter (1-64 chars).",
+        )
+    return name
+
+
+def persist_registered_connector(
+    state: StateStore,
+    req: RegisterConnectorInput,
+    *,
+    adapter: ConnectorAdapter,
+    ids: IdGenerator,
+    now_ns: int,
+) -> ConnectorRecord:
+    """Validate and upsert a connector record inside a single write UoW."""
+    clean_name = validate_connector_name(req.name)
+    cfg_json = validate_adapter_config(adapter, req.config)
+    pol_json = parse_call_policy(req.call_policy).model_dump_json()
+    with state.begin_write() as uow:
+        existing = uow.connectors.get_connector(clean_name)
+        preset_id = (
+            req.preset_id
+            if req.preset_id is not None
+            else (existing.preset_id if existing else None)
+        )
+        next_cached = reconcile_cached_actions_on_config_change(
+            existing.cached_actions_json if existing else "[]",
+            adapter,
+            json.loads(cfg_json),
+        )
+        rec = ConnectorRecord(
+            connector_id=existing.connector_id if existing else ids.new_id("conn"),
+            name=clean_name,
+            adapter_type=req.adapter_type,
+            environment=req.environment,
+            config_json=cfg_json,
+            auth_kind=req.auth_kind,
+            inbound_mode=req.inbound_mode,
+            call_policy_json=pol_json,
+            status="active",
+            created_at_ns=existing.created_at_ns if existing else now_ns,
+            updated_at_ns=now_ns,
+            secret_ref=req.secret_ref,
+            webhook_secret_ref=req.webhook_secret_ref,
+            cached_actions_json=next_cached,
+            preset_id=preset_id,
+        )
+        uow.connectors.upsert_connector(rec)
+        uow.commit()
+    return rec
+
+
+def persist_patched_connector(
+    state: StateStore,
+    name: str,
+    payload: Mapping[str, Any],
+    *,
+    adapter_lookup: Callable[[str], ConnectorAdapter],
+    now_ns: int,
+    audit_actor: tuple[AuditService | None, str | None],
+) -> ConnectorRecord:
+    """Atomically validate, patch, and audit a connector record inside one UoW."""
+    audit, actor_id = audit_actor
+    with state.begin_write() as uow:
+        existing = uow.connectors.get_connector(name)
+        if existing is None:
+            raise NotFoundError(f"Connector '{name}' not found.")
+        adapter = adapter_lookup(existing.adapter_type)
+        updated = build_patched_connector_record(existing, payload, adapter=adapter, now_ns=now_ns)
+        uow.connectors.upsert_connector(updated)
+        if audit is not None and actor_id is not None:
+            audit.record_in_uow(
+                uow,
+                AuditEventInput(
+                    actor_id=actor_id,
+                    action="connector.patch",
+                    resource=f"connector:{name}",
+                    outcome="allowed",
+                    reason_code="connector_updated",
+                    metadata={"fields": sorted(str(k) for k in payload)},
+                ),
+                now_ns=now_ns,
+            )
+        uow.commit()
+    return updated
+
+
+async def record_schema_drift_event(
+    rec: ConnectorRecord, *, actor_id: str, detail: str, deps: DriftAuditDeps
+) -> None:
+    """Write audit_log denial and publish schema_drift notification event."""
+    if deps.audit is not None:
+        deps.audit.record(
+            AuditEventInput(
+                actor_id=actor_id,
+                action=f"connector.{rec.name}.sync",
+                resource=f"connector:{rec.name}",
+                outcome="denied",
+                reason_code="schema_drift",
+                metadata={"detail": detail},
+            )
+        )
+    digest = hashlib.sha256(detail.encode()).hexdigest()[:16]
+    await deps.transport.publish(
+        EventEnvelope(
+            event_id=deps.ids.new_id("ev"),
+            topic=f"connector.{rec.name}.schema_drift",
+            source=f"connector.{rec.name}",
+            actor_id="system",
+            resource_ref=f"connector:{rec.name}",
+            dedupe_key=f"schema-drift:{rec.name}:{digest}",
+            occurred_at_ns=deps.now_ns,
+            payload={"connector": rec.name, "detail": detail},
+        )
+    )
+
+
+def _validate_expected_pins(expected_pins: Mapping[str, str] | None) -> dict[str, str]:
+    if expected_pins is None:
+        raise ValidationFailedError(
+            "Approving connector pins requires 'expected_pins' from a prior preview.",
+            hint="Run sync with preview=true first, then pass expected_pins={tool: sha256}.",
+        )
+    normalized: dict[str, str] = {}
+    for k, v in expected_pins.items():
+        if not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip():
+            raise ValidationFailedError("'expected_pins' must map non-empty tool names to hashes.")
+        normalized[k] = v
+    return normalized
+
+
+def _describe_pin_mismatch(expected: Mapping[str, str], live: Mapping[str, str]) -> str:
+    added = sorted(set(live) - set(expected))
+    removed = sorted(set(expected) - set(live))
+    changed = sorted(k for k in set(live) & set(expected) if live[k] != expected[k])
+    parts: list[str] = []
+    if added:
+        parts.append(f"added={added}")
+    if removed:
+        parts.append(f"removed={removed}")
+    if changed:
+        parts.append(f"changed={changed}")
+    return f"Pin approval TOCTOU drift detected ({', '.join(parts)})."
+
+
+async def run_connector_sync(
+    ctx: ConnectorSyncContext,
+    *,
+    preview: bool = False,
+    approve: bool = False,
+    expected_pins: Mapping[str, str] | None = None,
+) -> SyncResult:
+    """Execute connector action discovery, 2-step TOCTOU-safe pin approval, or strict verify."""
+    if (preview or approve) and isinstance(ctx.adapter, PinnableConnectorAdapter):
+        pairs: list[tuple[ConnectorActionSpec, str]] = list(
+            await ctx.adapter.preview_tools(ctx.cfg, http=ctx.http, auth=ctx.auth)
+        )
+        pending = [
+            {
+                "name": spec.name,
+                "summary": spec.summary,
+                "sha256": digest,
+                "input_schema": dict(spec.input_schema),
+            }
+            for spec, digest in pairs
+        ]
+        specs = [spec for spec, _ in pairs]
+        if preview and not approve:
+            return SyncResult(actions=[], pending_pins=pending, approved=False)
+        expected = _validate_expected_pins(expected_pins)
+        live_pins = {spec.name: digest for spec, digest in pairs}
+        if expected != live_pins:
+            detail = _describe_pin_mismatch(expected, live_pins)
+            await ctx.on_schema_drift(ctx.rec, ctx.actor_id, detail)
+            raise SchemaDriftError(detail)
+        _persist_sync_state(
+            ctx,
+            cached_actions_json=serialize_action_specs(specs),
+            approved_pins=live_pins,
+        )
+        return SyncResult(actions=specs, pending_pins=pending, approved=True)
+
+    try:
+        specs = list(await ctx.adapter.list_actions(ctx.cfg, http=ctx.http, auth=ctx.auth))
+    except SchemaDriftError as exc:
+        await ctx.on_schema_drift(ctx.rec, ctx.actor_id, exc.message)
+        raise
+    _persist_sync_state(
+        ctx,
+        cached_actions_json=serialize_action_specs(specs),
+        approved_pins=None,
+    )
+    return SyncResult(actions=specs, pending_pins=[], approved=False)
+
+
+def _persist_sync_state(
+    ctx: ConnectorSyncContext,
+    *,
+    cached_actions_json: str,
+    approved_pins: Mapping[str, str] | None,
+) -> None:
+    """Atomically re-read fresh connector state inside write UoW so PATCH/DELETE is never lost."""
+    with ctx.state.begin_write() as uow:
+        fresh = uow.connectors.get_connector(ctx.rec.name)
+        if fresh is None:
+            raise NotFoundError(f"Connector '{ctx.rec.name}' was deleted during sync.")
+        next_cfg_json = fresh.config_json
+        if approved_pins is not None and isinstance(ctx.adapter, PinnableConnectorAdapter):
+            merged_cfg = ctx.adapter.apply_approved_pins(
+                json.loads(fresh.config_json or "{}"), approved_pins
+            )
+            next_cfg_json = ctx.adapter.config_schema().model_validate(merged_cfg).model_dump_json()
+        updated = ConnectorRecord(
+            connector_id=fresh.connector_id,
+            name=fresh.name,
+            adapter_type=fresh.adapter_type,
+            environment=fresh.environment,
+            config_json=next_cfg_json,
+            auth_kind=fresh.auth_kind,
+            inbound_mode=fresh.inbound_mode,
+            call_policy_json=fresh.call_policy_json,
+            status=fresh.status,
+            created_at_ns=fresh.created_at_ns,
+            updated_at_ns=ctx.now_ns,
+            secret_ref=fresh.secret_ref,
+            webhook_secret_ref=fresh.webhook_secret_ref,
+            cached_actions_json=cached_actions_json,
+            preset_id=fresh.preset_id,
+        )
+        uow.connectors.upsert_connector(updated)
+        if ctx.audit is not None and approved_pins is not None:
+            ctx.audit.record_in_uow(
+                uow,
+                AuditEventInput(
+                    actor_id=ctx.actor_id,
+                    action="connector.sync_approve",
+                    resource=f"connector:{fresh.name}",
+                    outcome="allowed",
+                    reason_code="connector_pins_approved",
+                    metadata={"pinned_count": len(approved_pins)},
+                ),
+                now_ns=ctx.now_ns,
+            )
+        uow.commit()
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectorServiceHooks:
+    """Optional hooks for testing, audit, pause, DNS resolution, presets & HTTP transport."""
+
+    audit: AuditService | None = None
+    clock: Clock | None = None
+    ids: IdGenerator | None = None
+    dns_resolver: DnsResolver | None = None
+    http_transport: httpx.AsyncBaseTransport | None = None
+    pause_guard: PauseGuard | None = None
+    policies: PolicyService | None = None
+    presets: Sequence[ConnectorPresetManifest] = ()
+
+
+def call_policy_from_record(rec: ConnectorRecord) -> ConnectorCallPolicyConfig:
+    """Parse ConnectorCallPolicyConfig from ConnectorRecord.call_policy_json."""
+    raw = json.loads(rec.call_policy_json) if rec.call_policy_json else {}
+    return parse_call_policy(raw)
+
+
+def parse_register_connector_payload(
+    payload: Mapping[str, Any], *, supports_pinning: Callable[[str], bool]
+) -> tuple[RegisterConnectorInput, bool]:
+    """Validate Board connector registration JSON into (RegisterConnectorInput, auto_sync)."""
+    name = str(payload.get("name") or "").strip()
+    adapter_type = str(payload.get("adapter_type") or "").strip()
+    if not name or not adapter_type:
+        raise ValidationFailedError("Connector registration requires 'name' and 'adapter_type'.")
+    env_raw = str(payload.get("environment") or "sandbox").strip()
+    if env_raw not in {"sandbox", "test", "live"}:
+        raise ValidationFailedError(f"Invalid connector environment '{env_raw}'.")
+    auth_raw = str(payload.get("auth_kind") or "none").strip()
+    if auth_raw not in {"none", "bearer", "oauth2"}:
+        raise ValidationFailedError(
+            f"Invalid connector auth_kind '{auth_raw}'.",
+            hint="Use 'none', 'bearer', or 'oauth2' (store HMAC keys in a 'bearer' JSON secret).",
+        )
+    in_raw = str(payload.get("inbound_mode") or "none").strip()
+    if in_raw not in {"none", "webhook", "transport", "stream"}:
+        raise ValidationFailedError(
+            f"Invalid connector inbound_mode '{in_raw}'.",
+            hint="Use 'none', 'webhook', 'transport', or 'stream'.",
+        )
+    raw_cfg = payload.get("config")
+    raw_pol = payload.get("call_policy")
+    if raw_cfg is not None and not isinstance(raw_cfg, Mapping):
+        raise ValidationFailedError("Field 'config' must be a JSON object.")
+    if raw_pol is not None and not isinstance(raw_pol, Mapping):
+        raise ValidationFailedError("Field 'call_policy' must be a JSON object.")
+    raw_preset = payload.get("preset_id")
+    if raw_preset is not None and not isinstance(raw_preset, str):
+        raise ValidationFailedError("Field 'preset_id' must be a string or null.")
+    if "auto_sync" in payload:
+        auto_sync = payload["auto_sync"]
+        if not isinstance(auto_sync, bool):
+            raise ValidationFailedError("Field 'auto_sync' must be a boolean.")
+    else:
+        auto_sync = not supports_pinning(adapter_type)
+    env: ConnectorEnv = env_raw  # type: ignore[assignment]
+    auth_kind: ConnectorAuthKind = auth_raw  # type: ignore[assignment]
+    inbound_mode: ConnectorInboundMode = in_raw  # type: ignore[assignment]
+    req = RegisterConnectorInput(
+        name=name,
+        adapter_type=adapter_type,
+        environment=env,
+        config=dict(raw_cfg) if raw_cfg is not None else {},
+        auth_kind=auth_kind,
+        inbound_mode=inbound_mode,
+        secret_ref=str(payload["secret_ref"]) if payload.get("secret_ref") else None,
+        webhook_secret_ref=(
+            str(payload["webhook_secret_ref"]) if payload.get("webhook_secret_ref") else None
+        ),
+        call_policy=dict(raw_pol) if raw_pol is not None else {},
+        preset_id=raw_preset.strip() or None if isinstance(raw_preset, str) else None,
+    )
+    return req, auto_sync
+
+
+__all__ = [
+    "ConnectorServiceHooks",
+    "ConnectorSyncContext",
+    "DriftAuditDeps",
+    "RegisterConnectorInput",
+    "SyncResult",
+    "call_policy_from_record",
+    "parse_register_connector_payload",
+    "persist_patched_connector",
+    "persist_registered_connector",
+    "record_schema_drift_event",
+    "run_connector_sync",
+    "validate_connector_name",
+]

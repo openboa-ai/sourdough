@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 from pydantic import Field, StrictBool, StrictInt, model_validator
 
-from sourdough.company.access import BindPolicyInput, PolicyService
+from sourdough.company.governance import BindPolicyInput, PolicyService
 from sourdough.company.handlers.common import (
     ActionArgsModel,
     ActionSpec,

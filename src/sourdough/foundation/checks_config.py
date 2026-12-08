@@ -1,4 +1,4 @@
-"""Pure `.sourdough/checks.json` parser shared by Plane 1 verification gates (REQ-CW3-02)."""
+"""Pure `.sourdough/checks.json` parser shared by Plane 1 verification gates."""
 
 from __future__ import annotations
 

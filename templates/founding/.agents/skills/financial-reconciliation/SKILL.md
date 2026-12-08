@@ -4,10 +4,8 @@ description: Authoritative 4-source double-entry accounting reconciliation using
 status: active
 version: "1.0.0"
 source_refs:
-  - ADR-15
-  - ADR-21
-  - ADR-28
-  - ADR-47
+  - docs/capabilities/economics-and-budgets.md
+  - docs/extend/connectors.md
 negative_triggers:
   - Do not rely on informal comments or prose summaries as proof of settlement; use authoritative system/connector sources only.
   - Do not void `pending` holds whose linked `connector_outbox` row is in `outcome_unknown`.

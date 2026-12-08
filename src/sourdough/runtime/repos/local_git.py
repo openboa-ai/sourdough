@@ -40,7 +40,7 @@ from sourdough.runtime.repos.protected_paths import (
 
 
 class LocalGitRepoStore:
-    """Zero-friction Plane 1 bare Git repository store (ADR-22; zero host mounts in Plane 2)."""
+    """Zero-friction Plane 1 bare Git repository store (zero host mounts in Plane 2)."""
 
     backend_name = "local"
 

@@ -188,7 +188,7 @@ def mark_inbox_cancelled(conn: Connection, item_id: str, *, now_ns: int) -> Inbo
 
 
 def inbox_batch_bucket(topic: str, event_payload_json: str) -> tuple[str, str | None]:
-    """Classify an inbox item into an isolated session bucket via Tier 0 codec (REQ-REF-13)."""
+    """Classify an inbox item into an isolated session bucket via Tier 0 codec."""
     if topic == "memory.consolidation_due":
         return ("consolidation", None)
     wid = extract_inbox_work_id(event_payload_json)

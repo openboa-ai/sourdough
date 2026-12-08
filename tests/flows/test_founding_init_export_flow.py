@@ -12,8 +12,8 @@ from starlette.testclient import TestClient
 from tests.fakes.sandbox import FakeSandboxRuntime
 
 from sourdough.cli import main as cli_main
-from sourdough.company.access import BindPolicyInput
-from sourdough.company.admin.export import build_portable_export
+from sourdough.company.admin.bootstrap import build_portable_export
+from sourdough.company.governance import BindPolicyInput
 from sourdough.foundation.contracts.state_models import PolicyStatementRecord
 from sourdough.foundation.errors import NotFoundError
 from sourdough.runtime.events import SqlEventTransport

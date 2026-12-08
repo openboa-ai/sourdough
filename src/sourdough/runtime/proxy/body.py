@@ -86,7 +86,7 @@ def _to_json_value(value: Any) -> Any:
 
 
 def dataclass_to_json_response(payload: Any, *, status_code: int = 200) -> JSONResponse:
-    """Serialize a frozen admin DTO (or mapping) cleanly into a JSONResponse (REQ-REF-13)."""
+    """Serialize a frozen admin DTO (or mapping) cleanly into a JSONResponse."""
     return JSONResponse(_to_json_value(payload), status_code=status_code)
 
 

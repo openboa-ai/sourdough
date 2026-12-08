@@ -18,7 +18,7 @@ def create_repo_store(
     data_dir: pathlib.Path,
     secret_store: SecretStore,
 ) -> RepoStore:
-    """Instantiate the configured single-repo RepoStore fail-closed (ADR-22)."""
+    """Instantiate the configured single-repo RepoStore fail-closed."""
     bare_path = data_dir / "repo.git"
     if config.backend == "local":
         return LocalGitRepoStore(bare_path, default_branch=config.default_branch)

@@ -51,7 +51,7 @@ from sourdough.company.connectors.stream_runner import (
     StreamManagerDeps,
     StreamTarget,
 )
-from sourdough.company.connectors.sync_ops import (
+from sourdough.company.connectors.sync import (
     ConnectorServiceHooks,
     ConnectorSyncContext,
     DriftAuditDeps,

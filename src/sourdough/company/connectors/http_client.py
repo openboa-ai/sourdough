@@ -1,4 +1,4 @@
-"""Atomic resolve-and-pin SSRF-enforcing HttpClient for ConnectorService (REQ-CEXT-03)."""
+"""Atomic resolve-and-pin SSRF-enforcing HttpClient for ConnectorService."""
 
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ class ActionPolicyOverride(BaseModel):
 
 
 class ConnectorCallPolicyConfig(BaseModel):
-    """Strict validated schema for connector call_policy JSON (REQ-REF-07, REQ-CONN-03)."""
+    """Strict validated schema for connector call_policy JSON."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -139,9 +139,7 @@ def validate_and_pin_target(
     if scheme not in {"http", "https"}:
         raise ValidationFailedError(f"Unsupported URL scheme '{scheme}'.")
     if scheme == "http" and not policy.allow_http:
-        raise PolicyDeniedError(
-            f"Plaintext http:// blocked by SSRF policy for '{url}' (REQ-CEXT-03)."
-        )
+        raise PolicyDeniedError(f"Plaintext http:// blocked by SSRF policy for '{url}'.")
     host = (parsed.hostname or "").lower()
     if not host:
         raise ValidationFailedError("Connector URL missing hostname.")
@@ -162,7 +160,7 @@ def validate_and_pin_target(
         for ip in resolved_ips:
             if is_blocked_ip(ip):
                 raise PolicyDeniedError(
-                    f"SSRF blocked resolved non-public IP '{ip}' for host '{host}' (REQ-CEXT-03)."
+                    f"SSRF blocked resolved non-public IP '{ip}' for host '{host}'."
                 )
     return scheme, host, port, resolved_ips[0]
 
@@ -362,7 +360,7 @@ class PinnedSsrfHttpClient:
                 resp_headers = dict(resp.headers)
                 if 300 <= status_code < 400 and not self._policy.allow_redirects:
                     raise PolicyDeniedError(
-                        f"HTTP redirect ({status_code}) blocked by SSRF policy (REQ-CEXT-03)."
+                        f"HTTP redirect ({status_code}) blocked by SSRF policy."
                     )
                 if status_code in _REDIRECT_STATUSES and self._policy.allow_redirects:
                     return status_code, resp_headers, b""

@@ -1,4 +1,4 @@
-"""Plane 1 ephemeral ro-sandbox branch verifier for unforgeable merge gates (REQ-CW3-02)."""
+"""Plane 1 ephemeral ro-sandbox branch verifier for unforgeable merge gates."""
 
 from __future__ import annotations
 

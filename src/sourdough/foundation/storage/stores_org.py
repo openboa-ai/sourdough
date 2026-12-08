@@ -392,7 +392,7 @@ class SqlPolicyStore:
 
 
 class SqlAuditStore:
-    """Strictly append-only security audit store (ZERO update or delete methods, REQ-OBS-05)."""
+    """Strictly append-only security audit store (ZERO update or delete methods)."""
 
     def __init__(self, conn: Connection) -> None:
         self._conn = conn
@@ -436,7 +436,7 @@ class SqlAuditStore:
 
 
 class SqlBoardStateStore:
-    """SQLAlchemy Core persistence for durable Board visit acknowledgements (REQ-REF-15)."""
+    """SQLAlchemy Core persistence for durable Board visit acknowledgements."""
 
     def __init__(self, conn: Connection) -> None:
         self._conn = conn

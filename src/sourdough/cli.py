@@ -1,4 +1,4 @@
-"""Thin operator CLI talking strictly over :8080 Admin API (zero direct SQLite, REQ-API-08)."""
+"""Thin operator CLI talking strictly over :8080 Admin API (zero direct SQLite)."""
 
 from __future__ import annotations
 

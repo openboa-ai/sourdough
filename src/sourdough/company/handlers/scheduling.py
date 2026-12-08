@@ -1,4 +1,4 @@
-"""4 workflow-consolidated timer.* and subscription.* Core actions (REQ-REF-06)."""
+"""4 workflow-consolidated timer.* and subscription.* Core actions."""
 
 from __future__ import annotations
 
@@ -110,7 +110,7 @@ def _resolve_target_from_raw(req: ActionCallRequest, raw_agent: Any) -> str:
 
 
 def _timer_set_context(req: ActionCallRequest, *, state: StateStore) -> Mapping[str, Any]:
-    """Compute {target_agent_id, is_self} ABAC context across all timer.set modes (REQ-CW2-02)."""
+    """Compute {target_agent_id, is_self} ABAC context across all timer.set modes."""
     caller = _caller_agent_id(req)
     raw_tid = req.args.get("timer_id")
     existing_owner: str | None = None
@@ -130,7 +130,7 @@ def _timer_set_context(req: ActionCallRequest, *, state: StateStore) -> Mapping[
 
 
 def _sub_set_context(req: ActionCallRequest) -> Mapping[str, Any]:
-    """Compute {target_agent_id, is_self} ABAC context for subscription.set (REQ-CW2-02)."""
+    """Compute {target_agent_id, is_self} ABAC context for subscription.set."""
     caller = _caller_agent_id(req)
     target = _resolve_target_from_raw(req, req.args.get("agent_id"))
     return {"target_agent_id": target, "is_self": bool(caller and target and caller == target)}

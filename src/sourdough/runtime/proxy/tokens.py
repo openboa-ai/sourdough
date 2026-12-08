@@ -1,4 +1,4 @@
-"""In-memory 256-bit ShiftTokenRegistry storing strictly SHA-256 digests (REQ-GW-03)."""
+"""In-memory 256-bit ShiftTokenRegistry storing strictly SHA-256 digests."""
 
 from __future__ import annotations
 

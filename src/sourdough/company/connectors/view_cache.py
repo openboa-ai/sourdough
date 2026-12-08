@@ -1,4 +1,4 @@
-"""Bounded Plane 1 in-memory LRU+TTL Read-Through view cache with stale-while-error (ADR-28)."""
+"""Bounded Plane 1 in-memory LRU+TTL Read-Through view cache with stale-while-error."""
 
 from __future__ import annotations
 

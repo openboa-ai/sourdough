@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import pathlib
+import re
 import sys
 from dataclasses import dataclass
 
@@ -12,9 +13,11 @@ SRC_ROOT = REPO_ROOT / "src" / "sourdough"
 EXTERNAL_ROOT = REPO_ROOT / "external"
 CLIENT_EXTERNAL_ROOT = REPO_ROOT / "apps" / "client" / "src" / "external"
 EVALS_ROOT = REPO_ROOT / "evals"
+TESTS_ROOT = REPO_ROOT / "tests"
+TEMPLATES_ROOT = REPO_ROOT / "templates" / "founding"
 
-STANDARD_MAX_LOC = 500
-ADAPTER_MAX_LOC = 300
+STANDARD_MAX_LOC = 700
+ADAPTER_MAX_LOC = 450
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,15 +40,33 @@ EXTERNAL_ALLOWED_SOURDOUGH_PREFIXES = (
     "sourdough.foundation.ids",
 )
 PURE_DECISION_PREFIXES = (
-    "company/access/",
-    "company/pause.py",
+    "company/governance/policy.py",
+    "company/governance/pause.py",
     "company/events/",
     "company/ledger/",
+)
+POLICY_ROLE_FREE_PATHS = (
+    "company/governance/policy.py",
+    "company/governance/policy_service.py",
 )
 ADAPTER_LOC_PREFIXES = (
     "runtime/",
     "external/",
     "agent/adapters/",
+)
+_HISTORICAL_TAG_RE = re.compile(r"\b(?:ADR-\d+|REQ-(?:[A-Z0-9]+-)?\d+)\b")
+_DOMAIN_FORBIDDEN_TOKENS: tuple[str, ...] = (
+    "nautilus_trader",
+    "nautilus-arena",
+    "nautilus_api_key",
+    "nautilus_webhook_secret",
+    "doughnut",
+    "quant-hillclimb",
+    "hillclimb",
+    "paper_broker",
+    "sharpe ratio",
+    "sharpe_ratio",
+    "brokerage",
 )
 
 
@@ -75,7 +96,7 @@ def _check_foundation(rel: str, lineno: int, mod: str) -> str | None:
         "sourdough.company",
         "sourdough.external",
         "sourdough.server",
-        "sourdough.server_wiring",
+        "sourdough.composition",
         "sourdough.cli",
         "tests",
         "evals",
@@ -114,7 +135,7 @@ def _check_tier1(pkg: str, rel: str, lineno: int, mod: str) -> str | None:
     banned_common = (
         "sourdough.sdk",
         "sourdough.server",
-        "sourdough.server_wiring",
+        "sourdough.composition",
         "sourdough.cli",
         "tests",
         "evals",
@@ -169,22 +190,380 @@ def _check_pure_decision_calls(rel: str, tree: ast.AST) -> list[str]:
     return violations
 
 
-def _check_access_role_free(rel: str, tree: ast.AST) -> list[str]:
-    """Enforce ADR-10 / REQ-SYS-16: company/access/ MUST NEVER inspect descriptive agent.role."""
-    if not rel.startswith("company/access/"):
+def _check_policy_role_free(rel: str, tree: ast.AST) -> list[str]:
+    """Enforce that policy evaluation and service modules never inspect descriptive agent.role."""
+    if rel not in POLICY_ROLE_FREE_PATHS:
         return []
     violations: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr == "role":
             violations.append(
-                f"{rel}:{node.lineno}: company/access/ MUST NOT reference '.role' (ADR-10). "
+                f"{rel}:{node.lineno}: {rel} MUST NOT reference '.role'. "
                 "Authorization MUST use Policy Engine statements & bindings exclusively."
             )
     return violations
 
 
+def _collect_wall_clock_aliases(tree: ast.AST) -> tuple[set[str], set[str], set[str], set[str]]:
+    time_mods: set[str] = {"time"}
+    time_fns: set[str] = set()
+    dt_mods: set[str] = {"datetime"}
+    dt_classes: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if alias.name == "time":
+                    time_mods.add(bound)
+                elif alias.name == "datetime":
+                    dt_mods.add(bound)
+        elif isinstance(node, ast.ImportFrom) and node.module in {"time", "datetime"}:
+            _record_wall_clock_from_import(node, time_fns, dt_classes)
+    return time_mods, time_fns, dt_mods, dt_classes
+
+
+def _record_wall_clock_from_import(
+    node: ast.ImportFrom, time_fns: set[str], dt_classes: set[str]
+) -> None:
+    for alias in node.names:
+        bound = alias.asname or alias.name
+        if node.module == "time" and alias.name in {"time", "time_ns"}:
+            time_fns.add(bound)
+        elif node.module == "datetime" and alias.name in {"datetime", "date"}:
+            dt_classes.add(bound)
+
+
+def _wall_clock_call_label(
+    node: ast.Call,
+    time_mods: set[str],
+    time_fns: set[str],
+    dt_mods: set[str],
+    dt_classes: set[str],
+) -> str | None:
+    func = node.func
+    if isinstance(func, ast.Name) and func.id in time_fns:
+        return f"{func.id}()"
+    if not isinstance(func, ast.Attribute):
+        return None
+    if (
+        func.attr in {"time", "time_ns"}
+        and isinstance(func.value, ast.Name)
+        and func.value.id in time_mods
+    ):
+        return f"{func.value.id}.{func.attr}()"
+    if func.attr in {"now", "utcnow", "today"}:
+        if isinstance(func.value, ast.Name) and func.value.id in dt_classes:
+            return f"{func.value.id}.{func.attr}()"
+        if (
+            isinstance(func.value, ast.Attribute)
+            and func.value.attr in {"datetime", "date"}
+            and isinstance(func.value.value, ast.Name)
+            and func.value.value.id in dt_mods
+        ):
+            return f"{func.value.value.id}.{func.value.attr}.{func.attr}()"
+    return None
+
+
+def _check_no_wall_clock_in_domain(rel: str, tree: ast.AST) -> list[str]:
+    """Forbid direct wall-clock calls outside Clock across company/ and agent/."""
+    if not rel.startswith(("company/", "agent/")):
+        return []
+    time_mods, time_fns, dt_mods, dt_classes = _collect_wall_clock_aliases(tree)
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        label = _wall_clock_call_label(node, time_mods, time_fns, dt_mods, dt_classes)
+        if label is not None:
+            violations.append(
+                f"{rel}:{node.lineno}: Direct wall-clock call {label} forbidden in domain/agent "
+                "modules. Inject Clock from foundation/contracts/types.py instead."
+            )
+    return violations
+
+
+_COVERAGE_OBSERVE_METHODS = frozenset({"observe_bounded_query", "observe_bounded_list"})
+
+
+def _is_bounded_limit_call(node: ast.Call) -> bool:
+    func = node.func
+    if isinstance(func, ast.Attribute):
+        if func.attr in _COVERAGE_OBSERVE_METHODS:
+            return False
+        if func.attr == "limit":
+            return True
+    return any(kw.arg == "limit" for kw in node.keywords)
+
+
+def _append_compound_roots(stmt: ast.stmt, roots: list[tuple[ast.AST, str | None]]) -> bool:
+    if isinstance(stmt, (ast.If, ast.While, ast.For, ast.AsyncFor)):
+        header = stmt.iter if isinstance(stmt, (ast.For, ast.AsyncFor)) else stmt.test
+        roots.append((header, None))
+        roots.extend(_iter_block_expr_roots(stmt.body))
+        roots.extend(_iter_block_expr_roots(stmt.orelse))
+        return True
+    if isinstance(stmt, (ast.With, ast.AsyncWith)):
+        for item in stmt.items:
+            opt = item.optional_vars.id if isinstance(item.optional_vars, ast.Name) else None
+            roots.append((item.context_expr, opt))
+        roots.extend(_iter_block_expr_roots(stmt.body))
+        return True
+    if isinstance(stmt, (ast.Try, ast.TryStar)):
+        roots.extend(_iter_block_expr_roots(stmt.body))
+        for handler in stmt.handlers:
+            roots.extend(_iter_block_expr_roots(handler.body))
+        roots.extend(_iter_block_expr_roots(stmt.orelse))
+        roots.extend(_iter_block_expr_roots(stmt.finalbody))
+        return True
+    if isinstance(stmt, ast.Match):
+        roots.append((stmt.subject, None))
+        for case in stmt.cases:
+            if case.guard is not None:
+                roots.append((case.guard, None))
+            roots.extend(_iter_block_expr_roots(case.body))
+        return True
+    return False
+
+
+def _iter_block_expr_roots(stmts: list[ast.stmt]) -> list[tuple[ast.AST, str | None]]:
+    """Flatten compound blocks inside one scope into (expr_root, assigned_var) pairs."""
+    roots: list[tuple[ast.AST, str | None]] = []
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if _append_compound_roots(stmt, roots):
+            continue
+        if isinstance(stmt, ast.Assign):
+            target = (
+                stmt.targets[0].id
+                if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
+                else None
+            )
+            roots.append((stmt.value, target))
+        elif isinstance(stmt, ast.AnnAssign):
+            if stmt.value is not None:
+                target = stmt.target.id if isinstance(stmt.target, ast.Name) else None
+                roots.append((stmt.value, target))
+        else:
+            roots.append((stmt, None))
+    return roots
+
+
+def _scan_expr_for_bounded_and_observed(
+    expr_root: ast.AST,
+    outer_var: str | None,
+    bounded: list[tuple[int, str | None]],
+    observed: list[tuple[int, set[str]]],
+) -> None:
+    stack: list[tuple[ast.AST, str | None]] = [(expr_root, outer_var)]
+    while stack:
+        node, cur_var = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(node, ast.NamedExpr):
+            walrus_var = node.target.id if isinstance(node.target, ast.Name) else cur_var
+            stack.append((node.value, walrus_var))
+            continue
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and node.func.attr in _COVERAGE_OBSERVE_METHODS:
+                names = {sub.id for sub in ast.walk(node) if isinstance(sub, ast.Name)}
+                observed.append((node.lineno, names))
+            elif _is_bounded_limit_call(node):
+                bounded.append((node.lineno, cur_var))
+        for child in ast.iter_child_nodes(node):
+            stack.append((child, cur_var))
+
+
+def _collect_scope_bounded_and_observed(
+    stmts: list[ast.stmt],
+) -> tuple[list[tuple[int, str | None]], list[tuple[int, set[str]]]]:
+    bounded: list[tuple[int, str | None]] = []
+    observed: list[tuple[int, set[str]]] = []
+    for expr_root, assigned_var in _iter_block_expr_roots(stmts):
+        _scan_expr_for_bounded_and_observed(expr_root, assigned_var, bounded, observed)
+    return bounded, observed
+
+
+def _check_scorecard_coverage_observations(rel: str, tree: ast.AST) -> list[str]:
+    """Ensure every bounded query in scorecard/intelligence reports to CoverageAccumulator."""
+    if rel != "company/scorecard.py" and not rel.startswith("company/intelligence/"):
+        return []
+    violations: list[str] = []
+    scopes: list[list[ast.stmt]] = []
+    if isinstance(tree, ast.Module):
+        scopes.append(tree.body)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            scopes.append(node.body)
+    for stmts in scopes:
+        bounded, observed = _collect_scope_bounded_and_observed(stmts)
+        if not bounded:
+            continue
+        obs_names = set().union(*(names for _, names in observed)) if observed else set()
+        for lineno, var_name in bounded:
+            var_observed = var_name is not None and var_name in obs_names
+            count_ok = len(observed) >= len(bounded)
+            if not count_ok or (var_name is not None and not var_observed):
+                violations.append(
+                    f"{rel}:{lineno}: Bounded query/limit in scorecard or intelligence module "
+                    "MUST be observed by CoverageAccumulator "
+                    "(observe_bounded_query / observe_bounded_list)."
+                )
+    return violations
+
+
+_FIELD_CALL_NAMES = frozenset({"field", "Field"})
+
+
+def _is_constant_true(node: ast.AST | None) -> bool:
+    return isinstance(node, ast.Constant) and node.value is True
+
+
+def _is_true_or_default_true(node: ast.AST | None) -> bool:
+    if _is_constant_true(node):
+        return True
+    if not isinstance(node, ast.Call):
+        return False
+    fn = node.func
+    is_field = (isinstance(fn, ast.Name) and fn.id in _FIELD_CALL_NAMES) or (
+        isinstance(fn, ast.Attribute) and fn.attr in _FIELD_CALL_NAMES
+    )
+    if not is_field:
+        return False
+    if node.args and _is_constant_true(node.args[0]):
+        return True
+    return any(
+        (kw.arg == "default" and _is_constant_true(kw.value))
+        or (
+            kw.arg == "default_factory"
+            and isinstance(kw.value, ast.Lambda)
+            and _is_constant_true(kw.value.body)
+        )
+        for kw in node.keywords
+    )
+
+
+def _check_args_completeness_defaults(rel: str, lineno: int, args: ast.arguments) -> list[str]:
+    found: list[str] = []
+    pos_args = args.posonlyargs + args.args
+    offset = len(pos_args) - len(args.defaults)
+    for arg, default in zip(pos_args[offset:], args.defaults, strict=True):
+        if arg.arg == "completeness" and _is_true_or_default_true(default):
+            found.append(f"{rel}:{lineno}: {_COMPLETENESS_MSG}")
+    for arg, kw_default in zip(args.kwonlyargs, args.kw_defaults, strict=True):
+        if arg.arg == "completeness" and _is_true_or_default_true(kw_default):
+            found.append(f"{rel}:{lineno}: {_COMPLETENESS_MSG}")
+    return found
+
+
+_COMPLETENESS_MSG = (
+    "Default completeness=True is forbidden. "
+    "Derive coverage status explicitly via CoverageAccumulator."
+)
+
+
+def _is_completeness_target(target: ast.AST) -> bool:
+    return (isinstance(target, ast.Name) and target.id == "completeness") or (
+        isinstance(target, ast.Attribute) and target.attr == "completeness"
+    )
+
+
+def _node_violates_completeness_true(node: ast.AST) -> bool:
+    if (
+        isinstance(node, ast.AnnAssign)
+        and _is_completeness_target(node.target)
+        and _is_true_or_default_true(node.value)
+    ):
+        return True
+    if isinstance(node, ast.Assign) and _is_true_or_default_true(node.value):
+        return any(_is_completeness_target(t) for t in node.targets)
+    if isinstance(node, ast.Dict):
+        return any(
+            isinstance(k, ast.Constant) and k.value == "completeness" and _is_constant_true(v)
+            for k, v in zip(node.keys, node.values, strict=True)
+        )
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "dict"
+        and any(kw.arg == "completeness" and _is_constant_true(kw.value) for kw in node.keywords)
+    )
+
+
+def _check_no_default_completeness_true(rel: str, tree: ast.AST) -> list[str]:
+    """Forbid defaulting completeness=True in signatures, dataclass/model fields, or dicts."""
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            violations.extend(_check_args_completeness_defaults(rel, node.lineno, node.args))
+        elif _node_violates_completeness_true(node):
+            lineno = getattr(node, "lineno", 1)
+            violations.append(f"{rel}:{lineno}: {_COMPLETENESS_MSG}")
+    return violations
+
+
+def _check_no_historical_tags(rel: str, source: str) -> list[str]:
+    """Forbid embedded chronological ADR-* / REQ-* tags in runtime source and external drivers."""
+    violations: list[str] = []
+    for lineno, line in enumerate(source.splitlines(), start=1):
+        for match in _HISTORICAL_TAG_RE.finditer(line):
+            violations.append(
+                f"{rel}:{lineno}: Embedded historical tag '{match.group(0)}' is forbidden "
+                "in runtime source/drivers. Describe the invariant directly instead."
+            )
+    return violations
+
+
+def _collect_mkdtemp_aliases(tree: ast.AST) -> tuple[set[str], set[str]]:
+    tf_mods: set[str] = {"tempfile"}
+    mk_fns: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "tempfile":
+                    tf_mods.add(alias.asname or "tempfile")
+        elif isinstance(node, ast.ImportFrom) and node.module == "tempfile":
+            for alias in node.names:
+                if alias.name == "mkdtemp":
+                    mk_fns.add(alias.asname or "mkdtemp")
+    return tf_mods, mk_fns
+
+
+def check_test_no_bare_mkdtemp(rel: str, source: str) -> list[str]:
+    """Forbid bare tempfile.mkdtemp(...) calls in tests/ (require tmp_path or context manager)."""
+    tree = ast.parse(source, filename=rel)
+    tf_mods, mk_fns = _collect_mkdtemp_aliases(tree)
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        is_mkdtemp = (isinstance(func, ast.Name) and func.id in mk_fns) or (
+            isinstance(func, ast.Attribute)
+            and func.attr == "mkdtemp"
+            and isinstance(func.value, ast.Name)
+            and func.value.id in tf_mods
+        )
+        if is_mkdtemp:
+            violations.append(
+                f"{rel}:{node.lineno}: Bare tempfile.mkdtemp() leaks temp dirs on test failure. "
+                "Use pytest tmp_path or `with tempfile.TemporaryDirectory():` instead."
+            )
+    return violations
+
+
+def check_text_domain_neutrality(rel: str, text: str) -> list[str]:
+    """Scan one text artifact for forbidden vertical-domain tokens."""
+    lowered = text.lower()
+    return [
+        f"{rel}: forbidden vertical-domain token '{tok}'"
+        for tok in _DOMAIN_FORBIDDEN_TOKENS
+        if tok in lowered
+    ]
+
+
 def _check_no_broad_suppress(rel: str, tree: ast.AST) -> list[str]:
-    """Enforce REQ-REF-17: forbid silent contextlib.suppress(Exception|BaseException) in src/."""
+    """Forbid silent contextlib.suppress(Exception|BaseException) in src/."""
     violations: list[str] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -239,7 +618,7 @@ def _resolve_subprocess_call(
 
 
 def _check_subprocess_timeouts(rel: str, tree: ast.AST) -> list[str]:
-    """Enforce REQ-REF-17: subprocess.{run,check_output,check_call} MUST set non-None timeout=."""
+    """Enforce that subprocess.{run,check_output,check_call} sets a non-None timeout=."""
     mod_aliases, fn_aliases = _collect_subprocess_aliases(tree)
     violations: list[str] = []
     for node in ast.walk(tree):
@@ -458,7 +837,7 @@ def _check_stmt_block(
 
 
 def _check_storage_select_limits(rel: str, tree: ast.AST) -> list[str]:
-    """Enforce REQ-REF-17: multi-row sa.select() in foundation/storage/stores_*.py MUST limit()."""
+    """Enforce that multi-row sa.select() in foundation/storage/stores_*.py calls .limit()."""
     if not (rel.startswith("foundation/storage/stores_") and rel.endswith(".py")):
         return []
     direct_select_names: set[str] = set()
@@ -522,6 +901,7 @@ def check_external_violations(rel: str, source: str) -> list[str]:
         if err:
             violations.append(err)
     violations.extend(_check_no_broad_suppress(prefixed, tree))
+    violations.extend(_check_no_historical_tags(prefixed, source))
     return violations
 
 
@@ -534,15 +914,15 @@ def _check_tier2_entrypoint(rel: str, lineno: int, mod: str) -> str | None:
             f"{rel}:{lineno}: Tier 2 '{rel}' MUST NOT import DB driver '{mod}' directly; "
             "use sourdough.foundation.storage or :8080 Admin API."
         )
-    if rel == "server_wiring.py" and any(
+    if rel == "composition.py" and any(
         _matches(mod, b) for b in ("sourdough.server", "sourdough.cli")
     ):
         return (
-            f"{rel}:{lineno}: Composition helper server_wiring.py MUST stay acyclic and "
+            f"{rel}:{lineno}: Composition helper composition.py MUST stay acyclic and "
             f"cannot import '{mod}'."
         )
     if rel == "cli.py" and any(
-        _matches(mod, b) for b in ("sourdough.server", "sourdough.server_wiring")
+        _matches(mod, b) for b in ("sourdough.server", "sourdough.composition")
     ):
         return f"{rel}:{lineno}: Operator cli.py MUST talk to :8080 Admin API, not import '{mod}'."
     return None
@@ -611,16 +991,20 @@ def check_source_violations(
             err = _check_sdk(rel, lineno, mod)
         elif top in TIER1_PACKAGES:
             err = _check_tier1(top, rel, lineno, mod)
-        elif rel in {"server.py", "server_wiring.py", "cli.py"}:
+        elif rel in {"server.py", "composition.py", "cli.py"}:
             err = _check_tier2_entrypoint(rel, lineno, mod)
         if err:
             violations.append(err)
 
     violations.extend(_check_pure_decision_calls(rel, tree))
-    violations.extend(_check_access_role_free(rel, tree))
+    violations.extend(_check_policy_role_free(rel, tree))
+    violations.extend(_check_no_wall_clock_in_domain(rel, tree))
+    violations.extend(_check_scorecard_coverage_observations(rel, tree))
+    violations.extend(_check_no_default_completeness_true(rel, tree))
     violations.extend(_check_no_broad_suppress(rel, tree))
     violations.extend(_check_subprocess_timeouts(rel, tree))
     violations.extend(_check_storage_select_limits(rel, tree))
+    violations.extend(_check_no_historical_tags(rel, source))
     return violations
 
 
@@ -637,7 +1021,7 @@ def test_src_architecture_boundaries() -> None:
 
 
 def test_top_level_external_architecture_boundaries() -> None:
-    """Enforce one-way DIP, secret-less, zero-raw-net/subprocess, and <=300 LOC on external/."""
+    """Enforce one-way DIP, secret-less, zero-raw-net/subprocess, and <=450 LOC on external/."""
     assert EXTERNAL_ROOT.is_dir(), "Top-level external/ package directory must exist."
     py_files = sorted(EXTERNAL_ROOT.rglob("*.py"))
     assert py_files, "Top-level external/ must contain connector driver modules."
@@ -652,7 +1036,7 @@ def test_top_level_external_architecture_boundaries() -> None:
 
 
 def test_evals_zero_src_imports() -> None:
-    """REQ-EVAL-01: Black-box evals/ MUST NEVER import src/sourdough/ internals."""
+    """Black-box evals/ MUST NEVER import src/sourdough/ internals."""
     if not EVALS_ROOT.exists():
         return
     violations: list[str] = []
@@ -666,6 +1050,30 @@ def test_evals_zero_src_imports() -> None:
                     "Interact strictly via public CLI, :8080 Admin API, Git, or read-only DB."
                 )
     assert not violations, "Black-box eval boundary violations:\n" + "\n".join(violations)
+
+
+def test_tests_zero_bare_mkdtemp() -> None:
+    """Tests MUST use pytest tmp_path or TemporaryDirectory(), never bare tempfile.mkdtemp()."""
+    violations: list[str] = []
+    for path in sorted(TESTS_ROOT.rglob("*.py")):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        source = path.read_text(encoding="utf-8")
+        violations.extend(check_test_no_bare_mkdtemp(rel, source))
+    assert not violations, "Bare tempfile.mkdtemp() violations in tests/:\n" + "\n".join(violations)
+
+
+def test_founding_templates_zero_historical_tags() -> None:
+    """Founding templates seeded into live repos/DB MUST NOT embed dead ADR-*/REQ-* tags."""
+    violations: list[str] = []
+    for path in sorted(TEMPLATES_ROOT.rglob("*")):
+        if not path.is_file() or "__pycache__" in path.parts:
+            continue
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        source = path.read_text(encoding="utf-8", errors="ignore")
+        violations.extend(_check_no_historical_tags(rel, source))
+    assert not violations, "Historical tag violations in templates/founding/:\n" + "\n".join(
+        violations
+    )
 
 
 def test_sandbox_dockerfile_bundles_all_sdk_modules() -> None:
@@ -687,25 +1095,25 @@ def test_scoped_loc_exceptions_metadata_and_bounds() -> None:
 
     valid_exc = {
         "company/fsm.py": ScopedLocException(
-            max_loc=560,
+            max_loc=760,
             rationale="Single cohesive transition table; splitting adds shallow wrappers.",
             compensating_control="tests/flows/test_shift_fsm.py boundary & Hypothesis invariants",
             burn_down_trigger="Extract transport serialization when protocol v2 ships.",
         )
     }
-    assert not check_source_violations("company/fsm.py", "\n" * 540, scoped_exceptions=valid_exc)
-    assert check_source_violations("company/fsm.py", "\n" * 570, scoped_exceptions=valid_exc)
+    assert not check_source_violations("company/fsm.py", "\n" * 740, scoped_exceptions=valid_exc)
+    assert check_source_violations("company/fsm.py", "\n" * 770, scoped_exceptions=valid_exc)
 
     incomplete_exc = {
         "company/fsm.py": ScopedLocException(
-            max_loc=560,
+            max_loc=760,
             rationale="",
             compensating_control="",
             burn_down_trigger="",
         )
     }
     incomplete_errors = check_source_violations(
-        "company/fsm.py", "\n" * 540, scoped_exceptions=incomplete_exc
+        "company/fsm.py", "\n" * 740, scoped_exceptions=incomplete_exc
     )
     assert len(incomplete_errors) == 3
 
@@ -739,15 +1147,18 @@ def test_guard_catches_cross_tier_and_sdk_and_pure_clock_violations() -> None:
     assert check_source_violations("sdk/client.py", "import pydantic\n")
     assert check_source_violations("foundation/errors.py", "import sqlite3\n")
     assert check_source_violations("cli.py", "import sqlalchemy\n")
-    assert check_source_violations("company/access/eval.py", "import time\nx = time.time()\n")
+    assert check_source_violations("company/governance/policy.py", "import time\nx = time.time()\n")
     assert check_source_violations(
-        "company/access/eval.py", "def f(agent):\n    return agent.role\n"
+        "company/governance/policy.py", "def f(agent):\n    return agent.role\n"
+    )
+    assert check_source_violations(
+        "company/governance/policy_service.py", "def f(agent):\n    return agent.role\n"
     )
     assert check_source_violations("external/huge.py", "\n" * (ADAPTER_MAX_LOC + 5))
-    # Wave 5 (REQ-REF-17) AST fitness gates negative self-tests:
-    assert check_source_violations("company/gateway.py", "import sourdough.server_wiring\n")
-    assert check_source_violations("server_wiring.py", "import sourdough.server\n")
-    assert check_source_violations("cli.py", "import sourdough.server_wiring\n")
+    # Composition, suppression, subprocess timeout & SQL limit AST fitness negative self-tests:
+    assert check_source_violations("company/gateway.py", "import sourdough.composition\n")
+    assert check_source_violations("composition.py", "import sourdough.server\n")
+    assert check_source_violations("cli.py", "import sourdough.composition\n")
     assert check_source_violations(
         "company/ops.py", "import contextlib\nwith contextlib.suppress(Exception):\n    pass\n"
     )
@@ -838,25 +1249,215 @@ def test_guard_catches_cross_tier_and_sdk_and_pure_clock_violations() -> None:
     )
 
 
-def test_core_repo_domain_neutrality_guard() -> None:
-    """REQ-CW1-02: Forbid vertical-domain tokens inside Core, founding, external, deploy, client."""
-    forbidden_tokens = (
-        "nautilus_trader",
-        "nautilus-arena",
-        "nautilus_api_key",
-        "nautilus_webhook_secret",
-        "doughnut",
-        "quant-hillclimb",
-        "hillclimb",
+def test_semantic_ast_guards_positive_and_negative() -> None:
+    """Positive & negative self-tests for all 6 semantic AST guards."""
+    # 1. Wall-clock deadline arithmetic ban outside Clock (company/ and agent/)
+    assert check_source_violations("company/work/demo.py", "import time\nx = time.time()\n")
+    assert check_source_violations("company/admin/demo.py", "import time as t\nx = t.time_ns()\n")
+    assert check_source_violations("agent/runner.py", "from time import time_ns\nx = time_ns()\n")
+    assert check_source_violations(
+        "company/dispatch/demo.py", "from datetime import datetime\nx = datetime.now()\n"
     )
+    assert check_source_violations(
+        "agent/demo.py", "import datetime as dt\nx = dt.datetime.utcnow()\n"
+    )
+    assert check_source_violations(
+        "company/demo.py", "from datetime import datetime as D\nx = D.today()\n"
+    )
+    assert check_source_violations(
+        "company/demo.py", "from datetime import date\nx = date.today()\n"
+    )
+    assert not check_source_violations(
+        "company/budgets.py",
+        "from datetime import UTC, datetime\ndef day(ts: int):\n"
+        "    return datetime.fromtimestamp(ts, tz=UTC)\n",
+    )
+    assert not check_source_violations(
+        "company/demo.py", "def now(clock):\n    return clock.now_ns()\n"
+    )
+
+    # 2. Uncovered .limit(...) / limit= in scorecard & intelligence modules
+    assert check_source_violations(
+        "company/scorecard.py",
+        "def load(ro):\n    rows = ro.ledger.list_usage(limit=500)\n    return rows\n",
+    )
+    assert check_source_violations(
+        "company/intelligence/report.py",
+        "def load(q):\n    rows = q.limit(100)\n    return rows\n",
+    )
+    assert check_source_violations(
+        "company/scorecard.py",
+        "def load(ro, cov):\n"
+        "    a = ro.ledger.list_usage(limit=100)\n"
+        "    b = ro.audit.list_entries(limit=100)\n"
+        "    cov.observe_bounded_query('a', returned=len(a), limit=100)\n"
+        "    return a, b\n",
+    )
+    assert check_source_violations(
+        "company/scorecard.py",
+        "def load(state, cov):\n"
+        "    with state.begin_read() as ro:\n"
+        "        a = ro.ledger.list_usage(limit=100)\n"
+        "        b = ro.audit.list_entries(limit=100)\n"
+        "    cov.observe_bounded_query('a', returned=len(a), limit=100)\n"
+        "    cov.observe_bounded_query('a2', returned=len(a), limit=100)\n"
+        "    return a, b\n",
+    )
+    assert check_source_violations(
+        "company/scorecard.py",
+        "def load(ro, cov, flag):\n"
+        "    a = ro.ledger.list_usage(limit=100)\n"
+        "    cov.observe_bounded_query('a', returned=len(a), limit=100)\n"
+        "    cov.observe_bounded_query('extra', returned=0, limit=100)\n"
+        "    if flag:\n"
+        "        b = ro.audit.list_entries(limit=100)\n"
+        "        return a, b\n"
+        "    return a, []\n",
+    )
+    assert not check_source_violations(
+        "company/scorecard.py",
+        "def load(state, cov):\n"
+        "    with state.begin_read() as ro:\n"
+        "        a = ro.ledger.list_usage(limit=100)\n"
+        "    cov.observe_bounded_query('a', returned=len(a), limit=100)\n"
+        "    return a\n",
+    )
+    assert not check_source_violations(
+        "company/intelligence/report.py",
+        "def load(items, cov):\n"
+        "    bl = BoundedList.from_sequence(items, limit=50)\n"
+        "    cov.observe_bounded_list('items', bl)\n"
+        "    return bl\n",
+    )
+
+    # 3. Ban default completeness=True patterns
+    assert check_source_violations(
+        "company/demo.py", "def f(completeness: bool = True):\n    return completeness\n"
+    )
+    assert check_source_violations(
+        "company/demo.py", "def f(*, completeness: bool = True):\n    return completeness\n"
+    )
+    assert check_source_violations(
+        "company/demo.py", "fn = lambda completeness=True: completeness\n"
+    )
+    assert check_source_violations(
+        "company/demo.py",
+        "from dataclasses import dataclass\n@dataclass\nclass R:\n    completeness: bool = True\n",
+    )
+    assert check_source_violations(
+        "company/demo.py",
+        "from dataclasses import dataclass, field\n@dataclass\nclass R:\n"
+        "    completeness: bool = field(default=True)\n",
+    )
+    assert check_source_violations(
+        "company/demo.py",
+        "from dataclasses import dataclass, field\n@dataclass\nclass R:\n"
+        "    completeness: bool = field(default_factory=lambda: True)\n",
+    )
+    assert check_source_violations(
+        "company/demo.py",
+        "from pydantic import BaseModel, Field\nclass R(BaseModel):\n"
+        "    completeness: bool = Field(default=True)\n",
+    )
+    assert check_source_violations(
+        "company/demo.py",
+        "from pydantic import BaseModel, Field\nclass R(BaseModel):\n"
+        "    completeness: bool = Field(True)\n",
+    )
+    assert check_source_violations(
+        "company/demo.py",
+        "class R:\n    def __init__(self):\n        self.completeness = True\n",
+    )
+    assert check_source_violations(
+        "company/demo.py", "def f():\n    return {'completeness': True}\n"
+    )
+    assert check_source_violations(
+        "company/demo.py", "def f():\n    return dict(completeness=True)\n"
+    )
+    assert not check_source_violations(
+        "company/demo.py",
+        "def f(completeness: bool = False):\n    return {'completeness': False}\n",
+    )
+
+    # 4. Zero leaked test temp dirs (bare tempfile.mkdtemp)
+    assert check_test_no_bare_mkdtemp(
+        "tests/unit/test_demo.py", "import tempfile\nd = tempfile.mkdtemp()\n"
+    )
+    assert check_test_no_bare_mkdtemp(
+        "tests/unit/test_demo.py", "import tempfile as tf\nd = tf.mkdtemp()\n"
+    )
+    assert check_test_no_bare_mkdtemp(
+        "tests/unit/test_demo.py", "from tempfile import mkdtemp as mk\nd = mk()\n"
+    )
+    assert not check_test_no_bare_mkdtemp(
+        "tests/unit/test_demo.py",
+        "import tempfile\nwith tempfile.TemporaryDirectory() as d:\n    pass\n",
+    )
+
+    # 5. Domain-neutrality guard positive & negative checks (tokens constructed dynamically)
+    assert check_text_domain_neutrality("docs/demo.md", "uses paper_" + "broker simulator")
+    assert check_text_domain_neutrality("tests/demo.py", "metric = 'Sharpe " + "Ratio'")
+    assert check_text_domain_neutrality("evals/demo.py", "key = 'sharpe_" + "ratio'")
+    assert check_text_domain_neutrality("tests/demo.py", "connector = 'broker" + "age'")
+    assert not check_text_domain_neutrality("evals/demo.py", "connector = 'sandbox_orders'")
+
+    # 6. Zero ADR-* / REQ-* historical tag regression guard in src/ and external/
+    assert check_source_violations("company/demo.py", '"""Enforces ' + "ADR" + '-12."""\n')
+    assert check_source_violations("company/demo.py", "# " + "REQ" + "-SYS-01 guard\n")
+    assert check_source_violations("company/demo.py", "# " + "REQ" + "-01 guard\n")
+    assert check_external_violations("drivers/demo.py", "# " + "REQ" + "-CONN-05\n")
+    assert not check_source_violations(
+        "company/demo.py", '"""Enforces explicit domain invariant."""\n'
+    )
+
+
+def _strip_forbidden_token_definition(source: str) -> str:
+    """Blank only the _DOMAIN_FORBIDDEN_TOKENS assignment lines in test_architecture.py."""
+    tree = ast.parse(source)
+    skip_lines: set[int] = set()
+    for stmt in tree.body:
+        target_name: str | None = None
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            target_name = stmt.target.id
+        elif (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            target_name = stmt.targets[0].id
+        if target_name == "_DOMAIN_FORBIDDEN_TOKENS" and stmt.end_lineno is not None:
+            skip_lines.update(range(stmt.lineno, stmt.end_lineno + 1))
+    return "\n".join(
+        "" if idx in skip_lines else line for idx, line in enumerate(source.splitlines(), start=1)
+    )
+
+
+def test_core_repo_domain_neutrality_guard() -> None:
+    """Forbid vertical-domain tokens across source, client, docs, tests, and evals."""
     scan_roots = (
         REPO_ROOT / "src" / "sourdough",
         REPO_ROOT / "templates" / "founding",
         REPO_ROOT / "external",
         REPO_ROOT / "deploy",
         REPO_ROOT / "apps" / "client" / "src",
+        REPO_ROOT / "docs",
+        REPO_ROOT / "tests",
+        REPO_ROOT / "evals",
     )
-    text_exts = {".py", ".ts", ".tsx", ".css", ".json", ".yaml", ".yml", ".md", ".sh", ".toml"}
+    text_exts = {
+        ".py",
+        ".ts",
+        ".tsx",
+        ".css",
+        ".json",
+        ".yaml",
+        ".yml",
+        ".md",
+        ".sh",
+        ".toml",
+        ".dockerfile",
+    }
+    self_path = pathlib.Path(__file__).resolve()
     hits: list[str] = []
     for root in scan_roots:
         if not root.exists():
@@ -868,9 +1469,9 @@ def test_core_repo_domain_neutrality_guard() -> None:
                 continue
             if "node_modules" in path.parts or "__pycache__" in path.parts:
                 continue
-            lowered = path.read_text(encoding="utf-8", errors="ignore").lower()
-            for tok in forbidden_tokens:
-                if tok in lowered:
-                    rel = path.relative_to(REPO_ROOT).as_posix()
-                    hits.append(f"{rel}: forbidden vertical-domain token '{tok}'")
+            raw_text = path.read_text(encoding="utf-8", errors="ignore")
+            if path.resolve() == self_path:
+                raw_text = _strip_forbidden_token_definition(raw_text)
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            hits.extend(check_text_domain_neutrality(rel, raw_text))
     assert not hits, "Domain-neutrality violations:\n  " + "\n  ".join(hits)

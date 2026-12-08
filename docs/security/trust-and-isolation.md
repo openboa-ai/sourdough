@@ -15,14 +15,14 @@
 | **DNS Rebinding & Redirect SSRF** | Plane 1 outbound connector HTTP resolves DNS once, blocks loopback/private/link-local/CGNAT/metadata/IPv4-mapped IPv6 ranges, disables redirects by default, and connects directly to the validated pinned IP. |
 | **MCP Tool Rug Pulls & Webhook Forgery** | Two-step SHA-256 schema pinning (`expected_pins`) fails closed on drift (`409 SchemaDriftError`). Webhooks verify HMAC over exact raw bytes with `hmac.compare_digest` and `<= 300s` replay window. |
 | **Indirect Prompt Injection** | External connector results and inbound webhooks carry `trust: "untrusted_external"` framing and bounded byte caps, backed by hard server IAM walls, `allow_live_connectors=false` default, and Separation of Duties. |
-| **Secret Leakage to Logs, Git, or Audit** | `foundation/scrubbing.py` scrubs all logs, OTLP telemetry, JSONL transcripts, `audit_log` rows, and Git `pre-receive` pushes. `config.json` rejects `__SOURDOUGH_REDACTED__` sentinels on write. Pending OAuth 2.1 PKCE flows persist in `0o600` `O_NOFOLLOW` files under `<data_dir>/state/oauth_pkce/` (atomic unlink consume, 600s TTL, excluded from SQLite/`SecretStore`/`export.py`). |
+| **Secret Leakage to Logs, Git, or Audit** | `foundation/scrubbing.py` scrubs all logs, OTLP telemetry, JSONL transcripts, `audit_log` rows, and Git `pre-receive` pushes. `config.json` rejects `__SOURDOUGH_REDACTED__` sentinels on write. Pending OAuth 2.1 PKCE flows persist in `0o600` `O_NOFOLLOW` files under `<data_dir>/state/oauth_pkce/` (atomic unlink consume, 600s TTL, excluded from SQLite, `SecretStore`, and portable export in `company/admin/bootstrap.py`). |
 | **Unauthorized Tool Discovery** | Resource-, environment-, and ABAC-aware IAM partial evaluation (`ActionCandidate`) filters `/v1/actions`, `sd describe`, `connector.list`, and Layer 1 prompts fail-closed before tool names reach employees. |
 
 ---
 
 ## 2. Operational Pause (Emergency Kill Switch)
 
-`OperationalPauseService` (`company/pause.py`) lives **outside IAM tables** in `<data_dir>/state/pause_state.json` so operators can halt incidents immediately even under database contention:
+`OperationalPauseService` (`company/governance/pause.py`) lives **outside IAM tables** in `<data_dir>/state/pause_state.json` so operators can halt incidents immediately even under database contention:
 
 - **Scopes:** `company:all`, `agent:<id>`, `connector:<name>`.
 - **Immediate Effect (`0ms`):** Engaging pause via `POST /v1/admin/pause` (`sourdough pause`) synchronously revokes matching in-memory `ShiftToken`s, fails closed (`503 paused`) across `:8000` actions/LLM/Git proxy and `:8080` webhook/stream ingress, halts dispatch, and kills active sandboxes on emergency steer.

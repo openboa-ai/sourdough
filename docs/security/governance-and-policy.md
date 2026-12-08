@@ -4,7 +4,7 @@
 
 ---
 
-## 1. Pure Five-Step Policy Evaluator (`company/access/evaluator.py`)
+## 1. Pure Five-Step Policy Evaluator (`company/governance/policy.py`)
 
 Authorization is evaluated in a pure, side-effect-free function (zero I/O, zero wall-clock reads) over three core tables (`policies`, `policy_statements`, `policy_bindings`):
 
@@ -21,7 +21,7 @@ Authorization is evaluated in a pure, side-effect-free function (zero I/O, zero 
 
 ---
 
-## 2. Mathematical Non-Escalating Delegation (`company/access/delegation.py`)
+## 2. Mathematical Non-Escalating Delegation (`company/governance/policy.py`)
 
 When an executive employee creates policies (`policy.upsert`) or attaches bindings (`policy.binding`) to a subordinate:
 

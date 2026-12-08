@@ -361,7 +361,7 @@ class UsageRecord:
 
 @dataclass(frozen=True, slots=True)
 class BoardAckRecord:
-    """Durable Board visit acknowledgement persisted in board_state (REQ-REF-15)."""
+    """Durable Board visit acknowledgement persisted in board_state."""
 
     scope: str
     ack_at_ns: int

@@ -18,7 +18,7 @@
 
 ### 2. Three-Stage Adaptive Memory Consolidation (Dreaming)
 
-`agent/consolidation.py` and `company/dispatch_consolidation.py` close the per-employee learning loop:
+`agent/consolidation.py` and `company/dispatch/consolidation.py` close the per-employee learning loop:
 
 - **Idle `$0` Skip:** Scheduled `memory.consolidation_due` shifts skip immediately with zero LLM spend if the employee had no new activity since the last consolidation cursor.
 - **Adaptive Triggering:** Elevated failure or outcome-miss signals can trigger consolidation earlier than the standing timer cadence.

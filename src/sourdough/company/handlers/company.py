@@ -7,11 +7,10 @@ from typing import Any, Literal
 
 from pydantic import Field, StrictBool, StrictInt
 
-from sourdough.company.collab import PublishCoordinator, PublishFlowInput
-from sourdough.company.executive import resolve_executive_id
+from sourdough.company.governance import OperationalPauseService, resolve_executive_id
 from sourdough.company.handlers.common import ActionArgsModel, ActionSpec, NonEmptyStr, typed_action
-from sourdough.company.pause import OperationalPauseService
 from sourdough.company.scorecard import MAX_SCORECARD_WINDOW_DAYS, compute_scorecard
+from sourdough.company.work import PublishCoordinator, PublishFlowInput
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor
 from sourdough.foundation.contracts.repos import RepoStore
@@ -43,7 +42,7 @@ class CompanyPublishArgs(ActionArgsModel):
 
 
 class CompanyScorecardArgs(ActionArgsModel):
-    """Strict input model for company.scorecard (REQ-CW3-01)."""
+    """Strict input model for company.scorecard."""
 
     agent_id: str | None = Field(
         default=None, description="Optional employee agent_id or 'self' (omit for org-wide)."

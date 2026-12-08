@@ -1,4 +1,4 @@
-"""Axis 2 Multi-Domain Cold-Start Scenario: Customer Support Triage Desk (REQ-CW4-02)."""
+"""Axis 2 Multi-Domain Cold-Start Scenario: Customer Support Triage Desk."""
 
 from __future__ import annotations
 

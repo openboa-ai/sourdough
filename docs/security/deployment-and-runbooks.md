@@ -37,7 +37,7 @@ Distinguish two distinct operations cleanly:
 
 | Operation | Mechanism | Included | Excluded |
 |---|---|---|---|
-| **Portable Company Template Export** | `sourdough export` (`POST /v1/admin/export`, `company/admin/export.py`) | Reusable company template (`team.yaml` policies/agents structure + `/repo` snapshot) | **Zero secrets**, zero runtime history, zero ledger/audit/transcript rows |
+| **Portable Company Template Export** | `sourdough export` (`POST /v1/admin/export`, `company/admin/bootstrap.py`) | Reusable company template (`team.yaml` policies/agents structure + `/repo` snapshot) | **Zero secrets**, zero runtime history, zero ledger/audit/transcript rows |
 | **Operational Backup & Restore** | Stop Control Plane (or run online `sqlite3 .backup` / `pg_dump`) + snapshot `<data_dir>/repo.git` + `config.json` + `<data_dir>/state/` | Full durable institutional state (`company.sqlite` / PG dump, `repo.git`, `events.sqlite`, `config.json`, `state/pause_state.json`, `state/agents/`) so restores preserve active `Operational Pause` kill switches and Context VM `scope_state.json` | Ephemeral sandbox containers and transient `state/oauth_pkce/` verifiers; handle `secrets/` under separate KMS/encrypted backup controls |
 
 ---

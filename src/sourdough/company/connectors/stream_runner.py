@@ -1,4 +1,4 @@
-"""Protocol-neutral outbound-initiated SSE inbound stream supervisor (REQ-CONN-04)."""
+"""Protocol-neutral outbound-initiated SSE inbound stream supervisor."""
 
 from __future__ import annotations
 

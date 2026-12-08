@@ -22,21 +22,18 @@ from sqlalchemy import create_engine, inspect, text
 from tests.fakes.events import FakeEventTransport
 
 from sourdough.agent.state_dir import render_layer1_system_md, render_shift_prompt
-from sourdough.company.access.service import PolicyService, PolicyServiceHooks
-from sourdough.company.admin.connector_oauth import (
+from sourdough.company.admin.bootstrap import build_portable_export
+from sourdough.company.admin.oauth import (
     MAX_PENDING_OAUTH_STATES,
     OAUTH_STATE_TTL_NS,
     ConnectorOAuthService,
 )
-from sourdough.company.admin.export import build_portable_export
-from sourdough.company.agents import AgentService, HireAgentInput
 from sourdough.company.budgets import (
     BudgetGuardDeps,
     BudgetOverrideRequest,
     CompanyBudgetGuard,
     parse_agent_budget_override,
 )
-from sourdough.company.collab import CreateWorkInput, UpdateWorkInput, WorkBoardService
 from sourdough.company.connectors.outbox import (
     MAX_OUTBOX_RECONCILE_ATTEMPTS,
     OUTBOX_RECONCILE_BACKOFF_SECONDS,
@@ -51,14 +48,22 @@ from sourdough.company.connectors.stream_runner import (
     StreamManagerDeps,
     StreamTarget,
 )
-from sourdough.company.context_vm import SessionLifecycleTracker
-from sourdough.company.dispatcher import CompanyDispatcher, DispatcherHooks
+from sourdough.company.dispatch.context_vm import SessionLifecycleTracker
+from sourdough.company.dispatch.dispatcher import CompanyDispatcher, DispatcherHooks
 from sourdough.company.events import EventRouter
 from sourdough.company.gateway import ActionGateway
+from sourdough.company.governance.agents import AgentService, AgentServiceHooks, HireAgentInput
+from sourdough.company.governance.pause import OperationalPauseService, PauseHooks
+from sourdough.company.governance.policy_service import PolicyService, PolicyServiceHooks
 from sourdough.company.ledger.service import LedgerService
 from sourdough.company.loop import ControlPlaneOrchestrator, OrchestratorDeps
-from sourdough.company.pause import OperationalPauseService, PauseHooks
 from sourdough.company.scheduler import TimerScheduler
+from sourdough.company.work import (
+    CreateWorkInput,
+    UpdateWorkInput,
+    WorkBoardHooks,
+    WorkBoardService,
+)
 from sourdough.foundation.config import (
     ConfigManager,
     EventsConfig,
@@ -284,17 +289,22 @@ def _build_budget_fixture(
     cfg_bytes = cfg_path.read_bytes()
     state = SqlStateStore.from_data_dir(tmp_path / "state")
     pause = OperationalPauseService(hooks=PauseHooks(clock=clock))
-    ledger = LedgerService(state=state, config_provider=cfg_mgr.current_config, clock=clock)
     guard = CompanyBudgetGuard(
         BudgetGuardDeps(state=state, config_mgr=cfg_mgr, pause=pause, clock=clock)
     )
-    ledger.set_on_usage_recorded(
-        lambda aid, usd, tok, ts: guard.record_settled_usage(
+    ledger = LedgerService(
+        state=state,
+        config_provider=cfg_mgr.current_config,
+        clock=clock,
+        on_usage_recorded=lambda aid, usd, tok, ts: guard.record_settled_usage(
             aid, usd_micro=usd, tokens=tok, recorded_at_ns=ts
-        )
+        ),
     )
-    agents = AgentService(state=state, config_provider=cfg_mgr.current_config)
-    agents.set_budget_guard(guard)
+    agents = AgentService(
+        state=state,
+        config_provider=cfg_mgr.current_config,
+        hooks=AgentServiceHooks(budget_guard=guard),
+    )
     agents.hire(
         HireAgentInput(
             agent_id="worker",
@@ -1580,8 +1590,12 @@ async def test_work_non_transition_update_and_pkce_symlink_dir(tmp_path: pathlib
     state = SqlStateStore.from_data_dir(tmp_path / "state")
     closed_calls: list[str] = []
     try:
-        board = WorkBoardService(state=state, transport=FakeEventTransport(), clock=clock)
-        board.set_on_work_closed(closed_calls.append)
+        board = WorkBoardService(
+            state=state,
+            transport=FakeEventTransport(),
+            clock=clock,
+            hooks=WorkBoardHooks(on_work_closed=closed_calls.append),
+        )
         work, _ = await board.create_item(
             CreateWorkInput(title="Done test", created_by="board:owner")
         )

@@ -1,4 +1,4 @@
-"""Frozen response DTOs for all :8080 Admin API contracts (REQ-REF-13)."""
+"""Frozen response DTOs for all :8080 Admin API contracts."""
 
 from __future__ import annotations
 

@@ -45,8 +45,8 @@ from sourdough.company import (
     load_template_bundle,
     run_bootstrap,
 )
+from sourdough.company.governance.identity import hue_family, shape_family
 from sourdough.company.handlers.governance import build_governance_actions
-from sourdough.company.identity_catalog import hue_family, shape_family
 from sourdough.foundation.config import ConfigManager, ExecutionProfileConfig
 from sourdough.foundation.contracts.events import EventEnvelope
 from sourdough.foundation.contracts.execution import (

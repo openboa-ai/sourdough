@@ -263,7 +263,7 @@ class AdminIngressConfig(_StrictModel):
 
 
 class AgentBudgetOverride(_StrictModel):
-    """Audited per-agent daily budget override bounded by company hard ceilings (REQ-CW3-04)."""
+    """Audited per-agent daily budget override bounded by company hard ceilings."""
 
     daily_usd_minor: int | None = Field(default=None, ge=0)
     daily_tokens: int | None = Field(default=None, ge=0)
@@ -274,7 +274,7 @@ class AgentBudgetOverride(_StrictModel):
 
 
 class BudgetConfig(_StrictModel):
-    """Dual USD + Token daily budget thermostat with UTC auto-resume & overrides (REQ-CW3-04)."""
+    """Dual USD + Token daily budget thermostat with UTC auto-resume & overrides."""
 
     enabled: bool = Field(default=True, json_schema_extra={"reload": "live"})
     company_daily_usd_minor: int = Field(
@@ -315,7 +315,7 @@ class RuntimeConfig(_StrictModel):
 
 @dataclass(frozen=True, slots=True)
 class ConfigSnapshot:
-    """Return payload for config.get (REQ-CFG-02)."""
+    """Return payload for config.get."""
 
     config: RuntimeConfig
     base_hash: str

@@ -1,4 +1,4 @@
-"""Axis 3 Multi-Domain Scenario: Batch Analytics & Tier-B Plugin Drop-In (REQ-CW4-02)."""
+"""Axis 3 Multi-Domain Scenario: Batch Analytics & Tier-B Plugin Drop-In."""
 
 from __future__ import annotations
 

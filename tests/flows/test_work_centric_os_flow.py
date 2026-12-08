@@ -34,8 +34,8 @@ from sourdough.company import (
     WatchdogConfig,
     WorkBoardService,
 )
-from sourdough.company.collab import AddWorkEntryInput, FollowUpWorkSpec, RecordOutcomeInput
-from sourdough.company.wake_context import build_wake_context_md
+from sourdough.company.dispatch.wake_context import build_wake_context_md
+from sourdough.company.work import AddWorkEntryInput, FollowUpWorkSpec, RecordOutcomeInput
 from sourdough.foundation.config import ConfigManager, ExecutionProfileConfig
 from sourdough.foundation.contracts.execution import ShiftExecutionInput
 from sourdough.foundation.contracts.sandbox import ExecRequest

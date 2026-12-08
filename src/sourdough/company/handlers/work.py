@@ -7,15 +7,6 @@ from collections.abc import Mapping
 from functools import partial
 from typing import Any
 
-from sourdough.company.collab import (
-    AddWorkEntryInput,
-    CreateWorkInput,
-    FollowUpWorkSpec,
-    RecordOutcomeInput,
-    UpdateWorkInput,
-    WorkBoardService,
-    WorkItemDetails,
-)
 from sourdough.company.handlers.common import ActionSpec, paginate_items, typed_action
 from sourdough.company.handlers.work_models import (
     WorkCommentArgs,
@@ -24,6 +15,15 @@ from sourdough.company.handlers.work_models import (
     WorkListArgs,
     WorkRecordOutcomeArgs,
     WorkUpdateArgs,
+)
+from sourdough.company.work import (
+    AddWorkEntryInput,
+    CreateWorkInput,
+    FollowUpWorkSpec,
+    RecordOutcomeInput,
+    UpdateWorkInput,
+    WorkBoardService,
+    WorkItemDetails,
 )
 from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor
 from sourdough.foundation.contracts.state_models import (

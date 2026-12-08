@@ -1,4 +1,4 @@
-"""6 workflow-consolidated agent.* and policy.* Core actions (REQ-REF-06)."""
+"""6 workflow-consolidated agent.* and policy.* Core actions."""
 
 from __future__ import annotations
 
@@ -10,9 +10,8 @@ from typing import Any, Literal
 
 from pydantic import Field, StrictInt, model_validator
 
-from sourdough.company.access import PolicyService
-from sourdough.company.agents import AgentService, HireAgentInput
 from sourdough.company.budgets import BudgetOverrideRequest
+from sourdough.company.governance import AgentService, HireAgentInput, PolicyService
 from sourdough.company.handlers.common import (
     ActionArgsModel,
     ActionSpec,
@@ -99,8 +98,7 @@ class AgentUpdateArgs(ActionArgsModel):
             for forbidden in _IMMUTABLE_AGENT_KEYS:
                 if forbidden in raw and raw[forbidden] is not None:
                     raise DomainRefused(
-                        f"Cannot mutate immutable identity field '{forbidden}' "
-                        f"on agent '{aid}' (ADR-40).",
+                        f"Cannot mutate immutable identity field '{forbidden}' on agent '{aid}'.",
                         hint=(
                             "Update 'role', 'mission', or same-provider "
                             "'execution_profile_ref' instead."

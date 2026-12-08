@@ -35,7 +35,7 @@ from sourdough.foundation.errors import ValidationFailedError
 def describe_adapter_views(
     adapter: ConnectorAdapter, config: BaseModel | None = None
 ) -> list[dict[str, str]]:
-    """Serialize declared ADR-28 ConnectorViewSpecs for an adapter (instance-aware)."""
+    """Serialize declared ConnectorViewSpecs for an adapter (instance-aware)."""
     try:
         specs = adapter.list_views(config)
     except TypeError:
@@ -44,7 +44,7 @@ def describe_adapter_views(
 
 
 def describe_adapter_catalog(adapters: Mapping[str, ConnectorAdapter]) -> list[dict[str, Any]]:
-    """Return sorted discovery metadata for every installed ConnectorAdapter (ADR-34)."""
+    """Return sorted discovery metadata for every installed ConnectorAdapter."""
     catalog: list[dict[str, Any]] = []
     for adapter_type in sorted(adapters):
         adapter = adapters[adapter_type]
@@ -330,7 +330,7 @@ def connector_list_descriptor() -> ActionDescriptor:
 
 
 def connector_view_descriptor() -> ActionDescriptor:
-    """Canonical ActionDescriptor for read-only connector.view (REQ-CW2-01)."""
+    """Canonical ActionDescriptor for read-only connector.view."""
     return ActionDescriptor(
         name="connector.view",
         namespace="connector",

@@ -1,4 +1,4 @@
-"""Plane 2 stdlib-only `.sourdough/checks.json` manifest runner (`sd verify`, ADR-39)."""
+"""Plane 2 stdlib-only `.sourdough/checks.json` manifest runner (`sd verify`)."""
 
 from __future__ import annotations
 

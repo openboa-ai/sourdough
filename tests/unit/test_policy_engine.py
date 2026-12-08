@@ -10,7 +10,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from sourdough.company.access import (
+from sourdough.company.governance import (
     AccessRequest,
     BindPolicyInput,
     PolicyService,
@@ -21,8 +21,8 @@ from sourdough.company.access import (
     is_condition_subset,
     verify_non_escalating_delegation,
 )
-from sourdough.company.access.matcher import condition_matches
-from sourdough.company.audit import AuditService
+from sourdough.company.governance.audit import AuditService
+from sourdough.company.governance.policy import condition_matches
 from sourdough.foundation.config import ConfigManager
 from sourdough.foundation.contracts.state_models import PolicyBindingRecord, PolicyStatementRecord
 from sourdough.foundation.errors import PolicyDeniedError

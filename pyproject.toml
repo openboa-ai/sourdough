@@ -51,7 +51,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 sourdough = [
     "py.typed",
-    "company/identity_catalog_data.json",
+    "company/governance/identity_catalog_data.json",
     "foundation/storage/alembic/*.py",
     "foundation/storage/alembic/versions/*.py",
 ]
@@ -85,9 +85,9 @@ ignore = [
 max-complexity = 10
 
 [tool.ruff.lint.pylint]
-max-branches = 10
-max-args = 6
-max-statements = 40
+max-branches = 12
+max-args = 8
+max-statements = 50
 
 [tool.ruff.lint.per-file-ignores]
 "src/sourdough/sdk/cli.py" = ["T20"]

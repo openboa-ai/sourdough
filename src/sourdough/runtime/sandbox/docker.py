@@ -23,7 +23,7 @@ _DEFAULT_IDLE_TIMEOUT_SECONDS = 600
 
 
 class DockerSandboxRuntime:
-    """Port 1 hardened OCI container runtime (socket proxy + internal network, REQ-SBX-04)."""
+    """Port 1 hardened OCI container runtime (socket proxy + internal network)."""
 
     runtime_name = "docker"
 

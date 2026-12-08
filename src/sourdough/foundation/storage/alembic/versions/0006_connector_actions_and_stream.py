@@ -1,4 +1,4 @@
-"""Add cached_actions_json, preset_id, and inbound_mode='stream' to connectors (REQ-CONN-03/04).
+"""Add cached_actions_json, preset_id, and inbound_mode='stream' to connectors.
 
 Revision ID: 0006_connector_actions_and_stream
 Revises: 0005_board_ack

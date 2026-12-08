@@ -1,4 +1,4 @@
-"""Work-centric typed thread & relation tables (ADR-41..ADR-43)."""
+"""Work-centric typed thread & relation tables."""
 
 from __future__ import annotations
 

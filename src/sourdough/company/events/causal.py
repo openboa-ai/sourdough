@@ -1,4 +1,4 @@
-"""Pure causal event propagation helpers (correlation_id, causation_id, loop_depth, ADR-38)."""
+"""Pure causal event propagation helpers (correlation_id, causation_id, loop_depth)."""
 
 from __future__ import annotations
 

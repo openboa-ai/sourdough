@@ -126,7 +126,7 @@ class ShiftExecutionResult:
 
 @dataclass(frozen=True, slots=True)
 class ConsolidationOutcomeInput:
-    """Outcome record from a completed WorkItem staged into Memory Consolidation (ADR-43)."""
+    """Outcome record from a completed WorkItem staged into Memory Consolidation."""
 
     entry_id: int
     work_id: str
@@ -232,7 +232,7 @@ class SessionStore(Protocol):
 
 
 class AgentAdapter(Protocol):
-    """Extensible harness execution adapter (Phase 1 default: unified AcpAdapter via acpx)."""
+    """Extensible harness execution adapter (default: unified AcpAdapter via acpx)."""
 
     adapter_name: str
 
@@ -250,7 +250,7 @@ class AgentAdapter(Protocol):
 
 
 class ShiftRunner(Protocol):
-    """DIP boundary implemented by agent/runner.py and invoked by company/dispatcher.py."""
+    """DIP boundary implemented by agent/runner.py and invoked by company/dispatch/dispatcher.py."""
 
     async def run_shift(self, shift: ShiftExecutionInput) -> ShiftExecutionResult: ...
 

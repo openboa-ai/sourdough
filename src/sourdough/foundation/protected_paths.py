@@ -19,7 +19,7 @@ DEFAULT_PROTECTED_PATHS: tuple[str, ...] = (
 
 
 def parse_protected_paths_config(raw: bytes | None) -> tuple[str, ...]:
-    """Parse .sourdough/protected_paths.json; fail closed on malformed JSON (REQ-CONN-05)."""
+    """Parse .sourdough/protected_paths.json; fail closed on malformed JSON."""
     if raw is None:
         return ()
     try:
@@ -75,7 +75,7 @@ def glob_matches_path(path: str, pattern: str) -> bool:
 def matches_protected_paths(
     changed_files: Sequence[str], configured_globs: Sequence[str]
 ) -> tuple[str, ...]:
-    """Return changed files requiring Board-only merge approval (REQ-CONN-05)."""
+    """Return changed files requiring Board-only merge approval."""
     patterns = (*DEFAULT_PROTECTED_PATHS, *configured_globs)
     matched = [
         _normalize_rel_path(p)

@@ -78,14 +78,14 @@ class ManualTransactionInput:
 
 
 def deterministic_external_idempotency_key(connector_name: str, external_ref: str) -> str:
-    """Deterministic double-booking-proof ledger idempotency key (ADR-27)."""
+    """Deterministic double-booking-proof ledger idempotency key."""
     return f"ext:{connector_name}:{external_ref}"
 
 
 def compute_api_cost_minor(
     usage: UsageRecordInput, config: RuntimeConfig
 ) -> tuple[int | None, str | None, int | None]:
-    """Compute integer minor-unit cost ONLY for billing_mode='api_usage' (REQ-FIN-03)."""
+    """Compute integer minor-unit cost ONLY for billing_mode='api_usage'."""
     if usage.billing_mode == "subscription":
         return None, None, None
     card = config.llm.rate_cards.get(usage.model) or config.llm.rate_cards.get(
@@ -111,16 +111,13 @@ class LedgerService:
         config_provider: Callable[[], RuntimeConfig],
         clock: Clock | None = None,
         ids: IdGenerator | None = None,
+        on_usage_recorded: Callable[[str, int, int, int], None] | None = None,
     ) -> None:
         self._state = state
         self._config_provider = config_provider
         self._clock: Clock = clock or SystemClock()
         self._ids: IdGenerator = ids or UuidIdGenerator()
-        self._on_usage_recorded: Callable[[str, int, int, int], None] | None = None
-
-    def set_on_usage_recorded(self, callback: Callable[[str, int, int, int], None] | None) -> None:
-        """Attach an optional O(1) observer notified on newly committed usage rows."""
-        self._on_usage_recorded = callback
+        self._on_usage_recorded: Callable[[str, int, int, int], None] | None = on_usage_recorded
 
     def create_account(
         self,
@@ -412,7 +409,7 @@ class LedgerService:
         actor_id: str,
         shift_id: str | None = None,
     ) -> LedgerTransactionRecord:
-        """Validate connector.<name>.financial.settled & post balanced double-entry (ADR-27)."""
+        """Validate connector.<name>.financial.settled & post balanced double-entry."""
         try:
             event = FinancialSettledEvent.model_validate(dict(raw_payload))
         except ValidationError as exc:

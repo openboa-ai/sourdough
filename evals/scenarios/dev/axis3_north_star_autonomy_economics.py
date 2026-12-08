@@ -1,4 +1,4 @@
-"""Axis 2/3 Black-Box North-Star Scenario: Mandate Autonomy, SoD, Identity & Economics (REQ-SYS-18).
+"""Axis 2/3 Black-Box North-Star Scenario: Mandate Autonomy, SoD, Identity & Economics.
 
 100% black-box (ZERO imports from src/sourdough/). Interacts strictly via CLI, :8080 Board API,
 :8000 Sandbox Proxy (real Plane 1 ShiftTokens + Git Smart HTTP), stdlib `sd verify`, and RO SQLite.
@@ -26,7 +26,7 @@ DEFAULT_MAX_CEO_SHARE = 0.25
 
 @dataclass(frozen=True, slots=True)
 class EconomicsSnapshot:
-    """Authoritative black-box inputs for REQ-SYS-18 autonomy & economics grading."""
+    """Authoritative black-box inputs for autonomy & economics grading."""
 
     usage_rows: Sequence[Mapping[str, Any]]
     orphan_work_branches: Sequence[str]
@@ -471,7 +471,7 @@ def run(inst: BlackBoxInstance, budget: EvalBudget) -> tuple[list[str], dict[str
 
     st_use, use_body = inst.admin_action("usage.report", {"mode": "summary"}, actor="board:owner")
     if st_use != 200 or "max_peak_context_tokens" not in use_body.get("data", {}):
-        failures.append(f"usage.report missing ADR-36 summary fields: {st_use} {use_body}")
+        failures.append(f"usage.report missing summary fields: {st_use} {use_body}")
 
     done_kids = inst.query_ro_sqlite(
         "SELECT COUNT(*) FROM work_items WHERE parent_id = ? AND status = 'done'", (parent_id,)

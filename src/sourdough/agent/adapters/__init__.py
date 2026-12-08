@@ -1,4 +1,4 @@
-"""Extensible harness execution adapters (Phase 1 default: unified AcpAdapter)."""
+"""Extensible harness execution adapters (default: unified AcpAdapter)."""
 
 from sourdough.agent.adapters.acp import AcpAdapter
 

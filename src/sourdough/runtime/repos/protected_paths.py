@@ -1,4 +1,4 @@
-"""Board-only protected path matcher and merge guard helpers for runtime/repos/ (REQ-CONN-05)."""
+"""Board-only protected path matcher and merge guard helpers for runtime/repos/."""
 
 from __future__ import annotations
 

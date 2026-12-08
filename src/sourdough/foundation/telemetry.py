@@ -1,4 +1,4 @@
-"""Direct OpenTelemetry API/SDK + structlog JSON bootstrap wired to scrubbing.py (ADR-14)."""
+"""Direct OpenTelemetry API/SDK + structlog JSON bootstrap wired to scrubbing.py."""
 
 from __future__ import annotations
 
