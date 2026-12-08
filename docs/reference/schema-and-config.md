@@ -33,13 +33,13 @@ Validated strictly with Pydantic v2 (`extra="forbid"`) in `src/sourdough/foundat
 | Top-Level Section | Reload Mode | Owns |
 |---|---|---|
 | `instance_id` | `restart_required` | Unique instance scope for sandboxes, secrets, and logs |
-| `company` | `live` | `admin_ids`, `executive_agent_id`, `denied_actions`, `allow_live_connectors`, `require_verification_for_merge` |
-| `budgets` | `live` | Company and default per-agent daily USD/token limits and overrides |
+| `company` | `live` | `name`, `admin_ids`, `executive_agent_id`, `max_parallel_agents`, `denied_actions`, `allow_live_connectors`, `max_loop_depth`, `max_review_rounds` |
+| `budgets` | `live` | `enabled`, company and default per-agent daily USD/token limits, and `agent_overrides` |
 | `execution_profiles` | `live` | Named compute/model presets (`adapter`, `provider`, `model`, `reasoning_effort`, `auth_mode`, `secret_ref`, `billing_mode`, context rollover thresholds) |
 | `events` | `restart_required` | Port 5 `EventTransport` backend (`sql`, `nats`) and consumer settings |
 | `sandbox` | `restart_required` | Port 1 `SandboxRuntime` driver (`openshell`, `docker`), default image, `socket_proxy_url`, resource ceilings |
 | `repo` | `restart_required` | Port 2 `RepoStore` backend (`local`, `github`, `generic`), `default_branch`, remote settings |
 | `secrets` | `restart_required` | Port 4 `SecretStore` backend (`file`, `env`, `keychain`) and scope |
-| `llm` | `live` | Provider endpoints, rate cards (`llm.rate_cards`), per-shift request limits |
-| `sandbox_proxy` | `restart_required` | `:8000` bind host/port and `advertised_url` reachable from Plane 2 |
-| `admin_ingress` | `restart_required` | `:8080` bind host/port, auth/CORS settings, optional Board Client dist dir |
+| `llm` | `live` | Upstream `providers` endpoints and declarative `rate_cards` |
+| `sandbox_proxy` | `restart_required` | `:8000` `bind_host`/`bind_port`, `advertised_url` reachable from Plane 2, and `shift_token_ttl_seconds` (`live`) |
+| `admin_ingress` | `restart_required` | `:8080` `bind_host` and `bind_port` |

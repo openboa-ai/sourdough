@@ -43,6 +43,7 @@
 ```json
 {
   "schema_version": 1,
+  "require_verification_for_merge": true,
   "checks": [
     {
       "name": "policy-sanity",
@@ -54,4 +55,4 @@
 }
 ```
 
-Plane 1 always reads `.sourdough/checks.json` from `default_branch`, never from the unverified candidate branch, and executes matching checks inside an ephemeral read-only Plane 2 sandbox.
+Set top-level `"require_verification_for_merge": true` in `default_branch:.sourdough/checks.json` to enforce Plane 1 branch verification before merges (defaults to `false`). Plane 1 always reads `.sourdough/checks.json` from `default_branch`, never from the unverified candidate branch, and executes matching checks inside an ephemeral read-only Plane 2 sandbox.
