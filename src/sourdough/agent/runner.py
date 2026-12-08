@@ -191,7 +191,9 @@ class AgentShiftRunner:
         for path, content in self._adapter.layer1_files(shift).items():
             self._sandbox.write_file(handle, path, content)
         staged = ["/tmp/shift_prompt.md"]
-        self._sandbox.write_file(handle, staged[0], render_shift_prompt(shift))
+        self._sandbox.write_file(
+            handle, staged[0], render_shift_prompt(shift, warm_sandbox=handle.reused)
+        )
         optional_inputs = (
             ("/tmp/consolidation_input/recent_shifts.jsonl", shift.consolidation_digest),
             ("/tmp/consolidation_input/recent_outcomes.jsonl", shift.consolidation_outcomes_digest),

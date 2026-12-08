@@ -111,7 +111,7 @@ sourdough/
 │   ├── sdk/webhook_verify.py             # Shared raw-body HMAC & replay-window verification helpers (standard_webhooks, stripe_v1, github_sha256, hmac_sha256_header)
 │   ├── drivers/http_webhook/             # Lean protocol driver (models.py, adapter.py, plugin.py — <= 300 LOC each)
 │   ├── drivers/mcp/                      # Streamable HTTP MCP driver (protocol.py, transport.py, adapter.py, plugin.py — <= 300 LOC each)
-│   └── connectors/                       # Declarative per-service manifests (github, nautilus_trader, mcp, http_webhook/manifest.json + loader.py)
+│   └── connectors/                       # Generic declarative manifests (github, mcp, http_webhook/manifest.json + loader.py)
 ├── templates/founding/                   # External Role-Free Day-0 Starter Bundle (team.yaml + starter CHARTER/AGENTS/agents/{ceo,finance}; never duplicated in live /repo)
 ├── apps/client/                          # Optional Board Client SPA (Phase 3 UI; consumes :8080 Admin API & SSE; connector UI under src/connectors/ & components/SchemaFormFields.tsx)
 ├── apps/desktop/                         # Attach-First Native SDK Zig WebView host (app.zon, build.zig, src/main.zig, src/watcher.zig)

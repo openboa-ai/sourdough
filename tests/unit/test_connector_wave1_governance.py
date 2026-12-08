@@ -53,7 +53,7 @@ async def test_three_layer_sandbox_to_finance_ledger_isolation(tmp_path: pathlib
             admin.post(
                 "/v1/admin/connectors",
                 json={
-                    "name": "nautilus_paper",
+                    "name": "sandbox_service",
                     "adapter_type": "http_webhook",
                     "environment": "sandbox",
                     "auth_kind": "none",
@@ -96,7 +96,7 @@ async def test_three_layer_sandbox_to_finance_ledger_isolation(tmp_path: pathlib
             "summary": "Paper trade fee",
         }
         with pytest.raises(PolicyDeniedError, match="non_live_connector_ledger_denied"):
-            rt.ledger.post_external_settlement("nautilus_paper", payload, actor_id="agent:finance")
+            rt.ledger.post_external_settlement("sandbox_service", payload, actor_id="agent:finance")
 
         # Layer 3: post_manual_transaction rejects sandbox source_ref & ext: idempotency_key
         accts = {a["code"]: a["account_id"] for a in rt.ledger.list_account_balances()}
@@ -111,7 +111,7 @@ async def test_three_layer_sandbox_to_finance_ledger_isolation(tmp_path: pathlib
                     idempotency_key="manual-1",
                     description="Paper PnL leak attempt",
                     actor_id="agent:finance",
-                    source_ref="nautilus_paper:fill-1",
+                    source_ref="sandbox_service:fill-1",
                     entries=legs,
                 )
             )

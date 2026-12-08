@@ -122,6 +122,8 @@ class AdminHandlerDeps:
     sandbox_health_fn: Callable[[], tuple[bool, str | None]] | None = None
     events_backend_name: str = "sqlite_polling"
     sandbox_backend_name: str = "docker"
+    plugin_health: BackendPortHealthDto | None = None
+    on_secret_mutated: Callable[[str], None] | None = None
     audit: AuditService | None = None
     clock: Clock | None = None
     ids: IdGenerator | None = None
@@ -197,6 +199,8 @@ class CompanyAdminHandler:
                 backend=self._deps.sandbox_backend_name, ok=sbx_ok, detail=sbx_err
             ),
         }
+        if self._deps.plugin_health is not None:
+            backend_health["connector_plugins"] = self._deps.plugin_health
         return ConfigResponseDto(
             config=snap.config.model_dump(mode="json"),
             base_hash=snap.base_hash,
@@ -410,6 +414,8 @@ class CompanyAdminHandler:
                 ),
             )
         secret_ref = store.put_secret(clean_key, value)
+        if self._deps.on_secret_mutated is not None:
+            self._deps.on_secret_mutated(clean_key)
         audit = self._deps.audit or self._deps.bootstrap_deps.audit
         if audit is not None:
             audit.record(
@@ -431,6 +437,8 @@ class CompanyAdminHandler:
         if not clean_key:
             raise ValidationFailedError("Secret key must be non-empty.")
         deleted = self._deps.connectors.secret_store.delete_secret(clean_key)
+        if self._deps.on_secret_mutated is not None:
+            self._deps.on_secret_mutated(clean_key)
         audit = self._deps.audit or self._deps.bootstrap_deps.audit
         if audit is not None:
             audit.record(

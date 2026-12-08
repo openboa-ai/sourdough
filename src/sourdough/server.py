@@ -7,6 +7,7 @@ import inspect
 import os
 import pathlib
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from sourdough.agent.adapters.acp import AcpAdapter
@@ -42,8 +43,12 @@ from sourdough.company import (
     build_core_action_catalog,
 )
 from sourdough.company.admin.board_overview import import_legacy_board_ack
-from sourdough.company.connectors.plugin_loader import load_connector_plugins
+from sourdough.company.connectors.plugin_loader import (
+    discover_connector_plugins,
+    resolve_manifest_dirs,
+)
 from sourdough.foundation.config import ConfigManager, RuntimeConfig
+from sourdough.foundation.contracts.admin import BackendPortHealthDto
 from sourdough.foundation.contracts.events import EventTransport
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.sandbox import SandboxRuntime
@@ -54,6 +59,7 @@ from sourdough.runtime.proxy import (
     AdminIngressDeps,
     DualListenerServer,
     GitPushTracker,
+    LlmCredentialManager,
     LlmProxyService,
     SandboxProxyDeps,
     ShiftTokenRegistry,
@@ -99,20 +105,59 @@ class ControlPlaneRuntime:
 
 
 def _build_connectors_service(
+    data_dir: pathlib.Path,
     state: SqlStateStore,
     secrets: SecretStore,
     events: EventTransport,
     audit: AuditService,
     pause: OperationalPauseService,
-) -> ConnectorService:
-    adapters, presets = load_connector_plugins()
-    return ConnectorService(
+) -> tuple[ConnectorService, BackendPortHealthDto]:
+    loaded = discover_connector_plugins(manifest_dirs=resolve_manifest_dirs(data_dir))
+    if loaded.issues:
+        log = get_logger("sourdough.server")
+        for issue in loaded.issues:
+            log.warning(
+                "connector_plugin_load_issue",
+                source=issue.source,
+                name=issue.name,
+                error=issue.error,
+            )
+    detail = "; ".join(f"{i.source}:{i.name} ({i.error})" for i in loaded.issues) or None
+    health = BackendPortHealthDto(
+        backend=f"2-tier(adapters={len(loaded.adapters)},presets={len(loaded.presets)})",
+        ok=not loaded.issues,
+        detail=detail,
+    )
+    svc = ConnectorService(
         state=state,
         secrets=secrets,
         transport=events,
-        adapters=adapters,
-        hooks=ConnectorServiceHooks(audit=audit, pause_guard=pause, presets=presets),
+        adapters=loaded.adapters,
+        hooks=ConnectorServiceHooks(audit=audit, pause_guard=pause, presets=loaded.presets),
     )
+    return svc, health
+
+
+def _build_llm_proxy(
+    secrets: SecretStore,
+    events: EventTransport,
+    ledger: LedgerService,
+    cfg_provider: Callable[[], RuntimeConfig],
+) -> tuple[LlmProxyService, LlmCredentialManager]:
+    creds = LlmCredentialManager(secrets, transport=events)
+    proxy = LlmProxyService(
+        endpoints={},
+        secret_store=secrets,
+        usage_sink=ledger,
+        oauth_refresher=creds,
+        endpoint_resolver=lambda prov, profile_ref="": resolve_llm_endpoint(
+            cfg_provider(), prov, profile_ref=profile_ref
+        ),
+    )
+    proxy.set_max_requests_per_shift(
+        lambda: cfg_provider().sandbox.policy.max_llm_requests_per_shift
+    )
+    return proxy, creds
 
 
 def build_control_plane(
@@ -179,7 +224,9 @@ def build_control_plane(
         transport=events,
     )
     ledger = LedgerService(state=state, config_provider=_cfg_provider)
-    connectors = _build_connectors_service(state, secrets, events, audit, pause)
+    connectors, plugin_health = _build_connectors_service(
+        data_dir, state, secrets, events, audit, pause
+    )
     catalog = build_core_action_catalog(
         CoreCatalogDeps(
             state=state,
@@ -205,15 +252,7 @@ def build_control_plane(
     )
     sessions = JsonlSessionStore(data_dir)
     git_push_tracker = GitPushTracker()
-    llm_proxy = LlmProxyService(
-        endpoints={},
-        secret_store=secrets,
-        usage_sink=ledger,
-        endpoint_resolver=lambda prov: resolve_llm_endpoint(_cfg_provider(), prov),
-    )
-    llm_proxy.set_max_requests_per_shift(
-        lambda: _cfg_provider().sandbox.policy.max_llm_requests_per_shift
-    )
+    llm_proxy, llm_credentials = _build_llm_proxy(secrets, events, ledger, _cfg_provider)
     runner = AgentShiftRunner(
         sandbox=sandbox,
         adapter=AcpAdapter(),
@@ -264,6 +303,7 @@ def build_control_plane(
             gateway=gateway,
             watchdog=watchdog,
             sweep_idle_sandboxes=getattr(sandbox, "sweep_idle", None),
+            checkpoint_state=state.checkpoint_wal,
         )
     )
     write_lock = getattr(repo, "repo_write_lock", None) or threading.Lock()
@@ -288,6 +328,8 @@ def build_control_plane(
             interrupt_shift=runner.interrupt_shift,
             gateway=gateway,
             llm_proxy=llm_proxy,
+            plugin_health=plugin_health,
+            on_secret_mutated=llm_credentials.invalidate,
         )
     )
     sandbox_app = create_sandbox_proxy_app(
@@ -363,6 +405,18 @@ async def _close_event_transport(events: object) -> None:
 
 async def _serve_with_orchestrator(runtime: ControlPlaneRuntime, *, run_loop: bool) -> None:
     logger = get_logger("sourdough.server")
+    try:
+        outbox_report = await runtime.connectors.reconcile_pending_on_startup()
+        if outbox_report.checked:
+            logger.info(
+                "startup_outbox_reconciled",
+                checked=outbox_report.checked,
+                reconciled=outbox_report.reconciled,
+                transitioned_unknown=outbox_report.transitioned_unknown,
+                errors=outbox_report.errors,
+            )
+    except Exception as exc:
+        logger.warning("startup_outbox_reconcile_error", error=str(exc))
     await runtime.event_hub.start()
     await runtime.connectors.stream_manager.start()
     stop_event = asyncio.Event()

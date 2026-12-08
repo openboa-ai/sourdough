@@ -170,12 +170,30 @@ class SecretsConfig(_StrictModel):
     )
 
 
+class LlmOAuthConfig(_StrictModel):
+    """Optional standard OAuth2 refresh configuration for an LLM provider endpoint."""
+
+    token_url: str
+    client_id: str = ""
+    client_secret_ref: str | None = None
+    body_format: Literal["form", "json"] = "form"
+    proactive_skew_seconds: int = Field(default=300, ge=0, le=3600)
+
+    @field_validator("client_secret_ref")
+    @classmethod
+    def _check_client_secret_ref(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_secret_ref(value, allow_empty=True) or None
+
+
 class LlmProviderEndpointConfig(_StrictModel):
     upstream_base_url: str
     secret_ref: str
     auth_header: str = "Authorization"
     auth_prefix: str = "Bearer "
     billing_mode: Literal["api_usage", "subscription"] = "api_usage"
+    oauth: LlmOAuthConfig | None = None
 
     @field_validator("secret_ref")
     @classmethod

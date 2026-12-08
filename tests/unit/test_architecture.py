@@ -836,3 +836,41 @@ def test_guard_catches_cross_tier_and_sdk_and_pure_clock_violations() -> None:
         "def f(conn, tbl):\n"
         "    return conn.execute(sa.select(tbl)).first()\n",
     )
+
+
+def test_core_repo_domain_neutrality_guard() -> None:
+    """REQ-CW1-02: Forbid vertical-domain tokens inside Core, founding, external, deploy, client."""
+    forbidden_tokens = (
+        "nautilus_trader",
+        "nautilus-arena",
+        "nautilus_api_key",
+        "nautilus_webhook_secret",
+        "doughnut",
+        "quant-hillclimb",
+        "hillclimb",
+    )
+    scan_roots = (
+        REPO_ROOT / "src" / "sourdough",
+        REPO_ROOT / "templates" / "founding",
+        REPO_ROOT / "external",
+        REPO_ROOT / "deploy",
+        REPO_ROOT / "apps" / "client" / "src",
+    )
+    text_exts = {".py", ".ts", ".tsx", ".css", ".json", ".yaml", ".yml", ".md", ".sh", ".toml"}
+    hits: list[str] = []
+    for root in scan_roots:
+        if not root.exists():
+            continue
+        for path in sorted(root.rglob("*")):
+            if not path.is_file():
+                continue
+            if path.suffix.lower() not in text_exts and path.name != "Dockerfile":
+                continue
+            if "node_modules" in path.parts or "__pycache__" in path.parts:
+                continue
+            lowered = path.read_text(encoding="utf-8", errors="ignore").lower()
+            for tok in forbidden_tokens:
+                if tok in lowered:
+                    rel = path.relative_to(REPO_ROOT).as_posix()
+                    hits.append(f"{rel}: forbidden vertical-domain token '{tok}'")
+    assert not hits, "Domain-neutrality violations:\n  " + "\n  ".join(hits)

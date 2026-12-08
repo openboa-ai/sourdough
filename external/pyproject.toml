@@ -28,7 +28,6 @@ packages = [
     "external.connectors.github",
     "external.connectors.http_webhook",
     "external.connectors.mcp",
-    "external.connectors.nautilus_trader",
 ]
 
 [tool.setuptools.package-dir]

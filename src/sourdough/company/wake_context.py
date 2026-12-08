@@ -22,7 +22,8 @@ MAX_WAKE_CONTEXT_BYTES = 12 * 1024
 _MAX_DESC_CHARS = 1500
 _MAX_ENTRY_CHARS = 350
 _MAX_RADAR_BYTES = 1024
-_MAX_MEMORY_HYDRATE_BYTES = 2048
+_MAX_MEMORY_HYDRATE_BYTES = 4096
+_MAX_PROGRESS_HYDRATE_BYTES = 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,7 +257,7 @@ def _render_actionable_radar(
 
 
 def _render_memory_snapshot(repo: RepoStore | None, *, agent_dir: str, default_branch: str) -> str:
-    """Hydrate up to <= 2 KiB of /repo/agents/<id>/MEMORY.md on fresh sessions (ADR-49)."""
+    """Hydrate up to <= 4 KiB of /repo/agents/<id>/MEMORY.md on cold/fresh sessions."""
     if repo is None or not agent_dir.strip():
         return ""
     mem_path = f"{agent_dir.strip('/')}/MEMORY.md"
@@ -270,6 +271,51 @@ def _render_memory_snapshot(repo: RepoStore | None, *, agent_dir: str, default_b
     return _truncate_utf8(
         f"## Personal Memory Snapshot (`{mem_path}`)\n{text}", _MAX_MEMORY_HYDRATE_BYTES
     )
+
+
+def _render_progress_snapshot(
+    repo: RepoStore | None, *, agent_dir: str, default_branch: str
+) -> str:
+    """Hydrate up to <= 1 KiB of /repo/agents/<id>/state/progress.json when non-empty."""
+    if repo is None or not agent_dir.strip():
+        return ""
+    prog_path = f"{agent_dir.strip('/')}/state/progress.json"
+    try:
+        raw = repo.read_file(prog_path, ref=default_branch)
+    except Exception:
+        return ""
+    text = raw.decode("utf-8", errors="replace").strip()
+    if not text or text in {"{}", "[]", "null"}:
+        return ""
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        formatted = text
+    else:
+        if not parsed:
+            return ""
+        formatted = json.dumps(parsed, sort_keys=True, ensure_ascii=False, indent=2)
+    return _truncate_utf8(
+        f"## Desk Progress Snapshot (`{prog_path}`)\n```json\n{formatted}\n```",
+        _MAX_PROGRESS_HYDRATE_BYTES,
+    )
+
+
+def build_cold_start_hydration_md(
+    repo: RepoStore | None, *, agent_dir: str, default_branch: str = "main"
+) -> str:
+    """Assemble scrubbed MEMORY.md (<= 4 KiB) + state/progress.json (<= 1 KiB) for cold starts."""
+    parts = [
+        part
+        for part in (
+            _render_memory_snapshot(repo, agent_dir=agent_dir, default_branch=default_branch),
+            _render_progress_snapshot(repo, agent_dir=agent_dir, default_branch=default_branch),
+        )
+        if part
+    ]
+    if not parts:
+        return ""
+    return scrub_text("\n\n".join(parts))
 
 
 def _extract_batch_work_ids(batch: Sequence[InboxItemRecord]) -> list[str]:
@@ -331,9 +377,11 @@ def build_wake_context_md(
         sections.append(radar)
 
     if opts.hydrate_memory and opts.agent_dir:
-        mem = _render_memory_snapshot(repo, agent_dir=opts.agent_dir, default_branch=default_branch)
-        if mem:
-            sections.append(mem)
+        hydration = build_cold_start_hydration_md(
+            repo, agent_dir=opts.agent_dir, default_branch=default_branch
+        )
+        if hydration:
+            sections.append(hydration)
 
     if not sections:
         return ""

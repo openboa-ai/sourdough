@@ -21,15 +21,10 @@ Sourdough packages its **Three-Plane Architecture** (`Plane 1: Control Plane`, `
 2. **Dual-Listener Proxy Isolation:** Plane 2 sandboxes can reach ONLY `:8000` (`sandbox_proxy`) with an ephemeral `ShiftToken` and have zero network route to `:8080` (`admin_ingress`), `StateStore`, `EventTransport`, or public internet egress.
 3. **Zero Hardcoded Secrets & Zero Ambient Host State:** All state resides under explicit deploy-time mounts/bindings and all credentials resolve strictly inside Plane 1 `SecretStore`.
 
-## Optional Integrated Paper Arena Overlay (`docker-compose.doughnut.yml`)
+## External Drop-In Connector Plugins (`SOURDOUGH_CONNECTOR_MANIFESTS_DIRS`)
 
-Pair Sourdough with a paper-only Doughnut (`nautilus-arena`) instance attached strictly to `sourdough_egress` (unreachable from Plane 2 `sourdough_sandbox_internal`), using role-tiered default profiles (`ceo` -> `gpt-6.2-sol`, `default` -> `gpt-6.1-terra`):
+Sourdough Core stays 100% domain-agnostic. External services and vertical plugin packs attach cleanly without modifying Sourdough:
 
-```sh
-export DOUGHNUT_WEBHOOK_SECRET="whsec_$(openssl rand -base64 24)"
-docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.doughnut.yml up -d --build
-python3 deploy/scripts/bootstrap_quant_stack.py \
-  --admin-url http://127.0.0.1:8080 \
-  --doughnut-internal-url http://nautilus-arena:8090 \
-  --doughnut-health-url http://127.0.0.1:8090/healthz
-```
+- **Tier A (Python Drivers / Packaged Plugins):** Install a Python package declaring `[project.entry-points."sourdough.connectors"]`.
+- **Tier B (Zero-Code Drop-In Manifests):** Mount declarative `*/manifest.json` directories (`manifest_schema_version: 1`) into `/data/plugins/connectors` or any colon-separated path listed in `SOURDOUGH_CONNECTOR_MANIFESTS_DIRS`, and keep sidecar containers attached strictly to `sourdough_egress` (never `sourdough_sandbox_internal`).
+- Pass any external starter company template via `sourdough init --template /path/to/template` or `POST /v1/admin/bootstrap`.

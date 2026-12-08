@@ -212,7 +212,7 @@ flowchart LR
 - **Decision:** Standardize five domain-neutral host completions and one Core connector UI surface:
 
 1. **Independent Top-Level `external/` Package (`sourdough-external-connectors`):**
-   - Protocol drivers (`external/drivers/{http_webhook,mcp}/`), shared webhook verification (`external/sdk/webhook_verify.py`), and declarative per-service manifests (`external/connectors/{github,nautilus_trader,mcp,http_webhook}/manifest.json`) live completely outside `src/sourdough/`, discovered exclusively via `entry_points(group="sourdough.connectors")` (`company/connectors/plugin_loader.py`).
+   - Protocol drivers (`external/drivers/{http_webhook,mcp}/`), shared webhook verification (`external/sdk/webhook_verify.py`), and generic declarative manifests (`external/connectors/{github,mcp,http_webhook}/manifest.json`) live completely outside `src/sourdough/`, discovered via `entry_points(group="sourdough.connectors")` plus Tier-B drop-in manifest directories (`company/connectors/plugin_loader.py`).
    - `external/sdk/webhook_verify.py` extracts raw-body HMAC verification (`standard_webhooks`, `stripe_v1` with multi-`v1=` signatures, `github_sha256`, `hmac_sha256_header`, `<= 300s` replay window, multi-secret rotation ring) as a pure shared helper reused by `http_webhook` and future adapters.
 2. **Opaque Multi-Header & Request-Signing `AuthContext` (Zero DB Schema Churn, Zero Secret Leakage):**
    - Extend `AuthContext` (`foundation/contracts/connector.py`) and `SecretStoreAuthContext` (`company/connectors/auth.py`):

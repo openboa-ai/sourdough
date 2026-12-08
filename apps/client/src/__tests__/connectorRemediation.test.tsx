@@ -44,7 +44,7 @@ function makeBaseConnector(overrides: Partial<ConnectorItem> = {}): ConnectorIte
     connector_id: "conn-1",
     name: "nt_paper",
     adapter_type: "http_webhook",
-    preset_id: "nautilus_trader",
+    preset_id: "demo_service",
     environment: "sandbox",
     auth_kind: "bearer",
     secret_ref: "file:nt_token",
@@ -235,7 +235,7 @@ describe("P0-3: ConnectorAccess logic & zero shared-boundary mutation", () => {
   });
 
   it("ConnectorAccessPanel upserts dedicated conn-grant, revokes stale grant, and NEVER mutates shared boundary", async () => {
-    const conn = makeBaseConnector({ name: "nt_paper", preset_id: "nautilus_trader" });
+    const conn = makeBaseConnector({ name: "nt_paper", preset_id: "demo_service" });
     const quant = makeAgent("quant", "Quant Researcher");
     const sharedStmts = [
       {
@@ -673,7 +673,7 @@ describe("P1-6 & P2: Widget refresh clamp/TTL, instance cache reset, 2-step sync
     expect(screen.getByText("−125.50")).toBeInTheDocument();
   });
 
-  it("ViewBlockRenderer normalizes Doughnut non-numeric-flagged tables and keeps metadata deltas flat", () => {
+  it("ViewBlockRenderer normalizes external connector non-numeric-flagged tables and keeps metadata deltas flat", () => {
     const onRefresh = vi.fn();
     const { container, rerender } = render(
       <Yogurt appearance="light">

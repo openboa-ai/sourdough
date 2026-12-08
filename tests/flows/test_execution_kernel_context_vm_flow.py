@@ -326,7 +326,7 @@ async def test_shift_fsm_settles_on_provisioning_and_git_sync_faults(
         assert row.state == "queued" and row.next_attempt_at_ns > clock.now
 
     for attempt in range(2, 6):
-        clock.now += 400_000_000_000
+        clock.now += 2_000_000_000_000
         runner.next_error = PreconditionFailedError("Sandbox git fetch failed: connection reset")
         out_n = await dispatcher.dispatch_agent("ceo")
         assert out_n.result is not None and out_n.result.error_code == "git_sync_error"

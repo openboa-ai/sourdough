@@ -85,6 +85,7 @@ class ShiftExecutionInput:
     session_scope: str = "main"
     shift_kind: ShiftKind = "standard"
     wake_context_md: str = ""
+    cold_start_hydration_md: str = ""
     role: str = ""
     consolidation_digest: bytes | None = None
     consolidation_outcomes_digest: bytes | None = None

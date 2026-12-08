@@ -13,6 +13,38 @@ from sourdough.foundation.contracts.proxy import UsageRecordInput, UsageSink
 from sourdough.foundation.contracts.state_models import BillingMode
 from sourdough.runtime.proxy.llm_codec import ProviderEndpoint, extract_tokens_from_body
 
+_MAX_USAGE_HEAD_BYTES = 64 * 1024
+_MAX_USAGE_TAIL_BYTES = 512 * 1024
+
+
+class BoundedUsageCapture:
+    """Bounded head+tail byte collector so multi-MiB SSE streams cannot OOM Plane 1."""
+
+    __slots__ = ("_head", "_tail", "_truncated")
+
+    def __init__(self) -> None:
+        self._head = bytearray()
+        self._tail = bytearray()
+        self._truncated = False
+
+    def feed(self, chunk: bytes) -> None:
+        if len(self._head) < _MAX_USAGE_HEAD_BYTES:
+            take = min(len(chunk), _MAX_USAGE_HEAD_BYTES - len(self._head))
+            self._head.extend(chunk[:take])
+            chunk = chunk[take:]
+        if not chunk:
+            return
+        self._tail.extend(chunk)
+        if len(self._tail) > _MAX_USAGE_TAIL_BYTES:
+            del self._tail[: len(self._tail) - _MAX_USAGE_TAIL_BYTES]
+            self._truncated = True
+
+    def snapshot(self) -> bytes:
+        if not self._tail:
+            return bytes(self._head)
+        sep = b"\n" if self._truncated else b""
+        return bytes(self._head) + sep + bytes(self._tail)
+
 
 @dataclass
 class _UsageTotals:

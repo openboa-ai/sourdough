@@ -187,6 +187,16 @@ class SqlStateStore:
     def begin_read(self) -> SqlUnitOfWork:
         return SqlUnitOfWork(self._read_engine, read_only=True)
 
+    def checkpoint_wal(self) -> tuple[int, int, int] | None:
+        """Run non-blocking SQLite `PRAGMA wal_checkpoint(PASSIVE)` to bound WAL size."""
+        if not self._is_sqlite or self._is_memory:
+            return None
+        with self._write_engine.connect() as conn:
+            row = conn.exec_driver_sql("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        if row is None:
+            return None
+        return (int(row[0]), int(row[1]), int(row[2]))
+
     def close(self) -> None:
         if self._read_engine is not self._write_engine:
             self._read_engine.dispose()

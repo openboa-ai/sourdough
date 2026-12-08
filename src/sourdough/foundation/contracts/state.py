@@ -85,12 +85,19 @@ class PolicyStore(Protocol):
         *,
         expected_version: int | None = None,
     ) -> PolicyRecord: ...
+    def get_binding(self, binding_id: str) -> PolicyBindingRecord | None: ...
     def list_active_bindings(
         self,
         subject_id: str,
         *,
         now_ns: int,
         binding_kind: BindingKind | None = None,
+    ) -> Sequence[PolicyBindingRecord]: ...
+    def list_active_bindings_for_policy(
+        self,
+        policy_id: str,
+        *,
+        now_ns: int,
     ) -> Sequence[PolicyBindingRecord]: ...
     def bind_policy(self, binding: PolicyBindingRecord) -> None: ...
     def revoke_binding(self, binding_id: str, *, revoked_at_ns: int) -> bool: ...

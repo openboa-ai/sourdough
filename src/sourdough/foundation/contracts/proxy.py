@@ -62,6 +62,26 @@ class ShiftPrincipal:
     correlation_id: str = ""
     causation_id: str | None = None
     max_llm_requests: int = 0
+    profile_ref: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class RefreshedLlmCredential:
+    """Rotated upstream LLM OAuth credential payload ready for SecretStore persistence."""
+
+    raw_secret: str
+    expires_at_ns: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LlmAuthAlert:
+    """Deduplicated Plane 1 LLM OAuth permanent failure alert requiring Board re-login."""
+
+    secret_key: str
+    provider: str
+    reason_code: str
+    message: str
+    occurred_at_ns: int
 
 
 @dataclass(frozen=True, slots=True)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import threading
 from collections.abc import Sequence
 
 from sourdough.agent.state_dir import AgentStateDir
@@ -11,19 +12,64 @@ from sourdough.foundation.contracts.execution import SessionRecord
 from sourdough.foundation.scrubbing import scrub_value
 from sourdough.foundation.telemetry import get_logger
 
+DEFAULT_MAX_SESSION_FILES = 500
 _log = get_logger("sourdough.sessions")
 
 
 class JsonlSessionStore:
-    """Appends and reads redacted Shift transcript records strictly under AgentStateDir."""
+    """Appends and reads redacted Shift transcript records with bounded rolling retention."""
 
-    def __init__(self, data_dir: pathlib.Path) -> None:
+    def __init__(
+        self, data_dir: pathlib.Path, *, max_files: int = DEFAULT_MAX_SESSION_FILES
+    ) -> None:
         self._data_dir = data_dir
+        self._max_files = max(1, max_files)
+        self._lock = threading.Lock()
+        self._index: dict[str, list[str]] = {}
+        self._dir_mtime_ns: dict[str, int] = {}
 
     def _session_file(self, agent_id: str, shift_id: str) -> pathlib.Path:
         state_dir = AgentStateDir(self._data_dir, agent_id)
         state_dir.ensure_dirs()
         return state_dir.sessions_dir / f"{shift_id}.jsonl"
+
+    def _sync_index_locked(self, agent_id: str, sessions_dir: pathlib.Path) -> list[str]:
+        try:
+            current_mtime = sessions_dir.stat().st_mtime_ns
+        except OSError:
+            self._index.pop(agent_id, None)
+            self._dir_mtime_ns.pop(agent_id, None)
+            return []
+        if agent_id in self._index and self._dir_mtime_ns.get(agent_id) == current_mtime:
+            return self._index[agent_id]
+        files = sorted(
+            sessions_dir.glob("*.jsonl"),
+            key=lambda p: (p.stat().st_mtime_ns, p.name),
+        )
+        names = [p.name for p in files]
+        self._index[agent_id] = names
+        self._dir_mtime_ns[agent_id] = current_mtime
+        return names
+
+    def _record_and_prune_locked(
+        self, agent_id: str, sessions_dir: pathlib.Path, filename: str
+    ) -> None:
+        names = self._index.get(agent_id)
+        if names is None:
+            names = self._sync_index_locked(agent_id, sessions_dir)
+        if filename in names:
+            names.remove(filename)
+        names.append(filename)
+        while len(names) > self._max_files:
+            oldest = names.pop(0)
+            try:
+                (sessions_dir / oldest).unlink(missing_ok=True)
+            except OSError as exc:
+                _log.warning("session_jsonl_prune_failed", path=oldest, error=str(exc))
+        try:
+            self._dir_mtime_ns[agent_id] = sessions_dir.stat().st_mtime_ns
+        except OSError:
+            self._dir_mtime_ns.pop(agent_id, None)
 
     def append(self, agent_id: str, record: SessionRecord) -> None:
         path = self._session_file(agent_id, record.shift_id)
@@ -38,22 +84,25 @@ class JsonlSessionStore:
             sort_keys=True,
             ensure_ascii=False,
         )
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
+        with self._lock:
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+            self._record_and_prune_locked(agent_id, path.parent, path.name)
 
     def read_recent(self, agent_id: str, *, limit: int = 50) -> Sequence[SessionRecord]:
         state_dir = AgentStateDir(self._data_dir, agent_id)
-        if not state_dir.sessions_dir.exists():
+        sessions_dir = state_dir.sessions_dir
+        if not sessions_dir.exists():
             return ()
         cap = max(1, limit)
-        files = sorted(
-            state_dir.sessions_dir.glob("*.jsonl"),
-            key=lambda p: (p.stat().st_mtime_ns, p.name),
-            reverse=True,
-        )
+        with self._lock:
+            ordered_names = list(reversed(self._sync_index_locked(agent_id, sessions_dir)))
         chunks: list[list[SessionRecord]] = []
         collected = 0
-        for path in files:
+        for name in ordered_names:
+            path = sessions_dir / name
+            if not path.is_file():
+                continue
             recs = self._read_file(path)
             if not recs:
                 continue
@@ -91,7 +140,10 @@ class JsonlSessionStore:
     @staticmethod
     def _read_file(path: pathlib.Path) -> list[SessionRecord]:
         records: list[SessionRecord] = []
-        raw_text = path.read_bytes().decode("utf-8", errors="replace")
+        try:
+            raw_text = path.read_bytes().decode("utf-8", errors="replace")
+        except FileNotFoundError:
+            return records
         for line_no, raw in enumerate(raw_text.splitlines(), start=1):
             if not raw.strip():
                 continue

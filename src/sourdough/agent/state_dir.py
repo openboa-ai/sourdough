@@ -158,8 +158,8 @@ def build_layer1_playbooks() -> dict[str, bytes]:
     }
 
 
-def render_shift_prompt(shift: ShiftExecutionInput) -> bytes:
-    """Render bounded /tmp/shift_prompt.md with optional wake context & untrusted framing."""
+def render_shift_prompt(shift: ShiftExecutionInput, *, warm_sandbox: bool = False) -> bytes:
+    """Render bounded /tmp/shift_prompt.md with wake context, cold hydration & untrusted framing."""
     header = (
         f"# Shift Trigger (`{shift.shift_id}`)\n"
         f"- Instance: `{shift.instance_id}` | Employee: `{shift.agent_id}`\n"
@@ -192,6 +192,13 @@ def render_shift_prompt(shift: ShiftExecutionInput) -> bytes:
         )
     if shift.wake_context_md.strip():
         parts.append(f"{shift.wake_context_md.strip()}\n\n")
+    if (
+        shift.cold_start_hydration_md.strip()
+        and (not warm_sandbox or shift.reset_session)
+        and "## Personal Memory Snapshot" not in shift.wake_context_md
+        and "## Desk Progress Snapshot" not in shift.wake_context_md
+    ):
+        parts.append(f"{shift.cold_start_hydration_md.strip()}\n\n")
     parts.append("## Claimed Events\n")
     for ev in shift.triggers:
         safe_payload = scrub_value(dict(ev.payload))
