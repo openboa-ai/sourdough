@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 import ipaddress
 import pathlib
 import socket
 import threading
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any
 
 import uvicorn
+from fastapi import FastAPI
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -30,58 +30,13 @@ from sourdough.runtime.proxy.actions import (
 )
 from sourdough.runtime.proxy.admin import (
     AdminIngressDeps,
-    handle_admin_action_call,
-    handle_bootstrap,
-    handle_connector_view,
-    handle_export,
-    handle_get_config,
-    handle_healthz,
-    handle_patch_config,
-    handle_pause_engage,
-    handle_pause_resume,
-    handle_sse_stream,
-    handle_status,
-    handle_webhook,
+    build_admin_exception_handlers,
+    build_core_admin_router,
 )
-from sourdough.runtime.proxy.admin_audit import (
-    handle_agent_steer,
-    handle_list_shifts,
-    handle_repo_agent_rollback,
-    handle_repo_diff,
-    handle_repo_file,
-    handle_repo_file_write,
-    handle_repo_files,
-    handle_repo_log,
-    handle_shift_transcript,
-)
-from sourdough.runtime.proxy.admin_connectors import (
-    handle_delete_connector,
-    handle_delete_secret,
-    handle_list_connector_catalog,
-    handle_list_connectors,
-    handle_put_secret,
-    handle_reconcile_connector,
-    handle_register_connector,
-    handle_sync_connector,
-    handle_test_connector,
-)
-from sourdough.runtime.proxy.admin_production import (
-    handle_approve_work,
-    handle_board_ack,
-    handle_callback_connector_oauth,
-    handle_cancel_inbox,
-    handle_digest,
-    handle_list_app_views,
-    handle_list_briefings,
-    handle_list_inbox,
-    handle_overview,
-    handle_patch_connector,
-    handle_render_app_view,
-    handle_repo_branches,
-    handle_resolve_outbox,
-    handle_retry_inbox,
-    handle_start_connector_oauth,
-)
+from sourdough.runtime.proxy.admin_audit import build_audit_admin_router
+from sourdough.runtime.proxy.admin_connectors import build_connectors_admin_router
+from sourdough.runtime.proxy.admin_production import build_production_admin_router
+from sourdough.runtime.proxy.admin_schemas import ProblemDetailsResponse
 from sourdough.runtime.proxy.admin_security import (
     AdminSecurityConfig,
     build_admin_middleware,
@@ -91,10 +46,6 @@ from sourdough.runtime.proxy.body import build_problem_exception_handlers, probl
 from sourdough.runtime.proxy.git import GitProxyDeps, GitPushTracker, handle_git_proxy
 from sourdough.runtime.proxy.llm import LlmProxyService
 from sourdough.runtime.proxy.tokens import ShiftTokenRegistry
-
-
-class _AdminHandlerFn(Protocol):
-    async def __call__(self, request: Request, deps: AdminIngressDeps) -> Response: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,7 +64,7 @@ class SandboxProxyDeps:
 
 
 def create_sandbox_proxy_app(deps: SandboxProxyDeps) -> Starlette:
-    """Build :8000 sandbox_proxy ASGI app (Plane 2 ONLY; zero admin/webhook routes)."""
+    """Build :8000 sandbox_proxy ASGI app (Plane 2 ONLY; thin Starlette, zero admin routes)."""
 
     async def _list(request: Request) -> JSONResponse:
         return await handle_list_actions(
@@ -171,72 +122,56 @@ def create_sandbox_proxy_app(deps: SandboxProxyDeps) -> Starlette:
     return Starlette(routes=routes, exception_handlers=build_problem_exception_handlers())
 
 
-_ADMIN_ROUTE_SPECS: tuple[tuple[str, _AdminHandlerFn, str], ...] = (
-    ("/healthz", handle_healthz, "GET"),
-    ("/v1/admin/status", handle_status, "GET"),
-    ("/v1/admin/overview", handle_overview, "GET"),
-    ("/v1/admin/digest", handle_digest, "GET"),
-    ("/v1/admin/board/ack", handle_board_ack, "POST"),
-    ("/v1/admin/config", handle_get_config, "GET"),
-    ("/v1/admin/config", handle_patch_config, "PATCH"),
-    ("/v1/admin/bootstrap", handle_bootstrap, "POST"),
-    ("/v1/admin/export", handle_export, "POST"),
-    ("/v1/admin/pause", handle_pause_engage, "POST"),
-    ("/v1/admin/pause/{scope:path}", handle_pause_resume, "DELETE"),
-    ("/v1/admin/connectors/catalog", handle_list_connector_catalog, "GET"),
-    ("/v1/admin/connectors/oauth/callback", handle_callback_connector_oauth, "GET"),
-    ("/v1/admin/connectors/oauth/callback", handle_callback_connector_oauth, "POST"),
-    ("/v1/admin/connectors", handle_list_connectors, "GET"),
-    ("/v1/admin/connectors", handle_register_connector, "POST"),
-    ("/v1/admin/connectors/{name:str}/sync", handle_sync_connector, "POST"),
-    ("/v1/admin/connectors/{name:str}/test", handle_test_connector, "POST"),
-    ("/v1/admin/connectors/{name:str}/reconcile", handle_reconcile_connector, "POST"),
-    ("/v1/admin/connectors/{name:str}/oauth/start", handle_start_connector_oauth, "POST"),
-    ("/v1/admin/connectors/{name:str}/oauth/callback", handle_callback_connector_oauth, "GET"),
-    ("/v1/admin/connectors/{name:str}/oauth/callback", handle_callback_connector_oauth, "POST"),
-    ("/v1/admin/connectors/{name:str}", handle_patch_connector, "PATCH"),
-    ("/v1/admin/connectors/{name:str}", handle_delete_connector, "DELETE"),
-    ("/v1/admin/secrets/{key:str}", handle_put_secret, "PUT"),
-    ("/v1/admin/secrets/{key:str}", handle_delete_secret, "DELETE"),
-    ("/v1/admin/repos/files", handle_repo_files, "GET"),
-    ("/v1/admin/repos/file", handle_repo_file, "GET"),
-    ("/v1/admin/repos/file", handle_repo_file_write, "PUT"),
-    ("/v1/admin/repos/log", handle_repo_log, "GET"),
-    ("/v1/admin/repos/diff", handle_repo_diff, "GET"),
-    ("/v1/admin/repos/branches", handle_repo_branches, "GET"),
-    ("/v1/admin/repos/agents/{agent_id:str}/rollback", handle_repo_agent_rollback, "POST"),
-    ("/v1/admin/shifts", handle_list_shifts, "GET"),
-    ("/v1/admin/shifts/{shift_id:str}/transcript", handle_shift_transcript, "GET"),
-    ("/v1/admin/agents/{agent_id:str}/steer", handle_agent_steer, "POST"),
-    ("/v1/admin/work/{work_id:str}/approve", handle_approve_work, "POST"),
-    ("/v1/admin/briefings", handle_list_briefings, "GET"),
-    ("/v1/admin/inbox", handle_list_inbox, "GET"),
-    ("/v1/admin/inbox/{item_id:str}/retry", handle_retry_inbox, "POST"),
-    ("/v1/admin/inbox/{item_id:str}/cancel", handle_cancel_inbox, "POST"),
-    ("/v1/admin/outbox/{outbox_id:str}/resolve", handle_resolve_outbox, "POST"),
-    ("/v1/admin/views", handle_list_app_views, "GET"),
-    ("/v1/admin/views/{view_id:path}/render", handle_render_app_view, "GET"),
-    ("/v1/admin/actions/call", handle_admin_action_call, "POST"),
-    ("/v1/admin/events/stream", handle_sse_stream, "GET"),
-    ("/v1/connectors/{name:str}/views/{view_id:str}", handle_connector_view, "GET"),
-    ("/v1/webhooks/{name:str}", handle_webhook, "POST"),
-)
+def _rewrite_problem_json_422(schema: dict[str, Any]) -> dict[str, Any]:
+    """Declare RFC 9457 application/problem+json on every 422 OpenAPI response entry."""
+    for methods in schema.get("paths", {}).values():
+        if not isinstance(methods, dict):
+            continue
+        for operation in methods.values():
+            if not isinstance(operation, dict):
+                continue
+            resp_422 = operation.get("responses", {}).get("422")
+            content = resp_422.get("content") if isinstance(resp_422, dict) else None
+            if isinstance(content, dict) and "application/json" in content:
+                content["application/problem+json"] = content.pop("application/json")
+    return schema
 
 
-def create_admin_ingress_app(deps: AdminIngressDeps) -> Starlette:
-    """Build :8080 admin_ingress ASGI app (Board/CLI, SSE, Audit, Webhooks, Views & SPA)."""
-    routes = [
-        Route(path, functools.partial(fn, deps=deps), methods=[method])
-        for path, fn, method in _ADMIN_ROUTE_SPECS
-    ]
+class _AdminFastAPI(FastAPI):
+    """FastAPI app whose OpenAPI 422 responses truthfully declare application/problem+json."""
+
+    def openapi(self) -> dict[str, Any]:
+        if self.openapi_schema is not None:
+            return self.openapi_schema
+        self.openapi_schema = _rewrite_problem_json_422(super().openapi())
+        return self.openapi_schema
+
+
+def create_admin_ingress_app(deps: AdminIngressDeps) -> FastAPI:
+    """Build :8080 admin_ingress FastAPI app (Board/CLI, SSE, Audit, Webhooks, Views & SPA)."""
     sec = deps.security or AdminSecurityConfig()
-    if sec.client_dist_dir is not None:
-        routes.append(build_spa_route(sec.client_dist_dir))
-    return Starlette(
-        routes=routes,
+    app = _AdminFastAPI(
+        title="Sourdough Control Plane Admin API",
+        version="0.1.0",
+        openapi_url="/v1/admin/openapi.json",
+        docs_url=None,
+        redoc_url=None,
         middleware=build_admin_middleware(sec),
-        exception_handlers=build_problem_exception_handlers(),
+        exception_handlers=build_admin_exception_handlers(),
+        responses={
+            422: {
+                "model": ProblemDetailsResponse,
+                "description": "RFC 9457 Validation Error",
+            }
+        },
     )
+    app.include_router(build_core_admin_router(deps))
+    app.include_router(build_connectors_admin_router(deps))
+    app.include_router(build_audit_admin_router(deps))
+    app.include_router(build_production_admin_router(deps))
+    if sec.client_dist_dir is not None:
+        app.router.routes.append(build_spa_route(sec.client_dist_dir))
+    return app
 
 
 def _resolve_bind_host(host: str) -> str:

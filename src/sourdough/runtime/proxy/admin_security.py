@@ -13,7 +13,7 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Route
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from sourdough.foundation.errors import (
     NotFoundError,
@@ -23,7 +23,13 @@ from sourdough.foundation.errors import (
     ValidationFailedError,
 )
 from sourdough.foundation.telemetry import current_trace_id
-from sourdough.runtime.proxy.body import problem_json
+from sourdough.runtime.proxy.body import (
+    MAX_ADMIN_JSON_BYTES,
+    MAX_BOOTSTRAP_BODY_BYTES,
+    MAX_WEBHOOK_BODY_BYTES,
+    problem_json,
+    validate_content_length_headers,
+)
 
 _ACTOR_ID_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,31}:[a-zA-Z0-9_.:@-]{1,96}$")
 
@@ -140,6 +146,10 @@ class AdminBearerAuthMiddleware:
         await self.app(scope, receive, send)
 
 
+def _extract_headers(headers: list[tuple[bytes, bytes]], name: bytes) -> list[str]:
+    return [raw_val.decode("latin-1") for raw_key, raw_val in headers if raw_key.lower() == name]
+
+
 def _extract_header(headers: list[tuple[bytes, bytes]], name: bytes) -> str | None:
     for raw_key, raw_val in headers:
         if raw_key.lower() == name:
@@ -177,8 +187,77 @@ class AdminActorGuardMiddleware:
         await self.app(scope, receive, send)
 
 
+def _body_limit_for_path(path: str) -> tuple[int, str]:
+    if path == "/v1/admin/bootstrap":
+        return MAX_BOOTSTRAP_BODY_BYTES, "Bootstrap body"
+    if path.startswith("/v1/webhooks/"):
+        return MAX_WEBHOOK_BODY_BYTES, "Webhook payload"
+    return MAX_ADMIN_JSON_BYTES, "Request body"
+
+
+def _problem_asgi_response(exc: SourdoughError, path: str) -> JSONResponse:
+    return JSONResponse(
+        exc.to_problem_details(instance=path, trace_id=current_trace_id()),
+        status_code=exc.status_code,
+        media_type="application/problem+json",
+    )
+
+
+def _wrap_bounded_receive(receive: Receive, *, max_bytes: int, label: str) -> Receive:
+    seen = 0
+
+    async def _bounded_receive() -> Message:
+        nonlocal seen
+        message = await receive()
+        if message.get("type") == "http.request":
+            chunk = message.get("body", b"")
+            if isinstance(chunk, bytes | bytearray):
+                seen += len(chunk)
+            if seen > max_bytes:
+                raise ValidationFailedError(f"{label} exceeds {max_bytes} byte limit.")
+        return message
+
+    return _bounded_receive
+
+
+class AdminBodyLimitMiddleware:
+    """Pure ASGI body byte-cap guard executed before FastAPI buffers or parses payloads."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or str(scope.get("method", "GET")).upper() == "OPTIONS":
+            await self.app(scope, receive, send)
+            return
+        path = str(scope.get("path", "/"))
+        max_bytes, label = _body_limit_for_path(path)
+        raw_lengths = _extract_headers(list(scope.get("headers", ())), b"content-length")
+        try:
+            validate_content_length_headers(raw_lengths, max_bytes=max_bytes, label=label)
+        except SourdoughError as exc:
+            await _problem_asgi_response(exc, path)(scope, receive, send)
+            return
+
+        response_started = False
+
+        async def _tracked_send(message: Message) -> None:
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        bounded_receive = _wrap_bounded_receive(receive, max_bytes=max_bytes, label=label)
+        try:
+            await self.app(scope, bounded_receive, _tracked_send)
+        except ValidationFailedError as exc:
+            if response_started:
+                raise
+            await _problem_asgi_response(exc, path)(scope, receive, send)
+
+
 def build_admin_middleware(security: AdminSecurityConfig | None) -> list[Middleware]:
-    """Compose outermost CORS middleware, optional Bearer auth, and actor guard."""
+    """Compose outermost CORS middleware, optional Bearer auth, actor guard, and body cap."""
     cfg = security or AdminSecurityConfig()
     origins = ["zero://app", *cfg.cors_origins]
     middleware: list[Middleware] = [
@@ -194,6 +273,7 @@ def build_admin_middleware(security: AdminSecurityConfig | None) -> list[Middlew
     if cfg.admin_token:
         middleware.append(Middleware(AdminBearerAuthMiddleware, admin_token=cfg.admin_token))
     middleware.append(Middleware(AdminActorGuardMiddleware, security=security))
+    middleware.append(Middleware(AdminBodyLimitMiddleware))
     return middleware
 
 
@@ -218,6 +298,7 @@ def build_spa_route(dist_dir: pathlib.Path) -> Route:
 
 __all__ = [
     "AdminBearerAuthMiddleware",
+    "AdminBodyLimitMiddleware",
     "AdminSecurityConfig",
     "build_admin_middleware",
     "build_spa_route",

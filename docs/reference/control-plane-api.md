@@ -23,12 +23,16 @@ Bound strictly to the internal sandbox network. Authenticated exclusively via `A
 
 ## 2. `:8080` Admin Ingress (`admin_ingress`)
 
-Bound strictly to operator/external network. Supports `X-Sourdough-Actor` validated against `company.admin_ids` (plus optional bearer auth when configured) and serves the optional Board Client SPA when built.
+Implemented on **FastAPI** with typed Pydantic v2 request/response schemas (`src/sourdough/runtime/proxy/admin*.py`) while `:8000` `sandbox_proxy` stays on thin **Starlette** with zero schema exposure to Plane 2. Bound strictly to the operator/external network, enforces pre-parse request body byte caps, converts FastAPI/Pydantic validation errors into canonical RFC 9457 `application/problem+json` without echoing caller values, validates `X-Sourdough-Actor` against `company.admin_ids` (plus optional bearer auth when configured), and serves the optional Board Client SPA when built.
+
+- **OpenAPI 3.1 Schema:** Served live at `GET /v1/admin/openapi.json` (protected by the same `/v1/admin/*` bearer-auth and actor-guard middleware; `/docs` and `/redoc` are disabled so nothing collides with the mounted Board Client SPA).
+- **Deterministic Export & Drift Check:** Committed at `apps/client/src/api/openapi.json` and generated offline via `python3 scripts/export_openapi.py` (`--check` fails non-zero if committed JSON drifts from the live FastAPI schema).
 
 ### Health, Overview, Config & Lifecycle
 | Method | Route | Purpose |
 |---|---|---|
 | `GET` | `/healthz` | Control Plane liveness probe |
+| `GET` | `/v1/admin/openapi.json` | Protected OpenAPI 3.1 specification for all `:8080` Admin Ingress routes |
 | `GET` | `/v1/admin/status` | Instance status, pause state, agent/work/connector counts |
 | `GET` | `/v1/admin/overview` | Board oversight projection (alerts, escalations, active work) |
 | `GET` | `/v1/admin/digest` | Executive summary digest |
@@ -91,4 +95,4 @@ Bound strictly to operator/external network. Supports `X-Sourdough-Actor` valida
 
 ## Target Evolution (Proposed RFC)
 
-Migrating `:8080` to **FastAPI** with automatic `openapi.json` generation while keeping `:8000` on thin Starlette is specified in **[RFC 03](../engineering/rfcs/03-fastapi-admin-and-typed-client.md)**.
+Client typed code generation (`openapi-typescript` / `openapi-fetch` + `@tanstack/react-query` consuming `apps/client/src/api/openapi.json`) and the 6-Workspace Company Factory IA remain tracked in **[RFC 03](../engineering/rfcs/03-fastapi-admin-and-typed-client.md)**.

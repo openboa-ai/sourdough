@@ -1,169 +1,198 @@
-"""Admin Ingress (:8080) repo audit, rollback, shift transcript & operator steer routes."""
+"""Admin Ingress (:8080) FastAPI router for repo audit, rollback, shifts & operator steer."""
 
 from __future__ import annotations
 
-from starlette.requests import Request
-from starlette.responses import JSONResponse
+from typing import Annotated, Any
 
-from sourdough.foundation.errors import NotFoundError, SourdoughError, ValidationFailedError
-from sourdough.runtime.proxy.admin import (
-    AdminIngressDeps,
-    extract_admin_actor,
-    problem_response,
+from fastapi import APIRouter, Query, Request
+
+from sourdough.foundation.contracts.proxy import AdminAuditHandler, AdminProductionHandler
+from sourdough.foundation.errors import NotFoundError
+from sourdough.runtime.proxy.admin import AdminIngressDeps, dto_to_dict, extract_admin_actor
+from sourdough.runtime.proxy.admin_schemas import Limit20Query, Limit30Query
+from sourdough.runtime.proxy.admin_schemas_ops import (
+    AgentSteerRequest,
+    AgentSteerResponse,
+    RepoBranchesResponse,
+    RepoDiffResponse,
+    RepoFileContentResponse,
+    RepoFilesResponse,
+    RepoFileWriteRequest,
+    RepoFileWriteResponse,
+    RepoLogResponse,
+    RepoRollbackRequest,
+    RepoRollbackResponse,
+    ShiftListResponse,
+    ShiftTranscriptResponse,
 )
-from sourdough.runtime.proxy.body import dataclass_to_json_response, read_json_object
 
 
-def _parse_int_query(request: Request, name: str, default: int) -> int:
-    raw = request.query_params.get(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        return int(raw.strip())
-    except ValueError as exc:
-        raise ValidationFailedError(f"Query parameter '{name}' must be an integer.") from exc
-
-
-async def handle_repo_files(request: Request, deps: AdminIngressDeps) -> JSONResponse:
+def _require_audit(deps: AdminIngressDeps, label: str) -> AdminAuditHandler:
     if deps.admin_audit is None:
-        return problem_response(NotFoundError("Repo audit endpoint not enabled."), request)
-    try:
-        ref = request.query_params.get("ref", "main")
-        prefix = request.query_params.get("prefix", "")
-        return dataclass_to_json_response(
-            await deps.admin_audit.list_repo_files(ref=ref, prefix=prefix)
-        )
-    except SourdoughError as exc:
-        return problem_response(exc, request)
+        raise NotFoundError(f"{label} endpoint not enabled.")
+    return deps.admin_audit
 
 
-async def handle_repo_file(request: Request, deps: AdminIngressDeps) -> JSONResponse:
-    if deps.admin_audit is None:
-        return problem_response(NotFoundError("Repo audit endpoint not enabled."), request)
-    try:
-        path = request.query_params.get("path", "")
-        ref = request.query_params.get("ref", "main")
-        return dataclass_to_json_response(await deps.admin_audit.read_repo_file(path, ref=ref))
-    except SourdoughError as exc:
-        return problem_response(exc, request)
+def _require_prod(deps: AdminIngressDeps, label: str) -> AdminProductionHandler:
+    if deps.admin_prod is None:
+        raise NotFoundError(f"{label} endpoint not enabled.")
+    return deps.admin_prod
 
 
-async def handle_repo_file_write(request: Request, deps: AdminIngressDeps) -> JSONResponse:
-    if deps.admin_audit is None:
-        return problem_response(NotFoundError("Repo write endpoint not enabled."), request)
-    try:
-        body = await read_json_object(request, label="Repo file write body")
-        path = body.get("path")
-        content = body.get("content")
-        if not isinstance(path, str) or not path.strip():
-            raise ValidationFailedError("Repo write requires non-empty string 'path'.")
-        if not isinstance(content, str):
-            raise ValidationFailedError("Repo write requires string 'content'.")
-        exp_sha = body.get("expected_blob_sha")
-        if exp_sha is not None and not isinstance(exp_sha, str):
-            raise ValidationFailedError("Field 'expected_blob_sha' must be a string or null.")
-        msg = body.get("message", "")
-        if not isinstance(msg, str):
-            raise ValidationFailedError("Field 'message' must be a string.")
+def _register_repo_routes(router: APIRouter, deps: AdminIngressDeps) -> None:
+    @router.get(
+        "/v1/admin/repos/files",
+        operation_id="list_repo_files",
+        tags=["repo"],
+        response_model=RepoFilesResponse,
+    )
+    async def list_repo_files(
+        ref: str = Query(default="main"),
+        prefix: str = Query(default=""),
+    ) -> dict[str, Any]:
+        audit = _require_audit(deps, "Repo audit")
+        return dto_to_dict(await audit.list_repo_files(ref=ref, prefix=prefix))
+
+    @router.get(
+        "/v1/admin/repos/file",
+        operation_id="read_repo_file",
+        tags=["repo"],
+        response_model=RepoFileContentResponse,
+    )
+    async def read_repo_file(
+        path: str = Query(default=""),
+        ref: str = Query(default="main"),
+    ) -> dict[str, Any]:
+        audit = _require_audit(deps, "Repo audit")
+        return dto_to_dict(await audit.read_repo_file(path, ref=ref))
+
+    @router.put(
+        "/v1/admin/repos/file",
+        operation_id="write_repo_file",
+        tags=["repo"],
+        response_model=RepoFileWriteResponse,
+    )
+    async def write_repo_file(request: Request, body: RepoFileWriteRequest) -> dict[str, Any]:
+        audit = _require_audit(deps, "Repo write")
         actor = extract_admin_actor(request, deps)
-        res = await deps.admin_audit.write_repo_file(
-            path, content, expected_blob_sha=exp_sha, message=msg, actor_id=actor
-        )
-        return dataclass_to_json_response(res)
-    except SourdoughError as exc:
-        return problem_response(exc, request)
-
-
-async def handle_repo_log(request: Request, deps: AdminIngressDeps) -> JSONResponse:
-    if deps.admin_audit is None:
-        return problem_response(NotFoundError("Repo audit endpoint not enabled."), request)
-    try:
-        ref = request.query_params.get("ref", "main")
-        path = request.query_params.get("path", "")
-        limit = _parse_int_query(request, "limit", 20)
-        return dataclass_to_json_response(
-            await deps.admin_audit.list_repo_log(ref=ref, path=path, limit=limit)
-        )
-    except SourdoughError as exc:
-        return problem_response(exc, request)
-
-
-async def handle_repo_diff(request: Request, deps: AdminIngressDeps) -> JSONResponse:
-    if deps.admin_audit is None:
-        return problem_response(NotFoundError("Repo audit endpoint not enabled."), request)
-    try:
-        base = request.query_params.get("base", "")
-        head = request.query_params.get("head", "")
-        path = request.query_params.get("path", "")
-        return dataclass_to_json_response(await deps.admin_audit.diff_repo(base, head, path=path))
-    except SourdoughError as exc:
-        return problem_response(exc, request)
-
-
-async def handle_repo_agent_rollback(request: Request, deps: AdminIngressDeps) -> JSONResponse:
-    if deps.admin_audit is None:
-        return problem_response(NotFoundError("Repo rollback endpoint not enabled."), request)
-    try:
-        body = await read_json_object(request, label="Rollback body")
-        if not isinstance(body.get("target_sha"), str):
-            raise ValidationFailedError("Rollback requires JSON object with string 'target_sha'.")
-        agent_id = str(request.path_params["agent_id"])
-        actor = extract_admin_actor(request, deps)
-        res = await deps.admin_audit.rollback_agent_repo(
-            agent_id,
-            target_sha=body["target_sha"],
-            reason=str(body.get("reason", "")),
-            actor_id=actor,
-        )
-        return dataclass_to_json_response(res)
-    except SourdoughError as exc:
-        return problem_response(exc, request)
-
-
-async def handle_list_shifts(request: Request, deps: AdminIngressDeps) -> JSONResponse:
-    if deps.admin_audit is None:
-        return problem_response(NotFoundError("Shifts endpoint not enabled."), request)
-    try:
-        agent_id = request.query_params.get("agent_id") or None
-        status = request.query_params.get("status") or None
-        cursor = request.query_params.get("cursor") or None
-        limit = _parse_int_query(request, "limit", 30)
-        return dataclass_to_json_response(
-            await deps.admin_audit.list_shifts(
-                agent_id=agent_id, status=status, cursor=cursor, limit=limit
+        return dto_to_dict(
+            await audit.write_repo_file(
+                body.path,
+                body.content,
+                expected_blob_sha=body.expected_blob_sha,
+                message=body.message,
+                actor_id=actor,
             )
         )
-    except SourdoughError as exc:
-        return problem_response(exc, request)
 
+    @router.get(
+        "/v1/admin/repos/log",
+        operation_id="list_repo_log",
+        tags=["repo"],
+        response_model=RepoLogResponse,
+    )
+    async def list_repo_log(
+        ref: str = Query(default="main"),
+        path: str = Query(default=""),
+        limit: Annotated[Limit20Query, Query()] = 20,
+    ) -> dict[str, Any]:
+        audit = _require_audit(deps, "Repo audit")
+        return dto_to_dict(await audit.list_repo_log(ref=ref, path=path, limit=limit))
 
-async def handle_shift_transcript(request: Request, deps: AdminIngressDeps) -> JSONResponse:
-    if deps.admin_audit is None:
-        return problem_response(NotFoundError("Shift transcript endpoint not enabled."), request)
-    try:
-        shift_id = str(request.path_params["shift_id"])
-        return dataclass_to_json_response(await deps.admin_audit.get_shift_transcript(shift_id))
-    except SourdoughError as exc:
-        return problem_response(exc, request)
+    @router.get(
+        "/v1/admin/repos/diff",
+        operation_id="diff_repo",
+        tags=["repo"],
+        response_model=RepoDiffResponse,
+    )
+    async def diff_repo(
+        base: str = Query(default=""),
+        head: str = Query(default=""),
+        path: str = Query(default=""),
+    ) -> dict[str, Any]:
+        audit = _require_audit(deps, "Repo audit")
+        return dto_to_dict(await audit.diff_repo(base, head, path=path))
 
+    @router.get(
+        "/v1/admin/repos/branches",
+        operation_id="list_repo_branches",
+        tags=["repo"],
+        response_model=RepoBranchesResponse,
+    )
+    async def list_repo_branches(prefix: str = Query(default="")) -> dict[str, Any]:
+        prod = _require_prod(deps, "Repo branches")
+        return dto_to_dict(await prod.list_repo_branches(prefix=prefix))
 
-async def handle_agent_steer(request: Request, deps: AdminIngressDeps) -> JSONResponse:
-    if deps.admin_audit is None:
-        return problem_response(NotFoundError("Agent steer endpoint not enabled."), request)
-    try:
-        body = await read_json_object(request, label="Steer body")
-        if not isinstance(body.get("mode"), str) or not isinstance(body.get("message"), str):
-            raise ValidationFailedError(
-                "Steer requires JSON object with string 'mode' and 'message'."
-            )
-        agent_id = str(request.path_params["agent_id"])
+    @router.post(
+        "/v1/admin/repos/agents/{agent_id}/rollback",
+        operation_id="rollback_agent_repo",
+        tags=["repo"],
+        response_model=RepoRollbackResponse,
+    )
+    async def rollback_agent_repo(
+        agent_id: str, request: Request, body: RepoRollbackRequest
+    ) -> dict[str, Any]:
+        audit = _require_audit(deps, "Repo rollback")
         actor = extract_admin_actor(request, deps)
-        res = await deps.admin_audit.steer_agent(
-            agent_id,
-            mode=body["mode"],
-            message=body["message"],
-            actor_id=actor,
+        return dto_to_dict(
+            await audit.rollback_agent_repo(
+                agent_id, target_sha=body.target_sha, reason=body.reason or "", actor_id=actor
+            )
         )
-        return dataclass_to_json_response(res)
-    except SourdoughError as exc:
-        return problem_response(exc, request)
+
+
+def _register_shift_and_steer_routes(router: APIRouter, deps: AdminIngressDeps) -> None:
+    @router.get(
+        "/v1/admin/shifts",
+        operation_id="list_shifts",
+        tags=["operations"],
+        response_model=ShiftListResponse,
+    )
+    async def list_shifts(
+        agent_id: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+        cursor: str | None = Query(default=None),
+        limit: Annotated[Limit30Query, Query()] = 30,
+    ) -> dict[str, Any]:
+        audit = _require_audit(deps, "Shifts")
+        return dto_to_dict(
+            await audit.list_shifts(
+                agent_id=agent_id or None,
+                status=status or None,
+                cursor=cursor or None,
+                limit=limit,
+            )
+        )
+
+    @router.get(
+        "/v1/admin/shifts/{shift_id}/transcript",
+        operation_id="get_shift_transcript",
+        tags=["operations"],
+        response_model=ShiftTranscriptResponse,
+    )
+    async def get_shift_transcript(shift_id: str) -> dict[str, Any]:
+        audit = _require_audit(deps, "Shift transcript")
+        return dto_to_dict(await audit.get_shift_transcript(shift_id))
+
+    @router.post(
+        "/v1/admin/agents/{agent_id}/steer",
+        operation_id="steer_agent",
+        tags=["operations"],
+        response_model=AgentSteerResponse,
+    )
+    async def steer_agent(
+        agent_id: str, request: Request, body: AgentSteerRequest
+    ) -> dict[str, Any]:
+        audit = _require_audit(deps, "Agent steer")
+        actor = extract_admin_actor(request, deps)
+        return dto_to_dict(
+            await audit.steer_agent(agent_id, mode=body.mode, message=body.message, actor_id=actor)
+        )
+
+
+def build_audit_admin_router(deps: AdminIngressDeps) -> APIRouter:
+    """Build FastAPI router for :8080 repo audit, rollback, shift transcripts & steer."""
+    router = APIRouter()
+    _register_repo_routes(router, deps)
+    _register_shift_and_steer_routes(router, deps)
+    return router
