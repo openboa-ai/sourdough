@@ -12,7 +12,7 @@ Sourdough separates connector orchestration (`src/sourdough/company/connectors/`
 - **Zero Raw Sockets & Zero Secrets in `external/`:** Protocol drivers depend solely on `pydantic` and `foundation/contracts/connector.py`. They receive Plane 1's SSRF-enforcing `HttpClient` and opaque `AuthContext` (supporting `verify_hmac_sha256` and credential header injection) and NEVER import `httpx`, `urllib`, `socket`, or `SecretStore`.
 - **Two-Tier Extensibility:**
   - **Tier A (Protocol Drivers):** Python `ConnectorAdapter` implementations registered via `entry_points("sourdough.connectors")`. Built-in drivers: `mcp` (`external/drivers/mcp/`) and `http_webhook` (`external/drivers/http_webhook/`).
-  - **Tier B (Declarative Manifests):** Zero-code JSON presets under `external/connectors/*/manifest.json`, `<data_dir>/plugins/connectors/`, or `SOURDOUGH_CONNECTOR_MANIFESTS_DIRS`. Built-in presets: **`github`**, **`mcp`**, and **`http_webhook`**.
+  - **Tier B (Declarative Manifests):** Zero-code JSON presets under `external/connectors/*/manifest.json`, `<data_dir>/plugins/connectors/*/manifest.json`, or `<dir>/*/manifest.json` via `SOURDOUGH_CONNECTOR_MANIFESTS_DIRS`. Built-in presets: **`github`**, **`mcp`**, and **`http_webhook`**.
 
 ---
 
@@ -43,7 +43,7 @@ Sourdough separates connector orchestration (`src/sourdough/company/connectors/`
 
 ## 4. Authoring a New Connector
 
-1. **Zero-Code Declarative Preset (Tier B):** Add a `manifest.json` declaring `preset_id`, `adapter_type`, `default_config`, `default_call_policy`, `auth_fields`, `permission_presets`, `event_topics`, and `agent_guide` (`<= 4096` UTF-8 bytes) in `<data_dir>/plugins/connectors/`.
+1. **Zero-Code Declarative Preset (Tier B):** Place a `manifest.json` inside a preset subdirectory (`<data_dir>/plugins/connectors/<preset>/manifest.json` or `<manifest_dir>/<preset>/manifest.json`) declaring `preset_id`, `adapter_type`, `default_config`, `default_call_policy`, `auth_fields`, `permission_presets`, `event_topics`, and `agent_guide` (`<= 4096` UTF-8 bytes). Files placed directly at the root of `plugins/connectors/` without a preset subdirectory are ignored by the loader.
 2. **Typed Python Driver (Tier A):** Implement `ConnectorAdapter` in a separate distribution exposing `entry_points(group="sourdough.connectors")`, keeping zero raw network or secret imports, and verify it against `tests/contracts/test_connector_adapter_contract.py`.
 
 ---

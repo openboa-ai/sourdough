@@ -20,9 +20,9 @@ Profiles live in `config.json` (`execution_profiles.<name>`, live-reloadable):
 
 | Field | Role |
 |---|---|
-| `adapter` & `provider` | Harness adapter (`acp`) and upstream provider (`openai`, `anthropic`, `google`, or custom gateway endpoint). Immutable on an existing employee (`retire` + `hire` to switch providers). |
-| `model` & `reasoning_effort` | Target model identifier and reasoning level snapshotted onto every `Shift`. |
-| `auth_mode` & `secret_ref` | `api_key` or `oauth`, referencing a key in `SecretStore` (never raw secrets in `config.json`). |
+| `adapter` & `provider` | Harness adapter (`acp`) and provider identity (`openai_codex`, `anthropic_claude`, or `google_gemini`). Immutable on an existing employee (`retire` + `hire` to switch providers). Custom upstream gateway URLs are configured separately under `llm.providers`. |
+| `model` & `reasoning_effort` | Target model identifier and reasoning level (`low`, `medium`, `high`) snapshotted onto every `Shift`. |
+| `auth_mode` & `secret_ref` | `subscription_oauth` or `api_key`, referencing a key in `SecretStore` (never raw secrets in `config.json`). |
 | `billing_mode` | `api_usage` (variable cost posted to ledger) vs. `subscription` (usage tracked without double-counting fixed subscription invoices). |
 | `context_window_tokens` & `session_rollover_ratio` | Thresholds driving clean Context VM session rollovers. |
 

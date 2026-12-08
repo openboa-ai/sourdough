@@ -13,7 +13,7 @@
 - **Shift Throughput & Health:** Total shifts, completed vs. failed shifts, `no_op` shift ratio, and median/p90 shift duration.
 - **AI Compute Cost & Token Volume:** Total settled USD minor units and input/output/cached tokens from `usage_records`.
 - **Collaboration & Governance Friction:** Policy denial counts from `audit_log`, review feedback counts, escalations, and elicitation turnaround.
-- **Work Completion & Outcomes:** Completed work items and `outcome_status` counts (`met`, `exceeded`, `missed`, `inconclusive`).
+- **Work Completion & Outcomes:** Completed work items and `outcome_status` counts (`none`, `pending`, `exceeded`, `met`, `missed`, `mixed`).
 
 ### 2. Three-Stage Adaptive Memory Consolidation (Dreaming)
 

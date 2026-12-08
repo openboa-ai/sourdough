@@ -33,7 +33,9 @@ Core owns three immutable accounting tables (`foundation/storage/schema_ledger.p
 
 - **Shift-Settled `usage_records`:** Plane 1's `:8000 /v1/llm/*` proxy meters input, output, cached-read, and cache-write tokens and computes integer `cost_usd_minor` from declarative `llm.rate_cards` in `config.json`. Records strictly separate `billing_mode="api_usage"` (variable compute posted to AI expense) from `billing_mode="subscription"` (usage tracked without double-counting fixed subscription invoices).
 - **Dual Daily Caps (`company/budgets.py`):** Enforces both **USD** and **token** daily ceilings at company-wide and per-agent scopes (`budgets.company_daily_usd_minor`, `budgets.company_daily_tokens`, `budgets.agent_daily_*`).
-- **Fail-Closed Enforcement & UTC Auto-Resume:** When a cap is reached, Plane 1 rejects further LLM turns (`429`), pauses affected dispatch, logs an audit entry, and automatically resumes at UTC midnight—or immediately when Board / an authorized supervisor grants a bounded override.
+- **Fail-Closed Enforcement & Resume Semantics:**
+  - **Company-wide breach:** Rejects further LLM turns (`429`), engages `company:all` pause **without** an automatic expiry, logs an audit entry, and requires **manual Board resume** (`sourdough resume company:all`) after reviewing or raising the ceiling.
+  - **Per-agent breach:** Rejects further LLM turns (`429`), engages an `agent:<id>` pause with an automatic **UTC midnight expiry** (`auto_resume_at_ns`), and can also be lifted immediately when Board or an authorized supervisor grants a bounded per-agent override.
 
 ---
 

@@ -10,7 +10,7 @@ Sourdough unifies initiatives, tasks, reviews, escalations, and structured clari
 
 | Entity | Role | Authoritative Invariants |
 |---|---|---|
-| **`WorkItem`** | Unit of work (`kind IN ('initiative', 'work')`) with `parent_work_id`, `assignee_id`, `reviewer_id`, `branch_name`, `expected_outcome`, `health`, `outcome_status`, and CAS `version`. | 8-state FSM: `triage -> backlog -> in_progress -> (needs_input \| blocked \| in_review) -> done \| cancelled`. Mutations require `expected_version` CAS; `work.create` supports `idempotency_key`. |
+| **`WorkItem`** | Unit of work (`kind IN ('initiative', 'work')`) with `parent_work_id`, `assignee_id`, `reviewer_id`, `branch_name`, `expected_outcome`, `health`, `outcome_status`, and CAS `version`. | 8-state FSM: `triage -> open -> in_progress -> (needs_input \| blocked \| in_review) -> done \| cancelled`. Mutations require `expected_version` CAS; `work.create` supports `idempotency_key`. |
 | **`WorkEntry`** | Immutable chronological thread records (`kind IN ('comment', 'elicitation', 'status_update', 'review_feedback', 'verification', 'outcome', 'escalation')`) with 1-level `reply_to_entry_id`. | `author_id` is stamped by Plane 1 (`agent:<id>`, `board:<id>`, or `system`). Posting an entry never executes side effects or confers permission. |
 | **`WorkRelation`** | Directed typed edges (`blocks`, `follows_up`, `relates_to`, `duplicates`) between `WorkItem`s. | `blocks` relations enforce acyclicity (DAG) on insert; blocked items surface automatically in wake context. |
 
@@ -30,7 +30,7 @@ Shared repository changes (`company/**`, root `AGENTS.md`, root `.agents/skills/
 
 ## Post-Completion Outcome Loop (`work.record_outcome`)
 
-After a deliverable is completed, authorized actors record structured outcomes (`outcome_status IN ('met', 'exceeded', 'missed', 'inconclusive')` plus attribution `skill | variance | process_gap | external_shock`). Recording a `missed` outcome can automatically spawn a linked follow-up `WorkItem` (`follows_up` relation) so misses feed directly back into execution.
+After a deliverable is completed, authorized actors record structured outcomes (`outcome_status IN ('none', 'pending', 'exceeded', 'met', 'missed', 'mixed')` plus attribution `skill | variance | process_gap | external_shock`). Recording a `missed` outcome can automatically spawn a linked follow-up `WorkItem` (`follows_up` relation) so misses feed directly back into execution.
 
 ---
 
