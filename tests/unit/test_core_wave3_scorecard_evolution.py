@@ -78,6 +78,7 @@ from sourdough.foundation.errors import (
 )
 from sourdough.foundation.storage import SqlStateStore
 from sourdough.runtime.repos import LocalGitRepoStore
+from sourdough.runtime.repos.pre_receive import PushEvaluationInput, evaluate_push_policy
 from sourdough.runtime.repos.skill_gate import check_shared_skill_redaction_gate
 from sourdough.runtime.repos.verify_branch import _build_ro_verify_policy
 from sourdough.server import build_control_plane
@@ -1323,5 +1324,73 @@ async def test_codex_review_regression_concurrent_push_blocks_unverified_merge(
                     title="Merge race",
                 )
             )
+    finally:
+        env["state"].close()
+
+
+async def test_codex_round2_tier2_default_branch_skill_gate_and_usd_exponent_normalization(
+    tmp_path: pathlib.Path,
+) -> None:
+    """PR #288 round-2 P2: default-branch Tier-2 skill gate & USD minor_exponent normalization."""
+    bad_push = evaluate_push_policy(
+        PushEvaluationInput(
+            agent_id="ceo",
+            agent_dir="agents/ceo",
+            access="rw",
+            ref_name="refs/heads/main",
+            default_branch="main",
+            changed_files=("agents/ceo/.agents/skills/bad/SKILL.md",),
+            is_fast_forward=True,
+            new_file_contents={
+                "agents/ceo/.agents/skills/bad/SKILL.md": b"# Missing frontmatter\n",
+            },
+        )
+    )
+    assert bad_push.allowed is False
+    assert "negative_triggers" in bad_push.reason
+
+    clk = _FakeClock(_UTC_2026_NOON_NS)
+    env = _build_wave3_env(tmp_path, clock=clk)
+    try:
+        _hire_with_policy(env, agent_id="worker", role="Specialist", statements=[])
+        snap = env["cfg_mgr"].get()
+        env["cfg_mgr"].patch(
+            {
+                "budgets": {
+                    "enabled": True,
+                    "company_daily_usd_minor": 200_000_000,
+                    "company_daily_tokens": 0,
+                    "agent_daily_usd_minor": 50_000_000,
+                    "agent_daily_tokens": 0,
+                }
+            },
+            base_hash=snap.base_hash,
+        )
+        # Record $60.00 in USD cents (minor_exponent=2 -> 6000 cents == 60_000_000 USD micro).
+        with env["state"].begin_write() as uow:
+            uow.scheduler.insert_shift(
+                ShiftRecord("sh-cents", "worker", 1, "{}", "running", clk.now_ns())
+            )
+            uow.ledger.record_usage(
+                UsageRecord(
+                    usage_id="u-cents",
+                    recorded_at_ns=clk.now_ns(),
+                    agent_id="worker",
+                    shift_id="sh-cents",
+                    provider="openai",
+                    model="gpt-6-luna",
+                    billing_mode="api_usage",
+                    request_count=1,
+                    input_tokens=100,
+                    output_tokens=50,
+                    cost_minor=6000,
+                    currency="USD",
+                    minor_exponent=2,
+                )
+            )
+            uow.commit()
+        dec = await env["budgets"].check_turn("worker", inflight_usage=())
+        assert dec.allowed is False
+        assert dec.scope == "agent:worker"
     finally:
         env["state"].close()

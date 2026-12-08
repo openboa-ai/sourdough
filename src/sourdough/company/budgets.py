@@ -22,6 +22,7 @@ from sourdough.foundation.contracts.types import (
     SystemClock,
     UuidIdGenerator,
     normalize_agent_id,
+    normalize_usd_micro,
 )
 from sourdough.foundation.errors import (
     NotFoundError,
@@ -120,9 +121,9 @@ class CompanyBudgetGuard:
         for live in inflight:
             aid = normalize_agent_id(live.agent_id)
             tok_by_agent[aid] = tok_by_agent.get(aid, 0) + live.input_tokens + live.output_tokens
-            cost, _, _ = compute_api_cost_minor(live, cfg)
+            cost, curr, exp = compute_api_cost_minor(live, cfg)
             if cost:
-                usd_by_agent[aid] = usd_by_agent.get(aid, 0) + cost
+                usd_by_agent[aid] = usd_by_agent.get(aid, 0) + normalize_usd_micro(cost, curr, exp)
         return (
             sum(usd_by_agent.values()),
             sum(tok_by_agent.values()),

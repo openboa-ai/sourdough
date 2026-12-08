@@ -17,6 +17,7 @@ from sourdough.foundation.contracts.state_models import (
     LedgerTxStatus,
     UsageRecord,
 )
+from sourdough.foundation.contracts.types import normalize_usd_micro
 from sourdough.foundation.errors import (
     NotFoundError,
     PreconditionFailedError,
@@ -435,7 +436,7 @@ class SqlLedgerStore:
         return [_row_to_usage(r) for r in self._conn.execute(stmt).mappings()]
 
     def summarize_usage_since(self, since_ns: int) -> dict[str, tuple[int, int]]:
-        """Aggregate exact per-agent (api_usd_minor, input+output tokens) since since_ns."""
+        """Aggregate exact per-agent (USD-micro, input+output tokens) since since_ns."""
         u = usage_records_table
         api_cost_expr = sa.func.coalesce(
             sa.func.sum(
@@ -450,14 +451,29 @@ class SqlLedgerStore:
         stmt = (
             sa.select(
                 u.c.agent_id,
-                api_cost_expr.label("api_usd_minor"),
+                u.c.currency,
+                u.c.minor_exponent,
+                api_cost_expr.label("api_cost_minor"),
                 tok_expr.label("total_tokens"),
             )
             .where(u.c.recorded_at_ns >= since_ns)
-            .group_by(u.c.agent_id)
+            .group_by(u.c.agent_id, u.c.currency, u.c.minor_exponent)
             .limit(MAX_STORAGE_ROWS)
         )
-        return {
-            str(r["agent_id"]): (int(r["api_usd_minor"] or 0), int(r["total_tokens"] or 0))
-            for r in self._conn.execute(stmt).mappings()
-        }
+        totals: dict[str, tuple[int, int]] = {}
+        for r in self._conn.execute(stmt).mappings():
+            aid = str(r["agent_id"])
+            raw_cost = int(r["api_cost_minor"] or 0)
+            usd_micro = (
+                normalize_usd_micro(
+                    raw_cost,
+                    str(r["currency"]) if r["currency"] is not None else None,
+                    int(r["minor_exponent"]) if r["minor_exponent"] is not None else None,
+                )
+                if raw_cost > 0
+                else 0
+            )
+            tok = int(r["total_tokens"] or 0)
+            prev_usd, prev_tok = totals.get(aid, (0, 0))
+            totals[aid] = (prev_usd + usd_micro, prev_tok + tok)
+        return totals
