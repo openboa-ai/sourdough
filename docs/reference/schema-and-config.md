@@ -38,7 +38,7 @@ Validated strictly with Pydantic v2 (`extra="forbid"`) in `src/sourdough/foundat
 | `execution_profiles` | `live` | Named compute/model presets (`adapter`, `provider`, `model`, `reasoning_effort`, `auth_mode`, `secret_ref`, `billing_mode`, context rollover thresholds) |
 | `events` | `restart_required` | Port 5 `EventTransport` backend (`sql`, `nats`) and consumer settings |
 | `sandbox` | `restart_required` | Port 1 `SandboxRuntime` driver (`openshell`, `docker`), default image, `socket_proxy_url`, resource ceilings |
-| `repo` | `restart_required` | Port 2 `RepoStore` backend (`local_git`, `github`), `default_branch`, remote settings |
+| `repo` | `restart_required` | Port 2 `RepoStore` backend (`local`, `github`, `generic`), `default_branch`, remote settings |
 | `secrets` | `restart_required` | Port 4 `SecretStore` backend (`file`, `env`, `keychain`) and scope |
 | `llm` | `live` | Provider endpoints, rate cards (`llm.rate_cards`), per-shift request limits |
 | `sandbox_proxy` | `restart_required` | `:8000` bind host/port and `advertised_url` reachable from Plane 2 |

@@ -42,11 +42,11 @@
 
 ```json
 {
-  "version": 1,
+  "schema_version": 1,
   "checks": [
     {
-      "id": "policy-sanity",
-      "command": ["python3", "-c", "print('ok')"],
+      "name": "policy-sanity",
+      "argv": ["python3", "-c", "print('ok')"],
       "paths_glob": ["company/**"],
       "timeout_seconds": 60
     }

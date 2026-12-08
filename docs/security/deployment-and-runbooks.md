@@ -10,9 +10,9 @@
 # 1. Start Control Plane (:8080 admin, :8000 internal sandbox network) + restricted docker-proxy
 docker compose -f deploy/docker-compose.yml up -d
 
-# 2. Verify health & initialize founding company
+# 2. Verify health & initialize founding company (bundled template; pass --charter <path> to customize)
 sourdough health
-sourdough init --charter ./CHARTER.md
+sourdough init
 
 # 3. Inspect status & connect optional Board Client at http://127.0.0.1:8080
 sourdough status
@@ -41,11 +41,11 @@ Distinguish two distinct operations cleanly:
 
 ### Emergency Incident Pause
 ```sh
-sourdough pause --scope company:all --reason "Investigating external connector anomaly"
-# Or narrow scope: --scope connector:github  |  --scope agent:finance
+sourdough pause company:all --reason "Investigating external connector anomaly"
+# Or narrow scope: sourdough pause connector:github  |  sourdough pause agent:finance
 sourdough status
 # After remediation:
-sourdough resume --scope company:all
+sourdough resume company:all
 ```
 
 ### Control Plane Crash Recovery (`start == recover`)

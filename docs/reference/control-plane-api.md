@@ -2,7 +2,8 @@
 
 This page is the single authoritative wire reference for Sourdough's Dual-Listener Control Plane Proxy (`src/sourdough/runtime/proxy/server.py`).
 
-All error responses on both listeners serialize as RFC 9457 `application/problem+json` carrying `type`, `title`, `status`, `detail`, `code`, `retryable`, `instance`, and `trace_id`.
+- **`:8080` Admin Ingress & non-action proxy errors** serialize as RFC 9457 `application/problem+json` carrying `type`, `title`, `status`, `detail`, `code`, `retryable`, `instance`, and `trace_id`.
+- **`:8000 /v1/actions*` action endpoints** (`runtime/proxy/actions.py`) serialize `SourdoughError` failures as `application/json` envelopes: `{"ok": false, "error": {"code", "message", "hint", "retryable"}, "meta": {"trace_id"}}` so `sd` CLI and `sourdough_client` receive uniform structured action responses.
 
 ---
 
