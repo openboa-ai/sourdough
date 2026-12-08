@@ -23,12 +23,12 @@ export function BudgetGuardrailsCard({
   const [agentTokensM, setAgentTokensM] = useState("30");
 
   useEffect(() => {
-    if (!budgetStatus) return;
+    if (!budgetStatus || editing) return;
     setCompanyUsd(String(Math.round(budgetStatus.company.usd_limit_minor / 1_000_000)));
     setCompanyTokensM(String(Math.round(budgetStatus.company.tokens_limit / 1_000_000)));
     setAgentUsd(String(Math.round(budgetStatus.defaults.agent_daily_usd_minor / 1_000_000)));
     setAgentTokensM(String(Math.round(budgetStatus.defaults.agent_daily_tokens / 1_000_000)));
-  }, [budgetStatus]);
+  }, [budgetStatus, editing]);
 
   if (!budgetStatus) return null;
 

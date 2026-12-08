@@ -6,7 +6,7 @@ from collections.abc import Sequence
 
 from sourdough.foundation.contracts.repos import PublishRequest
 from sourdough.foundation.contracts.types import is_board_principal
-from sourdough.foundation.errors import PolicyDeniedError
+from sourdough.foundation.errors import PolicyDeniedError, VersionConflictError
 from sourdough.foundation.protected_paths import (
     DEFAULT_PROTECTED_PATHS,
     PROTECTED_PATHS_CONFIG_FILE,
@@ -22,8 +22,20 @@ def check_local_merge_guards(
     request: PublishRequest,
     changed_files: Sequence[str],
     protected_config_bytes: bytes | None,
+    *,
+    actual_head_sha: str | None = None,
 ) -> None:
-    """Enforce Tier-3 self-merge ban and Board-only protected_paths inside repo_write_lock."""
+    """Enforce verified-head CAS, Tier-3 self-merge ban & Board protected_paths under repo lock."""
+    if (
+        request.expected_head_sha
+        and actual_head_sha
+        and request.expected_head_sha != actual_head_sha
+    ):
+        raise VersionConflictError(
+            f"Branch '{request.branch}' advanced from verified commit "
+            f"{request.expected_head_sha[:12]} to {actual_head_sha[:12]} before merge.",
+            hint="Retry company.publish(mode='merge') to verify and merge the latest branch head.",
+        )
     parts = request.branch.split("/")
     branch_owner = f"agent:{parts[1]}" if len(parts) >= 2 else ""
     if touches_tier3_paths(changed_files) and request.actor_id == branch_owner:

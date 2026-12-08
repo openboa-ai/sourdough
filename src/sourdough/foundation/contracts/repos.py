@@ -62,6 +62,7 @@ class PublishRequest:
     complete_work: bool = False
     expected_work_version: int | None = None
     is_board_actor: bool = False
+    expected_head_sha: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

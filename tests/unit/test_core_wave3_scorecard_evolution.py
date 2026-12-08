@@ -74,10 +74,12 @@ from sourdough.foundation.errors import (
     PreconditionFailedError,
     ThrashingDetectedError,
     ValidationFailedError,
+    VersionConflictError,
 )
 from sourdough.foundation.storage import SqlStateStore
 from sourdough.runtime.repos import LocalGitRepoStore
 from sourdough.runtime.repos.skill_gate import check_shared_skill_redaction_gate
+from sourdough.runtime.repos.verify_branch import _build_ro_verify_policy
 from sourdough.server import build_control_plane
 
 _UTC_2026_NOON_NS = 1_770_033_600 * 1_000_000_000  # 2026-02-02T12:00:00Z
@@ -1138,3 +1140,188 @@ def test_admin_overview_alerts_budget_status_and_config_secret_presence(
         assert compute_scorecard(rt.state, window_days=7)["window_days"] == 7
     finally:
         rt.state.close()
+
+
+async def test_codex_review_regressions_verify_policy_toctou_escalation_and_atomic_update(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify PR #288 Codex findings: verifier proxy endpoint, SHA CAS, escalations & update."""
+    env = _build_wave3_env(tmp_path)
+    try:
+        # 1. Verifier ro sandbox policy allowlists repo proxy endpoint while keeping network off.
+        pol = _build_ro_verify_policy(
+            env["cfg_mgr"].get().config, repo_proxy_url="http://control-plane:8000/v1/git/repo.git"
+        )
+        assert pol.allow_network is False
+        assert len(pol.allowed_endpoints) == 1
+        assert pol.allowed_endpoints[0].host == "control-plane"
+        assert pol.allowed_endpoints[0].port == 8000
+
+        # 2. Escalated review rejection (max_review_rounds=1) counts in review quality metrics.
+        _hire_with_policy(
+            env,
+            agent_id="ceo",
+            role="Executive",
+            statements=[PolicyStatementRecord("", "", "allow", "*")],
+        )
+        _hire_with_policy(
+            env,
+            agent_id="worker",
+            role="Specialist",
+            statements=[PolicyStatementRecord("", "", "allow", "work.*")],
+        )
+        now = env["clock"].now_ns()
+        with env["state"].begin_write() as uow:
+            uow.collab.create_work_item(
+                WorkItemRecord(
+                    work_id="w-esc",
+                    title="Escalated work",
+                    description="",
+                    priority=2,
+                    status="done",
+                    created_by="board:owner",
+                    links_json="[]",
+                    version=1,
+                    created_at_ns=now,
+                    updated_at_ns=now + 10,
+                    assignee_id="worker",
+                    reviewer_id="ceo",
+                    completed_at_ns=now + 10,
+                )
+            )
+            uow.collab.add_work_entry(
+                WorkEntryRecord(
+                    entry_id=0,
+                    work_id="w-esc",
+                    author_id="agent:ceo",
+                    kind="escalation",
+                    body="Rejected on round 1",
+                    created_at_ns=now + 5,
+                    meta_json=json.dumps({"reason": "review_round_exceeded", "review_round": 1}),
+                )
+            )
+            uow.commit()
+        env["clock"].advance_seconds(10)
+        sc = compute_scorecard(env["state"], window_days=7, clock=env["clock"])
+        w_row = next(r for r in sc["by_agent"] if r["agent_id"] == "worker")
+        c_row = next(r for r in sc["by_agent"] if r["agent_id"] == "ceo")
+        assert w_row["first_pass_review_rate"] == 0.0
+        assert w_row["avg_review_rounds"] == 1.0
+        assert c_row["changes_requested_rate"] == 1.0
+
+        # 3. Combined agent.update with invalid budget override MUST NOT partially persist mission.
+        work, _ = await env["work_board"].create_item(
+            CreateWorkInput(title="Budget justification", created_by="board:owner")
+        )
+        with pytest.raises(PolicyDeniedError):
+            await env["gateway"].call_action(
+                ActionCallRequest(
+                    "agent:ceo",
+                    "agent.update",
+                    {
+                        "agent_id": "worker",
+                        "mission": "Should NOT persist",
+                        "daily_tokens": 999_999_999,
+                        "work_id": work.work_id,
+                        "reason": "Too high",
+                    },
+                )
+            )
+        with env["state"].begin_read() as ro:
+            unchanged = ro.agents.get("worker")
+        assert unchanged is not None and unchanged.mission != "Should NOT persist"
+    finally:
+        env["state"].close()
+
+
+async def test_codex_review_regression_concurrent_push_blocks_unverified_merge(
+    tmp_path: pathlib.Path,
+) -> None:
+    """PR #288 P1: Concurrent push during Plane 1 verification fails closed (VersionConflict)."""
+    env = _build_wave3_env(tmp_path)
+    try:
+        repo: LocalGitRepoStore = env["repo"]
+        repo.write_file(
+            RepoWriteRequest(
+                path=".sourdough/checks.json",
+                content=json.dumps(
+                    {
+                        "schema_version": 1,
+                        "require_verification_for_merge": True,
+                        "checks": [{"name": "unit", "argv": ["true"]}],
+                    }
+                ).encode(),
+                message="Enable verify gate",
+            )
+        )
+        branch = "work/worker/race-feat"
+        w_race, _ = await env["work_board"].create_item(
+            CreateWorkInput(title="Race work", created_by="board:owner", links=(branch,))
+        )
+        wt = tmp_path / "wt_race"
+        subprocess.run(["git", "clone", str(repo.bare_repo_path), str(wt)], check=True)
+        subprocess.run(["git", "checkout", "-b", branch], cwd=wt, check=True)
+        (wt / "company" / "a.md").write_text("v1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=wt, check=True)
+        subprocess.run(
+            ["git", "-c", "user.name=W", "-c", "user.email=w@l", "commit", "-m", "v1"],
+            cwd=wt,
+            check=True,
+        )
+        subprocess.run(
+            ["git", "push", "origin", branch],
+            cwd=wt,
+            check=True,
+            env={**os.environ, "SOURDOUGH_BYPASS_HOOK": "1"},
+        )
+
+        class _RacingVerifier(_StubVerifier):
+            def verify_branch(
+                self,
+                *,
+                branch: str,
+                commit_sha: str,
+                checks_manifest_raw: bytes,
+                changed_files: Sequence[str],
+            ) -> BranchVerificationReport:
+                res = super().verify_branch(
+                    branch=branch,
+                    commit_sha=commit_sha,
+                    checks_manifest_raw=checks_manifest_raw,
+                    changed_files=changed_files,
+                )
+                (wt / "company" / "a.md").write_text("unverified v2\n", encoding="utf-8")
+                subprocess.run(["git", "add", "."], cwd=wt, check=True)
+                subprocess.run(
+                    ["git", "-c", "user.name=W", "-c", "user.email=w@l", "commit", "-m", "v2"],
+                    cwd=wt,
+                    check=True,
+                )
+                subprocess.run(
+                    ["git", "push", "origin", branch],
+                    cwd=wt,
+                    check=True,
+                    env={**os.environ, "SOURDOUGH_BYPASS_HOOK": "1"},
+                )
+                return res
+
+        pub = PublishCoordinator(
+            state=env["state"],
+            repo=repo,
+            config_provider=lambda: env["cfg_mgr"].get().config,
+            work_board=env["work_board"],
+            clock=env["clock"],
+        )
+        pub.set_branch_verifier(_RacingVerifier(passed=True))
+        with pytest.raises(VersionConflictError, match="advanced from verified commit"):
+            await pub.publish(
+                PublishFlowInput(
+                    actor_id="board:owner",
+                    mode="merge",
+                    branch=branch,
+                    work_id=w_race.work_id,
+                    title="Merge race",
+                )
+            )
+    finally:
+        env["state"].close()

@@ -6,6 +6,8 @@ import hashlib
 import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import Literal
+from urllib.parse import urlparse
 
 from sourdough.foundation.checks_config import (
     RepoCheckSpec,
@@ -17,6 +19,7 @@ from sourdough.foundation.contracts.proxy import ShiftPrincipal
 from sourdough.foundation.contracts.repos import BranchCheckOutcome, BranchVerificationReport
 from sourdough.foundation.contracts.sandbox import (
     ExecRequest,
+    NetworkEndpointRule,
     RepoMountSpec,
     SandboxHandle,
     SandboxPolicy,
@@ -37,6 +40,10 @@ def _policy_sha(policy: SandboxPolicy) -> str:
         "read_only_root": policy.read_only_root,
         "writable_paths": list(policy.writable_paths),
         "allow_network": policy.allow_network,
+        "allowed_endpoints": [
+            {"name": ep.name, "host": ep.host, "port": ep.port, "protocol": ep.protocol}
+            for ep in policy.allowed_endpoints
+        ],
         "memory_mb": policy.limits.memory_mb,
         "cpu_cores": policy.limits.cpu_cores,
         "pids_limit": policy.limits.pids_limit,
@@ -44,11 +51,20 @@ def _policy_sha(policy: SandboxPolicy) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
 
-def _build_ro_verify_policy(cfg: RuntimeConfig) -> SandboxPolicy:
+def _build_ro_verify_policy(
+    cfg: RuntimeConfig, *, repo_proxy_url: str | None = None
+) -> SandboxPolicy:
+    target_url = repo_proxy_url or cfg.sandbox_proxy.advertised_url
+    parsed = urlparse(target_url)
+    host = parsed.hostname or "control-plane"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    proto: Literal["http", "https"] = "https" if parsed.scheme == "https" else "http"
+    proxy_rule = NetworkEndpointRule(name="sandbox_proxy", host=host, port=port, protocol=proto)
     p = cfg.sandbox.policy
     return SandboxPolicy(
         read_only_root=True,
         allow_network=False,
+        allowed_endpoints=(proxy_rule,),
         limits=SandboxResourceLimits(
             memory_mb=p.memory_mb,
             cpu_cores=p.cpu_cores,
@@ -131,7 +147,10 @@ class SandboxBranchVerifier:
                 summary=f"Plane 1 sandbox unavailable for verification: {err or 'unavailable'}",
             )
         cfg = self._deps.config_provider()
-        policy = _build_ro_verify_policy(cfg)
+        proxy_url = (
+            self._deps.repo_proxy_url or f"{cfg.sandbox_proxy.advertised_url}/v1/git/repo.git"
+        )
+        policy = _build_ro_verify_policy(cfg, repo_proxy_url=proxy_url)
         verify_id = self._ids.new_id("ver")
         token = self._deps.tokens.mint(
             ShiftPrincipal(
@@ -157,9 +176,6 @@ class SandboxBranchVerifier:
             )
         )
         try:
-            proxy_url = (
-                self._deps.repo_proxy_url or f"{cfg.sandbox_proxy.advertised_url}/v1/git/repo.git"
-            )
             mount = RepoMountSpec(
                 mount_path="/repo",
                 agent_dir="",

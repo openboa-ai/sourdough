@@ -262,6 +262,7 @@ class PublishCoordinator:
         target_work: WorkItemRecord | None = None
         cfg = self._config_provider()
         is_board = is_board_actor(req.actor_id, cfg)
+        verified_head_sha: str | None = None
         if req.mode == "merge":
             target_work, _ = self._validate_merge_preconditions(req)
             if not req.dry_run:
@@ -274,7 +275,7 @@ class PublishCoordinator:
                         is_board_actor=is_board,
                     )
                 )
-                await enforce_plane1_verification_gate(
+                verified_head_sha = await enforce_plane1_verification_gate(
                     VerificationGateContext(
                         state=self._state,
                         repo=self._repo,
@@ -299,6 +300,7 @@ class PublishCoordinator:
                 complete_work=req.complete_work,
                 expected_work_version=req.expected_work_version,
                 is_board_actor=is_board,
+                expected_head_sha=verified_head_sha,
             )
         )
         work_id: str | None = None

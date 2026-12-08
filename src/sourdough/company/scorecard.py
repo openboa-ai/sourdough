@@ -178,6 +178,16 @@ def _compute_work_and_review_metrics(
             reviewer_fb_works.setdefault(e.work_id, set()).add(_clean_id(e.author_id))
         elif e.kind == "escalation":
             esc_works.add(e.work_id)
+            try:
+                meta = json.loads(e.meta_json or "{}")
+            except json.JSONDecodeError:
+                meta = {}
+            if isinstance(meta, dict) and (
+                "review_round" in meta
+                or meta.get("reason") in {"review_round_exceeded", "repeated_review_feedback"}
+            ):
+                fb_by_work[e.work_id] = fb_by_work.get(e.work_id, 0) + 1
+                reviewer_fb_works.setdefault(e.work_id, set()).add(_clean_id(e.author_id))
 
     first_pass = sum(1 for w in authored if fb_by_work.get(w.work_id, 0) == 0)
     total_rounds = sum(fb_by_work.get(w.work_id, 0) for w in authored)

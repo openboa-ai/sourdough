@@ -433,3 +433,31 @@ class SqlLedgerStore:
             stmt = stmt.where(usage_records_table.c.shift_id == shift_id)
         stmt = stmt.limit(max(1, min(limit, 5000)))
         return [_row_to_usage(r) for r in self._conn.execute(stmt).mappings()]
+
+    def summarize_usage_since(self, since_ns: int) -> dict[str, tuple[int, int]]:
+        """Aggregate exact per-agent (api_usd_minor, input+output tokens) since since_ns."""
+        u = usage_records_table
+        api_cost_expr = sa.func.coalesce(
+            sa.func.sum(
+                sa.case(
+                    (u.c.billing_mode == "api_usage", sa.func.coalesce(u.c.cost_minor, 0)),
+                    else_=0,
+                )
+            ),
+            0,
+        )
+        tok_expr = sa.func.coalesce(sa.func.sum(u.c.input_tokens + u.c.output_tokens), 0)
+        stmt = (
+            sa.select(
+                u.c.agent_id,
+                api_cost_expr.label("api_usd_minor"),
+                tok_expr.label("total_tokens"),
+            )
+            .where(u.c.recorded_at_ns >= since_ns)
+            .group_by(u.c.agent_id)
+            .limit(MAX_STORAGE_ROWS)
+        )
+        return {
+            str(r["agent_id"]): (int(r["api_usd_minor"] or 0), int(r["total_tokens"] or 0))
+            for r in self._conn.execute(stmt).mappings()
+        }

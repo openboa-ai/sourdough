@@ -271,6 +271,19 @@ async def _agent_update(
             "fencing_token": retired.fencing_token,
             "orphaned_work_ids": orphaned_ids,
         }
+    override_req: BudgetOverrideRequest | None = None
+    if args.daily_usd_minor is not None or args.daily_tokens is not None:
+        if agents.budget_guard is None:
+            raise DomainRefused("Budget guard is not configured on this Control Plane instance.")
+        override_req = BudgetOverrideRequest(
+            agent_id=args.agent_id,
+            actor_id=req.actor_id,
+            daily_usd_minor=args.daily_usd_minor,
+            daily_tokens=args.daily_tokens,
+            reason=args.reason,
+            work_id=args.work_id,
+        )
+        agents.budget_guard.validate_agent_override(override_req)
     updated = agents.update(
         args.agent_id,
         execution_profile_ref=args.execution_profile_ref,
@@ -279,19 +292,8 @@ async def _agent_update(
         actor_id=req.actor_id,
     )
     budget_override: dict[str, Any] | None = None
-    if args.daily_usd_minor is not None or args.daily_tokens is not None:
-        if agents.budget_guard is None:
-            raise DomainRefused("Budget guard is not configured on this Control Plane instance.")
-        budget_override = agents.budget_guard.set_agent_override(
-            BudgetOverrideRequest(
-                agent_id=updated.agent_id,
-                actor_id=req.actor_id,
-                daily_usd_minor=args.daily_usd_minor,
-                daily_tokens=args.daily_tokens,
-                reason=args.reason,
-                work_id=args.work_id,
-            )
-        )
+    if override_req is not None and agents.budget_guard is not None:
+        budget_override = agents.budget_guard.set_agent_override(override_req)
     exec_id = agents.executive_agent_id()
     targets: tuple[str, ...] = (
         (exec_id,) if args.mission is not None and updated.agent_id != exec_id else ()

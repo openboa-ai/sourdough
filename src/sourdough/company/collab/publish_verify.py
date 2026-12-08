@@ -100,15 +100,15 @@ def _record_system_verification_entry(
             uow.commit()
 
 
-async def enforce_plane1_verification_gate(ctx: VerificationGateContext) -> None:
+async def enforce_plane1_verification_gate(ctx: VerificationGateContext) -> str | None:
     """Enforce default_branch:.sourdough/checks.json require_verification_for_merge fail-closed."""
     try:
         raw_checks = ctx.repo.read_file(CHECKS_MANIFEST_FILE, ref=ctx.default_branch)
     except NotFoundError:
-        return
+        return None
     manifest = parse_checks_manifest(raw_checks)
     if not manifest.require_verification_for_merge:
-        return
+        return None
     commits = ctx.repo.log(ref=ctx.branch, limit=1)
     if not commits or not commits[0].sha:
         raise PreconditionFailedError(
@@ -116,7 +116,7 @@ async def enforce_plane1_verification_gate(ctx: VerificationGateContext) -> None
         )
     head_sha = commits[0].sha
     if _has_authoritative_verification(ctx.state, work_id=ctx.work_id, commit_sha=head_sha):
-        return
+        return head_sha
     if ctx.branch_verifier is None:
         raise PreconditionFailedError(
             "Merge blocked: default_branch:.sourdough/checks.json sets "
@@ -138,6 +138,7 @@ async def enforce_plane1_verification_gate(ctx: VerificationGateContext) -> None
             f"Plane 1 verification failed for '{ctx.branch}' @ {head_sha[:12]}: {report.summary}",
             hint="Fix failing checks on the feature branch, push, and retry merge.",
         )
+    return head_sha
 
 
 __all__ = ["VerificationGateContext", "enforce_plane1_verification_gate"]

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Literal, Protocol
@@ -340,6 +340,7 @@ class LedgerStore(Protocol):
     def list_usage(
         self, *, agent_id: str | None = None, shift_id: str | None = None, limit: int = 50
     ) -> Sequence[UsageRecord]: ...
+    def summarize_usage_since(self, since_ns: int) -> Mapping[str, tuple[int, int]]: ...
 
 
 class BoardStateStore(Protocol):

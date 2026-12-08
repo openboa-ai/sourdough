@@ -111,14 +111,12 @@ class CompanyBudgetGuard:
         usd_by_agent: dict[str, int] = {}
         tok_by_agent: dict[str, int] = {}
         with self._deps.state.begin_read() as ro:
-            rows = ro.ledger.list_usage(limit=5000)
-        for u in rows:
-            if u.recorded_at_ns < day_start_ns:
-                continue
-            aid = normalize_agent_id(u.agent_id)
-            tok_by_agent[aid] = tok_by_agent.get(aid, 0) + u.input_tokens + u.output_tokens
-            if u.billing_mode == "api_usage" and u.cost_minor:
-                usd_by_agent[aid] = usd_by_agent.get(aid, 0) + u.cost_minor
+            settled_by_agent = ro.ledger.summarize_usage_since(day_start_ns)
+        for raw_aid, (api_usd, tot_tok) in settled_by_agent.items():
+            aid = normalize_agent_id(raw_aid)
+            tok_by_agent[aid] = tok_by_agent.get(aid, 0) + tot_tok
+            if api_usd:
+                usd_by_agent[aid] = usd_by_agent.get(aid, 0) + api_usd
         for live in inflight:
             aid = normalize_agent_id(live.agent_id)
             tok_by_agent[aid] = tok_by_agent.get(aid, 0) + live.input_tokens + live.output_tokens
@@ -258,6 +256,10 @@ class CompanyBudgetGuard:
                 f"{b.company_daily_tokens}."
             )
         return clean_aid
+
+    def validate_agent_override(self, req: BudgetOverrideRequest) -> str:
+        """Pre-validate a budget override request before committing sibling agent mutations."""
+        return self._validate_override(req, self._deps.config_mgr.get().config)
 
     def set_agent_override(self, req: BudgetOverrideRequest) -> dict[str, Any]:
         """Persist audited per-agent budget override and clear auto-pause on headroom."""
