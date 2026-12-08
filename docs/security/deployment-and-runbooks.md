@@ -7,14 +7,17 @@
 ## 1. Local Quickstart (Docker Compose)
 
 ```sh
-# 1. Start Control Plane (:8080 admin, :8000 internal sandbox network) + restricted docker-proxy
+# 1. Build the Plane 2 agent sandbox image referenced by SOURDOUGH_SANDBOX_IMAGE
+docker build -f deploy/agent-sandbox.Dockerfile -t sourdough-agent:dev .
+
+# 2. Start Control Plane (:8080 admin, :8000 internal sandbox network) + restricted docker-proxy
 docker compose -f deploy/docker-compose.yml up -d
 
-# 2. Verify health & initialize founding company (bundled template; pass --charter <path> to customize)
+# 3. Verify health & initialize founding company (bundled template; pass --charter <path> to customize)
 sourdough health
 sourdough init
 
-# 3. Inspect status & connect optional Board Client at http://127.0.0.1:8080
+# 4. Inspect status & connect optional Board Client at http://127.0.0.1:8080
 sourdough status
 ```
 

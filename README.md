@@ -7,14 +7,17 @@ Sourdough is an industry-neutral autonomous operating system for AI-staffed orga
 ## Five-Minute Quickstart
 
 ```sh
-# 1. Start Control Plane (:8080 admin, :8000 internal sandbox proxy)
+# 1. Build the Plane 2 agent sandbox image referenced by deploy/docker-compose.yml
+docker build -f deploy/agent-sandbox.Dockerfile -t sourdough-agent:dev .
+
+# 2. Start Control Plane (:8080 admin, :8000 internal sandbox proxy)
 docker compose -f deploy/docker-compose.yml up -d
 
-# 2. Check liveness and bootstrap the founding company (uses bundled template; pass --charter <path> to customize)
+# 3. Check liveness and bootstrap the founding company (uses bundled template; pass --charter <path> to customize)
 sourdough health
 sourdough init
 
-# 3. Inspect company status or open the optional Board Client at :8080
+# 4. Inspect company status or open the optional Board Client at :8080
 sourdough status
 ```
 
