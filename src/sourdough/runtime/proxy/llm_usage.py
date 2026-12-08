@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -21,6 +22,7 @@ from sourdough.runtime.proxy.llm_codec import ProviderEndpoint, extract_tokens_f
 
 _MAX_USAGE_HEAD_BYTES = 64 * 1024
 _MAX_USAGE_TAIL_BYTES = 512 * 1024
+_UTC_DAY_NS = 86_400 * 1_000_000_000
 
 
 class BoundedUsageCapture:
@@ -65,6 +67,7 @@ class _UsageTotals:
     cached_tokens: int = 0
     peak_context_tokens: int = 0
     reasoning_tokens: int = 0
+    recorded_at_ns: int = 0
 
     def to_input(self) -> UsageRecordInput:
         return UsageRecordInput(
@@ -79,6 +82,7 @@ class _UsageTotals:
             cached_tokens=self.cached_tokens,
             peak_context_tokens=self.peak_context_tokens,
             reasoning_tokens=self.reasoning_tokens,
+            recorded_at_ns=self.recorded_at_ns,
         )
 
 
@@ -176,6 +180,7 @@ class ShiftUsageTracker:
         self._on_turn_usage = on_turn_usage
         self._lock = threading.Lock()
         self._totals: dict[tuple[str, str, str, BillingMode], _UsageTotals] = {}
+        self._daily_totals: dict[tuple[str, str, str, BillingMode, int], _UsageTotals] = {}
         self._request_counts: dict[str, int] = {}
 
     def set_on_turn_usage(
@@ -206,7 +211,9 @@ class ShiftUsageTracker:
         if extracted is None:
             return
         model, in_tok, out_tok, cached, reasoning = extracted
+        day_start_ns = (time.time_ns() // _UTC_DAY_NS) * _UTC_DAY_NS
         key = (shift_id, endpoint.provider, model, endpoint.billing_mode)
+        dkey = (*key, day_start_ns)
         with self._lock:
             totals = self._totals.get(key)
             if totals is None:
@@ -218,12 +225,24 @@ class ShiftUsageTracker:
                     billing_mode=endpoint.billing_mode,
                 )
                 self._totals[key] = totals
-            totals.request_count += 1
-            totals.input_tokens += in_tok
-            totals.output_tokens += out_tok
-            totals.cached_tokens += cached
-            totals.peak_context_tokens = max(totals.peak_context_tokens, in_tok)
-            totals.reasoning_tokens += reasoning
+            dtot = self._daily_totals.get(dkey)
+            if dtot is None:
+                dtot = _UsageTotals(
+                    agent_id=agent_id,
+                    shift_id=shift_id,
+                    provider=endpoint.provider,
+                    model=model,
+                    billing_mode=endpoint.billing_mode,
+                    recorded_at_ns=day_start_ns,
+                )
+                self._daily_totals[dkey] = dtot
+            for bucket in (totals, dtot):
+                bucket.request_count += 1
+                bucket.input_tokens += in_tok
+                bucket.output_tokens += out_tok
+                bucket.cached_tokens += cached
+                bucket.peak_context_tokens = max(bucket.peak_context_tokens, in_tok)
+                bucket.reasoning_tokens += reasoning
             turn_num = totals.request_count
         if self._on_turn_usage is not None:
             try:
@@ -242,9 +261,9 @@ class ShiftUsageTracker:
             return tuple(t.to_input() for k, t in self._totals.items() if k[0] == shift_id)
 
     def snapshot_all(self) -> tuple[UsageRecordInput, ...]:
-        """Return non-destructive snapshot of all active in-flight shift usage totals."""
+        """Return non-destructive UTC-day-bucketed snapshot of all active in-flight shift usage."""
         with self._lock:
-            return tuple(t.to_input() for t in self._totals.values())
+            return tuple(t.to_input() for t in self._daily_totals.values())
 
     def flush_shift(self, shift_id: str) -> list[UsageRecordInput]:
         """Flush accumulated token totals for one settled shift into UsageSink."""
@@ -252,6 +271,8 @@ class ShiftUsageTracker:
             self._request_counts.pop(shift_id, None)
             keys = [k for k in self._totals if k[0] == shift_id]
             flushed = [self._totals.pop(k).to_input() for k in keys]
+            for dk in [k for k in self._daily_totals if k[0] == shift_id]:
+                self._daily_totals.pop(dk, None)
         if self._usage_sink is not None:
             for rec in flushed:
                 self._usage_sink.record_shift_usage(rec)

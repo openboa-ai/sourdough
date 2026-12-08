@@ -14,6 +14,13 @@ function formatMillionsDraft(raw: number): string {
   return String(Number((raw / 1_000_000).toFixed(6)));
 }
 
+function parseNonNegativeLimit(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+(?:\.\d+)?$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
 export function BudgetGuardrailsCard({
   budgetStatus,
 }: {
@@ -58,10 +65,14 @@ export function BudgetGuardrailsCard({
 
   const handleSave = async () => {
     if (!client || !connected || !data.configSnapshot) return;
-    const cUsd = Math.max(0, Number(companyUsd) || 0);
-    const cTok = Math.max(0, Number(companyTokensM) || 0);
-    const aUsd = Math.max(0, Number(agentUsd) || 0);
-    const aTok = Math.max(0, Number(agentTokensM) || 0);
+    const cUsd = parseNonNegativeLimit(companyUsd);
+    const cTok = parseNonNegativeLimit(companyTokensM);
+    const aUsd = parseNonNegativeLimit(agentUsd);
+    const aTok = parseNonNegativeLimit(agentTokensM);
+    if (cUsd === null || cTok === null || aUsd === null || aTok === null) {
+      pushToast("Enter plain non-negative numbers (no $, commas, or text) for all budget limits.");
+      return;
+    }
     setSaving(true);
     try {
       await client.patchConfig({

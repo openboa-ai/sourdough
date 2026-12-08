@@ -198,6 +198,7 @@ class UsageRecordInput:
     cached_tokens: int = 0
     reasoning_tokens: int = 0
     peak_context_tokens: int = 0
+    recorded_at_ns: int = 0
 
 
 class UsageSink(Protocol):

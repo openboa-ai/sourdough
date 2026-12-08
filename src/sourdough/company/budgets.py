@@ -119,6 +119,8 @@ class CompanyBudgetGuard:
             if api_usd:
                 usd_by_agent[aid] = usd_by_agent.get(aid, 0) + api_usd
         for live in inflight:
+            if live.recorded_at_ns > 0 and live.recorded_at_ns < day_start_ns:
+                continue
             aid = normalize_agent_id(live.agent_id)
             tok_by_agent[aid] = tok_by_agent.get(aid, 0) + live.input_tokens + live.output_tokens
             cost, curr, exp = compute_api_cost_minor(live, cfg)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -34,7 +35,7 @@ class VerificationGateContext:
 
 
 def _has_authoritative_verification(
-    state: StateStore, *, work_id: str | None, commit_sha: str
+    state: StateStore, *, work_id: str | None, commit_sha: str, manifest_sha256: str
 ) -> bool:
     if not work_id:
         return False
@@ -51,6 +52,7 @@ def _has_authoritative_verification(
             isinstance(meta, dict)
             and meta.get("verified_by") == "plane1"
             and meta.get("commit_sha") == commit_sha
+            and meta.get("checks_manifest_sha256") == manifest_sha256
             and meta.get("passed") is True
         ):
             return True
@@ -58,7 +60,12 @@ def _has_authoritative_verification(
 
 
 def _record_system_verification_entry(
-    state: StateStore, *, work_id: str | None, report: BranchVerificationReport, now_ns: int
+    state: StateStore,
+    *,
+    work_id: str | None,
+    report: BranchVerificationReport,
+    manifest_sha256: str,
+    now_ns: int,
 ) -> None:
     if not work_id:
         return
@@ -66,6 +73,7 @@ def _record_system_verification_entry(
         "verified_by": "plane1",
         "branch": report.branch,
         "commit_sha": report.commit_sha,
+        "checks_manifest_sha256": manifest_sha256,
         "passed": report.passed,
         "checks": [
             {
@@ -118,7 +126,10 @@ async def enforce_plane1_verification_gate(ctx: VerificationGateContext) -> str 
                 f"Cannot verify branch '{ctx.branch}': failed to resolve branch head commit SHA."
             )
         head_sha = commits[0].sha
-    if _has_authoritative_verification(ctx.state, work_id=ctx.work_id, commit_sha=head_sha):
+    manifest_sha256 = hashlib.sha256(raw_checks).hexdigest()
+    if _has_authoritative_verification(
+        ctx.state, work_id=ctx.work_id, commit_sha=head_sha, manifest_sha256=manifest_sha256
+    ):
         return head_sha
     if ctx.branch_verifier is None:
         raise PreconditionFailedError(
@@ -134,7 +145,11 @@ async def enforce_plane1_verification_gate(ctx: VerificationGateContext) -> str 
         changed_files=tuple(ctx.changed_files),
     )
     _record_system_verification_entry(
-        ctx.state, work_id=ctx.work_id, report=report, now_ns=ctx.now_ns
+        ctx.state,
+        work_id=ctx.work_id,
+        report=report,
+        manifest_sha256=manifest_sha256,
+        now_ns=ctx.now_ns,
     )
     if not report.passed:
         raise PreconditionFailedError(
