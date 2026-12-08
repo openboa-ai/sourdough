@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
+import subprocess
 from typing import Any
 
 import httpx
@@ -26,11 +28,13 @@ from sourdough.company import (
     load_template_bundle,
     run_bootstrap,
 )
+from sourdough.company.admin.repo_ops import RepoAdminContext, read_repo_file
 from sourdough.company.context_vm import SessionDecision
 from sourdough.company.dispatch_inputs import (
     build_sync_conflict_spec,
     build_wake_context_options,
 )
+from sourdough.company.scheduler.timers import ScheduleTimerInput
 from sourdough.foundation.config import GitHubRepoConfig
 from sourdough.foundation.contracts.connector import (
     MAX_AGENT_GUIDE_BYTES,
@@ -49,11 +53,13 @@ from sourdough.foundation.errors import (
     PausedError,
     PolicyDeniedError,
     PreconditionFailedError,
+    ValidationFailedError,
     VersionConflictError,
 )
 from sourdough.foundation.scrubbing import REDACTED_SENTINEL
 from sourdough.runtime.events.sql import SqlEventTransport
 from sourdough.runtime.repos.github import GitHubRepoStore
+from sourdough.runtime.repos.local_git import LocalGitRepoStore
 from sourdough.runtime.secrets import EnvSecretStore
 from sourdough.server import build_control_plane
 
@@ -647,5 +653,130 @@ async def test_cw2_05_stigmergic_atomic_pull_claim_and_founding_subscriptions(
                     assigned_work.work_id, assigned_work.version, "agent:spec_b", claim=True
                 )
             )
+    finally:
+        rt.state.close()
+
+
+def test_cw2_03_direct_write_rejects_symlinks_and_pins_immutable_read_ref(
+    tmp_path: pathlib.Path,
+) -> None:
+    """REQ-CW2-03: direct write rejects symlinks; read_repo_file reads content+SHA at 1 commit."""
+    store = LocalGitRepoStore(tmp_path / "repo.git")
+    store.ensure_repo(initial_files={"CHARTER.md": b"# V1\n"})
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_text("KEEP_ME", encoding="utf-8")
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+
+    wt = tmp_path / "seed_wt"
+    env = {**os.environ, "SOURDOUGH_BYPASS_HOOK": "1", "GIT_TERMINAL_PROMPT": "0"}
+    subprocess.run(["git", "clone", str(store.bare_repo_path), str(wt)], check=True, env=env)
+    (wt / "link.txt").symlink_to(outside_file)
+    (wt / "symdir").symlink_to(outside_dir)
+    subprocess.run(["git", "add", "link.txt", "symdir"], cwd=wt, check=True, env=env)
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "add symlinks"],
+        cwd=wt,
+        check=True,
+        env=env,
+    )
+    subprocess.run(["git", "push", "origin", "main"], cwd=wt, check=True, env=env)
+
+    for bad_path in ("link.txt", "symdir/pwn.txt"):
+        with pytest.raises(ValidationFailedError, match="symbolic link"):
+            store.write_file(RepoWriteRequest(path=bad_path, content=b"OVERWRITTEN"))
+    assert outside_file.read_text(encoding="utf-8") == "KEEP_ME"
+    assert not (outside_dir / "pwn.txt").exists()
+
+    class _RacingRepo:
+        def __init__(self, inner: LocalGitRepoStore) -> None:
+            self._inner = inner
+            self.refs_seen: list[str] = []
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+        def read_file(self, path: str, *, ref: str = "main") -> bytes:
+            self.refs_seen.append(ref)
+            data = self._inner.read_file(path, ref=ref)
+            self._inner.write_file(RepoWriteRequest(path="CHARTER.md", content=b"# V2\n"))
+            return data
+
+        def get_blob_sha(self, path: str, *, ref: str = "main") -> str | None:
+            self.refs_seen.append(ref)
+            return self._inner.get_blob_sha(path, ref=ref)
+
+    racing = _RacingRepo(store)
+    ctx = RepoAdminContext(state=None, repo=racing, clock=None, ids=None)  # type: ignore[arg-type]
+    dto = read_repo_file(ctx, "CHARTER.md", ref="main")
+    assert dto.content == "# V1\n"
+    assert len(racing.refs_seen) == 2 and racing.refs_seen[0] == racing.refs_seen[1]
+    assert dto.blob_sha != store.get_blob_sha("CHARTER.md", ref="main")
+    with pytest.raises(VersionConflictError):
+        store.write_file(
+            RepoWriteRequest(
+                path="CHARTER.md", content=b"# Stale\n", expected_blob_sha=dto.blob_sha
+            )
+        )
+
+
+@pytest.mark.asyncio
+async def test_cw2_02_non_cancel_timer_update_blocks_cross_agent_hijack(
+    tmp_path: pathlib.Path,
+) -> None:
+    """REQ-CW2-02: self-scoped agent cannot overwrite another agent's timer via non-cancel mode."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    rt = build_control_plane(data_dir, sandbox_override=FakeSandboxRuntime(tmp_path / "sbx"))
+    try:
+        await _bootstrap_founding(rt)
+        for aid in ("spec_a", "spec_b"):
+            rt.agents.hire(
+                HireAgentInput(
+                    agent_id=aid,
+                    mission=f"Specialist {aid}",
+                    execution_profile_ref="default",
+                    actor_id="agent:ceo",
+                    grant_policy_ids=("specialist-contributor-policy",),
+                    boundary_policy_ids=("specialist-contributor-boundary",),
+                )
+            )
+        peer_t = await rt.gateway.call_action(
+            ActionCallRequest(
+                "agent:spec_b",
+                "timer.set",
+                {"mode": "once", "label": "peer-keep", "due_at_ns": 4_000_000_000_000_000_000},
+            )
+        )
+        peer_tid = str(peer_t.data["timer_id"])
+        with pytest.raises(PolicyDeniedError):
+            await rt.gateway.call_action(
+                ActionCallRequest(
+                    "agent:spec_a",
+                    "timer.set",
+                    {
+                        "mode": "once",
+                        "agent_id": "spec_a",
+                        "timer_id": peer_tid,
+                        "label": "hijacked",
+                        "due_at_ns": 4_100_000_000_000_000_000,
+                    },
+                )
+            )
+        with pytest.raises(PolicyDeniedError):
+            rt.timer_scheduler.create_timer(
+                ScheduleTimerInput(
+                    agent_id="spec_a",
+                    kind="once",
+                    label="direct-hijack",
+                    actor_id="agent:spec_a",
+                    due_at_ns=4_100_000_000_000_000_000,
+                    timer_id=peer_tid,
+                )
+            )
+        with rt.state.begin_read() as ro:
+            unchanged = ro.scheduler.get_timer(peer_tid)
+        assert unchanged is not None
+        assert unchanged.agent_id == "spec_b" and unchanged.label == "peer-keep"
     finally:
         rt.state.close()

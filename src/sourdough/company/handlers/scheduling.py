@@ -48,10 +48,12 @@ class TimerSetArgs(ActionArgsModel):
 
     @model_validator(mode="after")
     def _validate_mode_requirements(self) -> TimerSetArgs:
+        if self.timer_id is not None:
+            stripped_tid = self.timer_id.strip()
+            self.timer_id = stripped_tid or None
         if self.mode == "cancel":
-            if not self.timer_id or not self.timer_id.strip():
+            if not self.timer_id:
                 raise ValueError("timer_id is required when mode='cancel'")
-            self.timer_id = self.timer_id.strip()
         elif not self.label or not self.label.strip():
             raise ValueError("label is required when mode is 'once' or 'recurring'")
         else:
@@ -108,18 +110,22 @@ def _resolve_target_from_raw(req: ActionCallRequest, raw_agent: Any) -> str:
 
 
 def _timer_set_context(req: ActionCallRequest, *, state: StateStore) -> Mapping[str, Any]:
-    """Compute {target_agent_id, is_self} ABAC context before validation (REQ-CW2-02)."""
+    """Compute {target_agent_id, is_self} ABAC context across all timer.set modes (REQ-CW2-02)."""
     caller = _caller_agent_id(req)
+    raw_tid = req.args.get("timer_id")
+    existing_owner: str | None = None
+    if isinstance(raw_tid, str) and raw_tid.strip():
+        with state.begin_read() as ro:
+            rec = ro.scheduler.get_timer(raw_tid.strip())
+        if rec is not None:
+            existing_owner = rec.agent_id
     if req.args.get("mode") == "cancel":
-        raw_tid = req.args.get("timer_id")
-        target = ""
-        if isinstance(raw_tid, str) and raw_tid.strip():
-            with state.begin_read() as ro:
-                rec = ro.scheduler.get_timer(raw_tid.strip())
-            if rec is not None:
-                target = rec.agent_id
+        target = existing_owner or ""
         return {"target_agent_id": target, "is_self": bool(caller and target and caller == target)}
-    target = _resolve_target_from_raw(req, req.args.get("agent_id"))
+    requested = _resolve_target_from_raw(req, req.args.get("agent_id"))
+    if existing_owner is not None and existing_owner != requested:
+        return {"target_agent_id": existing_owner, "is_self": False}
+    target = existing_owner or requested
     return {"target_agent_id": target, "is_self": bool(caller and target and caller == target)}
 
 

@@ -79,9 +79,11 @@ def read_repo_file(ctx: RepoAdminContext, path: str, *, ref: str = "main") -> Re
     clean = path.strip().lstrip("/")
     if not clean or ".." in clean.split("/"):
         raise ValidationFailedError("Invalid repository file path.")
-    raw = ctx.repo.read_file(clean, ref=ref)
+    commits = ctx.repo.log(ref=ref, limit=1)
+    pinned_ref = commits[0].sha if commits and commits[0].sha else ref
+    raw = ctx.repo.read_file(clean, ref=pinned_ref)
     content, truncated = safe_utf8_slice(raw, MAX_REPO_TEXT_BYTES)
-    blob_sha = ctx.repo.get_blob_sha(clean, ref=ref) or ""
+    blob_sha = ctx.repo.get_blob_sha(clean, ref=pinned_ref) or ""
     return RepoFileContentDto(
         path=clean,
         ref=ref,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import pathlib
 import subprocess
 import tempfile
@@ -60,7 +61,7 @@ def get_local_blob_sha(path: str, *, ref: str, run_git: GitRunner) -> str | None
         if not sep or entry_path != clean:
             continue
         parts = meta.split()
-        if len(parts) >= 3 and parts[1] == "blob":
+        if len(parts) >= 3 and parts[0] in {"100644", "100755"} and parts[1] == "blob":
             return parts[2]
     return None
 
@@ -77,6 +78,60 @@ def _check_expected_blob(clean: str, current_sha: str | None, expected: str | No
         )
 
 
+def _reject_symlink_in_git_tree(clean: str, *, ref: str, run_git: GitRunner) -> None:
+    """Reject tracked Git symlink (mode 120000) at target path or any ancestor."""
+    parts = clean.split("/")
+    prefixes = ["/".join(parts[: i + 1]) for i in range(len(parts))]
+    res = run_git(["ls-tree", "-z", ref, "--", *prefixes], check=False)
+    if res.returncode != 0 or not res.stdout:
+        return
+    for entry in res.stdout.decode("utf-8", errors="replace").split("\x00"):
+        if not entry:
+            continue
+        meta, sep, entry_path = entry.partition("\t")
+        if sep and meta.startswith("120000 "):
+            raise ValidationFailedError(f"Refusing to write through symbolic link '{entry_path}'.")
+
+
+def _ensure_safe_parent(wt: pathlib.Path, parent_parts: list[str]) -> pathlib.Path:
+    cur = wt
+    for part in parent_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValidationFailedError(
+                f"Refusing to traverse symbolic link '{cur.relative_to(wt)}'."
+            )
+        if cur.exists():
+            if not cur.is_dir():
+                raise ValidationFailedError(
+                    f"Path component '{cur.relative_to(wt)}' is not a directory."
+                )
+        else:
+            cur.mkdir()
+    return cur
+
+
+def _write_regular_file_no_symlinks(wt: pathlib.Path, clean: str, content: bytes) -> None:
+    """Write content into wt/clean rejecting symlink traversal, directory targets, and escapes."""
+    root_real = wt.resolve()
+    parts = clean.split("/")
+    parent = _ensure_safe_parent(wt, parts[:-1])
+    dest = parent / parts[-1]
+    if dest.is_symlink():
+        raise ValidationFailedError(f"Refusing to write through symbolic link '{clean}'.")
+    if dest.exists() and dest.is_dir():
+        raise ValidationFailedError(f"Path '{clean}' is a directory, not a regular file.")
+    if not dest.parent.resolve().is_relative_to(root_real):
+        raise ValidationFailedError(f"Resolved path for '{clean}' escapes repository checkout.")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(dest, flags, 0o644)
+    except OSError as exc:
+        raise ValidationFailedError(f"Refusing unsafe file write for '{clean}': {exc}") from None
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(content)
+
+
 def write_local_repo_file(ctx: LocalRepoWriteCtx, spec: RepoWriteRequest) -> RepoWriteResult:
     """Atomically write one file to a local bare repo with optional blob-SHA optimistic CAS."""
     clean = validate_repo_write_path(spec.path)
@@ -86,6 +141,7 @@ def write_local_repo_file(ctx: LocalRepoWriteCtx, spec: RepoWriteRequest) -> Rep
         )
     target_branch = (spec.branch or ctx.default_branch).strip() or ctx.default_branch
     with ctx.repo_write_lock:
+        _reject_symlink_in_git_tree(clean, ref=target_branch, run_git=ctx.run_git)
         current_sha = get_local_blob_sha(clean, ref=target_branch, run_git=ctx.run_git)
         _check_expected_blob(clean, current_sha, spec.expected_blob_sha)
         with tempfile.TemporaryDirectory() as tmp:
@@ -94,9 +150,7 @@ def write_local_repo_file(ctx: LocalRepoWriteCtx, spec: RepoWriteRequest) -> Rep
                 ["clone", "--branch", target_branch, str(ctx.bare_repo_path), str(wt)],
                 cwd=pathlib.Path(tmp),
             )
-            dest = wt / clean
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(spec.content)
+            _write_regular_file_no_symlinks(wt, clean, spec.content)
             ctx.run_git(["add", "--", clean], cwd=wt)
             status = ctx.run_git(["status", "--porcelain", "--", clean], cwd=wt).stdout.strip()
             if not status:
