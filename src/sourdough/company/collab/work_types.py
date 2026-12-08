@@ -32,6 +32,7 @@ class CreateWorkInput:
     parent_id: str | None = None
     expected_outcome: str = ""
     outcome_review_at_ns: int | None = None
+    outcome_review_after_seconds: int | None = None
     links: tuple[str, ...] = ()
     blocked_by: tuple[str, ...] = ()
     follows_up: tuple[str, ...] = ()
@@ -61,6 +62,7 @@ class UpdateWorkInput:
     parent_id: str | None = None
     expected_outcome: str | None = None
     outcome_review_at_ns: int | None = None
+    outcome_review_after_seconds: int | None = None
     due_at_ns: int | None = None
     links: tuple[str, ...] | None = None
     add_blocked_by: tuple[str, ...] = ()

@@ -61,6 +61,7 @@ function labelForRoute(
     agents: ReturnType<typeof useCompany>["data"]["agents"];
     workItems: ReturnType<typeof useCompany>["data"]["workItems"];
     repoWidgets: ReturnType<typeof useCompany>["data"]["repoWidgets"];
+    executiveAgentId: string;
     appTitle: (connectorName: string, viewId: string) => string;
   },
 ): string {
@@ -82,8 +83,8 @@ function labelForRoute(
       return a ? agentDisplayName(a) : route.agentId;
     }
     case "direct_ceo": {
-      const ceo = ctx.agents.find((ag) => ag.agent_id === "ceo");
-      return ceo ? `Direct ${agentDisplayName(ceo)}` : "Direct Executive Lead";
+      const exec = ctx.agents.find((ag) => ag.agent_id === ctx.executiveAgentId);
+      return exec ? `Direct ${agentDisplayName(exec)}` : "Direct Executive Lead";
     }
     case "diff_review": {
       const w = ctx.workItems.find((item) => item.work_id === route.workId);
@@ -148,6 +149,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     openWorkNew,
     openCharterAuthority,
     openRepoFile,
+    openSystemSection,
     toggleAppearance,
     switchCompany,
     disconnect,
@@ -280,11 +282,20 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     }
   };
 
+  const executiveAgentId = useMemo(() => {
+    const comp = data.configSnapshot?.config?.company as
+      | { executive_agent_id?: string }
+      | undefined;
+    return comp?.executive_agent_id?.trim() || "ceo";
+  }, [data.configSnapshot]);
+  const activeAlerts = data.overview?.active_alerts ?? [];
+
   const isFullscreen = isFullscreenRoute(activeRoute);
   const activeTitle = labelForRoute(activeRoute, {
     agents: data.agents,
     workItems: data.workItems,
     repoWidgets: data.repoWidgets,
+    executiveAgentId,
     appTitle: resolveAppTitle,
   });
 
@@ -295,9 +306,10 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
       agents: data.agents,
       workItems: data.workItems,
       repoWidgets: data.repoWidgets,
+      executiveAgentId,
       appTitle: resolveAppTitle,
     });
-  }, [data.agents, data.workItems, data.repoWidgets, routeStack, workspace]);
+  }, [data.agents, data.workItems, data.repoWidgets, executiveAgentId, routeStack, workspace]);
 
   // 5-Surface Core IA (Flow merged cleanly into Desks->Floor and Work->DAG)
   const primaryItems: Array<{
@@ -317,9 +329,38 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     isReconnecting ||
     isOffline ||
     Boolean(syncError) ||
-    Boolean(ssePermanentError)) && (
+    Boolean(ssePermanentError) ||
+    activeAlerts.length > 0) && (
     <div className="sd-banner-slot">
       <Stack gap={8}>
+        {activeAlerts.slice(0, 2).map((alert, idx) => (
+          <Notice
+            key={`${alert.kind}-${alert.resource_ref}-${idx}`}
+            tone={alert.severity === "danger" ? "danger" : "warning"}
+            title={
+              alert.kind === "llm_auth_relogin_required"
+                ? "LLM provider credential requires rotation"
+                : alert.kind === "connector_plugin_error"
+                  ? "Connector plugin load warning"
+                  : `Operational alert · ${alert.kind.replace(/_/g, " ")}`
+            }
+            action={
+              <Button
+                size="compact"
+                emphasis="quiet"
+                onClick={() =>
+                  openSystemSection(
+                    alert.kind === "llm_auth_relogin_required" ? "settings" : "policies",
+                  )
+                }
+              >
+                {alert.kind === "llm_auth_relogin_required" ? "Rotate credential" : "Inspect"}
+              </Button>
+            }
+          >
+            {alert.summary}
+          </Notice>
+        ))}
         {isPaused && (
           <Notice
             tone="danger"

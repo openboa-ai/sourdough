@@ -32,6 +32,7 @@ class OrchestratorDeps:
     watchdog: HealthWatchdog | None = None
     sweep_idle_sandboxes: Callable[[], int] | None = None
     checkpoint_state: Callable[[], object] | None = None
+    resume_expired_pauses: Callable[[], object] | None = None
     clock: Clock | None = None
     poll_interval_seconds: float = 0.25
     reclaim_interval_seconds: float = 30.0
@@ -73,7 +74,16 @@ class ControlPlaneOrchestrator:
         finally:
             self._in_flight.pop(agent_id, None)
 
+    def _resume_expired_pauses_safe(self) -> None:
+        if self._deps.resume_expired_pauses is None:
+            return
+        try:
+            self._deps.resume_expired_pauses()
+        except Exception as exc:
+            self._logger.warning("resume_expired_pauses_error", error=str(exc))
+
     async def _run_periodic_maintenance(self, now_ns: int) -> None:
+        self._resume_expired_pauses_safe()
         interval_ns = int(self._deps.reclaim_interval_seconds * 1_000_000_000)
         if now_ns - self._last_reclaim_ns >= interval_ns:
             self._last_reclaim_ns = now_ns

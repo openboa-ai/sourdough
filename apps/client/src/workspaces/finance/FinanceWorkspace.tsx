@@ -7,6 +7,7 @@ import {
   resolveAgentModelProfile,
 } from "../../state/format";
 import { AiUnitEconomics, type ModelBreakdownRow } from "./AiUnitEconomics";
+import { BudgetGuardrailsCard } from "./BudgetGuardrailsCard";
 import { CorporateLedger } from "./CorporateLedger";
 import { FinanceHeroRow } from "./FinanceHeroRow";
 
@@ -270,6 +271,8 @@ export function FinanceWorkspace() {
         totalCachedTokens={totalCachedTokens}
         maxPeakContext={maxPeakContext}
       />
+
+      <BudgetGuardrailsCard budgetStatus={data.overview?.budget_status} />
 
       <AiUnitEconomics
         spendByEmployee={spendByEmployee}

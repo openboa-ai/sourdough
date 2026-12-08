@@ -1,4 +1,4 @@
-"""2 workflow-consolidated company.* Core actions (company.status, company.publish)."""
+"""3 workflow-consolidated company.* Core actions (status, publish, scorecard)."""
 
 from __future__ import annotations
 
@@ -11,10 +11,13 @@ from sourdough.company.collab import PublishCoordinator, PublishFlowInput
 from sourdough.company.executive import resolve_executive_id
 from sourdough.company.handlers.common import ActionArgsModel, ActionSpec, NonEmptyStr, typed_action
 from sourdough.company.pause import OperationalPauseService
+from sourdough.company.scorecard import MAX_SCORECARD_WINDOW_DAYS, compute_scorecard
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore
+from sourdough.foundation.contracts.types import Clock, normalize_agent_id
+from sourdough.foundation.errors import ValidationFailedError
 
 
 class CompanyStatusArgs(ActionArgsModel):
@@ -39,6 +42,26 @@ class CompanyPublishArgs(ActionArgsModel):
     )
 
 
+class CompanyScorecardArgs(ActionArgsModel):
+    """Strict input model for company.scorecard (REQ-CW3-01)."""
+
+    agent_id: str | None = Field(
+        default=None, description="Optional employee agent_id or 'self' (omit for org-wide)."
+    )
+    window_days: StrictInt = Field(
+        default=7, ge=1, le=MAX_SCORECARD_WINDOW_DAYS, description="Rolling lookback window (days)."
+    )
+
+
+def _scorecard_context(req: ActionCallRequest) -> Mapping[str, Any]:
+    caller = normalize_agent_id(req.actor_id) if req.actor_id.startswith("agent:") else ""
+    raw = req.args.get("agent_id")
+    target = ""
+    if isinstance(raw, str) and raw.strip():
+        target = caller if raw.strip().lower() == "self" else normalize_agent_id(raw)
+    return {"target_agent_id": target, "is_self": bool(caller and target and caller == target)}
+
+
 def build_company_actions(
     *,
     state: StateStore,
@@ -46,8 +69,9 @@ def build_company_actions(
     repo: RepoStore,
     pause: OperationalPauseService,
     publish_coordinator: PublishCoordinator,
+    clock: Clock | None = None,
 ) -> list[ActionSpec]:
-    """Build company.status and atomic SoD-enforced company.publish (2 actions)."""
+    """Build company.status, atomic SoD-enforced company.publish & company.scorecard (3 actions)."""
     coordinator = publish_coordinator
 
     async def _status(req: ActionCallRequest, args: CompanyStatusArgs) -> Mapping[str, Any]:
@@ -112,6 +136,14 @@ def build_company_actions(
         )
         return res.to_action_data()
 
+    async def _scorecard(req: ActionCallRequest, args: CompanyScorecardArgs) -> Mapping[str, Any]:
+        target = args.agent_id
+        if target is not None and target.strip().lower() == "self":
+            if not req.actor_id.startswith("agent:"):
+                raise ValidationFailedError("Alias 'self' requires an agent actor.")
+            target = normalize_agent_id(req.actor_id)
+        return compute_scorecard(state, agent_id=target, window_days=args.window_days, clock=clock)
+
     return [
         typed_action(
             CompanyStatusArgs,
@@ -137,5 +169,19 @@ def build_company_actions(
                 mutating=True,
                 supports_dry_run=True,
             ),
+        ),
+        typed_action(
+            CompanyScorecardArgs,
+            _scorecard,
+            descriptor=ActionDescriptor(
+                name="company.scorecard",
+                namespace="company",
+                summary=(
+                    "Quantitative per-agent and company scorecard (reliability, token efficiency, "
+                    "review & outcome quality, denials & thrashing)."
+                ),
+                input_schema={},
+            ),
+            context_fn=_scorecard_context,
         ),
     ]

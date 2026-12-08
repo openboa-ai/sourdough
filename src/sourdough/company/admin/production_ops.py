@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -51,6 +51,8 @@ class AdminProductionDeps:
     publish_coordinator: PublishCoordinator | None = None
     transport: EventTransport | None = None
     audit: AuditService | None = None
+    alerts_provider: Callable[[], Sequence[Mapping[str, Any]]] | None = None
+    budget_status_provider: Callable[[], Mapping[str, Any] | None] | None = None
     clock: Clock | None = None
     ids: IdGenerator | None = None
 
@@ -66,6 +68,8 @@ class CompanyAdminProductionOps:
                 config_mgr=deps.config_mgr,
                 pause=deps.pause,
                 audit=deps.audit,
+                alerts_provider=deps.alerts_provider,
+                budget_status_provider=deps.budget_status_provider,
                 clock=deps.clock,
             )
         )

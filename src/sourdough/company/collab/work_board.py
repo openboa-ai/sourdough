@@ -13,6 +13,8 @@ from sourdough.company.collab.work_board_ops import (
     build_create_events,
     build_updated_record,
     check_create_targets,
+    resolve_claim_and_status,
+    resolve_outcome_review_at_ns,
     validate_create_input,
 )
 from sourdough.company.collab.work_entries_ops import (
@@ -233,7 +235,9 @@ class WorkBoardService:
                     created_by=req.created_by,
                     links_json=json.dumps(list(req.links)),
                     expected_outcome=req.expected_outcome.strip(),
-                    outcome_review_at_ns=req.outcome_review_at_ns,
+                    outcome_review_at_ns=resolve_outcome_review_at_ns(
+                        req.outcome_review_at_ns, req.outcome_review_after_seconds, now_ns=now_ns
+                    ),
                     version=1,
                     due_at_ns=req.due_at_ns,
                     created_at_ns=now_ns,
@@ -256,42 +260,6 @@ class WorkBoardService:
             ):
                 await self._transport.publish(env)
         return saved, deduped
-
-    def _apply_claim_guard(
-        self, uow: UnitOfWork, cur: WorkItemRecord, req: UpdateWorkInput
-    ) -> tuple[WorkStatus, str | None]:
-        if not req.claim:
-            next_assignee = (
-                clean_agent_id(req.assignee_id) if req.assignee_id is not None else cur.assignee_id
-            )
-            next_status = req.status or cur.status
-            if (
-                cur.status == "triage"
-                and next_status == "open"
-                and unresolved_blockers(uow, cur.work_id)
-            ):
-                next_status = "blocked"
-            return next_status, next_assignee
-        if cur.status != "open":
-            raise PreconditionFailedError(
-                f"Cannot claim work '{cur.work_id}' in status '{cur.status}'."
-            )
-        if not req.actor_id.startswith("agent:"):
-            raise PreconditionFailedError(f"Only agent actors can claim open work '{cur.work_id}'.")
-        caller = clean_agent_id(req.actor_id)
-        if not caller:
-            raise PreconditionFailedError("Invalid agent actor_id for work claim.")
-        if cur.assignee_id is not None and cur.assignee_id != caller:
-            raise PreconditionFailedError(
-                f"Work '{cur.work_id}' is already assigned to '{cur.assignee_id}'."
-            )
-        unresolved = unresolved_blockers(uow, cur.work_id)
-        if unresolved and not req.override_blockers:
-            raise PreconditionFailedError(
-                f"Work '{cur.work_id}' is blocked by unresolved items: {unresolved}.",
-                hint="Wait for blockers to reach 'done' or pass override_blockers=true.",
-            )
-        return "in_progress", caller
 
     def _check_transition_guards(
         self,
@@ -357,13 +325,16 @@ class WorkBoardService:
                     uow, child_kind=cur.kind, parent_id=next_parent, work_id=cur.work_id
                 )
             apply_relation_edits(uow, cur, req, now_ns=now_ns)
-            next_status, next_assignee = self._apply_claim_guard(uow, cur, req)
+            unresolved_now = unresolved_blockers(uow, cur.work_id)
+            next_status, next_assignee = resolve_claim_and_status(
+                uow, cur, req, unresolved=unresolved_now
+            )
             unblocked_self = (
                 not req.claim
                 and cur.status == "blocked"
                 and bool(req.remove_blocked_by)
                 and req.status is None
-                and not unresolved_blockers(uow, cur.work_id)
+                and not unresolved_now
             )
             if unblocked_self:
                 next_status = "open"
@@ -405,6 +376,11 @@ class WorkBoardService:
                     next_status = "in_review"
                     next_reviewer = fb.escalated_to
 
+            default_rev_s = (
+                self._config_provider().company.default_outcome_review_seconds
+                if self._config_provider is not None
+                else 86400
+            )
             updated_rec = build_updated_record(
                 cur,
                 req,
@@ -415,6 +391,7 @@ class WorkBoardService:
                     reviewer_id=next_reviewer,
                     links_json=next_links_json,
                     now_ns=now_ns,
+                    default_outcome_review_seconds=default_rev_s,
                 ),
             )
             saved = uow.collab.update_work_item_cas(

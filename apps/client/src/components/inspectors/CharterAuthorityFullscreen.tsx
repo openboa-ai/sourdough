@@ -1,6 +1,17 @@
-import { Fragment, useEffect, useMemo, useState } from "react";
-import { Button, EmptyResult, Progress, Status, Tabs } from "@openboa/yogurt";
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import {
+  Button,
+  EmptyResult,
+  Notice,
+  Progress,
+  Stack,
+  Status,
+  Tabs,
+  TextField,
+  Textarea,
+} from "@openboa/yogurt";
 import { AgentAvatar, extractMarkdownToc, MarkdownView } from "@openboa/yogurt/agent-kit";
+import { AdminApiError } from "../../api/client";
 import type { RepoFileContent } from "../../api/types";
 import { useCompany } from "../../state/companyStore";
 import {
@@ -14,27 +25,66 @@ import {
 } from "../../state/format";
 
 export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?: string }) {
-  const { client, data, openDirectCeo, openEmployeeDesk } = useCompany();
+  const { client, data, openDirectCeo, openEmployeeDesk, refreshAll, pushToast } = useCompany();
   const [tab, setTab] = useState<"charter" | "matrix">(initialAgentId ? "matrix" : "charter");
   const [charter, setCharter] = useState<RepoFileContent | null>(null);
   const [charterRaw, setCharterRaw] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [draftContent, setDraftContent] = useState("");
+  const [commitMsg, setCommitMsg] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [conflictMsg, setConflictMsg] = useState<string | null>(null);
   const [expandedAgentId, setExpandedAgentId] = useState<string | null>(initialAgentId ?? null);
 
-  useEffect(() => {
+  const loadCharter = useCallback(async () => {
     if (!client) return;
-    let cancelled = false;
-    void client
-      .readRepoFile("CHARTER.md", "main")
-      .then((res) => {
-        if (!cancelled) setCharter(res);
-      })
-      .catch(() => {
-        if (!cancelled) setCharter(null);
-      });
-    return () => {
-      cancelled = true;
-    };
+    try {
+      const res = await client.readRepoFile("CHARTER.md", "main");
+      setCharter(res);
+      setDraftContent(res.content);
+      setConflictMsg(null);
+    } catch {
+      setCharter(null);
+    }
   }, [client]);
+
+  useEffect(() => {
+    void loadCharter();
+  }, [loadCharter]);
+
+  const handleSaveCharter = async () => {
+    if (!client || !charter) return;
+    setSaving(true);
+    setConflictMsg(null);
+    try {
+      const res = await client.writeRepoFile({
+        path: "CHARTER.md",
+        content: draftContent,
+        expected_blob_sha: charter.blob_sha,
+        message: commitMsg.trim() || "chore(board): update CHARTER.md",
+      });
+      setCharter({
+        ...charter,
+        content: draftContent,
+        size_bytes: res.size_bytes,
+        blob_sha: res.blob_sha,
+      });
+      setEditing(false);
+      setCommitMsg("");
+      pushToast("Saved CHARTER.md and notified Executive Lead.");
+      await refreshAll();
+    } catch (err) {
+      if (err instanceof AdminApiError && err.status === 409) {
+        setConflictMsg(
+          "CHARTER.md was updated on the server while you were editing. Reload the latest version before saving.",
+        );
+      } else {
+        pushToast(err instanceof Error ? err.message : "Could not save CHARTER.md.");
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const activeAgents = useMemo(() => activeAgentsOnly(data.agents), [data.agents]);
   const toc = useMemo(
@@ -61,10 +111,23 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
           ]}
         />
         <div className="sd-section-actions">
-          {tab === "charter" && charter && (
-            <Button size="compact" emphasis="soft" onClick={() => setCharterRaw((v) => !v)}>
-              {charterRaw ? "Rendered" : "Raw"}
-            </Button>
+          {tab === "charter" && charter && !editing && (
+            <>
+              <Button size="compact" emphasis="soft" onClick={() => setCharterRaw((v) => !v)}>
+                {charterRaw ? "Rendered" : "Raw"}
+              </Button>
+              <Button
+                size="compact"
+                emphasis="soft"
+                onClick={() => {
+                  setDraftContent(charter.content);
+                  setConflictMsg(null);
+                  setEditing(true);
+                }}
+              >
+                Edit Charter
+              </Button>
+            </>
           )}
           <Button
             size="compact"
@@ -86,7 +149,59 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
 
       {tab === "charter" ? (
         charter ? (
-          charterRaw ? (
+          editing ? (
+            <Stack gap={12}>
+              {conflictMsg && (
+                <Notice
+                  tone="warning"
+                  title="Version conflict (409 CAS)"
+                  action={
+                    <Button size="compact" emphasis="quiet" onClick={() => void loadCharter()}>
+                      Reload latest
+                    </Button>
+                  }
+                >
+                  {conflictMsg}
+                </Notice>
+              )}
+              <Textarea
+                label="CHARTER.md Markdown"
+                className="sd-mono"
+                rows={16}
+                value={draftContent}
+                onChange={(e) => setDraftContent(e.target.value)}
+              />
+              <TextField
+                label="Commit message"
+                placeholder="chore(board): refine company mission & guardrails"
+                value={commitMsg}
+                onChange={(e) => setCommitMsg(e.target.value)}
+              />
+              <div className="sd-section-actions">
+                <Button
+                  size="compact"
+                  emphasis="quiet"
+                  disabled={saving}
+                  onClick={() => {
+                    setEditing(false);
+                    setConflictMsg(null);
+                    setDraftContent(charter.content);
+                  }}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  size="compact"
+                  emphasis="filled"
+                  tone="brand"
+                  disabled={saving}
+                  onClick={() => void handleSaveCharter()}
+                >
+                  {saving ? "Saving…" : "Save Charter"}
+                </Button>
+              </div>
+            </Stack>
+          ) : charterRaw ? (
             <pre className="sd-code-pre">{charter.content}</pre>
           ) : (
             <div className="sd-repo-doc-grid" data-toc={toc.length > 1 ? "true" : "false"}>

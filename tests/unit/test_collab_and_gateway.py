@@ -1,4 +1,4 @@
-"""Unit tests for Work-Centric Collaboration Layer and 25-action ActionGateway (ADR-41..43)."""
+"""Unit tests for Work-Centric Collaboration Layer and 26-action ActionGateway (ADR-41..43)."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ from sourdough.foundation.errors import (
 from sourdough.foundation.storage import SqlStateStore
 from sourdough.runtime.repos import LocalGitRepoStore
 
-EXPECTED_25_CORE_ACTIONS = {
+EXPECTED_26_CORE_ACTIONS = {
     "work.list",
     "work.get",
     "work.create",
@@ -63,6 +63,7 @@ EXPECTED_25_CORE_ACTIONS = {
     "audit.list",
     "company.status",
     "company.publish",
+    "company.scorecard",
 }
 
 
@@ -107,15 +108,15 @@ class _TestEnv:
         self.state.close()
 
 
-async def test_gateway_exact_25_actions_partial_eval_fuzzy_steering_and_repeat_guard(
+async def test_gateway_exact_26_actions_partial_eval_fuzzy_steering_and_repeat_guard(
     tmp_path: pathlib.Path,
 ) -> None:
     env = _TestEnv(tmp_path)
     try:
-        # 1. Exact 25 Core actions registered (ADR-24, ADR-41).
+        # 1. Exact 26 Core actions registered (ADR-24, ADR-41, Wave 3 scorecard).
         board_actions = await env.gateway.list_actions("board:owner")
-        assert {a.name for a in board_actions} == EXPECTED_25_CORE_ACTIONS
-        assert len(board_actions) == 25
+        assert {a.name for a in board_actions} == EXPECTED_26_CORE_ACTIONS
+        assert len(board_actions) == 26
 
         # Calling retired collab.* gives a self-correcting work.comment hint.
         with pytest.raises(NotFoundError) as retired_exc:
@@ -389,7 +390,7 @@ async def test_gateway_ledger_governance_scheduling_and_company_actions(
 
         # Every Core action descriptor MUST expose properties covering all required args.
         listed = await env.gateway.list_actions("board:owner")
-        assert len(listed) == 25
+        assert len(listed) == 26
         for desc in listed:
             schema = desc.input_schema
             assert "properties" in schema, f"{desc.name} missing input_schema.properties"
@@ -463,7 +464,7 @@ async def test_wave2_pydantic_action_models_strict_booleans_and_drift_fixes(
         assert not schemas_file.exists()
 
         listed = {d.name: d for d in await env.gateway.list_actions("board:owner")}
-        assert len(listed) == 25
+        assert len(listed) == 26
         for name, desc in listed.items():
             assert desc.input_schema.get("additionalProperties") is False, name
 

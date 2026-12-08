@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from sourdough.company.scorecard import compute_scorecard, format_scorecard_pulse
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore, UnitOfWork
 from sourdough.foundation.contracts.state_models import (
@@ -14,6 +15,8 @@ from sourdough.foundation.contracts.state_models import (
     WorkEntryRecord,
     WorkItemRecord,
 )
+from sourdough.foundation.contracts.types import Clock
+from sourdough.foundation.errors import NotFoundError
 from sourdough.foundation.inbox_payload import extract_inbox_work_id
 from sourdough.foundation.scrubbing import scrub_text
 from sourdough.foundation.work_branches import extract_work_branches
@@ -22,6 +25,7 @@ MAX_WAKE_CONTEXT_BYTES = 12 * 1024
 _MAX_DESC_CHARS = 1500
 _MAX_ENTRY_CHARS = 350
 _MAX_RADAR_BYTES = 1024
+_MAX_PULSE_BYTES = 2048
 _MAX_MEMORY_HYDRATE_BYTES = 4096
 _MAX_PROGRESS_HYDRATE_BYTES = 1024
 
@@ -34,6 +38,8 @@ class WakeContextOptions:
     agent_dir: str = ""
     hydrate_memory: bool = False
     include_org_radar: bool = False
+    include_institutional_pulse: bool = False
+    clock: Clock | None = None
 
 
 def _fmt_ns_utc(ts_ns: int | None) -> str:
@@ -336,6 +342,70 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     return encoded[:keep].decode("utf-8", errors="ignore") + marker
 
 
+def _render_institutional_pulse(
+    state: StateStore,
+    repo: RepoStore | None,
+    *,
+    agent_id: str,
+    default_branch: str,
+    clock: Clock | None,
+) -> str:
+    """Render bounded (<= 2 KiB) Institutional Pulse strictly on ops/consolidation scopes."""
+    if not agent_id:
+        return ""
+    lines: list[str] = ["## Institutional Pulse"]
+    card = compute_scorecard(state, agent_id=agent_id, window_days=7, clock=clock)
+    row = card["by_agent"][0] if card["by_agent"] else card["company_totals"]
+    lines.append(format_scorecard_pulse(row, window_days=7))
+    with state.begin_read() as ro:
+        recent_done = [
+            w
+            for w in ro.collab.list_work_items(status="done", limit=50)
+            if w.outcome_status in {"exceeded", "met", "missed", "mixed"}
+        ]
+    recent_done.sort(key=lambda w: w.updated_at_ns, reverse=True)
+    if recent_done:
+        out_str = "; ".join(
+            f"`{w.work_id}` ({w.outcome_status}): {(w.outcome_summary or w.title)[:90]}"
+            for w in recent_done[:3]
+        )
+        lines.append(f"- recent company outcomes: {out_str}")
+    if repo is not None:
+        try:
+            charter = repo.read_file("CHARTER.md", ref=default_branch).decode(
+                "utf-8", errors="replace"
+            )
+            excerpt = " ".join(ln.strip() for ln in charter.splitlines()[:8] if ln.strip())[:380]
+            if excerpt:
+                lines.append(f"- charter summary (`/repo/CHARTER.md`): {excerpt}")
+        except NotFoundError, OSError:
+            excerpt = ""
+        try:
+            repo.read_file("company/CONTEXT.md", ref=default_branch)
+            lines.append("- shared context pointer: `/repo/company/CONTEXT.md`")
+        except NotFoundError, OSError:
+            pass
+    return _truncate_utf8("\n".join(lines), _MAX_PULSE_BYTES)
+
+
+def _collect_work_and_radar(
+    state: StateStore, work_ids: Sequence[str], opts: WakeContextOptions
+) -> tuple[list[tuple[list[str], str]], str]:
+    work_snapshots: list[tuple[list[str], str]] = []
+    with state.begin_read() as ro:
+        for wid in work_ids[:5]:
+            snap = _render_work_section_db(ro, wid)
+            if snap is not None:
+                work_snapshots.append(snap)
+        radar = _render_actionable_radar(
+            ro,
+            agent_id=opts.agent_id,
+            exclude_ids=set(work_ids[:5]),
+            include_org_radar=opts.include_org_radar,
+        )
+    return work_snapshots, radar
+
+
 def build_wake_context_md(
     state: StateStore,
     batch: Sequence[InboxItemRecord],
@@ -351,21 +421,7 @@ def build_wake_context_md(
     if rollover_handoff_md.strip():
         sections.append(rollover_handoff_md.strip())
 
-    work_ids = _extract_batch_work_ids(batch)
-    work_snapshots: list[tuple[list[str], str]] = []
-    radar = ""
-    with state.begin_read() as ro:
-        for wid in work_ids[:5]:
-            snap = _render_work_section_db(ro, wid)
-            if snap is not None:
-                work_snapshots.append(snap)
-        radar = _render_actionable_radar(
-            ro,
-            agent_id=opts.agent_id,
-            exclude_ids=set(work_ids[:5]),
-            include_org_radar=opts.include_org_radar,
-        )
-
+    work_snapshots, radar = _collect_work_and_radar(state, _extract_batch_work_ids(batch), opts)
     # Render Git branch diffs strictly outside SQLite begin_read() (REQ-REF-10).
     if work_snapshots:
         snapshot_parts: list[str] = ["## Wake Context Snapshot"]
@@ -375,14 +431,20 @@ def build_wake_context_md(
         sections.append("\n\n".join(snapshot_parts))
     if radar:
         sections.append(radar)
-
+    if opts.include_institutional_pulse and opts.agent_id:
+        pulse = _render_institutional_pulse(
+            state, repo, agent_id=opts.agent_id, default_branch=default_branch, clock=opts.clock
+        )
+        if pulse:
+            sections.append(pulse)
     if opts.hydrate_memory and opts.agent_dir:
         hydration = build_cold_start_hydration_md(
             repo, agent_dir=opts.agent_dir, default_branch=default_branch
         )
         if hydration:
             sections.append(hydration)
-
-    if not sections:
-        return ""
-    return _truncate_utf8(scrub_text("\n\n".join(sections)), MAX_WAKE_CONTEXT_BYTES)
+    return (
+        _truncate_utf8(scrub_text("\n\n".join(sections)), MAX_WAKE_CONTEXT_BYTES)
+        if sections
+        else ""
+    )

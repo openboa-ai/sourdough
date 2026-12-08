@@ -11,6 +11,7 @@ from pydantic import Field, StrictInt, model_validator
 
 from sourdough.company.access import PolicyService
 from sourdough.company.agents import AgentService, HireAgentInput
+from sourdough.company.budgets import BudgetOverrideRequest
 from sourdough.company.handlers.common import (
     ActionArgsModel,
     ActionSpec,
@@ -77,6 +78,15 @@ class AgentUpdateArgs(ActionArgsModel):
     mission: str | None = Field(default=None, description="Updated standing mission.")
     execution_profile_ref: str | None = Field(
         default=None, description="Same-provider execution profile ref."
+    )
+    daily_usd_minor: StrictInt | None = Field(
+        default=None, ge=0, description="Optional audited subordinate daily USD ceiling (minor)."
+    )
+    daily_tokens: StrictInt | None = Field(
+        default=None, ge=0, description="Optional audited subordinate daily token ceiling."
+    )
+    work_id: str | None = Field(
+        default=None, description="Required justifying work_id for non-Board budget raises."
     )
     reason: str = ""
 
@@ -268,6 +278,20 @@ async def _agent_update(
         role=args.role,
         actor_id=req.actor_id,
     )
+    budget_override: dict[str, Any] | None = None
+    if args.daily_usd_minor is not None or args.daily_tokens is not None:
+        if agents.budget_guard is None:
+            raise DomainRefused("Budget guard is not configured on this Control Plane instance.")
+        budget_override = agents.budget_guard.set_agent_override(
+            BudgetOverrideRequest(
+                agent_id=updated.agent_id,
+                actor_id=req.actor_id,
+                daily_usd_minor=args.daily_usd_minor,
+                daily_tokens=args.daily_tokens,
+                reason=args.reason,
+                work_id=args.work_id,
+            )
+        )
     exec_id = agents.executive_agent_id()
     targets: tuple[str, ...] = (
         (exec_id,) if args.mission is not None and updated.agent_id != exec_id else ()
@@ -283,13 +307,17 @@ async def _agent_update(
                 "role": updated.role,
                 "execution_profile_ref": updated.execution_profile_ref,
                 "mission_updated": args.mission is not None,
+                "budget_override_updated": budget_override is not None,
             },
             target_ids=targets,
         ),
         clk=clk,
         idg=idg,
     )
-    return _serialize_agent(updated)
+    out = _serialize_agent(updated)
+    if budget_override is not None:
+        out["budget_override"] = budget_override
+    return out
 
 
 def build_governance_actions(

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import os
 import pathlib
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from sourdough.agent.runner import GitPullResult, GitPushResult
 from sourdough.company import (
@@ -17,10 +18,14 @@ from sourdough.company import (
     AgentService,
     AuditService,
     BootstrapDeps,
+    BudgetGuardDeps,
     CompanyAdminAuditOps,
     CompanyAdminHandler,
     CompanyAdminProductionOps,
+    CompanyBudgetGuard,
     ConnectorService,
+    HealthWatchdog,
+    LedgerService,
     OperationalPauseService,
     PolicyService,
     PublishCoordinator,
@@ -41,13 +46,16 @@ from sourdough.foundation.telemetry import TelemetryConfig, configure_telemetry
 from sourdough.runtime.events import create_event_transport
 from sourdough.runtime.proxy import (
     AdminSecurityConfig,
+    LlmCredentialManager,
     LlmProxyService,
     ProviderEndpoint,
     ShiftTokenRegistry,
     parse_cors_origins,
 )
 from sourdough.runtime.repos import (
+    BranchVerifierDeps,
     GitSyncContext,
+    SandboxBranchVerifier,
     commit_and_push_safety_net,
     create_repo_store,
     sync_repo_in_sandbox,
@@ -62,6 +70,29 @@ _DEFAULT_PROVIDER_META: dict[str, tuple[str, str, str]] = {
 }
 
 _CODEX_SUBSCRIPTION_BASE_URL = "https://chatgpt.com/backend-api/codex"
+
+
+def build_llm_proxy(
+    secrets: SecretStore,
+    events: EventTransport,
+    ledger: LedgerService,
+    cfg_provider: Callable[[], RuntimeConfig],
+) -> tuple[LlmProxyService, LlmCredentialManager]:
+    """Assemble Plane 1 LlmProxyService + single-flight LlmCredentialManager."""
+    creds = LlmCredentialManager(secrets, transport=events)
+    proxy = LlmProxyService(
+        endpoints={},
+        secret_store=secrets,
+        usage_sink=ledger,
+        oauth_refresher=creds,
+        endpoint_resolver=lambda prov, profile_ref="": resolve_llm_endpoint(
+            cfg_provider(), prov, profile_ref=profile_ref
+        ),
+    )
+    proxy.set_max_requests_per_shift(
+        lambda: cfg_provider().sandbox.policy.max_llm_requests_per_shift
+    )
+    return proxy, creds
 
 
 def resolve_llm_endpoint(
@@ -226,6 +257,102 @@ class AdminStackInput:
     llm_proxy: LlmProxyService | None = None
     plugin_health: BackendPortHealthDto | None = None
     on_secret_mutated: Callable[[str], None] | None = None
+    has_secret_fn: Callable[[str], bool] | None = None
+    alerts_provider: Callable[[], Sequence[Mapping[str, Any]]] | None = None
+    budget_status_provider: Callable[[], Mapping[str, Any] | None] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Wave3GuardsInput:
+    """Bundled Composition-Root inputs for Wave 3 audit, verify & budget guards."""
+
+    state: SqlStateStore
+    config_mgr: ConfigManager
+    pause: OperationalPauseService
+    events: EventTransport
+    audit: AuditService
+    gateway: ActionGateway
+    agents: AgentService
+    publish_coordinator: PublishCoordinator
+    sandbox: SandboxRuntime
+    tokens: ShiftTokenRegistry
+    llm_proxy: LlmProxyService
+
+
+def wire_wave3_runtime_guards(inp: Wave3GuardsInput) -> CompanyBudgetGuard:
+    """Attach Wave 3 audit, Plane 1 verification, and dual-budget thermostat guards."""
+    inp.gateway.set_audit_service(inp.audit)
+    inp.publish_coordinator.set_branch_verifier(
+        SandboxBranchVerifier(
+            BranchVerifierDeps(
+                sandbox=inp.sandbox,
+                tokens=inp.tokens,
+                config_provider=lambda: inp.config_mgr.get().config,
+            )
+        )
+    )
+    budget_guard = CompanyBudgetGuard(
+        BudgetGuardDeps(
+            state=inp.state,
+            config_mgr=inp.config_mgr,
+            pause=inp.pause,
+            transport=inp.events,
+            audit=inp.audit,
+            inflight_provider=inp.llm_proxy.snapshot_all_usage,
+        )
+    )
+    inp.llm_proxy.set_budget_guard(budget_guard)
+    inp.agents.set_budget_guard(budget_guard)
+    return budget_guard
+
+
+def build_active_alerts_provider(
+    *,
+    watchdog: HealthWatchdog,
+    llm_credentials: LlmCredentialManager,
+    plugin_health: BackendPortHealthDto | None,
+) -> Callable[[], list[dict[str, Any]]]:
+    """Compose active operational alerts across Watchdog, LLM OAuth breaker & connector plugins."""
+
+    def _collect() -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = [
+            {
+                "kind": a.kind,
+                "severity": "warning",
+                "resource_ref": a.resource_ref,
+                "summary": a.summary,
+                "details": dict(a.details),
+            }
+            for a in watchdog.active_alerts()
+        ]
+        for auth_a in llm_credentials.active_alerts():
+            out.append(
+                {
+                    "kind": "llm_auth_relogin_required",
+                    "severity": "danger",
+                    "resource_ref": f"secret:{auth_a.secret_key}",
+                    "summary": auth_a.message,
+                    "details": {
+                        "secret_key": auth_a.secret_key,
+                        "provider": auth_a.provider,
+                        "reason_code": auth_a.reason_code,
+                    },
+                }
+            )
+        if plugin_health is not None and not plugin_health.ok:
+            out.append(
+                {
+                    "kind": "connector_plugin_error",
+                    "severity": "warning",
+                    "resource_ref": "system:connector_plugins",
+                    "summary": plugin_health.detail
+                    or "One or more connector plugins failed to load.",
+                    "details": {"backend": plugin_health.backend},
+                }
+            )
+        return out
+
+    return _collect
 
 
 def build_admin_stack(
@@ -259,6 +386,7 @@ def build_admin_stack(
             sandbox_backend_name=inp.cfg.sandbox.runtime,
             plugin_health=inp.plugin_health,
             on_secret_mutated=inp.on_secret_mutated,
+            has_secret_fn=inp.has_secret_fn,
             audit=inp.audit,
         )
     )
@@ -286,6 +414,8 @@ def build_admin_stack(
             publish_coordinator=inp.publish_coordinator,
             transport=inp.events,
             audit=inp.audit,
+            alerts_provider=inp.alerts_provider,
+            budget_status_provider=inp.budget_status_provider,
         )
     )
     return event_hub, admin_handler, admin_audit, admin_prod

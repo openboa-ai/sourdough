@@ -54,6 +54,12 @@ class WorkCreateArgs(ActionArgsModel):
     outcome_review_at_ns: StrictInt | None = Field(
         default=None, description="Optional timestamp (ns) to auto-schedule outcome review."
     )
+    outcome_review_after_seconds: StrictInt | None = Field(
+        default=None,
+        ge=1,
+        le=31_536_000,
+        description="Optional relative delay (seconds) to auto-schedule outcome review.",
+    )
     blocked_by: tuple[str, ...] = Field(
         default=(), description="Prerequisite work_ids (blocks DAG)."
     )
@@ -77,6 +83,7 @@ class WorkUpdateArgs(ActionArgsModel):
     parent_id: str | None = None
     expected_outcome: str | None = None
     outcome_review_at_ns: StrictInt | None = None
+    outcome_review_after_seconds: StrictInt | None = Field(default=None, ge=1, le=31_536_000)
     due_at_ns: StrictInt | None = None
     links: tuple[str, ...] | None = Field(
         default=None, description="Full links array (include 'work/<agent>/<slug>' for in_review)."

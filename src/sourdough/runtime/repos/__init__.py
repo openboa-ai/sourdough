@@ -18,15 +18,18 @@ from sourdough.runtime.repos.pre_receive import (
     touches_tier3_paths,
 )
 from sourdough.runtime.repos.registry import create_repo_store
+from sourdough.runtime.repos.verify_branch import BranchVerifierDeps, SandboxBranchVerifier
 
 __all__ = [
     "MAX_CONSOLIDATION_DROP_RATIO",
     "MAX_PERSONAL_DOC_BYTES",
     "MAX_PERSONAL_DOC_LINES",
+    "BranchVerifierDeps",
     "GitHubRepoStore",
     "GitSyncContext",
     "LocalGitRepoStore",
     "PushEvaluationInput",
+    "SandboxBranchVerifier",
     "SyncResult",
     "build_git_auth_env",
     "commit_and_push_safety_net",

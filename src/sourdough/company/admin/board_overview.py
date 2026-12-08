@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -89,6 +90,8 @@ class BoardOverviewDeps:
     config_mgr: ConfigManager
     pause: OperationalPauseService
     audit: AuditService | None = None
+    alerts_provider: Callable[[], Sequence[Mapping[str, Any]]] | None = None
+    budget_status_provider: Callable[[], Mapping[str, Any] | None] | None = None
     clock: Clock | None = None
 
 
@@ -134,6 +137,18 @@ class BoardOverviewReadModel:
         blocked_work = [w for w in work_items if w.status == "blocked"]
         active_shifts = [s for s in shifts if s.status == "running"]
         failed_shifts = [s for s in shifts[:50] if s.status in {"failed", "timed_out"}]
+        active_alerts: tuple[Mapping[str, Any], ...] = ()
+        if self._deps.alerts_provider is not None:
+            try:
+                active_alerts = tuple(self._deps.alerts_provider())
+            except Exception as exc:
+                _log.warning("board_overview_alerts_failed", error=str(exc))
+        budget_status: Mapping[str, Any] | None = None
+        if self._deps.budget_status_provider is not None:
+            try:
+                budget_status = self._deps.budget_status_provider()
+            except Exception as exc:
+                _log.warning("board_overview_budget_status_failed", error=str(exc))
         return BoardOverviewDto(
             instance_id=cfg.instance_id,
             company_name=cfg.company.name,
@@ -155,6 +170,8 @@ class BoardOverviewReadModel:
             pending_branch_count=len(branches),
             next_scheduled_wake_ns=min((t.due_at_ns for t in timers), default=None),
             board_ack_at_ns=ack_rec.ack_at_ns if ack_rec is not None else None,
+            active_alerts=active_alerts,
+            budget_status=budget_status,
         )
 
     async def get_digest(self, *, since_ns: int | None = None) -> BoardDigestDto:

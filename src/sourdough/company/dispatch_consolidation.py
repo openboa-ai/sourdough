@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Literal
 
 from sourdough.company.dispatch_inputs import (
@@ -135,6 +136,104 @@ def plan_agent_consolidation(
         recent_feedback=feedback,
         min_shifts=extract_consolidation_min_shifts(batch),
     )
+
+
+ADAPTIVE_OUTCOME_THRESHOLD = 3
+ADAPTIVE_FEEDBACK_THRESHOLD = 2
+ADAPTIVE_SHIFT_THRESHOLD = 10
+
+
+def maybe_build_adaptive_consolidation_spec(
+    *,
+    state: StateStore,
+    sessions: SessionStore | None,
+    consolidation: ConsolidationPlannerPort | None,
+    agent_id: str,
+    shift_id: str,
+    finished_ns: int,
+) -> LifecycleEventSpec | None:
+    """Emit adaptive memory.consolidation_due when outcomes>=3, feedback>=2, or shifts>=10."""
+    if consolidation is None or sessions is None:
+        return None
+    with state.begin_read() as ro:
+        active_items = (
+            *ro.scheduler.list_inbox_items(agent_id=agent_id, state="queued", limit=50),
+            *ro.scheduler.list_inbox_items(agent_id=agent_id, state="running", limit=10),
+        )
+    if any(it.topic == "memory.consolidation_due" for it in active_items):
+        return None
+    plan = plan_agent_consolidation(
+        state=state,
+        sessions=sessions,
+        consolidation=consolidation,
+        agent_id=agent_id,
+        batch=(),
+    )
+    if not (
+        plan.outcome_count >= ADAPTIVE_OUTCOME_THRESHOLD
+        or plan.feedback_count >= ADAPTIVE_FEEDBACK_THRESHOLD
+        or plan.activity_shift_count >= ADAPTIVE_SHIFT_THRESHOLD
+    ):
+        return None
+    return LifecycleEventSpec(
+        topic="memory.consolidation_due",
+        agent_id=agent_id,
+        shift_id=shift_id,
+        occurred_at_ns=finished_ns,
+        actor_id="system",
+        resource_ref=f"agent:{agent_id}",
+        target_ids=(agent_id,),
+        payload={
+            "reason": "adaptive_threshold",
+            "outcomes": plan.outcome_count,
+            "feedback": plan.feedback_count,
+            "shifts": plan.activity_shift_count,
+        },
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class PostShiftConsolidationInput:
+    """Bundled inputs for post-shift consolidation finalization & adaptive Dreaming check."""
+
+    state: StateStore
+    sessions: SessionStore | None
+    consolidation: ConsolidationPlannerPort | None
+    claimed_is_cons: bool
+    agent_id: str
+    shift_id: str
+    result: ShiftExecutionResult
+    cons_plan: ConsolidationPlan | None
+    finished_ns: int
+
+
+def collect_post_shift_consolidation_specs(
+    inp: PostShiftConsolidationInput,
+) -> list[LifecycleEventSpec]:
+    """Finalize consolidation cursor/diversion and trigger adaptive Dreaming if due."""
+    specs: list[LifecycleEventSpec] = []
+    flagged = finalize_consolidation_outcome(
+        consolidation=inp.consolidation,
+        agent_id=inp.agent_id,
+        shift_id=inp.shift_id,
+        result=inp.result,
+        cons_plan=inp.cons_plan,
+        finished_ns=inp.finished_ns,
+    )
+    if flagged is not None:
+        specs.append(flagged)
+    if not inp.claimed_is_cons and inp.result.status == "succeeded" and not inp.result.no_op:
+        adaptive = maybe_build_adaptive_consolidation_spec(
+            state=inp.state,
+            sessions=inp.sessions,
+            consolidation=inp.consolidation,
+            agent_id=inp.agent_id,
+            shift_id=inp.shift_id,
+            finished_ns=inp.finished_ns,
+        )
+        if adaptive is not None:
+            specs.append(adaptive)
+    return specs
 
 
 def finalize_consolidation_outcome(

@@ -67,6 +67,86 @@ export interface AdminStatus {
   repo_error: string | null;
 }
 
+export interface ActiveAlertItem {
+  kind: string;
+  severity?: "warning" | "danger" | string;
+  resource_ref: string;
+  summary: string;
+  details?: Record<string, unknown>;
+}
+
+export interface BudgetAgentStatus {
+  agent_id: string;
+  usd_used_minor: number;
+  usd_limit_minor: number;
+  tokens_used: number;
+  tokens_limit: number;
+  has_override: boolean;
+  override_reason: string;
+  override_by: string;
+  override_work_id: string | null;
+  paused_until_ns: number | null;
+}
+
+export interface BudgetStatusSnapshot {
+  enabled: boolean;
+  day_start_ns: number;
+  resets_at_ns: number;
+  company: {
+    usd_used_minor: number;
+    usd_limit_minor: number;
+    tokens_used: number;
+    tokens_limit: number;
+  };
+  defaults: {
+    agent_daily_usd_minor: number;
+    agent_daily_tokens: number;
+  };
+  by_agent: BudgetAgentStatus[];
+}
+
+export interface ScorecardMetricsRow {
+  agent_id?: string;
+  name?: string;
+  role?: string;
+  status?: string;
+  shifts_total: number;
+  shifts_succeeded: number;
+  shift_success_rate: number | null;
+  error_counts_by_code: Record<string, number>;
+  noop_shifts: number;
+  noop_ratio: number | null;
+  total_llm_requests: number;
+  avg_llm_requests_per_shift: number | null;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_cached_tokens: number;
+  cache_hit_ratio: number | null;
+  api_cost_minor: number;
+  direct_work_tokens: number;
+  all_in_tokens_per_completed_work: number | null;
+  policy_denials: number;
+  thrashing_count: number;
+  works_completed: number;
+  first_pass_review_rate: number | null;
+  avg_review_rounds: number | null;
+  escalation_rate: number | null;
+  outcome_verdicts: Record<string, number>;
+  reviews_completed: number;
+  changes_requested_rate: number | null;
+  post_merge_miss_rate: number | null;
+  elicitation_turnaround_s: number | null;
+}
+
+export interface CompanyScorecardResponse {
+  window_days: number;
+  since_ns: number;
+  until_ns: number;
+  scope: string;
+  company_totals: ScorecardMetricsRow;
+  by_agent: ScorecardMetricsRow[];
+}
+
 export interface AdminOverview {
   instance_id: string;
   company_name: string;
@@ -84,6 +164,8 @@ export interface AdminOverview {
   pending_branch_count: number;
   next_scheduled_wake_ns: number | null;
   board_ack_at_ns: number | null;
+  active_alerts?: ActiveAlertItem[];
+  budget_status?: BudgetStatusSnapshot | null;
 }
 
 interface DigestHighlight {
@@ -330,6 +412,15 @@ export interface RepoFileContent {
   content: string;
   size_bytes: number;
   truncated: boolean;
+  blob_sha?: string;
+}
+
+export interface RepoFileWriteResponse {
+  path: string;
+  ref: string;
+  commit_sha: string;
+  blob_sha: string;
+  size_bytes: number;
 }
 
 export interface RepoCommitItem {
@@ -632,6 +723,7 @@ export interface ConfigSnapshot {
   json_schema: Record<string, unknown>;
   env_overrides: Record<string, string>;
   backend_health: Record<string, BackendHealthEntry | unknown>;
+  secret_presence?: Record<string, boolean>;
 }
 
 export interface ConnectorViewResponse {

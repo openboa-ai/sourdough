@@ -6,11 +6,17 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 
+import httpx
 import structlog
 from starlette.responses import JSONResponse
 
-from sourdough.foundation.contracts.proxy import UsageRecordInput, UsageSink
+from sourdough.foundation.contracts.proxy import (
+    BudgetCheckDecision,
+    UsageRecordInput,
+    UsageSink,
+)
 from sourdough.foundation.contracts.state_models import BillingMode
+from sourdough.runtime.proxy.body import MAX_LLM_BODY_BYTES
 from sourdough.runtime.proxy.llm_codec import ProviderEndpoint, extract_tokens_from_body
 
 _MAX_USAGE_HEAD_BYTES = 64 * 1024
@@ -76,6 +82,36 @@ class _UsageTotals:
         )
 
 
+async def bounded_http_send(
+    client: httpx.AsyncClient | None,
+    *,
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    content: bytes,
+) -> httpx.Response:
+    """Execute one upstream HTTP request with bounded response buffering."""
+
+    async def _fetch(cli: httpx.AsyncClient) -> httpx.Response:
+        async with cli.stream(method, url, headers=headers, content=content) as r:
+            buf = bytearray()
+            async for chunk in r.aiter_bytes():
+                if (rem := MAX_LLM_BODY_BYTES - len(buf)) <= 0:
+                    break
+                buf.extend(chunk[:rem])
+            hdrs = {
+                k: v
+                for k, v in r.headers.items()
+                if k.lower() not in {"content-encoding", "content-length"}
+            }
+            return httpx.Response(r.status_code, headers=hdrs, content=bytes(buf))
+
+    if client is not None:
+        return await _fetch(client)
+    async with httpx.AsyncClient(timeout=180.0) as tmp:
+        return await _fetch(tmp)
+
+
 def llm_transport_error_response(*, status_code: int, code: str, message: str) -> JSONResponse:
     """Return structured retryable 502/504 response when upstream LLM transport fails."""
     return JSONResponse(
@@ -84,6 +120,24 @@ def llm_transport_error_response(*, status_code: int, code: str, message: str) -
             "error": {"code": code, "message": message, "retryable": True},
         },
         status_code=status_code,
+    )
+
+
+def budget_exceeded_response(decision: BudgetCheckDecision) -> JSONResponse:
+    """Return provider-compatible HTTP 429 budget_exceeded response (REQ-CW3-04)."""
+    return JSONResponse(
+        {
+            "ok": False,
+            "error": {
+                "type": "rate_limit_error",
+                "code": "budget_exceeded",
+                "scope": decision.scope,
+                "resets_at_ns": decision.resets_at_ns,
+                "message": decision.reason,
+                "retryable": False,
+            },
+        },
+        status_code=429,
     )
 
 
@@ -186,6 +240,11 @@ class ShiftUsageTracker:
         """Return non-destructive usage snapshot for ShiftReceipt assembly prior to flush."""
         with self._lock:
             return tuple(t.to_input() for k, t in self._totals.items() if k[0] == shift_id)
+
+    def snapshot_all(self) -> tuple[UsageRecordInput, ...]:
+        """Return non-destructive snapshot of all active in-flight shift usage totals."""
+        with self._lock:
+            return tuple(t.to_input() for t in self._totals.values())
 
     def flush_shift(self, shift_id: str) -> list[UsageRecordInput]:
         """Flush accumulated token totals for one settled shift into UsageSink."""

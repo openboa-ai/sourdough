@@ -8,13 +8,17 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from sourdough.company.access.service import is_board_actor
+from sourdough.company.collab.publish_verify import (
+    VerificationGateContext,
+    enforce_plane1_verification_gate,
+)
 from sourdough.company.collab.work_board import UpdateWorkInput, WorkBoardService
 from sourdough.company.collab.work_events import clean_agent_id
 from sourdough.company.events.causal import next_causal_fields
 from sourdough.company.executive import resolve_active_executive_targets
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
-from sourdough.foundation.contracts.repos import PublishRequest, RepoStore
+from sourdough.foundation.contracts.repos import BranchVerifier, PublishRequest, RepoStore
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import WorkItemRecord, WorkStatus
 from sourdough.foundation.contracts.types import (
@@ -154,6 +158,11 @@ class PublishCoordinator:
         self._transport = transport
         self._clock: Clock = clock or SystemClock()
         self._ids: IdGenerator = UuidIdGenerator()
+        self._branch_verifier: BranchVerifier | None = None
+
+    def set_branch_verifier(self, verifier: BranchVerifier | None) -> None:
+        """Attach optional Plane 1 isolated branch verifier for merge verification gates."""
+        self._branch_verifier = verifier
 
     async def _submit_branch_for_review(self, req: PublishFlowInput) -> WorkItemRecord:
         assert req.work_id is not None
@@ -251,9 +260,32 @@ class PublishCoordinator:
     async def publish(self, req: PublishFlowInput) -> PublishResult:
         """Validate SoD & work links, run RepoStore.publish_change, and transition linked work."""
         target_work: WorkItemRecord | None = None
-        is_board = is_board_actor(req.actor_id, self._config_provider())
+        cfg = self._config_provider()
+        is_board = is_board_actor(req.actor_id, cfg)
         if req.mode == "merge":
             target_work, _ = self._validate_merge_preconditions(req)
+            if not req.dry_run:
+                preview = self._repo.publish_change(
+                    PublishRequest(
+                        mode="propose",
+                        branch=req.branch,
+                        actor_id=req.actor_id,
+                        dry_run=True,
+                        is_board_actor=is_board,
+                    )
+                )
+                await enforce_plane1_verification_gate(
+                    VerificationGateContext(
+                        state=self._state,
+                        repo=self._repo,
+                        default_branch=cfg.repo.default_branch,
+                        branch=req.branch,
+                        work_id=req.work_id,
+                        changed_files=preview.changed_files,
+                        now_ns=self._clock.now_ns(),
+                        branch_verifier=self._branch_verifier,
+                    )
+                )
 
         res = self._repo.publish_change(
             PublishRequest(

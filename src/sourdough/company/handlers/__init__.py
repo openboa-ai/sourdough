@@ -79,6 +79,7 @@ def build_core_action_catalog(deps: CoreCatalogDeps) -> dict[str, ActionSpec]:
                 transport=deps.transport,
                 clock=deps.clock,
             ),
+            clock=deps.clock,
         ),
     ]
     return {spec.descriptor.name: spec for spec in specs}

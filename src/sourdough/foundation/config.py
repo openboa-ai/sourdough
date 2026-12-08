@@ -42,6 +42,9 @@ class CompanyConfig(_StrictModel):
     )
     dreaming_profile_ref: str | None = Field(default=None, json_schema_extra={"reload": "live"})
     executive_agent_id: str = Field(default="ceo", json_schema_extra={"reload": "live"})
+    default_outcome_review_seconds: int = Field(
+        default=86400, ge=0, le=31_536_000, json_schema_extra={"reload": "live"}
+    )
 
     @field_validator("executive_agent_id")
     @classmethod
@@ -255,6 +258,36 @@ class AdminIngressConfig(_StrictModel):
     )
 
 
+class AgentBudgetOverride(_StrictModel):
+    """Audited per-agent daily budget override bounded by company hard ceilings (REQ-CW3-04)."""
+
+    daily_usd_minor: int | None = Field(default=None, ge=0)
+    daily_tokens: int | None = Field(default=None, ge=0)
+    updated_by: str = ""
+    reason: str = ""
+    work_id: str | None = None
+    updated_at_ns: int = Field(default=0, ge=0)
+
+
+class BudgetConfig(_StrictModel):
+    """Dual USD + Token daily budget thermostat with UTC auto-resume & overrides (REQ-CW3-04)."""
+
+    enabled: bool = Field(default=True, json_schema_extra={"reload": "live"})
+    company_daily_usd_minor: int = Field(
+        default=200_000_000, ge=0, json_schema_extra={"reload": "live"}
+    )
+    company_daily_tokens: int = Field(
+        default=100_000_000, ge=0, json_schema_extra={"reload": "live"}
+    )
+    agent_daily_usd_minor: int = Field(
+        default=50_000_000, ge=0, json_schema_extra={"reload": "live"}
+    )
+    agent_daily_tokens: int = Field(default=30_000_000, ge=0, json_schema_extra={"reload": "live"})
+    agent_overrides: dict[str, AgentBudgetOverride] = Field(
+        default_factory=dict, json_schema_extra={"reload": "live"}
+    )
+
+
 class RuntimeConfig(_StrictModel):
     """Authoritative non-secret Control Plane configuration (SPEC.md §7)."""
 
@@ -262,6 +295,7 @@ class RuntimeConfig(_StrictModel):
         default="sourdough-main", json_schema_extra={"reload": "restart_required"}
     )
     company: CompanyConfig = Field(default_factory=CompanyConfig)
+    budgets: BudgetConfig = Field(default_factory=BudgetConfig)
     execution_profiles: dict[str, ExecutionProfileConfig] = Field(
         default_factory=default_execution_profiles,
         json_schema_extra={"reload": "live"},

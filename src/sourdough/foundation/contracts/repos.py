@@ -110,6 +110,42 @@ class PreReceiveDecision:
     divert_branch: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class BranchCheckOutcome:
+    """Result of one Plane 1 isolated verification check executed against a candidate branch."""
+
+    name: str
+    passed: bool
+    exit_code: int
+    timed_out: bool = False
+    duration_ms: int = 0
+    output_tail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class BranchVerificationReport:
+    """Authoritative Plane 1 verification report for a specific branch head commit SHA."""
+
+    branch: str
+    commit_sha: str
+    passed: bool
+    checks: tuple[BranchCheckOutcome, ...] = ()
+    summary: str = ""
+
+
+class BranchVerifier(Protocol):
+    """DIP Port verifying a candidate branch commit inside an isolated ro sandbox (REQ-CW3-02)."""
+
+    def verify_branch(
+        self,
+        *,
+        branch: str,
+        commit_sha: str,
+        checks_manifest_raw: bytes,
+        changed_files: Sequence[str],
+    ) -> BranchVerificationReport: ...
+
+
 class RepoStore(Protocol):
     """Port 2: Single company Git repository contract (9 methods; zero host mounts in Plane 2)."""
 

@@ -168,6 +168,7 @@ class SchedulerStore(Protocol):
         *,
         sandbox_id: str | None = None,
         repo_before_sha: str | None = None,
+        no_op: bool | None = None,
     ) -> None: ...
     def finish_shift(
         self,

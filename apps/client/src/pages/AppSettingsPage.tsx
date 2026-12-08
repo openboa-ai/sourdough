@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Badge,
   Button,
@@ -50,7 +50,12 @@ export function AppSettingsPage({ connectorName }: { connectorName: string }) {
   const [allowPrivateIps, setAllowPrivateIps] = useState(
     Boolean((connector?.call_policy as Record<string, unknown> | undefined)?.allow_private_ips),
   );
-  const [configJson, setConfigJson] = useState("{}");
+  const [configJson, setConfigJson] = useState(() =>
+    JSON.stringify(connector?.config ?? {}, null, 2),
+  );
+  useEffect(() => {
+    setConfigJson(JSON.stringify(connector?.config ?? {}, null, 2));
+  }, [connector?.connector_id, connector?.config]);
   const [pendingPins, setPendingPins] = useState<Array<{
     name: string;
     summary?: string;

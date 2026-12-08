@@ -207,7 +207,7 @@ def _inspect_git_update(
     contents: dict[str, bytes] = {}
     targets = {f"{agent_dir}/AGENTS.md", f"{agent_dir}/MEMORY.md"}
     for path in files:
-        if path in targets or path.startswith(".agents/skills/"):
+        if path in targets or "/.agents/skills/" in f"/{path}":
             p = subprocess.run(
                 ["git", "show", f"{new_sha}:{path}"], capture_output=True, timeout=15.0
             )
