@@ -145,6 +145,14 @@ class SqlSchedulerStore:
             )
         )
 
+    def get_timer(self, timer_id: str) -> TimerRecord | None:
+        row = (
+            self._conn.execute(sa.select(timers_table).where(timers_table.c.timer_id == timer_id))
+            .mappings()
+            .first()
+        )
+        return row_to_timer(row) if row is not None else None
+
     def list_timers(
         self,
         *,

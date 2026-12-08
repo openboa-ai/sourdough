@@ -11,6 +11,17 @@ from pydantic import BaseModel
 ViewLayout = Literal["metrics", "table", "series", "json", "markdown", "progress"]
 
 
+MAX_AGENT_GUIDE_BYTES = 4096
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectorCapabilityGuide:
+    """Self-describing external capability metadata returned by adapters for agent discovery."""
+
+    event_topics: tuple[str, ...] = ()
+    agent_guide: str = ""
+
+
 @dataclass(frozen=True, slots=True)
 class ConnectorCapabilities:
     supports_outbound: bool = True
@@ -22,6 +33,8 @@ class ConnectorCapabilities:
     supports_pinning: bool = False
     requires_explicit_read_only_policy: bool = False
     supports_oauth_discovery: bool = False
+    event_topics: tuple[str, ...] = ()
+    agent_guide: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +90,8 @@ class ConnectorPresetManifest:
     auth_fields: tuple[CredentialFieldSpec, ...] = ()
     permission_presets: tuple[PermissionPresetSpec, ...] = ()
     default_views_hint: tuple[str, ...] = ()
+    event_topics: tuple[str, ...] = ()
+    agent_guide: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -383,6 +398,15 @@ class OAuthDiscoverableAdapter(Protocol):
         raw_config: Mapping[str, Any],
         oauth: OAuthConfig,
     ) -> Mapping[str, Any]: ...
+
+
+@runtime_checkable
+class SelfDescribingConnectorAdapter(Protocol):
+    """Optional SPI Protocol exposing event_topics and bounded agent_guide for discovery."""
+
+    def describe_capabilities(
+        self, config: BaseModel | None = None
+    ) -> ConnectorCapabilityGuide: ...
 
 
 @runtime_checkable

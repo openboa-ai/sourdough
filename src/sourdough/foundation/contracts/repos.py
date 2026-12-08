@@ -77,6 +77,30 @@ class PublishResult:
 
 
 @dataclass(frozen=True, slots=True)
+class RepoWriteRequest:
+    """Request to atomically write a file in RepoStore with optional blob-SHA optimistic CAS."""
+
+    path: str
+    content: bytes
+    expected_blob_sha: str | None = None
+    message: str = ""
+    author_name: str = "board:owner"
+    author_email: str = "board@sourdough.local"
+    branch: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RepoWriteResult:
+    """Authoritative commit & blob SHA receipt returned by RepoStore.write_file()."""
+
+    path: str
+    branch: str
+    commit_sha: str
+    blob_sha: str
+    size_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
 class PreReceiveDecision:
     """Pure policy decision for Plane 1 native Git pre-receive validation."""
 
@@ -111,6 +135,10 @@ class RepoStore(Protocol):
     ) -> Sequence[RepoFileEntry]: ...
 
     def read_file(self, path: str, *, ref: str = "main") -> bytes: ...
+
+    def get_blob_sha(self, path: str, *, ref: str = "main") -> str | None: ...
+
+    def write_file(self, request: RepoWriteRequest) -> RepoWriteResult: ...
 
     def log(
         self,

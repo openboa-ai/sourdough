@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from sourdough.company.events.causal import next_causal_fields
+from sourdough.company.executive import DEFAULT_EXECUTIVE_AGENT_ID
 from sourdough.foundation.contracts.events import EventEnvelope
 from sourdough.foundation.contracts.repos import RepoBranch, RepoStore
 from sourdough.foundation.contracts.state import UnitOfWork
@@ -63,14 +64,15 @@ def resolve_escalation_target(
     *,
     assignee_id: str | None,
     reviewer_id: str | None,
+    executive_agent_id: str = DEFAULT_EXECUTIVE_AGENT_ID,
 ) -> str:
-    """Route escalated peer review to active ceo unless ceo is already involved (-> board:owner)."""
+    """Route escalated peer review to active executive unless already involved (-> board:owner)."""
     a_norm = clean_agent_id(assignee_id)
     r_norm = clean_agent_id(reviewer_id)
-    if a_norm != "ceo" and r_norm != "ceo":
-        ceo = resolve_active_agent_target(uow, "ceo")
-        if ceo is not None:
-            return ceo
+    if a_norm != executive_agent_id and r_norm != executive_agent_id:
+        executive = resolve_active_agent_target(uow, executive_agent_id)
+        if executive is not None:
+            return executive
     return "board:owner"
 
 
@@ -154,16 +156,25 @@ def resolve_completed_target(
     return (creator,) if creator is not None and creator != actor else ()
 
 
+@dataclass(frozen=True, slots=True)
+class ParentRollupInput:
+    """Parameters for checking and emitting a work.children_completed rollup event."""
+
+    saved: WorkItemRecord
+    actor_id: str
+    now_ns: int
+    causal: tuple[int, str, str | None]
+    executive_agent_id: str = DEFAULT_EXECUTIVE_AGENT_ID
+
+
 def build_parent_rollup_event(
     uow: UnitOfWork,
+    params: ParentRollupInput,
     *,
-    saved: WorkItemRecord,
-    actor_id: str,
-    now_ns: int,
     ids: IdGenerator,
-    causal: tuple[int, str, str | None],
 ) -> EventEnvelope | None:
     """Emit work.children_completed when all non-cancelled siblings of parent_id reach done."""
+    saved = params.saved
     if not saved.parent_id:
         return None
     siblings = uow.collab.list_children(saved.parent_id)
@@ -174,13 +185,13 @@ def build_parent_rollup_event(
     if parent is None or parent.status in {"done", "cancelled"}:
         return None
     target: str | None = None
-    for candidate in (parent.assignee_id, parent.created_by, "ceo"):
+    for candidate in (parent.assignee_id, parent.created_by, params.executive_agent_id):
         resolved = resolve_active_agent_target(uow, candidate)
         if resolved is not None:
             target = resolved
             break
     ev_id = ids.new_id("ev")
-    loop_depth, corr_id, causation_id = causal
+    loop_depth, corr_id, causation_id = params.causal
     return EventEnvelope(
         event_id=ev_id,
         topic="work.children_completed",
@@ -192,13 +203,13 @@ def build_parent_rollup_event(
         correlation_id=corr_id or ev_id,
         causation_id=causation_id,
         loop_depth=loop_depth,
-        occurred_at_ns=now_ns,
+        occurred_at_ns=params.now_ns,
         payload={
             "work_id": parent.work_id,
             "parent_id": parent.work_id,
             "parent_title": parent.title,
             "completed_child_id": saved.work_id,
-            "triggered_by_actor": actor_id,
+            "triggered_by_actor": params.actor_id,
             "child_count": len(active_siblings),
         },
     )

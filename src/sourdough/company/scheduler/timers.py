@@ -244,10 +244,7 @@ class TimerScheduler:
         """Cancel an active timer cleanly inside a write transaction (REQ-REF-14)."""
         now_ns = self._clock.now_ns()
         with self._state.begin_write() as uow:
-            existing = next(
-                (t for t in uow.scheduler.list_timers(limit=5000) if t.timer_id == timer_id),
-                None,
-            )
+            existing = uow.scheduler.get_timer(timer_id)
             uow.scheduler.update_timer_schedule(
                 timer_id,
                 due_at_ns=existing.due_at_ns if existing is not None else now_ns,

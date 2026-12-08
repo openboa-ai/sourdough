@@ -15,17 +15,21 @@ from sourdough.company.connectors.catalog import (
     describe_adapter_views,
     describe_preset_catalog,
     deserialize_action_specs,
-    format_connector_list_payload,
     resolve_connector_action_spec,
+)
+from sourdough.company.connectors.discovery import (
+    ConnectorDiscoveryDeps,
+    build_connector_list_payload,
+    invoke_connector_view_action,
 )
 from sourdough.company.connectors.http_client import PinnedSsrfHttpClient
 from sourdough.company.connectors.ingress import (
     ConnectorHttpTarget,
     ConnectorWebhookTarget,
     WebhookIngressDeps,
+    dispatch_connector_action,
     dispatch_webhook_ingress,
     fetch_connector_view,
-    invoke_read_only_action,
     is_read_only_action,
     publish_normalized_inbound_event,
 )
@@ -34,7 +38,6 @@ from sourdough.company.connectors.outbox import (
     OutboxCallTarget,
     OutboxDispatchDeps,
     compute_request_hash,
-    invoke_via_outbox,
     reconcile_outbox_record,
 )
 from sourdough.company.connectors.startup_reconcile import (
@@ -360,13 +363,14 @@ class ConnectorService:
         )
 
     def resolve_connector_action(
-        self, action: str
+        self, action: str, *, args: Mapping[str, Any] | None = None
     ) -> tuple[ActionDescriptor, str, Mapping[str, Any]] | None:
         return resolve_connector_action_spec(
             self.list_connectors(),
             hydrate_actions=self._hydrate_static_actions,
             action=action,
             adapters=self._adapters,
+            args=args,
         )
 
     def _outbox_target(self, target: ConnectorHttpTarget, act_name: str) -> OutboxCallTarget:
@@ -387,7 +391,16 @@ class ConnectorService:
 
     async def invoke_connector_action(self, request: ActionCallRequest) -> Mapping[str, Any]:
         if request.action == "connector.list":
-            return format_connector_list_payload(self.list_connectors())
+            deps = ConnectorDiscoveryDeps(
+                self._adapters, self._presets, self._hydrate_static_actions, self._parse_config
+            )
+            return build_connector_list_payload(
+                self.list_connectors(), detail=bool(request.args.get("detail", False)), deps=deps
+            )
+        if request.action == "connector.view":
+            return await invoke_connector_view_action(
+                request, get_connector=self.get_connector, fetch_view=self.fetch_view
+            )
         _, conn_name, act_name = request.action.split(".", 2)
         rec, adapter, cfg = self._resolve_target(conn_name)
         spec = next((s for s in self._hydrate_static_actions(rec) if s.name == act_name), None)
@@ -406,20 +419,15 @@ class ConnectorService:
                 "environment": rec.environment,
             }
         http, auth = await self._prepare_http_and_auth(rec, adapter, cfg)
-        target = ConnectorHttpTarget(rec=rec, adapter=adapter, cfg=cfg, http=http, auth=auth)
-        if read_only:
-            return await invoke_read_only_action(
-                target,
-                act_name=act_name,
-                request=request,
-                on_schema_drift=self._record_schema_drift,
-            )
-        return await invoke_via_outbox(
-            deps=OutboxDispatchDeps(
+        return await dispatch_connector_action(
+            ConnectorHttpTarget(rec=rec, adapter=adapter, cfg=cfg, http=http, auth=auth),
+            act_name=act_name,
+            read_only=read_only,
+            request=request,
+            outbox_deps=OutboxDispatchDeps(
                 self._state, self._transport, self._clock, self._ids, self._record_schema_drift
             ),
-            target=self._outbox_target(target, act_name),
-            request=request,
+            in_flight_ids=self._inflight_outbox_ids,
         )
 
     async def reconcile_outbox(

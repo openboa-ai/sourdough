@@ -12,9 +12,13 @@ import pytest
 from tests.fakes.sandbox import FakeSandboxRuntime
 
 from sourdough.foundation.config import GitHubRepoConfig
-from sourdough.foundation.contracts.repos import PublishRequest
+from sourdough.foundation.contracts.repos import PublishRequest, RepoWriteRequest
 from sourdough.foundation.contracts.sandbox import RepoMountSpec, SandboxPolicy, SandboxSpec
-from sourdough.foundation.errors import PolicyDeniedError
+from sourdough.foundation.errors import (
+    PolicyDeniedError,
+    ValidationFailedError,
+    VersionConflictError,
+)
 from sourdough.runtime.repos import (
     MAX_PERSONAL_DOC_BYTES,
     MAX_PERSONAL_DOC_LINES,
@@ -224,6 +228,33 @@ def test_local_git_store_bootstrap_native_hook_publish_and_rollback(tmp_path: pa
     )
     assert rb_sha != initial_sha
     assert store.read_file("agents/ceo/MEMORY.md") == b"# CEO Memory\n"
+
+
+def test_local_git_store_direct_file_write_and_blob_cas(tmp_path: pathlib.Path) -> None:
+    """REQ-CW2-03: get_blob_sha & write_file optimistic CAS + path traversal rejection."""
+    store = LocalGitRepoStore(tmp_path / "repo.git")
+    store.ensure_repo(initial_files={"CHARTER.md": b"# Charter\n"})
+    blob0 = store.get_blob_sha("CHARTER.md")
+    assert blob0 is not None and len(blob0) == 40
+    assert store.get_blob_sha("does-not-exist.md") is None
+    wr = store.write_file(
+        RepoWriteRequest(
+            path="CHARTER.md",
+            content=b"# Charter v3\n",
+            expected_blob_sha=blob0,
+            message="direct board edit",
+            author_name="board:owner",
+            author_email="board@sd",
+        )
+    )
+    assert wr.blob_sha != blob0 and len(wr.commit_sha) == 40
+    assert store.read_file("CHARTER.md") == b"# Charter v3\n"
+    with pytest.raises(VersionConflictError):
+        store.write_file(
+            RepoWriteRequest(path="CHARTER.md", content=b"# Stale\n", expected_blob_sha=blob0)
+        )
+    with pytest.raises(ValidationFailedError):
+        store.write_file(RepoWriteRequest(path="../escape.md", content=b"bad"))
 
 
 def test_git_sync_clean_noop_and_non_destructive_conflict_diversion(

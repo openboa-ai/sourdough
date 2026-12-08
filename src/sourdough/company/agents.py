@@ -11,7 +11,15 @@ from sourdough.company.access.delegation import verify_non_escalating_delegation
 from sourdough.company.access.matcher import validate_resource_scope
 from sourdough.company.access.service import is_board_actor, load_resolved_bindings
 from sourdough.company.audit import AuditEventInput, AuditService
-from sourdough.company.identity_catalog import validate_or_allocate_identity
+from sourdough.company.executive import (
+    DEFAULT_EXECUTIVE_AGENT_ID,
+    resolve_active_executive,
+    resolve_executive_id,
+)
+from sourdough.company.identity_catalog import (
+    default_agent_scaffold,
+    validate_or_allocate_identity,
+)
 from sourdough.company.scheduler.timers import compute_next_cron_ns
 from sourdough.foundation.config import ExecutionProfileConfig, RuntimeConfig
 from sourdough.foundation.contracts.repos import RepoStore
@@ -42,11 +50,12 @@ _AGENT_ID_RE = AGENT_ID_RE
 
 @dataclass(frozen=True, slots=True)
 class RetireAgentResult:
-    """Atomic result of retiring an employee including orphaned active work & CEO status."""
+    """Atomic result of retiring an employee including orphaned active work & executive status."""
 
     agent: AgentRecord
     orphaned_work_ids: tuple[str, ...]
     ceo_active: bool
+    executive_agent_id: str = DEFAULT_EXECUTIVE_AGENT_ID
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,48 +92,9 @@ def _resolve_profile(config: RuntimeConfig, profile_ref: str) -> ExecutionProfil
     if profile is None:
         raise NotFoundError(
             f"ExecutionProfile '{profile_ref}' does not exist in RuntimeConfig.",
-            hint="Inspect available execution_profiles via config.get.",
+            hint="Inspect available execution_profiles via company.status.",
         )
     return profile
-
-
-def _default_agent_scaffold(
-    agent_id: str, name: str, role: str = "", mission: str = ""
-) -> dict[str, bytes]:
-    header = f"# {name} (`{agent_id}`)" + (f" — {role}" if role else "")
-    mission_note = mission.strip() or "Deliver CHARTER.md within your authorized policy boundary."
-    return {
-        f"agents/{agent_id}/AGENTS.md": (
-            f"{header} Operating Manual\n\n"
-            "Personal operating playbook owned 100% by this employee "
-            "(keep <= 200 lines / 16 KiB).\n\n"
-            f"## Role & Mission\n- {mission_note}\n\n"
-            "## Operating Habits\n"
-            "- Inherit and apply company shared skills in `/repo/.agents/skills/` "
-            "(`code-mode-batching`, `work-execution-protocol`, `proactive-operations`, "
-            "`financial-reconciliation`).\n"
-            "- On periodic `work-checkin` wakes, follow `proactive-operations/SKILL.md`: advance "
-            "unblocked work or parallel tracks when blocked on Board; exit `NO_OP` when idle.\n"
-            "- Register any role-specific recurring cadence yourself via `timer.set`.\n"
-            "- Keep durable learnings in `MEMORY.md`, daily observations in `memory/daily/`, "
-            "deep notes in `memory/topics/`, checkpoints in `state/progress.json`, and personal "
-            "reusable workflows in `.agents/skills/`.\n"
-        ).encode(),
-        f"agents/{agent_id}/MEMORY.md": (
-            f"{header} Curated Memory\n\n"
-            "High-signal durable facts, decisions & verified lessons "
-            "(keep <= 200 lines / 16 KiB).\n\n"
-            "## Facts & Conventions\n\n"
-            "## Verified Lessons\n\n"
-            "## Skill References\n"
-        ).encode(),
-        f"agents/{agent_id}/memory/daily/.gitkeep": b"",
-        f"agents/{agent_id}/memory/topics/.gitkeep": b"",
-        f"agents/{agent_id}/state/progress.json": (
-            json.dumps({"schema_version": 1, "active_work_id": None, "notes": []}, indent=2) + "\n"
-        ).encode(),
-        f"agents/{agent_id}/.agents/skills/.gitkeep": b"",
-    }
 
 
 def _provision_default_lifecycle(
@@ -389,7 +359,7 @@ class AgentService:
 
         if self._repo is not None:
             self._repo.ensure_repo(
-                initial_files=_default_agent_scaffold(
+                initial_files=default_agent_scaffold(
                     agent.agent_id, agent.name, agent.role, agent.mission
                 )
             )
@@ -443,9 +413,14 @@ class AgentService:
             uow.commit()
             return updated
 
+    def executive_agent_id(self) -> str:
+        return resolve_executive_id(self._config_provider())
+
     def retire(self, agent_id: str, *, actor_id: str, reason: str = "") -> RetireAgentResult:
         """Retire an employee, cancel timers/inbox, collect orphaned work & audit (ADR-46)."""
         now_ns = self._clock.now_ns()
+        cfg = self._config_provider()
+        exec_id = resolve_executive_id(cfg)
         with self._state.begin_write() as uow:
             retired = uow.agents.retire(agent_id, retired_at_ns=now_ns)
             cancelled_timers = 0
@@ -468,8 +443,7 @@ class AgentService:
                 for w in uow.collab.list_work_items(assignee_id=retired.agent_id, limit=200)
                 if w.status in {"open", "in_progress", "needs_input", "blocked", "in_review"}
             )
-            ceo = uow.agents.get("ceo")
-            ceo_active = ceo is not None and ceo.status == "active"
+            exec_active = resolve_active_executive(uow, cfg) is not None
             if self._audit is not None:
                 self._audit.record_in_uow(
                     uow,
@@ -495,5 +469,8 @@ class AgentService:
         if self._destroy_sandbox is not None:
             self._destroy_sandbox(agent_id)
         return RetireAgentResult(
-            agent=retired, orphaned_work_ids=orphaned_ids, ceo_active=ceo_active
+            agent=retired,
+            orphaned_work_ids=orphaned_ids,
+            ceo_active=exec_active,
+            executive_agent_id=exec_id,
         )

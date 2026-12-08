@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from sourdough.company.audit import AuditEventInput, AuditService
 from sourdough.company.collab.work_events import (
     EscalationEventInput,
+    ParentRollupInput,
     build_escalation_event,
     build_parent_rollup_event,
     clean_agent_id,
@@ -19,6 +20,7 @@ from sourdough.company.collab.work_events import (
 )
 from sourdough.company.collab.work_outcomes_ops import cancel_outcome_review_timers
 from sourdough.company.events.causal import next_causal_fields
+from sourdough.company.executive import DEFAULT_EXECUTIVE_AGENT_ID
 from sourdough.foundation.contracts.events import EventEnvelope
 from sourdough.foundation.contracts.state import UnitOfWork
 from sourdough.foundation.contracts.state_models import (
@@ -55,6 +57,7 @@ class TransitionContext:
     correlation_id: str = ""
     causation_id: str | None = None
     unblocked_self: bool = False
+    executive_agent_id: str = DEFAULT_EXECUTIVE_AGENT_ID
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +72,7 @@ class FeedbackRecordInput:
     max_review_rounds: int
     now_ns: int
     shift_id: str | None = None
+    executive_agent_id: str = DEFAULT_EXECUTIVE_AGENT_ID
 
 
 def unresolved_blockers(uow: UnitOfWork, work_id: str) -> list[str]:
@@ -90,13 +94,16 @@ def record_review_feedback(uow: UnitOfWork, params: FeedbackRecordInput) -> Feed
     reason = "repeated_review_feedback" if repeated else "review_round_exceeded"
     esc_target = (
         resolve_escalation_target(
-            uow, assignee_id=params.next_assignee, reviewer_id=params.next_reviewer
+            uow,
+            assignee_id=params.next_assignee,
+            reviewer_id=params.next_reviewer,
+            executive_agent_id=params.executive_agent_id,
         )
         if escalate
         else None
     )
     wake_target = resolve_active_agent_target(uow, params.next_assignee) or (
-        resolve_active_agent_target(uow, "ceo")
+        resolve_active_agent_target(uow, params.executive_agent_id)
     )
 
     body_hash = normalize_feedback_hash(clean_fb)
@@ -281,9 +288,9 @@ def _append_cancelled_events(
         if owner is not None and owner not in targets:
             targets.append(owner)
     if blocked_deps and not targets:
-        ceo = resolve_active_agent_target(uow, "ceo")
-        if ceo is not None:
-            targets.append(ceo)
+        executive = resolve_active_agent_target(uow, ctx.executive_agent_id)
+        if executive is not None:
+            targets.append(executive)
     events: list[EventEnvelope] = [
         EventEnvelope(
             event_id=ids.new_id("ev"),
@@ -307,7 +314,9 @@ def _append_cancelled_events(
         )
     ]
     rollup = build_parent_rollup_event(
-        uow, saved=saved, actor_id=ctx.actor_id, now_ns=ctx.now_ns, ids=ids, causal=causal
+        uow,
+        ParentRollupInput(saved, ctx.actor_id, ctx.now_ns, causal, ctx.executive_agent_id),
+        ids=ids,
     )
     if rollup is not None:
         events.append(rollup)
@@ -382,8 +391,8 @@ def collect_work_transition_events(
         cur.status == "triage"
         and saved.status == "open"
         and saved.assignee_id is None
-        and resolve_active_agent_target(uow, "ceo") is not None
-        and clean_agent_id(ctx.actor_id) != "ceo"
+        and resolve_active_agent_target(uow, ctx.executive_agent_id) is not None
+        and clean_agent_id(ctx.actor_id) != ctx.executive_agent_id
     ):
         events.append(
             EventEnvelope(
@@ -392,7 +401,7 @@ def collect_work_transition_events(
                 source="core.collab",
                 actor_id=ctx.actor_id,
                 resource_ref=f"work:{saved.work_id}",
-                target_ids=("ceo",),
+                target_ids=(ctx.executive_agent_id,),
                 dedupe_key=f"work-ready-unassigned:{saved.work_id}:v{saved.version}",
                 correlation_id=corr,
                 causation_id=caus,
@@ -469,11 +478,8 @@ def collect_work_transition_events(
         events.extend(unblock_evs)
         rollup = build_parent_rollup_event(
             uow,
-            saved=saved,
-            actor_id=ctx.actor_id,
-            now_ns=ctx.now_ns,
+            ParentRollupInput(saved, ctx.actor_id, ctx.now_ns, causal, ctx.executive_agent_id),
             ids=ids,
-            causal=causal,
         )
         if rollup is not None:
             events.append(rollup)

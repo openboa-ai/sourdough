@@ -91,16 +91,59 @@ def _optional_agent_id(raw: str | None) -> str | None:
     return cleaned or None
 
 
+def _caller_agent_id(req: ActionCallRequest) -> str | None:
+    if not req.actor_id.startswith("agent:"):
+        return None
+    return normalize_agent_id(req.actor_id) or None
+
+
+def _resolve_target_from_raw(req: ActionCallRequest, raw_agent: Any) -> str:
+    caller = _caller_agent_id(req)
+    if isinstance(raw_agent, str) and raw_agent.strip():
+        stripped = raw_agent.strip()
+        if stripped.lower() == "self":
+            return caller or ""
+        return normalize_agent_id(stripped)
+    return caller or ""
+
+
+def _timer_set_context(req: ActionCallRequest, *, state: StateStore) -> Mapping[str, Any]:
+    """Compute {target_agent_id, is_self} ABAC context before validation (REQ-CW2-02)."""
+    caller = _caller_agent_id(req)
+    if req.args.get("mode") == "cancel":
+        raw_tid = req.args.get("timer_id")
+        target = ""
+        if isinstance(raw_tid, str) and raw_tid.strip():
+            with state.begin_read() as ro:
+                rec = ro.scheduler.get_timer(raw_tid.strip())
+            if rec is not None:
+                target = rec.agent_id
+        return {"target_agent_id": target, "is_self": bool(caller and target and caller == target)}
+    target = _resolve_target_from_raw(req, req.args.get("agent_id"))
+    return {"target_agent_id": target, "is_self": bool(caller and target and caller == target)}
+
+
+def _sub_set_context(req: ActionCallRequest) -> Mapping[str, Any]:
+    """Compute {target_agent_id, is_self} ABAC context for subscription.set (REQ-CW2-02)."""
+    caller = _caller_agent_id(req)
+    target = _resolve_target_from_raw(req, req.args.get("agent_id"))
+    return {"target_agent_id": target, "is_self": bool(caller and target and caller == target)}
+
+
 def _target_agent(req: ActionCallRequest, explicit: str | None) -> str:
     if explicit is not None and explicit.strip():
+        if explicit.strip().lower() == "self":
+            caller = _caller_agent_id(req)
+            if caller:
+                return caller
+            raise ValidationFailedError("Alias 'self' requires an agent actor.")
         cleaned = normalize_agent_id(explicit)
         if not cleaned:
             raise ValidationFailedError("Field 'agent_id' must not be empty.")
         return cleaned
-    if req.actor_id.startswith("agent:"):
-        cleaned = normalize_agent_id(req.actor_id)
-        if cleaned:
-            return cleaned
+    caller = _caller_agent_id(req)
+    if caller:
+        return caller
     raise ValidationFailedError("Field 'agent_id' is required for non-agent actors.")
 
 
@@ -245,6 +288,7 @@ def build_scheduling_actions(
                 mutating=True,
                 supports_dry_run=True,
             ),
+            context_fn=functools.partial(_timer_set_context, state=state),
         ),
         typed_action(
             SubscriptionListArgs,
@@ -267,5 +311,6 @@ def build_scheduling_actions(
                 mutating=True,
                 supports_dry_run=True,
             ),
+            context_fn=_sub_set_context,
         ),
     ]

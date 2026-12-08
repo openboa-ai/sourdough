@@ -8,6 +8,7 @@ from typing import Any, Literal
 from pydantic import Field, StrictBool, StrictInt
 
 from sourdough.company.collab import PublishCoordinator, PublishFlowInput
+from sourdough.company.executive import resolve_executive_id
 from sourdough.company.handlers.common import ActionArgsModel, ActionSpec, NonEmptyStr, typed_action
 from sourdough.company.pause import OperationalPauseService
 from sourdough.foundation.config import RuntimeConfig
@@ -61,9 +62,24 @@ def build_company_actions(
             pending_outcomes = ro.collab.list_work_items(outcome_status="pending", limit=5000)
             unknown_outbox = ro.connectors.list_outbox(states=("outcome_unknown",), limit=5000)
         repo_ok, repo_err = repo.is_available()
+        profiles = {
+            name: {
+                "adapter": prof.adapter,
+                "provider": prof.provider,
+                "model": prof.model,
+                "reasoning_effort": prof.reasoning_effort,
+                "auth_mode": prof.auth_mode,
+                "billing_mode": prof.billing_mode,
+                "context_window_tokens": prof.context_window_tokens,
+            }
+            for name, prof in sorted(cfg.execution_profiles.items())
+        }
         return {
             "instance_id": cfg.instance_id,
             "company_name": cfg.company.name,
+            "executive_agent_id": resolve_executive_id(cfg),
+            "allow_live_connectors": cfg.company.allow_live_connectors,
+            "execution_profiles": profiles,
             "active_agents": len(active_agents),
             "triage_work_items": len(triage_work),
             "open_work_items": len(open_work),

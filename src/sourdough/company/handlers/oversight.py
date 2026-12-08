@@ -17,6 +17,7 @@ from sourdough.company.handlers.common import (
 from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import AuditOutcome, OutboxState
+from sourdough.foundation.contracts.types import normalize_agent_id
 
 
 class UsageReportArgs(ActionArgsModel):
@@ -43,12 +44,29 @@ class AuditListArgs(ActionArgsModel):
     limit: StrictInt | None = None
 
 
+def _resolve_usage_agent_id(actor_id: str, raw_agent: Any) -> str | None:
+    caller = normalize_agent_id(actor_id) if actor_id.startswith("agent:") else None
+    if not isinstance(raw_agent, str) or not raw_agent.strip():
+        return None
+    stripped = raw_agent.strip()
+    if stripped.lower() == "self":
+        return caller or None
+    return normalize_agent_id(stripped) or stripped
+
+
+def _usage_report_context(req: ActionCallRequest) -> Mapping[str, Any]:
+    """Compute {target_agent_id, is_self} for usage.report (omitted agent_id -> org-wide)."""
+    caller = normalize_agent_id(req.actor_id) if req.actor_id.startswith("agent:") else None
+    target = _resolve_usage_agent_id(req.actor_id, req.args.get("agent_id")) or ""
+    return {"target_agent_id": target, "is_self": bool(caller and target and caller == target)}
+
+
 async def _usage_report(
     req: ActionCallRequest, args: UsageReportArgs, *, state: StateStore
 ) -> Mapping[str, Any]:
-    del req
+    effective_agent_id = _resolve_usage_agent_id(req.actor_id, args.agent_id)
     with state.begin_read() as ro:
-        rows = ro.ledger.list_usage(agent_id=args.agent_id, limit=5000)
+        rows = ro.ledger.list_usage(agent_id=effective_agent_id, limit=5000)
     if args.mode == "raw":
         page, nxt = paginate_items(rows, cursor=args.cursor, limit=args.limit)
         return {
@@ -197,9 +215,10 @@ def build_oversight_actions(*, state: StateStore) -> list[ActionSpec]:
             descriptor=ActionDescriptor(
                 "usage.report",
                 "usage",
-                "Read-only AI token & API usage report (summary or raw).",
+                "Read-only AI token & API usage report (summary or raw; supports agent_id='self').",
                 {},
             ),
+            context_fn=_usage_report_context,
         ),
         typed_action(
             OutboxListArgs,

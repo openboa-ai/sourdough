@@ -11,6 +11,7 @@ from sourdough.company.access.service import is_board_actor
 from sourdough.company.collab.work_board import UpdateWorkInput, WorkBoardService
 from sourdough.company.collab.work_events import clean_agent_id
 from sourdough.company.events.causal import next_causal_fields
+from sourdough.company.executive import resolve_active_executive_targets
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.repos import PublishRequest, RepoStore
@@ -383,5 +384,30 @@ class PublishCoordinator:
                     },
                 )
             )
+            if "CHARTER.md" in changed_files:
+                targets = resolve_active_executive_targets(self._state, self._config_provider())
+                c_ev_id = self._ids.new_id("ev")
+                await self._transport.publish(
+                    EventEnvelope(
+                        event_id=c_ev_id,
+                        topic="company.charter_updated",
+                        source="core.company",
+                        actor_id=req.actor_id,
+                        resource_ref="repo:CHARTER.md",
+                        target_ids=targets,
+                        dedupe_key=f"charter:{commit_sha or c_ev_id}",
+                        correlation_id=corr,
+                        causation_id=ev_id,
+                        loop_depth=depth,
+                        occurred_at_ns=self._clock.now_ns(),
+                        payload={
+                            "path": "CHARTER.md",
+                            "branch": branch,
+                            "base_branch": base_branch,
+                            "commit_sha": commit_sha,
+                            "work_id": req.work_id,
+                        },
+                    )
+                )
         except Exception as exc:
             _log.warning("publish_event_emit_failed", branch=branch, error=str(exc))

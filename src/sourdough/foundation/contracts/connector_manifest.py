@@ -6,9 +6,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from sourdough.foundation.contracts.connector import (
+    MAX_AGENT_GUIDE_BYTES,
     ConnectorPresetManifest,
     CredentialFieldSpec,
     PermissionPresetSpec,
@@ -78,6 +79,15 @@ class DeclarativePresetFile(BaseModel):
     auth_fields: list[CredentialFieldManifest] = Field(default_factory=list)
     permission_presets: list[PermissionPresetManifest] = Field(default_factory=list)
     default_views_hint: list[str] = Field(default_factory=list)
+    event_topics: list[str] = Field(default_factory=list)
+    agent_guide: str = Field(default="", max_length=MAX_AGENT_GUIDE_BYTES)
+
+    @field_validator("agent_guide")
+    @classmethod
+    def _check_guide_bytes(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > MAX_AGENT_GUIDE_BYTES:
+            raise ValueError(f"agent_guide must be <= {MAX_AGENT_GUIDE_BYTES} UTF-8 bytes.")
+        return value
 
 
 def parse_connector_preset_manifest(
@@ -120,6 +130,8 @@ def parse_connector_preset_manifest(
         auth_fields=auth_fields,
         permission_presets=perm_presets,
         default_views_hint=tuple(parsed.default_views_hint),
+        event_topics=tuple(t.strip() for t in parsed.event_topics if t.strip()),
+        agent_guide=parsed.agent_guide.strip(),
     )
     return parsed.sort_order, manifest
 

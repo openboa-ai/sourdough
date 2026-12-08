@@ -39,7 +39,7 @@ class DynamicConnectorBridge(Protocol):
     def list_connector_descriptors(self) -> Sequence[ActionDescriptor]: ...
 
     def resolve_connector_action(
-        self, action: str
+        self, action: str, *, args: Mapping[str, Any] | None = None
     ) -> tuple[ActionDescriptor, str, Mapping[str, Any]] | None: ...
 
     async def invoke_connector_action(self, request: ActionCallRequest) -> Mapping[str, Any]: ...
@@ -114,7 +114,10 @@ def _is_board_read_only_call(
     return False
 
 
-def _extract_connector_name(action: str) -> str | None:
+def _extract_connector_name(action: str, args: Mapping[str, Any] | None = None) -> str | None:
+    if action == "connector.view":
+        raw = args.get("connector_name") if isinstance(args, Mapping) else None
+        return raw.strip() if isinstance(raw, str) and raw.strip() else None
     if action.startswith("connector.") and action != "connector.list":
         parts = action.split(".")
         return parts[1] if len(parts) >= 3 else None
@@ -320,7 +323,7 @@ class ActionGateway:
         """Admission pipeline: Fence -> Pause -> Lookup -> Policy -> Repeat -> Trace -> Execute."""
         spec = self._catalog.get(request.action)
         self._check_shift_fencing(request, spec)
-        conn_name = _extract_connector_name(request.action)
+        conn_name = _extract_connector_name(request.action, request.args)
         paused = self._pause.is_paused(
             agent_id=_extract_agent_id(request.actor_id),
             connector_name=conn_name,
@@ -354,7 +357,7 @@ class ActionGateway:
             )
 
         if self._connectors is not None:
-            resolved = self._connectors.resolve_connector_action(request.action)
+            resolved = self._connectors.resolve_connector_action(request.action, args=request.args)
             if resolved is not None:
                 desc, resource, context = resolved
                 return await self._run_authorized(

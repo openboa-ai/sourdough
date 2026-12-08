@@ -353,7 +353,7 @@ class SandboxRuntime(Protocol):
 
 ### 6.3 Port 2: `RepoStore` (`foundation/contracts/repos.py` · `runtime/repos/`)
 
-**Interface Methods:** `is_available`, `ensure_repo`, `resolve_upstream_auth`, `list_files`, `read_file`, `log`, `diff`, `rollback`, `publish_change`.
+**Interface Methods:** `is_available`, `ensure_repo`, `resolve_upstream_auth`, `list_files`, `read_file`, `get_blob_sha`, `write_file`, `log`, `diff`, `rollback`, `publish_change`, `list_branches`.
 
 **Normative Requirements:**
 - `REQ-REPO-01`: `RepoStore` contracts MUST NOT bind-mount Control Plane host directories into Plane 2 and MUST NOT pass upstream Git credentials (`PAT`, GitHub App installation tokens, or SSH keys) into Plane 2.
@@ -425,7 +425,8 @@ All non-secret company guardrails, reusable `ExecutionProfile` presets, and port
     "max_loop_depth": 12,
     "max_review_rounds": 3,
     "dispatch_coalesce_seconds": 2.0,
-    "dreaming_profile_ref": null
+    "dreaming_profile_ref": null,
+    "executive_agent_id": "ceo"
   },
   "execution_profiles": {
     "default": {

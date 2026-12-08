@@ -48,6 +48,7 @@ from sourdough.company.collab.work_types import (
     WorkBoardHooks,
     WorkItemDetails,
 )
+from sourdough.company.executive import resolve_executive_from_provider
 from sourdough.foundation.contracts.events import EventTransport
 from sourdough.foundation.contracts.repos import RepoBranch, RepoStore
 from sourdough.foundation.contracts.state import StateStore, UnitOfWork
@@ -58,7 +59,11 @@ from sourdough.foundation.contracts.state_models import (
     WorkStatus,
 )
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
-from sourdough.foundation.errors import NotFoundError, PreconditionFailedError
+from sourdough.foundation.errors import (
+    NotFoundError,
+    PreconditionFailedError,
+    VersionConflictError,
+)
 
 
 class WorkBoardService:
@@ -95,6 +100,9 @@ class WorkBoardService:
         if self._config_provider is not None:
             return self._config_provider().repo.default_branch
         return "main"
+
+    def _executive_id(self) -> str:
+        return resolve_executive_from_provider(self._config_provider)
 
     def list_items(self, filt: WorkQueryFilter | None = None) -> Sequence[WorkItemRecord]:
         f = filt or WorkQueryFilter()
@@ -239,7 +247,7 @@ class WorkBoardService:
             if not deduped and (
                 saved.status == "triage" or (saved.status == "open" and saved.assignee_id is None)
             ):
-                triage_target = resolve_active_agent_target(uow, "ceo")
+                triage_target = resolve_active_agent_target(uow, self._executive_id())
             uow.commit()
 
         if not deduped:
@@ -268,13 +276,22 @@ class WorkBoardService:
             raise PreconditionFailedError(
                 f"Cannot claim work '{cur.work_id}' in status '{cur.status}'."
             )
+        if not req.actor_id.startswith("agent:"):
+            raise PreconditionFailedError(f"Only agent actors can claim open work '{cur.work_id}'.")
+        caller = clean_agent_id(req.actor_id)
+        if not caller:
+            raise PreconditionFailedError("Invalid agent actor_id for work claim.")
+        if cur.assignee_id is not None and cur.assignee_id != caller:
+            raise PreconditionFailedError(
+                f"Work '{cur.work_id}' is already assigned to '{cur.assignee_id}'."
+            )
         unresolved = unresolved_blockers(uow, cur.work_id)
         if unresolved and not req.override_blockers:
             raise PreconditionFailedError(
                 f"Work '{cur.work_id}' is blocked by unresolved items: {unresolved}.",
                 hint="Wait for blockers to reach 'done' or pass override_blockers=true.",
             )
-        return "in_progress", clean_agent_id(req.actor_id)
+        return "in_progress", caller
 
     def _check_transition_guards(
         self,
@@ -329,6 +346,11 @@ class WorkBoardService:
             cur = uow.collab.get_work_item(req.work_id)
             if cur is None:
                 raise NotFoundError(f"Work item '{req.work_id}' not found.")
+            if cur.version != req.expected_version:
+                raise VersionConflictError(
+                    f"Work item '{cur.work_id}' version mismatch "
+                    f"(expected={req.expected_version}, actual={cur.version})."
+                )
             next_parent = req.parent_id if req.parent_id is not None else cur.parent_id
             if req.parent_id is not None and req.parent_id != cur.parent_id:
                 validate_parent_hierarchy(
@@ -376,6 +398,7 @@ class WorkBoardService:
                         max_review_rounds=self._max_review_rounds(),
                         now_ns=now_ns,
                         shift_id=req.shift_id,
+                        executive_agent_id=self._executive_id(),
                     ),
                 )
                 if fb.escalated_to is not None:
@@ -399,7 +422,12 @@ class WorkBoardService:
             )
             if cur.status != "done" and saved.status == "done":
                 schedule_outcome_review_timer(
-                    uow, work=saved, actor_id=req.actor_id, now_ns=now_ns, ids=self._ids
+                    uow,
+                    work=saved,
+                    actor_id=req.actor_id,
+                    now_ns=now_ns,
+                    ids=self._ids,
+                    executive_agent_id=self._executive_id(),
                 )
             unblocked_ids, emitted_events = collect_work_transition_events(
                 uow,
@@ -414,6 +442,7 @@ class WorkBoardService:
                     correlation_id=req.correlation_id,
                     causation_id=req.causation_id,
                     unblocked_self=unblocked_self,
+                    executive_agent_id=self._executive_id(),
                 ),
                 ids=self._ids,
                 audit=self._audit,
@@ -430,7 +459,13 @@ class WorkBoardService:
         """Append a typed entry (comment, elicitation, status_update, verification) onto a Work."""
         now_ns = self._clock.now_ns()
         with self._state.begin_write() as uow:
-            res = execute_add_entry(uow, req, now_ns=now_ns, ids=self._ids)
+            res = execute_add_entry(
+                uow,
+                req,
+                now_ns=now_ns,
+                ids=self._ids,
+                executive_agent_id=self._executive_id(),
+            )
             uow.commit()
         for env in res.events:
             await self._transport.publish(env)
@@ -440,7 +475,13 @@ class WorkBoardService:
         """Record observed post-completion outcome & optionally spawn follow-up works."""
         now_ns = self._clock.now_ns()
         with self._state.begin_write() as uow:
-            res = execute_record_outcome(uow, req, now_ns=now_ns, ids=self._ids)
+            res = execute_record_outcome(
+                uow,
+                req,
+                now_ns=now_ns,
+                ids=self._ids,
+                executive_agent_id=self._executive_id(),
+            )
             uow.commit()
         for env in res.events:
             await self._transport.publish(env)

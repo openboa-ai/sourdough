@@ -8,6 +8,7 @@ from typing import Literal, Protocol
 from urllib.parse import urlparse
 
 from sourdough.company.context_vm import SessionDecision
+from sourdough.company.executive import DEFAULT_EXECUTIVE_AGENT_ID
 from sourdough.company.scheduler.inbox import InboxCoordinator
 from sourdough.company.wake_context import WakeContextOptions
 from sourdough.foundation.config import ExecutionProfileConfig, RuntimeConfig
@@ -240,13 +241,16 @@ def build_wake_context_options(
     *,
     is_cons: bool,
     authorized_actions: Sequence[str],
+    executive_agent_id: str = DEFAULT_EXECUTIVE_AGENT_ID,
 ) -> WakeContextOptions:
     """Build WakeContextOptions for employee radar & fresh-session MEMORY.md hydration (ADR-49)."""
     return WakeContextOptions(
         agent_id=agent.agent_id,
         agent_dir=agent.agent_dir,
         hydrate_memory=not is_cons and (decision.reset_session or decision.is_fresh_scope),
-        include_org_radar=agent.agent_id == "ceo" or "agent.hire" in authorized_actions,
+        include_org_radar=(
+            agent.agent_id == executive_agent_id or "agent.hire" in authorized_actions
+        ),
     )
 
 
@@ -419,6 +423,7 @@ def build_sync_conflict_spec(
     shift_id: str,
     finished_ns: int,
     result: ShiftExecutionResult,
+    executive_agent_id: str = DEFAULT_EXECUTIVE_AGENT_ID,
 ) -> LifecycleEventSpec | None:
     """Build agent.sync_conflict lifecycle event payload if a Git conflict occurred."""
     conflict_branch = result.sync_conflict_branch
@@ -435,7 +440,7 @@ def build_sync_conflict_spec(
         occurred_at_ns=finished_ns,
         actor_id="system",
         resource_ref=f"agent:{agent_id}",
-        target_ids=tuple(dict.fromkeys((agent_id, "ceo"))),
+        target_ids=tuple(dict.fromkeys((agent_id, executive_agent_id))),
         payload={
             "shift_id": shift_id,
             "agent_id": agent_id,

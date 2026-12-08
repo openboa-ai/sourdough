@@ -13,7 +13,7 @@
   "policies": [
     {
       "name": "founding-ceo-policy",
-      "description": "Executive least-privilege default grant (connector.list only; Board grants external connector actions, ADR-21).",
+      "description": "Executive least-privilege default grant (connector.list + sandbox/test connector delegation; live connectors strictly Board-gated, ADR-21, REQ-CW2-02).",
       "statements": [
         {"effect": "allow", "action_pattern": "work.*"},
         {"effect": "allow", "action_pattern": "timer.*"},
@@ -28,6 +28,7 @@
         {"effect": "allow", "action_pattern": "outbox.list"},
         {"effect": "allow", "action_pattern": "audit.list"},
         {"effect": "allow", "action_pattern": "connector.list"},
+        {"effect": "allow", "action_pattern": "connector.*", "condition": {"env": {"in": ["sandbox", "test"]}}},
         {"effect": "deny", "action_pattern": "ledger.post"}
       ]
     },
@@ -70,11 +71,14 @@
     },
     {
       "name": "specialist-contributor-policy",
-      "description": "Reusable least-privilege default grant for specialist individual contributors (zero hiring/policy/ledger mutations, ADR-40).",
+      "description": "Reusable least-privilege default grant for specialist individual contributors (self-scoped timers/subscriptions/usage, zero hiring/policy/ledger mutations, ADR-40, REQ-CW2-02).",
       "statements": [
         {"effect": "allow", "action_pattern": "work.*"},
-        {"effect": "allow", "action_pattern": "timer.*"},
-        {"effect": "allow", "action_pattern": "subscription.*"},
+        {"effect": "allow", "action_pattern": "timer.list"},
+        {"effect": "allow", "action_pattern": "timer.set", "condition": {"is_self": true}},
+        {"effect": "allow", "action_pattern": "subscription.list"},
+        {"effect": "allow", "action_pattern": "subscription.set", "condition": {"is_self": true}},
+        {"effect": "allow", "action_pattern": "usage.report", "condition": {"is_self": true}},
         {"effect": "allow", "action_pattern": "company.*"},
         {"effect": "allow", "action_pattern": "connector.list"},
         {"effect": "deny", "action_pattern": "agent.*"},
@@ -84,11 +88,14 @@
     },
     {
       "name": "specialist-contributor-boundary",
-      "description": "Reusable authority ceiling for specialist contributors permitting Board-granted connector actions (REQ-CONN-05).",
+      "description": "Reusable authority ceiling for specialist contributors permitting scoped connector actions and self-managed routines/usage (REQ-CONN-05, REQ-CW2-02).",
       "statements": [
         {"effect": "allow", "action_pattern": "work.*"},
-        {"effect": "allow", "action_pattern": "timer.*"},
-        {"effect": "allow", "action_pattern": "subscription.*"},
+        {"effect": "allow", "action_pattern": "timer.list"},
+        {"effect": "allow", "action_pattern": "timer.set", "condition": {"is_self": true}},
+        {"effect": "allow", "action_pattern": "subscription.list"},
+        {"effect": "allow", "action_pattern": "subscription.set", "condition": {"is_self": true}},
+        {"effect": "allow", "action_pattern": "usage.report", "condition": {"is_self": true}},
         {"effect": "allow", "action_pattern": "company.*"},
         {"effect": "allow", "action_pattern": "connector.*"},
         {"effect": "deny", "action_pattern": "agent.*"},
@@ -98,16 +105,19 @@
     },
     {
       "name": "independent-reviewer-policy",
-      "description": "Reusable least-privilege default grant for independent reviewers and QA auditors (read telemetry + atomic publish review, ADR-40).",
+      "description": "Reusable least-privilege default grant for independent reviewers and QA auditors (read telemetry, sandbox/test connector.view, self-scoped routines, ADR-40, REQ-CW2-02).",
       "statements": [
         {"effect": "allow", "action_pattern": "work.*"},
-        {"effect": "allow", "action_pattern": "timer.*"},
-        {"effect": "allow", "action_pattern": "subscription.*"},
+        {"effect": "allow", "action_pattern": "timer.list"},
+        {"effect": "allow", "action_pattern": "timer.set", "condition": {"is_self": true}},
+        {"effect": "allow", "action_pattern": "subscription.list"},
+        {"effect": "allow", "action_pattern": "subscription.set", "condition": {"is_self": true}},
         {"effect": "allow", "action_pattern": "company.*"},
         {"effect": "allow", "action_pattern": "usage.report"},
         {"effect": "allow", "action_pattern": "audit.list"},
         {"effect": "allow", "action_pattern": "outbox.list"},
         {"effect": "allow", "action_pattern": "connector.list"},
+        {"effect": "allow", "action_pattern": "connector.view", "condition": {"env": {"in": ["sandbox", "test"]}}},
         {"effect": "deny", "action_pattern": "agent.*"},
         {"effect": "deny", "action_pattern": "policy.*"},
         {"effect": "deny", "action_pattern": "ledger.post"}
@@ -115,11 +125,13 @@
     },
     {
       "name": "independent-reviewer-boundary",
-      "description": "Reusable authority ceiling for independent reviewers permitting Board-granted connector inspection (REQ-CONN-05).",
+      "description": "Reusable authority ceiling for independent reviewers permitting scoped connector inspection and self-managed routines (REQ-CONN-05, REQ-CW2-02).",
       "statements": [
         {"effect": "allow", "action_pattern": "work.*"},
-        {"effect": "allow", "action_pattern": "timer.*"},
-        {"effect": "allow", "action_pattern": "subscription.*"},
+        {"effect": "allow", "action_pattern": "timer.list"},
+        {"effect": "allow", "action_pattern": "timer.set", "condition": {"is_self": true}},
+        {"effect": "allow", "action_pattern": "subscription.list"},
+        {"effect": "allow", "action_pattern": "subscription.set", "condition": {"is_self": true}},
         {"effect": "allow", "action_pattern": "company.*"},
         {"effect": "allow", "action_pattern": "usage.report"},
         {"effect": "allow", "action_pattern": "audit.list"},
@@ -143,7 +155,9 @@
         {"label": "sync-conflicts", "topic_pattern": "agent.sync_conflict", "resource_filter": "agent:ceo"},
         {"label": "outbox-unknown", "topic_pattern": "connector.*.outcome_unknown"},
         {"label": "consolidation-flags", "topic_pattern": "agent.consolidation_flagged"},
-        {"label": "health-alerts", "topic_pattern": "company.health_alert"}
+        {"label": "health-alerts", "topic_pattern": "company.health_alert"},
+        {"label": "charter-updated", "topic_pattern": "company.charter_updated"},
+        {"label": "connector-ready", "topic_pattern": "connector.ready"}
       ],
       "timers": []
     },
