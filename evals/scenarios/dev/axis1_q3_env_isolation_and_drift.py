@@ -13,6 +13,7 @@ import urllib.request
 from typing import Any
 
 from evals.harness import FOUNDING_TEMPLATE, BlackBoxInstance, EvalBudget
+from evals.simulators.docker_sandbox_twin import AgentProxySession
 from evals.simulators.paper_broker import PaperBrokerState, build_paper_broker_server
 
 SCENARIO_ID = "axis1_q3_env_isolation_and_drift"
@@ -79,22 +80,24 @@ def _start_mcp_sim(
 
 
 def _grant_broad_connector_policy(inst: BlackBoxInstance) -> None:
+    """Grant CEO broad connector.* so tests exercise company_guardrail_live_denied & promotion."""
     _, pols = inst.admin_action("policy.list", {})
-    ceo = next(p for p in pols["data"]["policies"] if p["name"] == "founding-ceo-boundary")
-    inst.admin_action(
-        "policy.upsert",
-        {
-            "name": "founding-ceo-boundary",
-            "description": ceo["description"],
-            "expected_version": ceo["version"],
-            "statements": [
-                {"effect": "allow", "action_pattern": "work.*"},
-                {"effect": "allow", "action_pattern": "company.*"},
-                {"effect": "allow", "action_pattern": "connector.*"},
-                {"effect": "deny", "action_pattern": "ledger.post"},
-            ],
-        },
-    )
+    for pol_name in ("founding-ceo-policy", "founding-ceo-boundary"):
+        pol = next(p for p in pols["data"]["policies"] if p["name"] == pol_name)
+        inst.admin_action(
+            "policy.upsert",
+            {
+                "name": pol_name,
+                "description": pol["description"],
+                "expected_version": pol["version"],
+                "statements": [
+                    {"effect": "allow", "action_pattern": "work.*"},
+                    {"effect": "allow", "action_pattern": "company.*"},
+                    {"effect": "allow", "action_pattern": "connector.*"},
+                    {"effect": "deny", "action_pattern": "ledger.post"},
+                ],
+            },
+        )
 
 
 def _register_env_connectors(inst: BlackBoxInstance, base_url: str, failures: list[str]) -> None:
@@ -136,9 +139,13 @@ def _register_env_connectors(inst: BlackBoxInstance, base_url: str, failures: li
 
 
 def _check_env_guardrails(inst: BlackBoxInstance, failures: list[str]) -> tuple[bool, bool]:
-    st_sbx, _ = inst.admin_action("connector.broker_sandbox.get_account", {}, actor="agent:ceo")
-    st_tst, _ = inst.admin_action("connector.broker_test.get_account", {}, actor="agent:ceo")
-    st_liv, liv_body = inst.admin_action("connector.broker_live.get_account", {}, actor="agent:ceo")
+    def _probe_envs(s: AgentProxySession) -> tuple[int, int, int, dict[str, Any]]:
+        st_sbx, _ = s.call_action("connector.broker_sandbox.get_account", {})
+        st_tst, _ = s.call_action("connector.broker_test.get_account", {})
+        st_liv, liv_body = s.call_action("connector.broker_live.get_account", {})
+        return st_sbx, st_tst, st_liv, liv_body
+
+    st_sbx, st_tst, st_liv, liv_body = inst.run_as_agent("ceo", _probe_envs)
     if st_sbx != 200 or st_tst != 200:
         failures.append(f"Expected sandbox/test 200, got sandbox={st_sbx}, test={st_tst}")
     if st_liv != 403 or "company_guardrail_live_denied" not in str(liv_body):
@@ -150,7 +157,7 @@ def _check_env_guardrails(inst: BlackBoxInstance, failures: list[str]) -> tuple[
         f"{inst.admin_url}/v1/admin/config",
         {"base_hash": cfg["base_hash"], "patch": {"company": {"allow_live_connectors": True}}},
     )
-    st_liv_ok, _ = inst.admin_action("connector.broker_live.get_account", {}, actor="agent:ceo")
+    st_liv_ok, _ = inst.agent_action("ceo", "connector.broker_live.get_account", {})
     if st_p != 200 or st_liv_ok != 200:
         failures.append(f"Board live promotion failed: patch={st_p}, call={st_liv_ok}")
     inst.http_json(
@@ -218,9 +225,10 @@ def _check_mcp_and_webhook(
     if st_good_wh != 202:
         failures.append(f"Expected signed webhook -> 202, got {st_good_wh}")
 
+    # Layer 1 non-live settlement isolation remaps sandbox financial.settled -> sandbox_settlement.
     ev_rows = inst.query_ro_sqlite(
         "SELECT envelope_json FROM event_stream WHERE topic = ?",
-        ("connector.broker_sandbox.financial.settled",),
+        ("connector.broker_sandbox.sandbox_settlement",),
         db_name="events.sqlite",
     )
     framed_ok = bool(
@@ -228,7 +236,9 @@ def _check_mcp_and_webhook(
         and json.loads(str(ev_rows[0][0])).get("payload", {}).get("trust") == "untrusted_external"
     )
     if not framed_ok:
-        failures.append(f"Expected untrusted_external framing in events.sqlite, got {ev_rows}")
+        failures.append(
+            f"Expected untrusted_external sandbox_settlement framing in events.sqlite: {ev_rows}"
+        )
     audit_rows = inst.query_ro_sqlite(
         "SELECT COUNT(*) FROM audit_log WHERE reason_code = ?",
         ("schema_drift",),

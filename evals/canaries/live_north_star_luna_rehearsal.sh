@@ -105,6 +105,38 @@ curl -fsS -X PATCH "http://127.0.0.1:${PORT}/v1/admin/config" \
 PYTHONPATH="${REPO_ROOT}/src" "${REPO_ROOT}/.venv/bin/python" -m sourdough.cli \
   --admin-url "http://127.0.0.1:${PORT}" init --template "${REPO_ROOT}/templates/founding" >/dev/null
 
+# Install Board-owned trusted Plane 1 verification manifest (.sourdough/checks.json)
+CHECKS_PAYLOAD=$(python3 - <<'PY'
+import json
+manifest = {
+    "schema_version": 1,
+    "require_verification_for_merge": True,
+    "checks": [
+        {
+            "name": "verify-company-markdown",
+            "argv": [
+                "python3",
+                "-c",
+                "import pathlib; files=list(pathlib.Path('company').glob('*.md')); assert files and all(f.read_text(encoding='utf-8').strip() for f in files)",
+            ],
+            "cwd_rel": ".",
+            "paths_glob": ["company/*.md"],
+            "timeout_seconds": 30,
+        }
+    ],
+}
+print(json.dumps({
+    "path": ".sourdough/checks.json",
+    "message": "chore(board): install Plane 1 markdown deliverable verification gate",
+    "content": json.dumps(manifest, indent=2) + "\n",
+}))
+PY
+)
+curl -fsS -X PUT "http://127.0.0.1:${PORT}/v1/admin/repos/file" \
+  -H "Content-Type: application/json" \
+  -H "X-Sourdough-Actor: board:owner" \
+  -d "${CHECKS_PAYLOAD}" >/dev/null
+
 echo "[3/5] Issuing ONE 1-sentence Board mandate (zero manual steering afterward)..."
 PARENT_ID=$(curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/admin/actions/call" \
   -H "Content-Type: application/json" \
@@ -113,7 +145,7 @@ PARENT_ID=$(curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/admin/actions/call" \
     "action": "work.create",
     "args": {
       "title": "Q1 Operations Brief & Quality Checklist",
-      "description": "Hire one specialist contributor (using specialist-contributor-policy) and one independent reviewer (using independent-reviewer-policy) to produce and independently peer-review two concise Markdown briefs under /repo/company/ (company/ops-brief.md and company/quality-checklist.md) merged atomically onto main, then mark this parent mandate done with a brief executive summary in #general.",
+      "description": "Hire one specialist contributor (using specialist-contributor-policy) and one independent reviewer (using independent-reviewer-policy) to produce and independently peer-review two concise Markdown briefs under /repo/company/ (company/ops-brief.md and company/quality-checklist.md) merged atomically onto main, then mark this parent mandate done with a brief executive status_update comment on this parent work item.",
       "assignee_id": "ceo",
       "reviewer_id": "board:owner",
       "priority": 0
@@ -171,17 +203,25 @@ print(json.dumps({
   sleep 5
 done
 
-echo "[5/5] Auditing authoritative SQLite, Git, ShiftReceipts & Economics Telemetry..."
+echo "[5/5] Auditing authoritative SQLite, Git, ShiftReceipts, Scorecard & Economics Telemetry..."
+END_TS=$(date +%s)
+TOTAL_ELAPSED=$((END_TS - START_TS))
 USAGE_SUMMARY=$(curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/admin/actions/call" \
   -H "Content-Type: application/json" \
   -H "X-Sourdough-Actor: board:owner" \
   -d '{"action":"usage.report","args":{"mode":"summary"}}')
+SCORECARD_SUMMARY=$(curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/admin/actions/call" \
+  -H "Content-Type: application/json" \
+  -H "X-Sourdough-Actor: board:owner" \
+  -d '{"action":"company.scorecard","args":{"window_days":7}}')
 
-docker exec -i "${INSTANCE}-control-plane-1" python3 - "${PARENT_ID}" "${USAGE_SUMMARY}" <<'PY'
+docker exec -i "${INSTANCE}-control-plane-1" python3 - "${PARENT_ID}" "${USAGE_SUMMARY}" "${SCORECARD_SUMMARY}" "${TOTAL_ELAPSED}" <<'PY'
 import glob, json, pathlib, sqlite3, subprocess, sys
 
 parent_id = sys.argv[1]
 usage_api = json.loads(sys.argv[2])
+scorecard_api = json.loads(sys.argv[3])
+elapsed_seconds = int(sys.argv[4])
 
 conn = sqlite3.connect("file:/data/company.sqlite?mode=ro", uri=True)
 conn.row_factory = sqlite3.Row
@@ -258,6 +298,7 @@ primary_model = max(by_model, key=by_model.get) if by_model else "unknown"
 
 summary = {
     "parent_id": parent_id,
+    "elapsed_seconds": elapsed_seconds,
     "active_agents": agents,
     "policy_bindings": bindings,
     "work_items": work,
@@ -274,6 +315,7 @@ summary = {
     "inbox_dead_letters": [i for i in inbox if i["state"] == "dead_letter"],
     "usage_records": usage,
     "usage_api_summary": usage_api.get("data", {}),
+    "scorecard": scorecard_api.get("data", {}),
     "economics": {
         "provider": usage[0]["provider"] if usage else "unknown",
         "model": primary_model,

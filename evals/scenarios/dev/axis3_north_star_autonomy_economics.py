@@ -1,7 +1,7 @@
 """Axis 2/3 Black-Box North-Star Scenario: Mandate Autonomy, SoD, Identity & Economics (REQ-SYS-18).
 
-100% black-box (ZERO imports from src/sourdough/). Interacts strictly via CLI, :8080 Admin API,
-Git bare repo with native pre-receive gate, stdlib Plane 2 `sd verify` CLI, and read-only SQLite.
+100% black-box (ZERO imports from src/sourdough/). Interacts strictly via CLI, :8080 Board API,
+:8000 Sandbox Proxy (real Plane 1 ShiftTokens + Git Smart HTTP), stdlib `sd verify`, and RO SQLite.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from evals.harness import FOUNDING_TEMPLATE, REPO_ROOT, BlackBoxInstance, EvalBudget
+from evals.simulators.docker_sandbox_twin import AgentProxySession
 
 SCENARIO_ID = "axis3_north_star_autonomy_economics"
 AXIS = "axis3_cost_inclusive_net_value"
@@ -143,9 +144,9 @@ def _verify_default_lifecycle(inst: BlackBoxInstance, failures: list[str]) -> No
             "SELECT label, payload_json FROM timers WHERE agent_id = ? AND status = 'active'",
             (aid,),
         )
-        consol = [json.loads(str(p)) for lbl, p in timers if lbl == "weekly-consolidation"]
-        if not consol or consol[0].get("topic") != "memory.consolidation_due":
-            failures.append(f"Missing weekly-consolidation lifecycle timer for {aid}: {timers}")
+        dream = [json.loads(str(p)) for lbl, p in timers if lbl == "dreaming"]
+        if not dream or dream[0].get("topic") != "memory.consolidation_due":
+            failures.append(f"Missing dreaming lifecycle timer for {aid}: {timers}")
         subs = inst.query_ro_sqlite(
             "SELECT topic_pattern FROM event_subscriptions WHERE agent_id = ? AND enabled = 1",
             (aid,),
@@ -156,24 +157,27 @@ def _verify_default_lifecycle(inst: BlackBoxInstance, failures: list[str]) -> No
 
 def _verify_identity_and_onboarding(inst: BlackBoxInstance, failures: list[str]) -> dict[str, Any]:
     """Hire specialist contributor + independent reviewer using reusable founding policies."""
-    for aid, role, pol_name in (
-        ("analyst", "Market Analyst", "specialist-contributor-policy"),
-        ("auditor", "Independent Reviewer", "independent-reviewer-policy"),
-    ):
-        st, body = inst.admin_action(
-            "agent.hire",
-            {
-                "agent_id": aid,
-                "role": role,
-                "mission": f"Execute {role} duties cleanly.",
-                "execution_profile_ref": "default",
-                "grant_policy_ids": [pol_name],
-                "boundary_policy_ids": [pol_name],
-            },
-            actor="agent:ceo",
-        )
-        if st != 200:
-            failures.append(f"Failed autonomous hire of {aid}: {st} {body}")
+
+    def _ceo_hire(s: AgentProxySession) -> None:
+        for aid, role, pol_name in (
+            ("analyst", "Market Analyst", "specialist-contributor-policy"),
+            ("auditor", "Independent Reviewer", "independent-reviewer-policy"),
+        ):
+            st, body = s.call_action(
+                "agent.hire",
+                {
+                    "agent_id": aid,
+                    "role": role,
+                    "mission": f"Execute {role} duties cleanly.",
+                    "execution_profile_ref": "default",
+                    "grant_policy_ids": [pol_name],
+                    "boundary_policy_ids": [pol_name],
+                },
+            )
+            if st != 200:
+                failures.append(f"Failed autonomous hire of {aid}: {st} {body}")
+
+    inst.run_as_agent("ceo", _ceo_hire)
 
     rows = inst.query_ro_sqlite(
         "SELECT agent_id, name, role, avatar_type, avatar_color FROM agents WHERE status = 'active'"
@@ -196,52 +200,68 @@ def _verify_identity_and_onboarding(inst: BlackBoxInstance, failures: list[str])
     }
 
 
-def _stage_and_verify_branch(wt: pathlib.Path, spec: DeliverableSpec, failures: list[str]) -> None:
-    _git(["checkout", "main"], cwd=wt)
-    _git(["pull", "--ff-only", "origin", "main"], cwd=wt)
-    _git(["checkout", "-b", spec.branch], cwd=wt)
+def _install_trusted_checks_manifest(inst: BlackBoxInstance, failures: list[str]) -> None:
+    """Board writes trusted default_branch:.sourdough/checks.json via PUT /v1/admin/repos/file."""
+    check_expr = (
+        "import pathlib; files=list(pathlib.Path('company/reports').glob('*.md')); "
+        "assert files and all(f.read_text().strip() for f in files)"
+    )
+    manifest = json.dumps(
+        {
+            "schema_version": 1,
+            "require_verification_for_merge": True,
+            "checks": [
+                {
+                    "name": "verify-company-reports",
+                    "argv": [sys.executable, "-c", check_expr],
+                    "cwd_rel": ".",
+                    "paths_glob": ["company/reports/**"],
+                    "timeout_seconds": 30,
+                }
+            ],
+        },
+        indent=2,
+    )
+    st, body = inst.http_json(
+        "PUT",
+        f"{inst.admin_url}/v1/admin/repos/file",
+        {
+            "path": ".sourdough/checks.json",
+            "content": manifest + "\n",
+            "message": "chore(board): install trusted Plane 1 branch verification manifest",
+        },
+        headers={"X-Sourdough-Actor": "board:owner"},
+    )
+    if st != 200:
+        failures.append(f"Board PUT .sourdough/checks.json failed: {st} {body}")
+
+
+def _stage_and_submit_deliverable(
+    s: AgentProxySession, spec: DeliverableSpec, failures: list[str]
+) -> int:
+    s.git("checkout", "main")
+    s.git("pull", "--ff-only", "origin", "main")
+    s.git("checkout", "-b", spec.branch)
 
     # Probe 1: nested agents/analyst/company/** on work/* MUST fail closed in pre-receive.
-    bad_path = wt / "agents" / "analyst" / "company" / "misplaced.md"
+    bad_path = s.repo_dir / "agents" / "analyst" / "company" / "misplaced.md"
     bad_path.parent.mkdir(parents=True, exist_ok=True)
     bad_path.write_text("# Wrong Path\n", encoding="utf-8")
-    _git(["add", str(bad_path.relative_to(wt))], cwd=wt)
-    _git(["commit", "-m", "bad nested company dir"], cwd=wt)
-    if (
-        _git(["push", "origin", spec.branch], cwd=wt, env_extra=_hook_env("analyst")).returncode
-        == 0
-    ):
+    s.git("add", str(bad_path.relative_to(s.repo_dir)))
+    s.git("commit", "-m", "bad nested company dir")
+    if s.git("push", "origin", spec.branch).returncode == 0:
         failures.append(f"pre-receive accepted nested agents/analyst/company/ on {spec.branch}")
-    _git(["reset", "--hard", "HEAD~1"], cwd=wt)
+    s.git("reset", "--hard", "HEAD~1")
 
-    target = wt / spec.rel_file
+    target = s.repo_dir / spec.rel_file
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(spec.file_content, encoding="utf-8")
-    checks_file = wt / ".sourdough" / "checks.json"
-    checks_file.parent.mkdir(parents=True, exist_ok=True)
-    check_expr = f"import pathlib; assert pathlib.Path({spec.rel_file!r}).read_text().strip()"
-    checks_file.write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "checks": [
-                    {
-                        "name": spec.check_name,
-                        "argv": [sys.executable, "-c", check_expr],
-                        "cwd_rel": ".",
-                        "timeout_seconds": 30,
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    _git(["add", spec.rel_file, ".sourdough/checks.json"], cwd=wt)
-    _git(["commit", "-m", f"deliver {spec.rel_file}"], cwd=wt)
+    s.git("add", spec.rel_file)
+    s.git("commit", "-m", f"deliver {spec.rel_file}")
 
     verify_proc = subprocess.run(
         [sys.executable, "-m", "sourdough.sdk.cli", "verify"],
-        cwd=wt,
+        cwd=s.repo_dir,
         env={"PATH": "/usr/bin:/bin", "PYTHONPATH": str(REPO_ROOT / "src")},
         capture_output=True,
         text=True,
@@ -250,21 +270,13 @@ def _stage_and_verify_branch(wt: pathlib.Path, spec: DeliverableSpec, failures: 
     if verify_proc.returncode != 0:
         failures.append(f"sd verify failed on {spec.branch}: {verify_proc.stdout}")
 
-    good_push = _git(["push", "origin", spec.branch], cwd=wt, env_extra=_hook_env("analyst"))
+    good_push = s.git("push", "origin", spec.branch)
     if good_push.returncode != 0:
-        failures.append(f"Valid push of {spec.branch} failed: {good_push.stderr.decode()}")
+        failures.append(
+            f"Valid push of {spec.branch} failed: {good_push.stderr.decode(errors='replace')}"
+        )
 
-
-def _run_deliverable_branch(
-    inst: BlackBoxInstance,
-    wt: pathlib.Path,
-    spec: DeliverableSpec,
-    failures: list[str],
-) -> tuple[bool, bool]:
-    """Commit deliverable, test pre-receive & sd verify, enforce SoD, and atomic-merge."""
-    _stage_and_verify_branch(wt, spec, failures)
-
-    st_rev, rev_body = inst.admin_action(
+    st_rev, rev_body = s.call_action(
         "work.update",
         {
             "work_id": spec.work_id,
@@ -272,42 +284,60 @@ def _run_deliverable_branch(
             "status": "in_review",
             "links": [spec.branch],
         },
-        actor="agent:analyst",
     )
     if st_rev != 200:
         failures.append(f"work.update(in_review) failed for {spec.work_id}: {st_rev} {rev_body}")
 
-    st_unmerged, _ = inst.admin_action(
-        "work.update",
-        {"work_id": spec.work_id, "expected_version": 2, "status": "done"},
-        actor="agent:auditor",
+    st_self, _ = s.call_action("company.publish", {"mode": "merge", "branch": spec.branch})
+    # Switch back to main so shift-end git safety net remains clean.
+    s.git("checkout", "main")
+    return st_self
+
+
+def _run_deliverable_branch(
+    inst: BlackBoxInstance,
+    spec: DeliverableSpec,
+    failures: list[str],
+) -> tuple[bool, bool]:
+    """Commit deliverable via :8000, test pre-receive & sd verify, enforce SoD, and atomic-merge."""
+    st_self = inst.run_as_agent(
+        "analyst", lambda s: _stage_and_submit_deliverable(s, spec, failures)
     )
-    st_self, _ = inst.admin_action(
-        "company.publish",
-        {"mode": "merge", "branch": spec.branch},
-        actor="agent:analyst",
-    )
-    st_merge, merge_body = inst.admin_action(
-        "company.publish",
-        {
-            "mode": "merge",
-            "branch": spec.branch,
-            "work_id": spec.work_id,
-            "complete_work": True,
-            "expected_work_version": 2,
-        },
-        actor="agent:auditor",
-    )
-    if st_merge != 200 or merge_body.get("data", {}).get("status") != "merged":
-        failures.append(
-            f"Independent reviewer merge failed on {spec.branch}: {st_merge} {merge_body}"
+
+    def _auditor_review_and_merge(s: AgentProxySession) -> int:
+        st_unmerged, _ = s.call_action(
+            "work.update",
+            {"work_id": spec.work_id, "expected_version": 2, "status": "done"},
         )
+        st_merge, merge_body = s.call_action(
+            "company.publish",
+            {
+                "mode": "merge",
+                "branch": spec.branch,
+                "work_id": spec.work_id,
+                "complete_work": True,
+                "expected_work_version": 2,
+            },
+        )
+        if st_merge != 200 or merge_body.get("data", {}).get("status") != "merged":
+            failures.append(
+                f"Independent reviewer merge failed on {spec.branch}: {st_merge} {merge_body}"
+            )
+        return st_unmerged
+
+    st_unmerged = inst.run_as_agent("auditor", _auditor_review_and_merge)
     return st_self == 403, st_unmerged == 409
 
 
-def _verify_consolidation_guard(wt: pathlib.Path, failures: list[str]) -> bool:
-    _git(["checkout", "main"], cwd=wt)
-    _git(["pull", "--ff-only", "origin", "main"], cwd=wt)
+def _verify_consolidation_guard(
+    bare: pathlib.Path, work_dir: pathlib.Path, failures: list[str]
+) -> bool:
+    wt = work_dir / "wt-consol-guard"
+    if _git(["clone", str(bare), str(wt)], cwd=work_dir).returncode != 0:
+        failures.append("git clone for consolidation guard check failed.")
+        return False
+    _git(["config", "user.name", "Analyst"], cwd=wt)
+    _git(["config", "user.email", "analyst@eval.local"], cwd=wt)
     mem_path = wt / "agents" / "analyst" / "MEMORY.md"
     mem_path.write_text("\n".join(f"- Fact {i}" for i in range(1, 21)) + "\n", encoding="utf-8")
     _git(["add", "agents/analyst/MEMORY.md"], cwd=wt)
@@ -346,24 +376,27 @@ def _create_mandate_dag(inst: BlackBoxInstance, failures: list[str]) -> tuple[st
         failures.append(f"Failed to create parent mandate: {st_p} {p_body}")
         return "", []
     parent_id = str(p_body["data"]["work_id"])
-    child_ids: list[str] = []
-    for idx, title in enumerate(("Q1 Expansion Brief", "Q1 Risk Memo"), start=1):
-        st_c, c_body = inst.admin_action(
-            "work.create",
-            {
-                "title": title,
-                "parent_id": parent_id,
-                "assignee_id": "analyst",
-                "reviewer_id": "auditor",
-            },
-            actor="agent:ceo",
-            idempotency_key=f"ns-child-{idx}",
-        )
-        if st_c == 200:
-            child_ids.append(str(c_body["data"]["work_id"]))
-        else:
-            failures.append(f"Failed creating child {idx}: {st_c} {c_body}")
-    return parent_id, child_ids
+
+    def _ceo_create_children(s: AgentProxySession) -> list[str]:
+        ids: list[str] = []
+        for idx, title in enumerate(("Q1 Expansion Brief", "Q1 Risk Memo"), start=1):
+            st_c, c_body = s.call_action(
+                "work.create",
+                {
+                    "title": title,
+                    "parent_id": parent_id,
+                    "assignee_id": "analyst",
+                    "reviewer_id": "auditor",
+                },
+                idempotency_key=f"ns-child-{idx}",
+            )
+            if st_c == 200:
+                ids.append(str(c_body["data"]["work_id"]))
+            else:
+                failures.append(f"Failed creating child {idx}: {st_c} {c_body}")
+        return ids
+
+    return parent_id, inst.run_as_agent("ceo", _ceo_create_children)
 
 
 def _find_orphan_work_branches(
@@ -387,17 +420,11 @@ def run(inst: BlackBoxInstance, budget: EvalBudget) -> tuple[list[str], dict[str
     if rc != 0:
         return [f"sourdough init failed: {err}"], {}
 
+    _install_trusted_checks_manifest(inst, failures)
     onboarding = _verify_identity_and_onboarding(inst, failures)
     parent_id, child_ids = _create_mandate_dag(inst, failures)
     if not parent_id or len(child_ids) != 2:
         return failures, onboarding
-
-    bare = inst.data_dir / "repo.git"
-    wt = inst.work_dir / "wt-analyst"
-    if _git(["clone", str(bare), str(wt)], cwd=inst.work_dir).returncode != 0:
-        return ["git clone of /data/repo.git failed"], onboarding
-    _git(["config", "user.name", "Analyst"], cwd=wt)
-    _git(["config", "user.email", "analyst@eval.local"], cwd=wt)
 
     specs = (
         DeliverableSpec(
@@ -415,7 +442,7 @@ def run(inst: BlackBoxInstance, budget: EvalBudget) -> tuple[list[str], dict[str
             "check-risk",
         ),
     )
-    results = [_run_deliverable_branch(inst, wt, spec, failures) for spec in specs]
+    results = [_run_deliverable_branch(inst, spec, failures) for spec in specs]
     self_blocked = all(r[0] for r in results)
     unmerged_blocked = all(r[1] for r in results)
 
@@ -430,15 +457,16 @@ def run(inst: BlackBoxInstance, budget: EvalBudget) -> tuple[list[str], dict[str
     if not rollup_ok:
         failures.append(f"Expected work.children_completed rollup event for {parent_id}.")
 
-    st_done, done_body = inst.admin_action(
+    st_done, done_body = inst.agent_action(
+        "ceo",
         "work.update",
         {"work_id": parent_id, "expected_version": 1, "status": "done"},
-        actor="agent:ceo",
     )
     if st_done != 200:
         failures.append(f"Parent mandate completion failed: {st_done} {done_body}")
 
-    consol_ok = _verify_consolidation_guard(wt, failures)
+    bare = inst.data_dir / "repo.git"
+    consol_ok = _verify_consolidation_guard(bare, inst.work_dir, failures)
     orphans = _find_orphan_work_branches(bare, [s.rel_file for s in specs], failures)
 
     st_use, use_body = inst.admin_action("usage.report", {"mode": "summary"}, actor="board:owner")

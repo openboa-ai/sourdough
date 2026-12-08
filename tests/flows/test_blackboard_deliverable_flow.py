@@ -362,6 +362,29 @@ async def test_blackboard_assignment_targeted_completion_and_parent_rollup(
         assert rollup[0].target_ids == ("ceo",)
         assert rollup[0].payload["child_count"] == 2
         assert rollup[0].payload["completed_child_id"] == c2.work_id
+        # REQ-CW4-04: Never wake ceo twice on two session scopes when rollup already targets ceo.
+        assert [e.target_ids for e in ev_c2 if e.topic == "work.completed"] == [()]
+
+        # Distinct child creator (alpha) != parent owner (ceo): both receive their respective wake.
+        p2, _ = await h.work_board.create_item(
+            CreateWorkInput(title="Parent 2", created_by="agent:ceo", assignee_id="ceo")
+        )
+        await _drain_events(h.transport)
+        k1, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Delegated Subtask",
+                created_by="agent:alpha",
+                parent_id=p2.work_id,
+                assignee_id="beta",
+            )
+        )
+        await _drain_events(h.transport)
+        await h.work_board.update_item(
+            UpdateWorkInput(k1.work_id, k1.version, "agent:beta", status="done")
+        )
+        ev_k1 = await _drain_events(h.transport)
+        assert [e.target_ids for e in ev_k1 if e.topic == "work.children_completed"] == [("ceo",)]
+        assert [e.target_ids for e in ev_k1 if e.topic == "work.completed"] == [("alpha",)]
     finally:
         h.state.close()
 

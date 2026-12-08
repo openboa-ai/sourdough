@@ -150,8 +150,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python -m ruff format --check src external tests
-          python -m ruff check src external tests
+          python -m ruff format --check src external tests evals
+          python -m ruff check src external tests evals
           if python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('mypy') else 1)"; then
             python -m mypy --strict src external tests
           fi
@@ -161,9 +161,66 @@ jobs:
             python -m unittest discover -s tests/unit -p 'test_*.py' -v
           fi
 
+  client:
+    name: Client checks
+    needs: naming
+    if: ${{ needs.naming.outputs.run_product == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/client/package-lock.json
+      - name: Install, check Yogurt compliance, test, and build Board Client
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm --prefix apps/client ci
+          npm --prefix apps/client run typecheck
+          npm --prefix apps/client run check:yogurt
+          npm --prefix apps/client test
+          npm --prefix apps/client run build
+
+  evals-offline:
+    name: Offline black-box evals
+    needs: naming
+    if: ${{ needs.naming.outputs.run_product == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version-file: .python-version
+      - name: Install locked tooling and candidate package
+        run: |
+          python -m pip install --require-hashes -r requirements-dev.lock
+          python -m pip install --no-build-isolation --no-deps .
+          python -m pip install --no-build-isolation --no-deps ./external
+      - name: Run deterministic $0 black-box evals (dev suite)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m evals.run_evals --suite dev --markdown-summary "$GITHUB_STEP_SUMMARY"
+      - name: Upload eval reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: evals-offline-reports
+          path: evals/runs/
+          if-no-files-found: ignore
+          retention-days: 14
+
   required:
     name: Required CI
-    needs: [naming, hygiene, product]
+    needs: [naming, hygiene, product, client, evals-offline]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -174,13 +231,16 @@ jobs:
           HYGIENE: ${{ needs.hygiene.result }}
           RUN_PRODUCT: ${{ needs.naming.outputs.run_product }}
           PRODUCT: ${{ needs.product.result }}
+          CLIENT: ${{ needs.client.result }}
+          EVALS_OFFLINE: ${{ needs.evals-offline.result }}
         shell: bash
         run: |
           printf 'Contribution names=%s, Repository hygiene=%s\n' "$NAMING" "$HYGIENE"
           [[ "$NAMING" == success && "$HYGIENE" == success ]]
-          printf 'run_product=%s, Product checks=%s\n' "$RUN_PRODUCT" "$PRODUCT"
+          printf 'run_product=%s, Product checks=%s, Client checks=%s, Offline evals=%s\n' \
+            "$RUN_PRODUCT" "$PRODUCT" "$CLIENT" "$EVALS_OFFLINE"
           if [[ "$RUN_PRODUCT" == false ]]; then
-            [[ "$PRODUCT" == skipped ]]
+            [[ "$PRODUCT" == skipped && "$CLIENT" == skipped && "$EVALS_OFFLINE" == skipped ]]
           else
-            [[ "$RUN_PRODUCT" == true && "$PRODUCT" == success ]]
+            [[ "$RUN_PRODUCT" == true && "$PRODUCT" == success && "$CLIENT" == success && "$EVALS_OFFLINE" == success ]]
           fi

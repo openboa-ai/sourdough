@@ -63,8 +63,8 @@ def _render_codex_config_toml(shift: ShiftExecutionInput) -> bytes:
         'env_key = "OPENAI_API_KEY"\n'
         'wire_api = "responses"\n'
         "supports_websockets = false\n\n"
-        "[memories]\n"
-        "enabled = false\n"
+        "[features]\n"
+        "memories = false\n"
     ).encode()
 
 

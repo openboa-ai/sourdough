@@ -55,6 +55,14 @@ def _shift(provider: str = "openai_codex", *, reset_session: bool = False) -> Sh
     )
 
 
+def test_acp_adapter_codex_config_uses_features_memories_false() -> None:
+    """REQ-CW4-04: Codex config.toml uses [features] memories = false (no deprecated [memories])."""
+    files = AcpAdapter().layer1_files(_shift("openai_codex"))
+    codex_cfg = files["/home/agent/.codex/config.toml"].decode("utf-8")
+    assert "[features]\nmemories = false\n" in codex_cfg
+    assert "[memories]" not in codex_cfg
+
+
 def test_acp_adapter_stages_layer1_strictly_outside_repo_and_uses_ttl2() -> None:
     adapter = AcpAdapter()
     for provider in ("openai_codex", "anthropic_claude", "google_gemini"):

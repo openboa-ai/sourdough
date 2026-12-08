@@ -13,11 +13,15 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
+
+from evals.simulators.docker_sandbox_twin import AgentProxySession, DockerSandboxTwin
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 FOUNDING_TEMPLATE = REPO_ROOT / "templates" / "founding"
+_T = TypeVar("_T")
 
 
 @dataclass
@@ -50,7 +54,7 @@ def _free_port() -> int:
 
 
 class BlackBoxInstance:
-    """Isolated temp sourdough-server subprocess accessed via HTTP, CLI, Git & RO SQLite."""
+    """Isolated temp server accessed via :8080 Board API, :8000 Sandbox Proxy, CLI & RO SQLite."""
 
     def __init__(self, work_dir: pathlib.Path) -> None:
         self.work_dir = work_dir
@@ -61,9 +65,21 @@ class BlackBoxInstance:
         self.admin_url = f"http://127.0.0.1:{self.admin_port}"
         self.proxy_url = f"http://127.0.0.1:{self.proxy_port}"
         self.extra_env: dict[str, str] = {}
+        self.sandbox_twin = DockerSandboxTwin(work_dir)
         self._proc: subprocess.Popen[bytes] | None = None
 
+    def _seed_fast_eval_config(self) -> None:
+        cfg_path = self.data_dir / "config.json"
+        if cfg_path.exists():
+            return
+        cfg_path.write_text(
+            json.dumps({"company": {"dispatch_coalesce_seconds": 0.0}}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
     def start(self) -> None:
+        twin_url = self.sandbox_twin.start()
+        self._seed_fast_eval_config()
         env = {
             **os.environ,
             **self.extra_env,
@@ -73,8 +89,11 @@ class BlackBoxInstance:
             "SOURDOUGH_ADMIN_BIND_PORT": str(self.admin_port),
             "SOURDOUGH_SANDBOX_PROXY_BIND_HOST": "127.0.0.1",
             "SOURDOUGH_SANDBOX_PROXY_BIND_PORT": str(self.proxy_port),
+            "SOURDOUGH_SANDBOX_PROXY_ADVERTISED_URL": self.proxy_url,
+            "SOURDOUGH_SANDBOX_RUNTIME": "docker",
+            "SOURDOUGH_DOCKER_PROXY_URL": twin_url,
             "SOURDOUGH_SECRETS_BACKEND": "env",
-            "SOURDOUGH_ALLOW_UNAVAILABLE_SANDBOX": "1",
+            "SOURDOUGH_ALLOW_UNAVAILABLE_SANDBOX": "0",
         }
         self._proc = subprocess.Popen(
             [sys.executable, "-m", "sourdough.server"],
@@ -113,8 +132,15 @@ class BlackBoxInstance:
                 self._proc.wait(timeout=5)
             self._proc = None
 
+    def close(self) -> None:
+        """Stop control-plane server and shut down the loopback DockerSandboxTwin."""
+        try:
+            self.stop()
+        finally:
+            self.sandbox_twin.stop()
+
     def restart(self, *, abrupt: bool = False) -> None:
-        """Stop (optionally via SIGKILL crash) and reboot against the SAME data_dir."""
+        """Stop (optionally SIGKILL) and reboot against the SAME data_dir & Docker twin."""
         self.stop(abrupt=abrupt)
         self.start()
 
@@ -135,12 +161,13 @@ class BlackBoxInstance:
         body: dict[str, Any] | None = None,
         *,
         headers: dict[str, str] | None = None,
+        timeout: float = 15.0,
     ) -> tuple[int, dict[str, Any]]:
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req_headers = {"Content-Type": "application/json", **(headers or {})}
         req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=10.0) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8")
                 return resp.status, json.loads(raw) if raw else {}
         except urllib.error.HTTPError as exc:
@@ -169,6 +196,73 @@ class BlackBoxInstance:
             headers={"X-Sourdough-Actor": actor},
         )
 
+    def wait_agent_idle(self, agent_id: str, *, timeout: float = 10.0) -> None:
+        """Wait until the agent has no in-flight 'running' shift in authoritative SQLite."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._proc is None or self._proc.poll() is not None:
+                return
+            try:
+                rows = self.query_ro_sqlite(
+                    "SELECT COUNT(*) FROM shifts WHERE agent_id = ? AND status = 'running'",
+                    (agent_id,),
+                )
+                if rows and int(rows[0][0]) == 0:
+                    return
+            except sqlite3.OperationalError:
+                pass
+            time.sleep(0.025)
+
+    def run_as_agent(
+        self,
+        agent_id: str,
+        callback: Callable[[AgentProxySession], _T],
+        *,
+        timeout: float = 20.0,
+        wait_settled: bool = True,
+    ) -> _T:
+        """Dispatch a real Plane 1 shift for agent_id and execute callback on :8000."""
+        nonce, pending = self.sandbox_twin.register_shift_callback(callback)
+        st, body = self.http_json(
+            "POST",
+            f"{self.admin_url}/v1/admin/agents/{agent_id}/steer",
+            {"mode": "follow_up", "message": f"eval-shift:{nonce}"},
+            headers={"X-Sourdough-Actor": "board:owner"},
+        )
+        if st != 200:
+            raise RuntimeError(f"Failed to steer agent '{agent_id}': {st} {body}")
+        if not pending.done.wait(timeout=timeout):
+            raise TimeoutError(
+                f"Timed out waiting {timeout:.1f}s for agent '{agent_id}' shift to execute."
+            )
+        if wait_settled:
+            self.wait_agent_idle(agent_id, timeout=min(10.0, timeout))
+        if pending.error is not None:
+            raise pending.error
+        return pending.result
+
+    def agent_action(
+        self,
+        agent_id: str,
+        action: str,
+        args: dict[str, Any] | None = None,
+        *,
+        idempotency_key: str | None = None,
+        dry_run: bool = False,
+        timeout: float = 20.0,
+    ) -> tuple[int, dict[str, Any]]:
+        """Execute one employee action via :8000 Sandbox Proxy using a real ShiftToken."""
+        return self.run_as_agent(
+            agent_id,
+            lambda s: s.call_action(
+                action,
+                args or {},
+                idempotency_key=idempotency_key,
+                dry_run=dry_run,
+            ),
+            timeout=timeout,
+        )
+
     def query_ro_sqlite(
         self, sql: str, params: tuple[Any, ...] = (), *, db_name: str = "company.sqlite"
     ) -> list[tuple[Any, ...]]:
@@ -182,12 +276,20 @@ class BlackBoxInstance:
 
 
 def run_in_fresh_instance(
-    fn: Any, *, scenario_id: str, axis: str, trial_index: int, budget: EvalBudget
+    fn: Any,
+    *,
+    scenario_id: str,
+    axis: str,
+    trial_index: int,
+    budget: EvalBudget,
+    extra_env: dict[str, str] | None = None,
 ) -> TrialResult:
     """Execute one scenario function in a clean temporary BlackBoxInstance."""
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix=f"sd-eval-{scenario_id}-") as tmp:
         inst = BlackBoxInstance(pathlib.Path(tmp))
+        if extra_env:
+            inst.extra_env.update(extra_env)
         try:
             inst.start()
             failures, metrics = fn(inst, budget)
@@ -214,4 +316,4 @@ def run_in_fresh_instance(
                 model=budget.model,
             )
         finally:
-            inst.stop()
+            inst.close()

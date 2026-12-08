@@ -1,0 +1,109 @@
+name: Async live evals
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: Lightweight live evaluation model tier
+        required: false
+        default: gpt-6-luna
+        type: string
+      timeout_sec:
+        description: Maximum live rehearsal wall-clock timeout (seconds)
+        required: false
+        default: "420"
+        type: string
+  schedule:
+    - cron: "0 6 * * 0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: evals-live
+  cancel-in-progress: false
+
+jobs:
+  live-luna-rehearsal:
+    name: Live North-Star rehearsal (non-blocking)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version-file: .python-version
+      - name: Check live credential availability
+        id: auth
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.OPENAI_CODEX_AUTH_JSON }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${CODEX_AUTH_JSON:-}" ]]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "## Async Live Evals — Skipped"
+              echo ""
+              echo "Secret \`OPENAI_CODEX_AUTH_JSON\` is not configured in this repository; live LLM rehearsal was skipped without failing CI (\`ADR-29\`)."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          auth_file="$(mktemp "$RUNNER_TEMP/codex-auth.XXXXXX")"
+          chmod 600 "$auth_file"
+          printf '%s' "$CODEX_AUTH_JSON" > "$auth_file"
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+          echo "auth_file=$auth_file" >> "$GITHUB_OUTPUT"
+      - name: Install locked CLI tooling and build local images
+        if: ${{ steps.auth.outputs.enabled == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv .venv
+          .venv/bin/pip install --require-hashes -r requirements-dev.lock
+          .venv/bin/pip install --no-build-isolation --no-deps .
+          .venv/bin/pip install --no-build-isolation --no-deps ./external
+          docker build -f deploy/control-plane.Dockerfile -t sourdough-server:dev .
+          docker build -f deploy/agent-sandbox.Dockerfile -t sourdough-agent:dev .
+      - name: Run live gpt-6-luna rehearsal and publish scorecard summary
+        if: ${{ steps.auth.outputs.enabled == 'true' }}
+        env:
+          SOURDOUGH_CODEX_AUTH_PATH: ${{ steps.auth.outputs.auth_file }}
+          SOURDOUGH_REHEARSAL_MODEL: ${{ inputs.model || 'gpt-6-luna' }}
+          SOURDOUGH_REHEARSAL_TIMEOUT_SEC: ${{ inputs.timeout_sec || '420' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          log_file="$RUNNER_TEMP/live-rehearsal.log"
+          bash evals/canaries/live_north_star_luna_rehearsal.sh | tee "$log_file"
+          python3 - "$log_file" "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, pathlib, sys
+
+          raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+          start_tag = "REHEARSAL_SUMMARY_JSON_START"
+          end_tag = "REHEARSAL_SUMMARY_JSON_END"
+          if start_tag in raw and end_tag in raw:
+              blob = raw.split(start_tag, 1)[1].split(end_tag, 1)[0].strip()
+              data = json.loads(blob)
+              econ = data.get("economics", {})
+              sc = (data.get("scorecard") or {}).get("company_totals") or {}
+              lines = [
+                  "## Async Live Evals — North-Star Rehearsal",
+                  "",
+                  f"- **Provider / Model:** `{econ.get('provider')}` / `{econ.get('model')}`",
+                  f"- **Shifts:** `{data.get('shifts_count')}` (`success_rate={sc.get('shift_success_rate')}`, `noop_ratio={sc.get('noop_ratio')}`)",
+                  f"- **Tokens:** `{econ.get('total_tokens')}` (in=`{econ.get('total_input_tokens')}`, cached=`{econ.get('total_cached_tokens')}`, out=`{econ.get('total_output_tokens')}`, cache_hit=`{econ.get('cache_hit_ratio')}`)",
+                  f"- **CEO Share:** `{econ.get('ceo_token_share')}` · **Orphan Branches:** `{len(data.get('orphan_work_branches', []))}` · **Denied Audits:** `{len(data.get('denied_audits', []))}`",
+                  "",
+              ]
+              with open(sys.argv[2], "a", encoding="utf-8") as handle:
+                  handle.write("\n".join(lines))
+          PY
+      - name: Clean up ephemeral credentials
+        if: ${{ always() && steps.auth.outputs.auth_file != '' }}
+        env:
+          AUTH_FILE: ${{ steps.auth.outputs.auth_file }}
+        shell: bash
+        run: rm -f "$AUTH_FILE"
