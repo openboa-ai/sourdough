@@ -1,0 +1,42 @@
+# Optional Compose overlay pairing Sourdough with the paper-only Doughnut (NautilusTrader) arena.
+# Enforces strict Plane 1/2 isolation: `nautilus-arena` attaches ONLY to `sourdough_egress` so
+# Plane 2 agent containers (`sourdough_sandbox_internal`) can NEVER bypass Plane 1 policy/outbox.
+#
+# Usage (from repository root):
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.doughnut.yml up -d --build
+#   python3 deploy/scripts/bootstrap_quant_stack.py --admin-url http://127.0.0.1:8080 \
+#     --doughnut-internal-url http://nautilus-arena:8090
+
+volumes:
+  doughnut_data:
+
+services:
+  nautilus-arena:
+    build:
+      context: ${DOUGHNUT_REPO_DIR:-../../doughnut}
+      dockerfile: Dockerfile
+    image: doughnut-arena:${DOUGHNUT_IMAGE_TAG:-dev}
+    restart: unless-stopped
+    environment:
+      DOUGHNUT_EXECUTION_MODE: paper
+      DOUGHNUT_DATA_DIR: /data
+      DOUGHNUT_HOST: 0.0.0.0
+      DOUGHNUT_PORT: 8090
+      DOUGHNUT_MARKET_FEED: ${DOUGHNUT_MARKET_FEED:-live_public}
+      DOUGHNUT_WEBHOOK_URL: http://control-plane-admin:8080/v1/webhooks/nautilus_trader
+      DOUGHNUT_WEBHOOK_SECRET: ${DOUGHNUT_WEBHOOK_SECRET:-}
+      DOUGHNUT_BOARD_OVERRIDE_TOKEN: ${DOUGHNUT_BOARD_OVERRIDE_TOKEN:-}
+    ports:
+      # Optional loopback-only host inspection port; Plane 1 reaches http://nautilus-arena:8090 over egress.
+      - "${DOUGHNUT_HOST_BIND:-127.0.0.1}:${DOUGHNUT_HOST_PORT:-8090}:8090"
+    volumes:
+      - doughnut_data:/data
+    networks:
+      - sourdough_egress
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

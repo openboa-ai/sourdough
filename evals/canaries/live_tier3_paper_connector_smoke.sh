@@ -84,7 +84,7 @@ echo "[4/8] Configuring ${MODEL}, bootstrapping Founding Pair, registering paper
 BASE_HASH=$(curl -fsS "http://127.0.0.1:${PORT}/v1/admin/config" | python3 -c 'import json,sys; print(json.load(sys.stdin)["base_hash"])')
 curl -fsS -X PATCH "http://127.0.0.1:${PORT}/v1/admin/config" \
   -H "Content-Type: application/json" \
-  -d "{\"base_hash\":\"${BASE_HASH}\",\"patch\":{\"execution_profiles\":{\"default\":{\"adapter\":\"acp\",\"provider\":\"openai_codex\",\"model\":\"${MODEL}\",\"reasoning_effort\":\"low\",\"auth_mode\":\"subscription_oauth\",\"secret_ref\":\"file:openai_codex_oauth\",\"billing_mode\":\"subscription\"}},\"sandbox\":{\"policy\":{\"shift_timeout_seconds\":150}}}}" >/dev/null
+  -d "{\"base_hash\":\"${BASE_HASH}\",\"patch\":{\"execution_profiles\":{\"default\":{\"adapter\":\"acp\",\"provider\":\"openai_codex\",\"model\":\"${MODEL}\",\"reasoning_effort\":\"low\",\"auth_mode\":\"subscription_oauth\",\"secret_ref\":\"file:openai_codex_oauth\",\"billing_mode\":\"subscription\"},\"ceo\":{\"adapter\":\"acp\",\"provider\":\"openai_codex\",\"model\":\"${MODEL}\",\"reasoning_effort\":\"low\",\"auth_mode\":\"subscription_oauth\",\"secret_ref\":\"file:openai_codex_oauth\",\"billing_mode\":\"subscription\"}},\"sandbox\":{\"policy\":{\"shift_timeout_seconds\":150}}}}" >/dev/null
 
 PYTHONPATH="${REPO_ROOT}/src" "${REPO_ROOT}/.venv/bin/python" -m sourdough.cli \
   --admin-url "http://127.0.0.1:${PORT}" init --template "${REPO_ROOT}/templates/founding" >/dev/null

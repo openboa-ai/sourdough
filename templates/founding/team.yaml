@@ -135,7 +135,7 @@
     {
       "agent_id": "ceo",
       "role": "Executive Lead",
-      "execution_profile_ref": "default",
+      "execution_profile_ref": "ceo",
       "mission": "Deliver /repo/CHARTER.md: decompose objectives into shallow work_items (initiatives & works), hire and delegate specialists within boundary, triage exceptions, post status_update briefings, record outcomes, and spawn follow-ups.",
       "grant_policies": ["founding-ceo-policy"],
       "boundary_policies": ["founding-ceo-boundary"],

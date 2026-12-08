@@ -684,13 +684,20 @@ export interface AgentModelProfile {
   extraModelCount: number;
 }
 
+export interface ConfiguredExecutionProfileLike {
+  provider?: string;
+  model?: string;
+  billing_mode?: string;
+}
+
 /**
  * Derive an employee's distinct active LLM model & billing posture from observed
- * usage_records (falling back cleanly to configured provider/profile when unrecorded).
+ * usage_records (falling back cleanly to configured execution_profile or provider).
  */
 export function resolveAgentModelProfile(
   agent: AgentItem | null | undefined,
   usageRecords: readonly UsageRecordItem[],
+  executionProfiles?: Record<string, ConfiguredExecutionProfileLike> | null,
 ): AgentModelProfile {
   const normId = normalizeAgentId(agent?.agent_id);
   const matching = normId
@@ -741,6 +748,31 @@ export function resolveAgentModelProfile(
   }
 
   const provider = agent?.provider || "unconfigured";
+  const configuredRef = agent?.execution_profile_ref?.trim();
+  const configured = configuredRef && executionProfiles ? executionProfiles[configuredRef] : undefined;
+  const configuredModel =
+    typeof configured?.model === "string" && configured.model.trim() ? configured.model.trim() : null;
+  if (configuredModel) {
+    const cfgProvider =
+      typeof configured?.provider === "string" && configured.provider.trim()
+        ? configured.provider.trim()
+        : provider;
+    const cfgBilling: AgentModelProfile["billingMode"] =
+      configured?.billing_mode === "subscription"
+        ? "subscription"
+        : configured?.billing_mode === "api_usage"
+          ? "api_usage"
+          : "unknown";
+    return {
+      provider: cfgProvider,
+      model: configuredModel,
+      displayLabel: configuredModel,
+      fullLabel: `${cfgProvider}/${configuredModel}`,
+      billingMode: cfgBilling,
+      extraModelCount: 0,
+    };
+  }
+
   const runtime = humanRuntimeLabel(agent?.provider, agent?.adapter);
   return {
     provider,

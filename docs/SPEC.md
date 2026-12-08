@@ -431,6 +431,18 @@ All non-secret company guardrails, reusable `ExecutionProfile` presets, and port
     "default": {
       "adapter": "acp",
       "provider": "openai_codex",
+      "model": "gpt-6.1-terra",
+      "reasoning_effort": "medium",
+      "auth_mode": "subscription_oauth",
+      "secret_ref": "file:openai_codex_oauth",
+      "billing_mode": "subscription",
+      "context_window_tokens": 200000,
+      "session_rollover_ratio": 0.25,
+      "sandbox_image": null
+    },
+    "ceo": {
+      "adapter": "acp",
+      "provider": "openai_codex",
       "model": "gpt-6.2-sol",
       "reasoning_effort": "medium",
       "auth_mode": "subscription_oauth",

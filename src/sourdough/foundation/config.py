@@ -53,7 +53,7 @@ class RateCardConfig(_StrictModel):
 class ExecutionProfileConfig(_StrictModel):
     adapter: str = "acp"
     provider: Literal["openai_codex", "anthropic_claude", "google_gemini"] = "openai_codex"
-    model: str = "gpt-6.2-sol"
+    model: str = "gpt-6.1-terra"
     reasoning_effort: Literal["low", "medium", "high"] = "medium"
     auth_mode: Literal["subscription_oauth", "api_key"] = "subscription_oauth"
     secret_ref: str = "file:openai_codex_oauth"
@@ -66,6 +66,14 @@ class ExecutionProfileConfig(_StrictModel):
     @classmethod
     def _check_secret_ref(cls, value: str) -> str:
         return validate_secret_ref(value)
+
+
+def default_execution_profiles() -> dict[str, ExecutionProfileConfig]:
+    """Return built-in role-tiered profiles: executive (`ceo`) + standard (`default`)."""
+    return {
+        "default": ExecutionProfileConfig(model="gpt-6.1-terra"),
+        "ceo": ExecutionProfileConfig(model="gpt-6.2-sol"),
+    }
 
 
 class NatsConfig(_StrictModel):
@@ -225,7 +233,7 @@ class RuntimeConfig(_StrictModel):
     )
     company: CompanyConfig = Field(default_factory=CompanyConfig)
     execution_profiles: dict[str, ExecutionProfileConfig] = Field(
-        default_factory=lambda: {"default": ExecutionProfileConfig()},
+        default_factory=default_execution_profiles,
         json_schema_extra={"reload": "live"},
     )
     events: EventsConfig = Field(default_factory=EventsConfig)
