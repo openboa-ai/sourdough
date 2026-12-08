@@ -891,5 +891,45 @@ async def test_pooled_http_client_disables_implicit_cookie_persistence_and_view_
             raw_table_cfg, "raw_table", {}, http=client, auth=None
         )
         assert raw_table == {"columns": [{"key": "id", "label": "id"}], "rows": [{"id": 1}]}
+
+        # MCP resource_view array-backed table resource also normalizes to columns+rows.
+        from external.drivers.mcp.plugin import McpResourceViewDriver
+
+        from sourdough.company.connectors.view_cache import validate_view_layout
+
+        mcp_res_http = PinnedSsrfHttpClient(
+            SsrfPolicy(allowed_hosts=("api.example.com",)),
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    200,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "contents": [{"uri": "mcp://rows", "text": '[{"id": 1, "name": "A"}]'}]
+                        },
+                    },
+                )
+            ),
+            resolver=_make_resolver(["93.184.216.34"]),
+        )
+        try:
+            mcp_view_drv = McpResourceViewDriver()
+            mcp_cfg = mcp_view_drv.config_schema().model_validate(
+                {
+                    "server_url": "https://api.example.com/mcp",
+                    "views": {"rows": {"title": "Rows", "layout": "table", "uri": "mcp://rows"}},
+                }
+            )
+            mcp_table = await mcp_view_drv.fetch_view(
+                mcp_cfg, "rows", {}, http=mcp_res_http, auth=None
+            )
+            assert mcp_table == {
+                "columns": [{"key": "id", "label": "id"}, {"key": "name", "label": "name"}],
+                "rows": [{"id": 1, "name": "A"}],
+            }
+            validate_view_layout("table", mcp_table)
+        finally:
+            await mcp_res_http.aclose()
     finally:
         await client.aclose()

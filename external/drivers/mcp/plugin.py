@@ -59,6 +59,11 @@ def _parse_resource_result(res: Mapping[str, Any], layout: str) -> Mapping[str, 
     except json.JSONDecodeError:
         return {"content": text}
     if isinstance(parsed, list):
+        if layout == "table":
+            sliced = parsed[:200]
+            first = sliced[0] if sliced and isinstance(sliced[0], Mapping) else {}
+            cols = [{"key": str(k), "label": str(k)} for k in first]
+            return {"columns": cols, "rows": sliced}
         return {"items": parsed}
     return parsed if isinstance(parsed, dict) else {"value": parsed}
 

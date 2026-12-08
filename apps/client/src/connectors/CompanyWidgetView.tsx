@@ -40,6 +40,16 @@ export function CompanyWidgetView({ widgetPath }: { widgetPath: string }) {
 
   const hasWidget = widget !== null;
   const viewKey = widget?.id ?? widget?.path ?? widgetPath;
+  const widgetSignature = widget
+    ? JSON.stringify({
+        id: widget.id,
+        path: widget.path,
+        title: widget.title,
+        description: widget.description,
+        parseError: widget.parseError ?? null,
+        manifest: widget.manifest ?? null,
+      })
+    : "";
 
   const fetchRendered = useCallback(
     async (refresh = false) => {
@@ -69,7 +79,7 @@ export function CompanyWidgetView({ widgetPath }: { widgetPath: string }) {
     return () => {
       seqRef.current += 1;
     };
-  }, [widgetPath, data.status?.instance_id, fetchRendered]);
+  }, [widgetPath, data.status?.instance_id, widgetSignature, fetchRendered]);
 
   const refreshSeconds = normalizeRefreshSeconds(
     rendered?.refresh_seconds ?? widget?.manifest?.refresh_seconds,
