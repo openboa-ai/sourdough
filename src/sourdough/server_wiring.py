@@ -250,6 +250,7 @@ def build_admin_stack(
                 work_board=inp.work_board,
                 timers=inp.timers,
                 audit=inp.audit,
+                config_provider=lambda: inp.config_mgr.get().config,
             ),
             event_hub=event_hub,
             transport=inp.events,
@@ -271,6 +272,7 @@ def build_admin_stack(
             pause_guard=inp.pause,
             revoke_shift_token=inp.tokens.revoke_shift,
             interrupt_shift=inp.interrupt_shift,
+            config_provider=lambda: inp.config_mgr.get().config,
         )
     )
     admin_prod = CompanyAdminProductionOps(

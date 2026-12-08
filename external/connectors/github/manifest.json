@@ -45,5 +45,7 @@
       "action_patterns": ["connector.{name}.*"]
     }
   ],
-  "default_views_hint": []
+  "default_views_hint": [],
+  "event_topics": ["push", "pull_request", "issues", "check_run"],
+  "agent_guide": "Remote GitHub MCP connector. Inspect approved tools via connector.list(detail=true) and sd describe. Prefer read-only get/list actions first and provide idempotency keys for mutating calls."
 }

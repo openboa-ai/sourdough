@@ -43,5 +43,7 @@
       "action_patterns": ["connector.{name}.*"]
     }
   ],
-  "default_views_hint": []
+  "default_views_hint": [],
+  "event_topics": ["webhook.received"],
+  "agent_guide": "Generic JSON HTTP & signed webhook connector. Inspect declared actions, views, and event topics via connector.list(detail=true), read cached views via connector.view, and subscribe to connector.<name>.<event_type>."
 }

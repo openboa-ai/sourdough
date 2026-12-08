@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from sourdough.company.executive import resolve_executive_from_provider
+from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore
@@ -41,6 +43,7 @@ class WatchdogConfig:
     consecutive_failure_threshold: int = 3
     unmerged_done_grace_seconds: float = 300.0
     stalled_work_seconds: float = 3600.0
+    config_provider: Callable[[], RuntimeConfig] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -384,7 +387,8 @@ class HealthWatchdog:
             ),
         ]
 
-        targets: tuple[str, ...] = ("ceo",) if "ceo" in active_ids else ()
+        exec_id = resolve_executive_from_provider(self._cfg.config_provider)
+        targets: tuple[str, ...] = (exec_id,) if exec_id in active_ids else ()
         newly_emitted: list[HealthAlert] = []
         for alert in alerts:
             if alert.dedupe_key in self._emitted_keys:

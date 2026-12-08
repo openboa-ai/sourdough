@@ -245,3 +245,43 @@ def validate_or_allocate_identity(
         avatar_type=chosen_avatar[0],
         avatar_color=chosen_avatar[1],
     )
+
+
+def default_agent_scaffold(
+    agent_id: str, name: str, role: str = "", mission: str = ""
+) -> dict[str, bytes]:
+    """Build initial Desk scaffold files for a newly hired employee."""
+    header = f"# {name} (`{agent_id}`)" + (f" — {role}" if role else "")
+    mission_note = mission.strip() or "Deliver CHARTER.md within your authorized policy boundary."
+    return {
+        f"agents/{agent_id}/AGENTS.md": (
+            f"{header} Operating Manual\n\n"
+            "Personal operating playbook owned 100% by this employee "
+            "(keep <= 200 lines / 16 KiB).\n\n"
+            f"## Role & Mission\n- {mission_note}\n\n"
+            "## Operating Habits\n"
+            "- Inherit and apply company shared skills in `/repo/.agents/skills/` "
+            "(`code-mode-batching`, `work-execution-protocol`, `proactive-operations`, "
+            "`financial-reconciliation`).\n"
+            "- On periodic `work-checkin` wakes, follow `proactive-operations/SKILL.md`: advance "
+            "unblocked work or parallel tracks when blocked on Board; exit `NO_OP` when idle.\n"
+            "- Register any role-specific recurring cadence yourself via `timer.set`.\n"
+            "- Keep durable learnings in `MEMORY.md`, daily observations in `memory/daily/`, "
+            "deep notes in `memory/topics/`, checkpoints in `state/progress.json`, and personal "
+            "reusable workflows in `.agents/skills/`.\n"
+        ).encode(),
+        f"agents/{agent_id}/MEMORY.md": (
+            f"{header} Curated Memory\n\n"
+            "High-signal durable facts, decisions & verified lessons "
+            "(keep <= 200 lines / 16 KiB).\n\n"
+            "## Facts & Conventions\n\n"
+            "## Verified Lessons\n\n"
+            "## Skill References\n"
+        ).encode(),
+        f"agents/{agent_id}/memory/daily/.gitkeep": b"",
+        f"agents/{agent_id}/memory/topics/.gitkeep": b"",
+        f"agents/{agent_id}/state/progress.json": (
+            json.dumps({"schema_version": 1, "active_work_id": None, "notes": []}, indent=2) + "\n"
+        ).encode(),
+        f"agents/{agent_id}/.agents/skills/.gitkeep": b"",
+    }

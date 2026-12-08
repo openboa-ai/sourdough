@@ -6,10 +6,11 @@ import json
 from collections.abc import Mapping
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from external.sdk.webhook_verify import WebhookPreset
 from sourdough.foundation.contracts.connector import (
+    MAX_AGENT_GUIDE_BYTES,
     ReconcileConfirmedFailed,
     ReconcileConfirmedSucceeded,
     ReconcileNotFound,
@@ -56,6 +57,15 @@ class HttpWebhookConfig(BaseModel):
     oauth_scopes: list[str] = Field(default_factory=list)
     outbound_actions: dict[str, OutboundJsonAction] = Field(default_factory=dict)
     views: dict[str, HttpViewConfig] = Field(default_factory=dict)
+    event_topics: list[str] = Field(default_factory=list)
+    agent_guide: str = Field(default="", max_length=MAX_AGENT_GUIDE_BYTES)
+
+    @field_validator("agent_guide")
+    @classmethod
+    def _check_guide_bytes(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > MAX_AGENT_GUIDE_BYTES:
+            raise ValueError(f"agent_guide must be <= {MAX_AGENT_GUIDE_BYTES} UTF-8 bytes.")
+        return value
 
 
 def resolve_endpoint_url(url: str, base_url: str | None) -> str:

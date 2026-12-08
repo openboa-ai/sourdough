@@ -232,8 +232,11 @@ async def _agent_update(
         outcome = agents.retire(args.agent_id, actor_id=req.actor_id, reason=args.reason)
         retired = outcome.agent
         orphaned_ids = list(outcome.orphaned_work_ids)
+        exec_id = outcome.executive_agent_id
         retire_targets: tuple[str, ...] = (
-            ("ceo",) if orphaned_ids and retired.agent_id != "ceo" and outcome.ceo_active else ()
+            (exec_id,)
+            if orphaned_ids and retired.agent_id != exec_id and outcome.ceo_active
+            else ()
         )
         await _emit_agent_event(
             transport,
@@ -265,8 +268,9 @@ async def _agent_update(
         role=args.role,
         actor_id=req.actor_id,
     )
+    exec_id = agents.executive_agent_id()
     targets: tuple[str, ...] = (
-        ("ceo",) if args.mission is not None and updated.agent_id != "ceo" else ()
+        (exec_id,) if args.mission is not None and updated.agent_id != exec_id else ()
     )
     await _emit_agent_event(
         transport,

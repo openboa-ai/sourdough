@@ -21,7 +21,7 @@ from sourdough.foundation.contracts.state_models import (
     TimerStatus,
 )
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
-from sourdough.foundation.errors import ValidationFailedError
+from sourdough.foundation.errors import PolicyDeniedError, ValidationFailedError
 from sourdough.foundation.telemetry import get_logger
 from sourdough.foundation.topics import validate_topic_filter
 
@@ -72,6 +72,30 @@ def compute_next_interval_ns(due_at_ns: int, interval_ns: int, *, after_ns: int)
     return due_at_ns + missed * interval_ns
 
 
+def _compute_initial_due_ns(req: ScheduleTimerInput, *, now_ns: int) -> int:
+    """Validate timer schedule mode and compute the initial due_at_ns timestamp."""
+    if req.kind == "once":
+        if req.cron_expr is not None or req.interval_ns is not None:
+            raise ValidationFailedError("One-shot timer cannot specify cron_expr/interval_ns.")
+        return req.due_at_ns if req.due_at_ns is not None else now_ns
+    if bool(req.cron_expr) == bool(req.interval_ns):
+        raise ValidationFailedError(
+            "Recurring timer MUST specify exactly one of cron_expr or interval_ns."
+        )
+    if req.cron_expr is not None:
+        if not croniter.is_valid(req.cron_expr):
+            raise ValidationFailedError(f"Invalid cron expression '{req.cron_expr}'.")
+        return (
+            req.due_at_ns
+            if req.due_at_ns is not None
+            else compute_next_cron_ns(req.cron_expr, req.timezone, after_ns=now_ns)
+        )
+    assert req.interval_ns is not None
+    if req.interval_ns <= 0:
+        raise ValidationFailedError("interval_ns must be > 0.")
+    return req.due_at_ns if req.due_at_ns is not None else now_ns + req.interval_ns
+
+
 class TimerScheduler:
     """Durable timer evaluator publishing timer.due strictly to Port 5 EventTransport."""
 
@@ -94,31 +118,11 @@ class TimerScheduler:
         """Validate schedule invariants and persist a durable TimerRecord."""
         now_ns = self._clock.now_ns()
         _load_timezone(req.timezone)
-        if req.kind == "once":
-            if req.cron_expr is not None or req.interval_ns is not None:
-                raise ValidationFailedError("One-shot timer cannot specify cron_expr/interval_ns.")
-            due_ns = req.due_at_ns if req.due_at_ns is not None else now_ns
-        else:
-            if bool(req.cron_expr) == bool(req.interval_ns):
-                raise ValidationFailedError(
-                    "Recurring timer MUST specify exactly one of cron_expr or interval_ns."
-                )
-            if req.cron_expr is not None:
-                due_ns = (
-                    req.due_at_ns
-                    if req.due_at_ns is not None
-                    else compute_next_cron_ns(req.cron_expr, req.timezone, after_ns=now_ns)
-                )
-                if not croniter.is_valid(req.cron_expr):
-                    raise ValidationFailedError(f"Invalid cron expression '{req.cron_expr}'.")
-            else:
-                assert req.interval_ns is not None
-                if req.interval_ns <= 0:
-                    raise ValidationFailedError("interval_ns must be > 0.")
-                due_ns = req.due_at_ns if req.due_at_ns is not None else now_ns + req.interval_ns
+        due_ns = _compute_initial_due_ns(req, now_ns=now_ns)
+        clean_tid = req.timer_id.strip() if req.timer_id and req.timer_id.strip() else None
 
         record = TimerRecord(
-            timer_id=req.timer_id or self._ids.new_id("tmr"),
+            timer_id=clean_tid or self._ids.new_id("tmr"),
             agent_id=req.agent_id,
             kind=req.kind,
             label=req.label.strip() or "timer",
@@ -134,6 +138,14 @@ class TimerScheduler:
             interval_ns=req.interval_ns,
         )
         with self._state.begin_write() as uow:
+            if clean_tid is not None:
+                existing = uow.scheduler.get_timer(clean_tid)
+                if existing is not None and existing.agent_id != req.agent_id:
+                    raise PolicyDeniedError(
+                        f"Timer '{clean_tid}' belongs to agent '{existing.agent_id}' and "
+                        f"cannot be modified for agent '{req.agent_id}'.",
+                        hint="Omit 'timer_id' to create a new timer or target the existing owner.",
+                    )
             uow.scheduler.upsert_timer(record)
             uow.commit()
         return record
@@ -244,10 +256,7 @@ class TimerScheduler:
         """Cancel an active timer cleanly inside a write transaction (REQ-REF-14)."""
         now_ns = self._clock.now_ns()
         with self._state.begin_write() as uow:
-            existing = next(
-                (t for t in uow.scheduler.list_timers(limit=5000) if t.timer_id == timer_id),
-                None,
-            )
+            existing = uow.scheduler.get_timer(timer_id)
             uow.scheduler.update_timer_schedule(
                 timer_id,
                 due_at_ns=existing.due_at_ns if existing is not None else now_ns,

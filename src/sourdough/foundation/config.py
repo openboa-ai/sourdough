@@ -18,6 +18,7 @@ from sourdough.foundation.config_patch import (
     compute_config_hash,
     validate_secret_ref,
 )
+from sourdough.foundation.contracts.types import AGENT_ID_RE
 from sourdough.foundation.errors import ValidationFailedError, VersionConflictError
 from sourdough.foundation.scrubbing import contains_redacted_sentinel
 
@@ -40,6 +41,17 @@ class CompanyConfig(_StrictModel):
         default=2.0, ge=0.0, le=30.0, json_schema_extra={"reload": "live"}
     )
     dreaming_profile_ref: str | None = Field(default=None, json_schema_extra={"reload": "live"})
+    executive_agent_id: str = Field(default="ceo", json_schema_extra={"reload": "live"})
+
+    @field_validator("executive_agent_id")
+    @classmethod
+    def _check_executive_agent_id(cls, value: str) -> str:
+        clean = value.strip()
+        if not AGENT_ID_RE.fullmatch(clean):
+            raise ValueError(
+                f"Invalid company.executive_agent_id '{value}' (expected lowercase identifier)."
+            )
+        return clean
 
 
 class RateCardConfig(_StrictModel):

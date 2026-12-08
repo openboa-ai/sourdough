@@ -34,5 +34,7 @@
       "action_patterns": ["connector.{name}.*"]
     }
   ],
-  "default_views_hint": []
+  "default_views_hint": [],
+  "event_topics": ["mcp.notifications.message", "mcp.notifications.resources.updated"],
+  "agent_guide": "Streamable HTTP Remote MCP connector. Tools require Board SHA-256 schema pin approval before use; inspect pinned actions via connector.list(detail=true) and sd describe."
 }

@@ -287,12 +287,19 @@ async def test_p0_2_ceo_hires_specialist_with_connector_boundary_without_wildcar
             resource="connector:nt",
             context={"env": "sandbox"},
         ).allowed
-        # CEO still cannot execute connector.nt.get_diagnostics (no grant).
-        assert not rt.policies.authorize(
+        # Wave 2 (REQ-CW2-02): CEO holds sandbox/test connector authority for autonomous
+        # delegation, while live connectors remain strictly Board-gated (denied by default).
+        assert rt.policies.authorize(
             actor_id="agent:ceo",
             action="connector.nt.get_diagnostics",
             resource="connector:nt",
             context={"env": "sandbox"},
+        ).allowed
+        assert not rt.policies.authorize(
+            actor_id="agent:ceo",
+            action="connector.nt.get_diagnostics",
+            resource="connector:nt",
+            context={"env": "live"},
         ).allowed
     finally:
         rt.state.close()
@@ -330,6 +337,17 @@ class _FakeRemoteRepoStore:
         if path not in self._files:
             raise NotFoundError(path)
         return self._files[path]
+
+    def get_blob_sha(self, path: str, *, ref: str = "main") -> str | None:
+        return "blob-sha" if path in self._files else None
+
+    def write_file(self, request: Any) -> Any:
+        from sourdough.foundation.contracts.repos import RepoWriteResult
+
+        self._files[request.path] = request.content
+        return RepoWriteResult(
+            request.path, request.branch or "main", "sha-w", "blob-w", len(request.content)
+        )
 
     def log(self, *, ref: str = "main", path: str = "", limit: int = 20) -> Sequence[RepoCommit]:
         return ()

@@ -18,6 +18,7 @@ from sourdough.company.collab.work_events import (
     resolve_active_agent_target,
 )
 from sourdough.company.events.causal import next_causal_fields
+from sourdough.company.executive import DEFAULT_EXECUTIVE_AGENT_ID
 from sourdough.foundation.contracts.events import EventEnvelope
 from sourdough.foundation.contracts.state import UnitOfWork
 from sourdough.foundation.contracts.state_models import (
@@ -88,14 +89,20 @@ class OutcomeRecordResult:
 
 
 def schedule_outcome_review_timer(
-    uow: UnitOfWork, *, work: WorkItemRecord, actor_id: str, now_ns: int, ids: IdGenerator
+    uow: UnitOfWork,
+    *,
+    work: WorkItemRecord,
+    actor_id: str,
+    now_ns: int,
+    ids: IdGenerator,
+    executive_agent_id: str = DEFAULT_EXECUTIVE_AGENT_ID,
 ) -> None:
     """Register idempotent one-shot work.outcome_due timer when work completes with review time."""
     if work.outcome_review_at_ns is None:
         return
     owner: str | None = None
     parent = uow.collab.get_work_item(work.parent_id) if work.parent_id else None
-    for cand in (work.assignee_id, parent.assignee_id if parent else None, "ceo"):
+    for cand in (work.assignee_id, parent.assignee_id if parent else None, executive_agent_id):
         resolved = resolve_active_agent_target(uow, cand)
         if resolved is not None:
             owner = resolved
@@ -240,7 +247,12 @@ def _spawn_follow_up_works(
 
 
 def execute_record_outcome(
-    uow: UnitOfWork, req: RecordOutcomeInput, *, now_ns: int, ids: IdGenerator
+    uow: UnitOfWork,
+    req: RecordOutcomeInput,
+    *,
+    now_ns: int,
+    ids: IdGenerator,
+    executive_agent_id: str = DEFAULT_EXECUTIVE_AGENT_ID,
 ) -> OutcomeRecordResult:
     """Record post-completion business outcome, cancel review timer & spawn follow-up works."""
     work, summary = _validate_outcome_request(uow, req)
@@ -300,7 +312,7 @@ def execute_record_outcome(
     # Anti-storm wake rule (ADR-43): met/exceeded skips wake unless explicitly mentioned.
     wake_cands = list(mentions)
     if req.verdict in {"missed", "mixed"}:
-        wake_cands.append(work.assignee_id or "ceo")
+        wake_cands.append(work.assignee_id or executive_agent_id)
     targets = resolve_active_agents(uow, wake_cands, exclude_actor=req.actor_id)
     depth, corr, caus = causal
     events.append(

@@ -34,6 +34,7 @@ from sourdough.foundation.contracts.admin import (
     RepoDiffDto,
     RepoFileContentDto,
     RepoFilesDto,
+    RepoFileWriteDto,
     RepoLogDto,
     RepoRollbackDto,
     SecretDeleteDto,
@@ -313,6 +314,16 @@ class AdminAuditHandler(Protocol):
     async def list_repo_files(self, *, ref: str = "main", prefix: str = "") -> RepoFilesDto: ...
 
     async def read_repo_file(self, path: str, *, ref: str = "main") -> RepoFileContentDto: ...
+
+    async def write_repo_file(
+        self,
+        path: str,
+        content: str,
+        *,
+        expected_blob_sha: str | None = None,
+        message: str = "",
+        actor_id: str = "board:owner",
+    ) -> RepoFileWriteDto: ...
 
     async def list_repo_log(
         self, *, ref: str = "main", path: str = "", limit: int = 20

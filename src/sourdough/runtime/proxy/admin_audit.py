@@ -48,6 +48,32 @@ async def handle_repo_file(request: Request, deps: AdminIngressDeps) -> JSONResp
         return problem_response(exc, request)
 
 
+async def handle_repo_file_write(request: Request, deps: AdminIngressDeps) -> JSONResponse:
+    if deps.admin_audit is None:
+        return problem_response(NotFoundError("Repo write endpoint not enabled."), request)
+    try:
+        body = await read_json_object(request, label="Repo file write body")
+        path = body.get("path")
+        content = body.get("content")
+        if not isinstance(path, str) or not path.strip():
+            raise ValidationFailedError("Repo write requires non-empty string 'path'.")
+        if not isinstance(content, str):
+            raise ValidationFailedError("Repo write requires string 'content'.")
+        exp_sha = body.get("expected_blob_sha")
+        if exp_sha is not None and not isinstance(exp_sha, str):
+            raise ValidationFailedError("Field 'expected_blob_sha' must be a string or null.")
+        msg = body.get("message", "")
+        if not isinstance(msg, str):
+            raise ValidationFailedError("Field 'message' must be a string.")
+        actor = extract_admin_actor(request, deps)
+        res = await deps.admin_audit.write_repo_file(
+            path, content, expected_blob_sha=exp_sha, message=msg, actor_id=actor
+        )
+        return dataclass_to_json_response(res)
+    except SourdoughError as exc:
+        return problem_response(exc, request)
+
+
 async def handle_repo_log(request: Request, deps: AdminIngressDeps) -> JSONResponse:
     if deps.admin_audit is None:
         return problem_response(NotFoundError("Repo audit endpoint not enabled."), request)

@@ -8,9 +8,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from sourdough.foundation.contracts.connector import (
+    MAX_AGENT_GUIDE_BYTES,
     AuthContext,
     ConnectorActionSpec,
     HttpClient,
@@ -53,6 +54,15 @@ class McpConnectorConfig(BaseModel):
     oauth_token_url: str | None = None
     oauth_client_id: str | None = None
     oauth_scopes: list[str] = Field(default_factory=list)
+    event_topics: list[str] = Field(default_factory=list)
+    agent_guide: str = Field(default="", max_length=MAX_AGENT_GUIDE_BYTES)
+
+    @field_validator("agent_guide")
+    @classmethod
+    def _check_guide_bytes(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > MAX_AGENT_GUIDE_BYTES:
+            raise ValueError(f"agent_guide must be <= {MAX_AGENT_GUIDE_BYTES} UTF-8 bytes.")
+        return value
 
 
 class McpSessionExpiredError(ValidationFailedError):
@@ -98,7 +108,6 @@ def header_ci(headers: Mapping[str, str], name: str) -> str:
 
 
 def _strip_single_sse_space(raw: str) -> str:
-    """Strip at most one leading ASCII space after an SSE field colon per WHATWG spec."""
     return raw[1:] if raw.startswith(" ") else raw
 
 

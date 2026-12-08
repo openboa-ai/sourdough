@@ -34,6 +34,7 @@ from sourdough.company.dispatch_inputs import (
     resolve_shift_max_turns,
 )
 from sourdough.company.events.causal import extract_batch_causal_context
+from sourdough.company.executive import resolve_executive_id
 from sourdough.company.scheduler.inbox import InboxCoordinator, ShiftSettlementRequest
 from sourdough.company.wake_context import build_cold_start_hydration_md, build_wake_context_md
 from sourdough.foundation.config import RuntimeConfig
@@ -271,6 +272,7 @@ class CompanyDispatcher:
                 claimed.decision,
                 is_cons=claimed.is_cons,
                 authorized_actions=authorized_actions,
+                executive_agent_id=resolve_executive_id(cfg),
             ),
         )
         cold_hydration = (
@@ -482,7 +484,11 @@ class CompanyDispatcher:
         if flagged_spec is not None:
             await self._publish_lifecycle(flagged_spec)
         conflict_spec = build_sync_conflict_spec(
-            agent_id=agent_id, shift_id=shift_id, finished_ns=finished_ns, result=result
+            agent_id=agent_id,
+            shift_id=shift_id,
+            finished_ns=finished_ns,
+            result=result,
+            executive_agent_id=resolve_executive_id(self._config_provider()),
         )
         if conflict_spec is not None:
             await self._publish_lifecycle(conflict_spec)

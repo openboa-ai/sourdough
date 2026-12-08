@@ -15,6 +15,7 @@ from sourdough.company.collab import (
     WorkBoardService,
 )
 from sourdough.company.connectors import ConnectorService
+from sourdough.company.executive import resolve_active_executive_targets, resolve_executive_id
 from sourdough.foundation.config import ConfigManager
 from sourdough.foundation.contracts.admin import (
     ConnectorPatchDto,
@@ -78,7 +79,13 @@ class BoardRecoveryOps:
         )
 
     async def _emit(
-        self, *, topic: str, actor_id: str, resource_ref: str, payload: Mapping[str, Any]
+        self,
+        *,
+        topic: str,
+        actor_id: str,
+        resource_ref: str,
+        payload: Mapping[str, Any],
+        target_ids: tuple[str, ...] = (),
     ) -> None:
         if self._deps.transport is None:
             return
@@ -91,6 +98,7 @@ class BoardRecoveryOps:
                     source="admin",
                     actor_id=actor_id,
                     resource_ref=resource_ref,
+                    target_ids=target_ids,
                     dedupe_key=f"{topic}:{ev_id}",
                     occurred_at_ns=self._clock.now_ns(),
                     payload=dict(payload),
@@ -136,7 +144,7 @@ class BoardRecoveryOps:
                     )
                 )
             except PreconditionFailedError as exc:
-                owner = item.assignee_id or "ceo"
+                owner = item.assignee_id or resolve_executive_id(self._deps.config_mgr.get().config)
                 raise PreconditionFailedError(
                     f"Merge conflict merging '{branch}' for work '{work_id}'.",
                     hint=f"Send back to {owner} to rebase '{branch}' onto main.",
@@ -327,7 +335,32 @@ class BoardRecoveryOps:
     async def patch_connector(
         self, name: str, payload: Mapping[str, Any], *, actor_id: str = "board:owner"
     ) -> ConnectorPatchDto:
+        prev = self._deps.connectors.get_connector(name)
         rec = self._deps.connectors.patch_connector(name, payload, actor_id=actor_id)
+        cfg = self._deps.config_mgr.get().config
+        targets = resolve_active_executive_targets(self._deps.state, cfg)
+        ev_payload = {
+            "name": rec.name,
+            "adapter_type": rec.adapter_type,
+            "environment": rec.environment,
+            "status": rec.status,
+            "patched_fields": sorted(str(k) for k in payload),
+        }
+        await self._emit(
+            topic="connector.updated",
+            actor_id=actor_id,
+            resource_ref=f"connector:{rec.name}",
+            target_ids=targets,
+            payload=ev_payload,
+        )
+        if prev.status != "active" and rec.status == "active":
+            await self._emit(
+                topic="connector.ready",
+                actor_id=actor_id,
+                resource_ref=f"connector:{rec.name}",
+                target_ids=targets,
+                payload=ev_payload,
+            )
         return ConnectorPatchDto(
             connector_id=rec.connector_id,
             name=rec.name,

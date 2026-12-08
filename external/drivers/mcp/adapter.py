@@ -29,6 +29,7 @@ from sourdough.foundation.contracts.connector import (
     AuthContext,
     ConnectorActionSpec,
     ConnectorCapabilities,
+    ConnectorCapabilityGuide,
     ConnectorViewSpec,
     HealthStatus,
     HttpClient,
@@ -69,6 +70,11 @@ class McpConnectorAdapter:
 
     def config_schema(self) -> type[BaseModel]:
         return McpConnectorConfig
+
+    def describe_capabilities(self, config: BaseModel | None = None) -> ConnectorCapabilityGuide:
+        if isinstance(config, McpConnectorConfig):
+            return ConnectorCapabilityGuide(tuple(config.event_topics), config.agent_guide)
+        return ConnectorCapabilityGuide()
 
     def oauth_config(self, config: BaseModel | None = None) -> OAuthConfig | None:
         if not isinstance(config, McpConnectorConfig):

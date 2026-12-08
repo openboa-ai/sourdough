@@ -169,6 +169,16 @@ class RepoFileContentDto:
     content: str
     size_bytes: int
     truncated: bool
+    blob_sha: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class RepoFileWriteDto:
+    path: str
+    ref: str
+    commit_sha: str
+    blob_sha: str
+    size_bytes: int
 
 
 @dataclass(frozen=True, slots=True)

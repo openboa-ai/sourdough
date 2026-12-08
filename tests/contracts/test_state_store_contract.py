@@ -21,6 +21,7 @@ from sourdough.foundation.contracts.state_models import (
     PolicyRecord,
     PolicyStatementRecord,
     ShiftRecord,
+    TimerRecord,
     UsageRecord,
     WorkEntryRecord,
     WorkItemRecord,
@@ -418,6 +419,26 @@ def test_connectors_outbox_request_hash_and_ledger_conservation(state_store: Sql
         )
         assert uow.ledger.record_usage(usage) is True
         assert uow.ledger.record_usage(usage) is False
+
+        # SchedulerStore.get_timer O(1) lookup contract (REQ-CW2-02).
+        tmr = TimerRecord(
+            timer_id="tmr-lookup-1",
+            agent_id="finance",
+            kind="once",
+            label="check",
+            due_at_ns=500,
+            timezone="UTC",
+            payload_json="{}",
+            status="active",
+            fire_count=0,
+            created_by="board:owner",
+            created_at_ns=10,
+            updated_at_ns=10,
+        )
+        uow.scheduler.upsert_timer(tmr)
+        fetched_tmr = uow.scheduler.get_timer("tmr-lookup-1")
+        assert fetched_tmr is not None and fetched_tmr.agent_id == "finance"
+        assert uow.scheduler.get_timer("tmr-missing") is None
         uow.commit()
 
     # Read-only connection blocks writes.

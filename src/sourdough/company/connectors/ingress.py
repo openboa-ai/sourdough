@@ -11,7 +11,12 @@ from pydantic import BaseModel
 from sourdough.company.connectors.auth import SecretStoreAuthContext
 from sourdough.company.connectors.catalog import resolve_effective_read_only
 from sourdough.company.connectors.http_client import ConnectorCallPolicyConfig
-from sourdough.company.connectors.outbox import frame_untrusted_result
+from sourdough.company.connectors.outbox import (
+    OutboxCallTarget,
+    OutboxDispatchDeps,
+    frame_untrusted_result,
+    invoke_via_outbox,
+)
 from sourdough.company.connectors.view_cache import BoundedViewCache
 from sourdough.foundation.contracts.connector import (
     ActionInvokeRequest,
@@ -121,6 +126,42 @@ async def invoke_read_only_action(
     if isinstance(outcome, InvokeUnknown):
         raise OutcomeUnknownError(outcome.message or "External read outcome unknown.")
     raise PreconditionFailedError(f"{outcome.error_code}: {outcome.message}")
+
+
+async def dispatch_connector_action(
+    target: ConnectorHttpTarget,
+    *,
+    act_name: str,
+    read_only: bool,
+    request: ActionCallRequest,
+    outbox_deps: OutboxDispatchDeps,
+    in_flight_ids: set[str],
+) -> Mapping[str, Any]:
+    """Dispatch a resolved connector.<name>.<action> via read-only path or transactional outbox."""
+    if request.dry_run:
+        return {
+            "dry_run": True,
+            "connector": target.rec.name,
+            "action": act_name,
+            "environment": target.rec.environment,
+        }
+    if read_only:
+        return await invoke_read_only_action(
+            target,
+            act_name=act_name,
+            request=request,
+            on_schema_drift=outbox_deps.on_schema_drift,
+        )
+    outbox_target = OutboxCallTarget(
+        target.rec,
+        target.adapter,
+        target.cfg,
+        target.http,
+        target.auth,
+        act_name,
+        in_flight_ids,
+    )
+    return await invoke_via_outbox(deps=outbox_deps, target=outbox_target, request=request)
 
 
 async def publish_normalized_inbound_event(

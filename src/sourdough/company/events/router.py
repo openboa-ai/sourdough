@@ -8,6 +8,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from sourdough.company.audit import AuditEventInput, AuditService
+from sourdough.company.executive import resolve_executive_from_provider
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.events import ConsumerHandle, EventEnvelope, EventTransport
 from sourdough.foundation.contracts.state import StateStore
@@ -219,13 +220,14 @@ class EventRouter:
         now_ns: int,
     ) -> EventEnvelope:
         corr = env.correlation_id or env.event_id
+        exec_id = resolve_executive_from_provider(self._config_provider)
         return EventEnvelope(
             event_id=self._ids.new_id("ev"),
             topic="board.escalation",
             source="core.router",
             actor_id="system",
             resource_ref=env.resource_ref or env.topic,
-            target_ids=("ceo",) if "ceo" in active_ids else (),
+            target_ids=(exec_id,) if exec_id in active_ids else (),
             dedupe_key=f"loop-escalation:{corr}",
             correlation_id=corr,
             causation_id=env.event_id,

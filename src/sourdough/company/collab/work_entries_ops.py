@@ -14,6 +14,7 @@ from sourdough.company.collab.work_events import (
     resolve_active_agent_target,
 )
 from sourdough.company.events.causal import next_causal_fields
+from sourdough.company.executive import DEFAULT_EXECUTIVE_AGENT_ID
 from sourdough.foundation.contracts.events import EventEnvelope
 from sourdough.foundation.contracts.state import UnitOfWork
 from sourdough.foundation.contracts.state_models import (
@@ -89,6 +90,7 @@ class _EntryEventCtx:
     resumed: bool
     now_ns: int
     ids: IdGenerator
+    executive_agent_id: str = DEFAULT_EXECUTIVE_AGENT_ID
 
 
 def extract_entry_mentions(body: str, explicit: Sequence[str] = ()) -> tuple[str, ...]:
@@ -332,7 +334,9 @@ def _build_entry_events(
         ]
     if ctx.resolved_el_id is not None:
         targets = resolve_active_agents(
-            uow, [ctx.work.assignee_id or "ceo", *mentions], exclude_actor=ctx.req.author_id
+            uow,
+            [ctx.work.assignee_id or ctx.executive_agent_id, *mentions],
+            exclude_actor=ctx.req.author_id,
         )
         return targets, [
             EventEnvelope(
@@ -369,7 +373,7 @@ def _build_entry_events(
         if ctx.work.assignee_id:
             wake_list.append(ctx.work.assignee_id)
         elif not wake_list:
-            wake_list.append("ceo")
+            wake_list.append(ctx.executive_agent_id)
     targets = resolve_active_agents(uow, wake_list, exclude_actor=ctx.req.author_id)
     return targets, [
         EventEnvelope(
@@ -388,7 +392,12 @@ def _build_entry_events(
 
 
 def execute_add_entry(
-    uow: UnitOfWork, req: AddWorkEntryInput, *, now_ns: int, ids: IdGenerator
+    uow: UnitOfWork,
+    req: AddWorkEntryInput,
+    *,
+    now_ns: int,
+    ids: IdGenerator,
+    executive_agent_id: str = DEFAULT_EXECUTIVE_AGENT_ID,
 ) -> WorkEntryResult:
     """Persist one typed work_entry, apply elicitation/health side-effects & build events."""
     if req.kind not in _COMMENT_KINDS:
@@ -448,6 +457,8 @@ def execute_add_entry(
     )
     targets, events = _build_entry_events(
         uow,
-        _EntryEventCtx(req, saved, work, meta, resolved_el_id, resumed, now_ns, ids),
+        _EntryEventCtx(
+            req, saved, work, meta, resolved_el_id, resumed, now_ns, ids, executive_agent_id
+        ),
     )
     return WorkEntryResult(saved, False, work, resolved_el_id, targets, tuple(events))

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import pathlib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -12,7 +12,9 @@ from sourdough.company.access import PolicyService
 from sourdough.company.agents import AgentService, HireAgentInput
 from sourdough.company.audit import AuditEventInput, AuditService
 from sourdough.company.collab import CreateWorkInput, WorkBoardService
+from sourdough.company.executive import resolve_executive_from_provider
 from sourdough.company.scheduler import ScheduleTimerInput, TimerScheduler
+from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import (
@@ -46,6 +48,7 @@ class BootstrapDeps:
     work_board: WorkBoardService
     timers: TimerScheduler
     audit: AuditService
+    config_provider: Callable[[], RuntimeConfig] | None = None
     clock: Clock | None = None
     ids: IdGenerator | None = None
 
@@ -269,7 +272,8 @@ async def run_bootstrap(deps: BootstrapDeps, req: BootstrapRequest) -> dict[str,
 
     kickoff_work_id: str | None = None
     if req.start and agent_ids:
-        lead = "ceo" if "ceo" in agent_ids else agent_ids[0]
+        exec_id = resolve_executive_from_provider(deps.config_provider)
+        lead = exec_id if exec_id in agent_ids else agent_ids[0]
         saved_work, _ = await deps.work_board.create_item(
             CreateWorkInput(
                 title="Company Kickoff Initiative",

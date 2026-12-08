@@ -364,6 +364,64 @@ def call_policy_from_record(rec: ConnectorRecord) -> ConnectorCallPolicyConfig:
     return parse_call_policy(raw)
 
 
+def parse_register_connector_payload(
+    payload: Mapping[str, Any], *, supports_pinning: Callable[[str], bool]
+) -> tuple[RegisterConnectorInput, bool]:
+    """Validate Board connector registration JSON into (RegisterConnectorInput, auto_sync)."""
+    name = str(payload.get("name") or "").strip()
+    adapter_type = str(payload.get("adapter_type") or "").strip()
+    if not name or not adapter_type:
+        raise ValidationFailedError("Connector registration requires 'name' and 'adapter_type'.")
+    env_raw = str(payload.get("environment") or "sandbox").strip()
+    if env_raw not in {"sandbox", "test", "live"}:
+        raise ValidationFailedError(f"Invalid connector environment '{env_raw}'.")
+    auth_raw = str(payload.get("auth_kind") or "none").strip()
+    if auth_raw not in {"none", "bearer", "oauth2"}:
+        raise ValidationFailedError(
+            f"Invalid connector auth_kind '{auth_raw}'.",
+            hint="Use 'none', 'bearer', or 'oauth2' (store HMAC keys in a 'bearer' JSON secret).",
+        )
+    in_raw = str(payload.get("inbound_mode") or "none").strip()
+    if in_raw not in {"none", "webhook", "transport", "stream"}:
+        raise ValidationFailedError(
+            f"Invalid connector inbound_mode '{in_raw}'.",
+            hint="Use 'none', 'webhook', 'transport', or 'stream'.",
+        )
+    raw_cfg = payload.get("config")
+    raw_pol = payload.get("call_policy")
+    if raw_cfg is not None and not isinstance(raw_cfg, Mapping):
+        raise ValidationFailedError("Field 'config' must be a JSON object.")
+    if raw_pol is not None and not isinstance(raw_pol, Mapping):
+        raise ValidationFailedError("Field 'call_policy' must be a JSON object.")
+    raw_preset = payload.get("preset_id")
+    if raw_preset is not None and not isinstance(raw_preset, str):
+        raise ValidationFailedError("Field 'preset_id' must be a string or null.")
+    if "auto_sync" in payload:
+        auto_sync = payload["auto_sync"]
+        if not isinstance(auto_sync, bool):
+            raise ValidationFailedError("Field 'auto_sync' must be a boolean.")
+    else:
+        auto_sync = not supports_pinning(adapter_type)
+    env: ConnectorEnv = env_raw  # type: ignore[assignment]
+    auth_kind: ConnectorAuthKind = auth_raw  # type: ignore[assignment]
+    inbound_mode: ConnectorInboundMode = in_raw  # type: ignore[assignment]
+    req = RegisterConnectorInput(
+        name=name,
+        adapter_type=adapter_type,
+        environment=env,
+        config=dict(raw_cfg) if raw_cfg is not None else {},
+        auth_kind=auth_kind,
+        inbound_mode=inbound_mode,
+        secret_ref=str(payload["secret_ref"]) if payload.get("secret_ref") else None,
+        webhook_secret_ref=(
+            str(payload["webhook_secret_ref"]) if payload.get("webhook_secret_ref") else None
+        ),
+        call_policy=dict(raw_pol) if raw_pol is not None else {},
+        preset_id=raw_preset.strip() or None if isinstance(raw_preset, str) else None,
+    )
+    return req, auto_sync
+
+
 __all__ = [
     "ConnectorServiceHooks",
     "ConnectorSyncContext",
@@ -371,6 +429,7 @@ __all__ = [
     "RegisterConnectorInput",
     "SyncResult",
     "call_policy_from_record",
+    "parse_register_connector_payload",
     "persist_patched_connector",
     "persist_registered_connector",
     "record_schema_drift_event",

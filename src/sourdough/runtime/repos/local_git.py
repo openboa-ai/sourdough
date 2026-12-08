@@ -16,6 +16,8 @@ from sourdough.foundation.contracts.repos import (
     RepoBranch,
     RepoCommit,
     RepoFileEntry,
+    RepoWriteRequest,
+    RepoWriteResult,
     UpstreamAuth,
 )
 from sourdough.foundation.errors import (
@@ -24,6 +26,12 @@ from sourdough.foundation.errors import (
     ValidationFailedError,
 )
 from sourdough.runtime.repos.branches import list_git_branches
+from sourdough.runtime.repos.direct_write import (
+    LocalRepoWriteCtx,
+    get_local_blob_sha,
+    rollback_local_repo_path,
+    write_local_repo_file,
+)
 from sourdough.runtime.repos.pre_receive import install_pre_receive_hook
 from sourdough.runtime.repos.protected_paths import (
     PROTECTED_PATHS_CONFIG_FILE,
@@ -67,6 +75,7 @@ class LocalGitRepoStore:
         author_email: str,
         message: str,
         allow_empty: bool = False,
+        branch: str | None = None,
     ) -> str:
         cmd = ["-c", f"user.name={author_name}", "-c", f"user.email={author_email}", "commit"]
         if allow_empty:
@@ -74,11 +83,20 @@ class LocalGitRepoStore:
         cmd.extend(["-m", message])
         self._git(cmd, cwd=wt)
         self._git(
-            ["push", "origin", self.default_branch],
+            ["push", "origin", branch or self.default_branch],
             cwd=wt,
             env_extra={"SOURDOUGH_BYPASS_HOOK": "1"},
         )
         return self._git(["rev-parse", "HEAD"], cwd=wt).stdout.decode("utf-8").strip()
+
+    def _write_ctx(self) -> LocalRepoWriteCtx:
+        return LocalRepoWriteCtx(
+            self.bare_repo_path,
+            self.repo_write_lock,
+            self.default_branch,
+            self._git,
+            self._commit_and_push,
+        )
 
     def is_available(self) -> tuple[bool, str | None]:
         if shutil.which("git") is None:
@@ -138,9 +156,7 @@ class LocalGitRepoStore:
                 )
 
     def list_files(self, *, ref: str = "main", prefix: str = "") -> Sequence[RepoFileEntry]:
-        args = ["ls-tree", "-r", "-l", ref]
-        if prefix:
-            args.append(prefix.strip("/"))
+        args = ["ls-tree", "-r", "-l", ref, *([prefix.strip("/")] if prefix else ())]
         res = self._git(args, check=False)
         if res.returncode != 0:
             return ()
@@ -160,6 +176,12 @@ class LocalGitRepoStore:
             raise NotFoundError(f"File '{clean}' not found at ref '{ref}'.")
         return res.stdout
 
+    def get_blob_sha(self, path: str, *, ref: str = "main") -> str | None:
+        return get_local_blob_sha(path, ref=ref, run_git=self._git)
+
+    def write_file(self, request: RepoWriteRequest) -> RepoWriteResult:
+        return write_local_repo_file(self._write_ctx(), request)
+
     def log(self, *, ref: str = "main", path: str = "", limit: int = 20) -> Sequence[RepoCommit]:
         fmt = "%H%x1f%an%x1f%ae%x1f%at%x1f%s"
         args = ["log", f"-n{max(1, min(limit, 100))}", f"--format={fmt}", ref]
@@ -168,17 +190,14 @@ class LocalGitRepoStore:
         res = self._git(args, check=False)
         if res.returncode != 0:
             return ()
-        commits: list[RepoCommit] = []
-        for line in res.stdout.decode("utf-8").splitlines():
-            p = line.split("\x1f")
-            if len(p) == 5:
-                commits.append(RepoCommit(p[0], p[1], p[2], int(p[3]) * 1_000_000_000, p[4]))
-        return commits
+        return [
+            RepoCommit(p[0], p[1], p[2], int(p[3]) * 1_000_000_000, p[4])
+            for line in res.stdout.decode("utf-8").splitlines()
+            if len(p := line.split("\x1f")) == 5
+        ]
 
     def diff(self, base_ref: str, head_ref: str, *, path: str = "") -> str:
-        args = ["diff", f"{base_ref}..{head_ref}"]
-        if path:
-            args.extend(["--", path.lstrip("/")])
+        args = ["diff", f"{base_ref}..{head_ref}", *(["--", path.lstrip("/")] if path else ())]
         res = self._git(args, check=False)
         if res.returncode != 0:
             raise NotFoundError(f"Could not compute diff for '{base_ref}..{head_ref}'.")
@@ -193,31 +212,14 @@ class LocalGitRepoStore:
         actor_email: str,
         reason: str = "",
     ) -> str:
-        clean = path_prefix.strip("/")
-        if not clean:
-            raise ValidationFailedError("rollback requires a non-empty path_prefix.")
-        with self.repo_write_lock, tempfile.TemporaryDirectory() as tmp:
-            wt = pathlib.Path(tmp) / "rb"
-            self._git(
-                ["clone", "--branch", self.default_branch, str(self.bare_repo_path), str(wt)],
-                cwd=pathlib.Path(tmp),
-            )
-            if (
-                self._git(["checkout", target_sha, "--", clean], cwd=wt, check=False).returncode
-                != 0
-            ):
-                raise NotFoundError(f"Rollback target '{target_sha}' or path '{clean}' not found.")
-            self._git(["add", clean], cwd=wt)
-            msg = f"revert(repo): rollback {clean} to {target_sha[:8]}"
-            if reason:
-                msg = f"{msg} ({reason})"
-            return self._commit_and_push(
-                wt,
-                author_name=actor_name,
-                author_email=actor_email,
-                message=msg,
-                allow_empty=True,
-            )
+        return rollback_local_repo_path(
+            self._write_ctx(),
+            path_prefix=path_prefix,
+            target_sha=target_sha,
+            actor_name=actor_name,
+            actor_email=actor_email,
+            reason=reason,
+        )
 
     def _branch_changed_files(self, branch: str) -> tuple[str, ...]:
         rev = self._git(["rev-parse", "--verify", f"refs/heads/{branch}"], check=False)

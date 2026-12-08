@@ -38,6 +38,7 @@ from sourdough.company import (
     PolicyServiceHooks,
     PublishCoordinator,
     TimerScheduler,
+    WatchdogConfig,
     WorkBoardHooks,
     WorkBoardService,
     build_core_action_catalog,
@@ -291,7 +292,12 @@ def build_control_plane(
         ),
     )
     work_board.set_on_work_closed(company_dispatcher.mark_work_closed)
-    watchdog = HealthWatchdog(state=state, transport=events, repo=repo)
+    watchdog = HealthWatchdog(
+        state=state,
+        transport=events,
+        repo=repo,
+        config=WatchdogConfig(config_provider=_cfg_provider),
+    )
     orchestrator = ControlPlaneOrchestrator(
         OrchestratorDeps(
             state=state,

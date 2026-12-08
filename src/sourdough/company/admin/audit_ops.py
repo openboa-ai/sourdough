@@ -3,19 +3,40 @@
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from sourdough.company.admin.repo_ops import (
+    MAX_REPO_TEXT_BYTES,
+    RepoAdminContext,
+)
+from sourdough.company.admin.repo_ops import (
+    diff_repo as _diff_repo,
+)
+from sourdough.company.admin.repo_ops import (
+    list_repo_files as _list_repo_files,
+)
+from sourdough.company.admin.repo_ops import (
+    list_repo_log as _list_repo_log,
+)
+from sourdough.company.admin.repo_ops import (
+    read_repo_file as _read_repo_file,
+)
+from sourdough.company.admin.repo_ops import (
+    rollback_agent_repo as _rollback_agent_repo,
+)
+from sourdough.company.admin.repo_ops import (
+    write_repo_file as _write_repo_file,
+)
 from sourdough.company.audit import AuditEventInput, AuditService
+from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.admin import (
     AgentSteerDto,
-    RepoCommitEntryDto,
     RepoDiffDto,
     RepoFileContentDto,
-    RepoFileEntryDto,
     RepoFilesDto,
+    RepoFileWriteDto,
     RepoLogDto,
     RepoRollbackDto,
     ShiftListDto,
@@ -28,7 +49,6 @@ from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import InboxItemRecord, ShiftRecord, ShiftStatus
 from sourdough.foundation.contracts.types import (
-    AGENT_ID_RE,
     Clock,
     IdGenerator,
     SystemClock,
@@ -42,28 +62,6 @@ from sourdough.foundation.errors import (
 )
 from sourdough.foundation.inbox_payload import InboxPayloadEnvelope, encode_inbox_payload
 from sourdough.foundation.scrubbing import scrub_value
-
-MAX_REPO_TEXT_BYTES = 256 * 1024
-_AGENT_ID_RE = AGENT_ID_RE
-_SHA_RE = re.compile(r"^[0-9a-fA-F]{4,64}$")
-
-
-def _safe_utf8_slice(raw: bytes, cap: int) -> tuple[str, bool]:
-    if b"\x00" in raw[:8192]:
-        raise ValidationFailedError("Binary file cannot be displayed as UTF-8 text.")
-    truncated = len(raw) > cap
-    chunk = raw[:cap]
-    if truncated:
-        for trim in range(4):
-            end = len(chunk) - trim
-            try:
-                return chunk[:end].decode("utf-8"), True
-            except UnicodeDecodeError:
-                continue
-    try:
-        return chunk.decode("utf-8"), truncated
-    except UnicodeDecodeError as exc:
-        raise ValidationFailedError("File is not valid UTF-8 text.") from exc
 
 
 def _serialize_shift(
@@ -108,6 +106,7 @@ class AdminAuditDeps:
     pause_guard: PauseGuard | None = None
     revoke_shift_token: Callable[[str], bool] | None = None
     interrupt_shift: Callable[[str, str], Awaitable[bool]] | None = None
+    config_provider: Callable[[], RuntimeConfig] | None = None
     clock: Clock | None = None
     ids: IdGenerator | None = None
 
@@ -120,73 +119,48 @@ class CompanyAdminAuditOps:
         self._clock: Clock = deps.clock or SystemClock()
         self._ids: IdGenerator = deps.ids or UuidIdGenerator()
 
-    async def list_repo_files(self, *, ref: str = "main", prefix: str = "") -> RepoFilesDto:
-        entries = self._deps.repo.list_files(ref=ref, prefix=prefix)
-        return RepoFilesDto(
-            ref=ref,
-            prefix=prefix,
-            files=tuple(
-                RepoFileEntryDto(path=e.path, kind=e.kind, size_bytes=e.size_bytes) for e in entries
-            ),
+    def _repo_ctx(self) -> RepoAdminContext:
+        return RepoAdminContext(
+            state=self._deps.state,
+            repo=self._deps.repo,
+            clock=self._clock,
+            ids=self._ids,
+            transport=self._deps.transport,
+            audit=self._deps.audit,
+            config_provider=self._deps.config_provider,
         )
 
+    async def list_repo_files(self, *, ref: str = "main", prefix: str = "") -> RepoFilesDto:
+        return _list_repo_files(self._repo_ctx(), ref=ref, prefix=prefix)
+
     async def read_repo_file(self, path: str, *, ref: str = "main") -> RepoFileContentDto:
-        clean = path.strip().lstrip("/")
-        if not clean or ".." in clean.split("/"):
-            raise ValidationFailedError("Invalid repository file path.")
-        raw = self._deps.repo.read_file(clean, ref=ref)
-        content, truncated = _safe_utf8_slice(raw, MAX_REPO_TEXT_BYTES)
-        return RepoFileContentDto(
-            path=clean,
-            ref=ref,
-            content=content,
-            size_bytes=len(raw),
-            truncated=truncated,
+        return _read_repo_file(self._repo_ctx(), path, ref=ref)
+
+    async def write_repo_file(
+        self,
+        path: str,
+        content: str,
+        *,
+        expected_blob_sha: str | None = None,
+        message: str = "",
+        actor_id: str = "board:owner",
+    ) -> RepoFileWriteDto:
+        return await _write_repo_file(
+            self._repo_ctx(),
+            path,
+            content,
+            expected_blob_sha=expected_blob_sha,
+            message=message,
+            actor_id=actor_id,
         )
 
     async def list_repo_log(
         self, *, ref: str = "main", path: str = "", limit: int = 20
     ) -> RepoLogDto:
-        bounded = max(1, min(limit, 100))
-        commits = self._deps.repo.log(ref=ref, path=path, limit=bounded)
-        with self._deps.state.begin_read() as ro:
-            recent_shifts = ro.scheduler.list_shifts(limit=500)
-        shift_by_sha = {s.repo_after_sha: s for s in recent_shifts if s.repo_after_sha}
-        return RepoLogDto(
-            ref=ref,
-            path=path,
-            commits=tuple(
-                RepoCommitEntryDto(
-                    sha=c.sha,
-                    author_name=c.author_name,
-                    author_email=c.author_email,
-                    timestamp_ns=c.timestamp_ns,
-                    subject=c.subject,
-                    shift_id=shift_by_sha[c.sha].shift_id if c.sha in shift_by_sha else None,
-                    agent_id=shift_by_sha[c.sha].agent_id if c.sha in shift_by_sha else None,
-                )
-                for c in commits
-            ),
-        )
+        return _list_repo_log(self._repo_ctx(), ref=ref, path=path, limit=limit)
 
     async def diff_repo(self, base: str, head: str, *, path: str = "") -> RepoDiffDto:
-        if not base.strip() or not head.strip():
-            raise ValidationFailedError("Repo diff requires non-empty 'base' and 'head' refs.")
-        raw_diff = self._deps.repo.diff(base.strip(), head.strip(), path=path)
-        encoded = raw_diff.encode("utf-8")
-        truncated = len(encoded) > MAX_REPO_TEXT_BYTES
-        diff_text = (
-            encoded[:MAX_REPO_TEXT_BYTES].decode("utf-8", errors="ignore")
-            if truncated
-            else raw_diff
-        )
-        return RepoDiffDto(
-            base=base.strip(),
-            head=head.strip(),
-            path=path,
-            diff=diff_text,
-            truncated=truncated,
-        )
+        return _diff_repo(self._repo_ctx(), base, head, path=path)
 
     async def rollback_agent_repo(
         self,
@@ -196,48 +170,8 @@ class CompanyAdminAuditOps:
         reason: str = "",
         actor_id: str = "board:owner",
     ) -> RepoRollbackDto:
-        if not _AGENT_ID_RE.match(agent_id):
-            raise ValidationFailedError(f"Invalid agent_id '{agent_id}'.")
-        sha = target_sha.strip()
-        if not _SHA_RE.match(sha):
-            raise ValidationFailedError("Rollback requires a valid hex commit SHA 'target_sha'.")
-        with self._deps.state.begin_read() as ro:
-            agent = ro.agents.get(agent_id)
-        if agent is None:
-            raise NotFoundError(f"Agent '{agent_id}' not found.")
-        expected_prefix = f"agents/{agent_id}"
-        if agent.agent_dir.strip("/") != expected_prefix:
-            raise PreconditionFailedError(
-                f"Agent directory '{agent.agent_dir}' does not match scoped '{expected_prefix}'."
-            )
-        commit_sha = self._deps.repo.rollback(
-            path_prefix=expected_prefix,
-            target_sha=sha,
-            actor_name=actor_id,
-            actor_email="board@sourdough.local",
-            reason=reason,
-        )
-        if self._deps.audit is not None:
-            self._deps.audit.record(
-                AuditEventInput(
-                    actor_id=actor_id,
-                    action="repo.rollback",
-                    resource=f"repo:{expected_prefix}",
-                    outcome="allowed",
-                    reason_code="board_rollback",
-                    metadata={
-                        "agent_id": agent_id,
-                        "target_sha": sha,
-                        "commit_sha": commit_sha,
-                        "reason": reason,
-                    },
-                )
-            )
-        return RepoRollbackDto(
-            agent_id=agent_id,
-            path_prefix=expected_prefix,
-            commit_sha=commit_sha,
-            target_sha=sha,
+        return _rollback_agent_repo(
+            self._repo_ctx(), agent_id, target_sha=target_sha, reason=reason, actor_id=actor_id
         )
 
     async def list_shifts(

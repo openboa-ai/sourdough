@@ -86,6 +86,8 @@ def describe_preset_catalog(presets: Sequence[ConnectorPresetManifest]) -> list[
                 for pp in p.permission_presets
             ],
             "default_views_hint": list(p.default_views_hint),
+            "event_topics": list(p.event_topics),
+            "agent_guide": p.agent_guide,
         }
         for p in presets
     ]
@@ -313,8 +315,37 @@ def connector_list_descriptor() -> ActionDescriptor:
     return ActionDescriptor(
         name="connector.list",
         namespace="connector",
-        summary="List registered external connectors and their environment/status.",
-        input_schema={"type": "object"},
+        summary=(
+            "List registered external connectors; pass detail=true for actions, views, "
+            "event_topics, permission_presets, and scrubbed agent_guide."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {"detail": {"type": "boolean", "default": False}},
+            "additionalProperties": False,
+        },
+    )
+
+
+def connector_view_descriptor() -> ActionDescriptor:
+    """Canonical ActionDescriptor for read-only connector.view (REQ-CW2-01)."""
+    return ActionDescriptor(
+        name="connector.view",
+        namespace="connector",
+        summary="Read a cached read-only view declared by a registered external connector.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "connector_name": {"type": "string", "minLength": 1},
+                "view_id": {"type": "string", "minLength": 1},
+                "params": {"type": "object", "default": {}},
+                "refresh": {"type": "boolean", "default": False},
+            },
+            "required": ["connector_name", "view_id"],
+            "additionalProperties": False,
+        },
+        mutating=False,
+        supports_dry_run=False,
     )
 
 
@@ -373,10 +404,19 @@ def resolve_connector_action_spec(
     hydrate_actions: Any,
     action: str,
     adapters: Mapping[str, ConnectorAdapter] | None = None,
+    args: Mapping[str, Any] | None = None,
 ) -> tuple[ActionDescriptor, str, Mapping[str, Any]] | None:
-    """Resolve connector.<name>.<action> into (ActionDescriptor, resource, policy_ctx)."""
+    """Resolve connector.list, connector.view, or connector.<name>.<action>."""
     if action == "connector.list":
         return connector_list_descriptor(), "connector:*", {}
+    if action == "connector.view":
+        raw_name = args.get("connector_name") if isinstance(args, Mapping) else None
+        if isinstance(raw_name, str) and raw_name.strip():
+            cname = raw_name.strip()
+            rec = next((c for c in connectors if c.name == cname), None)
+            ctx: Mapping[str, Any] = {"env": rec.environment} if rec is not None else {}
+            return connector_view_descriptor(), f"connector:{cname}", ctx
+        return connector_view_descriptor(), "connector:*", {}
     if not action.startswith("connector."):
         return None
     parts = action.split(".", 2)
@@ -409,7 +449,7 @@ def build_all_connector_descriptors(
     adapters: Mapping[str, ConnectorAdapter] | None = None,
 ) -> list[ActionDescriptor]:
     """Assemble full ActionDescriptor catalog across all active connectors."""
-    descs: list[ActionDescriptor] = [connector_list_descriptor()]
+    descs: list[ActionDescriptor] = [connector_list_descriptor(), connector_view_descriptor()]
     for rec in connectors:
         if rec.status != "active":
             continue
@@ -432,6 +472,7 @@ __all__ = [
     "build_patched_connector_record",
     "connector_action_descriptor",
     "connector_list_descriptor",
+    "connector_view_descriptor",
     "describe_adapter_catalog",
     "describe_adapter_views",
     "describe_preset_catalog",

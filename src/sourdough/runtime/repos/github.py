@@ -15,6 +15,8 @@ from sourdough.foundation.contracts.repos import (
     RepoBranch,
     RepoCommit,
     RepoFileEntry,
+    RepoWriteRequest,
+    RepoWriteResult,
     UpstreamAuth,
 )
 from sourdough.foundation.contracts.secrets import SecretStore
@@ -102,6 +104,17 @@ class GitHubRepoStore:
 
     def read_file(self, path: str, *, ref: str = "main") -> bytes:
         return self._mirror.read_file(path, ref=ref)
+
+    def get_blob_sha(self, path: str, *, ref: str = "main") -> str | None:
+        return self._mirror.get_blob_sha(path, ref=ref)
+
+    def write_file(self, request: RepoWriteRequest) -> RepoWriteResult:
+        if self._org and self._repo:
+            raise PreconditionFailedError(
+                "Direct Board file writes are not supported on remote GitHub RepoStore.",
+                hint="Edit repository files via a GitHub PR or use LocalGitRepoStore.",
+            )
+        return self._mirror.write_file(request)
 
     def log(self, *, ref: str = "main", path: str = "", limit: int = 20) -> Sequence[RepoCommit]:
         return self._mirror.log(ref=ref, path=path, limit=limit)
