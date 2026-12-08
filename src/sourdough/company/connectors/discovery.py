@@ -129,7 +129,7 @@ def build_connector_action_candidates(
     ]
     if app_views_enabled:
         items.append((view_list_descriptor(), "view:*", {}))
-        items.append((view_render_descriptor(), "view:*", {}))
+        items.append((view_render_descriptor(), None, {}))
     active = [rec for rec in connectors if rec.status == "active"]
     view_desc = connector_view_descriptor()
     if not active:

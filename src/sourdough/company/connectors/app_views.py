@@ -38,6 +38,7 @@ from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import ConnectorRecord
 from sourdough.foundation.contracts.types import Clock, SystemClock
+from sourdough.foundation.coverage import CoverageAccumulator
 from sourdough.foundation.errors import (
     NotFoundError,
     PausedError,
@@ -46,6 +47,9 @@ from sourdough.foundation.errors import (
     ValidationFailedError,
 )
 from sourdough.foundation.scrubbing import scrub_value
+
+_WORK_SUMMARY_QUERY_LIMIT = 5000
+_READINESS_QUEUE_QUERY_LIMIT = 5000
 
 
 @dataclass(frozen=True, slots=True)
@@ -395,22 +399,31 @@ class AppViewRegistry:
             return {**snap, "items": items}
         if metric == "work_summary":
             with self._deps.state.begin_read() as ro:
-                rows = ro.collab.list_work_items(limit=200)
+                rows = list(ro.collab.list_work_items(limit=_WORK_SUMMARY_QUERY_LIMIT))
+            cov = CoverageAccumulator()
+            cov.observe_bounded_query(
+                "work_items", returned=len(rows), limit=_WORK_SUMMARY_QUERY_LIMIT
+            )
             by_status: dict[str, int] = {}
             by_kind: dict[str, int] = {}
             for w in rows:
                 by_status[w.status] = by_status.get(w.status, 0) + 1
                 by_kind[w.kind] = by_kind.get(w.kind, 0) + 1
+            total_label = "Total Work (Sampled)" if cov.status == "partial" else "Total Work"
+            summary_items: list[dict[str, Any]] = [
+                {"label": total_label, "value": len(rows)},
+                {"label": "Open", "value": by_status.get("open", 0)},
+                {"label": "In Progress", "value": by_status.get("in_progress", 0)},
+                {"label": "Done", "value": by_status.get("done", 0)},
+            ]
+            if cov.status != "complete":
+                summary_items.append({"label": "Coverage", "value": cov.status})
             return {
                 "total": len(rows),
                 "by_status": by_status,
                 "by_kind": by_kind,
-                "items": [
-                    {"label": "Total Work", "value": len(rows)},
-                    {"label": "Open", "value": by_status.get("open", 0)},
-                    {"label": "In Progress", "value": by_status.get("in_progress", 0)},
-                    {"label": "Done", "value": by_status.get("done", 0)},
-                ],
+                "coverage": cov.to_dict(),
+                "items": summary_items,
             }
         if metric == "readiness_summary":
             repo_ok, repo_err = self._deps.repo.is_available()
@@ -418,10 +431,27 @@ class AppViewRegistry:
                 active_agents = len(ro.agents.list(status="active"))
                 connectors = ro.connectors.list_connectors()
                 active_conns = sum(1 for c in connectors if c.status == "active")
-                unknown_outbox = len(
-                    ro.connectors.list_outbox(states=("outcome_unknown",), limit=100)
+                unknown_rows = list(
+                    ro.connectors.list_outbox(
+                        states=("outcome_unknown",), limit=_READINESS_QUEUE_QUERY_LIMIT
+                    )
                 )
-                dead_letters = len(ro.scheduler.list_inbox_items(state="dead_letter", limit=100))
+                dead_rows = list(
+                    ro.scheduler.list_inbox_items(
+                        state="dead_letter", limit=_READINESS_QUEUE_QUERY_LIMIT
+                    )
+                )
+            rcov = CoverageAccumulator()
+            rcov.observe_bounded_query(
+                "outcome_unknown_outbox",
+                returned=len(unknown_rows),
+                limit=_READINESS_QUEUE_QUERY_LIMIT,
+            )
+            rcov.observe_bounded_query(
+                "dead_letter_inbox", returned=len(dead_rows), limit=_READINESS_QUEUE_QUERY_LIMIT
+            )
+            unknown_outbox = len(unknown_rows)
+            dead_letters = len(dead_rows)
             paused = bool(self._deps.pause_guard is not None and self._deps.pause_guard.is_paused())
             return {
                 "mode": "baseline",
@@ -432,6 +462,7 @@ class AppViewRegistry:
                 "outcome_unknown_count": unknown_outbox,
                 "dead_letter_count": dead_letters,
                 "company_paused": paused,
+                "coverage": rcov.to_dict(),
                 "items": [
                     {"label": "Repo Available", "value": repo_ok},
                     {"label": "Active Agents", "value": active_agents},

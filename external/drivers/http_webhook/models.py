@@ -277,6 +277,8 @@ def project_view_payload(parsed: Any, spec: HttpViewConfig, *, view_id: str) -> 
         raise ValidationFailedError(f"View '{view_id}' response must be a JSON object or array.")
 
     if not spec.root_path and not spec.fields:
+        if spec.layout == "table" and isinstance(parsed, list):
+            return _project_rows(parsed, spec)
         return wrapped
 
     extracted: Any = (

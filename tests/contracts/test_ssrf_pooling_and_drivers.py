@@ -873,5 +873,23 @@ async def test_pooled_http_client_disables_implicit_cookie_persistence_and_view_
         assert seen_paths[-1] == "/repos/ch-org/view-repo/pulls"
         await view_drv.fetch_view(cfg, "prs", {"repo": "caller-repo"}, http=client, auth=None)
         assert seen_paths[-1] == "/repos/ch-org/caller-repo/pulls"
+
+        # Array-backed table view with unset root_path and fields normalizes to columns+rows.
+        raw_table_cfg = view_drv.config_schema().model_validate(
+            {
+                "base_url": "https://api.example.com",
+                "views": {
+                    "raw_table": {
+                        "title": "Raw Table",
+                        "layout": "table",
+                        "url": "{base_url}/public",
+                    }
+                },
+            }
+        )
+        raw_table = await view_drv.fetch_view(
+            raw_table_cfg, "raw_table", {}, http=client, auth=None
+        )
+        assert raw_table == {"columns": [{"key": "id", "label": "id"}], "rows": [{"id": 1}]}
     finally:
         await client.aclose()

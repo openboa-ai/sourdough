@@ -895,8 +895,21 @@ async def test_plane1_app_view_registry_default_branch_iam_metrics_and_admin_end
 @pytest.mark.asyncio
 async def test_core_metric_scorecard_and_nested_budget_snapshot_projection(
     tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """scorecard reads shifts_total/works_completed & budget_status projects nested company caps."""
+    """scorecard/budget/work_summary metrics & resource-scoped view.render discovery work."""
+    from sourdough.company.connectors import app_views as app_views_mod
+    from sourdough.company.connectors.app_views import AppViewRegistry, AppViewRegistryDeps
+    from sourdough.company.connectors.discovery import build_connector_action_candidates
+    from sourdough.company.governance import (
+        ActionCandidate,
+        BindPolicyInput,
+        PolicyService,
+        PolicyServiceHooks,
+    )
+    from sourdough.foundation.config import RuntimeConfig
+    from sourdough.foundation.errors import NotFoundError
+
     clk = _FakeClock()
     state = SqlStateStore.from_data_dir(tmp_path / "state")
     repo = LocalGitRepoStore(tmp_path / "repo.git", default_branch="main")
@@ -919,6 +932,12 @@ async def test_core_metric_scorecard_and_nested_budget_snapshot_projection(
                             "title": "Budgets",
                             "layout": "metrics",
                             "source": {"kind": "core_metric", "metric": "budget_status"},
+                        },
+                        {
+                            "id": "wk",
+                            "title": "Work",
+                            "layout": "metrics",
+                            "source": {"kind": "core_metric", "metric": "work_summary"},
                         },
                     ],
                 }
@@ -963,10 +982,6 @@ async def test_core_metric_scorecard_and_nested_budget_snapshot_projection(
         )
         uow.commit()
 
-    from sourdough.company.connectors.app_views import AppViewRegistry, AppViewRegistryDeps
-    from sourdough.foundation.config import RuntimeConfig
-    from sourdough.foundation.errors import NotFoundError
-
     def _missing_conn(name: str) -> Any:
         raise NotFoundError(name)
 
@@ -999,13 +1014,59 @@ async def test_core_metric_scorecard_and_nested_budget_snapshot_projection(
         rendered = await registry.render_view("company-metrics", actor_id="board:owner")
         by_id = {b.id: b.data for b in rendered.blocks}
         sc_items = {it["label"]: it["value"] for it in by_id["sc"]["items"]}  # type: ignore[index]
-        assert sc_items["Total Shifts"] == 1
-        assert sc_items["Work Completed"] == 1
+        assert sc_items["Total Shifts"] == 1 and sc_items["Work Completed"] == 1
         bg_items = {it["label"]: it["value"] for it in by_id["bg"]["items"]}  # type: ignore[index]
         assert bg_items["USD Used (Minor)"] == 12_500_000
         assert bg_items["USD Limit (Minor)"] == 50_000_000
-        assert bg_items["Tokens Used"] == 42_000
-        assert bg_items["Tokens Limit"] == 200_000
+        assert bg_items["Tokens Used"] == 42_000 and bg_items["Tokens Limit"] == 200_000
         assert bg_items["Active Agents"] == 1
+        assert by_id["wk"]["coverage"]["status"] == "complete"  # type: ignore[index]
+
+        # Hitting _WORK_SUMMARY_QUERY_LIMIT marks coverage partial and labels Total Work sampled.
+        monkeypatch.setattr(app_views_mod, "_WORK_SUMMARY_QUERY_LIMIT", 1)
+        sampled = await registry.render_view("company-metrics", actor_id="board:owner")
+        wk_data = {b.id: b.data for b in sampled.blocks}["wk"]
+        assert wk_data is not None and wk_data["coverage"]["status"] == "partial"
+        wk_items = {it["label"]: it["value"] for it in wk_data["items"]}
+        assert wk_items["Total Work (Sampled)"] == 1 and wk_items["Coverage"] == "partial"
+
+        # Narrow resource_pattern='view:ops' grant still discovers view.render during partial eval.
+        policies = PolicyService(
+            state=state, config_provider=RuntimeConfig, hooks=PolicyServiceHooks(clock=clk)
+        )
+        pol = policies.upsert_policy(
+            name="view-ops-only",
+            description="Only view:ops",
+            statements=[
+                PolicyStatementRecord(
+                    statement_id="s-ops",
+                    policy_id="p-ops",
+                    effect="allow",
+                    action_pattern="view.render",
+                    resource_pattern="view:ops",
+                    condition_json="{}",
+                )
+            ],
+            actor_id="board:owner",
+        )
+        policies.bind_policy(
+            BindPolicyInput(
+                subject_id="agent:worker",
+                policy_id=pol.policy_id,
+                binding_kind="grant",
+                resource_scope="view:ops",
+                actor_id="board:owner",
+            )
+        )
+        cands = build_connector_action_candidates(
+            (), hydrate_actions=lambda _r: (), app_views_enabled=True
+        )
+        vr_desc, vr_res, vr_ctx = next(c for c in cands if c[0].name == "view.render")
+        assert vr_res is None
+        allowed = policies.filter_authorized_candidates(
+            "agent:worker",
+            [ActionCandidate(action=vr_desc.name, resource=vr_res, context=vr_ctx)],
+        )
+        assert [c.action for c in allowed] == ["view.render"]
     finally:
         state.close()
