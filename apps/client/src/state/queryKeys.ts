@@ -96,7 +96,10 @@ export function sliceQueryKey(slice: SnapshotSliceId) {
 }
 
 export function scorecardQueryKey(agentId?: string, windowDays = 7) {
-  return [...SCORECARD_QUERY_ROOT, agentId ?? "company", windowDays] as const;
+  if (agentId) {
+    return [...SCORECARD_QUERY_ROOT, "agent", agentId, windowDays] as const;
+  }
+  return [...SCORECARD_QUERY_ROOT, "company", windowDays] as const;
 }
 
 export function createSourdoughQueryClient(): QueryClient {

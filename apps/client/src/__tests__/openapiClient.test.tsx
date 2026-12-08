@@ -5,6 +5,8 @@ import type { OpenAPI3 } from "openapi-typescript";
 import openapiRaw from "../api/openapi.json?raw";
 import schemaRaw from "../api/schema.d.ts?raw";
 import { AdminApiError, isAbortError, SourdoughAdminClient } from "../api/client";
+import { deriveVerificationBadge } from "../pages/work/WorkDetailPage";
+import { scorecardQueryKey } from "../state/queryKeys";
 
 function makeJsonResponse(
   body: unknown,
@@ -287,5 +289,30 @@ describe("OpenAPI generated schema & openapi-fetch typed client", () => {
     expect(rawRes.data?.ok).toBe(true);
     expect(rawHeaders.authorization).toBe("Bearer raw-secret");
     expect(rawHeaders["x-sourdough-actor"]).toBe("board:raw");
+  });
+
+  it("isolates company vs agent scorecard query keys and derives truthful verification badges", () => {
+    // An employee literally named "company" must never collide with the company-wide cache key.
+    expect(scorecardQueryKey("company", 7)).not.toEqual(scorecardQueryKey(undefined, 7));
+    expect(scorecardQueryKey("company", 7)).toEqual(["sourdough", "scorecard", "agent", "company", 7]);
+    expect(scorecardQueryKey(undefined, 7)).toEqual(["sourdough", "scorecard", "company", 7]);
+
+    // Verification status reflects authoritative Plane 1 outcome rather than entry.kind alone.
+    expect(deriveVerificationBadge({ author_id: "system", meta: { passed: true } })).toEqual({
+      tone: "success",
+      label: "Plane 1 verified",
+    });
+    expect(deriveVerificationBadge({ author_id: "system", meta: { passed: false } })).toEqual({
+      tone: "danger",
+      label: "Verification failed",
+    });
+    expect(deriveVerificationBadge({ author_id: "agent:dev", meta: { passed: true } })).toEqual({
+      tone: "neutral",
+      label: "Employee reported",
+    });
+    expect(deriveVerificationBadge({ author_id: "agent:dev", meta: { passed: false } })).toEqual({
+      tone: "danger",
+      label: "Reported failed",
+    });
   });
 });

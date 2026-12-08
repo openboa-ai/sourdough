@@ -40,6 +40,27 @@ const VERDICT_OPTIONS = [
   { id: "missed", label: "Missed target" },
 ];
 
+export function deriveVerificationBadge(entry: {
+  author_id: string;
+  meta?: Record<string, unknown> | null;
+}): { tone: "success" | "danger" | "neutral"; label: string } {
+  const isSystem = entry.author_id === "system";
+  const passed = entry.meta?.passed;
+  if (isSystem) {
+    if (passed === true) {
+      return { tone: "success", label: "Plane 1 verified" };
+    }
+    if (passed === false) {
+      return { tone: "danger", label: "Verification failed" };
+    }
+    return { tone: "neutral", label: "Plane 1 receipt" };
+  }
+  if (passed === false) {
+    return { tone: "danger", label: "Reported failed" };
+  }
+  return { tone: "neutral", label: "Employee reported" };
+}
+
 export function WorkDetailPage({ workId }: { workId: string }) {
   const {
     client,
@@ -356,19 +377,24 @@ export function WorkDetailPage({ workId }: { workId: string }) {
               </span>
             </div>
             <div className="sd-signal-list">
-              {verificationEntries.map((entry) => (
-                <div key={entry.entry_id} className="sd-policy-rule-row sd-signal-row">
-                  <div className="sd-signal-row-copy">
-                    <div className="sd-section-actions">
-                      <Status tone="success" label="Verified" />
-                      <span className="sd-muted-small">
-                        {humanActorName(entry.author_id, data.agents)}
-                      </span>
+              {verificationEntries.map((entry) => {
+                const badge = deriveVerificationBadge(entry);
+                return (
+                  <div key={entry.entry_id} className="sd-policy-rule-row sd-signal-row">
+                    <div className="sd-signal-row-copy">
+                      <div className="sd-section-actions">
+                        <Status tone={badge.tone} label={badge.label} />
+                        <span className="sd-muted-small">
+                          {entry.author_id === "system"
+                            ? "Control Plane"
+                            : humanActorName(entry.author_id, data.agents)}
+                        </span>
+                      </div>
+                      <span className="sd-label">{entry.body}</span>
                     </div>
-                    <span className="sd-label">{entry.body}</span>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </section>
         )}
