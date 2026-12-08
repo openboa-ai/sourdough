@@ -452,6 +452,19 @@ def collect_work_transition_events(
             causal=causal,
             ids=ids,
         )
+        rollup = build_parent_rollup_event(
+            uow,
+            ParentRollupInput(saved, ctx.actor_id, ctx.now_ns, causal, ctx.executive_agent_id),
+            ids=ids,
+        )
+        rollup_targets = frozenset(rollup.target_ids) if rollup is not None else frozenset()
+        completed_targets = tuple(
+            target
+            for target in resolve_completed_target(
+                uow, created_by=saved.created_by, actor_id=ctx.actor_id
+            )
+            if target not in rollup_targets
+        )
         events.append(
             EventEnvelope(
                 event_id=ids.new_id("ev"),
@@ -459,9 +472,7 @@ def collect_work_transition_events(
                 source="core.collab",
                 actor_id=ctx.actor_id,
                 resource_ref=f"work:{saved.work_id}",
-                target_ids=resolve_completed_target(
-                    uow, created_by=saved.created_by, actor_id=ctx.actor_id
-                ),
+                target_ids=completed_targets,
                 dedupe_key=f"work-done:{saved.work_id}:v{saved.version}",
                 correlation_id=corr,
                 causation_id=caus,
@@ -476,11 +487,6 @@ def collect_work_transition_events(
             )
         )
         events.extend(unblock_evs)
-        rollup = build_parent_rollup_event(
-            uow,
-            ParentRollupInput(saved, ctx.actor_id, ctx.now_ns, causal, ctx.executive_agent_id),
-            ids=ids,
-        )
         if rollup is not None:
             events.append(rollup)
     elif cur.status != "cancelled" and saved.status == "cancelled":

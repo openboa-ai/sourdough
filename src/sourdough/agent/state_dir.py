@@ -58,9 +58,11 @@ def render_layer1_system_md(shift: ShiftExecutionInput) -> bytes:
         "- `work.list`: `{status?, assignee_id?, parent_id?, kind?, limit?}`\n"
         "- `work.get`: `{work_id}`\n"
         "- `work.create`: `{title, kind?, parent_id?, description?, assignee_id?, reviewer_id?, "
-        "priority?, expected_outcome?, blocked_by?, idempotency_key?}`\n"
+        "priority?, expected_outcome?, blocked_by?, idempotency_key?}` (setting `reviewer_id` "
+        "already wakes the reviewer on `in_review`—NEVER create a separate downstream 'Review' "
+        "work item blocked by the deliverable)\n"
         "- `work.update`: `{work_id, expected_version, status?, assignee_id?, reviewer_id?, "
-        "links?, review_feedback?, add_blocked_by?, remove_blocked_by?}`\n"
+        "links?, review_feedback?, add_blocked_by?, remove_blocked_by?, claim?}`\n"
         '- `work.comment`: `{work_id, body, kind?: "comment|elicitation|status_update|'
         'verification", target_id?, reply_to_entry_id?, await_input?, health?, audience?, '
         "idempotency_key?}`\n"
@@ -68,7 +70,9 @@ def render_layer1_system_md(shift: ShiftExecutionInput) -> bytes:
         "summary, details?, metrics?, follow_ups?}`\n"
         '- `company.publish`: `{mode: "propose|merge", branch, work_id?, complete_work?, '
         'expected_work_version?}` (reviewers approve & merge via `mode="merge", '
-        "complete_work=true`; there is no separate `work.review` action)\n\n"
+        "complete_work=true`; there is no separate `work.review` action)\n"
+        "- `agent.hire`: `{agent_id, role, mission, execution_profile_ref?, grant_policy_ids?, "
+        "boundary_policy_ids?}`\n\n"
         "## Execution-Efficiency Rules\n"
         "1. Do NOT re-fetch works already included in `Wake Context` via `work.get`; read "
         "`expected_version`, children, relations, and recent entries directly from the prompt.\n"
@@ -101,10 +105,10 @@ def build_layer1_playbooks() -> dict[str, bytes]:
             b"- Shared deliverables (`$SOURDOUGH_REPO_ROOT/company/`, `CHARTER.md`, "
             b"root `AGENTS.md`): branch `work/<id>/<slug>`, write under "
             b"`$SOURDOUGH_REPO_ROOT/company/` (never under `agents/<id>/company/`), "
-            b"run `sd verify --work-id <id> --post-thread` if `.sourdough/checks.json` exists, "
-            b"push branch, then `sd call company.publish --json "
-            b'\'{"mode":"propose","branch":"work/...","work_id":"..."}\'` (links branch, '
-            b"sets `in_review`, and wakes `reviewer_id`).\n"
+            b"commit your changes first, run `sd verify --work-id <id> --post-thread` "
+            b"if `.sourdough/checks.json` exists, push branch, then "
+            b'`sd call company.publish --json \'{"mode":"propose","branch":"work/...",'
+            b'"work_id":"..."}\'` (links branch, sets `in_review`, wakes `reviewer_id`).\n'
             b"- Need colleague or Board input mid-task? Post a scoped elicitation on the work: "
             b'`sd call work.comment --json \'{"work_id":"...","kind":"elicitation",'
             b'"target_id":"<agent_id|board:owner>","body":"..."}\'` (pauses to `needs_input` at '
@@ -130,7 +134,9 @@ def build_layer1_playbooks() -> dict[str, bytes]:
             b"- Shallow Work Hierarchy (`work.create`): use `kind='initiative'` for company goals "
             b"and `kind='work'` for execution units (max depth 3; avoid over-splitting sequential "
             b"tasks that one employee can finish cleanly). Set `expected_outcome` upfront, attach "
-            b"`parent_id`, `assignee_id`, and independent `reviewer_id` directly on deliverables.\n"
+            b"`parent_id`, `assignee_id`, and independent `reviewer_id` directly on deliverables "
+            b"(never create a separate 'Review' work item blocked by the deliverable; "
+            b"`reviewer_id` owns review and atomic merge on the same work item).\n"
             b"- Tier 3 files (`CHARTER.md`, root `AGENTS.md`, root `.agents/skills/`) and "
             b"`reviewer_id`-assigned deliverables strictly prohibit author self-merge.\n"
         ),

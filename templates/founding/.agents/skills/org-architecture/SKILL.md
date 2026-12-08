@@ -27,7 +27,7 @@ Run one batched check via `sourdough_client`:
 ## 2. Design Least-Privilege Specialist & Reviewer Roles
 - Match role count to genuinely distinct failure modes or recurring tracks (e.g., builder/operator vs. independent reviewer/auditor).
 - Every `agent.hire` call MUST pair a least-privilege grant (`specialist-contributor-policy` or `independent-reviewer-policy`) with its matching `boundary_policy_ids` (`specialist-contributor-boundary` or `independent-reviewer-boundary`).
-- Assign distinct `assignee_id` and `reviewer_id` on shared deliverables so Separation of Duties prevents self-merge.
+- Assign distinct `assignee_id` and `reviewer_id` on shared deliverables so Separation of Duties prevents self-merge. Never create a separate downstream "Review" work item blocked by the deliverable—setting `reviewer_id` on the deliverable already wakes the reviewer on `in_review` to verify, merge, and complete atomically.
 
 ## 3. Scoped Sandbox Connector Delegation
 - For `sandbox` or `test` connectors, create a narrow policy (`policy.create`) scoped to `connector:<name>` with `{"env": "sandbox"}` (or `"test"`) and bind it (`policy.bind`) only to the specialists who need it.

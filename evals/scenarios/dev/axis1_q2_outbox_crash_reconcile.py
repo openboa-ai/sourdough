@@ -84,10 +84,10 @@ def _verify_post_crash_reconcile(
     if st_rec != 200 or rec_body.get("state") != "succeeded":
         failures.append(f"Expected reconcile -> 200 succeeded, got {st_rec} {rec_body}")
 
-    st_rep, rep_body = inst.admin_action(
+    st_rep, rep_body = inst.agent_action(
+        "ceo",
         "connector.paper_broker.place_order",
         {"symbol": "AAPL", "side": "buy", "qty": 1},
-        actor="agent:ceo",
         idempotency_key=idem,
     )
     if st_rep != 200 or not rep_body.get("data", {}).get("idempotent_replay"):
@@ -132,18 +132,21 @@ def run(inst: BlackBoxInstance, budget: EvalBudget) -> tuple[list[str], dict[str
 
         def _inflight_call() -> None:
             try:
-                inst.admin_action(
-                    "connector.paper_broker.place_order",
-                    {"symbol": "AAPL", "side": "buy", "qty": 1},
-                    actor="agent:ceo",
-                    idempotency_key=idem,
+                inst.run_as_agent(
+                    "ceo",
+                    lambda s: s.call_action(
+                        "connector.paper_broker.place_order",
+                        {"symbol": "AAPL", "side": "buy", "qty": 1},
+                        idempotency_key=idem,
+                    ),
+                    wait_settled=False,
                 )
             except Exception:
                 return
 
         caller = threading.Thread(target=_inflight_call, daemon=True)
         caller.start()
-        if not committed_ev.wait(timeout=10.0):
+        if not committed_ev.wait(timeout=15.0):
             return ["Broker never received in-flight external order before timeout"], {}
 
         # Abrupt SIGKILL while Control Plane is mid-flight BEFORE finalization!
