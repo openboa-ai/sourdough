@@ -9,7 +9,30 @@ import { ConsequenceConfirmDialog } from "../../components/ConsequenceConfirmDia
 import { useCompany } from "../../state/companyStore";
 import { agentDisplayName } from "../../state/format";
 import { RepoReaderPane } from "./RepoReaderPane";
-import { RepoSidebarRail, type TreeNode } from "./RepoSidebarRail";
+import { RepoSidebarRail, type ContractQuickFilter, type TreeNode } from "./RepoSidebarRail";
+
+const COMPANY_CONTRACT_FILTERS: readonly ContractQuickFilter[] = [
+  { id: "all", label: "All", query: "" },
+  { id: "contracts", label: "Contracts", query: "__contracts__" },
+  { id: "charter", label: "CHARTER.md", query: "CHARTER.md" },
+  { id: "agents", label: "AGENTS.md", query: "AGENTS.md" },
+  { id: "checks", label: ".sourdough/checks.json", query: ".sourdough/checks.json" },
+  { id: "protected", label: "protected_paths.json", query: "protected_paths.json" },
+  { id: "widgets", label: "company/widgets/", query: "company/widgets/" },
+];
+
+function isCompanyContractPath(path: string): boolean {
+  return (
+    path === "CHARTER.md" ||
+    path === ".sourdough/checks.json" ||
+    path === "protected_paths.json" ||
+    path.endsWith("/protected_paths.json") ||
+    path.endsWith("/AGENTS.md") ||
+    path === "AGENTS.md" ||
+    path.startsWith("company/widgets/") ||
+    path.startsWith("validations/")
+  );
+}
 
 function buildTree(paths: string[], stripPrefix = ""): TreeNode[] {
   const root: TreeNode[] = [];
@@ -49,12 +72,17 @@ export function RepositoryWorkspace() {
   } = useCompany();
 
   const initialMode: RepoTabMode =
-    activeRoute.kind === "repository" && activeRoute.mode ? activeRoute.mode : "files";
+    activeRoute.kind === "repo" && activeRoute.mode ? activeRoute.mode : "files";
+  const initialFilterRaw = activeRoute.kind === "repo" ? activeRoute.filter ?? "" : "";
+  const initialContractsOnly = initialFilterRaw === "__contracts__";
+  const initialFilter = initialContractsOnly ? "" : initialFilterRaw;
+
   const [tab, setTab] = useState<RepoTabMode>(initialMode);
-  const [filterQuery, setFilterQuery] = useState("");
+  const [filterQuery, setFilterQuery] = useState(initialFilter);
+  const [contractsOnly, setContractsOnly] = useState(initialContractsOnly);
   const [showHidden, setShowHidden] = useState(false);
   const [selectedPath, setSelectedPath] = useState<string | null>(
-    inspectedRepoPath ?? (activeRoute.kind === "repository" ? activeRoute.path ?? null : null),
+    inspectedRepoPath ?? (activeRoute.kind === "repo" ? activeRoute.path ?? null : null),
   );
   const [fileContent, setFileContent] = useState<RepoFileContent | null>(null);
   const [fileLatestCommit, setFileLatestCommit] = useState<RepoCommitItem | null>(null);
@@ -67,6 +95,19 @@ export function RepositoryWorkspace() {
   const [rollbackTarget, setRollbackTarget] = useState<{ agentId: string; sha: string } | null>(
     null,
   );
+
+  useEffect(() => {
+    if (activeRoute.kind === "repo" && activeRoute.filter !== undefined) {
+      if (activeRoute.filter === "__contracts__") {
+        setContractsOnly(true);
+        setFilterQuery("");
+      } else {
+        setContractsOnly(false);
+        setFilterQuery(activeRoute.filter);
+      }
+      setTab("files");
+    }
+  }, [activeRoute]);
 
   const allFiles = useMemo(
     () => data.repoFiles.filter((f) => f.kind === "file"),
@@ -81,10 +122,42 @@ export function RepositoryWorkspace() {
     const q = filterQuery.trim().toLowerCase();
     return allFiles.filter((f) => {
       if (!showHidden && (f.path.endsWith("/.gitkeep") || f.path === ".gitkeep")) return false;
+      if (contractsOnly && !isCompanyContractPath(f.path)) return false;
       if (q && !f.path.toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [allFiles, filterQuery, showHidden]);
+  }, [allFiles, contractsOnly, filterQuery, showHidden]);
+
+  const activeContractFilterId = useMemo(() => {
+    if (contractsOnly) return "contracts";
+    const matched = COMPANY_CONTRACT_FILTERS.find(
+      (f) => f.id !== "contracts" && f.query.toLowerCase() === filterQuery.trim().toLowerCase(),
+    );
+    return matched?.id ?? null;
+  }, [contractsOnly, filterQuery]);
+
+  const handleSelectContractFilter = (filter: ContractQuickFilter) => {
+    if (filter.id === "all") {
+      setContractsOnly(false);
+      setFilterQuery("");
+      return;
+    }
+    if (filter.id === "contracts") {
+      setContractsOnly(true);
+      setFilterQuery("");
+      const firstContract = allFiles.find((f) => isCompanyContractPath(f.path));
+      if (firstContract) setSelectedPath(firstContract.path);
+      return;
+    }
+    setContractsOnly(false);
+    setFilterQuery(filter.query);
+    const exactMatch =
+      allFiles.find((f) => f.path === filter.query) ??
+      allFiles.find((f) => f.path.toLowerCase().includes(filter.query.toLowerCase()));
+    if (exactMatch) {
+      setSelectedPath(exactMatch.path);
+    }
+  };
 
   const companyTree = useMemo(
     () => buildTree(visibleFiles.filter((f) => !f.path.startsWith("agents/")).map((f) => f.path)),
@@ -117,7 +190,7 @@ export function RepositoryWorkspace() {
     if (inspectedRepoPath) {
       setSelectedPath(inspectedRepoPath);
       const requestedMode =
-        activeRoute.kind === "repository" && activeRoute.mode ? activeRoute.mode : "files";
+        activeRoute.kind === "repo" && activeRoute.mode ? activeRoute.mode : "files";
       setTab(requestedMode);
       clearInspectedRepoPath();
       return;
@@ -225,7 +298,13 @@ export function RepositoryWorkspace() {
         showHidden={showHidden}
         onToggleHidden={() => setShowHidden((v) => !v)}
         filterQuery={filterQuery}
-        onFilterQueryChange={setFilterQuery}
+        onFilterQueryChange={(q) => {
+          setContractsOnly(false);
+          setFilterQuery(q);
+        }}
+        contractFilters={COMPANY_CONTRACT_FILTERS}
+        activeContractFilterId={activeContractFilterId}
+        onSelectContractFilter={handleSelectContractFilter}
         companyTree={companyTree}
         employeeTrees={employeeTrees}
         selectedPath={selectedPath}

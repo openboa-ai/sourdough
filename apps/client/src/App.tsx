@@ -13,6 +13,7 @@ import { EmployeeDeskPage } from "./pages/EmployeeDeskPage";
 import { WorkDetailPage } from "./pages/WorkDetailPage";
 import { WorkNewPage } from "./pages/WorkNewPage";
 import { CompanyProvider, useCompany } from "./state/companyStore";
+import { AppsWorkspace } from "./workspaces/AppsWorkspace";
 import { BriefingsWorkspace } from "./workspaces/BriefingsWorkspace";
 import { CompanyWorkspace } from "./workspaces/CompanyWorkspace";
 import { ExternalAppWorkspace } from "./workspaces/ExternalAppWorkspace";
@@ -87,10 +88,10 @@ function RoutedClient() {
 
   switch (activeRoute.kind) {
     case "company":
-      content = <CompanyWorkspace initialMode={activeRoute.mode} />;
+      content = <CompanyWorkspace initialTab={activeRoute.tab} initialMode={activeRoute.mode} />;
       fillHeight = true;
       break;
-    case "briefings":
+    case "decisions":
       content = <BriefingsWorkspace />;
       fillHeight = true;
       topbarAction = (
@@ -99,7 +100,7 @@ function RoutedClient() {
         </Button>
       );
       break;
-    case "work":
+    case "missions":
       content = <WorkWorkspace />;
       fillHeight = true;
       topbarAction = (
@@ -133,6 +134,15 @@ function RoutedClient() {
     case "charter":
       content = <CharterAuthorityFullscreen initialAgentId={activeRoute.agentId} />;
       break;
+    case "apps":
+      content = <AppsWorkspace initialTab={activeRoute.tab} />;
+      fillHeight = true;
+      topbarAction = (
+        <Button size="compact" emphasis="soft" onClick={openConnectApp}>
+          Connect app
+        </Button>
+      );
+      break;
     case "app_view":
     case "company_widget":
       content = <ExternalAppWorkspace />;
@@ -153,7 +163,7 @@ function RoutedClient() {
     case "finance":
       content = <FinanceWorkspace />;
       break;
-    case "repository":
+    case "repo":
       content = <RepositoryWorkspace />;
       fillHeight = true;
       break;

@@ -61,7 +61,9 @@ export function BudgetGuardrailsCard({
         )
       : 0;
   const resetRel = formatFutureRelativeNs(budgetStatus.resets_at_ns);
-  const overrides = budgetStatus.by_agent.filter((r) => r.has_override || r.paused_until_ns);
+  const overrides = (budgetStatus.by_agent ?? []).filter(
+    (r) => r.has_override || r.paused_until_ns,
+  );
 
   const handleSave = async () => {
     if (!client || !connected || !data.configSnapshot) return;

@@ -472,8 +472,12 @@ describe("Sourdough Board Client v3 production workflows", () => {
     });
     expect(screen.getAllByText(/Board/i).length).toBeGreaterThan(0);
 
-    // First-class App view appears directly in sidebar navigation
-    fireEvent.click(screen.getByRole("button", { name: /deploy/i, hidden: true }));
+    // Promoted Apps workspace exposes connected app read-through views cleanly
+    fireEvent.click(screen.getByRole("button", { name: /^Apps/i, hidden: true }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Releases/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Releases/i }));
     await waitFor(() => {
       expect(screen.getByText("Active Releases")).toBeInTheDocument();
     });
@@ -753,13 +757,13 @@ describe("Sourdough Board Client v3 production workflows", () => {
     expect(within(decisionsPane).queryByText("Internal Finance peer check")).not.toBeInTheDocument();
     expect(within(decisionsPane).queryByText("Internal prefixed peer check")).not.toBeInTheDocument();
 
-    // Open System -> Apps & Outbox -> Remove opens ConsequenceConfirmDialog first
-    fireEvent.click(screen.getByRole("button", { name: "System", hidden: true }));
+    // Open promoted Apps -> Connectors -> Remove opens ConsequenceConfirmDialog first
+    fireEvent.click(screen.getByRole("button", { name: /^Apps/i, hidden: true }));
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /Apps & Outbox/i })).toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: /Connectors/i })).toBeInTheDocument();
     });
-    fireEvent.click(screen.getByRole("button", { name: /Apps & Outbox/i }));
+    fireEvent.click(screen.getByRole("tab", { name: /Connectors/i }));
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Remove" })).toBeInTheDocument();
@@ -1046,8 +1050,8 @@ describe("Sourdough Board Client v3 production workflows", () => {
       });
     });
 
-    // 2. Navigate to Work -> full-bleed List shows Triage Accept immediately
-    fireEvent.click(screen.getByRole("button", { name: /^Work/i, hidden: true }));
+    // 2. Navigate to Missions -> full-bleed List shows Triage Accept immediately
+    fireEvent.click(screen.getByRole("button", { name: /^Missions/i, hidden: true }));
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Accept" })).toBeInTheDocument();
     });
@@ -1084,7 +1088,7 @@ describe("Sourdough Board Client v3 production workflows", () => {
     vi.unstubAllGlobals();
   });
 
-  it("verifies 5-surface IA (Work DAG + Desks Floor, zero redundant Flow tab) and enforces CommandDock single-wake safety", async () => {
+  it("verifies 6-workspace Company Factory IA (Missions DAG + Company Floor, zero redundant Flow tab) and enforces CommandDock single-wake safety", async () => {
     const fetchMock = makeSeededFetch({ bootstrapped: true });
     vi.stubGlobal("fetch", fetchMock);
 
@@ -1094,7 +1098,7 @@ describe("Sourdough Board Client v3 production workflows", () => {
       expect(screen.getByLabelText("Living organization")).toBeInTheDocument();
     });
 
-    // Confirm redundant Flow tab is removed in the 5-surface IA
+    // Confirm redundant Flow tab is removed in the 6-workspace Company Factory IA
     expect(screen.queryByRole("button", { name: /^Flow$/i })).not.toBeInTheDocument();
 
     // Carved -Z CommandDock renders bottom directive input and requires confirmation on Interrupt mode
@@ -1109,8 +1113,8 @@ describe("Sourdough Board Client v3 production workflows", () => {
     // Cancel interrupt dialog
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
-    // Navigate to Work workspace -> switch to DAG tab (consolidated from removed Flow tab)
-    fireEvent.click(screen.getByRole("button", { name: /^Work/i, hidden: true }));
+    // Navigate to Missions workspace -> switch to DAG tab
+    fireEvent.click(screen.getByRole("button", { name: /^Missions/i, hidden: true }));
     await waitFor(() => {
       expect(screen.getByRole("tab", { name: /^DAG$/i })).toBeInTheDocument();
     });

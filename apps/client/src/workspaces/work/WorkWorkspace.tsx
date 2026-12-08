@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { EmptyResult, SearchField, Select, Tabs } from "@openboa/yogurt";
 import type { WorkItem, WorkViewMode } from "../../api/types";
 import { ConsequenceConfirmDialog } from "../../components/ConsequenceConfirmDialog";
@@ -36,6 +36,7 @@ export function WorkWorkspace() {
     client,
     data,
     activeRoute,
+    replaceRoute,
     openWorkDetail,
     openDiffReview,
     openEmployeeDesk,
@@ -44,20 +45,17 @@ export function WorkWorkspace() {
     pushToast,
   } = useCompany();
 
-  const routeView: WorkViewMode =
-    activeRoute.kind === "work" && activeRoute.view ? activeRoute.view : "list";
-  const [view, setView] = useState<WorkViewMode>(routeView);
+  const view: WorkViewMode =
+    activeRoute.kind === "missions" && activeRoute.view ? activeRoute.view : "list";
   const [query, setQuery] = useState("");
   const [ownerFilter, setOwnerFilter] = useState("all");
   const [healthFilter, setHealthFilter] = useState("all");
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [pendingApproveItem, setPendingApproveItem] = useState<WorkItem | null>(null);
 
-  useEffect(() => {
-    if (activeRoute.kind === "work" && activeRoute.view) {
-      setView(activeRoute.view);
-    }
-  }, [activeRoute]);
+  const handleViewChange = (next: WorkViewMode) => {
+    replaceRoute({ kind: "missions", view: next });
+  };
 
   const activeAgents = useMemo(() => activeAgentsOnly(data.agents), [data.agents]);
 
@@ -207,10 +205,10 @@ export function WorkWorkspace() {
     <>
       <div className="sd-toolbar">
         <Tabs
-          label="Work view mode"
+          label="Missions view mode"
           presentation="pill"
           value={view}
-          onValueChange={(next) => setView(next as WorkViewMode)}
+          onValueChange={(next) => handleViewChange(next as WorkViewMode)}
           items={[
             { id: "list", label: "List", count: filteredItems.length },
             { id: "board", label: "Board" },
@@ -222,10 +220,10 @@ export function WorkWorkspace() {
         {view !== "routines" && (
           <div className="sd-toolbar-filters">
             <SearchField
-              label="Filter work items"
+              label="Filter missions"
               hiddenLabel
               size="compact"
-              placeholder="Filter work…"
+              placeholder="Filter missions…"
               value={query}
               onValueChange={setQuery}
             />

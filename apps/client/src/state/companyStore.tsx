@@ -1,13 +1,17 @@
-import { useCallback, useMemo, type ReactNode } from "react";
+import { useCallback, useMemo, useState, type ReactNode } from "react";
+import { QueryClientProvider } from "@tanstack/react-query";
 import type { createToaster } from "@openboa/yogurt";
 import type { SourdoughAdminClient } from "../api/client";
 import type { SseConnectionState } from "../api/sse";
 import type {
   ActiveAppView,
   AppearanceMode,
+  AppsTabId,
+  CompanyTabId,
   DirectCeoPrefill,
   EmployeeDeskTab,
   FullscreenInspector,
+  LegacyWorkspaceId,
   RepoTabMode,
   Route,
   SavedCompanyEntry,
@@ -15,6 +19,7 @@ import type {
   WorkspaceId,
 } from "../api/types";
 import { ConnectionProvider, useConnection } from "./connectionStore";
+import { createSourdoughQueryClient } from "./queryKeys";
 import {
   SnapshotProvider,
   approveWorkProposal,
@@ -57,7 +62,9 @@ interface CompanyContextValue {
   replaceRoute: (route: Route) => void;
   goBack: () => void;
   goForward: () => void;
-  setWorkspace: (ws: WorkspaceId) => void;
+  setWorkspace: (ws: LegacyWorkspaceId) => void;
+  openCompanyTab: (tab: CompanyTabId) => void;
+  openAppsTab: (tab: AppsTabId) => void;
   openAppView: (connectorName: string, viewId: string) => void;
   openCompanyWidget: (widgetPath: string) => void;
   openDirectCeo: (prefill?: DirectCeoPrefill) => void;
@@ -71,7 +78,8 @@ interface CompanyContextValue {
   openCharterAuthority: (agentId?: string) => void;
   closeFullscreenInspector: () => void;
   openRepoFile: (path: string, mode?: RepoTabMode) => void;
-  openSystemSection: (section: SystemSectionId) => void;
+  openRepoFilter: (filter: string) => void;
+  openSystemSection: (section: SystemSectionId | "apps") => void;
   clearInspectedRepoPath: () => void;
   loadMoreWork: () => Promise<void>;
   loadMoreShifts: () => Promise<void>;
@@ -88,12 +96,15 @@ interface CompanyContextValue {
 }
 
 export function CompanyProvider({ children }: { children: ReactNode }) {
+  const [queryClient] = useState(() => createSourdoughQueryClient());
   return (
-    <UiStateProvider>
-      <SnapshotProvider>
-        <ConnectionProvider>{children}</ConnectionProvider>
-      </SnapshotProvider>
-    </UiStateProvider>
+    <QueryClientProvider client={queryClient}>
+      <UiStateProvider>
+        <SnapshotProvider>
+          <ConnectionProvider>{children}</ConnectionProvider>
+        </SnapshotProvider>
+      </UiStateProvider>
+    </QueryClientProvider>
   );
 }
 
@@ -148,6 +159,8 @@ export function useCompany(): CompanyContextValue {
       goBack: ui.goBack,
       goForward: ui.goForward,
       setWorkspace: ui.setWorkspace,
+      openCompanyTab: ui.openCompanyTab,
+      openAppsTab: ui.openAppsTab,
       openAppView: ui.openAppView,
       openCompanyWidget: ui.openCompanyWidget,
       openDirectCeo: ui.openDirectCeo,
@@ -161,6 +174,7 @@ export function useCompany(): CompanyContextValue {
       openCharterAuthority: ui.openCharterAuthority,
       closeFullscreenInspector: ui.closeFullscreenInspector,
       openRepoFile: ui.openRepoFile,
+      openRepoFilter: ui.openRepoFilter,
       openSystemSection: ui.openSystemSection,
       clearInspectedRepoPath: ui.clearInspectedRepoPath,
       loadMoreWork,

@@ -260,7 +260,7 @@ export function humanWorkStatus(status: WorkItem["status"]): {
   }
 }
 
-export function humanWorkHealth(health?: WorkHealth | null): {
+export function humanWorkHealth(health?: WorkHealth | string | null): {
   label: string;
   tone: "success" | "warning" | "danger" | "neutral";
 } | null {
@@ -276,7 +276,7 @@ export function humanWorkHealth(health?: WorkHealth | null): {
   }
 }
 
-export function humanOutcomeStatus(status?: WorkOutcomeStatus | null): {
+export function humanOutcomeStatus(status?: WorkOutcomeStatus | string | null): {
   label: string;
   tone: "success" | "warning" | "danger" | "neutral";
 } | null {

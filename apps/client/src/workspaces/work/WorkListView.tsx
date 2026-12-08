@@ -3,6 +3,7 @@ import { Badge, Button, Icon, IconButton, Progress, Status } from "@openboa/yogu
 import type { AgentItem, ShiftItem, WorkItem } from "../../api/types";
 import {
   extractWorkBranch,
+  extractWorkFiles,
   formatCompactTokens,
   hasBoardOpenElicitation,
   humanActorName,
@@ -80,6 +81,8 @@ export function WorkListView({
     const healthInfo = humanWorkHealth(item.health);
     const outcomeInfo = humanOutcomeStatus(item.outcome_status);
     const branch = extractWorkBranch(item);
+    const deliverableFiles = extractWorkFiles(item);
+    const verificationCount = (item.entries ?? []).filter((e) => e.kind === "verification").length;
     const isBoardApproval = isBoardEscalatedWork(item, agents);
     const ownerId = normalizeAgentId(item.assignee_id);
     const ownerName = humanActorName(item.assignee_id, agents);
@@ -169,7 +172,19 @@ export function WorkListView({
                   <Badge dot={false}>unblocks {item.dependents!.length}</Badge>
                 )}
                 {branch && !isBoardApproval && (
-                  <span className="sd-muted-small"> · Changes staged</span>
+                  <span className="sd-muted-small sd-mono"> · {branch}</span>
+                )}
+                {deliverableFiles.length > 0 && (
+                  <span className="sd-muted-small">
+                    {" "}
+                    · {deliverableFiles.length} deliverable{deliverableFiles.length === 1 ? "" : "s"}
+                  </span>
+                )}
+                {verificationCount > 0 && (
+                  <span className="sd-muted-small">
+                    {" "}
+                    · {verificationCount} verification{verificationCount === 1 ? "" : "s"}
+                  </span>
                 )}
               </div>
               {item.status === "in_progress" && (

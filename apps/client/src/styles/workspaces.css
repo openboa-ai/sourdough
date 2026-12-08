@@ -793,6 +793,98 @@
     min-inline-size: 0;
   }
 
+  /* ========================================================================
+   * Company Factory Views (Company Tabs, Effectiveness, Readiness, Apps, Repo Contracts)
+   * ===================================================================== */
+  .sd-company-workspace {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-block-size: 0;
+    block-size: 100%;
+    overflow: hidden;
+  }
+  .sd-signal-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .sd-signal-row {
+    justify-content: space-between;
+    flex-wrap: wrap;
+    padding: 10px 14px;
+    gap: 10px;
+    background: var(--yg-z-recessed);
+    border-radius: var(--yg-radius-small);
+  }
+  .sd-signal-row-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-inline-size: 0;
+    flex: 1;
+  }
+  .sd-readiness-hero {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(220px, 340px);
+    gap: 16px;
+    align-items: center;
+  }
+  @media (max-width: 720px) {
+    .sd-readiness-hero {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+  .sd-readiness-score-col,
+  .sd-readiness-gauge-col {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-inline-size: 0;
+  }
+  .sd-readiness-ladder {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--yg-muted);
+  }
+  .sd-readiness-step[data-current="true"] {
+    color: var(--yg-text);
+    font-weight: 600;
+  }
+  .sd-readiness-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 8px;
+  }
+  .sd-readiness-pillar {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 12px 14px;
+    border-radius: var(--yg-radius-panel);
+    background: var(--yg-z-raised);
+    min-inline-size: 0;
+  }
+  .sd-contract-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .sd-contract-chip {
+    font-family: var(--boa-font-mono);
+    font-size: 11px;
+  }
+  .sd-embedded-view-frame {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px;
+    border-radius: var(--yg-radius-panel);
+    background: var(--yg-z-recessed);
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .sd-inbox-item,
     .sd-feed-row,

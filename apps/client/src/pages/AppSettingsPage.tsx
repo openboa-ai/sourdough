@@ -380,7 +380,7 @@ export function AppSettingsPage({ connectorName }: { connectorName: string }) {
         open={confirmDelete}
         onOpenChange={setConfirmDelete}
         title={`Remove "${connector.name}" connector?`}
-        whatChanges={`Unregisters '${connector.name}', removes its Apps sidebar view, and blocks further outbound calls through this connector.`}
+        whatChanges={`Unregisters '${connector.name}', removes it from Apps, and blocks further outbound calls through this connector.`}
         whatStaysUntouched="Historical ledger entries, audit logs, and /repo commits remain intact."
         confirmLabel="Remove connector"
         tone="danger"

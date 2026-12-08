@@ -22,7 +22,7 @@ import {
   isBoardEscalatedWork,
   isDesktopWebView,
 } from "../state/format";
-import { isFullscreenRoute } from "../state/uiStateStore";
+import { isFullscreenRoute, routeFrameKey } from "../state/uiStateStore";
 import { ConsequenceConfirmDialog } from "./ConsequenceConfirmDialog";
 import { ShellCommandPalette, type AppViewNavEntry } from "./shell/ShellCommandPalette";
 import { ShellTopbar } from "./shell/ShellTopbar";
@@ -31,12 +31,12 @@ import { useShellShortcuts } from "./shell/useShellShortcuts";
 const SIDEBAR_STORAGE_KEY = "sourdough.sidebar.collapsed";
 
 const VIEW_LABELS: Record<WorkspaceId, string> = {
-  company: "Desks",
-  briefings: "Decisions",
-  work: "Work",
-  app: "Apps",
+  company: "Company",
+  decisions: "Decisions",
+  missions: "Missions",
+  apps: "Apps",
   finance: "Finance",
-  repository: "Repo",
+  repo: "Repo",
   system: "System",
 };
 
@@ -67,14 +67,14 @@ function labelForRoute(
 ): string {
   switch (route.kind) {
     case "company":
-      return "Desks";
-    case "briefings":
+      return "Company";
+    case "decisions":
       return "Decisions";
-    case "work":
-      return "Work";
+    case "missions":
+      return "Missions";
     case "work_detail": {
       const w = ctx.workItems.find((item) => item.work_id === route.workId);
-      return w?.title ?? "Work Detail";
+      return w?.title ?? "Mission Detail";
     }
     case "work_new":
       return "New Initiative";
@@ -96,6 +96,8 @@ function labelForRoute(
     }
     case "charter":
       return "Charter & Authority";
+    case "apps":
+      return "Apps";
     case "app_view":
       return ctx.appTitle(route.connectorName, route.viewId);
     case "company_widget": {
@@ -110,7 +112,7 @@ function labelForRoute(
       return `Configure ${route.connectorName}`;
     case "finance":
       return "Finance";
-    case "repository":
+    case "repo":
       return "Repo";
     case "system":
       return "System";
@@ -136,12 +138,12 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     activeRoute,
     canGoBack,
     workspace,
-    activeAppView,
     client,
     data,
     goBack,
     goForward,
     setWorkspace,
+    openCompanyTab,
     openAppView,
     openCompanyWidget,
     openDirectCeo,
@@ -233,6 +235,11 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     [data.workItems, data.agents, data.outbox, data.repoBranches],
   );
 
+  const unknownOutboxCount = useMemo(
+    () => data.outbox.filter((o) => o.state === "outcome_unknown").length,
+    [data.outbox],
+  );
+
   const topBoardDecisionLabel = useMemo(() => {
     const escalated = data.workItems.find((w) => isBoardEscalatedWork(w, data.agents));
     if (escalated) return escalated.title;
@@ -313,18 +320,19 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     });
   }, [data.agents, data.workItems, data.repoWidgets, executiveAgentId, routeStack, workspace]);
 
-  // 5-Surface Core IA (Flow merged cleanly into Desks->Floor and Work->DAG)
+  // 6-Workspace Company Factory IA (strictly <= 6 primary nav items; System lives in SidebarFooter)
   const primaryItems: Array<{
     id: WorkspaceId;
     label: string;
     icon: IconName;
     count?: number;
   }> = [
-    { id: "company", label: "Desks", icon: "home" },
-    { id: "briefings", label: "Decisions", icon: "inbox", count: decisionCount || undefined },
-    { id: "work", label: "Work", icon: "layers", count: activeWorkCount || undefined },
+    { id: "company", label: "Company", icon: "home" },
+    { id: "decisions", label: "Decisions", icon: "inbox", count: decisionCount || undefined },
+    { id: "missions", label: "Missions", icon: "layers", count: activeWorkCount || undefined },
+    { id: "apps", label: "Apps", icon: "puzzle", count: unknownOutboxCount || undefined },
     { id: "finance", label: "Finance", icon: "chart" },
-    { id: "repository", label: "Repo", icon: "git-branch" },
+    { id: "repo", label: "Repo", icon: "git-branch" },
   ];
 
   const banners = (isPaused ||
@@ -350,11 +358,13 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
               <Button
                 size="compact"
                 emphasis="quiet"
-                onClick={() =>
-                  openSystemSection(
-                    alert.kind === "llm_auth_relogin_required" ? "settings" : "policies",
-                  )
-                }
+                onClick={() => {
+                  if (alert.kind === "llm_auth_relogin_required") {
+                    openSystemSection("settings");
+                  } else {
+                    openCompanyTab("effectiveness");
+                  }
+                }}
               >
                 {alert.kind === "llm_auth_relogin_required" ? "Rotate credential" : "Inspect"}
               </Button>
@@ -363,6 +373,23 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
             {alert.summary}
           </Notice>
         ))}
+        {activeAlerts.length > 2 && (
+          <Notice
+            tone="warning"
+            title={`${activeAlerts.length - 2} additional operational signal(s)`}
+            action={
+              <Button
+                size="compact"
+                emphasis="quiet"
+                onClick={() => openCompanyTab("effectiveness")}
+              >
+                View all signals
+              </Button>
+            }
+          >
+            Inspect the full operational signals inbox under Company &gt; Effectiveness.
+          </Notice>
+        )}
         {isPaused && (
           <Notice
             tone="danger"
@@ -431,7 +458,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     <div className="sd-stage-column">
       {banners}
       <main className="sd-stage" data-fill={fillHeight ? "true" : "false"}>
-        <div key={JSON.stringify(activeRoute)} className="sd-route-frame">
+        <div key={routeFrameKey(activeRoute)} className="sd-route-frame">
           {children}
         </div>
       </main>
@@ -443,10 +470,12 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
       <SidebarContent label="Workspace navigation">
         <SidebarGroup>
           {primaryItems.map((item) => {
-            // In collapsed 44px rail: ONLY Decisions shows the rare #175174 micro-dot (zero dot clutter on Work)
             const badge =
-              item.id === "briefings" && item.count !== undefined ? (
-                <span className="sd-nav-signal-badge" aria-label={`${item.count} pending sign-off`}>
+              item.id === "decisions" && item.count !== undefined ? (
+                <span
+                  className="sd-nav-signal-badge"
+                  aria-label={`${item.count} pending sign-off`}
+                >
                   <span className="sd-signal-pip" aria-hidden="true" />
                   {!sidebarCollapsed && <span className="sd-tabular">{item.count}</span>}
                 </span>
@@ -468,54 +497,6 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
             );
           })}
         </SidebarGroup>
-
-        {(appViewEntries.length > 0 || data.repoWidgets.length > 0 || !sidebarCollapsed) && (
-          <SidebarGroup label="Apps">
-            {appViewEntries.map((entry) => {
-              const isCurrent =
-                activeRoute.kind === "app_view" &&
-                activeAppView?.connectorName === entry.connectorName;
-              return (
-                <SidebarItem
-                  key={`${entry.connectorName}:${entry.viewId}`}
-                  label={entry.title}
-                  icon={<Icon name="puzzle" size={16} />}
-                  active={isCurrent}
-                  badge={
-                    entry.hasUnknown ? (
-                      <span
-                        className="sd-env-dot"
-                        data-env="test"
-                        aria-label="Needs reconciliation"
-                      />
-                    ) : undefined
-                  }
-                  onSelect={() => openAppView(entry.connectorName, entry.viewId)}
-                />
-              );
-            })}
-            {data.repoWidgets.map((widget) => {
-              const isCurrent =
-                activeRoute.kind === "company_widget" && activeRoute.widgetPath === widget.path;
-              return (
-                <SidebarItem
-                  key={widget.path}
-                  label={widget.title}
-                  icon={<Icon name="chart" size={16} />}
-                  active={isCurrent}
-                  onSelect={() => openCompanyWidget(widget.path)}
-                />
-              );
-            })}
-            {!sidebarCollapsed && (
-              <SidebarItem
-                label="Connect app"
-                icon={<Icon name="plus" size={16} />}
-                onSelect={() => openConnectApp()}
-              />
-            )}
-          </SidebarGroup>
-        )}
       </SidebarContent>
 
       <SidebarFooter
@@ -573,7 +554,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
           workspace={workspace}
           decisionCount={decisionCount}
           topBoardDecisionLabel={topBoardDecisionLabel}
-          onOpenDecisions={() => setWorkspace("briefings")}
+          onOpenDecisions={() => setWorkspace("decisions")}
           topbarAction={topbarAction}
           isPaused={isPaused}
           isOffline={isOffline}
@@ -646,7 +627,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
           <span className="sd-kbd-key">G</span>
           <span className="sd-coord-cap">JUMP</span>
           <span className="sd-muted-small">
-            d Desks · b Decisions · w Work · f Finance · r Repo · s System
+            c Company · b Decisions · m Missions · a Apps · f Finance · r Repo · s System
           </span>
         </div>
       )}

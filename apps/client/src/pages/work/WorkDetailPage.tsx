@@ -202,6 +202,7 @@ export function WorkDetailPage({ workId }: { workId: string }) {
   const dependents = details.dependents ?? details.blocks ?? [];
   const followsUp = details.follows_up ?? [];
   const entries = details.entries ?? details.open_elicitations ?? [];
+  const verificationEntries = entries.filter((e) => e.kind === "verification");
   const hasOpenBoardElicit = hasBoardOpenElicitation(details);
 
   const lookupTitle = (id: string) =>
@@ -344,6 +345,31 @@ export function WorkDetailPage({ workId }: { workId: string }) {
                 </div>
               </form>
             )}
+          </section>
+        )}
+
+        {verificationEntries.length > 0 && (
+          <section className="sd-card-block" aria-label="Mission verification entries">
+            <div className="sd-section-head" style={{ marginBlockEnd: 0 }}>
+              <span className="sd-section-title">
+                Validation &amp; verification receipts ({verificationEntries.length})
+              </span>
+            </div>
+            <div className="sd-signal-list">
+              {verificationEntries.map((entry) => (
+                <div key={entry.entry_id} className="sd-policy-rule-row sd-signal-row">
+                  <div className="sd-signal-row-copy">
+                    <div className="sd-section-actions">
+                      <Status tone="success" label="Verified" />
+                      <span className="sd-muted-small">
+                        {humanActorName(entry.author_id, data.agents)}
+                      </span>
+                    </div>
+                    <span className="sd-label">{entry.body}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
           </section>
         )}
 

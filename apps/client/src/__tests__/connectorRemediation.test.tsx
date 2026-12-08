@@ -20,7 +20,7 @@ import { ConnectorAccessPanel } from "../connectors/ConnectorAccessPanel";
 import { CompanyWidgetView } from "../connectors/CompanyWidgetView";
 import { ViewBlockRenderer } from "../connectors/ViewBlockRenderer";
 import { ExternalAppWorkspace } from "../workspaces/ExternalAppWorkspace";
-import { SystemAppsOutboxTab } from "../workspaces/system/SystemAppsOutboxTab";
+import { AppsConnectorsTab } from "../workspaces/apps/AppsConnectorsTab";
 
 const mockUseCompany = vi.fn();
 
@@ -641,7 +641,7 @@ describe("P1-6 & P2: Widget refresh clamp/TTL, instance cache reset, 2-step sync
     });
   });
 
-  it("SystemAppsOutboxTab runs 2-step pin preview -> approve with expected_pins for pinnable adapters", async () => {
+  it("AppsConnectorsTab runs 2-step pin preview -> approve with expected_pins for pinnable adapters", async () => {
     const syncConnector = vi.fn(async (_name: string, opts?: Record<string, unknown>) => {
       if (opts?.preview) {
         return {
@@ -688,7 +688,7 @@ describe("P1-6 & P2: Widget refresh clamp/TTL, instance cache reset, 2-step sync
 
     render(
       <Yogurt appearance="light">
-        <SystemAppsOutboxTab />
+        <AppsConnectorsTab />
       </Yogurt>,
     );
 

@@ -74,11 +74,13 @@ function handleCardActivateKey(e: KeyboardEvent<HTMLElement>, onActivate: () => 
 export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: FleetViewMode }) {
   const {
     data,
+    activeRoute,
     digestAcknowledged,
     acknowledgeDigest,
     openEmployeeDesk,
     openDirectCeo,
     openCharterAuthority,
+    replaceRoute,
     setWorkspace,
   } = useCompany();
 
@@ -252,8 +254,12 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
                 presentation="pill"
                 value={viewMode}
                 onValueChange={(next) => {
-                  setViewMode(next as FleetViewMode);
+                  const nextMode = next as FleetViewMode;
+                  setViewMode(nextMode);
                   setSelectedAgentId(null);
+                  if (activeRoute.kind === "company") {
+                    replaceRoute({ ...activeRoute, mode: nextMode });
+                  }
                 }}
                 items={[
                   { id: "grid", label: "Grid" },
@@ -277,7 +283,7 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
               selectedId={selectedAgentId}
               onSelect={setSelectedAgentId}
               onOpenDesk={(id) => openEmployeeDesk(id)}
-              onOpenBoardSignOff={() => setWorkspace("briefings")}
+              onOpenBoardSignOff={() => setWorkspace("decisions")}
             />
           ) : isSoloDayOne ? (
             <div className="sd-solo-sanctuary">

@@ -1,35 +1,35 @@
-import { useEffect, useState } from "react";
 import { Badge, Button, ButtonGroup } from "@openboa/yogurt";
 import type { SystemSectionId } from "../api/types";
 import { useCompany } from "../state/companyStore";
-import { SystemAppsOutboxTab } from "./system/SystemAppsOutboxTab";
 import { SystemAuditTab } from "./system/SystemAuditTab";
 import { SystemBackupTab } from "./system/SystemBackupTab";
 import { SystemPoliciesRecoveryTab } from "./system/SystemPoliciesRecoveryTab";
 import { SystemSettingsTab } from "./system/SystemSettingsTab";
 
 /**
- * Single-column borderless System gallery with top section switcher
- * using Yogurt ButtonGroup (preserves semantic button role for section navigation).
+ * Compact utility System surface (4 tabs; connectors & outbox live in promoted Apps workspace).
  */
-export function SystemWorkspace({ initialSection = "settings" }: { initialSection?: SystemSectionId }) {
-  const { data } = useCompany();
-  const [section, setSection] = useState<SystemSectionId>(initialSection);
+export function SystemWorkspace({
+  initialSection = "settings",
+}: {
+  initialSection?: SystemSectionId;
+}) {
+  const { data, activeRoute, replaceRoute } = useCompany();
+  const section: SystemSectionId =
+    activeRoute.kind === "system" ? (activeRoute.section ?? initialSection) : initialSection;
 
-  useEffect(() => {
-    setSection(initialSection);
-  }, [initialSection]);
-
-  const unknownOutboxCount = data.outbox.filter((o) => o.state === "outcome_unknown").length;
   const deadLetterCount = data.inboxItems.filter((i) => i.state === "dead_letter").length;
 
   const sections: Array<{ id: SystemSectionId; label: string; count?: number }> = [
     { id: "settings", label: "General & Runtime" },
-    { id: "apps", label: "Apps & Outbox", count: unknownOutboxCount || undefined },
     { id: "policies", label: "Policies & Recovery", count: deadLetterCount || undefined },
     { id: "audit", label: "Audit Log" },
     { id: "backup", label: "Backup & Export" },
   ];
+
+  const handleSelectSection = (next: SystemSectionId) => {
+    replaceRoute({ kind: "system", section: next });
+  };
 
   return (
     <div className="sd-system-shell">
@@ -38,7 +38,8 @@ export function SystemWorkspace({ initialSection = "settings" }: { initialSectio
           <div>
             <h1 className="sd-page-headline">System</h1>
             <span className="sd-coord-cap">
-              {data.status?.instance_id ? `${data.status.instance_id.toUpperCase()} · ` : ""}CONFIGURATION &amp; GOVERNANCE
+              {data.status?.instance_id ? `${data.status.instance_id.toUpperCase()} · ` : ""}
+              CONFIGURATION &amp; GOVERNANCE
             </span>
           </div>
 
@@ -51,7 +52,7 @@ export function SystemWorkspace({ initialSection = "settings" }: { initialSectio
                   size="compact"
                   emphasis={section === opt.id ? "soft" : "quiet"}
                   aria-pressed={section === opt.id}
-                  onClick={() => setSection(opt.id)}
+                  onClick={() => handleSelectSection(opt.id)}
                 >
                   <span>{opt.label}</span>
                   {opt.count !== undefined && (
@@ -67,7 +68,6 @@ export function SystemWorkspace({ initialSection = "settings" }: { initialSectio
 
         <section className="sd-system-content" aria-label="System settings content">
           {section === "settings" && <SystemSettingsTab />}
-          {section === "apps" && <SystemAppsOutboxTab />}
           {section === "policies" && <SystemPoliciesRecoveryTab />}
           {section === "audit" && <SystemAuditTab />}
           {section === "backup" && <SystemBackupTab />}

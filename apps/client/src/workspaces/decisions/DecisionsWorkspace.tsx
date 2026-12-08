@@ -49,9 +49,11 @@ export function DecisionsWorkspace() {
   );
 
   const routeSelectedId =
-    activeRoute.kind === "briefings" ? activeRoute.selectedId ?? null : null;
+    activeRoute.kind === "decisions" ? activeRoute.selectedId ?? null : null;
+  const routeMode = activeRoute.kind === "decisions" ? activeRoute.mode : undefined;
 
   const [mode, setMode] = useState<DecisionsMode>(() => {
+    if (routeMode) return routeMode;
     if (routeSelectedId?.startsWith("briefing:")) return "updates";
     if (routeSelectedId) return "action";
     return totalDecisionsCount > 0 ? "action" : "updates";
@@ -65,10 +67,13 @@ export function DecisionsWorkspace() {
   const [confirmApproveWork, setConfirmApproveWork] = useState<WorkItem | null>(null);
 
   useEffect(() => {
+    if (routeMode) {
+      setMode(routeMode);
+    }
     if (!routeSelectedId) return;
     setSelectedId(routeSelectedId);
     setMode(routeSelectedId.startsWith("briefing:") ? "updates" : "action");
-  }, [routeSelectedId]);
+  }, [routeMode, routeSelectedId]);
 
   const { actionEntries, updateEntries } = useMemo(() => {
     const actions: InboxEntry[] = [];
@@ -262,8 +267,13 @@ export function DecisionsWorkspace() {
 
   const handleReconcileOutbox = async (o: OutboxItem) => {
     if (!client) return;
-    const conn = data.connectors.find((c) => c.connector_id === o.connector_id);
-    if (!conn) return;
+    const conn = data.connectors.find(
+      (c) => c.connector_id === o.connector_id || c.name === o.connector_id,
+    );
+    if (!conn) {
+      pushToast(`Connector '${o.connector_id}' is not registered — resolve manually.`);
+      return;
+    }
     setBusy(true);
     try {
       const res = await client.reconcileConnector(conn.name, o.idempotency_key);
@@ -314,7 +324,7 @@ export function DecisionsWorkspace() {
             <EmptyResult
               empty={
                 mode === "action"
-                  ? "No Board sign-offs waiting. Switch to Updates to read recent briefings."
+                  ? "No Board sign-offs, approval requests, open elicitations, outbox holds, or conflict branches waiting. Switch to Updates to read recent briefings."
                   : "Select an update on the left to read and reply."
               }
             />

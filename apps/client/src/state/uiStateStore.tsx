@@ -14,10 +14,13 @@ import { loadAppearance, saveAppearance } from "../api/connection";
 import type {
   ActiveAppView,
   AppearanceMode,
+  AppsTabId,
+  CompanyTabId,
   DirectCeoPrefill,
   EmployeeDeskTab,
   FleetLayoutMode,
   FullscreenInspector,
+  LegacyWorkspaceId,
   RepoTabMode,
   Route,
   SystemSectionId,
@@ -32,34 +35,33 @@ export interface ToastNotice {
   message: string;
 }
 
-function routeToParentWorkspace(route: Route, stack: readonly Route[]): WorkspaceId {
+export function routeToParentWorkspace(route: Route, stack: readonly Route[]): WorkspaceId {
   switch (route.kind) {
     case "company":
     case "employee":
     case "direct_ceo":
     case "charter":
       return "company";
-    case "briefings":
-      return "briefings";
-    case "work":
+    case "decisions":
+      return "decisions";
+    case "missions":
     case "work_detail":
     case "work_new":
-      return "work";
+      return "missions";
+    case "apps":
     case "app_view":
     case "company_widget":
     case "app_connect":
-      return "app";
     case "app_settings":
-      return "system";
+      return "apps";
     case "finance":
       return "finance";
-    case "repository":
-      return "repository";
+    case "repo":
+      return "repo";
     case "system":
       return "system";
     case "diff_review":
     case "shift_trace": {
-      // Preserve parent workspace from stack origin
       for (let i = stack.length - 2; i >= 0; i -= 1) {
         const ancestor = stack[i];
         if (ancestor.kind !== "diff_review" && ancestor.kind !== "shift_trace") {
@@ -85,6 +87,34 @@ export function isFullscreenRoute(route: Route): boolean {
   );
 }
 
+/**
+ * Stable React key for route-frame transitions: changes across distinct pages/entities,
+ * but stays stable across intra-workspace tab/view/filter switches so focus and state stay intact.
+ */
+export function routeFrameKey(route: Route): string {
+  switch (route.kind) {
+    case "work_detail":
+    case "diff_review":
+      return `${route.kind}:${route.workId}`;
+    case "work_new":
+      return `work_new:${route.parentId ?? ""}`;
+    case "employee":
+      return `employee:${route.agentId}`;
+    case "shift_trace":
+      return `shift_trace:${route.shiftId}`;
+    case "charter":
+      return `charter:${route.agentId ?? ""}`;
+    case "app_view":
+      return `app_view:${route.connectorName}:${route.viewId}`;
+    case "company_widget":
+      return `company_widget:${route.widgetPath}`;
+    case "app_settings":
+      return `app_settings:${route.connectorName}`;
+    default:
+      return route.kind;
+  }
+}
+
 function parseWorkView(raw: string | null): WorkViewMode | undefined {
   if (raw === "list" || raw === "board" || raw === "dag" || raw === "routines") return raw;
   if (raw === "flow") return "dag";
@@ -92,39 +122,102 @@ function parseWorkView(raw: string | null): WorkViewMode | undefined {
   return undefined;
 }
 
-function initialRouteStack(): Route[] {
-  if (typeof window === "undefined") return [{ kind: "company" }];
-  const params = new URLSearchParams(window.location.search);
+function parseCompanyTab(raw: string | null): CompanyTabId | undefined {
+  if (raw === "desks" || raw === "effectiveness" || raw === "readiness") return raw;
+  return undefined;
+}
+
+function parseAppsTab(raw: string | null): AppsTabId | undefined {
+  if (raw === "views" || raw === "connectors" || raw === "outbox") return raw;
+  return undefined;
+}
+
+function parseRepoMode(raw: string | null): RepoTabMode | undefined {
+  if (raw === "files" || raw === "branches" || raw === "history") return raw;
+  return undefined;
+}
+
+function parseSystemSection(raw: string | null): SystemSectionId | undefined {
+  if (raw === "settings" || raw === "policies" || raw === "audit" || raw === "backup") return raw;
+  return undefined;
+}
+
+export function normalizeWorkspaceRoute(ws: LegacyWorkspaceId): Route {
+  switch (ws) {
+    case "briefings":
+    case "decisions":
+      return { kind: "decisions" };
+    case "work":
+    case "missions":
+      return { kind: "missions" };
+    case "flow":
+      return { kind: "missions", view: "dag" };
+    case "app":
+    case "apps":
+      return { kind: "apps" };
+    case "repository":
+    case "repo":
+      return { kind: "repo" };
+    case "finance":
+      return { kind: "finance" };
+    case "system":
+      return { kind: "system" };
+    case "company":
+      return { kind: "company" };
+  }
+}
+
+export function resolveInitialRouteStack(search: string): Route[] {
+  const params = new URLSearchParams(search);
   const ws = params.get("ws");
   const modeParam = params.get("mode") as FleetLayoutMode | null;
-  const root: Route =
-    ws === "flow"
-      ? params.get("tab") === "dag"
-        ? { kind: "work", view: "dag" }
-        : { kind: "company", mode: "floor" }
-      : ws === "work"
-        ? { kind: "work", view: parseWorkView(params.get("view")) }
-        : ws === "system"
-          ? {
-              kind: "system",
-              section: (params.get("section") as SystemSectionId | null) ?? undefined,
-            }
-          : ws === "briefings" || ws === "decisions"
-            ? {
-                kind: "briefings",
-                mode: params.get("mode") === "updates" ? "updates" : undefined,
-              }
-            : ws === "finance" || ws === "repository"
-              ? { kind: ws }
-              : {
-                  kind: "company",
-                  mode: modeParam === "floor" || modeParam === "grid" ? modeParam : undefined,
-                };
+  const rawSection = params.get("section");
+
+  let root: Route;
+  if (ws === "flow") {
+    // Legacy ?ws=flow redirects deterministically to Missions DAG view.
+    root = { kind: "missions", view: "dag" };
+  } else if (ws === "work" || ws === "missions") {
+    root = { kind: "missions", view: parseWorkView(params.get("view")) };
+  } else if (ws === "briefings" || ws === "decisions") {
+    root = {
+      kind: "decisions",
+      mode: params.get("mode") === "updates" ? "updates" : undefined,
+    };
+  } else if (ws === "app" || ws === "apps") {
+    root = { kind: "apps", tab: parseAppsTab(params.get("tab")) };
+  } else if (ws === "system" && rawSection === "apps") {
+    // Legacy ?ws=system&section=apps redirects deterministically to promoted Apps workspace.
+    root = {
+      kind: "apps",
+      tab: params.get("tab") === "outbox" ? "outbox" : "connectors",
+    };
+  } else if (ws === "system") {
+    root = {
+      kind: "system",
+      section: parseSystemSection(rawSection),
+    };
+  } else if (ws === "finance") {
+    root = { kind: "finance" };
+  } else if (ws === "repo" || ws === "repository") {
+    root = {
+      kind: "repo",
+      path: params.get("path") ?? undefined,
+      mode: parseRepoMode(params.get("mode")),
+      filter: params.get("filter") ?? undefined,
+    };
+  } else {
+    root = {
+      kind: "company",
+      tab: parseCompanyTab(params.get("tab")),
+      mode: modeParam === "floor" || modeParam === "grid" ? modeParam : undefined,
+    };
+  }
 
   const diffWorkId = params.get("diff");
   if (diffWorkId) return [root, { kind: "diff_review", workId: diffWorkId }];
   const workId = params.get("work");
-  if (workId) return [{ kind: "work" }, { kind: "work_detail", workId }];
+  if (workId) return [{ kind: "missions" }, { kind: "work_detail", workId }];
   const empId = params.get("employee");
   if (empId) {
     return [
@@ -137,18 +230,26 @@ function initialRouteStack(): Route[] {
     ];
   }
   if (params.get("route") === "direct_ceo") return [root, { kind: "direct_ceo" }];
-  if (params.get("route") === "work_new") return [{ kind: "work" }, { kind: "work_new" }];
-  if (params.get("route") === "app_connect") return [root, { kind: "app_connect" }];
+  if (params.get("route") === "work_new") return [{ kind: "missions" }, { kind: "work_new" }];
+  if (params.get("route") === "app_connect") return [{ kind: "apps" }, { kind: "app_connect" }];
   if (params.get("route") === "charter") return [root, { kind: "charter" }];
   const widgetPath = params.get("widget");
-  if (widgetPath) return [{ kind: "company_widget", widgetPath }];
+  if (widgetPath) {
+    return [{ kind: "apps", tab: "views" }, { kind: "company_widget", widgetPath }];
+  }
   const appConnector = params.get("app");
   if (appConnector) {
     return [
+      { kind: "apps", tab: "connectors" },
       { kind: "app_view", connectorName: appConnector, viewId: params.get("view") ?? "__summary__" },
     ];
   }
   return [root];
+}
+
+function initialRouteStack(): Route[] {
+  if (typeof window === "undefined") return [{ kind: "company" }];
+  return resolveInitialRouteStack(window.location.search);
 }
 
 function initialAppearance(): AppearanceMode {
@@ -177,7 +278,9 @@ interface UiStateContextValue {
   replaceRoute: (route: Route) => void;
   goBack: () => void;
   goForward: () => void;
-  setWorkspace: (ws: WorkspaceId) => void;
+  setWorkspace: (ws: LegacyWorkspaceId) => void;
+  openCompanyTab: (tab: CompanyTabId) => void;
+  openAppsTab: (tab: AppsTabId) => void;
   openAppView: (connectorName: string, viewId: string) => void;
   openCompanyWidget: (widgetPath: string) => void;
   openDirectCeo: (prefill?: DirectCeoPrefill) => void;
@@ -191,7 +294,8 @@ interface UiStateContextValue {
   openCharterAuthority: (agentId?: string) => void;
   closeFullscreenInspector: () => void;
   openRepoFile: (path: string, mode?: RepoTabMode) => void;
-  openSystemSection: (section: SystemSectionId) => void;
+  openRepoFilter: (filter: string) => void;
+  openSystemSection: (section: SystemSectionId | "apps") => void;
   clearInspectedRepoPath: () => void;
   toggleAppearance: () => void;
   pushToast: (message: string) => void;
@@ -327,10 +431,26 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
     }));
   }, []);
 
-  const setWorkspace = useCallback((ws: WorkspaceId) => {
+  const setWorkspace = useCallback((ws: LegacyWorkspaceId) => {
     triggerStackRef.current = [];
     setNavHistory({
-      stack: ws === "app" ? [{ kind: "company" }] : [{ kind: ws }],
+      stack: [normalizeWorkspaceRoute(ws)],
+      forward: [],
+    });
+  }, []);
+
+  const openCompanyTab = useCallback((tab: CompanyTabId) => {
+    triggerStackRef.current = [];
+    setNavHistory({
+      stack: [{ kind: "company", tab }],
+      forward: [],
+    });
+  }, []);
+
+  const openAppsTab = useCallback((tab: AppsTabId) => {
+    triggerStackRef.current = [];
+    setNavHistory({
+      stack: [{ kind: "apps", tab }],
       forward: [],
     });
   }, []);
@@ -338,7 +458,7 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
   const openAppView = useCallback((connectorName: string, viewId: string) => {
     triggerStackRef.current = [];
     setNavHistory({
-      stack: [{ kind: "app_view", connectorName, viewId }],
+      stack: [{ kind: "apps", tab: "connectors" }, { kind: "app_view", connectorName, viewId }],
       forward: [],
     });
   }, []);
@@ -346,7 +466,7 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
   const openCompanyWidget = useCallback((widgetPath: string) => {
     triggerStackRef.current = [];
     setNavHistory({
-      stack: [{ kind: "company_widget", widgetPath }],
+      stack: [{ kind: "apps", tab: "views" }, { kind: "company_widget", widgetPath }],
       forward: [],
     });
   }, []);
@@ -419,13 +539,28 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
     triggerStackRef.current = [];
     setInspectedRepoPath(path);
     setNavHistory({
-      stack: [{ kind: "repository", path, mode: mode ?? "files" }],
+      stack: [{ kind: "repo", path, mode: mode ?? "files" }],
       forward: [],
     });
   }, []);
 
-  const openSystemSection = useCallback((section: SystemSectionId) => {
+  const openRepoFilter = useCallback((filter: string) => {
     triggerStackRef.current = [];
+    setNavHistory({
+      stack: [{ kind: "repo", mode: "files", filter }],
+      forward: [],
+    });
+  }, []);
+
+  const openSystemSection = useCallback((section: SystemSectionId | "apps") => {
+    triggerStackRef.current = [];
+    if (section === "apps") {
+      setNavHistory({
+        stack: [{ kind: "apps", tab: "connectors" }],
+        forward: [],
+      });
+      return;
+    }
     setNavHistory({
       stack: [{ kind: "system", section }],
       forward: [],
@@ -436,25 +571,31 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
     setInspectedRepoPath(null);
   }, []);
 
-  const dismissToast = useCallback((id: string) => {
-    const existing = toastTimersRef.current.get(id);
-    if (existing !== undefined) {
-      window.clearTimeout(existing);
-      toastTimersRef.current.delete(id);
-    }
-    toaster.dismiss(id);
-    setToasts((prev) => prev.filter((item) => item.id !== id));
-  }, [toaster]);
-
-  const pushToast = useCallback((message: string) => {
-    const id = toaster(message, { duration: 4500 });
-    setToasts((prev) => [...prev.slice(-3), { id, message }]);
-    const timerId = window.setTimeout(() => {
-      toastTimersRef.current.delete(id);
+  const dismissToast = useCallback(
+    (id: string) => {
+      const existing = toastTimersRef.current.get(id);
+      if (existing !== undefined) {
+        window.clearTimeout(existing);
+        toastTimersRef.current.delete(id);
+      }
+      toaster.dismiss(id);
       setToasts((prev) => prev.filter((item) => item.id !== id));
-    }, 4500);
-    toastTimersRef.current.set(id, timerId);
-  }, [toaster]);
+    },
+    [toaster],
+  );
+
+  const pushToast = useCallback(
+    (message: string) => {
+      const id = toaster(message, { duration: 4500 });
+      setToasts((prev) => [...prev.slice(-3), { id, message }]);
+      const timerId = window.setTimeout(() => {
+        toastTimersRef.current.delete(id);
+        setToasts((prev) => prev.filter((item) => item.id !== id));
+      }, 4500);
+      toastTimersRef.current.set(id, timerId);
+    },
+    [toaster],
+  );
 
   const toggleAppearance = useCallback(() => {
     setAppearance((prev) => {
@@ -484,6 +625,8 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
       goBack,
       goForward,
       setWorkspace,
+      openCompanyTab,
+      openAppsTab,
       openAppView,
       openCompanyWidget,
       openDirectCeo,
@@ -497,6 +640,7 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
       openCharterAuthority,
       closeFullscreenInspector,
       openRepoFile,
+      openRepoFilter,
       openSystemSection,
       clearInspectedRepoPath,
       toggleAppearance,
@@ -522,6 +666,8 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
       goBack,
       goForward,
       setWorkspace,
+      openCompanyTab,
+      openAppsTab,
       openAppView,
       openCompanyWidget,
       openDirectCeo,
@@ -535,6 +681,7 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
       openCharterAuthority,
       closeFullscreenInspector,
       openRepoFile,
+      openRepoFilter,
       openSystemSection,
       clearInspectedRepoPath,
       toggleAppearance,

@@ -45,6 +45,7 @@ export function BriefingDossier({
   onOpenRepoFile,
 }: BriefingDossierProps) {
   const repoPaths = extractRepoPaths(`${briefing.body} ${(briefing.links ?? []).join(" ")}`);
+  const replies = briefing.replies ?? [];
 
   return (
     <>
@@ -106,10 +107,10 @@ export function BriefingDossier({
             </div>
           )}
 
-          {briefing.replies.length > 0 && (
+          {replies.length > 0 && (
             <div className="sd-dossier-reply-box">
-              <span className="sd-coord-cap">Thread ({briefing.replies.length})</span>
-              {briefing.replies.map((rep) => (
+              <span className="sd-coord-cap">Thread ({replies.length})</span>
+              {replies.map((rep) => (
                 <div key={rep.entry_id} style={{ display: "flex", flexDirection: "column", gap: 3 }}>
                   <div className="sd-attention-top">
                     <span className="sd-label">{humanActorName(rep.author_id, agents)}</span>

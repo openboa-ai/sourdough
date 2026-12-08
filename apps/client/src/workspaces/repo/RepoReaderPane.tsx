@@ -165,6 +165,8 @@ export function RepoReaderPane({
               <CodeBlock code={fileContent.content} language={isMarkdown ? "markdown" : "text"} />
             )}
           </>
+        ) : selectedPath ? (
+          <EmptyResult empty={`File '${selectedPath}' was not found on main.`} />
         ) : (
           <EmptyResult empty="Select a file from the tree to inspect." />
         )
