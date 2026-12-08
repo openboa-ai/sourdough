@@ -98,7 +98,7 @@ class SandboxProxyDeps:
     tokens: ShiftTokenRegistry
     dispatcher: ActionDispatcher
     bare_repo_path: pathlib.Path
-    repo_write_lock: threading.Lock
+    repo_write_lock: threading.Lock | threading.RLock
     pause_guard: PauseGuard | None = None
     llm_proxy: LlmProxyService | None = None
     default_branch: str = "main"

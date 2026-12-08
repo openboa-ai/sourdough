@@ -165,7 +165,7 @@ class GitProxyDeps:
     """Bundled dependencies for handle_git_proxy."""
 
     bare_repo_path: pathlib.Path
-    repo_write_lock: threading.Lock
+    repo_write_lock: threading.Lock | threading.RLock
     tokens: ShiftTokenRegistry
     pause_guard: PauseGuard | None = None
     default_branch: str = "main"

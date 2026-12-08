@@ -7,7 +7,8 @@ import os
 import pathlib
 import subprocess
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -102,34 +103,37 @@ class GitHubRepoStore:
             headers={"Authorization": f"Basic {encoded}"},
         )
 
+    def _run_git(
+        self, args: list[str], *, extra_env: Mapping[str, str] | None = None, timeout: float = 30.0
+    ) -> subprocess.CompletedProcess[bytes]:
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(extra_env or {})}
+        return subprocess.run(
+            ["git", *args],
+            cwd=self.bare_repo_path,
+            env=env,
+            capture_output=True,
+            check=False,
+            timeout=timeout,
+        )
+
     def _rev_parse_branch(self, branch: str) -> str | None:
         if not self.bare_repo_path.is_dir():
             return None
-        res = subprocess.run(
-            ["git", "rev-parse", "--verify", f"refs/heads/{branch}"],
-            cwd=self.bare_repo_path,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-            capture_output=True,
-            check=False,
-            timeout=30.0,
-        )
+        res = self._run_git(["rev-parse", "--verify", f"refs/heads/{branch}"])
         return res.stdout.decode("utf-8").strip() if res.returncode == 0 else None
 
-    def _restore_mirror_ref(self, branch: str, prev_sha: str | None) -> None:
-        cmd = (
-            ["git", "update-ref", f"refs/heads/{branch}", prev_sha]
+    def _restore_mirror_ref(
+        self, branch: str, prev_sha: str | None, expected_sha: str | None = None
+    ) -> None:
+        args = (
+            ["update-ref", f"refs/heads/{branch}", prev_sha]
             if prev_sha is not None
-            else ["git", "update-ref", "-d", f"refs/heads/{branch}"]
+            else ["update-ref", "-d", f"refs/heads/{branch}"]
         )
+        if expected_sha is not None:
+            args.append(expected_sha)
         with self._mirror.repo_write_lock:
-            subprocess.run(
-                cmd,
-                cwd=self.bare_repo_path,
-                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-                capture_output=True,
-                check=False,
-                timeout=30.0,
-            )
+            self._run_git(args)
 
     def _push_branch_upstream(
         self,
@@ -137,23 +141,21 @@ class GitHubRepoStore:
         auth: UpstreamAuth,
         *,
         rollback_sha: str | None = None,
+        expected_sha: str | None = None,
         rollback_on_fail: bool = True,
     ) -> None:
-        env: dict[str, str] = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+        extra_env: dict[str, str] = {}
         if auth.remote_url.startswith(("http://", "https://")) and auth.headers:
             items = list(auth.headers.items())
-            env["GIT_CONFIG_COUNT"] = str(len(items))
+            extra_env["GIT_CONFIG_COUNT"] = str(len(items))
             for idx, (k, v) in enumerate(items):
-                env[f"GIT_CONFIG_KEY_{idx}"] = "http.extraHeader"
-                env[f"GIT_CONFIG_VALUE_{idx}"] = f"{k}: {v}"
+                extra_env[f"GIT_CONFIG_KEY_{idx}"] = "http.extraHeader"
+                extra_env[f"GIT_CONFIG_VALUE_{idx}"] = f"{k}: {v}"
         detail: str | None = None
         try:
-            res = subprocess.run(
-                ["git", "push", auth.remote_url, f"refs/heads/{branch}:refs/heads/{branch}"],
-                cwd=self.bare_repo_path,
-                env=env,
-                capture_output=True,
-                check=False,
+            res = self._run_git(
+                ["push", auth.remote_url, f"refs/heads/{branch}:refs/heads/{branch}"],
+                extra_env=extra_env,
                 timeout=60.0,
             )
             if res.returncode != 0:
@@ -162,7 +164,7 @@ class GitHubRepoStore:
             detail = scrub_text(str(exc)[:300])
         if detail is not None:
             if rollback_on_fail:
-                self._restore_mirror_ref(branch, rollback_sha)
+                self._restore_mirror_ref(branch, rollback_sha, expected_sha)
             raise PreconditionFailedError(
                 f"GitHub RepoStore upstream push failed for branch '{branch}': {detail}",
                 hint="Verify upstream connectivity, branch protection, and GitHub token scopes.",
@@ -220,15 +222,22 @@ class GitHubRepoStore:
     def get_blob_sha(self, path: str, *, ref: str = "main") -> str | None:
         return self._mirror.get_blob_sha(path, ref=ref)
 
-    def write_file(self, request: RepoWriteRequest) -> RepoWriteResult:
+    def _mutate_and_push[T](self, branch: str, fn: Callable[[], T]) -> T:
         auth = self.resolve_upstream_auth()
-        target_branch = (request.branch or self._default_branch).strip() or self._default_branch
         with self._sync_lock:
-            prev_sha = self._rev_parse_branch(target_branch)
-            result = self._mirror.write_file(request)
-            if result.commit_sha != prev_sha:
-                self._push_branch_upstream(target_branch, auth, rollback_sha=prev_sha)
+            with self._mirror.repo_write_lock:
+                prev_sha = self._rev_parse_branch(branch)
+                result = fn()
+                new_sha = self._rev_parse_branch(branch)
+            if new_sha is not None and new_sha != prev_sha:
+                self._push_branch_upstream(
+                    branch, auth, rollback_sha=prev_sha, expected_sha=new_sha
+                )
             return result
+
+    def write_file(self, request: RepoWriteRequest) -> RepoWriteResult:
+        branch = (request.branch or self._default_branch).strip() or self._default_branch
+        return self._mutate_and_push(branch, lambda: self._mirror.write_file(request))
 
     def log(self, *, ref: str = "main", path: str = "", limit: int = 20) -> Sequence[RepoCommit]:
         return self._mirror.log(ref=ref, path=path, limit=limit)
@@ -245,44 +254,28 @@ class GitHubRepoStore:
         actor_email: str,
         reason: str = "",
     ) -> str:
-        auth = self.resolve_upstream_auth()
-        with self._sync_lock:
-            prev_sha = self._rev_parse_branch(self._default_branch)
-            sha = self._mirror.rollback(
+        return self._mutate_and_push(
+            self._default_branch,
+            lambda: self._mirror.rollback(
                 path_prefix=path_prefix,
                 target_sha=target_sha,
                 actor_name=actor_name,
                 actor_email=actor_email,
                 reason=reason,
-            )
-            self._push_branch_upstream(self._default_branch, auth, rollback_sha=prev_sha)
-            return sha
+            ),
+        )
 
     def publish_change(self, request: PublishRequest) -> PublishResult:
         if request.mode == "merge":
             if request.dry_run:
                 return self._mirror.publish_change(request)
-            auth = self.resolve_upstream_auth()
-            with self._sync_lock:
-                prev_sha = self._rev_parse_branch(self._default_branch)
-                merged = self._mirror.publish_change(request)
-                self._push_branch_upstream(self._default_branch, auth, rollback_sha=prev_sha)
-                return merged
-        preview = self._mirror.publish_change(
-            PublishRequest(
-                mode="propose",
-                branch=request.branch,
-                actor_id=request.actor_id,
-                title=request.title,
-                body=request.body,
-                work_id=request.work_id,
-                dry_run=True,
+            return self._mutate_and_push(
+                self._default_branch, lambda: self._mirror.publish_change(request)
             )
-        )
+        preview = self._mirror.publish_change(replace(request, mode="propose", dry_run=True))
         if request.dry_run:
             return preview
-        token = self._resolve_token()
-        auth = self.resolve_upstream_auth()
+        token, auth = self._resolve_token(), self.resolve_upstream_auth()
         self._push_branch_upstream(request.branch, auth, rollback_on_fail=False)
         pr_url = self._create_pull_request(request, token=token)
         return PublishResult(

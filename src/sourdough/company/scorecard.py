@@ -28,6 +28,7 @@ _AUDITS_QUERY_LIMIT = 2000
 _WORKS_QUERY_LIMIT = 5000
 _ENTRIES_QUERY_LIMIT = 5000
 _ELICIT_REPLY_LIMIT = 500
+_ELICIT_REPLIES_QUERY_LIMIT = 5000
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,7 +95,11 @@ def _load_window_data(
     cov.observe_bounded_list("elicitation_replies", bounded_elicits)
     replies_by_root: dict[int, list[WorkEntryRecord]] = {}
     if bounded_elicits.items:
-        for rep in ro.collab.list_entry_replies(bounded_elicits.items):
+        replies = list(ro.collab.list_entry_replies(bounded_elicits.items))
+        cov.observe_bounded_query(
+            "elicitation_reply_rows", returned=len(replies), limit=_ELICIT_REPLIES_QUERY_LIMIT
+        )
+        for rep in replies:
             if rep.reply_to_entry_id is not None:
                 replies_by_root.setdefault(rep.reply_to_entry_id, []).append(rep)
     return _ScorecardData(

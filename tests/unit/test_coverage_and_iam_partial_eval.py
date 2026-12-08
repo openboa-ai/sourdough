@@ -441,8 +441,9 @@ def test_scorecard_coverage_propagates_query_and_slice_caps(
                     updated_at_ns=clock.now_ns(),
                 )
             )
+            root_ids: list[int] = []
             for idx in range(4):
-                uow.collab.add_work_entry(
+                ent, _ = uow.collab.add_work_entry(
                     WorkEntryRecord(
                         entry_id=0,
                         work_id="wk-cov",
@@ -451,6 +452,19 @@ def test_scorecard_coverage_propagates_query_and_slice_caps(
                         body=f"Question {idx}",
                         created_at_ns=clock.now_ns() + idx,
                         meta_json='{"target_id": "worker"}',
+                    )
+                )
+                root_ids.append(ent.entry_id)
+            for r_idx in range(2):
+                uow.collab.add_work_entry(
+                    WorkEntryRecord(
+                        entry_id=0,
+                        work_id="wk-cov",
+                        author_id="agent:worker",
+                        kind="comment",
+                        body=f"Reply {r_idx}",
+                        created_at_ns=clock.now_ns() + 10 + r_idx,
+                        reply_to_entry_id=root_ids[-1],
                     )
                 )
             uow.commit()
@@ -464,10 +478,12 @@ def test_scorecard_coverage_propagates_query_and_slice_caps(
 
         monkeypatch.setattr(scorecard_mod, "_SHIFTS_QUERY_LIMIT", 2)
         monkeypatch.setattr(scorecard_mod, "_ELICIT_REPLY_LIMIT", 2)
+        monkeypatch.setattr(scorecard_mod, "_ELICIT_REPLIES_QUERY_LIMIT", 2)
         cov = scorecard_mod.compute_scorecard(state, agent_id="worker", clock=clock)["coverage"]
         assert cov["status"] == "partial"
         assert "shifts_limit_reached:2" in cov["reasons"]
         assert "elicitation_replies_truncated:2/4" in cov["reasons"]
+        assert "elicitation_reply_rows_limit_reached:2" in cov["reasons"]
         assert cov["omitted_counts"] == {"elicitation_replies": 2}
     finally:
         state.close()

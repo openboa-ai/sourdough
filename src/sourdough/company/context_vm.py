@@ -8,7 +8,7 @@ import pathlib
 import re
 import tempfile
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -145,6 +145,59 @@ def _write_scope_state_file(path: pathlib.Path, scopes: dict[str, dict[str, Any]
         raise
 
 
+_MAX_TRACKED_AGENTS = 256
+
+
+@dataclass(slots=True)
+class _ScopeEntry:
+    seen: bool = False
+    tainted: bool = False
+    rollover_handoff_md: str = ""
+    last_reset_at_ns: int = 0
+    hydrated: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "seen": self.seen,
+            "tainted": self.tainted,
+            "rollover_handoff_md": self.rollover_handoff_md,
+            "last_reset_at_ns": self.last_reset_at_ns,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> _ScopeEntry:
+        handoff = raw.get("rollover_handoff_md")
+        raw_reset = raw.get("last_reset_at_ns", 0)
+        reset_ns = (
+            raw_reset
+            if isinstance(raw_reset, int) and not isinstance(raw_reset, bool) and raw_reset > 0
+            else 0
+        )
+        return cls(
+            seen=bool(raw.get("seen")),
+            tainted=bool(raw.get("tainted")),
+            rollover_handoff_md=handoff if isinstance(handoff, str) else "",
+            last_reset_at_ns=reset_ns,
+            hydrated=True,
+        )
+
+
+class _AgentScopeState:
+    __slots__ = ("_max_scopes", "file_backed", "had_eviction", "jsonl_migrated", "scopes")
+
+    def __init__(self, max_scopes: int) -> None:
+        self._max_scopes = max(1, max_scopes)
+        self.scopes: BoundedLru[str, _ScopeEntry] = BoundedLru(self._max_scopes)
+        self.file_backed = False
+        self.jsonl_migrated = False
+        self.had_eviction = False
+
+    def put_scope(self, scope: str, entry: _ScopeEntry) -> None:
+        if scope not in self.scopes and len(self.scopes) >= self._max_scopes:
+            self.had_eviction = True
+        self.scopes.put(scope, entry)
+
+
 class SessionLifecycleTracker:
     """Tracks durable per-agent tainted scopes, rollovers & work-closure resets."""
 
@@ -160,73 +213,50 @@ class SessionLifecycleTracker:
         self._max_scopes = max(1, max_tracked_scopes)
         self._lock = threading.Lock()
         self._io_lock = threading.Lock()
-        self._tainted: BoundedLru[tuple[str, str], None] = BoundedLru(self._max_scopes)
-        self._rollover_pending: BoundedLru[tuple[str, str], str] = BoundedLru(self._max_scopes)
+        self._agents: BoundedLru[str, _AgentScopeState] = BoundedLru(_MAX_TRACKED_AGENTS)
         self._closed_work_scopes: BoundedLru[str, None] = BoundedLru(self._max_scopes)
-        self._hydrated: BoundedLru[tuple[str, str], None] = BoundedLru(self._max_scopes)
-        self._seen_scopes: BoundedLru[tuple[str, str], None] = BoundedLru(self._max_scopes)
-        self._last_reset_at_ns: BoundedLru[tuple[str, str], int] = BoundedLru(self._max_scopes)
-        self._loaded_agents: set[str] = set()
-        self._file_backed_agents: set[str] = set()
-        self._jsonl_migrated_agents: set[str] = set()
 
-    def _ensure_agent_file_loaded(self, agent_id: str) -> bool:
-        """Load `<data_dir>/state/agents/<id>/scope_state.json` once outside self._lock."""
-        if self._data_dir is None:
-            return False
+    def _ensure_agent_loaded(self, agent_id: str, *, scope: str | None = None) -> _AgentScopeState:
+        """Load per-agent durable scope state, reloading evicted scopes from disk on demand."""
         with self._lock:
-            if agent_id in self._loaded_agents:
-                return agent_id in self._file_backed_agents
+            existing = self._agents.get(agent_id)
+            if existing is not None and (
+                self._data_dir is None
+                or scope is None
+                or not existing.file_backed
+                or not existing.had_eviction
+                or scope in existing.scopes
+            ):
+                return existing
+            if self._data_dir is None:
+                fresh = _AgentScopeState(self._max_scopes)
+                self._agents.put(agent_id, fresh)
+                return fresh
+
         path = _scope_state_path(self._data_dir, agent_id)
         with self._io_lock:
             loaded = _read_scope_state_file(path)
-        with self._lock:
-            if agent_id in self._loaded_agents:
-                return agent_id in self._file_backed_agents
-            self._loaded_agents.add(agent_id)
-            if loaded is None:
-                return False
-            self._file_backed_agents.add(agent_id)
-            for scope, entry in loaded.items():
-                key = (agent_id, scope)
-                self._hydrated.put(key, None)
-                if entry.get("seen"):
-                    self._seen_scopes.put(key, None)
-                if entry.get("tainted"):
-                    self._tainted.put(key, None)
-                handoff = entry.get("rollover_handoff_md")
-                if isinstance(handoff, str) and handoff:
-                    self._rollover_pending.put(key, handoff)
-                raw_reset = entry.get("last_reset_at_ns", 0)
-                if isinstance(raw_reset, int) and not isinstance(raw_reset, bool) and raw_reset > 0:
-                    self._last_reset_at_ns.put(key, raw_reset)
-            return True
 
-    def _snapshot_agent_scopes_locked(self, agent_id: str) -> dict[str, dict[str, Any]]:
-        ordered_scopes: list[str] = []
-        seen_set: set[str] = set()
-        for store in (
-            self._seen_scopes,
-            self._tainted,
-            self._rollover_pending,
-            self._last_reset_at_ns,
-        ):
-            for k in store:
-                if k[0] == agent_id and k[1] not in seen_set:
-                    seen_set.add(k[1])
-                    ordered_scopes.append(k[1])
-        if len(ordered_scopes) > self._max_scopes:
-            ordered_scopes = ordered_scopes[-self._max_scopes :]
-        out: dict[str, dict[str, Any]] = {}
-        for scope in ordered_scopes:
-            key = (agent_id, scope)
-            out[scope] = {
-                "seen": key in self._seen_scopes,
-                "tainted": key in self._tainted,
-                "rollover_handoff_md": self._rollover_pending.get(key) or "",
-                "last_reset_at_ns": self._last_reset_at_ns.get(key) or 0,
-            }
-        return out
+        with self._lock:
+            agent = self._agents.get(agent_id)
+            if agent is None:
+                agent = _AgentScopeState(self._max_scopes)
+                if loaded is not None:
+                    agent.file_backed = True
+                    for s_name, raw_entry in loaded.items():
+                        if s_name != scope:
+                            agent.put_scope(s_name, _ScopeEntry.from_dict(raw_entry))
+                    if scope is not None and scope in loaded:
+                        agent.put_scope(scope, _ScopeEntry.from_dict(loaded[scope]))
+                self._agents.put(agent_id, agent)
+            elif (
+                scope is not None
+                and scope not in agent.scopes
+                and loaded is not None
+                and scope in loaded
+            ):
+                agent.put_scope(scope, _ScopeEntry.from_dict(loaded[scope]))
+            return agent
 
     def _persist_agent(self, agent_id: str) -> None:
         if self._data_dir is None:
@@ -234,26 +264,34 @@ class SessionLifecycleTracker:
         path = _scope_state_path(self._data_dir, agent_id)
         with self._io_lock:
             with self._lock:
-                scopes = self._snapshot_agent_scopes_locked(agent_id)
-                self._loaded_agents.add(agent_id)
-                self._file_backed_agents.add(agent_id)
+                agent = self._agents.get(agent_id)
+                if agent is None:
+                    return
+                ram_scopes = {s: e.to_dict() for s, e in agent.scopes.items()}
+                need_merge = agent.had_eviction
+                agent.file_backed = True
+            if need_merge:
+                on_disk = _read_scope_state_file(path) or {}
+                scopes_to_write = {**on_disk, **ram_scopes}
+            else:
+                scopes_to_write = ram_scopes
             try:
-                _write_scope_state_file(path, scopes)
+                _write_scope_state_file(path, scopes_to_write)
             except OSError as exc:
                 _log.warning("scope_state_write_failed", agent_id=agent_id, error=str(exc))
 
     def _hydrate_all_legacy_scopes_locked(
         self,
-        agent_id: str,
+        agent: _AgentScopeState,
         recent: Sequence[SessionRecord],
         *,
         profile: ExecutionProfileConfig,
         agent_dir: str,
     ) -> None:
         """Hydrate all legacy JSONL scopes before scope_state.json becomes authoritative."""
-        if agent_id in self._jsonl_migrated_agents or agent_id in self._file_backed_agents:
+        if agent.jsonl_migrated or agent.file_backed:
             return
-        self._jsonl_migrated_agents.add(agent_id)
+        agent.jsonl_migrated = True
         seen_in_scan: set[str] = set()
         for rec in reversed(recent):
             if rec.kind != "shift_end":
@@ -267,78 +305,78 @@ class SessionLifecycleTracker:
             if not isinstance(rec_scope, str) or not rec_scope or rec_scope in seen_in_scan:
                 continue
             seen_in_scan.add(rec_scope)
-            s_key = (agent_id, rec_scope)
-            if s_key in self._hydrated:
+            if rec_scope in agent.scopes:
                 continue
-            self._hydrated.put(s_key, None)
-            self._seen_scopes.put(s_key, None)
+            entry = _ScopeEntry(seen=True, hydrated=True)
             status = str(rec.data.get("status") or "")
             if status in _ABNORMAL_STATUSES or rec.data.get("session_tainted") is True:
-                self._tainted.put(s_key, None)
-                continue
-            if isinstance(receipt, dict) and profile.session_rollover_ratio > 0:
+                entry.tainted = True
+            elif isinstance(receipt, dict) and profile.session_rollover_ratio > 0:
                 peak_raw = receipt.get("peak_context_tokens", 0)
                 peak = int(peak_raw) if isinstance(peak_raw, int) else 0
                 threshold = int(profile.context_window_tokens * profile.session_rollover_ratio)
                 if peak > threshold:
-                    self._rollover_pending.put(
-                        s_key,
-                        build_rollover_handoff_md(
-                            session_scope=rec_scope,
-                            prior_shift_id=rec.shift_id,
-                            peak_context_tokens=peak,
-                            threshold_tokens=threshold,
-                            prior_summary=str(receipt.get("outcome_summary") or ""),
-                            agent_dir=agent_dir,
-                        ),
+                    entry.rollover_handoff_md = build_rollover_handoff_md(
+                        session_scope=rec_scope,
+                        prior_shift_id=rec.shift_id,
+                        peak_context_tokens=peak,
+                        threshold_tokens=threshold,
+                        prior_summary=str(receipt.get("outcome_summary") or ""),
+                        agent_dir=agent_dir,
                     )
+            agent.put_scope(rec_scope, entry)
 
     def _ensure_legacy_jsonl_hydrated(
         self,
         agent_id: str,
+        agent: _AgentScopeState,
         *,
-        file_loaded: bool,
         profile: ExecutionProfileConfig,
         agent_dir: str,
     ) -> None:
         """Migrate all legacy JSONL scopes once when scope_state.json does not exist yet."""
-        if file_loaded or self._sessions is None:
+        if self._sessions is None:
             return
         with self._lock:
-            if agent_id in self._jsonl_migrated_agents or agent_id in self._file_backed_agents:
+            if agent.file_backed or agent.jsonl_migrated:
                 return
         recent = self._sessions.read_recent(agent_id, limit=25)
         with self._lock:
             self._hydrate_all_legacy_scopes_locked(
-                agent_id, recent, profile=profile, agent_dir=agent_dir
+                agent, recent, profile=profile, agent_dir=agent_dir
             )
 
     def _evaluate_locked(
         self,
-        key: tuple[str, str],
+        agent: _AgentScopeState,
+        scope: str,
         *,
         work_completed_at_ns: int | None,
     ) -> tuple[SessionDecision, bool]:
-        scope = key[1]
-        last_reset = self._last_reset_at_ns.get(key) or 0
-        if key in self._tainted:
-            self._tainted.pop(key, None)
-            self._rollover_pending.pop(key, None)
+        entry = agent.scopes.get(scope)
+        last_reset = entry.last_reset_at_ns if entry is not None else 0
+        if entry is not None and entry.tainted:
+            entry.tainted = False
+            entry.rollover_handoff_md = ""
             if work_completed_at_ns is not None and work_completed_at_ns > last_reset:
-                self._last_reset_at_ns.put(key, work_completed_at_ns)
+                entry.last_reset_at_ns = work_completed_at_ns
             return SessionDecision(scope, True, "", "tainted", True), True
         closed_by_ts = work_completed_at_ns is not None and work_completed_at_ns > last_reset
         closed_by_ram = scope in self._closed_work_scopes
         if closed_by_ts or closed_by_ram:
             self._closed_work_scopes.pop(scope, None)
+            if entry is None:
+                entry = _ScopeEntry(hydrated=True)
+                agent.put_scope(scope, entry)
             if work_completed_at_ns is not None:
-                self._last_reset_at_ns.put(key, max(last_reset, work_completed_at_ns))
-            self._rollover_pending.pop(key, None)
+                entry.last_reset_at_ns = max(last_reset, work_completed_at_ns)
+            entry.rollover_handoff_md = ""
             return SessionDecision(scope, True, "", "work_closed", True), True
-        handoff = self._rollover_pending.pop(key, None) or ""
-        if handoff:
+        if entry is not None and entry.rollover_handoff_md:
+            handoff = entry.rollover_handoff_md
+            entry.rollover_handoff_md = ""
             return SessionDecision(scope, True, handoff, "context_rollover", True), True
-        fresh = key not in self._seen_scopes
+        fresh = entry is None or not entry.seen
         return SessionDecision(scope, False, "", "", fresh), False
 
     def decide(
@@ -357,14 +395,12 @@ class SessionLifecycleTracker:
             return SessionDecision(
                 session_scope=scope, reset_session=True, reset_reason="consolidation"
             )
-        file_loaded = self._ensure_agent_file_loaded(agent_id)
-        self._ensure_legacy_jsonl_hydrated(
-            agent_id, file_loaded=file_loaded, profile=profile, agent_dir=agent_dir
-        )
-        key = (agent_id, scope)
+        agent = self._ensure_agent_loaded(agent_id, scope=scope)
+        self._ensure_legacy_jsonl_hydrated(agent_id, agent, profile=profile, agent_dir=agent_dir)
         with self._lock:
-            self._hydrated.put(key, None)
-            decision, dirty = self._evaluate_locked(key, work_completed_at_ns=work_completed_at_ns)
+            decision, dirty = self._evaluate_locked(
+                agent, scope, work_completed_at_ns=work_completed_at_ns
+            )
         if dirty:
             self._persist_agent(agent_id)
         return decision
@@ -379,17 +415,18 @@ class SessionLifecycleTracker:
         agent_dir: str,
     ) -> None:
         """Update and persist taint or rollover state after a shift finishes."""
-        file_loaded = self._ensure_agent_file_loaded(agent_id)
-        self._ensure_legacy_jsonl_hydrated(
-            agent_id, file_loaded=file_loaded, profile=profile, agent_dir=agent_dir
-        )
-        key = (agent_id, session_scope)
+        agent = self._ensure_agent_loaded(agent_id, scope=session_scope)
+        self._ensure_legacy_jsonl_hydrated(agent_id, agent, profile=profile, agent_dir=agent_dir)
         with self._lock:
-            self._hydrated.put(key, None)
-            self._seen_scopes.put(key, None)
+            entry = agent.scopes.get(session_scope)
+            if entry is None:
+                entry = _ScopeEntry()
+                agent.put_scope(session_scope, entry)
+            entry.hydrated = True
+            entry.seen = True
             if result.status in _ABNORMAL_STATUSES:
-                self._tainted.put(key, None)
-                self._rollover_pending.pop(key, None)
+                entry.tainted = True
+                entry.rollover_handoff_md = ""
             elif result.status == "succeeded" and profile.session_rollover_ratio > 0:
                 peak = result.receipt.peak_context_tokens if result.receipt is not None else 0
                 threshold = int(profile.context_window_tokens * profile.session_rollover_ratio)
@@ -399,16 +436,13 @@ class SessionLifecycleTracker:
                         if result.receipt is not None
                         else result.summary
                     )
-                    self._rollover_pending.put(
-                        key,
-                        build_rollover_handoff_md(
-                            session_scope=session_scope,
-                            prior_shift_id=result.shift_id,
-                            peak_context_tokens=peak,
-                            threshold_tokens=threshold,
-                            prior_summary=summary,
-                            agent_dir=agent_dir,
-                        ),
+                    entry.rollover_handoff_md = build_rollover_handoff_md(
+                        session_scope=session_scope,
+                        prior_shift_id=result.shift_id,
+                        peak_context_tokens=peak,
+                        threshold_tokens=threshold,
+                        prior_summary=summary,
+                        agent_dir=agent_dir,
                     )
         self._persist_agent(agent_id)
 

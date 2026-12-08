@@ -1872,3 +1872,35 @@ def test_context_vm_legacy_jsonl_migration_preserves_other_tainted_scopes(
     )
     assert dec_b.reset_session is True
     assert dec_b.reset_reason == "tainted"
+
+
+def test_context_vm_reloads_and_preserves_evicted_durable_scopes(tmp_path: pathlib.Path) -> None:
+    """LRU eviction must neither drop on-disk tainted scopes nor skip reloading them."""
+    profile = ExecutionProfileConfig()
+    data_dir = tmp_path / "data"
+    vm = SessionLifecycleTracker(data_dir=data_dir, max_tracked_scopes=2)
+
+    # 1. Taint work-a (persisted to scope_state.json).
+    vm.record_outcome(
+        agent_id="ceo",
+        session_scope="work-work-a",
+        result=ShiftExecutionResult(shift_id="sh-fail-a", status="failed", summary="boom"),
+        profile=profile,
+        agent_dir="agents/ceo",
+    )
+    # 2. Churn 3 more scopes to evict work-a from RAM AND trigger subsequent file persists.
+    for slug in ("work-b", "work-c", "work-d"):
+        vm.record_outcome(
+            agent_id="ceo",
+            session_scope=f"work-{slug}",
+            result=ShiftExecutionResult(shift_id=f"sh-{slug}", status="succeeded", summary="ok"),
+            profile=profile,
+            agent_dir="agents/ceo",
+        )
+    # 3. Deciding work-a in the SAME process reloads durable taint from scope_state.json!
+    item_a = _inbox("ib-a", "ceo", "work.assigned", '{"work_id": "work-a"}', 10)
+    dec_a = vm.decide(
+        "ceo", [item_a], is_consolidation=False, profile=profile, agent_dir="agents/ceo"
+    )
+    assert dec_a.reset_session is True
+    assert dec_a.reset_reason == "tainted"

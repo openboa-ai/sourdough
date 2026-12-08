@@ -645,3 +645,42 @@ def test_github_repo_store_push_timeout_rolls_back_mirror_for_retry(
     retried = store.write_file(RepoWriteRequest(path="CHARTER.md", content=b"# Retried\n"))
     assert retried.commit_sha != before_sha
     assert _git_run(upstream_bare, "show", "main:CHARTER.md").stdout == "# Retried\n"
+
+
+def test_github_repo_store_cas_rollback_preserves_concurrent_commit(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CAS git update-ref rollback never clobbers a concurrent commit that advanced the branch."""
+    store, upstream_bare, _secrets, _ref = _setup_github_store_with_upstream(tmp_path)
+    real_run = subprocess.run
+    concurrent_sha: dict[str, str] = {}
+
+    def _advance_during_push(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        cmd = args[0] if args else kwargs.get("args")
+        if (
+            not concurrent_sha
+            and isinstance(cmd, list)
+            and len(cmd) >= 3
+            and cmd[0] == "git"
+            and cmd[1] == "push"
+            and cmd[2] == str(upstream_bare)
+        ):
+            # Simulate a concurrent mirror push advancing main before upstream push fails.
+            res_conc = store._mirror.write_file(
+                RepoWriteRequest(path="CONCURRENT.md", content=b"concurrent\n")
+            )
+            concurrent_sha["sha"] = res_conc.commit_sha
+            return subprocess.CompletedProcess(cmd, 1, b"", b"simulated upstream rejection")
+        return real_run(*args, **kwargs)  # type: ignore[call-overload,no-any-return]
+
+    monkeypatch.setattr("sourdough.runtime.repos.github.subprocess.run", _advance_during_push)
+    with pytest.raises(PreconditionFailedError, match="upstream push failed"):
+        store.write_file(RepoWriteRequest(path="CHARTER.md", content=b"# Board Write\n"))
+
+    assert concurrent_sha["sha"]
+    assert (
+        _git_run(store.bare_repo_path, "rev-parse", "refs/heads/main").stdout.strip()
+        == concurrent_sha["sha"]
+    )
+    assert store.read_file("CONCURRENT.md") == b"concurrent\n"

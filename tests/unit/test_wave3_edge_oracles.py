@@ -385,11 +385,13 @@ async def test_wave3_context_vm_lru_bounds_and_nats_resilience() -> None:
             agent_dir="agents/ceo",
         )
         tracker.mark_work_closed(f"w{i}")
-    assert len(tracker._tainted) == 3
-    assert len(tracker._seen_scopes) == 3
+    ceo_state = tracker._agents.get("ceo")
+    assert ceo_state is not None
+    assert len(ceo_state.scopes) == 3
     assert len(tracker._closed_work_scopes) == 3
-    assert ("ceo", "work-w5") in tracker._tainted
-    assert ("ceo", "work-w0") not in tracker._tainted
+    latest = ceo_state.scopes.get("work-w5")
+    assert latest is not None and latest.tainted and latest.seen
+    assert "work-w0" not in ceo_state.scopes
 
     nats_timeout = type("TimeoutError", (Exception,), {"__module__": "nats.errors"})
     env = EventEnvelope("ev-nats-1", "work.created", "test", "system")
