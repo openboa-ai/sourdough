@@ -45,7 +45,12 @@ from sourdough.foundation.config import ConfigManager
 from sourdough.foundation.contracts.connector import NormalizedInboundEvent
 from sourdough.foundation.contracts.proxy import ActionCallRequest
 from sourdough.foundation.contracts.repos import RepoWriteRequest
-from sourdough.foundation.contracts.state_models import PolicyStatementRecord
+from sourdough.foundation.contracts.state_models import (
+    AgentRecord,
+    PolicyStatementRecord,
+    ShiftRecord,
+    WorkItemRecord,
+)
 from sourdough.foundation.errors import (
     ExternalTransportError,
     OutcomeUnknownError,
@@ -166,15 +171,29 @@ def _build_github_mock_upstream(state_box: dict[str, Any]) -> httpx.MockTranspor
 
     def _mock_upstream(req: httpx.Request) -> httpx.Response:
         if req.url.host == "api.github.com":
-            assert req.url.path == "/repos/openboa/sourdough/pulls"
+            if req.url.path == "/issues":
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "number": 101,
+                            "title": "Composable 3-Channel SPI",
+                            "repository": {"full_name": "openboa/sourdough"},
+                            "user": {"login": "alice"},
+                            "state": "open",
+                            "updated_at": "2026-12-08T10:00:00Z",
+                        }
+                    ],
+                )
+            assert req.url.path == "/user/repos"
             return httpx.Response(
                 200,
                 json=[
                     {
-                        "number": 101,
-                        "title": "Composable 3-Channel SPI",
-                        "user": {"login": "alice"},
-                        "state": "open",
+                        "full_name": "openboa/sourdough",
+                        "default_branch": "main",
+                        "open_issues_count": 3,
+                        "visibility": "public",
                         "updated_at": "2026-12-08T10:00:00Z",
                     }
                 ],
@@ -220,11 +239,14 @@ async def _assert_github_reconcile_webhook_and_view(
     assert wh_res.accepted_events == 1
     assert any(e.topic == "connector.github.pull_request" for e in events.events)
 
-    view_res = await svc.fetch_view(
-        "github", "open_pull_requests", params={"owner": "openboa", "repo": "sourdough"}
-    )
-    assert view_res["layout"] == "table"
-    assert view_res["data"]["rows"][0]["author"] == "alice"
+    # Both default GitHub preset views render directly from Board without required parameters.
+    issues_view = await svc.fetch_view("github", "open_issues", params={})
+    assert issues_view["layout"] == "table"
+    assert issues_view["data"]["rows"][0]["author"] == "alice"
+    assert issues_view["data"]["rows"][0]["repository"] == "openboa/sourdough"
+    repos_view = await svc.fetch_view("github", "repositories", params={})
+    assert repos_view["layout"] == "table"
+    assert repos_view["data"]["rows"][0]["full_name"] == "openboa/sourdough"
 
 
 @pytest.mark.asyncio
@@ -802,30 +824,41 @@ async def test_plane1_app_view_registry_default_branch_iam_metrics_and_admin_end
                 ActionCallRequest("agent:restricted", "view.render", {"view_id": "ops-overview"})
             )
         ).data
-        blocks = {b["id"]: b for b in denied["blocks"]}
-        assert blocks["ext_kpis"]["error_code"] == "policy_denied"
-        assert blocks["ext_kpis"]["data"] is None
+        assert denied["trust"] == "untrusted_external" and denied["sources"] == [
+            "connector:demo_svc"
+        ]
+        blocks = {b["id"]: b for b in denied["result"]["blocks"]}
+        assert (
+            blocks["ext_kpis"]["error_code"] == "policy_denied"
+            and blocks["ext_kpis"]["data"] is None
+        )
         assert view_fetch_hits["count"] == 0
         assert blocks["items_arr"]["data"] == {"items": [{"id": 1, "name": "Alpha"}]}
         assert "All systems nominal" in blocks["brief_md"]["data"]["markdown"]
         assert blocks["m_scorecard"]["data"]["scope"] == "company"
         assert blocks["m_budget"]["data"]["daily_spend_usd"] == 1.25
-        assert blocks["m_work"]["data"]["total"] == 0
-        assert blocks["m_ready"]["data"]["mode"] == "baseline"
+        assert (
+            blocks["m_work"]["data"]["total"] == 0
+            and blocks["m_ready"]["data"]["mode"] == "baseline"
+        )
 
         ok = (
             await gateway.call_action(
                 ActionCallRequest("agent:authorized", "view.render", {"view_id": "ops-overview"})
             )
         ).data
-        assert {b["id"]: b for b in ok["blocks"]}["ext_kpis"]["data"] == {
+        assert ok["trust"] == "untrusted_external" and ok["truncated"] is False
+        assert {b["id"]: b for b in ok["result"]["blocks"]}["ext_kpis"]["data"] == {
             "items": [{"label": "Queue", "value": 7}]
         }
         assert view_fetch_hits["count"] == 1
 
         with TestClient(app) as client:
             assert client.get("/v1/admin/views").json()["branch"] == "trunk"
-            assert client.get("/v1/admin/views/ops-overview/render").status_code == 200
+            board_render = client.get("/v1/admin/views/ops-overview/render")
+            assert board_render.status_code == 200
+            # Board endpoint returns clean unframed DTO directly.
+            assert "blocks" in board_render.json() and "trust" not in board_render.json()
             assert view_fetch_hits["count"] == 1
             assert client.get("/v1/admin/views/ops-overview/render?refresh=true").status_code == 200
             assert view_fetch_hits["count"] == 2
@@ -856,4 +889,123 @@ async def test_plane1_app_view_registry_default_branch_iam_metrics_and_admin_end
             assert trav["parse_error"] is not None and trav["blocks"] == []
     finally:
         await connectors.aclose()
+        state.close()
+
+
+@pytest.mark.asyncio
+async def test_core_metric_scorecard_and_nested_budget_snapshot_projection(
+    tmp_path: pathlib.Path,
+) -> None:
+    """scorecard reads shifts_total/works_completed & budget_status projects nested company caps."""
+    clk = _FakeClock()
+    state = SqlStateStore.from_data_dir(tmp_path / "state")
+    repo = LocalGitRepoStore(tmp_path / "repo.git", default_branch="main")
+    repo.ensure_repo(
+        initial_files={
+            "company/widgets/metrics.json": json.dumps(
+                {
+                    "version": 1,
+                    "id": "company-metrics",
+                    "title": "Company Metrics",
+                    "blocks": [
+                        {
+                            "id": "sc",
+                            "title": "Scorecard",
+                            "layout": "metrics",
+                            "source": {"kind": "core_metric", "metric": "scorecard"},
+                        },
+                        {
+                            "id": "bg",
+                            "title": "Budgets",
+                            "layout": "metrics",
+                            "source": {"kind": "core_metric", "metric": "budget_status"},
+                        },
+                    ],
+                }
+            ).encode("utf-8"),
+        }
+    )
+    now = clk.now_ns()
+    with state.begin_write() as uow:
+        uow.agents.insert(
+            AgentRecord(
+                agent_id="worker",
+                name="Worker",
+                role="Engineer",
+                agent_dir="agents/worker",
+                mission="Ship",
+                adapter="acp",
+                provider="openai_codex",
+                execution_profile_ref="default",
+                fencing_token=1,
+                status="active",
+                created_at_ns=now,
+            )
+        )
+        uow.scheduler.insert_shift(ShiftRecord("sh-1", "worker", 1, "{}", "running", now - 1000))
+        uow.scheduler.finish_shift("sh-1", status="succeeded", finished_at_ns=now - 500)
+        uow.collab.create_work_item(
+            WorkItemRecord(
+                work_id="wk-1",
+                title="Done task",
+                description="d",
+                kind="work",
+                status="done",
+                priority=2,
+                version=1,
+                links_json="[]",
+                created_by="board:owner",
+                assignee_id="worker",
+                created_at_ns=now - 1000,
+                updated_at_ns=now - 500,
+                completed_at_ns=now - 500,
+            )
+        )
+        uow.commit()
+
+    from sourdough.company.connectors.app_views import AppViewRegistry, AppViewRegistryDeps
+    from sourdough.foundation.config import RuntimeConfig
+    from sourdough.foundation.errors import NotFoundError
+
+    def _missing_conn(name: str) -> Any:
+        raise NotFoundError(name)
+
+    async def _no_fetch(*_args: object, **_kwargs: object) -> dict[str, Any]:
+        return {}
+
+    registry = AppViewRegistry(
+        AppViewRegistryDeps(
+            repo=repo,
+            state=state,
+            config_provider=RuntimeConfig,
+            get_connector=_missing_conn,
+            fetch_connector_view=_no_fetch,
+            budget_status_provider=lambda: {
+                "enabled": True,
+                "day_start_ns": 100,
+                "resets_at_ns": 200,
+                "company": {
+                    "usd_used_minor": 12_500_000,
+                    "usd_limit_minor": 50_000_000,
+                    "tokens_used": 42_000,
+                    "tokens_limit": 200_000,
+                },
+                "by_agent": [{"agent_id": "worker"}],
+            },
+            clock=clk,
+        )
+    )
+    try:
+        rendered = await registry.render_view("company-metrics", actor_id="board:owner")
+        by_id = {b.id: b.data for b in rendered.blocks}
+        sc_items = {it["label"]: it["value"] for it in by_id["sc"]["items"]}  # type: ignore[index]
+        assert sc_items["Total Shifts"] == 1
+        assert sc_items["Work Completed"] == 1
+        bg_items = {it["label"]: it["value"] for it in by_id["bg"]["items"]}  # type: ignore[index]
+        assert bg_items["USD Used (Minor)"] == 12_500_000
+        assert bg_items["USD Limit (Minor)"] == 50_000_000
+        assert bg_items["Tokens Used"] == 42_000
+        assert bg_items["Tokens Limit"] == 200_000
+        assert bg_items["Active Agents"] == 1
+    finally:
         state.close()

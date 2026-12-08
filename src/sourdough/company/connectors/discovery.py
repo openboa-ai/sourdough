@@ -369,7 +369,18 @@ async def invoke_app_view_action(
     rendered = await app_views.render_view(
         raw_vid.strip(), actor_id=request.actor_id, refresh=raw_refresh
     )
-    return app_view_render_to_dict(rendered)
+    payload = app_view_render_to_dict(rendered)
+    ext_connectors = sorted(
+        {b.connector for b in rendered.blocks if b.source_kind == "connector_view" and b.connector}
+    )
+    if ext_connectors:
+        source_name = ext_connectors[0] if len(ext_connectors) == 1 else f"view:{rendered.id}"
+        framed = frame_untrusted_result(
+            source_name, payload, max_bytes=MAX_CONNECTOR_RESPONSE_BYTES
+        )
+        framed["sources"] = [f"connector:{name}" for name in ext_connectors]
+        return framed
+    return payload
 
 
 __all__ = [

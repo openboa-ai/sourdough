@@ -56,6 +56,7 @@ class HttpViewConfig(BaseModel):
     fields: dict[str, str] = Field(default_factory=dict)
     max_rows: int = Field(default=200, ge=1, le=1000)
     headers: dict[str, str] = Field(default_factory=dict)
+    default_params: dict[str, str] = Field(default_factory=dict)
 
 
 class HttpWebhookConfig(BaseModel):
@@ -149,6 +150,7 @@ class HttpViewChannelConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     base_url: str | None = None
+    default_params: dict[str, str] = Field(default_factory=dict)
     views: dict[str, HttpViewConfig] = Field(default_factory=dict)
 
 

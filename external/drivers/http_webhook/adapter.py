@@ -120,7 +120,8 @@ async def execute_http_view_fetch(
     if auth is not None and spec.auth_mode == "shared":
         auth.apply_outbound_headers(headers)
     resolved_base = resolve_endpoint_url(spec.url, base_url)
-    interpolated, remaining = interpolate_path_params(resolved_base, params)
+    effective_params: dict[str, Any] = {**spec.default_params, **params}
+    interpolated, remaining = interpolate_path_params(resolved_base, effective_params)
     resp = await http.request(
         "GET", append_query_params(interpolated, remaining), headers=headers, timeout_seconds=15.0
     )

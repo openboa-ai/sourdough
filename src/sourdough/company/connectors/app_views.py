@@ -365,20 +365,33 @@ class AppViewRegistry:
                 **sc,
                 "items": [
                     {"label": "Window Days", "value": sc["window_days"]},
-                    {"label": "Total Shifts", "value": totals.get("total_shifts", 0)},
+                    {"label": "Total Shifts", "value": totals.get("shifts_total", 0)},
                     {"label": "Success Rate", "value": totals.get("shift_success_rate")},
-                    {"label": "Work Completed", "value": totals.get("work_completed", 0)},
+                    {"label": "Work Completed", "value": totals.get("works_completed", 0)},
                 ],
             }
         if metric == "budget_status":
             if self._deps.budget_status_provider is None:
                 return {"available": False, "items": [{"label": "Budget Guard", "value": "n/a"}]}
             snap = _normalize_arbitrary_mapping(self._deps.budget_status_provider())
-            items = [
-                {"label": k.replace("_", " ").title(), "value": v}
-                for k, v in snap.items()
-                if isinstance(v, (str, int, float, bool))
-            ]
+            comp = snap.get("company")
+            if isinstance(comp, Mapping):
+                items: list[dict[str, Any]] = [
+                    {"label": "Enabled", "value": snap.get("enabled", True)},
+                    {"label": "USD Used (Minor)", "value": comp.get("usd_used_minor", 0)},
+                    {"label": "USD Limit (Minor)", "value": comp.get("usd_limit_minor")},
+                    {"label": "Tokens Used", "value": comp.get("tokens_used", 0)},
+                    {"label": "Tokens Limit", "value": comp.get("tokens_limit")},
+                ]
+                by_agent = snap.get("by_agent")
+                if isinstance(by_agent, list):
+                    items.append({"label": "Active Agents", "value": len(by_agent)})
+            else:
+                items = [
+                    {"label": k.replace("_", " ").title(), "value": v}
+                    for k, v in snap.items()
+                    if isinstance(v, (str, int, float, bool))
+                ]
             return {**snap, "items": items}
         if metric == "work_summary":
             with self._deps.state.begin_read() as ro:

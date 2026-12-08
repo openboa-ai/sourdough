@@ -341,8 +341,9 @@ class HttpViewDriver:
         spec = config.views.get(view_id)
         if spec is None:
             raise NotFoundError(f"HttpViewDriver has no view '{view_id}'.")
+        merged_params: dict[str, Any] = {**config.default_params, **spec.default_params, **params}
         return await execute_http_view_fetch(
-            spec, view_id, params, base_url=config.base_url, http=http, auth=auth
+            spec, view_id, merged_params, base_url=config.base_url, http=http, auth=auth
         )
 
 

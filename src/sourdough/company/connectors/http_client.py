@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import http.cookiejar
 import ssl
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
@@ -30,6 +31,23 @@ from sourdough.foundation.telemetry import current_trace_id
 
 _MAX_REDIRECTS = 5
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+class _NoOpCookieJar(http.cookiejar.CookieJar):
+    """Stateless CookieJar preventing Set-Cookie persistence across pooled requests."""
+
+    def set_cookie(self, cookie: http.cookiejar.Cookie) -> None:
+        del cookie
+
+    def extract_cookies(self, response: Any, request: Any) -> None:
+        del response, request
+
+    def add_cookie_header(self, request: Any) -> None:
+        del request
+
+
+def _stateless_cookies() -> http.cookiejar.CookieJar:
+    return _NoOpCookieJar()
 
 
 @dataclass(frozen=True, slots=True)
@@ -323,6 +341,7 @@ class PinnedSsrfHttpClient:
             transport = self._owned_transport
         self._client = httpx.AsyncClient(
             transport=transport,
+            cookies=_stateless_cookies(),
             follow_redirects=False,
             trust_env=False,
         )
@@ -439,6 +458,7 @@ class PinnedSsrfHttpClient:
             async with (
                 httpx.AsyncClient(
                     transport=sse_transport,
+                    cookies=_stateless_cookies(),
                     follow_redirects=False,
                     timeout=timeout,
                     trust_env=False,

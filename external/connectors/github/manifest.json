@@ -33,29 +33,30 @@
         "config": {
           "base_url": "https://api.github.com",
           "views": {
-            "open_pull_requests": {
-              "title": "Open Pull Requests",
+            "repositories": {
+              "title": "Repositories",
               "layout": "table",
-              "url": "{base_url}/repos/{owner}/{repo}/pulls?state=open",
+              "url": "{base_url}/user/repos?sort=updated&per_page=30",
               "ttl_seconds": 30,
               "root_path": "items",
               "fields": {
-                "number": "number",
-                "title": "title",
-                "author": "user.login",
-                "state": "state",
+                "full_name": "full_name",
+                "default_branch": "default_branch",
+                "open_issues": "open_issues_count",
+                "visibility": "visibility",
                 "updated_at": "updated_at"
               }
             },
-            "recent_issues": {
-              "title": "Recent Issues",
+            "open_issues": {
+              "title": "Open Issues & Pull Requests",
               "layout": "table",
-              "url": "{base_url}/repos/{owner}/{repo}/issues?state=open",
+              "url": "{base_url}/issues?filter=all&state=open&per_page=50",
               "ttl_seconds": 30,
               "root_path": "items",
               "fields": {
                 "number": "number",
                 "title": "title",
+                "repository": "repository.full_name",
                 "author": "user.login",
                 "state": "state",
                 "updated_at": "updated_at"
@@ -105,7 +106,7 @@
       "action_patterns": ["connector.{name}.*"]
     }
   ],
-  "default_views_hint": ["open_pull_requests", "recent_issues"],
+  "default_views_hint": ["repositories", "open_issues"],
   "event_topics": ["push", "pull_request", "issues", "check_run"],
   "agent_guide": "Unified GitHub connector (Remote MCP actions, signed webhooks, REST table views). Inspect approved tools via connector.list(detail=true) and sd describe. Prefer read-only get/list actions first and provide idempotency keys for mutating calls."
 }

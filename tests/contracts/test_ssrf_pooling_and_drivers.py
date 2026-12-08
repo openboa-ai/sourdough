@@ -825,3 +825,53 @@ async def test_ssrf_pooled_transport_sse_isolation_cross_origin_redirect_and_ipv
             await client6.aclose()
     finally:
         srv6.stop()
+
+
+@pytest.mark.asyncio
+async def test_pooled_http_client_disables_implicit_cookie_persistence_and_view_defaults() -> None:
+    """Set-Cookie from call #1 must never leak onto pooled call #2; view default_params work."""
+    seen_cookies: list[str | None] = []
+    seen_paths: list[str] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        seen_cookies.append(req.headers.get("cookie"))
+        seen_paths.append(req.url.path)
+        if req.url.path == "/login":
+            return httpx.Response(
+                200, headers={"Set-Cookie": "sid=secret-session; Path=/"}, json={}
+            )
+        return httpx.Response(200, json=[{"id": 1}])
+
+    client = PinnedSsrfHttpClient(
+        SsrfPolicy(allowed_hosts=("api.example.com",)),
+        transport=httpx.MockTransport(_handler),
+        resolver=_make_resolver(["93.184.216.34"]),
+    )
+    try:
+        await client.request("GET", "https://api.example.com/login")
+        await client.request("GET", "https://api.example.com/public")
+        assert seen_cookies == [None, None]
+
+        # Verify HttpViewDriver default_params precedence: channel < view < caller.
+        view_drv = HttpViewDriver()
+        cfg = view_drv.config_schema().model_validate(
+            {
+                "base_url": "https://api.example.com",
+                "default_params": {"owner": "ch-org", "repo": "ch-repo"},
+                "views": {
+                    "prs": {
+                        "title": "PRs",
+                        "layout": "table",
+                        "url": "{base_url}/repos/{owner}/{repo}/pulls",
+                        "default_params": {"repo": "view-repo"},
+                        "root_path": "items",
+                    }
+                },
+            }
+        )
+        await view_drv.fetch_view(cfg, "prs", {}, http=client, auth=None)
+        assert seen_paths[-1] == "/repos/ch-org/view-repo/pulls"
+        await view_drv.fetch_view(cfg, "prs", {"repo": "caller-repo"}, http=client, auth=None)
+        assert seen_paths[-1] == "/repos/ch-org/caller-repo/pulls"
+    finally:
+        await client.aclose()
