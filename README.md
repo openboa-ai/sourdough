@@ -10,16 +10,17 @@ Sourdough is an industry-neutral autonomous operating system for AI-staffed orga
 # 1. Build the Plane 2 agent sandbox image referenced by deploy/docker-compose.yml
 docker build -f deploy/agent-sandbox.Dockerfile -t sourdough-agent:dev .
 
-# 2. Start Control Plane (:8080 admin, :8000 internal sandbox proxy)
+# 2. Start Control Plane (:8080 admin forwarded to 127.0.0.1:8080, :8000 internal sandbox proxy)
 docker compose -f deploy/docker-compose.yml up -d
 
-# 3. Check liveness and bootstrap the founding company (uses bundled template; pass --charter <path> to customize)
-#    Run via the control-plane container, or install the host CLI with `pip install .` to invoke `sourdough` directly.
-docker compose -f deploy/docker-compose.yml exec control-plane sourdough health
-docker compose -f deploy/docker-compose.yml exec control-plane sourdough init
+# 3. Check liveness and bootstrap the founding company (pass --charter <path> to customize)
+#    Inside the container, admin_ingress binds to http://control-plane-admin:8080 and templates live in /opt/templates/founding.
+#    (Alternatively, install the host CLI via `pip install .` and run `sourdough health`, `sourdough init`, `sourdough status` against 127.0.0.1:8080.)
+docker compose -f deploy/docker-compose.yml exec control-plane sourdough --admin-url http://control-plane-admin:8080 health
+docker compose -f deploy/docker-compose.yml exec control-plane sourdough --admin-url http://control-plane-admin:8080 init --template /opt/templates/founding
 
-# 4. Inspect company status or open the optional Board Client at :8080
-docker compose -f deploy/docker-compose.yml exec control-plane sourdough status
+# 4. Inspect company status or open the optional Board Client at http://127.0.0.1:8080
+docker compose -f deploy/docker-compose.yml exec control-plane sourdough --admin-url http://control-plane-admin:8080 status
 ```
 
 See [Deployment & Runbooks](docs/security/deployment-and-runbooks.md) for local Python, Kubernetes, PostgreSQL, and NATS setups.

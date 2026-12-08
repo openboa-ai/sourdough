@@ -10,16 +10,17 @@
 # 1. Build the Plane 2 agent sandbox image referenced by SOURDOUGH_SANDBOX_IMAGE
 docker build -f deploy/agent-sandbox.Dockerfile -t sourdough-agent:dev .
 
-# 2. Start Control Plane (:8080 admin, :8000 internal sandbox network) + restricted docker-proxy
+# 2. Start Control Plane (:8080 admin forwarded to 127.0.0.1:8080, :8000 internal sandbox network) + restricted docker-proxy
 docker compose -f deploy/docker-compose.yml up -d
 
-# 3. Verify health & initialize founding company (uses bundled template; pass --charter <path> to customize)
-#    Invoke via the control-plane container, or install the host CLI with `pip install .` to run `sourdough` directly.
-docker compose -f deploy/docker-compose.yml exec control-plane sourdough health
-docker compose -f deploy/docker-compose.yml exec control-plane sourdough init
+# 3. Verify health & initialize founding company (pass --charter <path> to customize)
+#    Inside the container, admin_ingress binds to http://control-plane-admin:8080 and templates live in /opt/templates/founding.
+#    (With host CLI installed via `pip install .`, run `sourdough health`, `sourdough init`, `sourdough status` against 127.0.0.1:8080.)
+docker compose -f deploy/docker-compose.yml exec control-plane sourdough --admin-url http://control-plane-admin:8080 health
+docker compose -f deploy/docker-compose.yml exec control-plane sourdough --admin-url http://control-plane-admin:8080 init --template /opt/templates/founding
 
 # 4. Inspect status & connect optional Board Client at http://127.0.0.1:8080
-docker compose -f deploy/docker-compose.yml exec control-plane sourdough status
+docker compose -f deploy/docker-compose.yml exec control-plane sourdough --admin-url http://control-plane-admin:8080 status
 ```
 
 ### Immutable OCI Packaging & Externalized Binding (`deploy/`)
