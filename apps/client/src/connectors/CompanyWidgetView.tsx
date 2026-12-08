@@ -29,7 +29,13 @@ function renderedBlockToView(block: AppViewRenderedBlock): ConnectorViewResponse
   };
 }
 
-export function CompanyWidgetView({ widgetPath }: { widgetPath: string }) {
+export function CompanyWidgetView({
+  widgetPath,
+  embedded = false,
+}: {
+  widgetPath: string;
+  embedded?: boolean;
+}) {
   const { client, data, openRepoFile } = useCompany();
   const widget =
     data.repoWidgets.find((w) => w.path === widgetPath || w.id === widgetPath) ?? null;
@@ -118,8 +124,9 @@ export function CompanyWidgetView({ widgetPath }: { widgetPath: string }) {
         onRefresh: () => void fetchRendered(true),
       }))
     : (widget.manifest?.blocks ?? []).map((block) => {
-        const sourceLabel =
-          block.source.kind === "connector_view"
+        const sourceLabel = !block.source
+          ? "pending"
+          : block.source.kind === "connector_view"
             ? `connector:${block.source.connector}/${block.source.view_id}`
             : block.source.kind === "repo_file"
               ? `/repo/${block.source.path}`
@@ -139,62 +146,68 @@ export function CompanyWidgetView({ widgetPath }: { widgetPath: string }) {
 
   const parseError = rendered?.parse_error ?? widget.parseError;
 
-  return (
-    <div className="sd-stage-inner">
-      <Stack gap={16}>
-        <Inline justify="between" align="center" gap={12} wrap>
-          <Stack gap={4}>
-            <Inline gap={8} align="center" wrap>
+  const inner = (
+    <Stack gap={16}>
+      <Inline justify="between" align="center" gap={12} wrap>
+        <Stack gap={4}>
+          <Inline gap={8} align="center" wrap>
+            {embedded ? (
+              <h2 className="sd-md-h2" style={{ margin: 0 }}>
+                {widget.title}
+              </h2>
+            ) : (
               <h1 className="sd-md-h1" style={{ margin: 0 }}>
                 {widget.title}
               </h1>
-              <Badge tone="brand" dot={false}>
-                Company View
+            )}
+            <Badge tone="brand" dot={false}>
+              Company View
+            </Badge>
+            {refreshSeconds && (
+              <Badge tone="neutral" dot={false}>
+                Auto {refreshSeconds}s
               </Badge>
-              {refreshSeconds && (
-                <Badge tone="neutral" dot={false}>
-                  Auto {refreshSeconds}s
-                </Badge>
-              )}
-            </Inline>
-            <Text variant="help">
-              {widget.description ? `${widget.description} · ` : ""}
-              {widget.path}
-            </Text>
-          </Stack>
-
-          <Inline gap={8}>
-            <Button
-              size="compact"
-              emphasis="quiet"
-              onClick={() => openRepoFile(widget.path)}
-            >
-              View source
-            </Button>
-            <Button
-              size="compact"
-              emphasis="soft"
-              onClick={() => void fetchRendered(true)}
-            >
-              Refresh all
-            </Button>
+            )}
           </Inline>
+          <Text variant="help">
+            {widget.description ? `${widget.description} · ` : ""}
+            {widget.path}
+          </Text>
+        </Stack>
+
+        <Inline gap={8}>
+          <Button
+            size="compact"
+            emphasis="quiet"
+            onClick={() => openRepoFile(widget.path)}
+          >
+            View source
+          </Button>
+          <Button
+            size="compact"
+            emphasis="soft"
+            onClick={() => void fetchRendered(true)}
+          >
+            Refresh all
+          </Button>
         </Inline>
+      </Inline>
 
-        {parseError && (
-          <Notice tone="warning" title="Widget manifest issue">
-            {parseError}
-          </Notice>
-        )}
+      {parseError && (
+        <Notice tone="warning" title="Widget manifest issue">
+          {parseError}
+        </Notice>
+      )}
 
-        {renderError && (
-          <Notice tone="danger" title="View render failed">
-            {renderError}
-          </Notice>
-        )}
+      {renderError && (
+        <Notice tone="danger" title="View render failed">
+          {renderError}
+        </Notice>
+      )}
 
-        {gridItems.length > 0 && <WidgetGridRenderer items={gridItems} />}
-      </Stack>
-    </div>
+      {gridItems.length > 0 && <WidgetGridRenderer items={gridItems} />}
+    </Stack>
   );
+
+  return embedded ? inner : <div className="sd-stage-inner">{inner}</div>;
 }

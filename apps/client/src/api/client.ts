@@ -1,3 +1,5 @@
+import createClient, { type Client } from "openapi-fetch";
+import type { components, paths } from "./schema";
 import type {
   AdminOverview,
   AdminStatus,
@@ -21,24 +23,53 @@ import type {
   ShiftTranscript,
 } from "./types";
 
+type Schemas = components["schemas"];
+
 export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 
-interface RequestOptions {
+export interface RequestOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
+  actorId?: string;
+}
+
+export interface AdminApiErrorDetails {
+  detail?: string;
+  hint?: string;
+  retryable?: boolean;
+  retryClass?: string;
+  traceId?: string;
 }
 
 export class AdminApiError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly detail: string;
   readonly hint?: string;
+  readonly retryable?: boolean;
+  readonly retryClass?: string;
+  readonly traceId?: string;
 
-  constructor(status: number, code: string, message: string, hint?: string) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    hintOrDetails?: string | AdminApiErrorDetails,
+  ) {
     super(message);
     this.name = "AdminApiError";
     this.status = status;
     this.code = code;
-    this.hint = hint;
+    if (typeof hintOrDetails === "string") {
+      this.detail = message;
+      this.hint = hintOrDetails;
+    } else {
+      this.detail = hintOrDetails?.detail ?? message;
+      this.hint = hintOrDetails?.hint;
+      this.retryable = hintOrDetails?.retryable;
+      this.retryClass = hintOrDetails?.retryClass;
+      this.traceId = hintOrDetails?.traceId;
+    }
   }
 }
 
@@ -50,19 +81,43 @@ export function isAbortError(err: unknown): boolean {
   );
 }
 
-function normalizeHeaders(headers?: HeadersInit): Record<string, string> {
-  if (!headers) return {};
-  if (headers instanceof Headers) {
-    const out: Record<string, string> = {};
-    headers.forEach((value, key) => {
-      out[key] = value;
-    });
-    return out;
+const CANONICAL_HEADER_NAMES: Record<string, string> = {
+  accept: "Accept",
+  authorization: "Authorization",
+  "content-type": "Content-Type",
+  "x-sourdough-actor": "X-Sourdough-Actor",
+};
+
+function isRequestLike(input: RequestInfo | URL): input is Request {
+  return (
+    typeof input === "object" &&
+    input !== null &&
+    !(input instanceof URL) &&
+    "url" in input &&
+    "headers" in input &&
+    typeof (input as Request).text === "function"
+  );
+}
+
+function headersToRecord(headers?: HeadersInit): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!headers) return out;
+  let entries: Iterable<[string, string]>;
+  if (
+    typeof (headers as Headers).entries === "function" &&
+    typeof (headers as Headers).get === "function"
+  ) {
+    entries = (headers as Headers).entries();
+  } else if (Array.isArray(headers)) {
+    entries = headers;
+  } else {
+    entries = Object.entries(headers);
   }
-  if (Array.isArray(headers)) {
-    return Object.fromEntries(headers);
+  for (const [key, value] of entries) {
+    const canonical = CANONICAL_HEADER_NAMES[key.toLowerCase()] ?? key;
+    out[canonical] = value;
   }
-  return { ...headers };
+  return out;
 }
 
 function createTimedSignal(
@@ -120,46 +175,138 @@ function createTimedSignal(
   };
 }
 
+function parseProblemError(response: Response, rawError: unknown): AdminApiError {
+  if (rawError && typeof rawError === "object") {
+    const obj = rawError as Record<string, unknown>;
+    const status = typeof obj.status === "number" ? obj.status : response.status;
+    const code = typeof obj.code === "string" && obj.code ? obj.code : `http_${response.status}`;
+    const detail =
+      typeof obj.detail === "string" && obj.detail
+        ? obj.detail
+        : typeof obj.title === "string" && obj.title
+          ? obj.title
+          : `Request failed with HTTP ${response.status}`;
+    return new AdminApiError(status, code, detail, {
+      detail,
+      hint: typeof obj.hint === "string" && obj.hint ? obj.hint : undefined,
+      retryable: typeof obj.retryable === "boolean" ? obj.retryable : undefined,
+      retryClass:
+        typeof obj.retry_class === "string" && obj.retry_class ? obj.retry_class : undefined,
+      traceId: typeof obj.trace_id === "string" && obj.trace_id ? obj.trace_id : undefined,
+    });
+  }
+  const detail =
+    typeof rawError === "string" && rawError.trim()
+      ? rawError.trim()
+      : `Request failed with HTTP ${response.status}`;
+  return new AdminApiError(response.status, `http_${response.status}`, detail, { detail });
+}
+
+type CallContext = {
+  headers: Record<string, string>;
+  fetch: typeof globalThis.fetch;
+};
+
 export class SourdoughAdminClient {
   readonly baseUrl: string;
   private readonly token: string;
   private readonly defaultTimeoutMs: number;
+  private readonly actorId: string;
+  readonly raw: Client<paths>;
 
-  constructor(baseUrl: string, token = "", defaultTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS) {
+  constructor(
+    baseUrl: string,
+    token = "",
+    defaultTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+    actorId = "",
+  ) {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
     this.token = token.trim();
     this.defaultTimeoutMs = defaultTimeoutMs;
+    this.actorId = actorId.trim();
+    this.raw = createClient<paths>({
+      baseUrl: this.baseUrl,
+      headers: this.buildHeaders(),
+      fetch: (...args) => globalThis.fetch(...args),
+    });
   }
 
-  private headers(extra?: HeadersInit): Record<string, string> {
-    const out: Record<string, string> = {
-      Accept: "application/json",
-      ...normalizeHeaders(extra),
-    };
+  private buildHeaders(opts?: RequestOptions): Record<string, string> {
+    const out: Record<string, string> = { Accept: "application/json" };
     if (this.token) {
       out.Authorization = `Bearer ${this.token}`;
+    }
+    const actor = (opts?.actorId ?? this.actorId).trim();
+    if (actor) {
+      out["X-Sourdough-Actor"] = actor;
     }
     return out;
   }
 
-  private async request<T>(
-    path: string,
-    init?: RequestInit,
+  private async exec<T>(
+    invoke: (ctx: CallContext) => Promise<{
+      data?: unknown;
+      error?: unknown;
+      response: Response;
+    }>,
     opts?: RequestOptions,
   ): Promise<T> {
-    const callerSignal = opts?.signal ?? init?.signal ?? undefined;
+    const callerSignal = opts?.signal;
     const timeoutMs = opts?.timeoutMs ?? this.defaultTimeoutMs;
     const { signal, didTimeout, cleanup } = createTimedSignal(timeoutMs, callerSignal);
+    const headers = this.buildHeaders(opts);
+    let seenResponse: Response | null = null;
 
-    let res: Response;
+    // Unwrap openapi-fetch's Request into standard (url, init) for dynamic globalThis.fetch
+    // so both real browsers/Node and standard Vitest fetch stubs receive url, method, body, headers, and signal.
+    const requestFetch: typeof globalThis.fetch = async (input, init) => {
+      if (signal.aborted) {
+        throw new DOMException("The operation was aborted.", "AbortError");
+      }
+      if (isRequestLike(input)) {
+        const method = input.method || "GET";
+        const mergedHeaders = {
+          ...headersToRecord(input.headers),
+          ...headersToRecord(init?.headers),
+        };
+        let body: BodyInit | undefined;
+        if (method !== "GET" && method !== "HEAD" && input.body !== null) {
+          const contentType = (mergedHeaders["Content-Type"] ?? "").toLowerCase();
+          const isTextLike =
+            !contentType ||
+            contentType.includes("json") ||
+            contentType.startsWith("text/") ||
+            contentType.includes("xml") ||
+            contentType.includes("x-www-form-urlencoded");
+          body = isTextLike ? await input.text() : await input.arrayBuffer();
+        }
+        const res = await globalThis.fetch(input.url, {
+          method,
+          headers: mergedHeaders,
+          ...(body !== undefined ? { body } : {}),
+          signal,
+        });
+        seenResponse = res;
+        return res;
+      }
+      const res = await globalThis.fetch(input, { ...init, signal });
+      seenResponse = res;
+      return res;
+    };
+
     try {
-      res = await fetch(`${this.baseUrl}${path}`, {
-        ...init,
-        signal,
-        headers: this.headers(init?.headers),
-      });
+      const result = await invoke({ headers, fetch: requestFetch });
+      cleanup();
+      if (!result.response.ok) {
+        throw parseProblemError(result.response, result.error);
+      }
+      if (result.data === undefined) {
+        return {} as T;
+      }
+      return result.data as T;
     } catch (err) {
       cleanup();
+      if (err instanceof AdminApiError) throw err;
       if (didTimeout()) {
         throw new AdminApiError(
           408,
@@ -171,111 +318,71 @@ export class SourdoughAdminClient {
       if (callerSignal?.aborted || isAbortError(err)) {
         throw new AdminApiError(0, "aborted", "Request aborted.");
       }
+      if (err instanceof SyntaxError && seenResponse !== null) {
+        throw new AdminApiError(
+          (seenResponse as Response).status,
+          "invalid_json",
+          "Control Plane returned malformed JSON response.",
+          "Verify proxy/server integrity before retrying mutating actions.",
+        );
+      }
       const message = err instanceof Error ? err.message : "Network request failed.";
       throw new AdminApiError(0, "network_error", message);
     }
-
-    let text: string;
-    try {
-      text = await res.text();
-    } catch (err) {
-      if (didTimeout()) {
-        throw new AdminApiError(
-          408,
-          "request_timeout",
-          `Response body timed out after ${timeoutMs}ms.`,
-          "Check Control Plane responsiveness and retry.",
-        );
-      }
-      if (callerSignal?.aborted || isAbortError(err)) {
-        throw new AdminApiError(0, "aborted", "Request aborted.");
-      }
-      const message = err instanceof Error ? err.message : "Failed reading response body.";
-      throw new AdminApiError(0, "network_error", message);
-    } finally {
-      cleanup();
-    }
-
-    let parsed: unknown = {};
-    let jsonParseFailed = false;
-    if (text.trim()) {
-      try {
-        parsed = JSON.parse(text);
-      } catch {
-        jsonParseFailed = true;
-        parsed = { detail: text };
-      }
-    }
-
-    if (!res.ok) {
-      const obj = (parsed && typeof parsed === "object" ? parsed : {}) as Record<string, unknown>;
-      throw new AdminApiError(
-        res.status,
-        typeof obj.code === "string" ? obj.code : `http_${res.status}`,
-        typeof obj.detail === "string"
-          ? obj.detail
-          : typeof obj.title === "string"
-            ? obj.title
-            : `Request failed with HTTP ${res.status}`,
-        typeof obj.hint === "string" ? obj.hint : undefined,
-      );
-    }
-
-    if (jsonParseFailed) {
-      throw new AdminApiError(
-        res.status,
-        "invalid_json",
-        "Control Plane returned malformed JSON response.",
-        "Verify proxy/server integrity before retrying mutating actions.",
-      );
-    }
-
-    return parsed as T;
   }
 
-  health(opts?: RequestOptions): Promise<{ ok: boolean; service: string }> {
-    return this.request("/healthz", undefined, opts);
+  health(opts?: RequestOptions): Promise<Schemas["HealthStatusResponse"]> {
+    return this.exec((ctx) => this.raw.GET("/healthz", ctx), opts);
   }
 
   status(opts?: RequestOptions): Promise<AdminStatus> {
-    return this.request("/v1/admin/status", undefined, opts);
+    return this.exec((ctx) => this.raw.GET("/v1/admin/status", ctx), opts);
   }
 
   getOverview(opts?: RequestOptions): Promise<AdminOverview> {
-    return this.request("/v1/admin/overview", undefined, opts);
+    return this.exec((ctx) => this.raw.GET("/v1/admin/overview", ctx), opts);
   }
 
   getDigest(sinceNs?: number, opts?: RequestOptions): Promise<BoardDigest> {
-    const q = sinceNs !== undefined ? `?since_ns=${encodeURIComponent(String(sinceNs))}` : "";
-    return this.request(`/v1/admin/digest${q}`, undefined, opts);
+    return this.exec(
+      (ctx) =>
+        this.raw.GET("/v1/admin/digest", {
+          ...ctx,
+          params: sinceNs !== undefined ? { query: { since_ns: sinceNs } } : undefined,
+        }),
+      opts,
+    );
   }
 
-  ackBoardVisit(ackAtNs?: number): Promise<{ ack_at_ns: number; actor_id: string }> {
-    return this.request("/v1/admin/board/ack", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(ackAtNs !== undefined ? { ack_at_ns: ackAtNs } : {}),
-    });
+  ackBoardVisit(
+    ackAtNs?: number,
+    opts?: RequestOptions,
+  ): Promise<Schemas["BoardAckResponse"]> {
+    return this.exec(
+      (ctx) =>
+        this.raw.POST("/v1/admin/board/ack", {
+          ...ctx,
+          body: ackAtNs !== undefined ? { ack_at_ns: ackAtNs } : {},
+        }),
+      opts,
+    );
   }
 
   approveWork(
     workId: string,
     expectedVersion: number,
     title = "",
-  ): Promise<{
-    work_id: string;
-    status: string;
-    version: number;
-    merged_branch: string | null;
-    commit_sha: string | null;
-    changed_files: string[];
-    unblocked_work_ids: string[];
-  }> {
-    return this.request(`/v1/admin/work/${encodeURIComponent(workId)}/approve`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ expected_version: expectedVersion, title }),
-    });
+    opts?: RequestOptions,
+  ): Promise<Schemas["WorkApprovalResponse"]> {
+    return this.exec(
+      (ctx) =>
+        this.raw.POST("/v1/admin/work/{work_id}/approve", {
+          ...ctx,
+          params: { path: { work_id: workId } },
+          body: { expected_version: expectedVersion, title },
+        }),
+      opts,
+    );
   }
 
   async callAction<T = Record<string, unknown>>(
@@ -286,74 +393,109 @@ export class SourdoughAdminClient {
       dryRun?: boolean;
       signal?: AbortSignal;
       timeoutMs?: number;
+      actorId?: string;
     },
   ): Promise<T> {
-    const res = await this.request<{ ok: boolean; action: string; data: T }>(
-      "/v1/admin/actions/call",
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action,
-          args,
-          idempotency_key: options?.idempotencyKey,
-          dry_run: options?.dryRun ?? false,
+    const res = await this.exec<Schemas["AdminActionCallResponse"]>(
+      (ctx) =>
+        this.raw.POST("/v1/admin/actions/call", {
+          ...ctx,
+          body: {
+            action,
+            args,
+            idempotency_key: options?.idempotencyKey,
+            dry_run: options?.dryRun ?? false,
+          },
         }),
-      },
-      { signal: options?.signal, timeoutMs: options?.timeoutMs },
+      { signal: options?.signal, timeoutMs: options?.timeoutMs, actorId: options?.actorId },
     );
-    return res.data;
+    return res.data as T;
   }
 
-  bootstrap(payload: {
-    team: Record<string, unknown>;
-    repo_files_b64?: Record<string, string>;
-    start?: boolean;
-    kickoff_message?: string;
-  }): Promise<Record<string, unknown>> {
-    return this.request("/v1/admin/bootstrap", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+  actionCall<T = Record<string, unknown>>(
+    action: string,
+    args: Record<string, unknown> = {},
+    options?: {
+      idempotencyKey?: string;
+      dryRun?: boolean;
+      signal?: AbortSignal;
+      timeoutMs?: number;
+      actorId?: string;
+    },
+  ): Promise<T> {
+    return this.callAction<T>(action, args, options);
   }
 
-  engagePause(scope: string, reason: string): Promise<{ scope: string; revoked_tokens: number }> {
-    return this.request("/v1/admin/pause", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ scope, reason }),
-    });
+  bootstrap(
+    payload: {
+      team: Record<string, unknown>;
+      repo_files_b64?: Record<string, string>;
+      start?: boolean;
+      kickoff_message?: string;
+    },
+    opts?: RequestOptions,
+  ): Promise<Schemas["BootstrapResponse"]> {
+    return this.exec(
+      (ctx) =>
+        this.raw.POST("/v1/admin/bootstrap", {
+          ...ctx,
+          body: {
+            team: payload.team,
+            repo_files_b64: payload.repo_files_b64,
+            start: payload.start ?? false,
+            kickoff_message: payload.kickoff_message,
+          },
+        }),
+      opts,
+    );
   }
 
-  resumePause(scope: string): Promise<{ scope: string; resumed: boolean }> {
-    return this.request(`/v1/admin/pause/${encodeURIComponent(scope)}`, {
-      method: "DELETE",
-    });
+  engagePause(
+    scope: string,
+    reason: string,
+    opts?: RequestOptions,
+  ): Promise<Schemas["PauseEngageResponse"]> {
+    return this.exec(
+      (ctx) =>
+        this.raw.POST("/v1/admin/pause", {
+          ...ctx,
+          body: { scope, reason },
+        }),
+      opts,
+    );
+  }
+
+  resumePause(scope: string, opts?: RequestOptions): Promise<Schemas["PauseResumeResponse"]> {
+    return this.exec(
+      (ctx) =>
+        this.raw.DELETE("/v1/admin/pause/{scope}", {
+          ...ctx,
+          params: { path: { scope } },
+        }),
+      opts,
+    );
   }
 
   getConfig(opts?: RequestOptions): Promise<ConfigSnapshot> {
-    return this.request("/v1/admin/config", undefined, opts);
+    return this.exec((ctx) => this.raw.GET("/v1/admin/config", ctx), opts);
   }
 
-  patchConfig(payload: {
-    patch: Record<string, unknown>;
-    base_hash: string;
-    replace_paths?: string[];
-  }): Promise<{
-    config: Record<string, unknown>;
-    base_hash: string;
-    env_overrides: Record<string, string>;
-  }> {
-    return this.request("/v1/admin/config", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+  patchConfig(
+    payload: Schemas["ConfigPatchRequest"],
+    opts?: RequestOptions,
+  ): Promise<Schemas["ConfigPatchResponse"]> {
+    return this.exec(
+      (ctx) =>
+        this.raw.PATCH("/v1/admin/config", {
+          ...ctx,
+          body: payload,
+        }),
+      opts,
+    );
   }
 
-  exportBundle(): Promise<Record<string, unknown>> {
-    return this.request("/v1/admin/export", { method: "POST" });
+  exportBundle(opts?: RequestOptions): Promise<Schemas["ExportBundleResponse"]> {
+    return this.exec((ctx) => this.raw.POST("/v1/admin/export", ctx), opts);
   }
 
   listRepoFiles(
@@ -361,26 +503,49 @@ export class SourdoughAdminClient {
     prefix = "",
     opts?: RequestOptions,
   ): Promise<{ files: RepoFileEntry[] }> {
-    const q = new URLSearchParams({ ref, prefix });
-    return this.request(`/v1/admin/repos/files?${q.toString()}`, undefined, opts);
+    return this.exec(
+      (ctx) =>
+        this.raw.GET("/v1/admin/repos/files", {
+          ...ctx,
+          params: { query: { ref, prefix } },
+        }),
+      opts,
+    );
   }
 
   readRepoFile(path: string, ref = "main", opts?: RequestOptions): Promise<RepoFileContent> {
-    const q = new URLSearchParams({ path, ref });
-    return this.request(`/v1/admin/repos/file?${q.toString()}`, undefined, opts);
+    return this.exec(
+      (ctx) =>
+        this.raw.GET("/v1/admin/repos/file", {
+          ...ctx,
+          params: { query: { path, ref } },
+        }),
+      opts,
+    );
   }
 
-  writeRepoFile(payload: {
-    path: string;
-    content: string;
-    expected_blob_sha?: string;
-    message?: string;
-  }): Promise<RepoFileWriteResponse> {
-    return this.request("/v1/admin/repos/file", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+  writeRepoFile(
+    payload: {
+      path: string;
+      content: string;
+      expected_blob_sha?: string;
+      message?: string;
+    },
+    opts?: RequestOptions,
+  ): Promise<RepoFileWriteResponse> {
+    return this.exec(
+      (ctx) =>
+        this.raw.PUT("/v1/admin/repos/file", {
+          ...ctx,
+          body: {
+            path: payload.path,
+            content: payload.content,
+            expected_blob_sha: payload.expected_blob_sha,
+            message: payload.message ?? "",
+          },
+        }),
+      opts,
+    );
   }
 
   getScorecard(
@@ -399,16 +564,28 @@ export class SourdoughAdminClient {
     ref = "main",
     opts?: RequestOptions,
   ): Promise<{ commits: RepoCommitItem[] }> {
-    const q = new URLSearchParams({ ref, path, limit: String(limit) });
-    return this.request(`/v1/admin/repos/log?${q.toString()}`, undefined, opts);
+    return this.exec(
+      (ctx) =>
+        this.raw.GET("/v1/admin/repos/log", {
+          ...ctx,
+          params: { query: { ref, path, limit } },
+        }),
+      opts,
+    );
   }
 
   listRepoBranches(
     prefix = "",
     opts?: RequestOptions,
   ): Promise<{ prefix: string; branches: RepoBranchItem[] }> {
-    const q = prefix ? `?prefix=${encodeURIComponent(prefix)}` : "";
-    return this.request(`/v1/admin/repos/branches${q}`, undefined, opts);
+    return this.exec(
+      (ctx) =>
+        this.raw.GET("/v1/admin/repos/branches", {
+          ...ctx,
+          params: prefix ? { query: { prefix } } : undefined,
+        }),
+      opts,
+    );
   }
 
   diffRepo(
@@ -416,21 +593,32 @@ export class SourdoughAdminClient {
     head: string,
     path = "",
     opts?: RequestOptions,
-  ): Promise<{ diff: string; truncated: boolean }> {
-    const q = new URLSearchParams({ base, head, path });
-    return this.request(`/v1/admin/repos/diff?${q.toString()}`, undefined, opts);
+  ): Promise<Schemas["RepoDiffResponse"]> {
+    return this.exec(
+      (ctx) =>
+        this.raw.GET("/v1/admin/repos/diff", {
+          ...ctx,
+          params: { query: { base, head, path } },
+        }),
+      opts,
+    );
   }
 
   rollbackAgentRepo(
     agentId: string,
     targetSha: string,
     reason: string,
-  ): Promise<{ agent_id: string; commit_sha: string; target_sha: string }> {
-    return this.request(`/v1/admin/repos/agents/${encodeURIComponent(agentId)}/rollback`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ target_sha: targetSha, reason }),
-    });
+    opts?: RequestOptions,
+  ): Promise<Schemas["RepoRollbackResponse"]> {
+    return this.exec(
+      (ctx) =>
+        this.raw.POST("/v1/admin/repos/agents/{agent_id}/rollback", {
+          ...ctx,
+          params: { path: { agent_id: agentId } },
+          body: { target_sha: targetSha, reason },
+        }),
+      opts,
+    );
   }
 
   listBriefings(
@@ -439,14 +627,21 @@ export class SourdoughAdminClient {
       limit?: number;
       sinceNs?: number;
     } & RequestOptions,
-  ): Promise<{ briefings: BriefingItem[]; next_cursor: string | null }> {
-    const q = new URLSearchParams({ limit: String(opts?.limit ?? 20) });
-    if (opts?.cursor) q.set("cursor", opts.cursor);
-    if (opts?.sinceNs !== undefined) q.set("since_ns", String(opts.sinceNs));
-    return this.request(`/v1/admin/briefings?${q.toString()}`, undefined, {
-      signal: opts?.signal,
-      timeoutMs: opts?.timeoutMs,
-    });
+  ): Promise<{ briefings: BriefingItem[]; next_cursor?: string | null }> {
+    return this.exec(
+      (ctx) =>
+        this.raw.GET("/v1/admin/briefings", {
+          ...ctx,
+          params: {
+            query: {
+              limit: opts?.limit ?? 20,
+              ...(opts?.cursor ? { cursor: opts.cursor } : {}),
+              ...(opts?.sinceNs !== undefined ? { since_ns: opts.sinceNs } : {}),
+            },
+          },
+        }),
+      opts,
+    );
   }
 
   listShifts(
@@ -454,20 +649,30 @@ export class SourdoughAdminClient {
     limit = 30,
     opts?: { status?: string; cursor?: string } & RequestOptions,
   ): Promise<{ shifts: ShiftItem[]; next_cursor?: string | null }> {
-    const q = new URLSearchParams({ limit: String(limit) });
-    if (agentId) q.set("agent_id", agentId);
-    if (opts?.status) q.set("status", opts.status);
-    if (opts?.cursor) q.set("cursor", opts.cursor);
-    return this.request(`/v1/admin/shifts?${q.toString()}`, undefined, {
-      signal: opts?.signal,
-      timeoutMs: opts?.timeoutMs,
-    });
+    return this.exec(
+      (ctx) =>
+        this.raw.GET("/v1/admin/shifts", {
+          ...ctx,
+          params: {
+            query: {
+              limit,
+              ...(agentId ? { agent_id: agentId } : {}),
+              ...(opts?.status ? { status: opts.status } : {}),
+              ...(opts?.cursor ? { cursor: opts.cursor } : {}),
+            },
+          },
+        }),
+      opts,
+    );
   }
 
   getShiftTranscript(shiftId: string, opts?: RequestOptions): Promise<ShiftTranscript> {
-    return this.request(
-      `/v1/admin/shifts/${encodeURIComponent(shiftId)}/transcript`,
-      undefined,
+    return this.exec(
+      (ctx) =>
+        this.raw.GET("/v1/admin/shifts/{shift_id}/transcript", {
+          ...ctx,
+          params: { path: { shift_id: shiftId } },
+        }),
       opts,
     );
   }
@@ -479,187 +684,254 @@ export class SourdoughAdminClient {
       limit?: number;
     } & RequestOptions,
   ): Promise<{ items: InboxItem[] }> {
-    const q = new URLSearchParams({ limit: String(opts?.limit ?? 100) });
-    if (opts?.agentId) q.set("agent_id", opts.agentId);
-    if (opts?.state) q.set("state", opts.state);
-    return this.request(`/v1/admin/inbox?${q.toString()}`, undefined, {
-      signal: opts?.signal,
-      timeoutMs: opts?.timeoutMs,
-    });
+    return this.exec(
+      (ctx) =>
+        this.raw.GET("/v1/admin/inbox", {
+          ...ctx,
+          params: {
+            query: {
+              limit: opts?.limit ?? 100,
+              ...(opts?.agentId ? { agent_id: opts.agentId } : {}),
+              ...(opts?.state ? { state: opts.state } : {}),
+            },
+          },
+        }),
+      opts,
+    );
   }
 
-  retryInbox(itemId: string): Promise<{ item_id: string; agent_id: string; state: string }> {
-    return this.request(`/v1/admin/inbox/${encodeURIComponent(itemId)}/retry`, { method: "POST" });
+  retryInbox(itemId: string, opts?: RequestOptions): Promise<Schemas["InboxActionResponse"]> {
+    return this.exec(
+      (ctx) =>
+        this.raw.POST("/v1/admin/inbox/{item_id}/retry", {
+          ...ctx,
+          params: { path: { item_id: itemId } },
+        }),
+      opts,
+    );
   }
 
-  cancelInbox(itemId: string): Promise<{ item_id: string; agent_id: string; state: string }> {
-    return this.request(`/v1/admin/inbox/${encodeURIComponent(itemId)}/cancel`, { method: "POST" });
+  cancelInbox(itemId: string, opts?: RequestOptions): Promise<Schemas["InboxActionResponse"]> {
+    return this.exec(
+      (ctx) =>
+        this.raw.POST("/v1/admin/inbox/{item_id}/cancel", {
+          ...ctx,
+          params: { path: { item_id: itemId } },
+        }),
+      opts,
+    );
   }
 
   resolveOutbox(
     outboxId: string,
     outcome: "succeeded" | "failed",
     reason = "",
-  ): Promise<{ outbox_id: string; state: string; resolved_by: string }> {
-    return this.request(`/v1/admin/outbox/${encodeURIComponent(outboxId)}/resolve`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ outcome, reason }),
-    });
+    opts?: RequestOptions,
+  ): Promise<Schemas["OutboxResolveResponse"]> {
+    return this.exec(
+      (ctx) =>
+        this.raw.POST("/v1/admin/outbox/{outbox_id}/resolve", {
+          ...ctx,
+          params: { path: { outbox_id: outboxId } },
+          body: { outcome, reason },
+        }),
+      opts,
+    );
   }
 
   steerAgent(
     agentId: string,
     mode: "follow_up" | "interrupt_redirect",
     message: string,
-  ): Promise<{
-    agent_id: string;
-    mode: string;
-    inbox_item_id: string;
-    interrupted_shift_id: string | null;
-    interrupted: boolean;
-    paused?: boolean;
-    pause_scope?: string | null;
-  }> {
-    return this.request(`/v1/admin/agents/${encodeURIComponent(agentId)}/steer`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mode, message }),
-    });
+    opts?: RequestOptions,
+  ): Promise<Schemas["AgentSteerResponse"]> {
+    return this.exec(
+      (ctx) =>
+        this.raw.POST("/v1/admin/agents/{agent_id}/steer", {
+          ...ctx,
+          params: { path: { agent_id: agentId } },
+          body: { mode, message },
+        }),
+      opts,
+    );
   }
 
   listConnectorCatalog(
     opts?: RequestOptions,
   ): Promise<{ adapters: ConnectorCatalogEntry[]; presets?: ConnectorPresetManifest[] }> {
-    return this.request("/v1/admin/connectors/catalog", undefined, opts);
+    return this.exec((ctx) => this.raw.GET("/v1/admin/connectors/catalog", ctx), opts);
   }
 
   listConnectors(opts?: RequestOptions): Promise<{ connectors: ConnectorItem[] }> {
-    return this.request("/v1/admin/connectors", undefined, opts);
+    return this.exec((ctx) => this.raw.GET("/v1/admin/connectors", ctx), opts);
   }
 
-  registerConnector(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return this.request("/v1/admin/connectors", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+  registerConnector(
+    payload: Schemas["RegisterConnectorRequest"] | Record<string, unknown>,
+    opts?: RequestOptions,
+  ): Promise<Schemas["ConnectorRegistrationResponse"]> {
+    return this.exec(
+      (ctx) =>
+        this.raw.POST("/v1/admin/connectors", {
+          ...ctx,
+          body: payload as Schemas["RegisterConnectorRequest"],
+        }),
+      opts,
+    );
   }
 
   patchConnector(
     name: string,
-    payload: Record<string, unknown>,
-  ): Promise<Record<string, unknown>> {
-    return this.request(`/v1/admin/connectors/${encodeURIComponent(name)}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+    payload: Schemas["ConnectorPatchRequest"] | Record<string, unknown>,
+    opts?: RequestOptions,
+  ): Promise<Schemas["ConnectorPatchResponse"]> {
+    return this.exec(
+      (ctx) =>
+        this.raw.PATCH("/v1/admin/connectors/{name}", {
+          ...ctx,
+          params: { path: { name } },
+          body: payload as Schemas["ConnectorPatchRequest"],
+        }),
+      opts,
+    );
   }
 
   putSecret(
     key: string,
     value: string,
     allowEphemeral = false,
-  ): Promise<{ key: string; secret_ref?: string; stored: boolean; persistent?: boolean }> {
-    return this.request(`/v1/admin/secrets/${encodeURIComponent(key)}`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ value, allow_ephemeral: allowEphemeral }),
-    });
+    opts?: RequestOptions,
+  ): Promise<Schemas["SecretPutResponse"]> {
+    return this.exec(
+      (ctx) =>
+        this.raw.PUT("/v1/admin/secrets/{key}", {
+          ...ctx,
+          params: { path: { key } },
+          body: { value, allow_ephemeral: allowEphemeral },
+        }),
+      opts,
+    );
   }
 
-  deleteSecret(key: string): Promise<{ key: string; deleted: boolean }> {
-    return this.request(`/v1/admin/secrets/${encodeURIComponent(key)}`, {
-      method: "DELETE",
-    });
+  deleteSecret(key: string, opts?: RequestOptions): Promise<Schemas["SecretDeleteResponse"]> {
+    return this.exec(
+      (ctx) =>
+        this.raw.DELETE("/v1/admin/secrets/{key}", {
+          ...ctx,
+          params: { path: { key } },
+        }),
+      opts,
+    );
   }
 
   startConnectorOauth(
     name: string,
     redirectUri?: string,
-  ): Promise<{
-    name: string;
-    state: string;
-    authorize_url: string;
-    token_url: string;
-    scopes: string[];
-    pkce_required: boolean;
-  }> {
-    return this.request(`/v1/admin/connectors/${encodeURIComponent(name)}/oauth/start`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(redirectUri ? { redirect_uri: redirectUri } : {}),
-    });
+    opts?: RequestOptions,
+  ): Promise<Schemas["OAuthStartResponse"]> {
+    return this.exec(
+      (ctx) =>
+        this.raw.POST("/v1/admin/connectors/{name}/oauth/start", {
+          ...ctx,
+          params: { path: { name } },
+          body: redirectUri ? { redirect_uri: redirectUri } : {},
+        }),
+      opts,
+    );
   }
 
   callbackConnectorOauth(
     name: string,
     payload: { code: string; state: string; redirect_uri?: string },
-  ): Promise<{ name: string; connected: boolean; adapter_type?: string }> {
-    return this.request(`/v1/admin/connectors/${encodeURIComponent(name)}/oauth/callback`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+    opts?: RequestOptions,
+  ): Promise<Schemas["OAuthCallbackResponse"]> {
+    return this.exec(
+      (ctx) =>
+        this.raw.POST("/v1/admin/connectors/{name}/oauth/callback", {
+          ...ctx,
+          params: { path: { name } },
+          body: payload,
+        }),
+      opts,
+    );
   }
 
-  callbackConnectorOauthByState(payload: {
-    code: string;
-    state: string;
-    redirect_uri?: string;
-  }): Promise<{ name: string; connected: boolean; adapter_type?: string }> {
-    return this.request("/v1/admin/connectors/oauth/callback", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+  callbackConnectorOauthByState(
+    payload: { code: string; state: string; redirect_uri?: string },
+    opts?: RequestOptions,
+  ): Promise<Schemas["OAuthCallbackResponse"]> {
+    return this.exec(
+      (ctx) =>
+        this.raw.POST("/v1/admin/connectors/oauth/callback", {
+          ...ctx,
+          body: payload,
+        }),
+      opts,
+    );
   }
 
   syncConnector(
     name: string,
-    opts?: { preview?: boolean; approve?: boolean; expected_pins?: Record<string, string> },
-  ): Promise<{
-    name: string;
-    actions: string[];
-    pending_pins?: Array<{
-      name: string;
-      summary?: string;
-      sha256: string;
-      input_schema?: Record<string, unknown>;
-    }>;
-    approved?: boolean;
-  }> {
-    return this.request(`/v1/admin/connectors/${encodeURIComponent(name)}/sync`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        preview: opts?.preview ?? false,
-        approve: opts?.approve ?? false,
-        ...(opts?.expected_pins !== undefined ? { expected_pins: opts.expected_pins } : {}),
-      }),
-    });
+    opts?: {
+      preview?: boolean;
+      approve?: boolean;
+      expected_pins?: Record<string, string>;
+    } & RequestOptions,
+  ): Promise<Schemas["ConnectorSyncResponse"]> {
+    return this.exec(
+      (ctx) =>
+        this.raw.POST("/v1/admin/connectors/{name}/sync", {
+          ...ctx,
+          params: { path: { name } },
+          body: {
+            preview: opts?.preview ?? false,
+            approve: opts?.approve ?? false,
+            ...(opts?.expected_pins !== undefined ? { expected_pins: opts.expected_pins } : {}),
+          },
+        }),
+      opts,
+    );
   }
 
-  testConnector(name: string): Promise<{ name: string; ok: boolean; detail: string }> {
-    return this.request(`/v1/admin/connectors/${encodeURIComponent(name)}/test`, {
-      method: "POST",
-    });
+  testConnector(name: string, opts?: RequestOptions): Promise<Schemas["ConnectorTestResponse"]> {
+    return this.exec(
+      (ctx) =>
+        this.raw.POST("/v1/admin/connectors/{name}/test", {
+          ...ctx,
+          params: { path: { name } },
+        }),
+      opts,
+    );
   }
 
   reconcileConnector(
     name: string,
     idempotencyKey: string,
-  ): Promise<{ outbox_id: string; outcome: string; state: string; detail?: string }> {
-    return this.request(`/v1/admin/connectors/${encodeURIComponent(name)}/reconcile`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ idempotency_key: idempotencyKey }),
-    });
+    opts?: RequestOptions,
+  ): Promise<Schemas["ConnectorReconcileResponse"]> {
+    return this.exec(
+      (ctx) =>
+        this.raw.POST("/v1/admin/connectors/{name}/reconcile", {
+          ...ctx,
+          params: { path: { name } },
+          body: { idempotency_key: idempotencyKey },
+        }),
+      opts,
+    );
   }
 
-  deleteConnector(name: string): Promise<{ name: string; deleted: boolean }> {
-    return this.request(`/v1/admin/connectors/${encodeURIComponent(name)}`, { method: "DELETE" });
+  deleteConnector(
+    name: string,
+    opts?: RequestOptions,
+  ): Promise<Schemas["ConnectorDeleteResponse"]> {
+    return this.exec(
+      (ctx) =>
+        this.raw.DELETE("/v1/admin/connectors/{name}", {
+          ...ctx,
+          params: { path: { name } },
+        }),
+      opts,
+    );
   }
 
   fetchConnectorView(
@@ -668,16 +940,21 @@ export class SourdoughAdminClient {
     refresh = false,
     opts?: RequestOptions,
   ): Promise<ConnectorViewResponse> {
-    const q = refresh ? "?refresh=true" : "";
-    return this.request(
-      `/v1/connectors/${encodeURIComponent(name)}/views/${encodeURIComponent(viewId)}${q}`,
-      undefined,
+    return this.exec(
+      (ctx) =>
+        this.raw.GET("/v1/connectors/{name}/views/{view_id}", {
+          ...ctx,
+          params: {
+            path: { name, view_id: viewId },
+            ...(refresh ? { query: { refresh: true } } : {}),
+          },
+        }),
       opts,
     );
   }
 
   listAppViews(opts?: RequestOptions): Promise<AppViewListResponse> {
-    return this.request("/v1/admin/views", undefined, opts);
+    return this.exec((ctx) => this.raw.GET("/v1/admin/views", ctx), opts);
   }
 
   renderAppView(
@@ -685,10 +962,15 @@ export class SourdoughAdminClient {
     refresh = false,
     opts?: RequestOptions,
   ): Promise<AppViewRenderResponse> {
-    const q = refresh ? "?refresh=true" : "";
-    return this.request(
-      `/v1/admin/views/${encodeURIComponent(viewId)}/render${q}`,
-      undefined,
+    return this.exec(
+      (ctx) =>
+        this.raw.GET("/v1/admin/views/{view_id}/render", {
+          ...ctx,
+          params: {
+            path: { view_id: viewId },
+            ...(refresh ? { query: { refresh: true } } : {}),
+          },
+        }),
       opts,
     );
   }

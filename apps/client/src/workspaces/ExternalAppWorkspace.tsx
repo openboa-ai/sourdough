@@ -174,7 +174,7 @@ export function ExternalAppWorkspace() {
       <div className="sd-stage-inner">
         <Card title="External app not connected">
           <Stack gap={12}>
-            <EmptyResult empty="Select a connected app in the sidebar or attach a new service." />
+            <EmptyResult empty="Select a connected app under Apps or attach a new service." />
             <Inline>
               <Button emphasis="filled" tone="brand" onClick={openConnectApp}>
                 Connect app

@@ -40,6 +40,27 @@ const VERDICT_OPTIONS = [
   { id: "missed", label: "Missed target" },
 ];
 
+export function deriveVerificationBadge(entry: {
+  author_id: string;
+  meta?: Record<string, unknown> | null;
+}): { tone: "success" | "danger" | "neutral"; label: string } {
+  const isSystem = entry.author_id === "system";
+  const passed = entry.meta?.passed;
+  if (isSystem) {
+    if (passed === true) {
+      return { tone: "success", label: "Plane 1 verified" };
+    }
+    if (passed === false) {
+      return { tone: "danger", label: "Verification failed" };
+    }
+    return { tone: "neutral", label: "Plane 1 receipt" };
+  }
+  if (passed === false) {
+    return { tone: "danger", label: "Reported failed" };
+  }
+  return { tone: "neutral", label: "Employee reported" };
+}
+
 export function WorkDetailPage({ workId }: { workId: string }) {
   const {
     client,
@@ -202,6 +223,7 @@ export function WorkDetailPage({ workId }: { workId: string }) {
   const dependents = details.dependents ?? details.blocks ?? [];
   const followsUp = details.follows_up ?? [];
   const entries = details.entries ?? details.open_elicitations ?? [];
+  const verificationEntries = entries.filter((e) => e.kind === "verification");
   const hasOpenBoardElicit = hasBoardOpenElicitation(details);
 
   const lookupTitle = (id: string) =>
@@ -344,6 +366,36 @@ export function WorkDetailPage({ workId }: { workId: string }) {
                 </div>
               </form>
             )}
+          </section>
+        )}
+
+        {verificationEntries.length > 0 && (
+          <section className="sd-card-block" aria-label="Mission verification entries">
+            <div className="sd-section-head" style={{ marginBlockEnd: 0 }}>
+              <span className="sd-section-title">
+                Validation &amp; verification receipts ({verificationEntries.length})
+              </span>
+            </div>
+            <div className="sd-signal-list">
+              {verificationEntries.map((entry) => {
+                const badge = deriveVerificationBadge(entry);
+                return (
+                  <div key={entry.entry_id} className="sd-policy-rule-row sd-signal-row">
+                    <div className="sd-signal-row-copy">
+                      <div className="sd-section-actions">
+                        <Status tone={badge.tone} label={badge.label} />
+                        <span className="sd-muted-small">
+                          {entry.author_id === "system"
+                            ? "Control Plane"
+                            : humanActorName(entry.author_id, data.agents)}
+                        </span>
+                      </div>
+                      <span className="sd-label">{entry.body}</span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </section>
         )}
 

@@ -69,12 +69,13 @@ export function ShellCommandPalette({
       { id: "charter", label: "Charter & Authority Matrix", hint: "Governing charter & employee boundaries", icon: "sliders" as IconName },
       { id: "connect-app", label: "Connect external app", hint: "Attach an external connector", icon: "puzzle" as IconName },
       { id: "pause-toggle", label: isPaused ? "Resume company operations" : "Pause company operations", hint: "Global safety control", icon: "sliders" as IconName },
-      { id: "nav:company", label: "Desks", hint: "Living Employee Fleet (Grid & Floor)", icon: "home" as IconName },
-      { id: "nav:briefings", label: "Decisions", hint: "Board sign-off, questions & executive briefings", icon: "chat" as IconName },
-      { id: "nav:work", label: "Work", hint: "Initiatives, hierarchy, board, DAG & routines", icon: "workflow" as IconName },
-      { id: "nav:finance", label: "Finance", hint: "Cash, double-entry ledger & AI spend", icon: "chart" as IconName },
-      { id: "nav:repository", label: "Repo", hint: "Company files, branches & commits", icon: "folder" as IconName },
-      { id: "nav:system", label: "System", hint: "Settings, apps, policies & audit log", icon: "sliders" as IconName },
+      { id: "nav:company", label: "Company", hint: "Desks, Effectiveness & Readiness", icon: "home" as IconName },
+      { id: "nav:decisions", label: "Decisions", hint: "Board sign-offs, questions, holds & briefings", icon: "chat" as IconName },
+      { id: "nav:missions", label: "Missions", hint: "List, Board, DAG & Routines", icon: "workflow" as IconName },
+      { id: "nav:apps", label: "Apps", hint: "Company Views, Connectors & Outbox", icon: "puzzle" as IconName },
+      { id: "nav:finance", label: "Finance", hint: "Budget guardrails, AI spend & ledger", icon: "chart" as IconName },
+      { id: "nav:repo", label: "Repo", hint: "Company contracts, files, branches & history", icon: "folder" as IconName },
+      { id: "nav:system", label: "System", hint: "Runtime settings, policies, audit & export", icon: "sliders" as IconName },
       { id: "theme", label: `Switch to ${appearance === "light" ? "dark" : "light"} mode`, hint: "Appearance", icon: (appearance === "light" ? "moon" : "sun") as IconName },
     ];
     const empItems = data.agents.map((ag) => ({
@@ -86,7 +87,7 @@ export function ShellCommandPalette({
     const workCmds = data.workItems.slice(0, 14).map((w) => ({
       id: `work:${w.work_id}`,
       label: w.title,
-      hint: `Work · ${w.status.replace(/_/g, " ")}`,
+      hint: `Mission · ${w.status.replace(/_/g, " ")}`,
       icon: "workflow" as IconName,
     }));
     const fileCmds = data.repoFiles
@@ -107,7 +108,7 @@ export function ShellCommandPalette({
     const widgetItems = data.repoWidgets.map((w) => ({
       id: `widget:${w.path}`,
       label: w.title,
-      hint: `Company widget · ${w.path}`,
+      hint: `Company App View · ${w.path}`,
       icon: "chart" as IconName,
     }));
     return [...base, ...empItems, ...workCmds, ...fileCmds, ...appItems, ...widgetItems];
@@ -136,8 +137,13 @@ export function ShellCommandPalette({
     else if (id.startsWith("work:")) onOpenWork(id.slice(5));
     else if (id.startsWith("file:")) onOpenFile(id.slice(5));
     else if (id.startsWith("app:")) {
-      const [, connectorName, viewId] = id.split(":");
-      if (connectorName && viewId) onOpenAppView(connectorName, viewId);
+      const rest = id.slice(4);
+      const sep = rest.indexOf(":");
+      if (sep > 0) {
+        const connectorName = rest.slice(0, sep);
+        const viewId = rest.slice(sep + 1);
+        if (connectorName && viewId) onOpenAppView(connectorName, viewId);
+      }
     } else if (id.startsWith("widget:")) {
       onOpenCompanyWidget(id.slice(7));
     }
@@ -149,7 +155,7 @@ export function ShellCommandPalette({
         open={paletteOpen}
         onOpenChange={onPaletteOpenChange}
         title="Command palette"
-        description="Jump to any employee, work item, repository file, app view, or governance action."
+        description="Jump to any employee, mission, repository contract, connected app, or Company App View."
       >
         <Command
           presentation="inline"
@@ -176,8 +182,8 @@ export function ShellCommandPalette({
           <dd>Close Semi-Detail or return from any full-screen page</dd>
           <dt>⌘,</dt>
           <dd>Open System Settings</dd>
-          <dt>g then d / b / w / f / r / s</dt>
-          <dd>Jump directly to Desks, Decisions, Work, Finance, Repo, or System</dd>
+          <dt>g then c / b / m / a / f / r / s</dt>
+          <dd>Jump directly to Company, Decisions, Missions, Apps, Finance, Repo, or System</dd>
           <dt>j / k / a / r</dt>
           <dd>Navigate Decisions queue, open approval confirmation, or request changes</dd>
           <dt>?</dt>

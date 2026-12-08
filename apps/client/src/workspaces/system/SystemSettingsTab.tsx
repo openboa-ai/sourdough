@@ -269,9 +269,9 @@ export function SystemSettingsTab() {
         </div>
       )}
 
-      {data.configSnapshot && Object.keys(data.configSnapshot.env_overrides).length > 0 && (
+      {data.configSnapshot && Object.keys(data.configSnapshot.env_overrides ?? {}).length > 0 && (
         <Notice tone="brand" title="Environment overrides active">
-          Locked by host environment: {Object.keys(data.configSnapshot.env_overrides).join(", ")}.
+          Locked by host environment: {Object.keys(data.configSnapshot.env_overrides ?? {}).join(", ")}.
         </Notice>
       )}
 

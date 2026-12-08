@@ -418,8 +418,8 @@ describe("Wave 3 Minimal Board Client UI Upgrades & Bugfixes (REQ-CW3-05)", () =
     vi.stubGlobal("fetch", fetchMock);
     render(<App />);
 
-    await waitFor(() => expect(screen.getByRole("button", { name: /Desks/i })).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: /Desks/i }));
+    await waitFor(() => expect(screen.getByRole("button", { name: /^Company$/i, hidden: true })).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: /^Company$/i, hidden: true }));
     await waitFor(() => expect(screen.getByRole("button", { name: /Charter/i })).toBeTruthy());
     fireEvent.click(screen.getByRole("button", { name: /Charter/i }));
 
@@ -466,8 +466,8 @@ describe("Wave 3 Minimal Board Client UI Upgrades & Bugfixes (REQ-CW3-05)", () =
       ).toBe(true);
     });
 
-    // Open Desks -> Semi-Detail -> Open Desk -> 7-Day Scorecard renders 90% & 75%.
-    fireEvent.click(screen.getByRole("button", { name: /Desks/i }));
+    // Open Company -> Semi-Detail -> Open Desk -> 7-Day Scorecard renders 90% & 75%.
+    fireEvent.click(screen.getByRole("button", { name: /^Company$/i, hidden: true }));
     await waitFor(() => expect(screen.getAllByText(/CEO Lead/i).length).toBeGreaterThan(0));
     fireEvent.click(screen.getAllByText(/CEO Lead/i)[0]);
     const openDeskBtn = await screen.findByRole("button", { name: /Open Desk/i });
@@ -479,13 +479,15 @@ describe("Wave 3 Minimal Board Client UI Upgrades & Bugfixes (REQ-CW3-05)", () =
     });
   });
 
-  it("creates routines in Work -> Routines and hydrates connector.config in App Settings", async () => {
+  it("creates routines in Missions -> Routines and hydrates connector.config in App Settings", async () => {
     const { fetchMock, calls } = makeWave3Fetch();
     vi.stubGlobal("fetch", fetchMock);
     render(<App />);
 
-    await waitFor(() => expect(screen.getByRole("button", { name: /Work/i })).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: /Work/i }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /^Missions/i, hidden: true })).toBeTruthy(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Missions/i, hidden: true }));
     await waitFor(() => expect(screen.getByRole("tab", { name: /Routines/i })).toBeTruthy());
     fireEvent.click(screen.getByRole("tab", { name: /Routines/i }));
 
@@ -508,12 +510,12 @@ describe("Wave 3 Minimal Board Client UI Upgrades & Bugfixes (REQ-CW3-05)", () =
       ).toBe(true);
     });
 
-    // Open System -> Apps & Outbox -> Configure ops_api -> verify connector.config hydrates!
-    fireEvent.click(screen.getByRole("button", { name: "System", hidden: true }));
+    // Open promoted Apps -> Connectors -> Configure ops_api -> verify connector.config hydrates!
+    fireEvent.click(screen.getByRole("button", { name: /^Apps/i, hidden: true }));
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: /Apps & Outbox/i })).toBeTruthy(),
+      expect(screen.getByRole("tab", { name: /Connectors/i })).toBeTruthy(),
     );
-    fireEvent.click(screen.getByRole("button", { name: /Apps & Outbox/i }));
+    fireEvent.click(screen.getByRole("tab", { name: /Connectors/i }));
     const configureBtn = await screen.findByRole("button", { name: /Configure|Settings/i });
     fireEvent.click(configureBtn);
     await waitFor(() => {

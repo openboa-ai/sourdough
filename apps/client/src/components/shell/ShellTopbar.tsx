@@ -215,7 +215,7 @@ export function ShellTopbar({
       <div className="sd-topbar-spacer" aria-hidden="true" />
 
       <div className="sd-topbar-right">
-        {!isFullscreen && decisionCount > 0 && workspace !== "briefings" && (
+        {!isFullscreen && decisionCount > 0 && workspace !== "decisions" && (
           <Button
             size="compact"
             emphasis="soft"

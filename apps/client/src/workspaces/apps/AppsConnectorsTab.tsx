@@ -1,11 +1,11 @@
 import { useState } from "react";
-import { Button, Card, EmptyResult, Inline, Stack, Status, Text } from "@openboa/yogurt";
+import { Badge, Button, Card, EmptyResult, Inline, Stack, Status, Text } from "@openboa/yogurt";
 import { openExternalUrl } from "../../api/desktopBridge";
 import { ConsequenceConfirmDialog } from "../../components/ConsequenceConfirmDialog";
 import { useCompany } from "../../state/companyStore";
-import { humanActorName, isDesktopWebView } from "../../state/format";
+import { isDesktopWebView } from "../../state/format";
 
-export function SystemAppsOutboxTab() {
+export function AppsConnectorsTab() {
   const {
     connected,
     baseUrl,
@@ -18,24 +18,18 @@ export function SystemAppsOutboxTab() {
     pushToast,
   } = useCompany();
 
-  const [reconcilingKey, setReconcilingKey] = useState<string | null>(null);
   const [pendingRemoveConnector, setPendingRemoveConnector] = useState<string | null>(null);
   const [pendingPinReview, setPendingPinReview] = useState<{
     connectorName: string;
     pins: Array<{ name: string; summary?: string; sha256: string }>;
-  } | null>(null);
-  const [pendingOutboxResolution, setPendingOutboxResolution] = useState<{
-    outboxId: string;
-    actionName: string;
-    idempotencyKey: string;
-    outcome: "succeeded" | "failed";
   } | null>(null);
   const offline = !connected || !client;
 
   const handleStartOauth = async (name: string) => {
     if (!client || !connected) return;
     try {
-      const origin = isDesktopWebView() && baseUrl ? baseUrl.replace(/\/+$/, "") : window.location.origin;
+      const origin =
+        isDesktopWebView() && baseUrl ? baseUrl.replace(/\/+$/, "") : window.location.origin;
       const redirectUri = `${origin}/oauth/callback`;
       const res = await client.startConnectorOauth(name, redirectUri);
       await openExternalUrl(res.authorize_url);
@@ -97,39 +91,8 @@ export function SystemAppsOutboxTab() {
     }
   };
 
-  const handleReconcile = async (connectorId: string, idempotencyKey: string) => {
-    if (!client || !connected) return;
-    const conn = data.connectors.find((c) => c.connector_id === connectorId);
-    if (!conn) return;
-    setReconcilingKey(idempotencyKey);
-    try {
-      const res = await client.reconcileConnector(conn.name, idempotencyKey);
-      pushToast(`Reconciled ${conn.name}: ${res.outcome.replace(/_/g, " ")}.`);
-      await refreshAll();
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Reconciliation failed.");
-    } finally {
-      setReconcilingKey(null);
-    }
-  };
-
-  const handleResolveOutboxConfirmed = async () => {
-    if (!client || !connected || !pendingOutboxResolution) return;
-    const { outboxId, outcome } = pendingOutboxResolution;
-    setReconcilingKey(outboxId);
-    try {
-      await client.resolveOutbox(outboxId, outcome, "Resolved in System Outbox");
-      pushToast(`Marked outbox record ${outcome}.`);
-      await refreshAll();
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Could not resolve outbox record.");
-    } finally {
-      setReconcilingKey(null);
-    }
-  };
-
   return (
-    <div className="sd-system-wide">
+    <div className="sd-system-wide" aria-label="Connected external apps">
       {pendingPinReview && (
         <Card
           title={`Approve tool schema pins for "${pendingPinReview.connectorName}"`}
@@ -176,12 +139,7 @@ export function SystemAppsOutboxTab() {
           <span className="sd-section-title">
             Connected external apps ({data.connectors.length})
           </span>
-          <Button
-            type="button"
-            emphasis="filled"
-            size="compact"
-            onClick={openConnectApp}
-          >
+          <Button type="button" emphasis="filled" size="compact" onClick={openConnectApp}>
             Connect app
           </Button>
         </div>
@@ -194,6 +152,7 @@ export function SystemAppsOutboxTab() {
               <thead>
                 <tr>
                   <th scope="col">App</th>
+                  <th scope="col">3-Channel Status</th>
                   <th scope="col">Environment</th>
                   <th scope="col">Status</th>
                   <th scope="col" data-align="right">Actions</th>
@@ -202,16 +161,36 @@ export function SystemAppsOutboxTab() {
               <tbody>
                 {data.connectors.map((c) => {
                   const cat = data.catalog.find((a) => a.adapter_type === c.adapter_type);
+                  const isPaused = (data.status?.active_pauses ?? []).includes(
+                    `connector:${c.name}`,
+                  );
+                  const outboundSummary = `${(c.actions ?? []).length} action(s)`;
+                  const inboundSummary =
+                    c.inbound_mode === "stream"
+                      ? `stream (${c.stream_status ?? "starting"})`
+                      : c.inbound_mode;
+                  const viewsSummary = `${c.views.length} view(s)`;
+
                   return (
-                    <tr key={c.connector_id}>
+                    <tr key={c.connector_id || c.name}>
                       <td>
                         <span className="sd-label">{c.name}</span>
                         <span className="sd-acct-subcode">
-                          {c.adapter_type} · {c.auth_kind} · {c.views.length} view(s)
+                          {c.adapter_type} · {c.auth_kind}
+                          {c.auth_kind !== "none"
+                            ? c.secret_present === false
+                              ? " · secret missing"
+                              : " · secret stored"
+                            : ""}
                         </span>
                       </td>
                       <td>
-                        <Status
+                        <span className="sd-mono sd-muted-small">
+                          Out: {outboundSummary} · In: {inboundSummary} · Views: {viewsSummary}
+                        </span>
+                      </td>
+                      <td>
+                        <Badge
                           tone={
                             c.environment === "live"
                               ? "danger"
@@ -219,13 +198,23 @@ export function SystemAppsOutboxTab() {
                                 ? "warning"
                                 : "neutral"
                           }
-                          label={c.environment}
-                        />
+                          dot={false}
+                        >
+                          {c.environment}
+                        </Badge>
                       </td>
                       <td>
                         <Status
-                          tone={c.status === "active" ? "success" : "neutral"}
-                          label={c.status}
+                          tone={
+                            isPaused
+                              ? "danger"
+                              : c.auth_kind !== "none" && c.secret_present === false
+                                ? "warning"
+                                : c.status === "active"
+                                  ? "success"
+                                  : "neutral"
+                          }
+                          label={isPaused ? "paused" : c.status}
                         />
                       </td>
                       <td data-align="right">
@@ -298,104 +287,6 @@ export function SystemAppsOutboxTab() {
         )}
       </section>
 
-      <section>
-        <div className="sd-section-head">
-          <span className="sd-section-title">
-            External action outbox ({data.outbox.length})
-          </span>
-        </div>
-
-        {data.outbox.length === 0 ? (
-          <EmptyResult empty="No outbound external actions recorded yet." />
-        ) : (
-          <div className="sd-table-scroll">
-            <table className="sd-data-table">
-              <thead>
-                <tr>
-                  <th scope="col">Action</th>
-                  <th scope="col">Actor</th>
-                  <th scope="col">State</th>
-                  <th scope="col" data-align="right">Resolution</th>
-                </tr>
-              </thead>
-              <tbody>
-                {data.outbox.map((o) => (
-                  <tr key={o.outbox_id}>
-                    <td>
-                      <span className="sd-label sd-mono">{o.action_name}</span>
-                      <span className="sd-acct-subcode">{o.idempotency_key}</span>
-                    </td>
-                    <td>{humanActorName(o.actor_id, data.agents)}</td>
-                    <td>
-                      <Status
-                        tone={
-                          o.state === "succeeded"
-                            ? "success"
-                            : o.state === "outcome_unknown"
-                              ? "warning"
-                              : o.state === "failed"
-                                ? "danger"
-                                : "neutral"
-                        }
-                        label={o.state.replace(/_/g, " ")}
-                      />
-                    </td>
-                    <td data-align="right">
-                      {o.state === "outcome_unknown" && (
-                        <div className="sd-section-actions" style={{ justifyContent: "flex-end" }}>
-                          <Button
-                            type="button"
-                            emphasis="filled"
-                            size="compact"
-                            disabled={offline || reconcilingKey === o.idempotency_key}
-                            onClick={() => void handleReconcile(o.connector_id, o.idempotency_key)}
-                          >
-                            Reconcile
-                          </Button>
-                          <Button
-                            type="button"
-                            emphasis="quiet"
-                            size="compact"
-                            disabled={offline || reconcilingKey === o.outbox_id}
-                            onClick={() =>
-                              setPendingOutboxResolution({
-                                outboxId: o.outbox_id,
-                                actionName: o.action_name,
-                                idempotencyKey: o.idempotency_key,
-                                outcome: "succeeded",
-                              })
-                            }
-                          >
-                            Mark ok
-                          </Button>
-                          <Button
-                            type="button"
-                            emphasis="quiet"
-                            tone="danger"
-                            size="compact"
-                            disabled={offline || reconcilingKey === o.outbox_id}
-                            onClick={() =>
-                              setPendingOutboxResolution({
-                                outboxId: o.outbox_id,
-                                actionName: o.action_name,
-                                idempotencyKey: o.idempotency_key,
-                                outcome: "failed",
-                              })
-                            }
-                          >
-                            Mark failed
-                          </Button>
-                        </div>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
-
       {pendingRemoveConnector && (
         <ConsequenceConfirmDialog
           open={Boolean(pendingRemoveConnector)}
@@ -408,22 +299,6 @@ export function SystemAppsOutboxTab() {
           confirmLabel="Remove connector"
           tone="danger"
           onConfirm={() => handleConnectorOp(pendingRemoveConnector, "delete")}
-        />
-      )}
-
-      {pendingOutboxResolution && (
-        <ConsequenceConfirmDialog
-          open={Boolean(pendingOutboxResolution)}
-          onOpenChange={(open) => {
-            if (!open) setPendingOutboxResolution(null);
-          }}
-          title={`Manually mark "${pendingOutboxResolution.actionName}" as ${pendingOutboxResolution.outcome}?`}
-          whatChanges={`Force-transitions outbox record '${pendingOutboxResolution.outboxId}' (${pendingOutboxResolution.idempotencyKey}) to '${pendingOutboxResolution.outcome}' without upstream confirmation.`}
-          whatStaysUntouched="Upstream remote state is NOT modified; audit logs record this manual Board override."
-          confirmLabel={`Mark ${pendingOutboxResolution.outcome}`}
-          tone="danger"
-          requireHold
-          onConfirm={handleResolveOutboxConfirmed}
         />
       )}
     </div>

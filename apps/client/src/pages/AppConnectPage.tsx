@@ -216,8 +216,9 @@ export function AppConnectPage() {
 
       pushToast(`Connected '${targetName}' (${env}).`);
       await refreshAll();
-      if (selectedAdapter.views.length > 0) {
-        openAppView(targetName, selectedAdapter.views[0].view_id);
+      const adapterViews = selectedAdapter.views ?? [];
+      if (adapterViews.length > 0) {
+        openAppView(targetName, adapterViews[0].view_id);
       } else {
         openAppView(targetName, "__summary__");
       }
@@ -359,7 +360,8 @@ export function AppConnectPage() {
                   <div className="sd-file-chip-row">
                     {adapter.capabilities.supports_views && (
                       <Badge tone="brand" dot={false}>
-                        {adapter.views.length} live view{adapter.views.length === 1 ? "" : "s"}
+                        {(adapter.views ?? []).length} live view
+                        {(adapter.views ?? []).length === 1 ? "" : "s"}
                       </Badge>
                     )}
                     {adapter.capabilities.supports_outbound && <Badge dot={false}>Outbound</Badge>}

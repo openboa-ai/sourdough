@@ -26,7 +26,7 @@ Bound strictly to the internal sandbox network. Authenticated exclusively via `A
 Implemented on **FastAPI** with typed Pydantic v2 request/response schemas (`src/sourdough/runtime/proxy/admin*.py`) while `:8000` `sandbox_proxy` stays on thin **Starlette** with zero schema exposure to Plane 2. Bound strictly to the operator/external network, enforces pre-parse request body byte caps, converts FastAPI/Pydantic validation errors into canonical RFC 9457 `application/problem+json` without echoing caller values, validates `X-Sourdough-Actor` against `company.admin_ids` (plus optional bearer auth when configured), and serves the optional Board Client SPA when built.
 
 - **OpenAPI 3.1 Schema:** Served live at `GET /v1/admin/openapi.json` (protected by the same `/v1/admin/*` bearer-auth and actor-guard middleware; `/docs` and `/redoc` are disabled so nothing collides with the mounted Board Client SPA).
-- **Deterministic Export & Drift Check:** Committed at `apps/client/src/api/openapi.json` and generated offline via `python3 scripts/export_openapi.py` (`--check` fails non-zero if committed JSON drifts from the live FastAPI schema).
+- **Deterministic Export & Typed Client Drift Checks:** Committed at `apps/client/src/api/openapi.json` and generated offline via `python3 scripts/export_openapi.py` (`--check` fails non-zero if committed JSON drifts from the live FastAPI schema). The Board Client generates `apps/client/src/api/schema.d.ts` via `npm --prefix apps/client run generate:api` (`openapi-typescript`), drives calls through `openapi-fetch` + `@tanstack/react-query`, and asserts zero schema drift in Vitest.
 
 ### Health, Overview, Config & Lifecycle
 | Method | Route | Purpose |
@@ -90,9 +90,3 @@ Implemented on **FastAPI** with typed Pydantic v2 request/response schemas (`src
 | `GET` | `/v1/admin/views/{view_id}/render` | Render one Company App View on Plane 1 (`?refresh=true` opt-in, IAM-checked per `connector_view` block) |
 | `GET` | `/v1/connectors/{name}/views/{view_id}` | Fetch cached read-through connector view (`?refresh=true` opt-in) |
 | `POST` | `/v1/webhooks/{name}` | Signed raw-body webhook ingress (`202 Accepted` on publish) |
-
----
-
-## Target Evolution (Proposed RFC)
-
-Client typed code generation (`openapi-typescript` / `openapi-fetch` + `@tanstack/react-query` consuming `apps/client/src/api/openapi.json`) and the 6-Workspace Company Factory IA remain tracked in **[RFC 03](../engineering/rfcs/03-fastapi-admin-and-typed-client.md)**.

@@ -99,8 +99,9 @@ export function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
   const spans = useMemo<SpanRow[]>(() => {
     if (!transcript) return [];
     const list: SpanRow[] = [];
-    if (receipt && receipt.actions.length > 0) {
-      receipt.actions.forEach((act, idx) => {
+    const receiptActions = receipt?.actions ?? [];
+    if (receiptActions.length > 0) {
+      receiptActions.forEach((act, idx) => {
         list.push({
           id: `rcp-${idx}`,
           time: `#${idx + 1}`,

@@ -27,6 +27,12 @@ export interface EmployeeTreeGroup {
   tree: TreeNode[];
 }
 
+export interface ContractQuickFilter {
+  id: string;
+  label: string;
+  query: string;
+}
+
 export interface RepoSidebarRailProps {
   tab: RepoTabMode;
   onTabChange: (tab: RepoTabMode) => void;
@@ -36,6 +42,9 @@ export interface RepoSidebarRailProps {
   onToggleHidden: () => void;
   filterQuery: string;
   onFilterQueryChange: (q: string) => void;
+  contractFilters: readonly ContractQuickFilter[];
+  activeContractFilterId: string | null;
+  onSelectContractFilter: (filter: ContractQuickFilter) => void;
   companyTree: TreeNode[];
   employeeTrees: EmployeeTreeGroup[];
   selectedPath: string | null;
@@ -77,6 +86,9 @@ export function RepoSidebarRail({
   onToggleHidden,
   filterQuery,
   onFilterQueryChange,
+  contractFilters,
+  activeContractFilterId,
+  onSelectContractFilter,
   companyTree,
   employeeTrees,
   selectedPath,
@@ -143,14 +155,35 @@ export function RepoSidebarRail({
         />
 
         {tab === "files" && (
-          <SearchField
-            label="Filter repository files"
-            hiddenLabel
-            size="compact"
-            placeholder="Filter files…"
-            value={filterQuery}
-            onValueChange={onFilterQueryChange}
-          />
+          <>
+            <SearchField
+              label="Filter repository files"
+              hiddenLabel
+              size="compact"
+              placeholder="Filter files…"
+              value={filterQuery}
+              onValueChange={onFilterQueryChange}
+            />
+
+            <div className="sd-contract-chips" role="group" aria-label="Company contracts quick-jump">
+              {contractFilters.map((filter) => {
+                const active = activeContractFilterId === filter.id;
+                return (
+                  <Button
+                    key={filter.id}
+                    type="button"
+                    size="compact"
+                    emphasis={active ? "soft" : "quiet"}
+                    aria-pressed={active}
+                    className="sd-contract-chip"
+                    onClick={() => onSelectContractFilter(filter)}
+                  >
+                    {filter.label}
+                  </Button>
+                );
+              })}
+            </div>
+          </>
         )}
       </div>
 

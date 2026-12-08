@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { List, ListRow, Progress, Status } from "@openboa/yogurt";
-import type { AgentItem, ScorecardMetricsRow, TimerItem, WorkItem } from "../../api/types";
+import type { AgentItem, TimerItem, WorkItem } from "../../api/types";
 import { useCompany } from "../../state/companyStore";
 import {
   formatCompactTokens,
@@ -9,6 +9,7 @@ import {
   humanCron,
   humanWorkStatus,
 } from "../../state/format";
+import { scorecardQueryKey } from "../../state/queryKeys";
 
 export interface EmployeeOverviewTabProps {
   agent: AgentItem;
@@ -28,27 +29,17 @@ export function EmployeeOverviewTab({
   onOpenWorkDetail,
 }: EmployeeOverviewTabProps) {
   const { client, data } = useCompany();
-  const [scorecard, setScorecard] = useState<ScorecardMetricsRow | null>(null);
 
-  useEffect(() => {
-    if (!client) return;
-    let cancelled = false;
-    void client
-      .getScorecard(agent.agent_id, 7)
-      .then((res) => {
-        if (!cancelled) {
-          setScorecard(res.by_agent[0] ?? res.company_totals ?? null);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setScorecard(null);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [client, agent.agent_id]);
+  const scorecardQuery = useQuery({
+    queryKey: scorecardQueryKey(agent.agent_id, 7),
+    queryFn: ({ signal }) => client!.getScorecard(agent.agent_id, 7, { signal }),
+    enabled: Boolean(client),
+  });
 
-  const budgetRow = data.overview?.budget_status?.by_agent?.find(
+  const scorecard =
+    scorecardQuery.data?.by_agent?.[0] ?? scorecardQuery.data?.company_totals ?? null;
+
+  const budgetRow = (data.overview?.budget_status?.by_agent ?? []).find(
     (b) => b.agent_id === agent.agent_id,
   );
   const tokenPct =

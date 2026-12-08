@@ -103,16 +103,19 @@ export function useShellShortcuts({
             setWorkspace("company");
           } else if (lower === "b" || lower === "i") {
             e.preventDefault();
-            setWorkspace("briefings");
-          } else if (lower === "w") {
+            setWorkspace("decisions");
+          } else if (lower === "m" || lower === "w") {
             e.preventDefault();
-            setWorkspace("work");
+            setWorkspace("missions");
+          } else if (lower === "a") {
+            e.preventDefault();
+            setWorkspace("apps");
           } else if (lower === "f") {
             e.preventDefault();
             setWorkspace("finance");
           } else if (lower === "r") {
             e.preventDefault();
-            setWorkspace("repository");
+            setWorkspace("repo");
           } else if (lower === "s") {
             e.preventDefault();
             setWorkspace("system");
