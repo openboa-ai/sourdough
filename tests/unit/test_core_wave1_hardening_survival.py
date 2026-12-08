@@ -1020,12 +1020,21 @@ async def test_cw1_05_error_backoff_bounded_sessions_wal_and_compose(
         "policy_denied",
         "validation_failed",
         "llm_auth_permanent",
-        "prepare_failed",
     ):
         disp = compute_settlement_disposition(
             (item,), shift_status="failed", finished_ns=1_000, max_inbox_attempts=5, error_code=perm
         )
         assert disp.final_inbox_state == "dead_letter"
+
+    for transient in ("prepare_failed", "shift_timeout", "exec_transport_error", "llm_429"):
+        t_disp = compute_settlement_disposition(
+            (item,),
+            shift_status="failed",
+            finished_ns=1_000,
+            max_inbox_attempts=5,
+            error_code=transient,
+        )
+        assert t_disp.final_inbox_state == "queued"
 
     assert [retry_backoff_seconds(i) for i in range(1, 7)] == [15, 60, 300, 900, 1800, 1800]
     trans = compute_settlement_disposition(
@@ -1088,3 +1097,116 @@ async def test_cw1_05_error_backoff_bounded_sessions_wal_and_compose(
     compose_txt = (REPO_ROOT / "deploy" / "docker-compose.yml").read_text(encoding="utf-8")
     assert "driver: json-file" in compose_txt
     assert 'max-size: "10m"' in compose_txt and 'max-file: "5"' in compose_txt
+
+
+@pytest.mark.asyncio
+async def test_cw1_04_in_flight_board_rotation_fences_stale_oauth_refresh(
+    tmp_path: pathlib.Path,
+) -> None:
+    """In-flight refresh MUST NOT overwrite a newer Board rotation or recreate a deleted secret."""
+    now_s = 1_700_000_000
+    clock = _FakeClock(now_s * 1_000_000_000)
+    secrets = FileSecretStore(tmp_path / "secrets")
+    _stale_jwt, fresh_jwt, initial_json = _make_codex_auth_bundle(now_s)
+    board_jwt = _make_jwt({"exp": now_s + 9999, "client_id": "app_custom_cid"})
+    board_json = json.dumps({"tokens": {"access_token": board_jwt, "refresh_token": "rt-board"}})
+    secret_ref = secrets.put_secret("openai_codex_oauth", initial_json)
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _slow_oauth(_req: httpx.Request) -> httpx.Response:
+        started.set()
+        await release.wait()
+        return httpx.Response(
+            200,
+            json={
+                "access_token": fresh_jwt,
+                "refresh_token": "rt-stale-winner",
+                "expires_in": 7200,
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_slow_oauth))
+    cred_mgr = LlmCredentialManager(secrets, http_client=client, clock=clock)
+    ep = ProviderEndpoint(
+        provider="openai_codex",
+        upstream_base_url="https://chatgpt.com/backend-api/codex",
+        secret_ref=secret_ref,
+        oauth=LlmOAuthConfig(token_url="https://auth.openai.test/oauth/token", body_format="json"),
+    )
+
+    task = asyncio.create_task(cred_mgr.refresh_after_401(ep, failed_secret=initial_json))
+    await started.wait()
+    # Board rotates secret while refresh is in flight
+    secrets.put_secret("openai_codex_oauth", board_json)
+    cred_mgr.invalidate("openai_codex_oauth")
+    release.set()
+    returned = await task
+    assert returned == board_json
+    assert secrets.resolve_secret(secret_ref).reveal() == board_json
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cw1_05_startup_outbox_drains_older_pending_behind_many_unknowns(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Older crashed pending rows MUST NOT be starved behind newer outcome_unknown rows."""
+    state = SqlStateStore.from_data_dir(tmp_path / "db_starve")
+    try:
+        clock = _FakeClock(10_000)
+        transport = _CaptureTransport()
+        secrets = FileSecretStore(tmp_path / "secrets")
+        connectors = ConnectorService(
+            state=state,
+            secrets=secrets,
+            transport=transport,
+            adapters={"plain": _StubAdapter("plain")},
+            hooks=ConnectorServiceHooks(clock=clock),
+        )
+        conn = connectors.register_connector(
+            RegisterConnectorInput("webhook", "plain", "sandbox", {})
+        )
+        with state.begin_write() as uow:
+            uow.connectors.prepare_outbox(
+                ConnectorOutboxRecord(
+                    "obx-old-pending",
+                    "idem-old",
+                    "h0",
+                    conn.connector_id,
+                    "fire",
+                    "agent:ceo",
+                    "pending",
+                    1,
+                    "{}",
+                    10,
+                    10,
+                )
+            )
+            for idx in range(205):
+                uow.connectors.prepare_outbox(
+                    ConnectorOutboxRecord(
+                        f"obx-unk-{idx:03d}",
+                        f"idem-u-{idx:03d}",
+                        f"hu{idx}",
+                        conn.connector_id,
+                        "fire",
+                        "agent:ceo",
+                        "outcome_unknown",
+                        1,
+                        "{}",
+                        100 + idx,
+                        100 + idx,
+                    )
+                )
+            uow.commit()
+
+        report = await connectors.reconcile_pending_on_startup()
+        assert report.transitioned_unknown == 1
+        with state.begin_read() as ro:
+            old = ro.connectors.get_outbox("obx-old-pending")
+            assert old is not None and old.state == "outcome_unknown"
+            assert old.error_code == "crashed_in_flight"
+    finally:
+        state.close()

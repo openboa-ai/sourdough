@@ -46,7 +46,6 @@ PERMANENT_SHIFT_ERROR_CODES = frozenset(
         "policy_denied",
         "validation_failed",
         "llm_auth_permanent",
-        "prepare_failed",
     }
 )
 

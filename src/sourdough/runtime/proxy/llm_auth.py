@@ -79,10 +79,12 @@ class LlmCredentialManager:
         self._locks: dict[str, asyncio.Lock] = {}
         self._cache: dict[str, str] = {}
         self._broken: dict[str, LlmAuthAlert] = {}
+        self._generations: dict[str, int] = {}
 
     def invalidate(self, key_or_ref: str) -> None:
-        """Clear cached token and permanent circuit breaker after Board secret rotation."""
+        """Clear cached token, clear breaker, and bump generation to fence in-flight refreshes."""
         key = normalize_secret_key(key_or_ref)
+        self._generations[key] = self._generations.get(key, 0) + 1
         self._cache.pop(key, None)
         self._broken.pop(key, None)
 
@@ -170,22 +172,36 @@ class LlmCredentialManager:
             refresher = self._find_refresher(endpoint, current)
             if refresher is None:
                 return current if proactive else None
-            try:
-                refreshed = await self._invoke_refresher(refresher, endpoint, current, now_ns)
-            except LlmOAuthRefreshError as exc:
-                if exc.permanent:
-                    await self._trip_breaker(key, endpoint.provider, exc, now_ns)
-                    msg = (
-                        f"LLM OAuth credential '{key}' requires Board re-login ({exc.reason_code})."
-                    )
-                    raise UnauthorizedError(
-                        msg,
-                        hint=f"Rotate credential via PUT /v1/admin/secrets/{key}.",
-                    ) from exc
-                raise
-            self._cache[key] = refreshed.raw_secret
-            self._persist(key, refreshed.raw_secret)
-            return refreshed.raw_secret
+            return await self._execute_locked_refresh(endpoint, key, refresher, current, now_ns)
+
+    async def _execute_locked_refresh(
+        self,
+        endpoint: ProviderEndpoint,
+        key: str,
+        refresher: LlmOAuthRefresher,
+        current: str,
+        now_ns: int,
+    ) -> str:
+        gen_before = self._generations.get(key, 0)
+        try:
+            refreshed = await self._invoke_refresher(refresher, endpoint, current, now_ns)
+        except LlmOAuthRefreshError as exc:
+            if self._generations.get(key, 0) != gen_before:
+                return self._secrets.resolve_secret(endpoint.secret_ref).reveal()
+            if exc.permanent:
+                await self._trip_breaker(key, endpoint.provider, exc, now_ns)
+                msg = f"LLM OAuth credential '{key}' requires Board re-login ({exc.reason_code})."
+                raise UnauthorizedError(
+                    msg,
+                    hint=f"Rotate credential via PUT /v1/admin/secrets/{key}.",
+                ) from exc
+            raise
+        if self._generations.get(key, 0) != gen_before:
+            _log.info("llm_oauth_refresh_discarded_stale_generation", secret_key=key)
+            return self._secrets.resolve_secret(endpoint.secret_ref).reveal()
+        self._cache[key] = refreshed.raw_secret
+        self._persist(key, refreshed.raw_secret)
+        return refreshed.raw_secret
 
     async def _invoke_refresher(
         self, refresher: LlmOAuthRefresher, endpoint: ProviderEndpoint, current: str, now_ns: int

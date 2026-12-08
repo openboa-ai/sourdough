@@ -127,22 +127,53 @@ async def _reconcile_one_row(
 async def reconcile_pending_outbox_on_startup(
     deps: StartupReconcileDeps, *, limit: int = 200
 ) -> StartupOutboxReconcileReport:
-    """Reconcile crashed pending/outcome_unknown outbox rows before serving traffic (REQ-CW1-05)."""
-    with deps.state.begin_read() as ro:
-        rows = list(ro.connectors.list_outbox(states=("pending", "outcome_unknown"), limit=limit))
-        conn_names = {c.connector_id: c.name for c in ro.connectors.list_connectors()}
-
+    """Drain all crashed pending rows in pages, then reconcile outcome_unknown rows (REQ-CW1-05)."""
+    batch_limit = max(1, limit)
+    checked = 0
     reconciled = 0
     transitioned_unknown = 0
     errors = 0
-    for ob in rows:
+    seen_pending_ids: set[str] = set()
+
+    with deps.state.begin_read() as ro:
+        conn_names = {c.connector_id: c.name for c in ro.connectors.list_connectors()}
+
+    # Drain every crashed `pending` row first so historical `outcome_unknown` rows never starve it.
+    while True:
+        with deps.state.begin_read() as ro:
+            pending_batch = [
+                row
+                for row in ro.connectors.list_outbox(states=("pending",), limit=batch_limit)
+                if row.outbox_id not in seen_pending_ids
+            ]
+        if not pending_batch:
+            break
+        for ob in pending_batch:
+            seen_pending_ids.add(ob.outbox_id)
+            checked += 1
+            rec_d, unk_d, err_d = await _reconcile_one_row(
+                deps, ob, conn_names.get(ob.connector_id)
+            )
+            reconciled += rec_d
+            transitioned_unknown += unk_d
+            errors += err_d
+
+    # Also attempt reconciliation on unresolved `outcome_unknown` rows not just transitioned above.
+    with deps.state.begin_read() as ro:
+        unknown_rows = [
+            row
+            for row in ro.connectors.list_outbox(states=("outcome_unknown",), limit=batch_limit)
+            if row.outbox_id not in seen_pending_ids
+        ]
+    for ob in unknown_rows:
+        checked += 1
         rec_d, unk_d, err_d = await _reconcile_one_row(deps, ob, conn_names.get(ob.connector_id))
         reconciled += rec_d
         transitioned_unknown += unk_d
         errors += err_d
 
     return StartupOutboxReconcileReport(
-        checked=len(rows),
+        checked=checked,
         reconciled=reconciled,
         transitioned_unknown=transitioned_unknown,
         errors=errors,

@@ -249,6 +249,9 @@ class AgentShiftRunner:
             staged_paths = self._stage_shift_inputs(handle, shift)
             prep_fail = self._run_prepare(handle, shift)
             if prep_fail is not None:
+                prep_err = (
+                    None if prep_fail.timed_out or prep_fail.transport_error else "prepare_failed"
+                )
                 result, should_destroy = self._finalize(
                     shift,
                     handle,
@@ -258,7 +261,7 @@ class AgentShiftRunner:
                         interrupted=False,
                         sync_conflict=sync_conflict,
                         destroy_sandbox=True,
-                        error_code_override="prepare_failed",
+                        error_code_override=prep_err,
                     ),
                 )
                 return result
