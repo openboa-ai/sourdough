@@ -1,6 +1,8 @@
 import type {
   AdminOverview,
   AdminStatus,
+  AppViewListResponse,
+  AppViewRenderResponse,
   BoardDigest,
   BriefingItem,
   CompanyScorecardResponse,
@@ -669,6 +671,23 @@ export class SourdoughAdminClient {
     const q = refresh ? "?refresh=true" : "";
     return this.request(
       `/v1/connectors/${encodeURIComponent(name)}/views/${encodeURIComponent(viewId)}${q}`,
+      undefined,
+      opts,
+    );
+  }
+
+  listAppViews(opts?: RequestOptions): Promise<AppViewListResponse> {
+    return this.request("/v1/admin/views", undefined, opts);
+  }
+
+  renderAppView(
+    viewId: string,
+    refresh = false,
+    opts?: RequestOptions,
+  ): Promise<AppViewRenderResponse> {
+    const q = refresh ? "?refresh=true" : "";
+    return this.request(
+      `/v1/admin/views/${encodeURIComponent(viewId)}/render${q}`,
       undefined,
       opts,
     );

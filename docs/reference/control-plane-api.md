@@ -79,9 +79,11 @@ Bound strictly to operator/external network. Supports `X-Sourdough-Actor` valida
 | `POST` | `/v1/admin/inbox/{item_id}/cancel` | Cancel an inbox item |
 | `POST` | `/v1/admin/outbox/{outbox_id}/resolve` | Manually resolve an `outcome_unknown` outbox entry |
 
-### Read-Through Views & Inbound Webhooks
+### Company App Views, Read-Through Views & Inbound Webhooks
 | Method | Route | Purpose |
 |---|---|---|
+| `GET` | `/v1/admin/views` | List Plane 1 Company App Views parsed from `/repo/company/widgets/*.json` on `cfg.repo.default_branch` |
+| `GET` | `/v1/admin/views/{view_id}/render` | Render one Company App View on Plane 1 (`?refresh=true` opt-in, IAM-checked per `connector_view` block) |
 | `GET` | `/v1/connectors/{name}/views/{view_id}` | Fetch cached read-through connector view (`?refresh=true` opt-in) |
 | `POST` | `/v1/webhooks/{name}` | Signed raw-body webhook ingress (`202 Accepted` on publish) |
 

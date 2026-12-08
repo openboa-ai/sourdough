@@ -29,9 +29,13 @@ Because each Single-Writer Control Plane serves one company, `BoundedViewCache` 
 
 ---
 
-## 3. Declarative Company Widgets (`/repo/company/widgets/*.json`)
+## 3. Plane 1 `AppViewRegistry` (`/repo/company/widgets/*.json`)
 
-Companies can commit declarative multi-block dashboards under `/repo/company/widgets/*.json` combining connector views and repository files using the same six neutral layouts.
+Companies can commit declarative multi-block views under `/repo/company/widgets/*.json` on their configured repository default branch (`cfg.repo.default_branch`). Discovery, schema validation, IAM authorization, bounded repo reads, and allowlisted core metrics run strictly on **Plane 1** inside `src/sourdough/company/connectors/app_views.py`:
 
-- **Current Baseline:** Parsed in the Board Client (`apps/client/src/connectors/repoWidgets.ts`).
-- **Target Evolution:** Moving widget discovery, validation, IAM enforcement, `default_branch` reading, and caching into a server-side Plane 1 **`AppViewRegistry`** (and deleting frontend parsing) is specified in **[RFC 02](../engineering/rfcs/02-composable-connectors-and-delivery-budget.md)**.
+- **Manifest Validation:** Validates `version`, `id`, `title`, `description`, `refresh_seconds` (clamped strictly to `5..3600`), and `blocks`. Malformed or oversized (`> 256 KiB`) manifests return graceful `parse_error` entries without failing discovery.
+- **Strictly Three Allowed Block Sources:**
+  1. **`connector_view`:** Enforces `PolicyService` (`connector.view` on `connector:<name>`) for non-Board actors before dispatching through `BoundedViewCache` and `ConnectorService.fetch_view()`.
+  2. **`repo_file`:** Bounded read (`<= 256 KiB`) from `cfg.repo.default_branch` rejecting path traversal and null bytes; supports `markdown` and JSON (auto-wrapping top-level JSON arrays as `{"items": parsed}`).
+  3. **`core_metric`:** Strictly allowlisted to `{"scorecard", "budget_status", "work_summary", "readiness_summary"}` (unallowlisted metrics fail closed).
+- **Unified Surfaces:** Served on `:8080` Admin API (`GET /v1/admin/views` and `GET /v1/admin/views/{view_id}/render?refresh=true`) for the Board Client (`CompanyWidgetView.tsx`) and exposed to authorized employees via built-in read-only actions **`view.list`** and **`view.render`**.

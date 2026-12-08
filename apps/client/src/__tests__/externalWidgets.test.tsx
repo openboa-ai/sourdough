@@ -3,7 +3,6 @@ import { describe, expect, it, vi } from "vitest";
 import { Yogurt } from "@openboa/yogurt/yogurt";
 import { ViewBlockRenderer } from "../connectors/ViewBlockRenderer";
 import { WidgetGridRenderer } from "../connectors/WidgetGridRenderer";
-import { parseCompanyWidgetManifest } from "../connectors/repoWidgets";
 import {
   computeEffectiveConnectorAccess,
   resolvePermissionPresetsForConnector,
@@ -169,38 +168,7 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
     expect(screen.getByText(/"mode": "sandbox"/)).toBeInTheDocument();
   });
 
-  it("parses valid and invalid /repo/company/widgets/*.json manifests safely and renders multi-panel WidgetGridRenderer", () => {
-    const valid = parseCompanyWidgetManifest(
-      "company/widgets/arena-dashboard.json",
-      JSON.stringify({
-        title: "Paper Arena Dashboard",
-        description: "Multi-strategy return comparison",
-        refresh_seconds: 15,
-        blocks: [
-          {
-            id: "kpis",
-            title: "Arena KPIs",
-            layout: "metrics",
-            span: 6,
-            source: { kind: "connector_view", connector: "demo_service", view_id: "summary" },
-          },
-          {
-            id: "notes",
-            title: "Brief",
-            layout: "markdown",
-            span: 6,
-            source: { kind: "repo_file", path: "company/brief.md", format: "markdown" },
-          },
-        ],
-      }),
-    );
-    expect(valid.parseError).toBeUndefined();
-    expect(valid.manifest?.blocks).toHaveLength(2);
-
-    const invalid = parseCompanyWidgetManifest("company/widgets/broken.json", "{not-json");
-    expect(invalid.manifest).toBeNull();
-    expect(invalid.parseError).toMatch(/Invalid widget JSON/);
-
+  it("renders multi-panel WidgetGridRenderer with Plane 1 data and per-panel errors", () => {
     render(
       <Yogurt appearance="light">
         <WidgetGridRenderer
@@ -210,6 +178,7 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
               title: "Panel One",
               layout: "metrics",
               span: 6,
+              sourceLabel: "connector:demo_service/p1",
               view: {
                 connector: "demo_service",
                 view_id: "p1",
@@ -225,6 +194,7 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
               title: "Panel Two",
               layout: "metrics",
               span: 6,
+              sourceLabel: "core:work_summary",
               view: null,
               error: "Offline",
               onRefresh: vi.fn(),

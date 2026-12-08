@@ -6,14 +6,19 @@ import json
 import os
 import pathlib
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib.metadata import entry_points
 from typing import Any
 
+from sourdough.company.connectors.composite import CompositeConnectorAdapter, is_v2_channel_config
 from sourdough.foundation.contracts.connector import (
+    ChannelDriverPlugin,
     ConnectorAdapter,
     ConnectorPlugin,
     ConnectorPresetManifest,
+    InboundDriver,
+    OutboundDriver,
+    ViewDriver,
 )
 from sourdough.foundation.contracts.connector_manifest import (
     MAX_CONNECTOR_MANIFEST_BYTES,
@@ -21,6 +26,7 @@ from sourdough.foundation.contracts.connector_manifest import (
     PluginLoadIssue,
     parse_connector_preset_manifest,
 )
+from sourdough.foundation.errors import ValidationFailedError
 from sourdough.foundation.telemetry import get_logger
 
 CONNECTOR_ENTRY_POINT_GROUP = "sourdough.connectors"
@@ -35,6 +41,20 @@ class LoadedConnectorPlugins:
     adapters: dict[str, ConnectorAdapter]
     presets: tuple[ConnectorPresetManifest, ...]
     issues: tuple[PluginLoadIssue, ...] = ()
+    outbound_drivers: dict[str, OutboundDriver] = field(default_factory=dict)
+    inbound_drivers: dict[str, InboundDriver] = field(default_factory=dict)
+    view_drivers: dict[str, ViewDriver] = field(default_factory=dict)
+
+
+@dataclass
+class _DriverRegistries:
+    adapters: dict[str, ConnectorAdapter] = field(default_factory=dict)
+    outbound: dict[str, OutboundDriver] = field(default_factory=dict)
+    inbound: dict[str, InboundDriver] = field(default_factory=dict)
+    views: dict[str, ViewDriver] = field(default_factory=dict)
+    presets_by_id: dict[str, ConnectorPresetManifest] = field(default_factory=dict)
+    preset_order: list[str] = field(default_factory=list)
+    issues: list[PluginLoadIssue] = field(default_factory=list)
 
 
 def resolve_manifest_dirs(
@@ -68,43 +88,52 @@ def resolve_manifest_dirs(
 def _materialize_plugin(loaded: object) -> object:
     if isinstance(loaded, type):
         return loaded()
-    if callable(loaded) and not isinstance(loaded, (ConnectorPlugin, ConnectorAdapter)):
+    if callable(loaded) and not isinstance(
+        loaded,
+        (
+            ConnectorPlugin,
+            ChannelDriverPlugin,
+            ConnectorAdapter,
+            OutboundDriver,
+            InboundDriver,
+            ViewDriver,
+        ),
+    ):
         return loaded()
     return loaded
 
 
-def _register_adapter(
-    adapters: dict[str, ConnectorAdapter],
-    adapter: ConnectorAdapter,
+def _register_unique[T](
+    target: dict[str, T],
+    key: str,
+    item: T,
     *,
+    kind: str,
     source: str,
     issues: list[PluginLoadIssue],
 ) -> None:
-    atype = adapter.adapter_type
-    if atype in adapters:
+    if key in target:
         issues.append(
             PluginLoadIssue(
                 source=source,
-                name=atype,
-                error=f"Duplicate adapter_type '{atype}' ignored (fail-closed).",
+                name=key,
+                error=f"Duplicate {kind} '{key}' ignored (fail-closed).",
             )
         )
-        _log.warning("connector_adapter_duplicate_rejected", source=source, adapter_type=atype)
+        _log.warning("connector_driver_duplicate_rejected", kind=kind, source=source, key=key)
         return
-    adapters[atype] = adapter
+    target[key] = item
 
 
 def _register_preset(
-    presets_by_id: dict[str, ConnectorPresetManifest],
-    preset_order: list[str],
+    reg: _DriverRegistries,
     preset: ConnectorPresetManifest,
     *,
     source: str,
-    issues: list[PluginLoadIssue],
 ) -> None:
     pid = preset.preset_id
-    if pid in presets_by_id:
-        issues.append(
+    if pid in reg.presets_by_id:
+        reg.issues.append(
             PluginLoadIssue(
                 source=source,
                 name=pid,
@@ -113,24 +142,122 @@ def _register_preset(
         )
         _log.warning("connector_preset_duplicate_rejected", source=source, preset_id=pid)
         return
-    preset_order.append(pid)
-    presets_by_id[pid] = preset
+    reg.preset_order.append(pid)
+    reg.presets_by_id[pid] = preset
 
 
-def _load_tier_a_entry_points(
-    group: str,
-    *,
-    adapters: dict[str, ConnectorAdapter],
-    presets_by_id: dict[str, ConnectorPresetManifest],
-    preset_order: list[str],
-    issues: list[PluginLoadIssue],
+def _register_channel_drivers(
+    reg: _DriverRegistries, plugin: ChannelDriverPlugin, *, source: str
 ) -> None:
+    for drv in plugin.get_outbound_drivers():
+        _register_unique(
+            reg.outbound,
+            drv.driver_type,
+            drv,
+            kind="outbound_driver",
+            source=source,
+            issues=reg.issues,
+        )
+    for drv_in in plugin.get_inbound_drivers():
+        _register_unique(
+            reg.inbound,
+            drv_in.driver_type,
+            drv_in,
+            kind="inbound_driver",
+            source=source,
+            issues=reg.issues,
+        )
+    for drv_v in plugin.get_view_drivers():
+        _register_unique(
+            reg.views,
+            drv_v.driver_type,
+            drv_v,
+            kind="view_driver",
+            source=source,
+            issues=reg.issues,
+        )
+
+
+def _ingest_entry_point_instance(
+    reg: _DriverRegistries, instance: object, *, ep_name: str, source: str
+) -> None:
+    recognized = False
+    if isinstance(instance, ConnectorPlugin):
+        recognized = True
+        for adapter in tuple(instance.get_adapters()):
+            _register_unique(
+                reg.adapters,
+                adapter.adapter_type,
+                adapter,
+                kind="adapter_type",
+                source=source,
+                issues=reg.issues,
+            )
+        for preset in tuple(instance.get_presets()):
+            _register_preset(reg, preset, source=source)
+    if isinstance(instance, ChannelDriverPlugin):
+        recognized = True
+        _register_channel_drivers(reg, instance, source=source)
+    if not recognized:
+        if isinstance(instance, ConnectorAdapter):
+            _register_unique(
+                reg.adapters,
+                instance.adapter_type,
+                instance,
+                kind="adapter_type",
+                source=source,
+                issues=reg.issues,
+            )
+            return
+        if isinstance(instance, OutboundDriver):
+            _register_unique(
+                reg.outbound,
+                instance.driver_type,
+                instance,
+                kind="outbound_driver",
+                source=source,
+                issues=reg.issues,
+            )
+            return
+        if isinstance(instance, InboundDriver):
+            _register_unique(
+                reg.inbound,
+                instance.driver_type,
+                instance,
+                kind="inbound_driver",
+                source=source,
+                issues=reg.issues,
+            )
+            return
+        if isinstance(instance, ViewDriver):
+            _register_unique(
+                reg.views,
+                instance.driver_type,
+                instance,
+                kind="view_driver",
+                source=source,
+                issues=reg.issues,
+            )
+            return
+        reg.issues.append(
+            PluginLoadIssue(
+                source=source,
+                name=ep_name,
+                error=f"Unsupported plugin object type '{type(instance).__name__}'.",
+            )
+        )
+        _log.warning(
+            "connector_plugin_ignored", entry_point=ep_name, plugin_type=type(instance).__name__
+        )
+
+
+def _load_tier_a_entry_points(group: str, reg: _DriverRegistries) -> None:
     for ep in sorted(entry_points(group=group), key=lambda item: item.name):
         source = f"entry_point:{ep.name}"
         try:
             instance = _materialize_plugin(ep.load())
         except Exception as exc:
-            issues.append(PluginLoadIssue(source=source, name=ep.name, error=str(exc)))
+            reg.issues.append(PluginLoadIssue(source=source, name=ep.name, error=str(exc)))
             _log.warning("connector_plugin_load_failed", entry_point=ep.name, error=str(exc))
             continue
 
@@ -140,38 +267,15 @@ def _load_tier_a_entry_points(
                 f"Unsupported plugin_api_version={api_ver} "
                 f"(expected {SUPPORTED_PLUGIN_API_VERSION})."
             )
-            issues.append(PluginLoadIssue(source=source, name=ep.name, error=err))
+            reg.issues.append(PluginLoadIssue(source=source, name=ep.name, error=err))
             _log.warning("connector_plugin_version_mismatch", entry_point=ep.name, version=api_ver)
             continue
 
-        if isinstance(instance, ConnectorPlugin):
-            try:
-                plugin_adapters = tuple(instance.get_adapters())
-                plugin_presets = tuple(instance.get_presets())
-            except Exception as exc:
-                issues.append(PluginLoadIssue(source=source, name=ep.name, error=str(exc)))
-                _log.warning("connector_plugin_init_failed", entry_point=ep.name, error=str(exc))
-                continue
-            for adapter in plugin_adapters:
-                _register_adapter(adapters, adapter, source=source, issues=issues)
-            for preset in plugin_presets:
-                _register_preset(presets_by_id, preset_order, preset, source=source, issues=issues)
-            continue
-        if isinstance(instance, ConnectorAdapter):
-            _register_adapter(adapters, instance, source=source, issues=issues)
-            continue
-        issues.append(
-            PluginLoadIssue(
-                source=source,
-                name=ep.name,
-                error=f"Unsupported plugin object type '{type(instance).__name__}'.",
-            )
-        )
-        _log.warning(
-            "connector_plugin_ignored",
-            entry_point=ep.name,
-            plugin_type=type(instance).__name__,
-        )
+        try:
+            _ingest_entry_point_instance(reg, instance, ep_name=ep.name, source=source)
+        except Exception as exc:
+            reg.issues.append(PluginLoadIssue(source=source, name=ep.name, error=str(exc)))
+            _log.warning("connector_plugin_init_failed", entry_point=ep.name, error=str(exc))
 
 
 def _read_bounded_manifest(root: pathlib.Path, manifest_path: pathlib.Path) -> dict[str, Any]:
@@ -192,20 +296,40 @@ def _read_bounded_manifest(root: pathlib.Path, manifest_path: pathlib.Path) -> d
     return parsed
 
 
+def _validate_manifest_drivers(
+    manifest: ConnectorPresetManifest, reg: _DriverRegistries
+) -> str | None:
+    if manifest.adapter_type not in reg.adapters:
+        return (
+            f"Manifest preset '{manifest.preset_id}' references uninstalled "
+            f"adapter_type '{manifest.adapter_type}'."
+        )
+    if is_v2_channel_config(manifest.default_config):
+        composite = reg.adapters.get("composite")
+        if not isinstance(composite, CompositeConnectorAdapter):
+            return (
+                f"Manifest preset '{manifest.preset_id}' requires composite channel drivers "
+                "which are not installed."
+            )
+        try:
+            composite.validate_raw_config(manifest.default_config)
+        except ValidationFailedError as exc:
+            return (
+                f"Manifest preset '{manifest.preset_id}' invalid v2 channel config: {exc.message}"
+            )
+        return None
+    return None
+
+
 def _load_tier_b_manifest_dirs(
-    manifest_dirs: Sequence[pathlib.Path],
-    *,
-    adapters: dict[str, ConnectorAdapter],
-    presets_by_id: dict[str, ConnectorPresetManifest],
-    preset_order: list[str],
-    issues: list[PluginLoadIssue],
+    manifest_dirs: Sequence[pathlib.Path], reg: _DriverRegistries
 ) -> None:
     pending: list[tuple[int, str, str, ConnectorPresetManifest]] = []
     for root in manifest_dirs:
         if not root.exists():
             continue
         if root.is_symlink() or not root.is_dir():
-            issues.append(
+            reg.issues.append(
                 PluginLoadIssue(
                     source=f"manifest_dir:{root}",
                     name=root.name or str(root),
@@ -224,17 +348,16 @@ def _load_tier_b_manifest_dirs(
                 raw = _read_bounded_manifest(root, manifest_path)
                 order, manifest = parse_connector_preset_manifest(raw)
             except Exception as exc:
-                issues.append(PluginLoadIssue(source=source, name=child.name, error=str(exc)))
+                reg.issues.append(PluginLoadIssue(source=source, name=child.name, error=str(exc)))
                 _log.warning(
                     "connector_manifest_load_failed", path=str(manifest_path), error=str(exc)
                 )
                 continue
-            if manifest.adapter_type not in adapters:
-                err = (
-                    f"Manifest preset '{manifest.preset_id}' references uninstalled "
-                    f"adapter_type '{manifest.adapter_type}'."
+            err = _validate_manifest_drivers(manifest, reg)
+            if err is not None:
+                reg.issues.append(
+                    PluginLoadIssue(source=source, name=manifest.preset_id, error=err)
                 )
-                issues.append(PluginLoadIssue(source=source, name=manifest.preset_id, error=err))
                 _log.warning(
                     "connector_manifest_unknown_adapter",
                     preset_id=manifest.preset_id,
@@ -245,7 +368,7 @@ def _load_tier_b_manifest_dirs(
 
     pending.sort(key=lambda item: (item[0], item[1]))
     for _order, _pid, source, manifest in pending:
-        _register_preset(presets_by_id, preset_order, manifest, source=source, issues=issues)
+        _register_preset(reg, manifest, source=source)
 
 
 def discover_connector_plugins(
@@ -253,28 +376,25 @@ def discover_connector_plugins(
     *,
     manifest_dirs: Sequence[pathlib.Path] = (),
 ) -> LoadedConnectorPlugins:
-    """Discover Tier-A entry-point plugins and Tier-B drop-in manifests with fault isolation."""
-    adapters: dict[str, ConnectorAdapter] = {}
-    presets_by_id: dict[str, ConnectorPresetManifest] = {}
-    preset_order: list[str] = []
-    issues: list[PluginLoadIssue] = []
-
-    _load_tier_a_entry_points(
-        group,
-        adapters=adapters,
-        presets_by_id=presets_by_id,
-        preset_order=preset_order,
-        issues=issues,
+    """Discover Tier-A entry-point plugins/channel drivers and Tier-B drop-in manifests."""
+    reg = _DriverRegistries()
+    _load_tier_a_entry_points(group, reg)
+    if (reg.outbound or reg.inbound or reg.views) and "composite" not in reg.adapters:
+        reg.adapters["composite"] = CompositeConnectorAdapter(
+            outbound_drivers=reg.outbound,
+            inbound_drivers=reg.inbound,
+            view_drivers=reg.views,
+        )
+    _load_tier_b_manifest_dirs(manifest_dirs, reg)
+    presets = tuple(reg.presets_by_id[pid] for pid in reg.preset_order)
+    return LoadedConnectorPlugins(
+        adapters=reg.adapters,
+        presets=presets,
+        issues=tuple(reg.issues),
+        outbound_drivers=reg.outbound,
+        inbound_drivers=reg.inbound,
+        view_drivers=reg.views,
     )
-    _load_tier_b_manifest_dirs(
-        manifest_dirs,
-        adapters=adapters,
-        presets_by_id=presets_by_id,
-        preset_order=preset_order,
-        issues=issues,
-    )
-    presets = tuple(presets_by_id[pid] for pid in preset_order)
-    return LoadedConnectorPlugins(adapters=adapters, presets=presets, issues=tuple(issues))
 
 
 def load_connector_plugins(

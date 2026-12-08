@@ -1,6 +1,6 @@
 # CLI, Built-In Actions & Error Reference
 
-This page is the single authoritative inventory for both CLIs, all **28 built-in actions** (`26` static Core actions + `2` connector discovery/view actions), and all **11 canonical error codes**.
+This page is the single authoritative inventory for both CLIs, all **30 built-in actions** (`26` static Core actions + `2` connector discovery/view actions + `2` Plane 1 Company App View read actions), and all **11 canonical error codes**.
 
 ---
 
@@ -33,7 +33,7 @@ Stdlib-only Plane 2 CLI talking exclusively to `:8000 /v1/actions*`:
 
 ---
 
-## 3. Built-In Action Catalog (28 Total)
+## 3. Built-In Action Catalog (30 Total)
 
 | Domain | Action | Mutating | Handler Owner |
 |---|---|---|---|
@@ -65,6 +65,8 @@ Stdlib-only Plane 2 CLI talking exclusively to `:8000 /v1/actions*`:
 | | `audit.list` | No | `company/handlers/oversight.py` |
 | **Connectors** | `connector.list` | No | `company/connectors/catalog.py` |
 | | `connector.view` | No | `company/connectors/catalog.py` |
+| **App Views** | `view.list` | No | `company/connectors/catalog.py` |
+| | `view.render` | No | `company/connectors/catalog.py` |
 
 *(Registered external connectors dynamically expose additional `connector.<name>.<tool>` actions gated by `PolicyService` and `ConnectorService`.)*
 

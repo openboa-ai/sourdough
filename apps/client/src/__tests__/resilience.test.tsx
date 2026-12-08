@@ -362,6 +362,7 @@ function makeResilientSeedFetch(state: {
     if (url.includes("/v1/admin/repos/files")) return jsonResponse({ files: [] });
     if (url.includes("/v1/admin/repos/log")) return jsonResponse({ commits: [] });
     if (url.includes("/v1/admin/repos/branches")) return jsonResponse({ prefix: "", branches: [] });
+    if (url.includes("/v1/admin/views")) return jsonResponse({ branch: "main", views: [] });
     if (url.endsWith("/v1/admin/actions/call")) {
       const parsed = JSON.parse(String(init?.body ?? "{}")) as { action: string };
       if (parsed.action === "agent.list") {

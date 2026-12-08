@@ -392,3 +392,58 @@ class OAuthCallbackDto:
     name: str
     connected: bool
     adapter_type: str
+
+
+@dataclass(frozen=True, slots=True)
+class AppViewSummaryDto:
+    """Plane 1 parsed metadata for one /repo/company/widgets/*.json Company App View."""
+
+    id: str
+    path: str
+    title: str
+    description: str = ""
+    refresh_seconds: int | None = None
+    blocks: tuple[Mapping[str, Any], ...] = ()
+    parse_error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AppViewListDto:
+    """List of Company App Views discovered on Plane 1 from cfg.repo.default_branch."""
+
+    branch: str
+    views: tuple[AppViewSummaryDto, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class AppViewRenderedBlockDto:
+    """One rendered block inside a Plane 1 Company App View."""
+
+    id: str
+    title: str
+    layout: str
+    source_kind: str
+    source_label: str
+    cached_at_ns: int
+    stale: bool
+    data: Mapping[str, Any] | None = None
+    span: int | None = None
+    connector: str | None = None
+    view_id: str | None = None
+    error: str | None = None
+    error_code: str | None = None
+    error_hint: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AppViewRenderDto:
+    """Full Plane 1 rendered payload for one Company App View."""
+
+    id: str
+    path: str
+    title: str
+    rendered_at_ns: int
+    description: str = ""
+    refresh_seconds: int | None = None
+    parse_error: str | None = None
+    blocks: tuple[AppViewRenderedBlockDto, ...] = ()

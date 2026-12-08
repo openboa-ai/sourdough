@@ -1,116 +1,99 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Badge, Button, Card, EmptyResult, Inline, Notice, Stack, Text } from "@openboa/yogurt";
-import type { CompanyWidgetBlockSpec, ConnectorViewResponse } from "../api/types";
-import { clampWidgetRefreshSeconds } from "./repoWidgets";
+import type {
+  AppViewRenderResponse,
+  AppViewRenderedBlock,
+  ConnectorViewResponse,
+} from "../api/types";
 import { WidgetGridRenderer, type WidgetGridItem } from "./WidgetGridRenderer";
 import { useCompany } from "../state/companyStore";
 
-interface ResolvedBlockState {
-  view: ConnectorViewResponse | null;
-  error: string | null;
-  loading: boolean;
+const MIN_REFRESH_SECONDS = 5;
+const MAX_REFRESH_SECONDS = 3600;
+
+function normalizeRefreshSeconds(raw: number | null | undefined): number | undefined {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return undefined;
+  return Math.min(MAX_REFRESH_SECONDS, Math.max(MIN_REFRESH_SECONDS, Math.round(raw)));
+}
+
+function renderedBlockToView(block: AppViewRenderedBlock): ConnectorViewResponse | null {
+  if (!block.data) return null;
+  return {
+    connector: block.connector ?? block.source_kind,
+    view_id: block.view_id ?? block.id,
+    layout: block.layout,
+    cached_at_ns: block.cached_at_ns,
+    stale: block.stale,
+    data: block.data,
+    error_hint: block.error_hint ?? undefined,
+  };
 }
 
 export function CompanyWidgetView({ widgetPath }: { widgetPath: string }) {
   const { client, data, openRepoFile } = useCompany();
-  const widget = data.repoWidgets.find((w) => w.path === widgetPath) ?? null;
-  const [blockStates, setBlockStates] = useState<Record<string, ResolvedBlockState>>({});
+  const widget =
+    data.repoWidgets.find((w) => w.path === widgetPath || w.id === widgetPath) ?? null;
+  const [rendered, setRendered] = useState<AppViewRenderResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [renderError, setRenderError] = useState<string | null>(null);
   const seqRef = useRef(0);
 
-  const fetchBlock = useCallback(
-    async (block: CompanyWidgetBlockSpec, refresh = false) => {
-      if (!client) return;
+  const hasWidget = widget !== null;
+  const viewKey = widget?.id ?? widget?.path ?? widgetPath;
+  const widgetSignature = widget
+    ? JSON.stringify({
+        id: widget.id,
+        path: widget.path,
+        title: widget.title,
+        description: widget.description,
+        parseError: widget.parseError ?? null,
+        manifest: widget.manifest ?? null,
+      })
+    : "";
+
+  const fetchRendered = useCallback(
+    async (refresh = false) => {
+      if (!client || !hasWidget) return;
       const seq = seqRef.current;
-      setBlockStates((prev) => ({
-        ...prev,
-        [block.id]: {
-          view: prev[block.id]?.view ?? null,
-          error: null,
-          loading: true,
-        },
-      }));
+      setLoading(true);
+      setRenderError(null);
       try {
-        let view: ConnectorViewResponse;
-        if (block.source.kind === "connector_view") {
-          const res = await client.fetchConnectorView(
-            block.source.connector,
-            block.source.view_id,
-            refresh,
-          );
-          view = { ...res, layout: block.layout || res.layout };
-        } else {
-          const file = await client.readRepoFile(block.source.path, "main");
-          const isMd =
-            block.layout === "markdown" ||
-            block.source.format === "markdown" ||
-            /\.(?:md|markdown)$/i.test(block.source.path);
-          let parsedData: Record<string, unknown>;
-          if (isMd) {
-            parsedData = { markdown: file.content };
-          } else {
-            const raw: unknown = JSON.parse(file.content);
-            parsedData =
-              raw && typeof raw === "object" && !Array.isArray(raw)
-                ? (raw as Record<string, unknown>)
-                : { items: Array.isArray(raw) ? raw : [raw] };
-          }
-          view = {
-            connector: "repo",
-            view_id: block.source.path,
-            layout: block.layout,
-            cached_at_ns: Date.now() * 1_000_000,
-            stale: false,
-            data: parsedData,
-          };
-        }
+        const res = await client.renderAppView(viewKey, refresh);
         if (seqRef.current !== seq) return;
-        setBlockStates((prev) => ({
-          ...prev,
-          [block.id]: { view, error: null, loading: false },
-        }));
+        setRendered(res);
+        setLoading(false);
       } catch (err) {
         if (seqRef.current !== seq) return;
-        setBlockStates((prev) => ({
-          ...prev,
-          [block.id]: {
-            view: prev[block.id]?.view ?? null,
-            error: err instanceof Error ? err.message : "Could not load widget block.",
-            loading: false,
-          },
-        }));
+        setRenderError(err instanceof Error ? err.message : "Could not render company view.");
+        setLoading(false);
       }
     },
-    [client],
-  );
-
-  const refreshAllBlocks = useCallback(
-    async (refresh = false) => {
-      if (!widget?.manifest) return;
-      await Promise.all(widget.manifest.blocks.map((block) => fetchBlock(block, refresh)));
-    },
-    [widget, fetchBlock],
+    [client, hasWidget, viewKey],
   );
 
   useEffect(() => {
     seqRef.current += 1;
-    setBlockStates({});
-    void refreshAllBlocks(false);
+    setRendered(null);
+    setRenderError(null);
+    void fetchRendered(false);
     return () => {
       seqRef.current += 1;
     };
-  }, [widgetPath, data.status?.instance_id, refreshAllBlocks]);
+  }, [widgetPath, data.status?.instance_id, widgetSignature, fetchRendered]);
 
-  const clampedRefreshSeconds = clampWidgetRefreshSeconds(widget?.manifest?.refresh_seconds);
+  const refreshSeconds = normalizeRefreshSeconds(
+    rendered?.refresh_seconds ?? widget?.manifest?.refresh_seconds,
+  );
 
   useEffect(() => {
-    if (!clampedRefreshSeconds) return;
+    if (!refreshSeconds) return;
     const timer = window.setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
       // Periodic polling honors Plane 1 read-through TTL cache (refresh=false).
-      void refreshAllBlocks(false);
-    }, clampedRefreshSeconds * 1000);
+      void fetchRendered(false);
+    }, refreshSeconds * 1000);
     return () => window.clearInterval(timer);
-  }, [clampedRefreshSeconds, refreshAllBlocks]);
+  }, [refreshSeconds, fetchRendered]);
 
   if (!widget) {
     return (
@@ -122,25 +105,39 @@ export function CompanyWidgetView({ widgetPath }: { widgetPath: string }) {
     );
   }
 
-  const manifest = widget.manifest;
-  const gridItems: WidgetGridItem[] = (manifest?.blocks ?? []).map((block) => {
-    const st = blockStates[block.id];
-    const sourceLabel =
-      block.source.kind === "connector_view"
-        ? `connector:${block.source.connector}`
-        : `repo:${block.source.path}`;
-    return {
-      id: block.id,
-      title: block.title,
-      layout: block.layout,
-      span: block.span,
-      sourceLabel,
-      view: st?.view ?? null,
-      loading: st?.loading ?? false,
-      error: st?.error ?? null,
-      onRefresh: () => void fetchBlock(block, true),
-    };
-  });
+  const gridItems: WidgetGridItem[] = rendered
+    ? rendered.blocks.map((block) => ({
+        id: block.id,
+        title: block.title,
+        layout: block.layout,
+        span: block.span ?? undefined,
+        sourceLabel: block.source_label,
+        view: renderedBlockToView(block),
+        loading,
+        error: block.error ?? null,
+        onRefresh: () => void fetchRendered(true),
+      }))
+    : (widget.manifest?.blocks ?? []).map((block) => {
+        const sourceLabel =
+          block.source.kind === "connector_view"
+            ? `connector:${block.source.connector}/${block.source.view_id}`
+            : block.source.kind === "repo_file"
+              ? `/repo/${block.source.path}`
+              : `core:${block.source.metric}`;
+        return {
+          id: block.id,
+          title: block.title,
+          layout: block.layout,
+          span: block.span,
+          sourceLabel,
+          view: null,
+          loading,
+          error: renderError,
+          onRefresh: () => void fetchRendered(true),
+        };
+      });
+
+  const parseError = rendered?.parse_error ?? widget.parseError;
 
   return (
     <div className="sd-stage-inner">
@@ -152,11 +149,11 @@ export function CompanyWidgetView({ widgetPath }: { widgetPath: string }) {
                 {widget.title}
               </h1>
               <Badge tone="brand" dot={false}>
-                Company Widget
+                Company View
               </Badge>
-              {clampedRefreshSeconds && (
+              {refreshSeconds && (
                 <Badge tone="neutral" dot={false}>
-                  Auto {clampedRefreshSeconds}s
+                  Auto {refreshSeconds}s
                 </Badge>
               )}
             </Inline>
@@ -177,16 +174,22 @@ export function CompanyWidgetView({ widgetPath }: { widgetPath: string }) {
             <Button
               size="compact"
               emphasis="soft"
-              onClick={() => void refreshAllBlocks(true)}
+              onClick={() => void fetchRendered(true)}
             >
               Refresh all
             </Button>
           </Inline>
         </Inline>
 
-        {widget.parseError && (
+        {parseError && (
           <Notice tone="warning" title="Widget manifest issue">
-            {widget.parseError}
+            {parseError}
+          </Notice>
+        )}
+
+        {renderError && (
+          <Notice tone="danger" title="View render failed">
+            {renderError}
           </Notice>
         )}
 

@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from typing import Protocol
 
 from pydantic import BaseModel
 
-from sourdough.company.connectors.http_client import PinnedSsrfHttpClient
 from sourdough.foundation.contracts.connector import (
     AuthContext,
     ConnectorAdapter,
+    HttpClient,
     NormalizedInboundEvent,
     StreamableConnectorAdapter,
 )
@@ -27,6 +28,19 @@ _log = get_logger("sourdough.connectors.stream")
 InboundEventSink = Callable[[ConnectorRecord, NormalizedInboundEvent], Awaitable[bool]]
 
 
+class StreamHttpClient(HttpClient, Protocol):
+    """HttpClient extended with bounded SSE streaming."""
+
+    def stream_sse(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        timeout_seconds: float = 60.0,
+        on_connected: Callable[[], None] | None = None,
+    ) -> AsyncIterator[tuple[str | None, str, str]]: ...
+
+
 @dataclass(frozen=True, slots=True)
 class StreamTarget:
     """Resolved connector record, adapter, validated config, HTTP client & optional auth."""
@@ -34,7 +48,7 @@ class StreamTarget:
     rec: ConnectorRecord
     adapter: ConnectorAdapter
     cfg: BaseModel
-    http: PinnedSsrfHttpClient
+    http: StreamHttpClient
     auth: AuthContext | None = None
 
 

@@ -99,7 +99,9 @@ function labelForRoute(
     case "app_view":
       return ctx.appTitle(route.connectorName, route.viewId);
     case "company_widget": {
-      const w = ctx.repoWidgets.find((item) => item.path === route.widgetPath);
+      const w = ctx.repoWidgets.find(
+        (item) => item.path === route.widgetPath || item.id === route.widgetPath,
+      );
       return w?.title ?? route.widgetPath;
     }
     case "app_connect":

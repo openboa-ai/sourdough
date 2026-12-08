@@ -21,7 +21,8 @@ from sourdough.foundation.contracts.state_models import (
 )
 
 MAX_CONNECTOR_MANIFEST_BYTES = 256 * 1024
-SUPPORTED_MANIFEST_SCHEMA_VERSION = 1
+SUPPORTED_MANIFEST_SCHEMA_VERSION = 2
+SUPPORTED_MANIFEST_SCHEMA_VERSIONS: tuple[int, ...] = (1, 2)
 SUPPORTED_PLUGIN_API_VERSION = 1
 
 
@@ -60,14 +61,14 @@ class PermissionPresetManifest(BaseModel):
 
 
 class DeclarativePresetFile(BaseModel):
-    """Strict Pydantic schema for declarative `*/manifest.json` connector presets."""
+    """Strict Pydantic schema for declarative `*/manifest.json` connector presets (v1 & v2)."""
 
     model_config = ConfigDict(extra="forbid")
 
-    manifest_schema_version: Literal[1] = 1
+    manifest_schema_version: Literal[1, 2] = 1
     sort_order: int = 100
     preset_id: str = Field(min_length=1, max_length=80)
-    adapter_type: str = Field(min_length=1, max_length=80)
+    adapter_type: str = Field(default="composite", min_length=1, max_length=80)
     display_name: str = Field(min_length=1, max_length=120)
     category: str = Field(min_length=1, max_length=80)
     description: str = Field(min_length=1, max_length=600)
@@ -139,6 +140,7 @@ def parse_connector_preset_manifest(
 __all__ = [
     "MAX_CONNECTOR_MANIFEST_BYTES",
     "SUPPORTED_MANIFEST_SCHEMA_VERSION",
+    "SUPPORTED_MANIFEST_SCHEMA_VERSIONS",
     "SUPPORTED_PLUGIN_API_VERSION",
     "CredentialFieldManifest",
     "DeclarativePresetFile",

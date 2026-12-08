@@ -10,11 +10,11 @@ import {
 } from "react";
 import { AdminApiError, isAbortError, type SourdoughAdminClient } from "../api/client";
 import { notifyDesktopWatchTarget, reportDesktopOverview } from "../api/desktopBridge";
-import { discoverRepoWidgets } from "../connectors/repoWidgets";
 import type {
   AdminOverview,
   AdminStatus,
   AgentItem,
+  AppViewSummary,
   AuditEntryItem,
   BoardDigest,
   BriefingItem,
@@ -41,6 +41,28 @@ import type {
   UsageSummary,
   WorkItem,
 } from "../api/types";
+
+function mapAppViewSummary(view: AppViewSummary): LoadedRepoWidget {
+  const blocks = Array.isArray(view.blocks) ? view.blocks : [];
+  const manifest =
+    blocks.length > 0
+      ? {
+          id: view.id,
+          title: view.title,
+          description: view.description || undefined,
+          refresh_seconds: view.refresh_seconds ?? undefined,
+          blocks,
+        }
+      : null;
+  return {
+    id: view.id,
+    path: view.path,
+    title: view.title,
+    description: view.description || undefined,
+    manifest,
+    parseError: view.parse_error ?? undefined,
+  };
+}
 
 export interface CompanyDataState {
   status: AdminStatus | null;
@@ -343,6 +365,7 @@ export function SnapshotProvider({ children }: { children: ReactNode }) {
           repoFilesRes,
           repoLogRes,
           repoBranchesRes,
+          appViewsRes,
         ] = await Promise.all([
           tracker.guard("overview", api.getOverview(reqOpts)),
           tracker.guard("digest", api.getDigest(undefined, reqOpts)),
@@ -439,16 +462,13 @@ export function SnapshotProvider({ children }: { children: ReactNode }) {
           tracker.guard("repository files", api.listRepoFiles("main", "", reqOpts)),
           tracker.guard("repository log", api.listRepoLog(30, "", "main", reqOpts)),
           tracker.guard("repository branches", api.listRepoBranches("", reqOpts)),
+          tracker.guard("company views", api.listAppViews(reqOpts)),
         ]);
 
         if (snapshotSeqRef.current !== seq || abortCtrl.signal.aborted) return;
 
         const loadedRepoFiles = repoFilesRes ? (repoFilesRes.files ?? []) : null;
-        const repoWidgetsRes =
-          loadedRepoFiles !== null
-            ? await tracker.guard("company widgets", discoverRepoWidgets(api, loadedRepoFiles, reqOpts))
-            : null;
-        if (snapshotSeqRef.current !== seq || abortCtrl.signal.aborted) return;
+        const repoWidgetsRes = appViewsRes ? (appViewsRes.views ?? []).map(mapAppViewSummary) : null;
 
         callbacks.onCompanyMetadata(
           api.baseUrl,
@@ -643,15 +663,10 @@ export function SnapshotProvider({ children }: { children: ReactNode }) {
           Promise.all([
             tracker.guard("repository files", api.listRepoFiles("main", "", reqOpts)),
             tracker.guard("repository log", api.listRepoLog(30, "", "main", reqOpts)),
-          ]).then(async ([rf, rl]) => {
-            if (rf) {
-              patch.repoFiles = rf.files ?? [];
-              const widgets = await tracker.guard(
-                "company widgets",
-                discoverRepoWidgets(api, patch.repoFiles, reqOpts),
-              );
-              if (widgets) patch.repoWidgets = widgets;
-            }
+            tracker.guard("company views", api.listAppViews(reqOpts)),
+          ]).then(([rf, rl, av]) => {
+            if (rf) patch.repoFiles = rf.files ?? [];
+            if (av) patch.repoWidgets = (av.views ?? []).map(mapAppViewSummary);
             if (rl) patch.repoCommits = rl.commits ?? [];
           }),
         );

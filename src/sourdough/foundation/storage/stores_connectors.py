@@ -279,6 +279,24 @@ class SqlConnectorStore:
         stmt = stmt.limit(max(1, min(limit, 5000)))
         return [_row_to_outbox(r) for r in self._conn.execute(stmt).mappings()]
 
+    def count_outbox_for_connector(
+        self,
+        connector_id: str,
+        *,
+        states: Sequence[OutboxState] | None = None,
+        since_ns: int | None = None,
+    ) -> int:
+        stmt = (
+            sa.select(sa.func.count())
+            .select_from(connector_outbox_table)
+            .where(connector_outbox_table.c.connector_id == connector_id)
+        )
+        if states:
+            stmt = stmt.where(connector_outbox_table.c.state.in_(list(states)))
+        if since_ns is not None:
+            stmt = stmt.where(connector_outbox_table.c.created_at_ns >= since_ns)
+        return int(self._conn.execute(stmt).scalar_one())
+
     def list_due_outbox_reconciles(
         self,
         now_ns: int,

@@ -17,22 +17,28 @@ from sourdough.company.connectors.catalog import (
     serialize_action_specs,
     validate_adapter_config,
 )
+from sourdough.company.connectors.composite import CompositeConnectorAdapter
 from sourdough.company.connectors.http_client import (
     ConnectorCallPolicyConfig,
     DnsResolver,
     parse_call_policy,
 )
 from sourdough.company.governance import AuditEventInput, AuditService, PolicyService
+from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.connector import (
     AuthContext,
     ConnectorActionSpec,
     ConnectorAdapter,
     ConnectorPresetManifest,
     HttpClient,
+    InboundDriver,
+    OutboundDriver,
     PinnableConnectorAdapter,
+    ViewDriver,
 )
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.proxy import PauseGuard
+from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import (
     ConnectorAuthKind,
@@ -156,7 +162,7 @@ def persist_patched_connector(
     name: str,
     payload: Mapping[str, Any],
     *,
-    adapter_lookup: Callable[[str], ConnectorAdapter],
+    adapter_lookup: Callable[[str, Mapping[str, Any] | None], ConnectorAdapter],
     now_ns: int,
     audit_actor: tuple[AuditService | None, str | None],
 ) -> ConnectorRecord:
@@ -166,7 +172,16 @@ def persist_patched_connector(
         existing = uow.connectors.get_connector(name)
         if existing is None:
             raise NotFoundError(f"Connector '{name}' not found.")
-        adapter = adapter_lookup(existing.adapter_type)
+        raw_cfg = payload.get("config")
+        effective_cfg = (
+            raw_cfg
+            if isinstance(raw_cfg, Mapping) and "channels" in raw_cfg
+            else json.loads(existing.config_json or "{}")
+        )
+        adapter = adapter_lookup(
+            existing.adapter_type,
+            effective_cfg if isinstance(effective_cfg, Mapping) else None,
+        )
         updated = build_patched_connector_record(existing, payload, adapter=adapter, now_ns=now_ns)
         uow.connectors.upsert_connector(updated)
         if audit is not None and actor_id is not None:
@@ -231,17 +246,21 @@ def _validate_expected_pins(expected_pins: Mapping[str, str] | None) -> dict[str
 
 
 def _describe_pin_mismatch(expected: Mapping[str, str], live: Mapping[str, str]) -> str:
-    added = sorted(set(live) - set(expected))
     removed = sorted(set(expected) - set(live))
-    changed = sorted(k for k in set(live) & set(expected) if live[k] != expected[k])
+    changed = sorted(k for k in expected if k in live and live[k] != expected[k])
     parts: list[str] = []
-    if added:
-        parts.append(f"added={added}")
     if removed:
         parts.append(f"removed={removed}")
     if changed:
         parts.append(f"changed={changed}")
     return f"Pin approval TOCTOU drift detected ({', '.join(parts)})."
+
+
+def _adapter_supports_pinning_for_record(adapter: ConnectorAdapter, rec: ConnectorRecord) -> bool:
+    if isinstance(adapter, CompositeConnectorAdapter):
+        raw = json.loads(rec.config_json or "{}")
+        return adapter.supports_pinning_for_raw(raw if isinstance(raw, Mapping) else None)
+    return isinstance(adapter, PinnableConnectorAdapter)
 
 
 async def run_connector_sync(
@@ -252,7 +271,8 @@ async def run_connector_sync(
     expected_pins: Mapping[str, str] | None = None,
 ) -> SyncResult:
     """Execute connector action discovery, 2-step TOCTOU-safe pin approval, or strict verify."""
-    if (preview or approve) and isinstance(ctx.adapter, PinnableConnectorAdapter):
+    if (preview or approve) and _adapter_supports_pinning_for_record(ctx.adapter, ctx.rec):
+        assert isinstance(ctx.adapter, PinnableConnectorAdapter)
         pairs: list[tuple[ConnectorActionSpec, str]] = list(
             await ctx.adapter.preview_tools(ctx.cfg, http=ctx.http, auth=ctx.auth)
         )
@@ -265,21 +285,21 @@ async def run_connector_sync(
             }
             for spec, digest in pairs
         ]
-        specs = [spec for spec, _ in pairs]
         if preview and not approve:
             return SyncResult(actions=[], pending_pins=pending, approved=False)
         expected = _validate_expected_pins(expected_pins)
         live_pins = {spec.name: digest for spec, digest in pairs}
-        if expected != live_pins:
+        if any(live_pins.get(name) != sha for name, sha in expected.items()):
             detail = _describe_pin_mismatch(expected, live_pins)
             await ctx.on_schema_drift(ctx.rec, ctx.actor_id, detail)
             raise SchemaDriftError(detail)
+        approved_specs = [spec for spec, _ in pairs if spec.name in expected]
         _persist_sync_state(
             ctx,
-            cached_actions_json=serialize_action_specs(specs),
-            approved_pins=live_pins,
+            cached_actions_json=serialize_action_specs(approved_specs),
+            approved_pins=expected,
         )
-        return SyncResult(actions=specs, pending_pins=pending, approved=True)
+        return SyncResult(actions=approved_specs, pending_pins=pending, approved=True)
 
     try:
         specs = list(await ctx.adapter.list_actions(ctx.cfg, http=ctx.http, auth=ctx.auth))
@@ -310,7 +330,7 @@ def _persist_sync_state(
             merged_cfg = ctx.adapter.apply_approved_pins(
                 json.loads(fresh.config_json or "{}"), approved_pins
             )
-            next_cfg_json = ctx.adapter.config_schema().model_validate(merged_cfg).model_dump_json()
+            next_cfg_json = validate_adapter_config(ctx.adapter, merged_cfg)
         updated = ConnectorRecord(
             connector_id=fresh.connector_id,
             name=fresh.name,
@@ -327,6 +347,8 @@ def _persist_sync_state(
             webhook_secret_ref=fresh.webhook_secret_ref,
             cached_actions_json=cached_actions_json,
             preset_id=fresh.preset_id,
+            stream_cursor=fresh.stream_cursor,
+            stream_cursor_updated_at_ns=fresh.stream_cursor_updated_at_ns,
         )
         uow.connectors.upsert_connector(updated)
         if ctx.audit is not None and approved_pins is not None:
@@ -347,7 +369,7 @@ def _persist_sync_state(
 
 @dataclass(frozen=True, slots=True)
 class ConnectorServiceHooks:
-    """Optional hooks for testing, audit, pause, DNS resolution, presets & HTTP transport."""
+    """Optional hooks for testing, audit, pause, DNS, drivers, views, presets & transport."""
 
     audit: AuditService | None = None
     clock: Clock | None = None
@@ -357,6 +379,12 @@ class ConnectorServiceHooks:
     pause_guard: PauseGuard | None = None
     policies: PolicyService | None = None
     presets: Sequence[ConnectorPresetManifest] = ()
+    outbound_drivers: Mapping[str, OutboundDriver] | None = None
+    inbound_drivers: Mapping[str, InboundDriver] | None = None
+    view_drivers: Mapping[str, ViewDriver] | None = None
+    repo: RepoStore | None = None
+    config_provider: Callable[[], RuntimeConfig] | None = None
+    budget_status_provider: Callable[[], Any] | None = None
 
 
 def call_policy_from_record(rec: ConnectorRecord) -> ConnectorCallPolicyConfig:
@@ -366,7 +394,9 @@ def call_policy_from_record(rec: ConnectorRecord) -> ConnectorCallPolicyConfig:
 
 
 def parse_register_connector_payload(
-    payload: Mapping[str, Any], *, supports_pinning: Callable[[str], bool]
+    payload: Mapping[str, Any],
+    *,
+    supports_pinning: Callable[[str, Mapping[str, Any] | None], bool],
 ) -> tuple[RegisterConnectorInput, bool]:
     """Validate Board connector registration JSON into (RegisterConnectorInput, auto_sync)."""
     name = str(payload.get("name") or "").strip()
@@ -397,12 +427,13 @@ def parse_register_connector_payload(
     raw_preset = payload.get("preset_id")
     if raw_preset is not None and not isinstance(raw_preset, str):
         raise ValidationFailedError("Field 'preset_id' must be a string or null.")
+    cfg_dict = dict(raw_cfg) if raw_cfg is not None else {}
     if "auto_sync" in payload:
         auto_sync = payload["auto_sync"]
         if not isinstance(auto_sync, bool):
             raise ValidationFailedError("Field 'auto_sync' must be a boolean.")
     else:
-        auto_sync = not supports_pinning(adapter_type)
+        auto_sync = not supports_pinning(adapter_type, cfg_dict)
     env: ConnectorEnv = env_raw  # type: ignore[assignment]
     auth_kind: ConnectorAuthKind = auth_raw  # type: ignore[assignment]
     inbound_mode: ConnectorInboundMode = in_raw  # type: ignore[assignment]
@@ -410,7 +441,7 @@ def parse_register_connector_payload(
         name=name,
         adapter_type=adapter_type,
         environment=env,
-        config=dict(raw_cfg) if raw_cfg is not None else {},
+        config=cfg_dict,
         auth_kind=auth_kind,
         inbound_mode=inbound_mode,
         secret_ref=str(payload["secret_ref"]) if payload.get("secret_ref") else None,

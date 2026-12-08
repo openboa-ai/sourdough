@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel
 
 ViewLayout = Literal["metrics", "table", "series", "json", "markdown", "progress"]
+ViewAuthMode = Literal["shared", "none"]
+InboundDriverMode = Literal["webhook", "stream"]
 
 
 MAX_AGENT_GUIDE_BYTES = 4096
@@ -155,6 +157,16 @@ class ConnectorActionSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class OutboundSessionContext:
+    """Per-connector runtime session & pin-verification metadata injected by Plane 1."""
+
+    session_id: str | None = None
+    pin_verified_fresh: bool = False
+    accepts_idempotency_key: bool | None = None
+    on_pins_verified: Callable[[Sequence[str]], None] | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ActionInvokeRequest:
     action_name: str
     args: Mapping[str, Any] = field(default_factory=dict)
@@ -259,6 +271,7 @@ class ConnectorViewSpec:
     title: str
     layout: ViewLayout
     ttl_seconds: int | None = None
+    auth_mode: ViewAuthMode = "shared"
 
 
 @dataclass(frozen=True, slots=True)
@@ -407,6 +420,137 @@ class SelfDescribingConnectorAdapter(Protocol):
     def describe_capabilities(
         self, config: BaseModel | None = None
     ) -> ConnectorCapabilityGuide: ...
+
+
+@runtime_checkable
+class OutboundDriver(Protocol):
+    """Composable stateless outbound action channel driver (e.g. 'mcp', 'http_json')."""
+
+    driver_type: str
+    capabilities: ConnectorCapabilities
+
+    def config_schema(self) -> type[BaseModel]: ...
+
+    def oauth_config(self, config: BaseModel | None = None) -> OAuthConfig | None: ...
+
+    async def health_check(
+        self,
+        config: BaseModel,
+        *,
+        http: HttpClient,
+        auth: AuthContext | None,
+    ) -> HealthStatus: ...
+
+    async def list_actions(
+        self,
+        config: BaseModel,
+        *,
+        http: HttpClient,
+        auth: AuthContext | None,
+    ) -> Sequence[ConnectorActionSpec]: ...
+
+    async def invoke(
+        self,
+        request: ActionInvokeRequest,
+        config: BaseModel,
+        *,
+        http: HttpClient,
+        auth: AuthContext | None,
+        session_ctx: OutboundSessionContext | None = None,
+    ) -> tuple[InvokeOutcome, str | None]: ...
+
+    async def reconcile(
+        self,
+        config: BaseModel,
+        idempotency_key: str,
+        *,
+        http: HttpClient,
+        auth: AuthContext | None,
+    ) -> ReconcileOutcome: ...
+
+
+@runtime_checkable
+class InboundDriver(Protocol):
+    """Composable stateless inbound event channel driver ('webhook', 'sse_generic', 'mcp_sse')."""
+
+    driver_type: str
+    mode: InboundDriverMode
+
+    def config_schema(self) -> type[BaseModel]: ...
+
+    async def parse_webhook(
+        self,
+        config: BaseModel,
+        raw_request: RawWebhookRequest,
+        *,
+        webhook_auth: AuthContext | None,
+    ) -> Sequence[NormalizedInboundEvent] | WebhookParseResult: ...
+
+    async def prepare_stream(
+        self,
+        config: BaseModel,
+        *,
+        http: HttpClient,
+        auth: AuthContext | None,
+        last_event_id: str | None = None,
+    ) -> StreamOpenSpec | None: ...
+
+    def parse_stream_event(
+        self,
+        config: BaseModel,
+        *,
+        event_id: str | None,
+        event_type: str,
+        data: str,
+        now_ns: int,
+    ) -> NormalizedInboundEvent | None: ...
+
+
+@runtime_checkable
+class ViewDriver(Protocol):
+    """Composable stateless read-through view channel driver ('http_view', 'mcp_resource_view')."""
+
+    driver_type: str
+
+    def config_schema(self) -> type[BaseModel]: ...
+
+    def list_views(self, config: BaseModel | None = None) -> Sequence[ConnectorViewSpec]: ...
+
+    async def fetch_view(
+        self,
+        config: BaseModel,
+        view_id: str,
+        params: Mapping[str, Any],
+        *,
+        http: HttpClient,
+        auth: AuthContext | None,
+    ) -> Mapping[str, Any]: ...
+
+
+@runtime_checkable
+class SessionAwareConnectorAdapter(Protocol):
+    """Optional SPI Protocol for adapters accepting Plane 1 OutboundSessionContext on invoke."""
+
+    async def invoke_with_session(
+        self,
+        config: BaseModel,
+        request: ActionInvokeRequest,
+        *,
+        http: HttpClient,
+        auth: AuthContext | None,
+        session_ctx: OutboundSessionContext | None = None,
+    ) -> tuple[InvokeOutcome, str | None]: ...
+
+
+@runtime_checkable
+class ChannelDriverPlugin(Protocol):
+    """Optional SPI Protocol for entry-point plugins exporting 3-channel composable drivers."""
+
+    def get_outbound_drivers(self) -> Sequence[OutboundDriver]: ...
+
+    def get_inbound_drivers(self) -> Sequence[InboundDriver]: ...
+
+    def get_view_drivers(self) -> Sequence[ViewDriver]: ...
 
 
 @runtime_checkable

@@ -667,8 +667,9 @@ export interface CompanyWidgetBlockSpec {
   layout: "metrics" | "table" | "series" | "json" | "markdown" | "progress";
   span?: number;
   source:
-    | { kind: "connector_view"; connector: string; view_id: string }
-    | { kind: "repo_file"; path: string; format?: "json" | "markdown" };
+    | { kind: "connector_view"; connector: string; view_id: string; params?: Record<string, unknown> }
+    | { kind: "repo_file"; path: string; format?: "json" | "markdown" }
+    | { kind: "core_metric"; metric: string; params?: Record<string, unknown> };
 }
 
 export interface CompanyWidgetManifest {
@@ -681,11 +682,55 @@ export interface CompanyWidgetManifest {
 }
 
 export interface LoadedRepoWidget {
+  id?: string;
   path: string;
   title: string;
   description?: string;
   manifest: CompanyWidgetManifest | null;
   parseError?: string;
+}
+
+export interface AppViewSummary {
+  id: string;
+  path: string;
+  title: string;
+  description?: string;
+  refresh_seconds?: number | null;
+  blocks: CompanyWidgetBlockSpec[];
+  parse_error?: string | null;
+}
+
+export interface AppViewListResponse {
+  branch: string;
+  views: AppViewSummary[];
+}
+
+export interface AppViewRenderedBlock {
+  id: string;
+  title: string;
+  layout: "metrics" | "table" | "series" | "json" | "markdown" | "progress";
+  span?: number | null;
+  source_kind: "connector_view" | "repo_file" | "core_metric";
+  source_label: string;
+  connector?: string | null;
+  view_id?: string | null;
+  cached_at_ns: number;
+  stale: boolean;
+  data?: Record<string, unknown> | null;
+  error?: string | null;
+  error_code?: string | null;
+  error_hint?: string | null;
+}
+
+export interface AppViewRenderResponse {
+  id: string;
+  path: string;
+  title: string;
+  description?: string;
+  refresh_seconds?: number | null;
+  parse_error?: string | null;
+  rendered_at_ns: number;
+  blocks: AppViewRenderedBlock[];
 }
 
 export interface OutboxItem {

@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
+from sourdough.company.connectors.http_client import OutboxPaceCapConfig, parse_call_policy
 from sourdough.company.governance import AuditEventInput, AuditService
 from sourdough.foundation.contracts.connector import (
     ActionInvokeRequest,
@@ -17,23 +18,28 @@ from sourdough.foundation.contracts.connector import (
     ConnectorAdapter,
     HttpClient,
     InvokeFailed,
+    InvokeOutcome,
     InvokeSucceeded,
     InvokeUnknown,
+    OutboundSessionContext,
     ReconcileConfirmedFailed,
     ReconcileConfirmedSucceeded,
     ReconcileNotFound,
     ReconcileStillPending,
     ReconcileUnsupported,
+    SessionAwareConnectorAdapter,
 )
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.proxy import ActionCallRequest
-from sourdough.foundation.contracts.state import StateStore
+from sourdough.foundation.contracts.state import StateStore, UnitOfWork
 from sourdough.foundation.contracts.state_models import ConnectorOutboxRecord, ConnectorRecord
 from sourdough.foundation.contracts.types import Clock, IdGenerator
 from sourdough.foundation.errors import (
+    CircuitBreakerOpenError,
     NotFoundError,
     OutcomeUnknownError,
     PreconditionFailedError,
+    RateLimitedError,
     SchemaDriftError,
     UnauthorizedError,
     ValidationFailedError,
@@ -104,6 +110,58 @@ class OutboxCallTarget:
     auth: AuthContext | None
     act_name: str
     in_flight_ids: set[str] | None = None
+    session_ctx: OutboundSessionContext | None = None
+    on_session_update: Callable[[str | None], None] | None = None
+    pace_caps: OutboxPaceCapConfig | None = None
+
+
+def _resolve_pace_caps(target: OutboxCallTarget) -> OutboxPaceCapConfig | None:
+    if target.pace_caps is not None:
+        return target.pace_caps
+    if not target.rec.call_policy_json:
+        return None
+    return parse_call_policy(json.loads(target.rec.call_policy_json)).pace_caps
+
+
+def _enforce_outbox_pace_caps(
+    uow: UnitOfWork,
+    rec: ConnectorRecord,
+    pace_caps: OutboxPaceCapConfig | None,
+    *,
+    now_ns: int,
+) -> None:
+    if pace_caps is None:
+        return
+    if pace_caps.max_open_pending is not None:
+        open_count = uow.connectors.count_outbox_for_connector(
+            rec.connector_id, states=("pending", "dispatching", "outcome_unknown")
+        )
+        if open_count >= pace_caps.max_open_pending:
+            raise RateLimitedError(
+                f"Connector '{rec.name}' reached pace cap max_open_pending "
+                f"({open_count}/{pace_caps.max_open_pending})."
+            )
+    if pace_caps.max_per_window is not None:
+        since_ns = now_ns - (pace_caps.window_seconds * 1_000_000_000)
+        recent = uow.connectors.count_outbox_for_connector(rec.connector_id, since_ns=since_ns)
+        if recent >= pace_caps.max_per_window:
+            raise RateLimitedError(
+                f"Connector '{rec.name}' reached pace cap max_per_window "
+                f"({recent}/{pace_caps.max_per_window} per {pace_caps.window_seconds}s)."
+            )
+
+
+async def _dispatch_adapter_invoke(
+    target: OutboxCallTarget, req: ActionInvokeRequest
+) -> InvokeOutcome:
+    if isinstance(target.adapter, SessionAwareConnectorAdapter):
+        outcome, next_sid = await target.adapter.invoke_with_session(
+            target.cfg, req, http=target.http, auth=target.auth, session_ctx=target.session_ctx
+        )
+        if target.on_session_update is not None:
+            target.on_session_update(next_sid)
+        return outcome
+    return await target.adapter.invoke(target.cfg, req, http=target.http, auth=target.auth)
 
 
 async def invoke_via_outbox(
@@ -112,15 +170,18 @@ async def invoke_via_outbox(
     target: OutboxCallTarget,
     request: ActionCallRequest,
 ) -> Mapping[str, Any]:
-    """Transactional Outbox: Prepare (request_hash) -> Dispatch -> Finalize."""
+    """Transactional Outbox: Pace Caps -> Prepare (request_hash) -> Dispatch -> Finalize."""
     rec = target.rec
     act_name = target.act_name
     idem = request.idempotency_key or deps.ids.new_id("idem")
     req_hash = compute_request_hash(rec.connector_id, act_name, request.args)
     now_ns = deps.clock.now_ns()
     new_ob_id = deps.ids.new_id("obx")
+    pace_caps = _resolve_pace_caps(target)
 
     with deps.state.begin_write() as uow:
+        if uow.connectors.get_outbox_by_key(idem) is None:
+            _enforce_outbox_pace_caps(uow, rec, pace_caps, now_ns=now_ns)
         ob = uow.connectors.prepare_outbox(
             ConnectorOutboxRecord(
                 outbox_id=new_ob_id,
@@ -146,11 +207,9 @@ async def invoke_via_outbox(
         target.in_flight_ids.add(ob.outbox_id)
     try:
         try:
-            outcome = await target.adapter.invoke(
-                target.cfg,
+            outcome = await _dispatch_adapter_invoke(
+                target,
                 ActionInvokeRequest(action_name=act_name, args=request.args, idempotency_key=idem),
-                http=target.http,
-                auth=target.auth,
             )
         except SchemaDriftError as exc:
             with deps.state.begin_write() as uow:
@@ -163,7 +222,13 @@ async def invoke_via_outbox(
                 uow.commit()
             await deps.on_schema_drift(rec, request.actor_id, exc.message)
             raise
-        except (PreconditionFailedError, ValidationFailedError, UnauthorizedError) as exc:
+        except (
+            PreconditionFailedError,
+            ValidationFailedError,
+            UnauthorizedError,
+            RateLimitedError,
+            CircuitBreakerOpenError,
+        ) as exc:
             with deps.state.begin_write() as uow:
                 uow.connectors.update_outbox_state(
                     ob.outbox_id,
@@ -274,6 +339,8 @@ async def _finalize_outbox(
             ob.outbox_id, state="failed", updated_at_ns=fin_ns, error_code=outcome.error_code
         )
         uow.commit()
+    if outcome.error_code in {"rate_limited", "http_429"}:
+        raise RateLimitedError(outcome.message or f"{outcome.error_code}: rate limited")
     raise PreconditionFailedError(f"{outcome.error_code}: {outcome.message}")
 
 

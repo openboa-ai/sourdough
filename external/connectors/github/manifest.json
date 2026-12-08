@@ -1,19 +1,71 @@
 {
-  "manifest_schema_version": 1,
+  "manifest_schema_version": 2,
   "sort_order": 10,
   "preset_id": "github",
-  "adapter_type": "mcp",
+  "adapter_type": "composite",
   "display_name": "GitHub",
   "category": "engineering",
-  "description": "Connect GitHub Remote MCP with PAT Bearer or OAuth 2.1 PKCE.",
+  "description": "Unified GitHub connector composing Remote MCP actions, signed webhooks, and REST table views.",
   "default_environment": "sandbox",
   "default_auth_kind": "bearer",
-  "default_inbound_mode": "none",
+  "default_inbound_mode": "webhook",
   "default_config": {
-    "server_url": "https://api.githubcopilot.com/mcp/",
-    "oauth_authorize_url": "https://github.com/login/oauth/authorize",
-    "oauth_token_url": "https://github.com/login/oauth/access_token",
-    "oauth_scopes": ["repo", "read:org"]
+    "channels": {
+      "outbound": {
+        "driver": "mcp",
+        "config": {
+          "server_url": "https://api.githubcopilot.com/mcp/",
+          "oauth_authorize_url": "https://github.com/login/oauth/authorize",
+          "oauth_token_url": "https://github.com/login/oauth/access_token",
+          "oauth_scopes": ["repo", "read:org"]
+        }
+      },
+      "inbound": {
+        "driver": "webhook",
+        "config": {
+          "signature_preset": "github_sha256",
+          "event_type_header": "x-github-event",
+          "event_topics": ["push", "pull_request", "issues", "check_run"]
+        }
+      },
+      "views": {
+        "driver": "http_view",
+        "config": {
+          "base_url": "https://api.github.com",
+          "views": {
+            "repositories": {
+              "title": "Repositories",
+              "layout": "table",
+              "url": "{base_url}/user/repos?sort=updated&per_page=30",
+              "ttl_seconds": 30,
+              "root_path": "items",
+              "fields": {
+                "full_name": "full_name",
+                "default_branch": "default_branch",
+                "open_issues": "open_issues_count",
+                "visibility": "visibility",
+                "updated_at": "updated_at"
+              }
+            },
+            "open_issues": {
+              "title": "Open Issues & Pull Requests",
+              "layout": "table",
+              "url": "{base_url}/issues?filter=all&state=open&per_page=50",
+              "ttl_seconds": 30,
+              "root_path": "items",
+              "fields": {
+                "number": "number",
+                "title": "title",
+                "repository": "repository.full_name",
+                "author": "user.login",
+                "state": "state",
+                "updated_at": "updated_at"
+              }
+            }
+          }
+        }
+      }
+    }
   },
   "default_call_policy": {
     "allowed_hosts": ["api.githubcopilot.com", "github.com", "api.github.com"],
@@ -29,6 +81,15 @@
       "description": "Personal Access Token (fine-grained) or completed OAuth 2.1 token.",
       "target": "secret_ref",
       "suggested_key": "github_token"
+    },
+    {
+      "field_id": "webhook_secret",
+      "label": "GitHub Webhook Secret (optional)",
+      "kind": "webhook_secret",
+      "required": false,
+      "description": "HMAC-SHA256 secret verifying X-Hub-Signature-256 webhook deliveries.",
+      "target": "webhook_secret_ref",
+      "suggested_key": "github_webhook_secret"
     }
   ],
   "permission_presets": [
@@ -45,7 +106,7 @@
       "action_patterns": ["connector.{name}.*"]
     }
   ],
-  "default_views_hint": [],
+  "default_views_hint": ["repositories", "open_issues"],
   "event_topics": ["push", "pull_request", "issues", "check_run"],
-  "agent_guide": "Remote GitHub MCP connector. Inspect approved tools via connector.list(detail=true) and sd describe. Prefer read-only get/list actions first and provide idempotency keys for mutating calls."
+  "agent_guide": "Unified GitHub connector (Remote MCP actions, signed webhooks, REST table views). Inspect approved tools via connector.list(detail=true) and sd describe. Prefer read-only get/list actions first and provide idempotency keys for mutating calls."
 }

@@ -9,12 +9,21 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from sourdough.company.connectors.app_views import (
+    AppViewRegistry,
+    app_view_list_to_dict,
+    app_view_render_to_dict,
+)
 from sourdough.company.connectors.catalog import (
     connector_action_descriptor,
     connector_list_descriptor,
     connector_view_descriptor,
     describe_adapter_views,
+    requires_explicit_read_only_for_record,
+    resolve_effective_adapter,
     resolve_effective_read_only,
+    view_list_descriptor,
+    view_render_descriptor,
 )
 from sourdough.company.connectors.http_client import parse_call_policy
 from sourdough.company.connectors.outbox import (
@@ -107,27 +116,20 @@ class ConnectorVisibility:
     can_view: bool
 
 
-def _requires_explicit_ro(
-    adapters: Mapping[str, ConnectorAdapter] | None, adapter_type: str
-) -> bool:
-    if adapters is None:
-        return False
-    adapter = adapters.get(adapter_type)
-    if adapter is None:
-        return True
-    return bool(adapter.capabilities.requires_explicit_read_only_policy)
-
-
 def build_connector_action_candidates(
     connectors: Sequence[ConnectorRecord],
     *,
     hydrate_actions: Callable[[ConnectorRecord], Sequence[ConnectorActionSpec]],
     adapters: Mapping[str, ConnectorAdapter] | None = None,
+    app_views_enabled: bool = False,
 ) -> list[tuple[ActionDescriptor, str | None, Mapping[str, Any]]]:
     """Assemble (descriptor, resource, context) candidates for partial IAM evaluation."""
     items: list[tuple[ActionDescriptor, str | None, Mapping[str, Any]]] = [
         (connector_list_descriptor(), "connector:*", {})
     ]
+    if app_views_enabled:
+        items.append((view_list_descriptor(), "view:*", {}))
+        items.append((view_render_descriptor(), None, {}))
     active = [rec for rec in connectors if rec.status == "active"]
     view_desc = connector_view_descriptor()
     if not active:
@@ -138,7 +140,7 @@ def build_connector_action_candidates(
         ctx: Mapping[str, Any] = {"env": rec.environment}
         items.append((view_desc, res, ctx))
         pol = parse_call_policy(json.loads(rec.call_policy_json or "{}"))
-        req_ro = _requires_explicit_ro(adapters, rec.adapter_type)
+        req_ro = requires_explicit_read_only_for_record(adapters, rec)
         for spec in hydrate_actions(rec):
             items.append(
                 (
@@ -202,14 +204,13 @@ def _format_detail_entry(
     *,
     visibility: ConnectorVisibility | None = None,
 ) -> dict[str, Any]:
-    adapter = deps.adapters.get(rec.adapter_type)
+    raw_cfg: Any = json.loads(rec.config_json or "{}")
+    adapter = resolve_effective_adapter(
+        deps.adapters, rec.adapter_type, raw_cfg if isinstance(raw_cfg, Mapping) else None
+    )
     preset = next((p for p in deps.presets if rec.preset_id and p.preset_id == rec.preset_id), None)
     pol = parse_call_policy(json.loads(rec.call_policy_json or "{}"))
-    req_ro = (
-        bool(adapter.capabilities.requires_explicit_read_only_policy)
-        if adapter is not None
-        else True
-    )
+    req_ro = requires_explicit_read_only_for_record(deps.adapters, rec)
     actions = [
         {
             "action": f"connector.{rec.name}.{spec.name}",
@@ -351,6 +352,37 @@ async def invoke_connector_view_action(
     return frame_untrusted_result(conn_name, payload, max_bytes=MAX_CONNECTOR_RESPONSE_BYTES)
 
 
+async def invoke_app_view_action(
+    request: ActionCallRequest, *, app_views: AppViewRegistry | None
+) -> Mapping[str, Any]:
+    """Dispatch built-in read-only view.list and view.render actions on Plane 1."""
+    if app_views is None:
+        raise PreconditionFailedError("Plane 1 AppViewRegistry is not configured.")
+    if request.action == "view.list":
+        return app_view_list_to_dict(app_views.list_views())
+    raw_vid = request.args.get("view_id")
+    if not isinstance(raw_vid, str) or not raw_vid.strip():
+        raise ValidationFailedError("view.render requires non-empty string 'view_id'.")
+    raw_refresh = request.args.get("refresh", False)
+    if not isinstance(raw_refresh, bool):
+        raise ValidationFailedError("view.render 'refresh' must be a boolean.")
+    rendered = await app_views.render_view(
+        raw_vid.strip(), actor_id=request.actor_id, refresh=raw_refresh
+    )
+    payload = app_view_render_to_dict(rendered)
+    ext_connectors = sorted(
+        {b.connector for b in rendered.blocks if b.source_kind == "connector_view" and b.connector}
+    )
+    if ext_connectors:
+        source_name = ext_connectors[0] if len(ext_connectors) == 1 else f"view:{rendered.id}"
+        framed = frame_untrusted_result(
+            source_name, payload, max_bytes=MAX_CONNECTOR_RESPONSE_BYTES
+        )
+        framed["sources"] = [f"connector:{name}" for name in ext_connectors]
+        return framed
+    return payload
+
+
 __all__ = [
     "ConnectorDiscoveryDeps",
     "ConnectorVisibility",
@@ -359,6 +391,7 @@ __all__ = [
     "connector_list_descriptor",
     "connector_view_descriptor",
     "filter_connectors_for_actor",
+    "invoke_app_view_action",
     "invoke_connector_list_action",
     "invoke_connector_view_action",
 ]

@@ -12,11 +12,11 @@
 | **Credential Exfiltration from Sandbox** | Plane 2 holds zero LLM keys, zero OAuth refresh tokens, zero connector credentials, and zero Git tokens. Only a short-lived in-memory 256-bit `ShiftToken` (SHA-256 digest stored) is injected and revoked synchronously on exit, pause, or restart. |
 | **Direct Data Exfiltration / Unauthorized Egress** | Default-deny Plane 2 egress permits strictly one destination: Plane 1 `:8000` (`sandbox_proxy`). Plane 2 has zero TCP reach to `:8080` (`admin_ingress`) and zero direct internet access. |
 | **Stale Callback / Zombie Shift Replay** | Every shift carries a monotonic `fencing_token`. Any callback with an older token fails closed with `409 shift_fenced`. |
-| **DNS Rebinding & Redirect SSRF** | Plane 1 outbound connector HTTP resolves DNS once, blocks loopback/private/link-local/CGNAT/metadata/IPv4-mapped IPv6 ranges, disables redirects by default, and connects directly to the validated pinned IP. |
-| **MCP Tool Rug Pulls & Webhook Forgery** | Two-step SHA-256 schema pinning (`expected_pins`) fails closed on drift (`409 SchemaDriftError`). Webhooks verify HMAC over exact raw bytes with `hmac.compare_digest` and `<= 300s` replay window. |
+| **DNS Rebinding, Proxy & Path-Traversal SSRF** | Plane 1 outbound connector HTTP uses `SsrfPooledTransport` (`httpcore.AsyncConnectionPool` + `SsrfPinningNetworkBackend`) with `trust_env=False` unconditionally (immune to `HTTP_PROXY`/`HTTPS_PROXY` bypass). It resolves DNS once, blocks loopback/private/link-local/CGNAT/metadata/IPv4-mapped IPv6 ranges, pins the TCP socket to the validated IP while preserving TLS SNI + X.509 verification, disables redirects by default, and rejects `/`, `\`, `..`, `%2f`, `%5c`, null bytes, and empty segments during HTTP `{param}` path interpolation. |
+| **MCP Tool Rug Pulls & Webhook Forgery** | Two-step SHA-256 schema pinning (`expected_pins`) fails closed on drift (`409 SchemaDriftError`) with TTL pin cache invalidation on `notifications/tools/list_changed` and Board sync. Webhooks verify HMAC over exact raw bytes with `hmac.compare_digest` and `<= 300s` replay window. |
 | **Indirect Prompt Injection** | External connector results and inbound webhooks carry `trust: "untrusted_external"` framing and bounded byte caps, backed by hard server IAM walls, `allow_live_connectors=false` default, and Separation of Duties. |
 | **Secret Leakage to Logs, Git, or Audit** | `foundation/scrubbing.py` scrubs all logs, OTLP telemetry, JSONL transcripts, `audit_log` rows, and Git `pre-receive` pushes. `config.json` rejects `__SOURDOUGH_REDACTED__` sentinels on write. Pending OAuth 2.1 PKCE flows persist in `0o600` `O_NOFOLLOW` files under `<data_dir>/state/oauth_pkce/` (atomic unlink consume, 600s TTL, excluded from SQLite, `SecretStore`, and portable export in `company/admin/bootstrap.py`). |
-| **Unauthorized Tool Discovery** | Resource-, environment-, and ABAC-aware IAM partial evaluation (`ActionCandidate`) filters `/v1/actions`, `sd describe`, `connector.list`, and Layer 1 prompts fail-closed before tool names reach employees. |
+| **Unauthorized Tool & View Discovery** | Resource-, environment-, and ABAC-aware IAM partial evaluation (`ActionCandidate`) filters `/v1/actions`, `sd describe`, `connector.list`, and Layer 1 prompts fail-closed before tool names reach employees. Plane 1 `AppViewRegistry` enforces per-block `connector.view` IAM checks for non-Board actors and restricts `core_metric` blocks to an explicit allowlist. |
 
 ---
 
@@ -32,5 +32,5 @@
 
 ## Target Security Hardening (Proposed RFCs)
 
-- Adding `trust_env=False` to `ConnectorHttpPool` (preventing `HTTP_PROXY` SSRF bypass) and tagging connector **error** payloads with top-level `meta.provenance` (`untrusted_external`): **[RFC 02](../engineering/rfcs/02-composable-connectors-and-delivery-budget.md)**.
+- Tagging connector **error** payloads with top-level `meta.provenance` (`untrusted_external`) and non-refusing `:8000` Delivery Budget (`artifacts` table `#21`): **[RFC 02](../engineering/rfcs/02-composable-connectors-and-delivery-budget.md)** (§2.4).
 - Enforcing the `L5` Company Readiness hard gate (with audited Board override) before `environment="live"` connector promotion: **[RFC 04](../engineering/rfcs/04-validation-governance-readiness-and-signals.md)**.
