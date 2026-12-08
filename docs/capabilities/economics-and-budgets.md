@@ -1,0 +1,43 @@
+# Economics & Budgets
+
+**Purpose:** Maintain audit-grade corporate financial books, separate variable AI compute spend from fixed subscriptions, enforce hard spending limits fail-closed, and reconcile external financial settlements without domain-specific tables inside Core.
+
+---
+
+## 1. Corporate Double-Entry General Ledger
+
+Core owns three immutable accounting tables (`foundation/storage/schema_ledger.py`):
+
+| Table | Responsibility | Hard Invariants |
+|---|---|---|
+| **`ledger_accounts`** | Chart of accounts (`asset`, `liability`, `equity`, `revenue`, `expense`) with explicit `currency` and `minor_exponent` (USD default `6`, i.e., micro-dollars). | Balances are always derived from `ledger_entries`—never stored as mutable balance columns. |
+| **`ledger_transactions`** | Atomic posting header (`status IN ('posted', 'pending', 'voided')`, `idempotency_key`, `source_ref`, optional `reversal_of_tx_id`). | Re-submitting an existing `idempotency_key` returns the original transaction idempotently. |
+| **`ledger_entries`** | Append-only debit/credit legs (`amount_minor` 64-bit integer). | `SUM(debit) == SUM(credit)` per currency enforced atomically inside every write `UnitOfWork`; zero floating-point money; zero `UPDATE`/`DELETE`. |
+
+### Strict Sandbox vs. Live Finance Isolation (`company/ledger/guards.py`)
+- Only `environment == "live"` registered connectors may emit `financial.settled` events or back external ledger postings.
+- Non-live (`sandbox`/`test`) connector settlements are automatically rewritten to `sandbox_settlement` at ingress.
+- `ledger.post` fails closed (`403 non_live_connector_ledger_denied`) if a posting references a non-live, unregistered, or unknown connector/outbox reference.
+
+### Domain-Neutral Settlement & Three-Bucket Reconciliation
+- External financial connectors emit a single neutral event schema (`connector.<name>.financial.settled`: `idempotency_key`, `external_ref`, `kind IN ('revenue', 'fee', 'transfer', 'refund')`, `currency`, `minor_exponent`, `amount_minor`, `settled_at_ns`, `summary`).
+- Unrealized or volatile external state (live quotes, open positions) NEVER posts to the General Ledger; it renders via Read-Through [App Views](../extend/app-views.md).
+- Finance employees reconcile via `sourdough_client` (`financial-reconciliation` skill) into strictly **three discrepancy buckets**:
+  1. `unmatched_internal` (in `connector_outbox` or `pending` ledger tx, missing externally -> escalate, never auto-void `outcome_unknown`),
+  2. `unmatched_external` (settled externally, missing in ledger -> post with deterministic `idempotency_key = "ext:<connector>:<external_ref>"`),
+  3. `amount_mismatch` (append immutable compensating adjustment referencing `source_ref`, never mutate history).
+
+---
+
+## 2. AI Usage Metering & Dual Budget Thermostat
+
+- **Shift-Settled `usage_records`:** Plane 1's `:8000 /v1/llm/*` proxy meters input, output, cached-read, and cache-write tokens and computes integer `cost_usd_minor` from declarative `llm.rate_cards` in `config.json`. Records strictly separate `billing_mode="api_usage"` (variable compute posted to AI expense) from `billing_mode="subscription"` (usage tracked without double-counting fixed subscription invoices).
+- **Dual Daily Caps (`company/budgets.py`):** Enforces both **USD** and **token** daily ceilings at company-wide and per-agent scopes (`budgets.company_daily_usd_minor`, `budgets.company_daily_tokens`, `budgets.agent_daily_*`).
+- **Fail-Closed Enforcement & UTC Auto-Resume:** When a cap is reached, Plane 1 rejects further LLM turns (`429`), pauses affected dispatch, logs an audit entry, and automatically resumes at UTC midnight—or immediately when Board / an authorized supervisor grants a bounded override.
+
+---
+
+## Target Evolution (Proposed RFCs)
+
+- **Zero-I/O Hot-Path Budgets & Atomic SQLite Overrides:** Eliminating per-turn disk reads / SQL `SUM()` and moving transient `agent_overrides` out of `config.json` into `agents.budget_override_json` is specified in **[RFC 01](../engineering/rfcs/01-core-hardening-and-clean-naming.md)**.
+- **Per-Mission Delivery Budgets & Provider-Agnostic 80% Soft Wrap-Up:** Adding per-work/initiative USD/token/shift budgets and non-cache-breaking soft wrap-up notices via `wake_context` + `ActionGateway` is specified in **[RFC 04](../engineering/rfcs/04-validation-governance-readiness-and-signals.md)**.

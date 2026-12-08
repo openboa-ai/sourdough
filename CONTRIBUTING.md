@@ -1,6 +1,6 @@
 # Contributing
 
-Start a short-lived branch from `main` and open a pull request for one narrow, reviewable slice. Include the reason, linked `REQ-*` IDs when applicable, and the checks you ran.
+Start a short-lived branch from `main` and open a pull request for one narrow, reviewable slice. Include the rationale, linked RFC (if applicable), and the checks you ran.
 
 | Item | Example | Rule |
 | --- | --- | --- |
@@ -9,23 +9,26 @@ Start a short-lived branch from `main` and open a pull request for one narrow, r
 | Working commits | `WIP`, `fixup! retry` | Choose messages that help you develop and review the change. |
 | Squash commit on main | `fix(queue): retry interrupted jobs (#42)` | Keep the conventional PR title in the GitHub squash dialog. The PR number suffix is allowed. |
 
-Types are `feat`, `fix`, `docs`, `refactor`, `test`, `ci`, `build`, `chore`, `perf`, `style`, and `revert`. Use a short, nonempty scope and a descriptive summary. `Fix My Thing` fails as a branch name and `WIP` fails as a PR title. Managed branches may use `codex/<kebab-slug>`. Dependabot can use its generated branch names and follows the same title convention.
+Types are `feat`, `fix`, `docs`, `refactor`, `test`, `ci`, `build`, `chore`, `perf`, `style`, and `revert`. Managed branches may use `codex/<kebab-slug>`. Dependabot can use its generated branch names and follows the same title convention.
 
-## Required CI & Code Standards
+## Required CI & Engineering Standards
 
 All changes to `main` go through a squash PR with resolved review conversations. The designated code owner reviews changes to CI, ownership, scanner policy, and security reporting.
 
-- **Contribution names:** Enforces Conventional Commits 1.0 branch and PR title rules.
+- **Contribution names & evergreen documentation gate:** Enforces Conventional Commits 1.0 branch and PR title rules plus unconditional wiki link, hygiene, and RFC lifecycle verification (`.github/scripts/check_docs.py`) on every PR including docs-only PRs.
 - **Repository hygiene:** Runs `actionlint`, `git diff --check`, and `gitleaks` over reachable history and working tree. If a real credential is exposed, revoke it immediately and report via [SECURITY.md](SECURITY.md).
-- **Product checks & mechanical gates ([Code Standards §2](docs/engineering/code-standards.md#2-mechanical-ci-enforcement-four-practical-gates)):** Code PRs run on `ubuntu-24.04` executing `ruff format --check`, `ruff check`, strict static typing (`mypy --strict`), AST package-boundary checks (`tests/unit/test_architecture.py`), and `pytest` unit, Port/Adapter contract, and `Hypothesis` invariant suites.
+- **Product checks & mechanical gates ([Engineering Standards](docs/engineering/standards.md)):** Code PRs run on `ubuntu-24.04` executing `ruff format --check`, `ruff check`, strict static typing (`mypy --strict`), AST package-boundary checks (`tests/unit/test_architecture.py`), `pytest` unit/contract/`Hypothesis` suites, Board Client checks, and deterministic offline black-box `evals/`.
+
+See [Engineering Contributing Guide](docs/engineering/contributing.md) for the RFC fold-and-delete workflow and review checklist.
 
 ## Running Checks Locally
 
 ```sh
 git diff --check origin/main...HEAD
-python -m ruff format --check src tests
-python -m ruff check src tests
-python -m mypy --strict src tests
+python3 -I .github/scripts/check_docs.py
+python -m ruff format --check src external tests evals
+python -m ruff check src external tests evals
+python -m mypy --strict src external tests
 python -m pytest tests/unit tests/contracts
 ```
 

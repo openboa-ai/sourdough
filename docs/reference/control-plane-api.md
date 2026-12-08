@@ -1,0 +1,91 @@
+# Control Plane API Reference
+
+This page is the single authoritative wire reference for Sourdough's Dual-Listener Control Plane Proxy (`src/sourdough/runtime/proxy/server.py`).
+
+All error responses on both listeners serialize as RFC 9457 `application/problem+json` carrying `type`, `title`, `status`, `detail`, `code`, `retryable`, `instance`, and `trace_id`.
+
+---
+
+## 1. `:8000` Sandbox Proxy (`sandbox_proxy`)
+
+Bound strictly to the internal sandbox network. Authenticated exclusively via `Authorization: Bearer <ShiftToken>` (zero admin, secret, or webhook routes).
+
+| Method(s) | Route | Purpose |
+|---|---|---|
+| `GET` | `/v1/actions` | List authorized action descriptors for the active shift |
+| `GET` | `/v1/actions/{action}` | Describe input schema and metadata for one authorized action |
+| `POST` | `/v1/actions/call` | Invoke a Core or connector action through `ActionGateway` |
+| `GET`, `POST`, `PUT`, `DELETE` | `/v1/llm/{provider}/{path:path}` | Authenticated, budget-checked, metered LLM upstream proxy |
+| `GET`, `POST` | `/v1/git/repo.git/{path:path}` | Git Smart HTTP proxy behind native `pre-receive` path/redaction gate |
+
+---
+
+## 2. `:8080` Admin Ingress (`admin_ingress`)
+
+Bound strictly to operator/external network. Supports `X-Sourdough-Actor` validated against `company.admin_ids` (plus optional bearer auth when configured) and serves the optional Board Client SPA when built.
+
+### Health, Overview, Config & Lifecycle
+| Method | Route | Purpose |
+|---|---|---|
+| `GET` | `/healthz` | Control Plane liveness probe |
+| `GET` | `/v1/admin/status` | Instance status, pause state, agent/work/connector counts |
+| `GET` | `/v1/admin/overview` | Board oversight projection (alerts, escalations, active work) |
+| `GET` | `/v1/admin/digest` | Executive summary digest |
+| `POST` | `/v1/admin/board/ack` | Persist Board acknowledgement state (`board_state`) |
+| `GET` | `/v1/admin/config` | Read redacted `RuntimeConfig`, `base_hash`, and JSON schema |
+| `PATCH` | `/v1/admin/config` | CAS (`base_hash`) RFC 7396 Merge Patch + `replace_paths` |
+| `POST` | `/v1/admin/bootstrap` | Idempotent Day-0 founding company initialization (`sourdough init`) |
+| `POST` | `/v1/admin/export` | Secret-free portable company template export (`sourdough export`) |
+| `POST` | `/v1/admin/pause` | Engage `Operational Pause` (`company:all`, `agent:<id>`, `connector:<name>`) |
+| `DELETE` | `/v1/admin/pause/{scope:path}` | Resume a paused scope |
+| `POST` | `/v1/admin/actions/call` | Execute any Core or connector action as a Board actor |
+| `GET` | `/v1/admin/events/stream` | Live Server-Sent Events (SSE) stream with 15s heartbeats |
+
+### Connectors, Secrets & OAuth 2.1
+| Method | Route | Purpose |
+|---|---|---|
+| `GET` | `/v1/admin/connectors/catalog` | List installed Tier-A drivers and Tier-B declarative presets |
+| `GET` | `/v1/admin/connectors` | List registered company connectors |
+| `POST` | `/v1/admin/connectors` | Register a new connector instance |
+| `PATCH` | `/v1/admin/connectors/{name}` | Update connector configuration, policy, status, or environment |
+| `DELETE` | `/v1/admin/connectors/{name}` | Remove a connector instance |
+| `POST` | `/v1/admin/connectors/{name}/sync` | Preview or approve (`expected_pins`) connector tool schemas |
+| `POST` | `/v1/admin/connectors/{name}/test` | Execute connector health check |
+| `POST` | `/v1/admin/connectors/{name}/reconcile` | Reconcile `outcome_unknown` outbox entries for connector |
+| `POST` | `/v1/admin/connectors/{name}/oauth/start` | Start OAuth 2.1 PKCE authorization flow |
+| `GET`, `POST` | `/v1/admin/connectors/oauth/callback` | Fixed state-mapped OAuth callback completion |
+| `GET`, `POST` | `/v1/admin/connectors/{name}/oauth/callback` | Connector-scoped OAuth callback completion |
+| `PUT` | `/v1/admin/secrets/{key}` | Write-only secret storage in `SecretStore` (rejects blank values) |
+| `DELETE` | `/v1/admin/secrets/{key}` | Delete a secret from `SecretStore` |
+
+### Repository, Shifts, Steer, Work & Recovery
+| Method | Route | Purpose |
+|---|---|---|
+| `GET` | `/v1/admin/repos/files` | List files in `/repo` |
+| `GET` | `/v1/admin/repos/file` | Read a file from `/repo` |
+| `PUT` | `/v1/admin/repos/file` | Board direct file write to `/repo` |
+| `GET` | `/v1/admin/repos/log` | Git commit history |
+| `GET` | `/v1/admin/repos/diff` | Git diff inspection |
+| `GET` | `/v1/admin/repos/branches` | List repository branches |
+| `POST` | `/v1/admin/repos/agents/{agent_id}/rollback` | Roll back an employee's desk commit |
+| `GET` | `/v1/admin/shifts` | List recent shifts |
+| `GET` | `/v1/admin/shifts/{shift_id}/transcript` | Inspect scrubbed shift NDJSON transcript |
+| `POST` | `/v1/admin/agents/{agent_id}/steer` | 3-mode steer (`follow_up`, `interrupt`, `emergency_pause`) |
+| `POST` | `/v1/admin/work/{work_id}/approve` | Board approval / merge sign-off on a work item |
+| `GET` | `/v1/admin/briefings` | List executive briefings |
+| `GET` | `/v1/admin/inbox` | Inspect queued/dead-letter inbox items |
+| `POST` | `/v1/admin/inbox/{item_id}/retry` | Retry a failed/dead-letter inbox item |
+| `POST` | `/v1/admin/inbox/{item_id}/cancel` | Cancel an inbox item |
+| `POST` | `/v1/admin/outbox/{outbox_id}/resolve` | Manually resolve an `outcome_unknown` outbox entry |
+
+### Read-Through Views & Inbound Webhooks
+| Method | Route | Purpose |
+|---|---|---|
+| `GET` | `/v1/connectors/{name}/views/{view_id}` | Fetch cached read-through connector view (`?refresh=true` opt-in) |
+| `POST` | `/v1/webhooks/{name}` | Signed raw-body webhook ingress (`202 Accepted` on publish) |
+
+---
+
+## Target Evolution (Proposed RFC)
+
+Migrating `:8080` to **FastAPI** with automatic `openapi.json` generation while keeping `:8000` on thin Starlette is specified in **[RFC 03](../engineering/rfcs/03-fastapi-admin-and-typed-client.md)**.
