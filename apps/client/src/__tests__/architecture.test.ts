@@ -850,7 +850,7 @@ interface GitResolveOptions {
   envMap?: Record<string, string | undefined>;
 }
 
-function verifyCommitRef(repoRoot: string, ref: string): boolean {
+function resolveCommitSha(repoRoot: string, ref: string): string | null {
   const verify = spawnSync(
     "git",
     ["-C", repoRoot, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
@@ -862,7 +862,22 @@ function verifyCommitRef(repoRoot: string, ref: string): boolean {
   if (verify.error) {
     throw new Error(`Failed to invoke git rev-parse for '${ref}': ${verify.error.message}`);
   }
-  return verify.status === 0;
+  if (verify.status !== 0) {
+    return null;
+  }
+  const sha = verify.stdout.trim();
+  return sha.length > 0 ? sha : null;
+}
+
+function ratchetMatchesHead(repoRoot: string, repoRelPath: string): boolean {
+  const diff = spawnSync("git", ["-C", repoRoot, "diff", "--quiet", "HEAD", "--", repoRelPath], {
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+  if (diff.error) {
+    throw new Error(`Failed to invoke git diff for '${repoRelPath}': ${diff.error.message}`);
+  }
+  return diff.status === 0;
 }
 
 function resolveBaseRef(options: GitResolveOptions = {}): string | null {
@@ -871,27 +886,35 @@ function resolveBaseRef(options: GitResolveOptions = {}): string | null {
 
   const explicit = envMap.SOURDOUGH_RATCHET_BASE_REF?.trim();
   if (explicit) {
-    if (!verifyCommitRef(repoRoot, explicit)) {
+    if (!resolveCommitSha(repoRoot, explicit)) {
       throw new Error(`Explicit SOURDOUGH_RATCHET_BASE_REF '${explicit}' could not be resolved.`);
     }
     return explicit;
   }
 
-  const candidates: string[] = [];
   const baseSha = envMap.BASE_SHA?.trim();
-  if (baseSha && !/^0+$/.test(baseSha)) {
-    candidates.push(baseSha);
+  if (baseSha && !/^0+$/.test(baseSha) && resolveCommitSha(repoRoot, baseSha)) {
+    return baseSha;
   }
+
+  const headSha = resolveCommitSha(repoRoot, "HEAD");
+  const cleanVsHead = headSha !== null && ratchetMatchesHead(repoRoot, RATCHET_REPO_REL);
+
+  const rawFallbacks: string[] = [];
   const ghBase = envMap.GITHUB_BASE_REF?.trim();
   if (ghBase) {
-    candidates.push(`origin/${ghBase}`, ghBase);
+    rawFallbacks.push(`origin/${ghBase}`, ghBase);
   }
-  candidates.push("origin/main", "main", "HEAD^1");
+  rawFallbacks.push("origin/main", "main", "HEAD^1");
 
-  for (const ref of candidates) {
-    if (verifyCommitRef(repoRoot, ref)) {
-      return ref;
-    }
+  const seen = new Set<string>();
+  for (const ref of rawFallbacks) {
+    if (seen.has(ref)) continue;
+    seen.add(ref);
+    const sha = resolveCommitSha(repoRoot, ref);
+    if (!sha) continue;
+    if (cleanVsHead && sha === headSha) continue;
+    return ref;
   }
   return null;
 }
@@ -1358,6 +1381,89 @@ describe("Frontend architecture guard & ratchet unit proofs", () => {
     expect(
       readGitFileAtRef(baseRef, "apps/client/.quality/__nonexistent_ratchet__.json"),
     ).toBeNull();
+  });
+
+  it("compares push-to-main ratchets against pre-push BASE_SHA or HEAD^1 rather than HEAD itself", () => {
+    const tmpRepo = mkdtempSync(path.join(tmpdir(), "sourdough-push-main-"));
+    try {
+      runGit(tmpRepo, ["init", "-b", "main"]);
+      const ratchetFull = path.join(tmpRepo, RATCHET_REPO_REL);
+      mkdirSync(path.dirname(ratchetFull), { recursive: true });
+
+      const baseRatchet = buildRatchetFixture({
+        "src/api/client.ts": { as_type_cast: 3, record_unknown: 2 },
+      });
+      writeFileSync(ratchetFull, `${JSON.stringify(baseRatchet, null, 2)}\n`, "utf8");
+      runGit(tmpRepo, ["add", RATCHET_REPO_REL]);
+      runGit(tmpRepo, [
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-m",
+        "base ratchet on main",
+      ]);
+      const prePushSha = runGit(tmpRepo, ["rev-parse", "HEAD"]);
+
+      // Commit an inflated ratchet directly on main and move origin/main to HEAD (simulating push).
+      const inflatedRatchet = buildRatchetFixture({
+        "src/api/client.ts": { as_type_cast: 4, record_unknown: 2 },
+      });
+      writeFileSync(ratchetFull, `${JSON.stringify(inflatedRatchet, null, 2)}\n`, "utf8");
+      runGit(tmpRepo, ["add", RATCHET_REPO_REL]);
+      runGit(tmpRepo, [
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-m",
+        "inflate ratchet on main",
+      ]);
+      const pushedSha = runGit(tmpRepo, ["rev-parse", "HEAD"]);
+      runGit(tmpRepo, ["update-ref", "refs/remotes/origin/main", pushedSha]);
+
+      // 1. Explicit BASE_SHA (= github.event.before) catches push-time inflation.
+      const viaBaseSha = loadBaseBranchRatchet({
+        repoRoot: tmpRepo,
+        envMap: { BASE_SHA: prePushSha },
+      });
+      expect(viaBaseSha?.baseRef).toBe(prePushSha);
+      expect(
+        evaluateBaseBranchMonotonicity(inflatedRatchet, viaBaseSha!.ratchet, prePushSha).length,
+      ).toBeGreaterThan(0);
+
+      // 2. Without BASE_SHA, clean HEAD skips origin/main & main (= HEAD) and compares against HEAD^1.
+      const viaFallback = loadBaseBranchRatchet({
+        repoRoot: tmpRepo,
+        envMap: {},
+      });
+      expect(viaFallback?.baseRef).toBe("HEAD^1");
+      expect(
+        evaluateBaseBranchMonotonicity(inflatedRatchet, viaFallback!.ratchet, "HEAD^1").length,
+      ).toBeGreaterThan(0);
+
+      // 3. Uncommitted working-tree edit on main retains origin/main (= HEAD) as prior baseline.
+      const dirtyRatchet = buildRatchetFixture({
+        "src/api/client.ts": { as_type_cast: 5, record_unknown: 2 },
+      });
+      writeFileSync(ratchetFull, `${JSON.stringify(dirtyRatchet, null, 2)}\n`, "utf8");
+      const viaDirty = loadBaseBranchRatchet({
+        repoRoot: tmpRepo,
+        envMap: {},
+      });
+      expect(viaDirty?.baseRef).toBe("origin/main");
+      expect(
+        evaluateBaseBranchMonotonicity(dirtyRatchet, viaDirty!.ratchet, "origin/main").length,
+      ).toBeGreaterThan(0);
+    } finally {
+      rmSync(tmpRepo, { recursive: true, force: true });
+    }
   });
 
   it("detects export default, enum, and counts AST structural debt accurately without false positives on as const", () => {

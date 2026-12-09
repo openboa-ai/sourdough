@@ -58,7 +58,7 @@ This document is Sourdough's single evergreen Tier 2 engineering standard coveri
   - Enforces three invariants on every run:
     1. **Zero Debt in Unlisted Files:** Any file not present in `tools/quality/python_ratchet.json` MUST have `0` violations across all ratchet rules.
     2. **Exact Working-Tree Parity & Checksum:** `actual > baseline` FAILS with remediation guidance; `actual < baseline` FAILS prompting the author to lower `tools/quality/python_ratchet.json` to lock in the improvement; `total_violations` MUST match the exact sum of per-file counts.
-    3. **Target-Branch Monotonicity:** Compares the working `tools/quality/python_ratchet.json` against `git show <base>:tools/quality/python_ratchet.json` (`BASE_SHA` -> `GITHUB_BASE_REF` -> `origin/main` -> `HEAD^1`, skipping gracefully before the baseline exists on the target branch). Adding a new file, adding a new rule to a file, dropping a rule, or inflating any count FAILS.
+    3. **Target-Branch Monotonicity:** Compares the working `tools/quality/python_ratchet.json` against `git show <base>:tools/quality/python_ratchet.json` (`SOURDOUGH_RATCHET_BASE_REF` -> `BASE_SHA` -> `GITHUB_BASE_REF` -> `origin/main` / `main` -> `HEAD^1`, skipping branch fallbacks equal to `HEAD` when the ratchet matches `HEAD`, and skipping gracefully before the baseline exists on the target branch). Adding a new file, adding a new rule to a file, dropping a rule, or inflating any count FAILS.
 
 ### 2.4 Mechanical CI Gate Summary
 

@@ -1531,30 +1531,73 @@ def check_ratchet_monotonicity(
     return errors
 
 
+def _resolve_commit_sha(repo_root: pathlib.Path, ref: str) -> str | None:
+    probe = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+        cwd=repo_root,
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=10.0,
+    )
+    if probe.returncode != 0:
+        return None
+    sha = probe.stdout.strip()
+    return sha or None
+
+
+def _ratchet_matches_head(repo_root: pathlib.Path, rel_path: str) -> bool:
+    diff = subprocess.run(
+        ["git", "diff", "--quiet", "HEAD", "--", rel_path],
+        cwd=repo_root,
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=10.0,
+    )
+    return diff.returncode == 0
+
+
 def _resolve_base_git_ref(
     repo_root: pathlib.Path,
     env: Mapping[str, str],
 ) -> str | None:
-    raw_candidates: list[str] = []
+    explicit = env.get("SOURDOUGH_RATCHET_BASE_REF", "").strip()
+    if explicit:
+        if _resolve_commit_sha(repo_root, explicit) is None:
+            raise RuntimeError(
+                _diag(
+                    PYTHON_RATCHET_REL,
+                    f"Explicit SOURDOUGH_RATCHET_BASE_REF '{explicit}' could not be resolved.",
+                    "Pass a valid git commit or branch ref in SOURDOUGH_RATCHET_BASE_REF.",
+                )
+            )
+        return explicit
+
     base_sha = env.get("BASE_SHA", "").strip()
-    if base_sha and not _ALL_ZERO_SHA_RE.fullmatch(base_sha):
-        raw_candidates.append(base_sha)
+    if (
+        base_sha
+        and not _ALL_ZERO_SHA_RE.fullmatch(base_sha)
+        and _resolve_commit_sha(repo_root, base_sha) is not None
+    ):
+        return base_sha
+
+    head_sha = _resolve_commit_sha(repo_root, "HEAD")
+    clean_vs_head = head_sha is not None and _ratchet_matches_head(repo_root, PYTHON_RATCHET_REL)
+
+    raw_fallbacks: list[str] = []
     base_ref = env.get("GITHUB_BASE_REF", "").strip()
     if base_ref:
-        raw_candidates.extend((f"origin/{base_ref}", base_ref))
-    raw_candidates.extend(("origin/main", "HEAD^1"))
-    candidates = list(dict.fromkeys(raw_candidates))
-    for cand in candidates:
-        probe = subprocess.run(
-            ["git", "rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}"],
-            cwd=repo_root,
-            capture_output=True,
-            check=False,
-            text=True,
-            timeout=10.0,
-        )
-        if probe.returncode == 0:
-            return cand
+        raw_fallbacks.extend((f"origin/{base_ref}", base_ref))
+    raw_fallbacks.extend(("origin/main", "main", "HEAD^1"))
+
+    for cand in dict.fromkeys(raw_fallbacks):
+        cand_sha = _resolve_commit_sha(repo_root, cand)
+        if cand_sha is None:
+            continue
+        if clean_vs_head and cand_sha == head_sha:
+            continue
+        return cand
     return None
 
 
@@ -1906,6 +1949,77 @@ def test_ratchet_and_shallow_shard_self_tests(tmp_path: pathlib.Path) -> None:
     except RuntimeError as exc:
         corrupt_failed = "Corrupt JSON" in str(exc) and "HOW TO FIX:" in str(exc)
     assert corrupt_failed
+
+
+def test_ratchet_base_resolution_on_push_to_main(tmp_path: pathlib.Path) -> None:
+    """Verify push-to-main resolves pre-push BASE_SHA or HEAD^1 rather than HEAD itself."""
+    git_repo = tmp_path / "push_main_repo"
+    git_repo.mkdir()
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run(
+        ["git", "init", "-q", "-b", "main"], cwd=git_repo, env=git_env, check=True, timeout=10.0
+    )
+
+    rel = "src/sourdough/company/leaky.py"
+    base_doc = build_python_ratchet_document({rel: {"BLE001": 2}})
+    inflated_doc = build_python_ratchet_document({rel: {"BLE001": 3}})
+    ratchet_file = git_repo / PYTHON_RATCHET_REL
+    ratchet_file.parent.mkdir(parents=True)
+    ratchet_file.write_text(json.dumps(base_doc) + "\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=git_repo, env=git_env, check=True, timeout=10.0)
+    subprocess.run(
+        ["git", "commit", "-q", "-m", "base"], cwd=git_repo, env=git_env, check=True, timeout=10.0
+    )
+    pre_push_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=git_repo, env=git_env, text=True, timeout=10.0
+    ).strip()
+
+    # Commit an inflated ratchet directly on main and point origin/main to HEAD (simulating push).
+    ratchet_file.write_text(json.dumps(inflated_doc) + "\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=git_repo, env=git_env, check=True, timeout=10.0)
+    subprocess.run(
+        ["git", "commit", "-q", "-m", "inflate"],
+        cwd=git_repo,
+        env=git_env,
+        check=True,
+        timeout=10.0,
+    )
+    pushed_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=git_repo, env=git_env, text=True, timeout=10.0
+    ).strip()
+    subprocess.run(
+        ["git", "update-ref", "refs/remotes/origin/main", pushed_sha],
+        cwd=git_repo,
+        env=git_env,
+        check=True,
+        timeout=10.0,
+    )
+
+    # 1. Push with BASE_SHA (= github.event.before) compares against pre_push_sha and fails.
+    via_base_sha = _load_base_branch_ratchet(git_repo, env={"BASE_SHA": pre_push_sha})
+    assert via_base_sha is not None
+    assert via_base_sha[0] == pre_push_sha
+    assert check_ratchet_monotonicity(via_base_sha[1], inflated_doc, base_ref=via_base_sha[0])
+
+    # 2. Push without BASE_SHA skips origin/main & main (equal to HEAD) and compares against HEAD^1.
+    via_fallback = _load_base_branch_ratchet(git_repo, env={})
+    assert via_fallback is not None
+    assert via_fallback[0] == "HEAD^1"
+    assert check_ratchet_monotonicity(via_fallback[1], inflated_doc, base_ref=via_fallback[0])
+
+    # 3. Uncommitted working-tree edit on main keeps origin/main (= HEAD) as prior baseline.
+    dirty_doc = build_python_ratchet_document({rel: {"BLE001": 4}})
+    ratchet_file.write_text(json.dumps(dirty_doc) + "\n", encoding="utf-8")
+    via_dirty = _load_base_branch_ratchet(git_repo, env={})
+    assert via_dirty is not None
+    assert via_dirty[0] == "origin/main"
+    assert check_ratchet_monotonicity(via_dirty[1], dirty_doc, base_ref=via_dirty[0])
 
 
 def test_guard_catches_cross_tier_and_sdk_and_pure_clock_violations() -> None:
