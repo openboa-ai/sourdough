@@ -106,34 +106,42 @@ def _register_env_connectors(inst: BlackBoxInstance, base_url: str, failures: li
         ("orders_test", "test"),
         ("orders_live", "live"),
     ):
-        st, body = inst.http_json(
-            "POST",
-            f"{inst.admin_url}/v1/admin/connectors",
-            {
-                "name": name,
-                "adapter_type": "http_webhook",
-                "environment": env_name,
-                "auth_kind": "bearer",
-                "secret_ref": "envref:sandbox_orders_token",
-                "inbound_mode": "webhook",
-                "webhook_secret_ref": "envref:sandbox_webhook_secret",
-                "call_policy": {
-                    "allowed_hosts": ["127.0.0.1"],
-                    "allow_http": True,
-                    "allow_private_ips": True,
-                },
-                "config": {
-                    "webhook_preset": "standard_webhooks",
-                    "outbound_actions": {
-                        "get_account": {
-                            "url": f"{base_url}/v1/account",
-                            "method": "GET",
-                            "read_only": True,
-                        }
-                    },
+        payload: dict[str, Any] = {
+            "name": name,
+            "adapter_type": "http_webhook",
+            "environment": env_name,
+            "auth_kind": "bearer",
+            "secret_ref": "envref:sandbox_orders_token",
+            "inbound_mode": "webhook",
+            "webhook_secret_ref": "envref:sandbox_webhook_secret",
+            "call_policy": {
+                "allowed_hosts": ["127.0.0.1"],
+                "allow_http": True,
+                "allow_private_ips": True,
+            },
+            "config": {
+                "webhook_preset": "standard_webhooks",
+                "outbound_actions": {
+                    "get_account": {
+                        "url": f"{base_url}/v1/account",
+                        "method": "GET",
+                        "read_only": True,
+                    }
                 },
             },
-        )
+        }
+        if env_name == "live":
+            st_blocked, blocked_body = inst.http_json(
+                "POST", f"{inst.admin_url}/v1/admin/connectors", payload
+            )
+            if st_blocked != 409 or "Readiness" not in str(blocked_body):
+                failures.append(
+                    "Expected unoverridden live connector below L5 -> 409, "
+                    f"got {st_blocked} {blocked_body}"
+                )
+            payload["override_readiness_gate"] = True
+            payload["override_reason"] = "Board approved controlled eval live connector"
+        st, body = inst.http_json("POST", f"{inst.admin_url}/v1/admin/connectors", payload)
         if st != 201:
             failures.append(f"Register {name} failed: {st} {body}")
 

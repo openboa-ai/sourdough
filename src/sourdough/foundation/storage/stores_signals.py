@@ -159,6 +159,25 @@ class SqlSignalStore:
         stmt = stmt.limit(max(1, min(limit, MAX_STORAGE_ROWS)))
         return [_row_to_signal(r) for r in self._conn.execute(stmt).mappings()]
 
+    def count(
+        self,
+        *,
+        status: SignalStatus | None = None,
+        categories: Sequence[SignalCategory] | None = None,
+        severity: SignalSeverity | None = None,
+    ) -> int:
+        t = operational_signals_table
+        stmt = sa.select(sa.func.count()).select_from(t)
+        if status is not None:
+            stmt = stmt.where(t.c.status == status)
+        if categories is not None:
+            if not categories:
+                return 0
+            stmt = stmt.where(t.c.category.in_(tuple(categories)))
+        if severity is not None:
+            stmt = stmt.where(t.c.severity == severity)
+        return int(self._conn.execute(stmt).scalar() or 0)
+
     def ack(self, signal_id: str, *, acked_by: str, now_ns: int) -> OperationalSignalRecord:
         t = operational_signals_table
         res = self._conn.execute(

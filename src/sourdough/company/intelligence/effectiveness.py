@@ -64,31 +64,43 @@ _STOPWORDS = frozenset(
         "only",
     }
 )
-_HOTFIX_TOKENS = ("hotfix", "rollback", "revert", "regression", "broken", "remediat")
-_INTENT_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+_HOTFIX_RE = re.compile(r"\b(?:hotfix|rollback|revert|regression|broken|remediat)")
+_INTENT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "incident_recovery",
-        ("incident", "outage", "hotfix", "rollback", "recovery", "remediat", "alert", "friction"),
+        re.compile(r"\b(?:incident|outage|hotfix|rollback|recover|remediat|alert|friction)"),
     ),
     (
         "governance_and_compliance",
-        ("policy", "audit", "compliance", "charter", "approval", "governance", "readiness"),
+        re.compile(r"\b(?:polic(?:y|ies)|audit|compliance|charter|approval|governance|readiness)"),
     ),
     (
         "quality_and_verification",
-        ("test", "verify", "validation", "oracle", "review", "benchmark", "eval", "lint", "qa"),
+        re.compile(
+            r"\b(?:tests?|testing|tested|verif(?:y|ied|ication|ying)|"
+            r"validat(?:e|ed|es|ing|ion)|oracles?|review(?:s|ed|ing)?|benchmark(?:s|ed|ing)?|"
+            r"eval(?:s|uat\w*)?|lint\w*|qa)\b"
+        ),
     ),
     (
         "research_and_experimentation",
-        ("research", "experiment", "prototype", "explore", "spike", "analysis", "investigat"),
+        re.compile(
+            r"\b(?:research|experiment|prototype|explor(?:e|ed|ing|ation)|"
+            r"spike|analy(?:sis|ze|se|zing|sing)|investigat)"
+        ),
     ),
     (
         "org_and_tooling",
-        ("skill", "memory", "desk", "tooling", "template", "onboard", "hire", "refactor", "ci"),
+        re.compile(
+            r"\b(?:skill|memory|desk|tooling|template|onboard|hir(?:e|ed|ing)|refactor|ci\b)"
+        ),
     ),
     (
         "ops_and_maintenance",
-        ("ops", "maintenance", "cleanup", "reconcil", "budget", "monitor", "sync", "migrate"),
+        re.compile(
+            r"\b(?:ops\b|maintenance|cleanup|reconcil|budget|monitor|"
+            r"sync(?:ed|ing|s)?\b|migrat(?:e|ed|es|ing|ion))"
+        ),
     ),
 )
 
@@ -152,7 +164,7 @@ def load_shelf_life_followups(
             if follower is None:
                 continue
             text = f"{follower.title} {follower.description}".lower()
-            if any(tok in text for tok in _HOTFIX_TOKENS):
+            if _HOTFIX_RE.search(text):
                 prev = hotfix_at.get(wid)
                 if prev is None or follower.created_at_ns < prev:
                     hotfix_at[wid] = follower.created_at_ns
@@ -204,7 +216,7 @@ def _find_missed_outcome_ts(
             meta = {}
         if (
             isinstance(meta, dict)
-            and meta.get("outcome_status") == "missed"
+            and (meta.get("verdict") == "missed" or meta.get("outcome_status") == "missed")
             and (missed_ts is None or e.created_at_ns < missed_ts)
         ):
             missed_ts = e.created_at_ns
@@ -285,8 +297,8 @@ def _classify_shift_intent(
     if shift.session_scope == "consolidation":
         return "org_and_tooling"
     haystack = f"{work.title} {work.description}".lower() if work is not None else ""
-    for intent, tokens in _INTENT_KEYWORDS:
-        if any(tok in haystack for tok in tokens):
+    for intent, pattern in _INTENT_PATTERNS:
+        if pattern.search(haystack):
             return intent
     return "core_value_delivery"
 
@@ -423,11 +435,17 @@ def _build_initiative_attribution(
     for root in roots:
         subtree = _collect_subtree_ids(root.work_id, children_by_parent)
         unique_sids: set[str] = set()
-        touched = inp.since_ns <= root.updated_at_ns <= inp.until_ns
+        touched = inp.since_ns <= root.updated_at_ns <= inp.until_ns and _matches_target_agent(
+            root.assignee_id, inp.target_agent_id
+        )
         for wid in subtree:
             unique_sids.update(work_to_shifts.get(wid, ()))
             item = work_by_id.get(wid)
-            if item is not None and inp.since_ns <= item.updated_at_ns <= inp.until_ns:
+            if (
+                item is not None
+                and inp.since_ns <= item.updated_at_ns <= inp.until_ns
+                and _matches_target_agent(item.assignee_id, inp.target_agent_id)
+            ):
                 touched = True
         if not unique_sids and not touched:
             continue
@@ -461,6 +479,8 @@ def _build_outcome_attribution(
 ) -> dict[str, dict[str, int]]:
     outcome_works: dict[str, list[WorkItemRecord]] = {k: [] for k in _OUTCOME_KEYS}
     for w in inp.works:
+        if not _matches_target_agent(w.assignee_id, inp.target_agent_id):
+            continue
         in_win = (
             inp.since_ns <= (w.completed_at_ns or w.updated_at_ns) <= inp.until_ns
             or w.work_id in work_to_shifts

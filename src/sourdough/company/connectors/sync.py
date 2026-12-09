@@ -59,6 +59,7 @@ class LiveReadinessGate(Protocol):
         connector_name: str,
         target_environment: str,
         previous_environment: str | None = None,
+        proposed_connector: ConnectorRecord | None = None,
         override_readiness_gate: bool = False,
         override_reason: str | None = None,
         actor_id: str | None = None,
@@ -168,10 +169,31 @@ def persist_registered_connector(
     if live_readiness_gate is not None and req.environment == "live":
         with state.begin_read() as ro:
             prev = ro.connectors.get_connector(clean_name)
+        preview_preset = (
+            req.preset_id if req.preset_id is not None else (prev.preset_id if prev else None)
+        )
+        preview_rec = ConnectorRecord(
+            connector_id=prev.connector_id if prev else "conn_preview",
+            name=clean_name,
+            adapter_type=req.adapter_type,
+            environment=req.environment,
+            config_json=cfg_json,
+            auth_kind=req.auth_kind,
+            inbound_mode=req.inbound_mode,
+            call_policy_json=pol_json,
+            status="active",
+            created_at_ns=prev.created_at_ns if prev else now_ns,
+            updated_at_ns=now_ns,
+            secret_ref=req.secret_ref,
+            webhook_secret_ref=req.webhook_secret_ref,
+            cached_actions_json=prev.cached_actions_json if prev else "[]",
+            preset_id=preview_preset,
+        )
         live_readiness_gate(
             connector_name=clean_name,
             target_environment=req.environment,
             previous_environment=prev.environment if prev is not None else None,
+            proposed_connector=preview_rec,
             override_readiness_gate=req.override_readiness_gate,
             override_reason=req.override_reason,
             actor_id=req.actor_id,
@@ -260,6 +282,7 @@ def persist_patched_connector(
             connector_name=name,
             target_environment=preview_updated.environment,
             previous_environment=preview_existing.environment,
+            proposed_connector=preview_updated,
             override_readiness_gate=override_gate,
             override_reason=override_reason,
             actor_id=actor_id,

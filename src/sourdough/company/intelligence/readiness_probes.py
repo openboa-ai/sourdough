@@ -100,6 +100,8 @@ class ReadinessProbeContext:
     ledger_balances: tuple[DerivedAccountBalance, ...]
     active_pauses: tuple[str, ...]
     coverage: Mapping[str, Any]
+    open_danger_signal_count: int = 0
+    open_blocking_signal_count: int = 0
 
 
 def safe_read_repo_text(repo: RepoStore, path: str, *, ref: str) -> str | None:
@@ -146,6 +148,18 @@ def _collect_repo_snapshot(
     return repo_ok, repo_err, has_commits, files, texts
 
 
+def _overlay_proposed_connectors(
+    connectors: Sequence[ConnectorRecord],
+    proposed_connectors: Sequence[ConnectorRecord],
+) -> tuple[ConnectorRecord, ...]:
+    if not proposed_connectors:
+        return tuple(connectors)
+    by_name = {c.name: c for c in connectors}
+    for prop in proposed_connectors:
+        by_name[prop.name] = prop
+    return tuple(by_name.values())
+
+
 def collect_probe_context(
     *,
     state: StateStore,
@@ -154,6 +168,7 @@ def collect_probe_context(
     now_ns: int,
     sandbox_health_fn: Callable[[], tuple[bool, str | None]] | None = None,
     active_pauses_fn: Callable[[], Sequence[str]] | None = None,
+    proposed_connectors: Sequence[ConnectorRecord] = (),
 ) -> ReadinessProbeContext:
     """Gather all authoritative SQLite, Git, Config & Sandbox data in one bounded read pass."""
     cov = CoverageAccumulator()
@@ -173,7 +188,9 @@ def collect_probe_context(
             )
             for ag in active_agents
         }
-        connectors = tuple(ro.connectors.list_connectors())
+        connectors = _overlay_proposed_connectors(
+            ro.connectors.list_connectors(), proposed_connectors
+        )
         unknown_outbox = tuple(
             ro.connectors.list_outbox(states=("outcome_unknown",), limit=_OUTBOX_LIMIT)
         )
@@ -188,6 +205,10 @@ def collect_probe_context(
         )
         open_signals = tuple(ro.signals.list(status="open", limit=_SIGNALS_LIMIT))
         cov.observe_bounded_query("open_signals", returned=len(open_signals), limit=_SIGNALS_LIMIT)
+        open_danger_signal_count = ro.signals.count(status="open", severity="danger")
+        open_blocking_signal_count = ro.signals.count(
+            status="open", categories=("alert", "friction")
+        )
         recent_works = tuple(ro.collab.list_work_items(limit=_WORKS_LIMIT))
         cov.observe_bounded_query("recent_works", returned=len(recent_works), limit=_WORKS_LIMIT)
         recent_shifts = tuple(ro.scheduler.list_shifts(limit=_SHIFTS_LIMIT))
@@ -216,6 +237,8 @@ def collect_probe_context(
         ledger_balances=ledger_balances,
         active_pauses=pauses,
         coverage=cov.to_dict(),
+        open_danger_signal_count=open_danger_signal_count,
+        open_blocking_signal_count=open_blocking_signal_count,
     )
 
 
@@ -387,7 +410,7 @@ def _eval_custom_state_metric(
             remediation_prompt=rem,
         )
     if metric == "open_danger_signals_eq":
-        actual = sum(1 for s in ctx.open_signals if s.severity == "danger")
+        actual = ctx.open_danger_signal_count
         return _custom_result(
             cid,
             passed=actual == expected,

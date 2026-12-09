@@ -31,7 +31,11 @@ from sourdough.company.work import CreateWorkInput, WorkBoardService
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore
-from sourdough.foundation.contracts.state_models import AuditLogRecord, OperationalSignalRecord
+from sourdough.foundation.contracts.state_models import (
+    AuditLogRecord,
+    ConnectorRecord,
+    OperationalSignalRecord,
+)
 from sourdough.foundation.contracts.types import (
     Clock,
     IdGenerator,
@@ -334,6 +338,7 @@ class ReadinessService:
         include_custom: bool = True,
         persist_report: bool = False,
         actor_id: str = "system",
+        proposed_connectors: Sequence[ConnectorRecord] = (),
     ) -> CompanyReadinessReport:
         """Run deterministic ($0) + optional prior-grounded semantic Readiness evaluation."""
         now_ns = self._clock.now_ns()
@@ -345,6 +350,7 @@ class ReadinessService:
             now_ns=now_ns,
             sandbox_health_fn=self._sandbox_health_fn,
             active_pauses_fn=self._active_pauses_fn,
+            proposed_connectors=proposed_connectors,
         )
         prior_id, prior_report = (
             self._load_prior_report() if self._semantic_grader is not None else (None, None)
@@ -470,6 +476,7 @@ class ReadinessService:
         connector_name: str,
         target_environment: str,
         previous_environment: str | None = None,
+        proposed_connector: ConnectorRecord | None = None,
         override_readiness_gate: bool = False,
         override_reason: str | None = None,
         actor_id: str | None = None,
@@ -477,7 +484,11 @@ class ReadinessService:
         """Fail closed (409) on environment='live' below L5 unless Board overrides."""
         if target_environment != "live" or previous_environment == "live":
             return
-        report = self.evaluate(include_custom=False, persist_report=False)
+        report = self.evaluate(
+            include_custom=False,
+            persist_report=False,
+            proposed_connectors=(proposed_connector,) if proposed_connector is not None else (),
+        )
         if report.level == "L5":
             return
         failing_ids = [c.check_id for c in report.checks if c.status == "failed"]

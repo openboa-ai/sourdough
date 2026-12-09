@@ -1837,6 +1837,7 @@ async def test_scorecard_agent_scope_isolation_and_signal_store_race_fallbacks(
         sc_ceo = compute_scorecard(rt.state, agent_id="ceo", window_days=7, clock=clock)
         assert sc_ceo["throughput"]["verified_outcomes"] == 1
         assert sc_ceo["throughput"]["cost_per_verified_outcome_minor"] == 100.0
+        assert sc_ceo["attribution"]["outcome_attribution"]["met"]["work_count"] == 1
 
         # SqlSignalStore.upsert_active handles IntegrityError race and mid-update resolution.
         rec_a = OperationalSignalRecord(
@@ -1890,5 +1891,239 @@ async def test_scorecard_agent_scope_isolation_and_signal_store_race_fallbacks(
             assert created_fresh is True
             assert fresh.signal_id == "sig-race-b"
             uow.commit()
+    finally:
+        rt.state.close()
+
+
+@pytest.mark.asyncio
+async def test_l5_live_gate_evaluates_proposed_connector_and_exact_signal_counts(
+    tmp_path: pathlib.Path,
+) -> None:
+    rt = await _bootstrap_runtime(tmp_path)
+    try:
+        await _elevate_company_to_level(rt, target="L5")
+        admin = TestClient(rt.server.admin_app)
+        assert admin.get("/v1/admin/readiness").json()["level"] == "L5"
+
+        # 1. Sandbox connector with allow_http/allow_private_ips is valid while sandbox,
+        #    but promoting it to live MUST fail closed (409) against proposed connector state!
+        sbx_insecure = {
+            "name": "insecure_promote",
+            "adapter_type": "http_webhook",
+            "environment": "sandbox",
+            "auth_kind": "none",
+            "inbound_mode": "none",
+            "config": {"health_url": "http://127.0.0.1:9999/health"},
+            "call_policy": {
+                "allowed_hosts": ["127.0.0.1"],
+                "allow_http": True,
+                "allow_private_ips": True,
+                "rate_limit_rpm": 60,
+            },
+        }
+        assert admin.post("/v1/admin/connectors", json=sbx_insecure).status_code == 201
+        assert admin.get("/v1/admin/readiness").json()["level"] == "L5"
+        blocked_promote = admin.patch(
+            "/v1/admin/connectors/insecure_promote", json={"environment": "live"}
+        )
+        assert blocked_promote.status_code == 409
+        assert "connector_egress_safe" in blocked_promote.json()["detail"]
+
+        # 2. Brand-new live registration with insecure egress MUST also fail closed at L5!
+        blocked_new = admin.post(
+            "/v1/admin/connectors",
+            json={**sbx_insecure, "name": "insecure_new_live", "environment": "live"},
+        )
+        assert blocked_new.status_code == 409
+        assert "connector_egress_safe" in blocked_new.json()["detail"]
+
+        # 3. Older open alert/danger signal buried behind >200 newer open delight signals
+        #    MUST still be counted exactly and block L5 live promotion!
+        base_ts = 1_700_000_000_000_000_000
+        with rt.state.begin_write() as uow:
+            uow.signals.upsert_active(
+                OperationalSignalRecord(
+                    signal_id="sig-old-alert",
+                    category="alert",
+                    severity="danger",
+                    dedupe_key="alert:old:buried",
+                    resource_ref="company:all",
+                    status="open",
+                    summary="Old buried danger alert",
+                    detected_at_ns=base_ts,
+                    updated_at_ns=base_ts,
+                )
+            )
+            for idx in range(205):
+                ts = base_ts + (idx + 1) * 1_000_000
+                uow.signals.upsert_active(
+                    OperationalSignalRecord(
+                        signal_id=f"sig-delight-{idx}",
+                        category="delight",
+                        severity="info",
+                        dedupe_key=f"delight:flood:{idx}",
+                        resource_ref=f"work:w-{idx}",
+                        status="open",
+                        summary=f"Delight {idx}",
+                        detected_at_ns=ts,
+                        updated_at_ns=ts,
+                    )
+                )
+            uow.commit()
+        assert rt.readiness is not None
+        rep = rt.readiness.evaluate(include_custom=False)
+        assert rep.level != "L5"
+        checks_by_id = {c.check_id: c for c in rep.checks}
+        assert checks_by_id["zero_open_danger_signals"].status == "failed"
+        assert checks_by_id["zero_unresolved_friction_or_alerts"].status == "failed"
+        blocked_secure = admin.post(
+            "/v1/admin/connectors",
+            json={
+                "name": "secure_live_blocked",
+                "adapter_type": "http_webhook",
+                "environment": "live",
+                "config": {"health_url": "https://api.example.test/health"},
+                "call_policy": {"allowed_hosts": ["api.example.test"], "rate_limit_rpm": 60},
+            },
+        )
+        assert blocked_secure.status_code == 409
+    finally:
+        rt.state.close()
+
+
+@pytest.mark.asyncio
+async def test_effectiveness_verdict_shelf_life_word_boundary_intents_and_recent_entries(
+    tmp_path: pathlib.Path,
+) -> None:
+    rt = await _bootstrap_runtime(tmp_path)
+    try:
+        t0 = 1_700_000_000_000_000_000
+        clock = _FixedClock(t0 + 6 * _DAY_NS)
+        w_price, _ = await rt.work_board.create_item(
+            CreateWorkInput(
+                title="Build pricing page",
+                description="Implement financial reporting and ship latest release",
+                created_by="ceo",
+                assignee_id="ceo",
+            )
+        )
+        w_ci, _ = await rt.work_board.create_item(
+            CreateWorkInput(
+                title="Fix CI pipeline",
+                description="Stabilize build runner",
+                created_by="ceo",
+                assignee_id="ceo",
+            )
+        )
+        w_qa, _ = await rt.work_board.create_item(
+            CreateWorkInput(
+                title="Add unit tests and QA suite",
+                description="Verify release",
+                created_by="ceo",
+                assignee_id="ceo",
+            )
+        )
+        done_ns = t0 + 1 * _DAY_NS
+        met_ns = t0 + 2 * _DAY_NS
+        missed_ns = t0 + 5 * _DAY_NS
+        with rt.state.begin_write() as uow:
+            assert uow._conn is not None
+            uow._conn.execute(
+                sa.text(
+                    "UPDATE work_items SET created_at_ns=:c, updated_at_ns=:d, "
+                    "completed_at_ns=:d, status='done', outcome_status='missed' WHERE work_id=:w"
+                ),
+                {"c": t0, "d": done_ns, "w": w_price.work_id},
+            )
+            uow.collab.add_work_entry(
+                WorkEntryRecord(
+                    entry_id=0,
+                    work_id=w_price.work_id,
+                    author_id="board:owner",
+                    kind="outcome",
+                    body="Initial outcome met",
+                    meta_json=json.dumps({"verdict": "met"}),
+                    created_at_ns=met_ns,
+                )
+            )
+            uow.collab.add_work_entry(
+                WorkEntryRecord(
+                    entry_id=0,
+                    work_id=w_price.work_id,
+                    author_id="board:owner",
+                    kind="outcome",
+                    body="Later outcome missed",
+                    meta_json=json.dumps({"verdict": "missed"}),
+                    created_at_ns=missed_ns,
+                )
+            )
+            uow.commit()
+        _seed_shift(rt.state, shift_id="sh-price", work_id=w_price.work_id, started_at_ns=t0 + 10)
+        _seed_shift(rt.state, shift_id="sh-ci", work_id=w_ci.work_id, started_at_ns=t0 + 20)
+        _seed_shift(rt.state, shift_id="sh-qa", work_id=w_qa.work_id, started_at_ns=t0 + 30)
+
+        sc = compute_scorecard(rt.state, window_days=7, clock=clock)
+        # Shelf life uses verdict='missed' at t+5d minus done at t+1d = 4.0 days (not met at t+2d!).
+        assert sc["throughput"]["deliverable_shelf_life_days"] == 4.0
+        intents = sc["strategic_output"]["by_intent"]
+        assert intents["core_value_delivery"]["count"] == 1
+        assert intents["org_and_tooling"]["count"] == 1
+        assert intents["quality_and_verification"]["count"] == 1
+
+        # Work with >200 historical entries still surfaces recent review_feedback anomalies!
+        w_many, _ = await rt.work_board.create_item(
+            CreateWorkInput(
+                title="Long-running initiative",
+                description="d",
+                created_by="ceo",
+                assignee_id="ceo",
+            )
+        )
+        with rt.state.begin_write() as uow:
+            for idx in range(210):
+                uow.collab.add_work_entry(
+                    WorkEntryRecord(
+                        entry_id=0,
+                        work_id=w_many.work_id,
+                        author_id="agent:ceo",
+                        kind="comment",
+                        body=f"Historical note {idx}",
+                        created_at_ns=t0 + idx * 1_000,
+                    )
+                )
+            uow.commit()
+        _seed_shift(
+            rt.state,
+            shift_id="sh-many-ok",
+            work_id=w_many.work_id,
+            status="succeeded",
+            started_at_ns=t0 + 500_000,
+            finished_at_ns=t0 + 600_000,
+        )
+        with rt.state.begin_write() as uow:
+            for idx in range(2):
+                uow.collab.add_work_entry(
+                    WorkEntryRecord(
+                        entry_id=0,
+                        work_id=w_many.work_id,
+                        author_id="agent:reviewer",
+                        kind="review_feedback",
+                        body=f"Recent feedback {idx}",
+                        created_at_ns=t0 + 700_000 + idx * 1_000,
+                    )
+                )
+            uow.commit()
+        _seed_shift(
+            rt.state,
+            shift_id="sh-many-latest",
+            work_id=w_many.work_id,
+            status="succeeded",
+            started_at_ns=t0 + 800_000,
+            finished_at_ns=t0 + 900_000,
+        )
+        check = is_anomalous_shift(rt.state, "sh-many-latest")
+        assert check is not None
+        assert check.anomalous is True
+        assert "repeated_review_feedback" in check.reasons
     finally:
         rt.state.close()

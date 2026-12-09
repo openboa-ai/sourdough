@@ -1406,4 +1406,83 @@ describe("Live Readiness, Effectiveness v2, Durable Operational Signals & Dual-C
       expect(signalsMock.getSignalsFetches()).toBeGreaterThan(signalsBefore);
     });
   });
+
+  it("actively fetches pending approvals and updates the Decisions badge outside Decisions workspace", async () => {
+    const futureNs = (Date.now() + 3600_000) * 1_000_000;
+    const shellMock = createIntelligenceFetchMock({
+      approvals: [
+        {
+          approval_id: "apr_shell_1",
+          requester_id: "agent:ceo",
+          action: "connector.live_promote",
+          resource: "connector:billing",
+          args_hash: "sha256:shell1",
+          args_redacted: {},
+          preview: { environment: "live" },
+          required_approver: "board",
+          status: "pending",
+          decision_note: "",
+          has_local_payload: true,
+          created_at_ns: Date.now() * 1_000_000,
+          expires_at_ns: futureNs,
+        },
+      ],
+    });
+    vi.stubGlobal("fetch", shellMock.fetchMock);
+    window.history.replaceState(null, "", "/?ws=company");
+    render(<App />);
+
+    await waitFor(() => {
+      expect(shellMock.getApprovalsFetches()).toBeGreaterThan(0);
+      const decisionsBtn = screen.getByRole("button", { name: /Decisions/i });
+      expect(decisionsBtn.textContent).toContain("1");
+    });
+
+    const fetchesBefore = shellMock.getApprovalsFetches();
+    shellMock.setApprovals([
+      {
+        approval_id: "apr_shell_1",
+        requester_id: "agent:ceo",
+        action: "connector.live_promote",
+        resource: "connector:billing",
+        args_hash: "sha256:shell1",
+        args_redacted: {},
+        preview: { environment: "live" },
+        required_approver: "board",
+        status: "pending",
+        decision_note: "",
+        has_local_payload: true,
+        created_at_ns: Date.now() * 1_000_000,
+        expires_at_ns: futureNs,
+      },
+      {
+        approval_id: "apr_shell_2",
+        requester_id: "agent:eng",
+        action: "budget.override",
+        resource: "budget:eng",
+        args_hash: "sha256:shell2",
+        args_redacted: {},
+        preview: { delta_usd: 50 },
+        required_approver: "board",
+        status: "pending",
+        decision_note: "",
+        has_local_payload: true,
+        created_at_ns: Date.now() * 1_000_000,
+        expires_at_ns: futureNs,
+      },
+    ]);
+    await act(async () => {
+      shellMock.pushSseEvent(20, "approval.requested", {
+        event_id: "ev_apr_shell_2",
+        topic: "approval.requested",
+        resource_ref: "approval:apr_shell_2",
+      });
+    });
+
+    await waitFor(() => {
+      expect(shellMock.getApprovalsFetches()).toBeGreaterThan(fetchesBefore);
+      const decisionsBtn = screen.getByRole("button", { name: /Decisions/i });
+      expect(decisionsBtn.textContent).toContain("2");
+    });
+  });
 });

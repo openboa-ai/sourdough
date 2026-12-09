@@ -194,7 +194,7 @@ def is_anomalous_shift(
         work_shifts: list[ShiftRecord] = []
         if shift.work_id:
             work_entries = list(
-                ro.collab.list_work_entries(shift.work_id, limit=_WORK_ENTRIES_LIMIT)
+                ro.collab.list_recent_work_entries(shift.work_id, limit=_WORK_ENTRIES_LIMIT)
             )
             cov.observe_bounded_query(
                 "work_entries", returned=len(work_entries), limit=_WORK_ENTRIES_LIMIT

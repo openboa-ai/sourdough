@@ -537,6 +537,13 @@ class SignalStore(Protocol):
         since_ns: int | None = None,
         limit: int = 100,
     ) -> Sequence[OperationalSignalRecord]: ...
+    def count(
+        self,
+        *,
+        status: SignalStatus | None = None,
+        categories: Sequence[SignalCategory] | None = None,
+        severity: SignalSeverity | None = None,
+    ) -> int: ...
     def ack(self, signal_id: str, *, acked_by: str, now_ns: int) -> OperationalSignalRecord: ...
     def resolve(
         self, signal_id: str, *, resolved_by: str, now_ns: int, note: str = ""

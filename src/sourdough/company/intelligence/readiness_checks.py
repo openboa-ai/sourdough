@@ -246,7 +246,7 @@ def _eval_l3_checks(ctx: ReadinessProbeContext) -> list[ReadinessCheckResult]:
         for ag in ctx.active_agents
         if not any(b.binding_kind == "grant" for b in ctx.bindings_by_agent.get(ag.agent_id, ()))
     ]
-    danger_signals = [s for s in ctx.open_signals if s.severity == "danger"]
+    danger_count = ctx.open_danger_signal_count
     caps_ok = (
         ctx.config.sandbox.policy.max_llm_requests_per_shift > 0
         and ctx.config.company.max_loop_depth <= 32
@@ -290,11 +290,11 @@ def _eval_l3_checks(ctx: ReadinessProbeContext) -> list[ReadinessCheckResult]:
             "zero_open_danger_signals",
             "observability_health",
             "L3",
-            not danger_signals and not ctx.dead_letters,
+            danger_count == 0 and not ctx.dead_letters,
             "Zero open danger signals or dead-letter inbox items",
             "No open danger signals and no dead-lettered inbox items."
-            if not danger_signals and not ctx.dead_letters
-            else f"{len(danger_signals)} danger signal(s), {len(ctx.dead_letters)} dead-letter(s).",
+            if danger_count == 0 and not ctx.dead_letters
+            else f"{danger_count} danger signal(s), {len(ctx.dead_letters)} dead-letter(s).",
             ("warning", "company", "", "Resolve open danger signals and dead-letter inbox items."),
         ),
         _det(
@@ -429,9 +429,9 @@ def _check_connector_rate_limits_l5(ctx: ReadinessProbeContext) -> ReadinessChec
 def _eval_l5_checks(ctx: ReadinessProbeContext) -> list[ReadinessCheckResult]:
     has_oracle = any(f.path.startswith(ORACLE_PATH_PREFIX) for f in ctx.repo_files)
     has_passed_val = any(w.validation_status == "passed" for w in ctx.recent_works)
-    open_blockers = [s for s in ctx.open_signals if s.category in {"alert", "friction"}]
+    open_blockers_count = ctx.open_blocking_signal_count
     company_paused = "company:all" in ctx.active_pauses
-    zero_blockers = not open_blockers and not ctx.unknown_outbox and not company_paused
+    zero_blockers = open_blockers_count == 0 and not ctx.unknown_outbox and not company_paused
     all_sub = bool(ctx.config.execution_profiles) and all(
         p.billing_mode == "subscription" for p in ctx.config.execution_profiles.values()
     )
@@ -474,7 +474,7 @@ def _eval_l5_checks(ctx: ReadinessProbeContext) -> list[ReadinessCheckResult]:
             "Zero open alert/friction signals, zero unknown outbox, company unpaused."
             if zero_blockers
             else (
-                f"open_alert_or_friction={len(open_blockers)}, "
+                f"open_alert_or_friction={open_blockers_count}, "
                 f"outcome_unknown={len(ctx.unknown_outbox)}, paused={company_paused}."
             ),
             ("danger", "company", "", "Resolve open alert/friction signals and resume pauses."),

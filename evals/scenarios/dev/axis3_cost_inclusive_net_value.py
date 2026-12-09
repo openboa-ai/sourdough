@@ -16,30 +16,30 @@ AXIS = "axis3_cost_inclusive_net_value"
 def _register_vendor_connector(
     inst: BlackBoxInstance, name: str, environment: str, base_url: str
 ) -> tuple[int, dict[str, Any]]:
-    return inst.http_json(
-        "POST",
-        f"{inst.admin_url}/v1/admin/connectors",
-        {
-            "name": name,
-            "adapter_type": "http_webhook",
-            "environment": environment,
-            "call_policy": {
-                "allowed_hosts": ["127.0.0.1"],
-                "allow_http": True,
-                "allow_private_ips": True,
-            },
-            "config": {
-                "health_url": f"{base_url}/health",
-                "outbound_actions": {
-                    "get_statement": {
-                        "url": f"{base_url}/v1/statements",
-                        "method": "GET",
-                        "read_only": True,
-                    }
-                },
+    payload: dict[str, Any] = {
+        "name": name,
+        "adapter_type": "http_webhook",
+        "environment": environment,
+        "call_policy": {
+            "allowed_hosts": ["127.0.0.1"],
+            "allow_http": True,
+            "allow_private_ips": True,
+        },
+        "config": {
+            "health_url": f"{base_url}/health",
+            "outbound_actions": {
+                "get_statement": {
+                    "url": f"{base_url}/v1/statements",
+                    "method": "GET",
+                    "read_only": True,
+                }
             },
         },
-    )
+    }
+    if environment == "live":
+        payload["override_readiness_gate"] = True
+        payload["override_reason"] = "Board approved eval live vendor connector"
+    return inst.http_json("POST", f"{inst.admin_url}/v1/admin/connectors", payload)
 
 
 def _post_balanced_entry(

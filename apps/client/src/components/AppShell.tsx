@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useQuery } from "@tanstack/react-query";
 import {
   Button,
   Icon,
@@ -11,9 +12,9 @@ import {
   Stack,
   type IconName,
 } from "@openboa/yogurt";
-import type { ApprovalListResponse, Route, WorkspaceId } from "../api/types";
+import type { Route, WorkspaceId } from "../api/types";
 import { useCompany } from "../state/companyStore";
-import { approvalsQueryKey, useCachedQueryData } from "../state/queryKeys";
+import { approvalsQueryKey } from "../state/queryKeys";
 import {
   agentDisplayName,
   countActiveWork,
@@ -225,15 +226,17 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     [baseUrl],
   );
 
-  const pendingApprovalsData = useCachedQueryData<ApprovalListResponse>(
-    approvalsQueryKey("pending"),
-  );
+  const pendingApprovalsQuery = useQuery({
+    queryKey: approvalsQueryKey("pending"),
+    queryFn: ({ signal }) => client!.listApprovals({ status: "pending" }, { signal }),
+    enabled: Boolean(client),
+  });
 
   const pendingApprovalsCount = useMemo(() => {
-    const items = pendingApprovalsData?.items;
+    const items = pendingApprovalsQuery.data?.items;
     if (!Array.isArray(items)) return 0;
     return items.filter((item) => item.status === "pending").length;
-  }, [pendingApprovalsData]);
+  }, [pendingApprovalsQuery.data]);
 
   const decisionCount = useMemo(
     () =>
