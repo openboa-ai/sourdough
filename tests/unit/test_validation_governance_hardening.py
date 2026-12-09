@@ -2886,3 +2886,162 @@ async def test_reparenting_out_of_capped_mission_and_exact_large_int_delegation(
         assert moved_out.parent_id == uncapped_init.work_id
     finally:
         h.close()
+
+
+@pytest.mark.asyncio
+async def test_oracle_nonroot_cwd_isolation_and_human_gate_reassignment_sod(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Anchor oracle import guard to checkout root for non-root cwd_rel; recheck human_gate SoD."""
+    from sourdough.foundation.contracts.state_models import ApprovalRequestRecord
+
+    h = _build_harness(tmp_path)
+    try:
+        h.agents.hire(HireAgentInput("emp", "Dev", "default", "board:owner", name="Emp"))
+        h.agents.hire(HireAgentInput("peer", "Peer", "default", "board:owner", name="Peer"))
+        repo_path = tmp_path / "data" / "repo.git"
+        br = "work/emp/subcwd-ora"
+        assert (
+            _push_branch_commit(
+                repo_path,
+                br,
+                {
+                    "tests/keep.txt": "ok\n",
+                    "company/cand.py": "print('99')\n",
+                },
+                bypass_hook=True,
+            )[0]
+            == 0
+        )
+        # Oracle runs with cwd_rel='tests', yet MUST still block importing ../company/cand.py!
+        ora_src = (
+            "import subprocess, sys\n"
+            "sys.path.insert(0, '../company')\n"
+            "try:\n"
+            "    import cand\n"
+            "    raise AssertionError('NONROOT_CWD_IMPORT_ESCAPED_GUARD')\n"
+            "except ImportError:\n"
+            "    pass\n"
+            "cmd = [sys.executable, '../company/cand.py']\n"
+            "out = subprocess.check_output(cmd, text=True).strip()\n"
+            "assert out == '99', out\n"
+        )
+        h.repo.write_file(
+            RepoWriteRequest(
+                path=".sourdough/oracles/subcwd_ora.py",
+                content=ora_src.encode(),
+                message="board adds subcwd oracle",
+            )
+        )
+        checks_json = json.dumps(
+            {
+                "schema_version": 1,
+                "checks": [
+                    {
+                        "name": "subcwd_oracle",
+                        "argv": [sys.executable, ".sourdough/oracles/subcwd_ora.py"],
+                        "cwd_rel": "tests",
+                        "paths_glob": ["**"],
+                        "oracle": True,
+                    }
+                ],
+            }
+        ).encode()
+        h.repo.write_file(
+            RepoWriteRequest(
+                path=".sourdough/checks.json", content=checks_json, message="subcwd check"
+            )
+        )
+        app = create_sandbox_proxy_app(
+            SandboxProxyDeps(
+                tokens=h.tokens,
+                dispatcher=h.gateway,
+                bare_repo_path=repo_path,
+                repo_write_lock=threading.Lock(),
+            )
+        )
+        srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning"))
+        t = threading.Thread(target=srv.run, daemon=True)
+        t.start()
+        try:
+            while not srv.started:
+                time.sleep(0.05)
+            port = srv.servers[0].sockets[0].getsockname()[1]
+            verifier = SandboxBranchVerifier(
+                BranchVerifierDeps(
+                    sandbox=FakeSandboxRuntime(tmp_path / "sbx-subcwd"),
+                    tokens=h.tokens,
+                    config_provider=h.cfg_mgr.current_config,
+                    repo_proxy_url=f"http://127.0.0.1:{port}/v1/git/repo.git",
+                )
+            )
+            sha = _git(repo_path, "rev-parse", f"refs/heads/{br}").stdout.strip()
+            rep = verifier.verify_branch(
+                branch=br,
+                commit_sha=sha,
+                checks_manifest_raw=checks_json,
+                changed_files=("company/cand.py",),
+            )
+            assert rep.passed is True, rep.checks
+        finally:
+            srv.should_exit = True
+            t.join(timeout=3.0)
+
+        # 2. Reassigning work to the human_gate approver invalidates the prior receipt for done!
+        w_sod, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Reassignment SoD Check",
+                created_by="board:owner",
+                assignee_id="emp",
+                validation_spec_json=json.dumps({"assertions": [{"kind": "human_gate"}]}),
+            )
+        )
+        with h.state.begin_write() as uow:
+            uow.approvals.create(
+                ApprovalRequestRecord(
+                    approval_id="apr_peer_ok",
+                    requester_id="agent:emp",
+                    action="work.complete",
+                    resource=f"work:{w_sod.work_id}",
+                    args_redacted_json="{}",
+                    args_hash="h-peer",
+                    work_id=w_sod.work_id,
+                    status="executed",
+                    decided_by="agent:peer",
+                    created_at_ns=10,
+                )
+            )
+            uow.commit()
+        assert (await h.validation.validate_work(w_sod.work_id, actor_id="board:owner")).passed
+        cur = h.work_board.get_details(w_sod.work_id).item
+        # Reassigning to 'peer' (the approver!) and attempting done MUST fail closed (409)!
+        with pytest.raises(PreconditionFailedError, match="validation_spec_json"):
+            await h.work_board.update_item(
+                UpdateWorkInput(
+                    work_id=w_sod.work_id,
+                    expected_version=cur.version,
+                    actor_id="board:owner",
+                    assignee_id="peer",
+                    status="done",
+                )
+            )
+        # Reassigning first, then trying to mark done in a second call ALSO fails closed!
+        reassigned, _ = await h.work_board.update_item(
+            UpdateWorkInput(
+                work_id=w_sod.work_id,
+                expected_version=cur.version,
+                actor_id="board:owner",
+                assignee_id="peer",
+            )
+        )
+        with pytest.raises(PreconditionFailedError, match="validation_spec_json"):
+            await h.work_board.update_item(
+                UpdateWorkInput(
+                    work_id=w_sod.work_id,
+                    expected_version=reassigned.version,
+                    actor_id="board:owner",
+                    status="done",
+                )
+            )
+    finally:
+        h.close()

@@ -29,16 +29,16 @@ from sourdough.company.work.validation_spec import (
     compute_oracle_tree_sha256,
     compute_validation_spec_sha256,
     evaluate_dot_path_predicate,
-    filter_checks_manifest,
     matches_required_approver,
-    parse_or_cluster_oracle,
     parse_validation_spec,
     resolve_human_gate_approvers,
     resolve_outbox_query_target,
 )
 from sourdough.foundation.checks_config import (
     CHECKS_MANIFEST_FILE,
+    filter_checks_manifest,
     parse_checks_manifest,
+    parse_or_cluster_oracle,
 )
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.proxy import ActionCallRequest, PauseGuard

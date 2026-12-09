@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, m
 from sourdough.company.governance.policy_service import PolicyService, is_board_actor
 from sourdough.company.work.events import clean_agent_id
 from sourdough.company.work.models import RepoValidationSnapshot
-from sourdough.foundation.checks_config import CHECKS_MANIFEST_FILE, cluster_oracle_diagnostics
+from sourdough.foundation.checks_config import CHECKS_MANIFEST_FILE, filter_checks_manifest
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.config_patch import canonical_json_bytes
 from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor, PauseGuard
@@ -398,13 +398,38 @@ def _iter_verification_entries(uow: UnitOfWork, work_id: str) -> list[Any]:
     return out
 
 
+def _receipt_matches_human_gate_sod(
+    meta: Mapping[str, Any], *, spec: ValidationSpec, work: WorkItemRecord
+) -> bool:
+    hg_count = sum(1 for a in spec.assertions if isinstance(a, HumanGateAssertion))
+    if not hg_count:
+        return True
+    raw_res = meta.get("results")
+    hg_res = [
+        r
+        for r in (raw_res if isinstance(raw_res, list) else [])
+        if isinstance(r, Mapping) and r.get("kind") == "human_gate"
+    ]
+    if len(hg_res) != hg_count:
+        return False
+    assignee_norm = clean_agent_id(work.assignee_id)
+    for rec in hg_res:
+        det = rec.get("details")
+        decider = det.get("decided_by") if isinstance(det, Mapping) else None
+        if rec.get("passed") is not True or not isinstance(decider, str) or not decider.strip():
+            return False
+        if assignee_norm and clean_agent_id(decider) == assignee_norm:
+            return False
+    return True
+
+
 def has_current_validation_receipt(
     uow: UnitOfWork,
     work: WorkItemRecord,
     *,
     repo_snapshot: RepoValidationSnapshot | None = None,
 ) -> bool:
-    """Return True iff the newest Plane 1 receipt for current spec passed and matches repo state."""
+    """Return True iff the newest Plane 1 receipt for current spec passed and matches live state."""
     if work.validation_spec_json is None:
         return True
     spec = parse_validation_spec(work.validation_spec_json)
@@ -422,8 +447,12 @@ def has_current_validation_receipt(
             or meta.get("spec_sha256") != spec_sha
         ):
             continue
-        return meta.get("passed") is True and _receipt_matches_repo_assertions(
-            meta, spec=spec, work=work, repo_snapshot=repo_snapshot
+        return (
+            meta.get("passed") is True
+            and _receipt_matches_repo_assertions(
+                meta, spec=spec, work=work, repo_snapshot=repo_snapshot
+            )
+            and _receipt_matches_human_gate_sod(meta, spec=spec, work=work)
         )
     return False
 
@@ -609,36 +638,6 @@ def authorize_connector_probe(
     return rec, full_action
 
 
-def filter_checks_manifest(
-    raw_checks: bytes, check_names: Sequence[str]
-) -> tuple[bytes, list[str]]:
-    if not check_names:
-        return raw_checks, []
-    parsed = json.loads(raw_checks.decode("utf-8"))
-    by_name = {
-        str(c.get("name")): c
-        for c in (parsed.get("checks") or [])
-        if isinstance(c, Mapping) and c.get("name")
-    }
-    missing = [name for name in check_names if name not in by_name]
-    filtered = {**parsed, "checks": [by_name[n] for n in check_names if n in by_name]}
-    return json.dumps(filtered, sort_keys=True).encode("utf-8"), missing
-
-
-def parse_or_cluster_oracle(
-    output_tail: str, *, passed: bool, exit_code: int, timed_out: bool
-) -> dict[str, Any]:
-    try:
-        parsed = json.loads(output_tail) if output_tail else None
-    except json.JSONDecodeError:
-        parsed = None
-    if isinstance(parsed, Mapping) and parsed.get("oracle") is True and "clusters" in parsed:
-        return dict(parsed)
-    return cluster_oracle_diagnostics(
-        output_tail, passed=passed, exit_code=exit_code, timed_out=timed_out
-    )
-
-
 def resolve_human_gate_approvers(
     required_approver: str | None, cfg: RuntimeConfig
 ) -> tuple[str, ...] | None:
@@ -688,9 +687,7 @@ __all__ = [
     "compute_oracle_tree_sha256",
     "compute_validation_spec_sha256",
     "evaluate_dot_path_predicate",
-    "filter_checks_manifest",
     "has_current_validation_receipt",
-    "parse_or_cluster_oracle",
     "parse_validation_spec",
     "resolve_candidate_commit_sha",
     "resolve_candidate_commit_shas",

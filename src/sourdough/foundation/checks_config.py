@@ -5,7 +5,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import pathlib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -268,6 +268,21 @@ def cluster_oracle_diagnostics(
     }
 
 
+def parse_or_cluster_oracle(
+    output_tail: str, *, passed: bool, exit_code: int, timed_out: bool
+) -> dict[str, Any]:
+    """Parse pre-clustered Plane 1 oracle JSON or fall back to presence-only clustering."""
+    try:
+        parsed = json.loads(output_tail) if output_tail else None
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, Mapping) and parsed.get("oracle") is True and "clusters" in parsed:
+        return dict(parsed)
+    return cluster_oracle_diagnostics(
+        output_tail, passed=passed, exit_code=exit_code, timed_out=timed_out
+    )
+
+
 def matches_check_paths(globs: Sequence[str], changed_files: Sequence[str]) -> bool:
     """Return True when a check applies to the changed files set."""
     if not globs:
@@ -283,13 +298,32 @@ def matches_check_paths(globs: Sequence[str], changed_files: Sequence[str]) -> b
     return False
 
 
+def filter_checks_manifest(
+    raw_checks: bytes, check_names: Sequence[str]
+) -> tuple[bytes, list[str]]:
+    """Filter `.sourdough/checks.json` bytes down to requested check_names."""
+    if not check_names:
+        return raw_checks, []
+    parsed = json.loads(raw_checks.decode("utf-8"))
+    by_name = {
+        str(c.get("name")): c
+        for c in (parsed.get("checks") or [])
+        if isinstance(c, Mapping) and c.get("name")
+    }
+    missing = [name for name in check_names if name not in by_name]
+    filtered = {**parsed, "checks": [by_name[n] for n in check_names if n in by_name]}
+    return json.dumps(filtered, sort_keys=True).encode("utf-8"), missing
+
+
 __all__ = [
     "CHECKS_MANIFEST_FILE",
     "IsolatedPythonOracleCmd",
     "RepoCheckSpec",
     "RepoChecksManifest",
     "cluster_oracle_diagnostics",
+    "filter_checks_manifest",
     "matches_check_paths",
     "parse_checks_manifest",
     "parse_isolated_python_oracle_argv",
+    "parse_or_cluster_oracle",
 ]
