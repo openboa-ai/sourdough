@@ -2899,6 +2899,9 @@ async def test_oracle_nonroot_cwd_isolation_and_human_gate_reassignment_sod(
     try:
         h.agents.hire(HireAgentInput("emp", "Dev", "default", "board:owner", name="Emp"))
         h.agents.hire(HireAgentInput("peer", "Peer", "default", "board:owner", name="Peer"))
+        import importlib.machinery
+
+        ext_sfx = importlib.machinery.EXTENSION_SUFFIXES[0]
         repo_path = tmp_path / "data" / "repo.git"
         br = "work/emp/subcwd-ora"
         assert (
@@ -2908,19 +2911,30 @@ async def test_oracle_nonroot_cwd_isolation_and_human_gate_reassignment_sod(
                 {
                     "tests/keep.txt": "ok\n",
                     "company/cand.py": "print('99')\n",
+                    f"company/native_cand{ext_sfx}": "NOT_A_VALID_BINARY",
                 },
                 bypass_hook=True,
             )[0]
             == 0
         )
-        # Oracle runs with cwd_rel='tests', yet MUST still block importing ../company/cand.py!
+        # Oracle runs with cwd_rel='tests', yet MUST block BOTH ../company/cand.py AND native .so!
         ora_src = (
-            "import subprocess, sys\n"
+            "import importlib.machinery, importlib.util, subprocess, sys\n"
             "sys.path.insert(0, '../company')\n"
+            "for mod_name in ('cand', 'native_cand'):\n"
+            "    try:\n"
+            "        __import__(mod_name)\n"
+            "        raise AssertionError(f'IMPORT_ESCAPED:{mod_name}')\n"
+            "    except ImportError as exc:\n"
+            "        assert 'subprocess' in str(exc), str(exc)\n"
+            "sfx = importlib.machinery.EXTENSION_SUFFIXES[0]\n"
+            "np = f'../company/native_cand{sfx}'\n"
+            "sp = importlib.util.spec_from_file_location('native_cand', np)\n"
+            "assert sp is not None and sp.loader is not None\n"
             "try:\n"
-            "    import cand\n"
-            "    raise AssertionError('NONROOT_CWD_IMPORT_ESCAPED_GUARD')\n"
-            "except ImportError:\n"
+            "    importlib.util.module_from_spec(sp)\n"
+            "    raise AssertionError('DIRECT_NATIVE_LOAD_ESCAPED')\n"
+            "except PermissionError:\n"
             "    pass\n"
             "cmd = [sys.executable, '../company/cand.py']\n"
             "out = subprocess.check_output(cmd, text=True).strip()\n"
