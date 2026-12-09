@@ -8,8 +8,10 @@ from typing import Any, Protocol
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.pool import StaticPool
 
+from sourdough.foundation.errors import StorageError
 from sourdough.foundation.storage.migrations import upgrade_to_head
 from sourdough.foundation.storage.stores_approvals import SqlApprovalStore
 from sourdough.foundation.storage.stores_artifacts import SqlArtifactStore
@@ -73,7 +75,10 @@ class SqlUnitOfWork:
         self.signals: SqlSignalStore
 
     def __enter__(self) -> SqlUnitOfWork:
-        conn = self._engine.connect()
+        try:
+            conn = self._engine.connect()
+        except SQLAlchemyError as exc:
+            raise StorageError(f"Storage connection failed: {exc}") from exc
         try:
             if self._engine.dialect.name == "sqlite":
                 conn.exec_driver_sql("BEGIN DEFERRED" if self._read_only else "BEGIN IMMEDIATE")
@@ -174,6 +179,14 @@ class SqlStateStore:
                 kwargs["poolclass"] = StaticPool
                 kwargs["connect_args"] = {"check_same_thread": False}
         engine = sa.create_engine(url, **kwargs)
+
+        @sa.event.listens_for(engine, "handle_error")
+        def _translate_db_error(ctx: sa.ExceptionContext) -> BaseException | None:
+            sa_exc = ctx.sqlalchemy_exception
+            if isinstance(sa_exc, IntegrityError):
+                return None
+            return StorageError(f"Storage operation failed: {sa_exc}")
+
         if self._is_sqlite:
 
             @sa.event.listens_for(engine, "connect")

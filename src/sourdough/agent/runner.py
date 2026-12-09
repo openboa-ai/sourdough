@@ -10,6 +10,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal, NotRequired, TypedDict, Unpack
 
+import httpx
+
 from sourdough.agent.receipt import (
     ParsedAgentOutput,
     ReceiptBuildInput,
@@ -91,7 +93,14 @@ class ShiftRunnerOptions(TypedDict):
     hooks: NotRequired[ShiftRunnerHooks | None]
 
 
-_SANDBOX_BOUNDARY_ERRORS = (SourdoughError, OSError, TimeoutError, RuntimeError, ValueError)
+_SANDBOX_BOUNDARY_ERRORS = (
+    SourdoughError,
+    httpx.HTTPError,
+    OSError,
+    TimeoutError,
+    RuntimeError,
+    ValueError,
+)
 _SESSION_APPEND_ERRORS = (SourdoughError, OSError, RuntimeError, ValueError, TypeError)
 
 _FATAL_EXIT_CODES = frozenset({134, 137, 139})

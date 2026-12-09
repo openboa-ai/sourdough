@@ -266,6 +266,15 @@ class ExternalTransportError(OutcomeUnknownError):
     """Normalized outbound HTTP/transport failure whose remote side effect is ambiguous."""
 
 
+class StorageError(SourdoughError):
+    """Transient or operational StateStore failure translated at the storage boundary."""
+
+    def __init__(self, message: str, **opts: Unpack[ErrorOptions]) -> None:
+        opts.setdefault("retry_class", "same_call")
+        opts.setdefault("status_code", 503)
+        super().__init__(ErrorCode.OUTCOME_UNKNOWN, message, **opts)
+
+
 class CircuitBreakerOpenError(SourdoughError):
     """Fail-fast local rejection when a connector circuit breaker is open (no bytes sent)."""
 

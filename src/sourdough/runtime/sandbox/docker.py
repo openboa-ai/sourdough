@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, Protocol, Unpack, cast
 
 import httpx
@@ -16,7 +17,7 @@ from sourdough.foundation.contracts.sandbox import (
     SandboxHandle,
     SandboxSpec,
 )
-from sourdough.foundation.errors import SourdoughError
+from sourdough.foundation.errors import ExternalTransportError, SourdoughError
 from sourdough.foundation.telemetry import get_logger
 from sourdough.runtime.sandbox.docker_exec import (
     DockerContainerExecProto,
@@ -44,6 +45,17 @@ _DOCKER_BOUNDARY_ERRORS = (
     ValueError,
     KeyError,
 )
+
+
+@contextlib.contextmanager
+def _translate_docker_http_errors(operation: str) -> Iterator[None]:
+    """Translate raw httpx transport failures at the DockerSandboxRuntime Port boundary."""
+    try:
+        yield
+    except httpx.TimeoutException as exc:
+        raise TimeoutError(f"Docker sandbox {operation} timed out: {exc}") from exc
+    except httpx.HTTPError as exc:
+        raise ExternalTransportError(f"Docker sandbox {operation} transport error: {exc}") from exc
 
 
 class DockerContainerProto(DockerContainerExecProto, Protocol):
@@ -181,41 +193,47 @@ class DockerSandboxRuntime:
         return True, None
 
     def reconcile_instance(self, instance_id: str) -> ReconcileReport:
-        cli = self._client()
-        containers = cli.containers.list(
-            all=True, filters={"label": f"sourdough.instance_id={instance_id}"}
-        )
-        destroyed = 0
-        preserved = 0
-        for container in containers:
-            labels = getattr(container, "labels", {}) or {}
-            if labels.get("sourdough.ephemeral") == "true" or container.status != "running":
-                container.remove(force=True)
-                destroyed += 1
-            else:
-                cid = str(container.id)
-                cmd = ["/bin/sh", "-c", "pkill -9 -f 'acpx|codex|claude|gemini' || true"]
-                try:
-                    container.exec_run(cmd)
-                except _DOCKER_BOUNDARY_ERRORS as exc:
-                    self._logger.warning("reconcile_pkill_failed", sandbox_id=cid, error=str(exc))
-                with self._idle_lock:
-                    if cid not in self._in_use:
-                        timeout_s = self._idle_timeouts.get(cid, _DEFAULT_IDLE_TIMEOUT_SECONDS)
-                        self._idle_since[cid] = (time.monotonic(), timeout_s)
-                preserved += 1
-        return ReconcileReport(
-            instance_id=instance_id, destroyed_sandboxes=destroyed, preserved_sandboxes=preserved
-        )
+        with _translate_docker_http_errors("reconcile_instance"):
+            cli = self._client()
+            containers = cli.containers.list(
+                all=True, filters={"label": f"sourdough.instance_id={instance_id}"}
+            )
+            destroyed = 0
+            preserved = 0
+            for container in containers:
+                labels = getattr(container, "labels", {}) or {}
+                if labels.get("sourdough.ephemeral") == "true" or container.status != "running":
+                    container.remove(force=True)
+                    destroyed += 1
+                else:
+                    cid = str(container.id)
+                    cmd = ["/bin/sh", "-c", "pkill -9 -f 'acpx|codex|claude|gemini' || true"]
+                    try:
+                        container.exec_run(cmd)
+                    except _DOCKER_BOUNDARY_ERRORS as exc:
+                        self._logger.warning(
+                            "reconcile_pkill_failed", sandbox_id=cid, error=str(exc)
+                        )
+                    with self._idle_lock:
+                        if cid not in self._in_use:
+                            timeout_s = self._idle_timeouts.get(cid, _DEFAULT_IDLE_TIMEOUT_SECONDS)
+                            self._idle_since[cid] = (time.monotonic(), timeout_s)
+                    preserved += 1
+            return ReconcileReport(
+                instance_id=instance_id,
+                destroyed_sandboxes=destroyed,
+                preserved_sandboxes=preserved,
+            )
 
     def reconcile_orphans(self, *, instance_id: str, active_run_token: str) -> list[str]:
         """Remove ONLY containers matching instance_id whose run_token != active_run_token."""
         if not instance_id or not active_run_token:
             return []
-        cli = self._client()
-        containers = cli.containers.list(
-            all=True, filters={"label": f"sourdough.instance_id={instance_id}"}
-        )
+        with _translate_docker_http_errors("reconcile_orphans"):
+            cli = self._client()
+            containers = cli.containers.list(
+                all=True, filters={"label": f"sourdough.instance_id={instance_id}"}
+            )
         removed: list[str] = []
         for container in containers:
             labels = getattr(container, "labels", {}) or {}
@@ -239,6 +257,10 @@ class DockerSandboxRuntime:
         return {"label": [f"sourdough.instance_id={instance_id}", f"sourdough.agent_id={agent_id}"]}
 
     def acquire(self, spec: SandboxSpec) -> SandboxHandle:
+        with _translate_docker_http_errors("acquire"):
+            return self._acquire_inner(spec)
+
+    def _acquire_inner(self, spec: SandboxSpec) -> SandboxHandle:
         cli = self._client()
         name = f"sd-{spec.instance_id}-{spec.agent_id}"
         limits = spec.policy.limits
@@ -312,21 +334,23 @@ class DockerSandboxRuntime:
         )
 
     def write_file(self, handle: SandboxHandle, sandbox_path: str, content: bytes) -> None:
-        container = self._client().containers.get(handle.sandbox_id)
-        write_container_file(container, sandbox_path, content)
+        with _translate_docker_http_errors("write_file"):
+            container = self._client().containers.get(handle.sandbox_id)
+            write_container_file(container, sandbox_path, content)
 
     def start_exec(self, handle: SandboxHandle, request: ExecRequest) -> DockerExecHandle:
-        cli = self._client()
-        container = cli.containers.get(handle.sandbox_id)
-        created = cli.api.exec_create(
-            container.id,
-            cmd=list(request.argv),
-            workdir=request.cwd,
-            environment=dict(request.env),
-            stdin=False,
-            tty=False,
-        )
-        return DockerExecHandle(cli, container, str(created["Id"]), request.timeout_seconds)
+        with _translate_docker_http_errors("start_exec"):
+            cli = self._client()
+            container = cli.containers.get(handle.sandbox_id)
+            created = cli.api.exec_create(
+                container.id,
+                cmd=list(request.argv),
+                workdir=request.cwd,
+                environment=dict(request.env),
+                stdin=False,
+                tty=False,
+            )
+            return DockerExecHandle(cli, container, str(created["Id"]), request.timeout_seconds)
 
     def release(self, handle: SandboxHandle, *, destroy: bool = False) -> None:
         cid = handle.sandbox_id
@@ -390,8 +414,11 @@ class DockerSandboxRuntime:
 
     def destroy_agent_sandbox(self, instance_id: str, agent_id: str) -> int:
         """Force-remove all warm/stopped sandboxes owned by one agent (e.g. on retire)."""
-        cli = self._client()
-        existing = cli.containers.list(all=True, filters=self._agent_filters(instance_id, agent_id))
+        with _translate_docker_http_errors("destroy_agent_sandbox"):
+            cli = self._client()
+            existing = cli.containers.list(
+                all=True, filters=self._agent_filters(instance_id, agent_id)
+            )
         destroyed = 0
         for container in existing:
             cid = str(container.id)

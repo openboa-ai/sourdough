@@ -17,6 +17,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
 
 from sourdough.foundation.contracts.events import EventEnvelope, PublishReceipt
+from sourdough.foundation.errors import StorageError
 
 INT64 = sa.BigInteger().with_variant(sa.Integer(), "sqlite")
 TEXT = sa.Text()
@@ -115,6 +116,14 @@ class SqlEventStreamStore:
             kwargs["poolclass"] = StaticPool
             kwargs["connect_args"] = {"check_same_thread": False}
         self._engine: Engine = sa.create_engine(database_url, **kwargs)
+
+        @sa.event.listens_for(self._engine, "handle_error")
+        def _translate_db_error(ctx: sa.ExceptionContext) -> BaseException | None:
+            sa_exc = ctx.sqlalchemy_exception
+            if isinstance(sa_exc, IntegrityError):
+                return None
+            return StorageError(f"Event stream storage operation failed: {sa_exc}")
+
         if is_sqlite:
 
             @sa.event.listens_for(self._engine, "connect")

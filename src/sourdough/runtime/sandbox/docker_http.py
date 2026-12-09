@@ -101,6 +101,10 @@ class _HttpDockerApi:
         self._transport = transport
         self._exec_timeouts: dict[str, float] = {}
 
+    def new_client(self, *, timeout: float) -> httpx.Client:
+        """Create a bounded httpx.Client reusing any configured transport."""
+        return httpx.Client(base_url=self._base_url, timeout=timeout, transport=self._transport)
+
     def set_exec_timeout(self, exec_id: str, timeout_seconds: float) -> None:
         """Bind a dynamic per-exec HTTP read timeout derived from ExecRequest.timeout_seconds."""
         self._exec_timeouts[exec_id] = max(30.0, timeout_seconds)
@@ -191,7 +195,7 @@ class _HttpContainer:
         self.labels = dict(labels)
 
     def remove(self, *, force: bool = False) -> None:
-        with httpx.Client(base_url=self._base_url, timeout=30.0) as client:
+        with self._api.new_client(timeout=30.0) as client:
             resp = client.delete(
                 f"/containers/{self.id}",
                 params={"force": "true" if force else "false"},
@@ -227,7 +231,7 @@ class _HttpContainers:
         norm = _normalize_filters(filters)
         if norm:
             params["filters"] = json.dumps(norm)
-        with httpx.Client(base_url=self._base_url, timeout=30.0) as client:
+        with self._api.new_client(timeout=30.0) as client:
             resp = client.get("/containers/json", params=params)
             resp.raise_for_status()
             rows = resp.json()
@@ -242,7 +246,7 @@ class _HttpContainers:
         return result
 
     def get(self, cid: str) -> _HttpContainer:
-        with httpx.Client(base_url=self._base_url, timeout=15.0) as client:
+        with self._api.new_client(timeout=15.0) as client:
             resp = client.get(f"/containers/{cid}/json")
             resp.raise_for_status()
             data = resp.json()
@@ -276,7 +280,7 @@ class _HttpContainers:
         name = kwargs.get("name")
         if name:
             params["name"] = str(name)
-        with httpx.Client(base_url=self._base_url, timeout=60.0) as client:
+        with self._api.new_client(timeout=60.0) as client:
             created = client.post("/containers/create", params=params, json=body)
             created.raise_for_status()
             cid = str(created.json()["Id"])
@@ -309,7 +313,7 @@ class HttpDockerClient:
         self.containers = _HttpContainers(self._base_url, self.api)
 
     def ping(self) -> bool:
-        with httpx.Client(base_url=self._base_url, timeout=5.0) as client:
+        with self.api.new_client(timeout=5.0) as client:
             resp = client.get("/_ping")
             resp.raise_for_status()
         return True

@@ -9,6 +9,8 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Protocol, TypedDict, Unpack
 
+import httpx
+
 from sourdough.company.budgets import CompanyBudgetGuard
 from sourdough.company.dispatch.consolidation import (
     MAX_BACKOFF_SECONDS,
@@ -75,9 +77,18 @@ MAX_INBOX_BATCH_SIZE = 16
 MAX_INBOX_ATTEMPTS = 5
 LEASE_FINALIZE_GRACE_SECONDS = 60
 _PUBLISH_ERRORS = (SourdoughError, OSError, TimeoutError, RuntimeError, ValueError)
-_SANDBOX_HOOK_ERRORS = (SourdoughError, OSError, TimeoutError, RuntimeError, ValueError, TypeError)
+_SANDBOX_HOOK_ERRORS = (
+    SourdoughError,
+    httpx.HTTPError,
+    OSError,
+    TimeoutError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+)
 _SHIFT_EXEC_ERRORS = (
     SourdoughError,
+    httpx.HTTPError,
     OSError,
     TimeoutError,
     RuntimeError,
