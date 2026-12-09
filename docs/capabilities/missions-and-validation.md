@@ -49,7 +49,7 @@ After a deliverable is completed, authorized actors record structured outcomes (
 
 ---
 
-## Verification & Target Evolution
+## Verification & Related Capabilities
 
-- **Boundary Oracles:** `tests/flows/`, `tests/unit/test_validation_and_governance.py`, and `evals/scenarios/` verify CAS conflicts, SoD merge blocking, protected-path & oracle-wall denials, all 5 `AssertionVerifier` kinds, tamper-proof `validation_spec_json` ownership, Plane 1 `author_id="system"` verification receipts, and `WorkOutcome` follow-up creation.
-- **Proposed Evolution:** Company Readiness L1–L5 gating, Effectiveness v2, and Qualitative Signals remain tracked in **[RFC 04](../engineering/rfcs/04-validation-governance-readiness-and-signals.md)**.
+- **Boundary Oracles:** `tests/flows/`, `tests/unit/test_validation_and_governance.py`, `tests/unit/test_readiness_effectiveness_signals.py`, and `evals/scenarios/` verify CAS conflicts, SoD merge blocking, protected-path & oracle-wall denials, all 5 `AssertionVerifier` kinds, tamper-proof `validation_spec_json` ownership, Plane 1 `author_id="system"` verification receipts, and `WorkOutcome` follow-up creation.
+- **Related Capabilities:** [Company Readiness](company-readiness.md), [Effectiveness & Signals](effectiveness-and-signals.md), and [D-06](../engineering/decisions/D-06-work-centric-collaboration.md).

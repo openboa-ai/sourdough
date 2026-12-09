@@ -1,4 +1,4 @@
-"""Focused domain action handler catalog assembling all 30 Core Company OS actions."""
+"""Focused domain action handler catalog assembling all 31 Core Company OS actions."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from sourdough.company.handlers.finance import build_finance_and_oversight_actio
 from sourdough.company.handlers.governance import build_governance_actions
 from sourdough.company.handlers.scheduling import build_scheduling_actions
 from sourdough.company.handlers.work import build_work_actions
+from sourdough.company.intelligence import ReadinessService
 from sourdough.company.ledger import LedgerService
 from sourdough.company.scheduler import TimerScheduler
 from sourdough.company.work import PublishCoordinator, WorkBoardService, WorkValidationService
@@ -32,7 +33,7 @@ from sourdough.foundation.contracts.types import Clock, IdGenerator
 
 @dataclass(frozen=True, slots=True)
 class CoreCatalogDeps:
-    """Bounded-context services wired into the 30-action Core catalog."""
+    """Bounded-context services wired into the 31-action Core catalog."""
 
     state: StateStore
     config_provider: Callable[[], RuntimeConfig]
@@ -48,12 +49,13 @@ class CoreCatalogDeps:
     artifacts: ArtifactService | None = None
     approvals: ApprovalService | None = None
     validation: WorkValidationService | None = None
+    readiness: ReadinessService | None = None
     clock: Clock | None = None
     ids: IdGenerator | None = None
 
 
 def build_core_action_catalog(deps: CoreCatalogDeps) -> dict[str, ActionSpec]:
-    """Assemble the exact 30 workflow-consolidated Core actions."""
+    """Assemble the exact 31 workflow-consolidated Core actions."""
     specs: list[ActionSpec] = [
         *build_work_actions(deps.work_board, validation=deps.validation),
         *build_approval_actions(deps.approvals),
@@ -90,6 +92,7 @@ def build_core_action_catalog(deps: CoreCatalogDeps) -> dict[str, ActionSpec]:
                 transport=deps.transport,
                 clock=deps.clock,
             ),
+            readiness=deps.readiness,
             clock=deps.clock,
         ),
     ]

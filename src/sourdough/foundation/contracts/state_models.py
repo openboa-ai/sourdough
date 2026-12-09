@@ -1,4 +1,4 @@
-"""Immutable Port 3 StateStore record DTOs covering all 21 normalized Core OS tables."""
+"""Immutable Port 3 StateStore record DTOs covering all 22 normalized Core OS tables."""
 
 from __future__ import annotations
 
@@ -46,6 +46,9 @@ BillingMode = Literal["api_usage", "subscription"]
 ArtifactKind = Literal[
     "repo_commit", "repo_file", "external_ref", "blob", "report", "delivery_spill"
 ]
+SignalCategory = Literal["alert", "readiness", "budget", "connector", "friction", "delight"]
+SignalSeverity = Literal["info", "warning", "danger"]
+SignalStatus = Literal["open", "acked", "resolved"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -429,3 +432,21 @@ class ApprovalRequestRecord:
     expires_at_ns: int | None = None
     consumed_at_ns: int | None = None
     executed_at_ns: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class OperationalSignalRecord:
+    """Durable operational alert, readiness, budget, connector, friction, or delight signal."""
+
+    signal_id: str
+    category: SignalCategory
+    severity: SignalSeverity
+    dedupe_key: str
+    summary: str
+    detected_at_ns: int
+    updated_at_ns: int
+    resource_ref: str = ""
+    status: SignalStatus = "open"
+    details_json: str = "{}"
+    acked_by: str | None = None
+    resolved_at_ns: int | None = None

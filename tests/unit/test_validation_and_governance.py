@@ -679,8 +679,9 @@ def _push_branch_commit(
 
 
 def test_alembic_0010_upgrade_downgrade_and_policy_check(tmp_path: pathlib.Path) -> None:
-    assert len(CORE_METADATA.tables) == 21
+    assert len(CORE_METADATA.tables) == 22
     assert "approval_requests" in CORE_METADATA.tables
+    assert "operational_signals" in CORE_METADATA.tables
     db_path = tmp_path / "mig0010.sqlite"
     cfg = AlembicConfig()
     cfg.set_main_option("script_location", str(ALEMBIC_DIR))

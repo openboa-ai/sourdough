@@ -44,9 +44,4 @@ When an executive employee creates policies (`policy.upsert`) or attaches bindin
 - **Testable Policy Rules in `pre-receive`:** Repository files under `/repo/.sourdough/policies/*.json` declare policy statements plus inline `expect_allow` / `expect_deny` / `expect_require_approval` assertions. Plane 1's `pre-receive` gate evaluates all inline assertions and rejects pushes that fail any assertion or attempt to weaken Hard Controls.
 - **Protected Repository Paths:** `.sourdough/protected_paths.json` plus mandatory built-in defaults (`CHARTER.md`, `.sourdough/checks.json`, `.sourdough/protected_paths.json`, `.sourdough/oracles/**`) require explicit Board merge authority (`pre-receive` + `company.publish` + `LocalGitRepoStore` `repo_write_lock`).
 - **Config Mutations:** `PATCH /v1/admin/config` uses SHA-256 `base_hash` CAS + RFC 7396 Merge Patch with explicit `replace_paths` and is restricted strictly to `:8080` Board actors; employees propose changes safely via `config.stage_patch`.
-
----
-
-## Target Evolution (Proposed RFCs)
-
-- **Company Readiness L5 Live-Connector Gate, Effectiveness v2 & Qualitative Signals:** Tracked in **[RFC 04](../engineering/rfcs/04-validation-governance-readiness-and-signals.md)**.
+- **Readiness L5 Live-Connector Promotion Gate:** Registering or promoting a connector to `environment="live"` below Readiness `L5` fails closed (`409 precondition_failed`) unless an authorized Board principal supplies `override_readiness_gate=true` and `override_reason` (`>= 5` chars), synchronously writing `audit_log(action='connector.live_readiness_override')` and `operational_signals(category='readiness')` (see [Company Readiness](../capabilities/company-readiness.md) and [D-14](../engineering/decisions/D-14-readiness-effectiveness-rsi.md)).

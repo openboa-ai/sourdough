@@ -36,6 +36,11 @@ Implemented on **FastAPI** with typed Pydantic v2 request/response schemas (`src
 | `GET` | `/v1/admin/status` | Instance status, pause state, agent/work/connector counts |
 | `GET` | `/v1/admin/overview` | Board oversight projection (alerts, escalations, active work) |
 | `GET` | `/v1/admin/digest` | Executive summary digest |
+| `GET` | `/v1/admin/readiness` | Evaluate 8-pillar `L1`–`L5` Company Readiness report (`?include_custom`, `?persist_report`) |
+| `POST` | `/v1/admin/readiness/assign-fix` | Create an idempotent remediation `WorkItem` for a failing readiness `check_id` |
+| `GET` | `/v1/admin/signals` | List `operational_signals` filtered by `status`, `category`, `severity`, and `limit` |
+| `POST` | `/v1/admin/signals/{signal_id}/ack` | Acknowledge an open operational signal (audited) |
+| `POST` | `/v1/admin/signals/{signal_id}/resolve` | Resolve an operational signal with optional note (audited) |
 | `POST` | `/v1/admin/board/ack` | Persist Board acknowledgement state (`board_state`) |
 | `GET` | `/v1/admin/config` | Read redacted `RuntimeConfig`, `base_hash`, and JSON schema |
 | `PATCH` | `/v1/admin/config` | CAS (`base_hash`) RFC 7396 Merge Patch + `replace_paths` |
@@ -51,8 +56,8 @@ Implemented on **FastAPI** with typed Pydantic v2 request/response schemas (`src
 |---|---|---|
 | `GET` | `/v1/admin/connectors/catalog` | List installed Tier-A drivers and Tier-B declarative presets |
 | `GET` | `/v1/admin/connectors` | List registered company connectors |
-| `POST` | `/v1/admin/connectors` | Register a new connector instance |
-| `PATCH` | `/v1/admin/connectors/{name}` | Update connector configuration, policy, status, or environment |
+| `POST` | `/v1/admin/connectors` | Register a new connector instance (`environment="live"` enforces Readiness `L5` gate unless Board supplies `override_readiness_gate=true` + `override_reason`) |
+| `PATCH` | `/v1/admin/connectors/{name}` | Update connector configuration, policy, status, or environment (promoting to `"live"` enforces Readiness `L5` gate unless Board overrides) |
 | `DELETE` | `/v1/admin/connectors/{name}` | Remove a connector instance |
 | `POST` | `/v1/admin/connectors/{name}/sync` | Preview or approve (`expected_pins`) connector tool schemas |
 | `POST` | `/v1/admin/connectors/{name}/test` | Execute connector health check |

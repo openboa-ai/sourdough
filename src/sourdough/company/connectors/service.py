@@ -69,6 +69,7 @@ from sourdough.company.connectors.sync import (
     call_policy_from_record,
     persist_patched_connector,
     persist_registered_connector,
+    pin_verify_ttl_seconds,
     record_schema_drift_event,
     run_connector_sync,
 )
@@ -134,6 +135,7 @@ class ConnectorService:
         self._audit = h.audit
         self._pause_guard = h.pause_guard
         self._policies = h.policies
+        self._live_readiness_gate = h.live_readiness_gate
         self._clock: Clock = h.clock or SystemClock()
         self._ids: IdGenerator = h.ids or UuidIdGenerator()
         self._resolver = h.dns_resolver
@@ -298,13 +300,6 @@ class ConnectorService:
         inner: PinnedSsrfHttpClient = wrapped.inner
         return inner
 
-    def _pin_verify_ttl_seconds(self, adapter: ConnectorAdapter, cfg: BaseModel) -> int:
-        if isinstance(adapter, CompositeConnectorAdapter):
-            ttl = adapter.pin_verify_ttl_for_config(cfg)
-            return 0 if ttl is None else ttl
-        val = getattr(cfg, "pin_verify_ttl_seconds", None)
-        return int(val) if isinstance(val, int) and not isinstance(val, bool) else 0
-
     def _build_session_context(
         self,
         rec: ConnectorRecord,
@@ -314,7 +309,7 @@ class ConnectorService:
         accepts_idempotency_key: bool,
     ) -> OutboundSessionContext:
         st = self._sessions.get(rec.name)
-        ttl_s = self._pin_verify_ttl_seconds(adapter, cfg)
+        ttl_s = pin_verify_ttl_seconds(adapter, cfg)
         verified_at = st.pin_verified_by_action.get(action_name) if st is not None else None
         pin_fresh = (
             ttl_s > 0
@@ -406,7 +401,12 @@ class ConnectorService:
     def register_connector(self, req: RegisterConnectorInput) -> ConnectorRecord:
         adapter = self._adapter_for(req.adapter_type, req.config)
         rec = persist_registered_connector(
-            self._state, req, adapter=adapter, ids=self._ids, now_ns=self._clock.now_ns()
+            self._state,
+            req,
+            adapter=adapter,
+            ids=self._ids,
+            now_ns=self._clock.now_ns(),
+            live_readiness_gate=self._live_readiness_gate,
         )
         self._refresh_caches(req.name)
         return rec
@@ -421,6 +421,7 @@ class ConnectorService:
             adapter_lookup=self._adapter_for,
             now_ns=self._clock.now_ns(),
             audit_actor=(self._audit, actor_id),
+            live_readiness_gate=self._live_readiness_gate,
         )
         self._refresh_caches(name)
         return updated

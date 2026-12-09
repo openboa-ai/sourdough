@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -12,8 +13,18 @@ from sourdough.company.ledger.service import compute_api_cost_minor
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.proxy import UsageRecordInput
 from sourdough.foundation.contracts.state import StateStore, UnitOfWork
-from sourdough.foundation.contracts.state_models import WorkItemRecord
-from sourdough.foundation.contracts.types import normalize_agent_id, normalize_usd_micro
+from sourdough.foundation.contracts.state_models import OperationalSignalRecord, WorkItemRecord
+from sourdough.foundation.contracts.types import (
+    Clock,
+    IdGenerator,
+    SystemClock,
+    UuidIdGenerator,
+    normalize_agent_id,
+    normalize_usd_micro,
+)
+from sourdough.foundation.telemetry import get_logger
+
+_log = get_logger("sourdough.mission_budgets")
 
 SOFT_WRAP_UP_RATIO = 0.80
 _MAX_ANCESTOR_DEPTH = 16
@@ -254,6 +265,55 @@ def format_budget_pressure_md(notices: Sequence[Mapping[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def persist_budget_pressure_signal(
+    state: StateStore,
+    notice: Mapping[str, Any],
+    *,
+    clock: Clock | None = None,
+    ids: IdGenerator | None = None,
+) -> OperationalSignalRecord | None:
+    """Upsert a deduplicated operational_signals(category='budget') warning for >= 80% pressure."""
+    now_ns = (clock or SystemClock()).now_ns()
+    id_gen = ids or UuidIdGenerator()
+    scope = str(notice.get("scope") or "budget").strip()
+    work_id = str(notice.get("work_id") or "").strip()
+    agent_id = str(notice.get("agent_id") or "").strip()
+    dimension = str(notice.get("dimension") or notice.get("peak_dimension") or "budget").strip()
+    ref_part = (
+        f"work:{work_id}" if work_id else (f"agent:{agent_id}" if agent_id else f"budget:{scope}")
+    )
+    dedupe_key = f"budget:pressure:{scope}:{ref_part}:{dimension}"
+    summary = str(notice.get("message") or "").strip() or (
+        f"Budget pressure detected on {ref_part} ({dimension})."
+    )
+    details = {
+        k: v
+        for k, v in notice.items()
+        if k != "all_notices" and (v is None or isinstance(v, (str, int, float, bool)))
+    }
+    try:
+        with state.begin_write() as uow:
+            rec, _ = uow.signals.upsert_active(
+                OperationalSignalRecord(
+                    signal_id=id_gen.new_id("sig"),
+                    category="budget",
+                    severity="warning",
+                    dedupe_key=dedupe_key,
+                    resource_ref=ref_part,
+                    status="open",
+                    summary=summary,
+                    details_json=json.dumps(details, sort_keys=True, ensure_ascii=False),
+                    detected_at_ns=now_ns,
+                    updated_at_ns=now_ns,
+                )
+            )
+            uow.commit()
+            return rec
+    except Exception as exc:
+        _log.warning("budget_pressure_signal_persist_failed", dedupe_key=dedupe_key, error=str(exc))
+        return None
+
+
 def build_shift_budget_notice(
     state: StateStore,
     budget_guard: CompanyBudgetGuard | None,
@@ -261,6 +321,7 @@ def build_shift_budget_notice(
     actor_id: str,
     shift_id: str | None,
     soft_ratio: float = SOFT_WRAP_UP_RATIO,
+    emit_signal: bool = False,
 ) -> dict[str, Any] | None:
     """Build lightweight meta.budget_notice for ActionGateway when mission or daily >= 80%."""
     notices: list[dict[str, Any]] = []
@@ -287,6 +348,9 @@ def build_shift_budget_notice(
             notices.append(daily)
     if not notices:
         return None
+    if emit_signal:
+        for notice in notices:
+            persist_budget_pressure_signal(state, notice)
     if len(notices) == 1:
         return notices[0]
     peak = max(notices, key=lambda n: float(n.get("utilization") or 0.0))
@@ -305,4 +369,5 @@ __all__ = [
     "evaluate_effective_mission_budget_in_uow",
     "evaluate_work_budget_in_uow",
     "format_budget_pressure_md",
+    "persist_budget_pressure_signal",
 ]

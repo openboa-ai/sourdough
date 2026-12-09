@@ -12,10 +12,12 @@ from sourdough.foundation.contracts.admin import (
     ApprovalListDto,
     AppViewListDto,
     AppViewRenderDto,
+    AssignReadinessFixDto,
     BoardAckDto,
     BoardDigestDto,
     BoardOverviewDto,
     BriefingListDto,
+    CompanyReadinessDto,
     ConfigPatchResponseDto,
     ConfigResponseDto,
     ConnectorCatalogDto,
@@ -31,6 +33,8 @@ from sourdough.foundation.contracts.admin import (
     InboxListDto,
     OAuthCallbackDto,
     OAuthStartDto,
+    OperationalSignalDto,
+    OperationalSignalListDto,
     OutboxResolveDto,
     PauseEngageDto,
     PauseResumeDto,
@@ -525,3 +529,36 @@ class AdminProductionHandler(Protocol):
         dry_run: bool = False,
         actor_id: str = "board:owner",
     ) -> WorkValidationDto: ...
+
+    async def get_readiness(
+        self,
+        *,
+        include_custom: bool = True,
+        persist_report: bool = False,
+        actor_id: str = "board:owner",
+    ) -> CompanyReadinessDto: ...
+
+    async def assign_readiness_fix(
+        self,
+        *,
+        check_id: str,
+        assignee_id: str | None = None,
+        actor_id: str = "board:owner",
+    ) -> AssignReadinessFixDto: ...
+
+    async def list_signals(
+        self,
+        *,
+        status: str | None = None,
+        category: str | None = None,
+        severity: str | None = None,
+        limit: int = 100,
+    ) -> OperationalSignalListDto: ...
+
+    async def ack_signal(
+        self, signal_id: str, *, actor_id: str = "board:owner"
+    ) -> OperationalSignalDto: ...
+
+    async def resolve_signal(
+        self, signal_id: str, *, note: str = "", actor_id: str = "board:owner"
+    ) -> OperationalSignalDto: ...

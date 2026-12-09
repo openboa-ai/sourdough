@@ -1,4 +1,4 @@
-"""3 workflow-consolidated company.* Core actions (status, publish, scorecard)."""
+"""4 workflow-consolidated company.* Core actions (status, publish, scorecard, readiness)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from pydantic import Field, StrictBool, StrictInt
 
 from sourdough.company.governance import OperationalPauseService, resolve_executive_id
 from sourdough.company.handlers.common import ActionArgsModel, ActionSpec, NonEmptyStr, typed_action
+from sourdough.company.intelligence import ReadinessService, ReadinessServiceHooks
 from sourdough.company.scorecard import MAX_SCORECARD_WINDOW_DAYS, compute_scorecard
 from sourdough.company.work import PublishCoordinator, PublishFlowInput
 from sourdough.foundation.config import RuntimeConfig
@@ -52,6 +53,19 @@ class CompanyScorecardArgs(ActionArgsModel):
     )
 
 
+class CompanyReadinessArgs(ActionArgsModel):
+    """Strict input model for company.readiness."""
+
+    include_custom: StrictBool = Field(
+        default=True,
+        description="Evaluate Board custom criteria in .sourdough/readiness_criteria.json.",
+    )
+    persist_report: StrictBool = Field(
+        default=False,
+        description="Persist evaluated readiness report as a durable report artifact.",
+    )
+
+
 def _scorecard_context(req: ActionCallRequest) -> Mapping[str, Any]:
     caller = normalize_agent_id(req.actor_id) if req.actor_id.startswith("agent:") else ""
     raw = req.args.get("agent_id")
@@ -68,10 +82,20 @@ def build_company_actions(
     repo: RepoStore,
     pause: OperationalPauseService,
     publish_coordinator: PublishCoordinator,
+    readiness: ReadinessService | None = None,
     clock: Clock | None = None,
 ) -> list[ActionSpec]:
-    """Build company.status, atomic SoD-enforced company.publish & company.scorecard (3 actions)."""
+    """Build company.status, company.publish, company.scorecard & company.readiness (4 actions)."""
     coordinator = publish_coordinator
+    readiness_svc = readiness or ReadinessService(
+        state=state,
+        config_provider=config_provider,
+        repo=repo,
+        hooks=ReadinessServiceHooks(
+            active_pauses_fn=lambda: tuple(sorted(pause.list_active().keys())),
+            clock=clock,
+        ),
+    )
 
     async def _status(req: ActionCallRequest, args: CompanyStatusArgs) -> Mapping[str, Any]:
         del req, args
@@ -141,7 +165,23 @@ def build_company_actions(
             if not req.actor_id.startswith("agent:"):
                 raise ValidationFailedError("Alias 'self' requires an agent actor.")
             target = normalize_agent_id(req.actor_id)
-        return compute_scorecard(state, agent_id=target, window_days=args.window_days, clock=clock)
+        cfg = config_provider()
+        return compute_scorecard(
+            state,
+            agent_id=target,
+            window_days=args.window_days,
+            clock=clock,
+            repo=repo,
+            default_branch=cfg.repo.default_branch,
+        )
+
+    async def _readiness(req: ActionCallRequest, args: CompanyReadinessArgs) -> Mapping[str, Any]:
+        report = readiness_svc.evaluate(
+            include_custom=bool(args.include_custom),
+            persist_report=bool(args.persist_report),
+            actor_id=req.actor_id,
+        )
+        return report.to_dict()
 
     return [
         typed_action(
@@ -176,11 +216,24 @@ def build_company_actions(
                 name="company.scorecard",
                 namespace="company",
                 summary=(
-                    "Quantitative per-agent and company scorecard (reliability, token efficiency, "
-                    "review & outcome quality, denials & thrashing)."
+                    "Quantitative per-agent and company scorecard + Effectiveness v2 views "
+                    "(throughput, strategic output, double-count-free attribution, router/cache)."
                 ),
                 input_schema={},
             ),
             context_fn=_scorecard_context,
+        ),
+        typed_action(
+            CompanyReadinessArgs,
+            _readiness,
+            descriptor=ActionDescriptor(
+                name="company.readiness",
+                namespace="company",
+                summary=(
+                    "Evaluate 8-pillar L1-L5 Company Readiness maturity, L5 live-connector gate "
+                    "posture, and optional Board custom criteria."
+                ),
+                input_schema={},
+            ),
         ),
     ]

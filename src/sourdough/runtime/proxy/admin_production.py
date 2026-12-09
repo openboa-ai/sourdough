@@ -30,6 +30,14 @@ from sourdough.runtime.proxy.admin_schemas_governance import (
     WorkValidateRequest,
     WorkValidationResponse,
 )
+from sourdough.runtime.proxy.admin_schemas_intelligence import (
+    AssignReadinessFixRequest,
+    AssignReadinessFixResponse,
+    CompanyReadinessResponse,
+    OperationalSignalListResponse,
+    OperationalSignalResponse,
+    SignalResolveRequest,
+)
 from sourdough.runtime.proxy.admin_schemas_ops import (
     BriefingListResponse,
     InboxActionResponse,
@@ -268,10 +276,102 @@ def _register_governance_routes(router: APIRouter, deps: AdminIngressDeps) -> No
         return dto_to_dict(await prod.validate_work(work_id, dry_run=dry_run, actor_id=actor))
 
 
+def _register_intelligence_routes(router: APIRouter, deps: AdminIngressDeps) -> None:
+    @router.get(
+        "/v1/admin/readiness",
+        operation_id="get_company_readiness",
+        tags=["company"],
+        response_model=CompanyReadinessResponse,
+    )
+    async def get_company_readiness(
+        request: Request,
+        include_custom: Annotated[BoolFlagQuery, Query()] = True,
+        persist_report: Annotated[BoolFlagQuery, Query()] = False,
+    ) -> dict[str, Any]:
+        prod = _require_prod(deps, "Company readiness")
+        actor = extract_admin_actor(request, deps)
+        return dto_to_dict(
+            await prod.get_readiness(
+                include_custom=include_custom,
+                persist_report=persist_report,
+                actor_id=actor,
+            )
+        )
+
+    @router.post(
+        "/v1/admin/readiness/assign-fix",
+        operation_id="assign_readiness_fix",
+        tags=["company"],
+        response_model=AssignReadinessFixResponse,
+    )
+    async def assign_readiness_fix(
+        request: Request, body: AssignReadinessFixRequest
+    ) -> dict[str, Any]:
+        prod = _require_prod(deps, "Assign readiness fix")
+        actor = extract_admin_actor(request, deps)
+        return dto_to_dict(
+            await prod.assign_readiness_fix(
+                check_id=body.check_id,
+                assignee_id=body.assignee_id,
+                actor_id=actor,
+            )
+        )
+
+    @router.get(
+        "/v1/admin/signals",
+        operation_id="list_operational_signals",
+        tags=["company"],
+        response_model=OperationalSignalListResponse,
+    )
+    async def list_operational_signals(
+        status: str | None = Query(default=None),
+        category: str | None = Query(default=None),
+        severity: str | None = Query(default=None),
+        limit: Annotated[Limit100Query, Query()] = 100,
+    ) -> dict[str, Any]:
+        prod = _require_prod(deps, "Operational signals")
+        return dto_to_dict(
+            await prod.list_signals(
+                status=status or None,
+                category=category or None,
+                severity=severity or None,
+                limit=limit,
+            )
+        )
+
+    @router.post(
+        "/v1/admin/signals/{signal_id}/ack",
+        operation_id="ack_operational_signal",
+        tags=["company"],
+        response_model=OperationalSignalResponse,
+    )
+    async def ack_operational_signal(signal_id: str, request: Request) -> dict[str, Any]:
+        prod = _require_prod(deps, "Ack operational signal")
+        actor = extract_admin_actor(request, deps)
+        return dto_to_dict(await prod.ack_signal(signal_id, actor_id=actor))
+
+    @router.post(
+        "/v1/admin/signals/{signal_id}/resolve",
+        operation_id="resolve_operational_signal",
+        tags=["company"],
+        response_model=OperationalSignalResponse,
+    )
+    async def resolve_operational_signal(
+        signal_id: str,
+        request: Request,
+        body: SignalResolveRequest | None = None,
+    ) -> dict[str, Any]:
+        prod = _require_prod(deps, "Resolve operational signal")
+        actor = extract_admin_actor(request, deps)
+        note = body.note if body is not None else ""
+        return dto_to_dict(await prod.resolve_signal(signal_id, note=note, actor_id=actor))
+
+
 def build_production_admin_router(deps: AdminIngressDeps) -> APIRouter:
-    """Build FastAPI router for :8080 oversight, work approval, inbox/outbox & App Views."""
+    """Build FastAPI router for :8080 oversight, work approval, inbox/outbox & intelligence."""
     router = APIRouter()
     _register_oversight_routes(router, deps)
     _register_recovery_and_view_routes(router, deps)
     _register_governance_routes(router, deps)
+    _register_intelligence_routes(router, deps)
     return router

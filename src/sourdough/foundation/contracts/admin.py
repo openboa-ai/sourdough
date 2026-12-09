@@ -510,3 +510,114 @@ class WorkValidationDto:
     entry_id: int | None = None
     dry_run: bool = False
     results: tuple[WorkValidationAssertionDto, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ReadinessCheckDto:
+    """One deterministic, semantic, or custom Company Readiness check."""
+
+    check_id: str
+    pillar_id: str
+    level: str
+    scope: str
+    mode: str
+    status: str
+    severity: str
+    title: str
+    detail: str
+    target_path: str = ""
+    remediation_prompt: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ReadinessPillarDto:
+    """Aggregated score for one of the 8 domain-neutral readiness pillars."""
+
+    pillar_id: str
+    title: str
+    passed: int
+    failed: int
+    skipped: int
+    score: float
+
+
+@dataclass(frozen=True, slots=True)
+class ReadinessLevelSummaryDto:
+    """Per-level maturity score and strict L1-L5 unlock status."""
+
+    level: str
+    label: str
+    passed: int
+    failed: int
+    skipped: int
+    danger_failures: int
+    score: float
+    unlocked: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ReadinessCustomSummaryDto:
+    """Separate Board custom-criteria summary (never alters L1-L5)."""
+
+    total: int
+    passed: int
+    failed: int
+    skipped: int
+    score: float
+
+
+@dataclass(frozen=True, slots=True)
+class CompanyReadinessDto:
+    """Evaluated Company Readiness report returned by GET /v1/admin/readiness."""
+
+    level: str
+    level_label: str
+    overall_score: float
+    live_gate_ready: bool
+    evaluated_at_ns: int
+    pillars: tuple[ReadinessPillarDto, ...]
+    levels: tuple[ReadinessLevelSummaryDto, ...]
+    checks: tuple[ReadinessCheckDto, ...]
+    custom_criteria: tuple[ReadinessCheckDto, ...]
+    custom_summary: ReadinessCustomSummaryDto
+    coverage: Mapping[str, Any]
+    report_artifact_id: str | None = None
+    prior_report_artifact_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AssignReadinessFixDto:
+    """Remediation WorkItem summary returned by POST /v1/admin/readiness/assign-fix."""
+
+    check_id: str
+    work_id: str
+    title: str
+    status: str
+    assignee_id: str | None = None
+    deduplicated: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class OperationalSignalDto:
+    """Serialized operational_signals item returned by :8080 signals endpoints."""
+
+    signal_id: str
+    category: str
+    severity: str
+    dedupe_key: str
+    resource_ref: str
+    status: str
+    summary: str
+    details: Mapping[str, Any]
+    detected_at_ns: int
+    updated_at_ns: int
+    acked_by: str | None = None
+    resolved_at_ns: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class OperationalSignalListDto:
+    """Filtered operational_signals list with explicit epistemic coverage."""
+
+    items: tuple[OperationalSignalDto, ...]
+    coverage: Mapping[str, Any]

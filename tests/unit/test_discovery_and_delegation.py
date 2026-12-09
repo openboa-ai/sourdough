@@ -126,6 +126,9 @@ def _register_test_http_connectors(rt: Any) -> None:
             name="live_svc",
             adapter_type="http_webhook",
             environment="live",
+            override_readiness_gate=True,
+            override_reason="Test fixture verifying live connector discovery boundaries",
+            actor_id="board:owner",
             config={
                 "base_url": "https://live.example.test",
                 "views": {

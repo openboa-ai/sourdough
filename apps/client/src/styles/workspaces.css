@@ -826,11 +826,11 @@
   }
   .sd-readiness-hero {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(220px, 340px);
+    grid-template-columns: minmax(220px, 1fr) minmax(360px, 480px);
     gap: 16px;
     align-items: center;
   }
-  @media (max-width: 720px) {
+  @media (max-width: 860px) {
     .sd-readiness-hero {
       grid-template-columns: minmax(0, 1fr);
     }
@@ -843,15 +843,72 @@
     min-inline-size: 0;
   }
   .sd-readiness-ladder {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 6px;
     font-size: 11px;
     color: var(--yg-muted);
   }
+  @media (max-width: 540px) {
+    .sd-readiness-ladder {
+      grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
+    }
+  }
+  .sd-readiness-step {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 6px 8px;
+    border-radius: var(--yg-radius-small);
+    background: var(--yg-z-recessed);
+    min-inline-size: 0;
+  }
+  .sd-readiness-step[data-unlocked="true"] {
+    color: var(--yg-text);
+  }
   .sd-readiness-step[data-current="true"] {
+    background: var(--yg-z-thumb);
     color: var(--yg-text);
     font-weight: 600;
+  }
+  .sd-readiness-step-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+  }
+  .sd-readiness-step-meta {
+    font-size: 11px;
+    line-height: 15px;
+    color: var(--yg-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .sd-intent-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 8px;
+  }
+  .sd-intent-card {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 10px 12px;
+    border-radius: var(--yg-radius-small);
+    background: var(--yg-z-recessed);
+    min-inline-size: 0;
+  }
+  .sd-approval-preview {
+    margin: 0;
+    font-family: var(--boa-font-mono);
+    font-size: 11px;
+    line-height: 16px;
+    color: var(--yg-text);
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    max-block-size: 220px;
+    overflow: auto;
   }
   .sd-readiness-grid {
     display: grid;

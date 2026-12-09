@@ -44,7 +44,9 @@ from sourdough.company import (
     PolicyService,
     PolicyServiceHooks,
     PublishCoordinator,
+    ReadinessService,
     SessionLifecycleTracker,
+    SignalService,
     TimerScheduler,
     WatchdogConfig,
     WorkBoardHooks,
@@ -61,10 +63,12 @@ from sourdough.company.connectors.plugin_loader import (
 )
 from sourdough.composition import (
     AdminStackInput,
+    IntelligenceBuildInput,
     LlmProxyBuildInput,
     RuntimeGuardsInput,
     build_active_alerts_provider,
     build_admin_stack,
+    build_intelligence_services,
     build_llm_proxy,
     build_runtime_guards,
     generate_run_token,
@@ -126,6 +130,8 @@ class ControlPlaneRuntime:
     run_token: str = ""
     approvals: ApprovalService | None = None
     work_validation: WorkValidationService | None = None
+    readiness: ReadinessService | None = None
+    signals: SignalService | None = None
 
 
 def _build_governance_and_catalog(
@@ -322,6 +328,19 @@ def build_control_plane(
         transport=events,
         branch_verifier=branch_verifier,
     )
+    artifacts = ArtifactService(state=state, data_dir=data_dir)
+    readiness, signals = build_intelligence_services(
+        IntelligenceBuildInput(
+            state=state,
+            config_provider=_cfg_provider,
+            repo=repo,
+            work_board=work_board,
+            artifacts=artifacts,
+            audit=audit,
+            pause=pause,
+            sandbox=sandbox,
+        )
+    )
     connectors, plugin_health = _build_connectors_service(
         data_dir,
         state,
@@ -334,9 +353,9 @@ def build_control_plane(
             repo=repo,
             config_provider=_cfg_provider,
             budget_status_provider=budget_guard.snapshot,
+            live_readiness_gate=readiness.enforce_live_connector_gate,
         ),
     )
-    artifacts = ArtifactService(state=state, data_dir=data_dir)
     delivery_budget = CompanyDeliveryBudget(artifacts=artifacts)
     approvals, work_validation, catalog = _build_governance_and_catalog(
         deps=CoreCatalogDeps(
@@ -352,6 +371,7 @@ def build_control_plane(
             publish_coordinator=publish_coordinator,
             transport=events,
             artifacts=artifacts,
+            readiness=readiness,
         ),
         config_mgr=config_mgr,
         audit=audit,
@@ -370,7 +390,7 @@ def build_control_plane(
             on_shift_action=make_shift_action_observer(event_hub),
             approvals=approvals,
             budget_notice_provider=lambda aid, sid: build_shift_budget_notice(
-                state, budget_guard, actor_id=aid, shift_id=sid
+                state, budget_guard, actor_id=aid, shift_id=sid, emit_signal=True
             ),
         ),
     )
@@ -413,6 +433,7 @@ def build_control_plane(
             consolidation=consolidation_planner,
             inbox=inbox_coordinator,
             on_shift_settled=_on_shift_settled,
+            on_shift_settled_async=signals.record_shift_signals_and_cluster,
             reconcile_sandboxes=sandbox.reconcile_instance if sandbox_ok else None,
             reconcile_orphans=(
                 (
@@ -481,6 +502,8 @@ def build_control_plane(
             budget_status_provider=budget_guard.snapshot,
             approvals=approvals,
             validation=work_validation,
+            readiness=readiness,
+            signals=signals,
         )
     )
     sandbox_app = create_sandbox_proxy_app(
@@ -544,6 +567,8 @@ def build_control_plane(
         run_token=run_token,
         approvals=approvals,
         work_validation=work_validation,
+        readiness=readiness,
+        signals=signals,
     )
 
 

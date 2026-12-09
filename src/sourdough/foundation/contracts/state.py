@@ -1,4 +1,4 @@
-"""Port 3: Bounded-context StateStore & UnitOfWork Protocols (21 Core OS tables)."""
+"""Port 3: Bounded-context StateStore & UnitOfWork Protocols (22 Core OS tables)."""
 
 from __future__ import annotations
 
@@ -27,12 +27,16 @@ from sourdough.foundation.contracts.state_models import (
     LedgerEntryRecord,
     LedgerTransactionRecord,
     LedgerTxStatus,
+    OperationalSignalRecord,
     OutboxState,
     PolicyBindingRecord,
     PolicyRecord,
     PolicyStatementRecord,
     ShiftRecord,
     ShiftStatus,
+    SignalCategory,
+    SignalSeverity,
+    SignalStatus,
     TimerRecord,
     TimerStatus,
     UsageRecord,
@@ -195,6 +199,8 @@ class SchedulerStore(Protocol):
         agent_id: str | None = None,
         status: ShiftStatus | None = None,
         work_id: str | None = None,
+        since_ns: int | None = None,
+        until_ns: int | None = None,
         limit: int = 30,
         offset: int = 0,
     ) -> Sequence[ShiftRecord]: ...
@@ -361,7 +367,17 @@ class AuditStore(Protocol):
         outcome: AuditOutcome | None = None,
         trace_id: str | None = None,
         shift_id: str | None = None,
+        since_ns: int | None = None,
+        until_ns: int | None = None,
         limit: int = 50,
+    ) -> Sequence[AuditLogRecord]: ...
+    def list_by_action(
+        self,
+        action: str,
+        *,
+        since_ns: int | None = None,
+        until_ns: int | None = None,
+        limit: int = 200,
     ) -> Sequence[AuditLogRecord]: ...
 
 
@@ -391,7 +407,13 @@ class LedgerStore(Protocol):
     def compute_balances(self) -> Sequence[DerivedAccountBalance]: ...
     def record_usage(self, usage: UsageRecord) -> bool: ...
     def list_usage(
-        self, *, agent_id: str | None = None, shift_id: str | None = None, limit: int = 50
+        self,
+        *,
+        agent_id: str | None = None,
+        shift_id: str | None = None,
+        since_ns: int | None = None,
+        until_ns: int | None = None,
+        limit: int = 50,
     ) -> Sequence[UsageRecord]: ...
     def summarize_usage_since(self, since_ns: int) -> Mapping[str, tuple[int, int]]: ...
 
@@ -497,6 +519,30 @@ class ApprovalStore(Protocol):
     def expire_pending(self, *, now_ns: int, limit: int = 200) -> int: ...
 
 
+class SignalStore(Protocol):
+    """Durable operational_signals store with active dedupe upsert, ack, and resolve."""
+
+    def upsert_active(
+        self, record: OperationalSignalRecord
+    ) -> tuple[OperationalSignalRecord, bool]: ...
+    def get(self, signal_id: str) -> OperationalSignalRecord | None: ...
+    def get_active_by_dedupe_key(self, dedupe_key: str) -> OperationalSignalRecord | None: ...
+    def list(
+        self,
+        *,
+        status: SignalStatus | None = None,
+        category: SignalCategory | None = None,
+        severity: SignalSeverity | None = None,
+        resource_ref: str | None = None,
+        since_ns: int | None = None,
+        limit: int = 100,
+    ) -> Sequence[OperationalSignalRecord]: ...
+    def ack(self, signal_id: str, *, acked_by: str, now_ns: int) -> OperationalSignalRecord: ...
+    def resolve(
+        self, signal_id: str, *, resolved_by: str, now_ns: int, note: str = ""
+    ) -> OperationalSignalRecord: ...
+
+
 class UnitOfWork(Protocol):
     """Transactional unit of work composing all bounded-context Stores."""
 
@@ -520,6 +566,8 @@ class UnitOfWork(Protocol):
     def artifacts(self) -> ArtifactStore: ...
     @property
     def approvals(self) -> ApprovalStore: ...
+    @property
+    def signals(self) -> SignalStore: ...
 
     def __enter__(self) -> UnitOfWork: ...
     def __exit__(
@@ -567,6 +615,7 @@ __all__ = [
     "LedgerEntryRecord",
     "LedgerStore",
     "LedgerTransactionRecord",
+    "OperationalSignalRecord",
     "OutboxStateOptions",
     "PolicyBindingRecord",
     "PolicyRecord",
@@ -574,6 +623,10 @@ __all__ = [
     "PolicyStore",
     "SchedulerStore",
     "ShiftRecord",
+    "SignalCategory",
+    "SignalSeverity",
+    "SignalStatus",
+    "SignalStore",
     "StateStore",
     "TimerRecord",
     "UnitOfWork",

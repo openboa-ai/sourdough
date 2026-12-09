@@ -6,7 +6,12 @@ import openapiRaw from "../api/openapi.json?raw";
 import schemaRaw from "../api/schema.d.ts?raw";
 import { AdminApiError, isAbortError, SourdoughAdminClient } from "../api/client";
 import { deriveVerificationBadge } from "../pages/work/WorkDetailPage";
-import { scorecardQueryKey } from "../state/queryKeys";
+import {
+  approvalsQueryKey,
+  readinessQueryKey,
+  scorecardQueryKey,
+  signalsQueryKey,
+} from "../state/queryKeys";
 
 function makeJsonResponse(
   body: unknown,
@@ -313,6 +318,270 @@ describe("OpenAPI generated schema & openapi-fetch typed client", () => {
     expect(deriveVerificationBadge({ author_id: "agent:dev", meta: { passed: false } })).toEqual({
       tone: "danger",
       label: "Reported failed",
+    });
+
+    // Readiness, signals, and approvals query keys isolate parameters cleanly.
+    expect(readinessQueryKey()).toEqual(["sourdough", "readiness", "live"]);
+    expect(readinessQueryKey(true)).toEqual(["sourdough", "readiness", "persist"]);
+    expect(signalsQueryKey()).toEqual(["sourdough", "signals", "all", "all", "all"]);
+    expect(signalsQueryKey({ status: "open", category: "friction", severity: "warning" })).toEqual([
+      "sourdough",
+      "signals",
+      "open",
+      "friction",
+      "warning",
+    ]);
+    expect(approvalsQueryKey()).toEqual(["sourdough", "approvals", "all"]);
+    expect(approvalsQueryKey("pending")).toEqual(["sourdough", "approvals", "pending"]);
+  });
+
+  it("calls typed readiness, signals, approvals, and connector readiness-override endpoints", async () => {
+    const client = new SourdoughAdminClient(
+      "http://127.0.0.1:8080",
+      "board-tok",
+      5000,
+      "board:owner",
+    );
+    const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const method = init?.method ?? "GET";
+        const body =
+          typeof init?.body === "string" && init.body.trim() ? JSON.parse(init.body) : undefined;
+        calls.push({ url, method, body });
+
+        const parsed = new URL(url);
+        if (parsed.pathname === "/v1/admin/readiness") {
+          return makeJsonResponse({
+            level: "L4",
+            level_label: "Optimized",
+            overall_score: 0.85,
+            live_gate_ready: false,
+            evaluated_at_ns: 1_700_000_000_000_000_000,
+            pillars: [],
+            levels: [],
+            checks: [],
+            custom_criteria: [],
+            custom_summary: { total: 0, passed: 0, failed: 0, skipped: 0, score: 1 },
+            coverage: { status: "complete", reasons: [], omitted_counts: {} },
+          });
+        }
+        if (parsed.pathname === "/v1/admin/readiness/assign-fix") {
+          return makeJsonResponse({
+            check_id: "l5_checks",
+            work_id: "wrk_fix_1",
+            title: "Fix L5 checks manifest",
+            status: "open",
+            assignee_id: "eng",
+            deduplicated: false,
+          });
+        }
+        if (parsed.pathname === "/v1/admin/signals") {
+          return makeJsonResponse({
+            items: [
+              {
+                signal_id: "sig_1",
+                category: "friction",
+                severity: "warning",
+                dedupe_key: "friction:tool_retry",
+                resource_ref: "agent:eng",
+                status: "open",
+                summary: "Repeated tool timeout in build loop",
+                details: {},
+                detected_at_ns: 1_700_000_000_000_000_000,
+                updated_at_ns: 1_700_000_000_000_000_000,
+                acked_by: null,
+                resolved_at_ns: null,
+              },
+            ],
+            coverage: { status: "complete" },
+          });
+        }
+        if (parsed.pathname === "/v1/admin/signals/sig_1/ack") {
+          return makeJsonResponse({
+            signal_id: "sig_1",
+            category: "friction",
+            severity: "warning",
+            dedupe_key: "friction:tool_retry",
+            resource_ref: "agent:eng",
+            status: "acked",
+            summary: "Repeated tool timeout in build loop",
+            details: {},
+            detected_at_ns: 1_700_000_000_000_000_000,
+            updated_at_ns: 1_700_000_001_000_000_000,
+            acked_by: "board:owner",
+            resolved_at_ns: null,
+          });
+        }
+        if (parsed.pathname === "/v1/admin/signals/sig_1/resolve") {
+          return makeJsonResponse({
+            signal_id: "sig_1",
+            category: "friction",
+            severity: "warning",
+            dedupe_key: "friction:tool_retry",
+            resource_ref: "agent:eng",
+            status: "resolved",
+            summary: "Repeated tool timeout in build loop",
+            details: {},
+            detected_at_ns: 1_700_000_000_000_000_000,
+            updated_at_ns: 1_700_000_002_000_000_000,
+            acked_by: "board:owner",
+            resolved_at_ns: 1_700_000_002_000_000_000,
+          });
+        }
+        if (parsed.pathname === "/v1/admin/approvals") {
+          return makeJsonResponse({
+            items: [
+              {
+                approval_id: "apr_1",
+                requester_id: "agent:ceo",
+                action: "connector.call",
+                resource: "connector:broker/live",
+                args_hash: "sha256:abc",
+                args_redacted: { symbol: "TEST" },
+                preview: { action: "submit_order" },
+                required_approver: "board",
+                status: "pending",
+                decision_note: "",
+                has_local_payload: true,
+                created_at_ns: 1_700_000_000_000_000_000,
+              },
+            ],
+          });
+        }
+        if (parsed.pathname === "/v1/admin/approvals/apr_1/decide") {
+          return makeJsonResponse({
+            approval: {
+              approval_id: "apr_1",
+              requester_id: "agent:ceo",
+              action: "connector.call",
+              resource: "connector:broker/live",
+              args_hash: "sha256:abc",
+              args_redacted: { symbol: "TEST" },
+              preview: { action: "submit_order" },
+              required_approver: "board",
+              status: "approved",
+              decided_by: "board:owner",
+              decision_note: "Approved after audit",
+              has_local_payload: true,
+              created_at_ns: 1_700_000_000_000_000_000,
+            },
+            execution_result: { ok: true },
+            execution_error: null,
+          });
+        }
+        if (parsed.pathname === "/v1/admin/connectors" && method === "POST") {
+          return makeJsonResponse({
+            connector_id: "conn_live_1",
+            name: "live_api",
+            adapter_type: "http_webhook",
+            environment: "live",
+            status: "active",
+            actions: [],
+          });
+        }
+        if (parsed.pathname === "/v1/admin/connectors/live_api" && method === "PATCH") {
+          return makeJsonResponse({
+            connector_id: "conn_live_1",
+            name: "live_api",
+            adapter_type: "http_webhook",
+            environment: "live",
+            auth_kind: "bearer",
+            inbound_mode: "none",
+            status: "active",
+          });
+        }
+        return makeJsonResponse({ detail: "not found" }, 404, "application/problem+json");
+      }),
+    );
+
+    const readiness = await client.getReadiness({ persistReport: true });
+    expect(readiness.level).toBe("L4");
+    expect(readiness.live_gate_ready).toBe(false);
+
+    const assigned = await client.assignReadinessFix("l5_checks", { assigneeId: "eng" });
+    expect(assigned.work_id).toBe("wrk_fix_1");
+    expect(assigned.deduplicated).toBe(false);
+
+    const sigs = await client.listSignals({
+      status: "open",
+      category: "friction",
+      severity: "warning",
+      limit: 25,
+    });
+    expect(sigs.items).toHaveLength(1);
+    expect(sigs.items?.[0]?.signal_id).toBe("sig_1");
+
+    const acked = await client.ackSignal("sig_1");
+    expect(acked.status).toBe("acked");
+    expect(acked.acked_by).toBe("board:owner");
+
+    const resolved = await client.resolveSignal("sig_1", "Fixed retry backoff");
+    expect(resolved.status).toBe("resolved");
+
+    const approvals = await client.listApprovals({
+      status: "pending",
+      requesterId: "agent:ceo",
+      workId: "wrk_9",
+      limit: 10,
+    });
+    expect(approvals.items).toHaveLength(1);
+    expect(approvals.items[0]?.approval_id).toBe("apr_1");
+
+    const decided = await client.decideApproval("apr_1", "approve", "Approved after audit");
+    expect(decided.approval.status).toBe("approved");
+    expect(decided.execution_result).toEqual({ ok: true });
+
+    await client.registerConnector({
+      name: "live_api",
+      adapter_type: "http_webhook",
+      environment: "live",
+      override_readiness_gate: true,
+      override_reason: "Board emergency rollout approval",
+    });
+    await client.patchConnector("live_api", {
+      environment: "live",
+      override_readiness_gate: true,
+      override_reason: "Board confirmed readiness override",
+    });
+
+    expect(calls[0]?.url).toBe("http://127.0.0.1:8080/v1/admin/readiness?persist_report=true");
+    expect(calls[1]).toMatchObject({
+      url: "http://127.0.0.1:8080/v1/admin/readiness/assign-fix",
+      method: "POST",
+      body: { check_id: "l5_checks", assignee_id: "eng" },
+    });
+    expect(calls[2]?.url).toBe(
+      "http://127.0.0.1:8080/v1/admin/signals?status=open&category=friction&severity=warning&limit=25",
+    );
+    expect(calls[3]).toMatchObject({
+      url: "http://127.0.0.1:8080/v1/admin/signals/sig_1/ack",
+      method: "POST",
+    });
+    expect(calls[4]).toMatchObject({
+      url: "http://127.0.0.1:8080/v1/admin/signals/sig_1/resolve",
+      method: "POST",
+      body: { note: "Fixed retry backoff" },
+    });
+    expect(calls[5]?.url).toBe(
+      "http://127.0.0.1:8080/v1/admin/approvals?status=pending&requester_id=agent%3Aceo&work_id=wrk_9&limit=10",
+    );
+    expect(calls[6]).toMatchObject({
+      url: "http://127.0.0.1:8080/v1/admin/approvals/apr_1/decide",
+      method: "POST",
+      body: { decision: "approve", note: "Approved after audit" },
+    });
+    expect(calls[7]?.body).toMatchObject({
+      override_readiness_gate: true,
+      override_reason: "Board emergency rollout approval",
+    });
+    expect(calls[8]?.body).toMatchObject({
+      override_readiness_gate: true,
+      override_reason: "Board confirmed readiness override",
     });
   });
 });

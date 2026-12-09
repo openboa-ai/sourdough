@@ -19,3 +19,4 @@ Each decision records: **Context & Forces**, **Chosen Boundary**, **Rejected Alt
 | **[D-11](D-11-two-loop-blackbox-evals.md)** | Two-Loop Verification & Zero-Import Black-Box Evals | [Testing & Evals](../testing-and-evals.md) |
 | **[D-12](D-12-optional-board-client-host.md)** | Headless-First Control Plane & Optional Attach-First Board Client / Desktop Host | [Board Client](../../platform/board-client.md) |
 | **[D-13](D-13-delivery-budget-and-retry.md)** | Non-Refusing `:8000` Delivery Budget, 4-Way `retry_class`, `O(1)` Prompt & Two-Phase Deadlines | [Tools & Gateway](../../platform/tools-and-gateway.md) |
+| **[D-14](D-14-readiness-effectiveness-rsi.md)** | Company Readiness (8 Pillars · L1–L5), Effectiveness v2 & Qualitative Signals RSI | [Company Readiness](../../capabilities/company-readiness.md) |

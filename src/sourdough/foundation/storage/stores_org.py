@@ -420,6 +420,8 @@ class SqlAuditStore:
         outcome: AuditOutcome | None = None,
         trace_id: str | None = None,
         shift_id: str | None = None,
+        since_ns: int | None = None,
+        until_ns: int | None = None,
         limit: int = 50,
     ) -> Sequence[AuditLogRecord]:
         stmt = sa.select(audit_log_table).order_by(audit_log_table.c.occurred_at_ns.desc())
@@ -431,7 +433,31 @@ class SqlAuditStore:
             stmt = stmt.where(audit_log_table.c.trace_id == trace_id)
         if shift_id is not None:
             stmt = stmt.where(audit_log_table.c.shift_id == shift_id)
+        if since_ns is not None:
+            stmt = stmt.where(audit_log_table.c.occurred_at_ns >= since_ns)
+        if until_ns is not None:
+            stmt = stmt.where(audit_log_table.c.occurred_at_ns <= until_ns)
         stmt = stmt.limit(max(1, min(limit, 5000)))
+        return [_row_to_audit(r) for r in self._conn.execute(stmt).mappings()]
+
+    def list_by_action(
+        self,
+        action: str,
+        *,
+        since_ns: int | None = None,
+        until_ns: int | None = None,
+        limit: int = 200,
+    ) -> Sequence[AuditLogRecord]:
+        stmt = (
+            sa.select(audit_log_table)
+            .where(audit_log_table.c.action == action)
+            .order_by(audit_log_table.c.occurred_at_ns.desc())
+        )
+        if since_ns is not None:
+            stmt = stmt.where(audit_log_table.c.occurred_at_ns >= since_ns)
+        if until_ns is not None:
+            stmt = stmt.where(audit_log_table.c.occurred_at_ns <= until_ns)
+        stmt = stmt.limit(max(1, min(limit, MAX_STORAGE_ROWS)))
         return [_row_to_audit(r) for r in self._conn.execute(stmt).mappings()]
 
 

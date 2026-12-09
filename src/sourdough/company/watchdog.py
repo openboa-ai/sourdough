@@ -16,7 +16,9 @@ from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import (
     AgentRecord,
     InboxItemRecord,
+    OperationalSignalRecord,
     ShiftRecord,
+    SignalSeverity,
     WorkEntryRecord,
     WorkItemRecord,
 )
@@ -33,6 +35,7 @@ from sourdough.foundation.work_branches import work_branch_aliases
 
 _log = get_logger("sourdough.watchdog")
 _MAX_EMITTED_KEYS = 2048
+_DANGER_ALERT_KINDS = frozenset({"dead_letter_inbox", "consecutive_shift_failures"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -348,6 +351,34 @@ class HealthWatchdog:
         while len(self._emitted_keys) > _MAX_EMITTED_KEYS:
             self._emitted_keys.popitem(last=False)
 
+    def _persist_alerts_as_signals(self, alerts: Sequence[HealthAlert], *, now_ns: int) -> None:
+        if not alerts:
+            return
+        try:
+            with self._state.begin_write() as uow:
+                for alert in alerts:
+                    severity: SignalSeverity = (
+                        "danger" if alert.kind in _DANGER_ALERT_KINDS else "warning"
+                    )
+                    details = {"kind": alert.kind, **dict(alert.details)}
+                    uow.signals.upsert_active(
+                        OperationalSignalRecord(
+                            signal_id=self._ids.new_id("sig"),
+                            category="alert",
+                            severity=severity,
+                            dedupe_key=alert.dedupe_key,
+                            resource_ref=alert.resource_ref,
+                            status="open",
+                            summary=alert.summary,
+                            details_json=json.dumps(details, sort_keys=True, ensure_ascii=False),
+                            detected_at_ns=now_ns,
+                            updated_at_ns=now_ns,
+                        )
+                    )
+                uow.commit()
+        except Exception as exc:
+            _log.warning("watchdog_signal_persist_failed", error=str(exc))
+
     async def check_if_due(self, *, force: bool = False) -> list[HealthAlert]:
         """Run bounded read-only health scan when interval has elapsed; emit new alerts."""
         now_ns = self._clock.now_ns()
@@ -392,6 +423,7 @@ class HealthWatchdog:
             ),
         ]
         self._last_alerts = tuple(alerts)
+        self._persist_alerts_as_signals(alerts, now_ns=now_ns)
 
         exec_id = resolve_executive_from_provider(self._cfg.config_provider)
         targets: tuple[str, ...] = (exec_id,) if exec_id in active_ids else ()

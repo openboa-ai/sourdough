@@ -6,7 +6,7 @@ import asyncio
 import json
 import pathlib
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Protocol
 
@@ -103,6 +103,7 @@ class DispatcherHooks:
     consolidation: ConsolidationPlannerPort | None = None
     inbox: InboxCoordinator | None = None
     on_shift_settled: Callable[[str], None] | None = None
+    on_shift_settled_async: Callable[[str], Awaitable[object]] | None = None
     reconcile_sandboxes: Callable[[str], ReconcileReport] | None = None
     reconcile_orphans: Callable[[str, str], Sequence[str]] | None = None
     destroy_agent_sandbox: Callable[[str, str], int] | None = None
@@ -137,6 +138,7 @@ class CompanyDispatcher:
         self._repo = h.repo
         self._consolidation = h.consolidation
         self._on_shift_settled = h.on_shift_settled
+        self._on_shift_settled_async = h.on_shift_settled_async
         self._reconcile_sandboxes = h.reconcile_sandboxes
         self._reconcile_orphans = h.reconcile_orphans
         self._destroy_agent_sandbox = h.destroy_agent_sandbox
@@ -624,6 +626,13 @@ class CompanyDispatcher:
         )
         if conflict_spec is not None:
             await self._publish_lifecycle(conflict_spec)
+        if self._on_shift_settled_async is not None:
+            try:
+                await self._on_shift_settled_async(shift_id)
+            except Exception as exc:
+                self._logger.warning(
+                    "on_shift_settled_async_failed", shift_id=shift_id, error=str(exc)
+                )
 
 
 __all__ = [

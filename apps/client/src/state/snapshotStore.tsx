@@ -51,7 +51,10 @@ import type {
 } from "../api/types";
 import {
   ALL_SNAPSHOT_SLICES,
+  APPROVALS_QUERY_ROOT,
+  READINESS_QUERY_ROOT,
   SCORECARD_QUERY_ROOT,
+  SIGNALS_QUERY_ROOT,
   SLICE_LABELS,
   SNAPSHOT_QUERY_ROOT,
   createSourdoughQueryClient,
@@ -439,6 +442,9 @@ function SnapshotProviderInner({ children }: { children: ReactNode }) {
     sliceDirtyWhileFetchingRef.current.clear();
     void queryClient.cancelQueries({ queryKey: SNAPSHOT_QUERY_ROOT });
     void queryClient.cancelQueries({ queryKey: SCORECARD_QUERY_ROOT });
+    void queryClient.cancelQueries({ queryKey: READINESS_QUERY_ROOT });
+    void queryClient.cancelQueries({ queryKey: SIGNALS_QUERY_ROOT });
+    void queryClient.cancelQueries({ queryKey: APPROVALS_QUERY_ROOT });
   }, [queryClient]);
 
   useEffect(() => invalidatePendingFetches, [invalidatePendingFetches]);
@@ -446,6 +452,9 @@ function SnapshotProviderInner({ children }: { children: ReactNode }) {
   const resetSnapshot = useCallback(() => {
     queryClient.removeQueries({ queryKey: SNAPSHOT_QUERY_ROOT });
     queryClient.removeQueries({ queryKey: SCORECARD_QUERY_ROOT });
+    queryClient.removeQueries({ queryKey: READINESS_QUERY_ROOT });
+    queryClient.removeQueries({ queryKey: SIGNALS_QUERY_ROOT });
+    queryClient.removeQueries({ queryKey: APPROVALS_QUERY_ROOT });
     inFlightSlicesRef.current.clear();
     sliceDirtyWhileFetchingRef.current.clear();
     setDigestAcknowledged(false);
@@ -547,6 +556,9 @@ function SnapshotProviderInner({ children }: { children: ReactNode }) {
             }
           }
           queryClient.removeQueries({ queryKey: SCORECARD_QUERY_ROOT });
+          queryClient.removeQueries({ queryKey: READINESS_QUERY_ROOT });
+          queryClient.removeQueries({ queryKey: SIGNALS_QUERY_ROOT });
+          queryClient.removeQueries({ queryKey: APPROVALS_QUERY_ROOT });
           setDigestAcknowledged(false);
           setPulseEvents([]);
           callbacks.onInstanceChanged();
@@ -576,6 +588,9 @@ function SnapshotProviderInner({ children }: { children: ReactNode }) {
         if (snapshotSeqRef.current !== seq) return;
 
         void queryClient.invalidateQueries({ queryKey: SCORECARD_QUERY_ROOT });
+        void queryClient.invalidateQueries({ queryKey: READINESS_QUERY_ROOT });
+        void queryClient.invalidateQueries({ queryKey: SIGNALS_QUERY_ROOT });
+        void queryClient.invalidateQueries({ queryKey: APPROVALS_QUERY_ROOT });
 
         const overviewRes = queryClient.getQueryData<AdminOverview>(sliceQueryKey("overview"));
         callbacks.onCompanyMetadata(
@@ -622,12 +637,53 @@ function SnapshotProviderInner({ children }: { children: ReactNode }) {
       const snapSeqAtStart = snapshotSeqRef.current;
       const targetSlices = slicesForSseTopics(topics);
 
+      const topicList = Array.from(topics);
       if (
-        Array.from(topics).some(
+        topicList.some(
           (t) => t.startsWith("shift.") || t.startsWith("work.") || t.startsWith("company.published"),
         )
       ) {
         void queryClient.invalidateQueries({ queryKey: SCORECARD_QUERY_ROOT });
+      }
+      if (
+        topicList.some(
+          (t) =>
+            t.startsWith("readiness.") ||
+            t.startsWith("company.") ||
+            t.startsWith("config.") ||
+            t.startsWith("policy.") ||
+            t.startsWith("connector.") ||
+            t.startsWith("agent.") ||
+            t.startsWith("timer.") ||
+            t === "work.completed" ||
+            t === "work.outcome_recorded",
+        )
+      ) {
+        void queryClient.invalidateQueries({ queryKey: READINESS_QUERY_ROOT });
+      }
+      if (
+        topicList.some(
+          (t) =>
+            t.startsWith("signal.") ||
+            t.startsWith("shift.") ||
+            t.startsWith("company.health_alert") ||
+            t.startsWith("connector.") ||
+            t.startsWith("outbox."),
+        )
+      ) {
+        void queryClient.invalidateQueries({ queryKey: SIGNALS_QUERY_ROOT });
+      }
+      if (
+        topicList.some(
+          (t) =>
+            t.startsWith("approval.") ||
+            t.startsWith("policy.") ||
+            t.startsWith("work.") ||
+            t.startsWith("connector.") ||
+            t.startsWith("board."),
+        )
+      ) {
+        void queryClient.invalidateQueries({ queryKey: APPROVALS_QUERY_ROOT });
       }
 
       // Per-slice invalidation & fetch: disjoint topics run independently without aborting

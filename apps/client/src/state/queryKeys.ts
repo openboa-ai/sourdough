@@ -1,9 +1,19 @@
-import { QueryClient, notifyManager } from "@tanstack/react-query";
+import { useCallback, useSyncExternalStore } from "react";
+import {
+  QueryClient,
+  hashKey,
+  notifyManager,
+  useQueryClient,
+  type QueryKey,
+} from "@tanstack/react-query";
 
 let schedulerConfigured = false;
 
 export const SNAPSHOT_QUERY_ROOT = ["sourdough", "snapshot"] as const;
 export const SCORECARD_QUERY_ROOT = ["sourdough", "scorecard"] as const;
+export const READINESS_QUERY_ROOT = ["sourdough", "readiness"] as const;
+export const SIGNALS_QUERY_ROOT = ["sourdough", "signals"] as const;
+export const APPROVALS_QUERY_ROOT = ["sourdough", "approvals"] as const;
 
 export type SnapshotSliceId =
   | "status"
@@ -100,6 +110,51 @@ export function scorecardQueryKey(agentId?: string, windowDays = 7) {
     return [...SCORECARD_QUERY_ROOT, "agent", agentId, windowDays] as const;
   }
   return [...SCORECARD_QUERY_ROOT, "company", windowDays] as const;
+}
+
+export function readinessQueryKey(persistReport = false) {
+  return [...READINESS_QUERY_ROOT, persistReport ? "persist" : "live"] as const;
+}
+
+export function signalsQueryKey(params?: {
+  status?: string;
+  category?: string;
+  severity?: string;
+}) {
+  return [
+    ...SIGNALS_QUERY_ROOT,
+    params?.status ?? "all",
+    params?.category ?? "all",
+    params?.severity ?? "all",
+  ] as const;
+}
+
+export function approvalsQueryKey(status?: string) {
+  return [...APPROVALS_QUERY_ROOT, status ?? "all"] as const;
+}
+
+/**
+ * Passively subscribe to cached TanStack Query data for a key without triggering fetches
+ * or registering an observer without a queryFn.
+ */
+export function useCachedQueryData<T>(queryKey: QueryKey): T | undefined {
+  const queryClient = useQueryClient();
+  const keyHash = hashKey(queryKey);
+  const cache = queryClient.getQueryCache();
+  const subscribe = useCallback(
+    (onStoreChange: () => void) =>
+      cache.subscribe((event) => {
+        if (event.query.queryHash === keyHash) {
+          onStoreChange();
+        }
+      }),
+    [cache, keyHash],
+  );
+  return useSyncExternalStore(
+    subscribe,
+    () => queryClient.getQueryData<T>(queryKey),
+    () => undefined,
+  );
 }
 
 export function createSourdoughQueryClient(): QueryClient {

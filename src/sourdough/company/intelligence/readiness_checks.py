@@ -1,0 +1,523 @@
+"""Pure deterministic $0 Readiness structural checks across L1..L5."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+
+from sourdough.company.connectors.http_client import parse_call_policy
+from sourdough.company.governance import resolve_executive_id
+from sourdough.company.intelligence.readiness_probes import (
+    CUSTOM_CRITERIA_FILE,
+    LEVEL_LABELS,
+    LEVEL_ORDER,
+    PILLAR_SPECS,
+    CheckMode,
+    CheckScope,
+    CheckSeverity,
+    CheckStatus,
+    ReadinessCheckResult,
+    ReadinessLevel,
+    ReadinessProbeContext,
+    build_semantic_check_templates,
+    collect_probe_context,
+    evaluate_custom_criteria,
+)
+from sourdough.foundation.checks_config import CHECKS_MANIFEST_FILE, parse_checks_manifest
+from sourdough.foundation.contracts.state import DerivedAccountBalance
+from sourdough.foundation.errors import ValidationFailedError
+from sourdough.foundation.protected_paths import (
+    ORACLE_PATH_PREFIX,
+    PROTECTED_PATHS_CONFIG_FILE,
+    parse_protected_paths_config,
+)
+
+
+def _det(
+    check_id: str,
+    pillar_id: str,
+    level: ReadinessLevel,
+    passed: bool,
+    title: str,
+    detail: str,
+    meta: tuple[CheckSeverity, CheckScope, str, str] = ("warning", "company", "", ""),
+) -> ReadinessCheckResult:
+    severity, scope, target_path, rem = meta
+    return ReadinessCheckResult(
+        check_id=check_id,
+        pillar_id=pillar_id,
+        level=level,
+        scope=scope,
+        mode="deterministic",
+        status="passed" if passed else "failed",
+        severity=severity,
+        title=title,
+        detail=detail,
+        target_path=target_path,
+        remediation_prompt=rem,
+    )
+
+
+def _eval_l1_checks(ctx: ReadinessProbeContext) -> list[ReadinessCheckResult]:
+    charter = (ctx.repo_texts.get("CHARTER.md") or "").strip()
+    exec_id = resolve_executive_id(ctx.config)
+    active_ids = {a.agent_id for a in ctx.active_agents}
+    has_team = bool(ctx.active_agents) and exec_id in active_ids
+    return [
+        _det(
+            "charter_present",
+            "charter_authority",
+            "L1",
+            len(charter) >= 20,
+            "Company CHARTER.md authored",
+            f"CHARTER.md present ({len(charter)} chars)."
+            if len(charter) >= 20
+            else "CHARTER.md is missing or shorter than 20 characters.",
+            ("danger", "company", "CHARTER.md", "Author /repo/CHARTER.md with mission and scope."),
+        ),
+        _det(
+            "active_team_present",
+            "work_discipline",
+            "L1",
+            has_team,
+            "Active executive and founding team staffed",
+            f"{len(ctx.active_agents)} active agent(s) including executive '{exec_id}'."
+            if has_team
+            else f"Active executive '{exec_id}' missing ({len(ctx.active_agents)} active).",
+            ("danger", "company", "", f"Bootstrap or hire active executive '{exec_id}'."),
+        ),
+        _det(
+            "repo_available",
+            "runtime_portability",
+            "L1",
+            ctx.repo_available and ctx.has_commits,
+            "Authoritative Git repository initialized",
+            f"Repository available on '{ctx.default_branch}' with commits."
+            if ctx.repo_available and ctx.has_commits
+            else f"Repo unavailable or empty ({ctx.repo_error or 'no commits'}).",
+            ("danger", "company", "", "Initialize company repository and commit initial layout."),
+        ),
+        _det(
+            "state_and_audit_active",
+            "observability_health",
+            "L1",
+            len(ctx.policies) >= 1,
+            "Policy registry and audit trail seeded",
+            f"{len(ctx.policies)} policy document(s) registered."
+            if ctx.policies
+            else "No IAM policy documents exist yet.",
+            ("warning", "company", "", "Seed least-privilege IAM policies for active employees."),
+        ),
+    ]
+
+
+def _check_protected_paths(ctx: ReadinessProbeContext) -> ReadinessCheckResult:
+    raw = ctx.repo_texts.get(PROTECTED_PATHS_CONFIG_FILE)
+    if raw is None:
+        return _det(
+            "protected_paths_configured",
+            "charter_authority",
+            "L2",
+            True,
+            "Board-only protected paths valid",
+            "Built-in defaults active (CHARTER.md, .sourdough/checks.json, oracles).",
+            ("danger", "company", PROTECTED_PATHS_CONFIG_FILE, "Customize protected paths."),
+        )
+    try:
+        globs = parse_protected_paths_config(raw.encode())
+        ok = True
+        detail = f"Custom protected paths valid ({len(globs)} glob(s)) plus built-in defaults."
+    except ValidationFailedError as exc:
+        ok = False
+        detail = exc.message
+    return _det(
+        "protected_paths_configured",
+        "charter_authority",
+        "L2",
+        ok,
+        "Board-only protected paths valid",
+        detail,
+        ("danger", "company", PROTECTED_PATHS_CONFIG_FILE, "Fix protected_paths.json syntax."),
+    )
+
+
+def _check_connector_egress_l2(ctx: ReadinessProbeContext) -> ReadinessCheckResult:
+    issues: list[str] = []
+    for conn in ctx.connectors:
+        if conn.status != "active":
+            continue
+        try:
+            pol = parse_call_policy(json.loads(conn.call_policy_json or "{}"))
+        except ValidationFailedError, json.JSONDecodeError, TypeError, ValueError:
+            issues.append(f"{conn.name}: invalid call_policy")
+            continue
+        if not pol.allowed_hosts:
+            issues.append(f"{conn.name}: empty allowed_hosts")
+        if conn.environment == "live" and (pol.allow_http or pol.allow_private_ips):
+            issues.append(f"{conn.name}: live connector allows insecure HTTP or private IPs")
+    active_cnt = len([c for c in ctx.connectors if c.status == "active"])
+    return _det(
+        "connector_egress_safe",
+        "connector_egress",
+        "L2",
+        not issues,
+        "Active connector egress allowlists safe",
+        f"All {active_cnt} active connector(s) comply with egress hygiene."
+        if not issues
+        else "; ".join(issues[:5]),
+        (
+            "danger",
+            "company",
+            "",
+            "Set allowed_hosts and disable allow_http/allow_private_ips on live connectors.",
+        ),
+    )
+
+
+def _eval_l2_checks(ctx: ReadinessProbeContext) -> list[ReadinessCheckResult]:
+    pol = ctx.config.sandbox.policy
+    sbx_ok = pol.read_only_root and not pol.allow_network and pol.frozen and ctx.sandbox_available
+    b = ctx.config.budgets
+    budgets_ok = b.enabled and b.company_daily_usd_minor > 0 and b.company_daily_tokens > 0
+    secrets_ok = ctx.config.secrets.backend in {"file", "keychain"}
+    return [
+        _det(
+            "sandbox_isolation_hardened",
+            "runtime_portability",
+            "L2",
+            sbx_ok,
+            "Plane 2 sandbox network/filesystem isolation hardened",
+            "Sandbox available with read_only_root=true, allow_network=false, frozen=true."
+            if sbx_ok
+            else (
+                f"Sandbox check failed (available={ctx.sandbox_available}, "
+                f"read_only_root={pol.read_only_root}, allow_network={pol.allow_network}, "
+                f"frozen={pol.frozen}, err={ctx.sandbox_error})."
+            ),
+            ("danger", "company", "", "Enable read_only_root, allow_network=false, frozen=true."),
+        ),
+        _check_protected_paths(ctx),
+        _det(
+            "budgets_enabled_and_bounded",
+            "economics_budgets",
+            "L2",
+            budgets_ok,
+            "Daily company USD and token budget ceilings active",
+            f"Budgets enabled (USD cap={b.company_daily_usd_minor}, "
+            f"token cap={b.company_daily_tokens})."
+            if budgets_ok
+            else "Enable budgets with positive daily USD and token caps.",
+            ("danger", "company", "", "Enable budgets in config.json with positive daily caps."),
+        ),
+        _det(
+            "non_ephemeral_secrets",
+            "runtime_portability",
+            "L2",
+            secrets_ok,
+            "Persistent SecretStore backend configured",
+            f"Secrets backend is '{ctx.config.secrets.backend}'.",
+            ("warning", "company", "", "Use 'file' or 'keychain' SecretStore backend."),
+        ),
+        _check_connector_egress_l2(ctx),
+    ]
+
+
+def _parse_repo_checks(ctx: ReadinessProbeContext) -> tuple[bool, bool, int, str]:
+    raw = ctx.repo_texts.get(CHECKS_MANIFEST_FILE)
+    if raw is None:
+        return False, False, 0, "Missing .sourdough/checks.json."
+    try:
+        manifest = parse_checks_manifest(raw.encode())
+    except ValidationFailedError as exc:
+        return False, False, 0, exc.message
+    return True, bool(manifest.require_verification_for_merge), len(manifest.checks), "ok"
+
+
+def _eval_l3_checks(ctx: ReadinessProbeContext) -> list[ReadinessCheckResult]:
+    checks_ok, _, check_cnt, checks_msg = _parse_repo_checks(ctx)
+    file_paths = {f.path for f in ctx.repo_files}
+    missing_desks = [
+        ag.agent_id
+        for ag in ctx.active_agents
+        if f"{ag.agent_dir.strip('/')}/AGENTS.md" not in file_paths
+    ]
+    unbounded_agents = [
+        ag.agent_id
+        for ag in ctx.active_agents
+        if not any(b.binding_kind == "grant" for b in ctx.bindings_by_agent.get(ag.agent_id, ()))
+    ]
+    danger_signals = [s for s in ctx.open_signals if s.severity == "danger"]
+    caps_ok = (
+        ctx.config.sandbox.policy.max_llm_requests_per_shift > 0
+        and ctx.config.company.max_loop_depth <= 32
+        and ctx.config.company.max_review_rounds <= 10
+    )
+    return [
+        _det(
+            "checks_manifest_present",
+            "verification_review",
+            "L3",
+            checks_ok and check_cnt >= 1,
+            "Repository verification manifest configured",
+            f".sourdough/checks.json defines {check_cnt} check(s)."
+            if checks_ok and check_cnt >= 1
+            else checks_msg,
+            ("warning", "company", CHECKS_MANIFEST_FILE, "Add checks to .sourdough/checks.json."),
+        ),
+        _det(
+            "agent_desks_standardized",
+            "memory_skills",
+            "L3",
+            bool(ctx.active_agents) and not missing_desks,
+            "Every active employee has an AGENTS.md desk manual",
+            f"All {len(ctx.active_agents)} active agent desk manuals present."
+            if ctx.active_agents and not missing_desks
+            else f"Missing AGENTS.md for: {', '.join(missing_desks) or 'no active agents'}.",
+            ("warning", "entity", "", "Create /repo/agents/<id>/AGENTS.md for active employees."),
+        ),
+        _det(
+            "least_privilege_boundaries",
+            "charter_authority",
+            "L3",
+            bool(ctx.active_agents) and not unbounded_agents,
+            "Active employees carry scoped IAM policy bindings",
+            "Every active employee has active grant bindings."
+            if ctx.active_agents and not unbounded_agents
+            else f"Missing grant bindings for: {', '.join(unbounded_agents) or 'none'}.",
+            ("warning", "entity", "", "Bind scoped least-privilege policies to active employees."),
+        ),
+        _det(
+            "zero_open_danger_signals",
+            "observability_health",
+            "L3",
+            not danger_signals and not ctx.dead_letters,
+            "Zero open danger signals or dead-letter inbox items",
+            "No open danger signals and no dead-lettered inbox items."
+            if not danger_signals and not ctx.dead_letters
+            else f"{len(danger_signals)} danger signal(s), {len(ctx.dead_letters)} dead-letter(s).",
+            ("warning", "company", "", "Resolve open danger signals and dead-letter inbox items."),
+        ),
+        _det(
+            "turn_and_loop_caps_bounded",
+            "economics_budgets",
+            "L3",
+            caps_ok,
+            "Shift turn, causal loop, and review round ceilings bounded",
+            f"max_llm_requests={ctx.config.sandbox.policy.max_llm_requests_per_shift}, "
+            f"max_loop_depth={ctx.config.company.max_loop_depth}, "
+            f"max_review_rounds={ctx.config.company.max_review_rounds}.",
+            ("warning", "company", "", "Bound shift request, loop depth, and review round caps."),
+        ),
+    ]
+
+
+def _check_ledger_balanced(balances: Sequence[DerivedAccountBalance]) -> ReadinessCheckResult:
+    by_cur: dict[str, list[int]] = {}
+    for bal in balances:
+        pair = by_cur.setdefault(bal.currency, [0, 0])
+        pair[0] += bal.posted_debit_minor
+        pair[1] += bal.posted_credit_minor
+    imbalanced = [cur for cur, (dr, cr) in by_cur.items() if dr != cr]
+    ok = len(balances) >= 2 and not imbalanced
+    return _det(
+        "ledger_chart_and_balanced",
+        "economics_budgets",
+        "L4",
+        ok,
+        "Double-entry ledger chart initialized and balanced",
+        f"{len(balances)} ledger account(s); trial balance zero across {len(by_cur)} currency."
+        if ok
+        else f"Ledger accounts={len(balances)}, imbalanced currencies={imbalanced}.",
+        ("warning", "company", "", "Initialize chart of accounts and verify trial balance."),
+    )
+
+
+def _eval_l4_checks(ctx: ReadinessProbeContext) -> list[ReadinessCheckResult]:
+    checks_ok, req_merge, _, checks_msg = _parse_repo_checks(ctx)
+    file_paths = {f.path for f in ctx.repo_files}
+    has_mem = any(p.endswith(("/MEMORY.md", "/SKILL.md")) for p in file_paths)
+    has_val = any(
+        w.validation_spec_json is not None or w.outcome_status in {"met", "exceeded"}
+        for w in ctx.recent_works
+    )
+    settled = [s for s in ctx.recent_shifts if s.status != "running"]
+    good_shifts = bool(settled) and (
+        sum(1 for s in settled if s.status == "succeeded") / len(settled) >= 0.80
+    )
+    missing_auth_refs = [
+        c.name
+        for c in ctx.connectors
+        if c.status == "active" and c.auth_kind != "none" and not c.secret_ref
+    ]
+    outbox_clean = not ctx.unknown_outbox and not missing_auth_refs
+    return [
+        _det(
+            "verification_required_for_merge",
+            "verification_review",
+            "L4",
+            checks_ok and req_merge,
+            "Plane 1 branch verification required for merge",
+            ".sourdough/checks.json sets require_verification_for_merge=true."
+            if checks_ok and req_merge
+            else f"Set require_verification_for_merge=true ({checks_msg}).",
+            ("danger", "company", CHECKS_MANIFEST_FILE, "Enable require_verification_for_merge."),
+        ),
+        _check_ledger_balanced(ctx.ledger_balances),
+        _det(
+            "skills_or_memory_present",
+            "memory_skills",
+            "L4",
+            has_mem,
+            "Institutional memory or reusable skills committed",
+            "Found MEMORY.md or SKILL.md artifacts in repository."
+            if has_mem
+            else "No MEMORY.md or SKILL.md found under repository.",
+            ("warning", "company", "", "Commit employee MEMORY.md or .agents/skills/*/SKILL.md."),
+        ),
+        _det(
+            "work_validation_or_outcomes_used",
+            "work_discipline",
+            "L4",
+            has_val or good_shifts,
+            "Work validation specs, outcomes, or reliable shift history active",
+            "Verified work validation specs, recorded outcomes, or >= 80% shift success rate."
+            if has_val or good_shifts
+            else "Attach validation specs, record outcomes, or achieve >= 80% shift success.",
+            ("warning", "company", "", "Attach validation specs or record verified work outcomes."),
+        ),
+        _det(
+            "connector_outbox_clean",
+            "connector_egress",
+            "L4",
+            outbox_clean,
+            "Zero unreconciled outbox items and authenticated connectors wired",
+            "Connector outbox clean and authenticated connectors carry secret_ref."
+            if outbox_clean
+            else f"outcome_unknown={len(ctx.unknown_outbox)}, missing_ref={missing_auth_refs}.",
+            ("warning", "company", "", "Reconcile outcome_unknown outbox rows and secret_refs."),
+        ),
+    ]
+
+
+def _check_connector_rate_limits_l5(ctx: ReadinessProbeContext) -> ReadinessCheckResult:
+    issues: list[str] = []
+    for conn in ctx.connectors:
+        if conn.status != "active":
+            continue
+        try:
+            pol = parse_call_policy(json.loads(conn.call_policy_json or "{}"))
+        except ValidationFailedError, json.JSONDecodeError, TypeError, ValueError:
+            issues.append(f"{conn.name}: invalid call_policy")
+            continue
+        if not pol.allowed_hosts or pol.rate_limit_rpm <= 0:
+            issues.append(f"{conn.name}: requires allowed_hosts and rate_limit_rpm > 0")
+        if conn.environment == "live" and (pol.allow_http or pol.allow_private_ips):
+            issues.append(f"{conn.name}: live connector permits HTTP or private IPs")
+    return _det(
+        "connector_rate_and_circuit_limits",
+        "connector_egress",
+        "L5",
+        not issues,
+        "Active connectors enforce rate limits, circuit breakers & strict egress",
+        "All active connectors satisfy L5 egress and pace controls."
+        if not issues
+        else "; ".join(issues[:5]),
+        ("danger", "company", "", "Set allowed_hosts and rate_limit_rpm > 0 on active connectors."),
+    )
+
+
+def _eval_l5_checks(ctx: ReadinessProbeContext) -> list[ReadinessCheckResult]:
+    has_oracle = any(f.path.startswith(ORACLE_PATH_PREFIX) for f in ctx.repo_files)
+    has_passed_val = any(w.validation_status == "passed" for w in ctx.recent_works)
+    open_blockers = [s for s in ctx.open_signals if s.category in {"alert", "friction"}]
+    company_paused = "company:all" in ctx.active_pauses
+    zero_blockers = not open_blockers and not ctx.unknown_outbox and not company_paused
+    all_sub = bool(ctx.config.execution_profiles) and all(
+        p.billing_mode == "subscription" for p in ctx.config.execution_profiles.values()
+    )
+    has_rates = bool(ctx.config.llm.rate_cards) or all_sub
+    settled = [s for s in ctx.recent_shifts if s.status != "running"]
+    succ_rate = (
+        (sum(1 for s in settled if s.status == "succeeded") / len(settled)) if settled else 1
+    )
+    rate_ok = succ_rate >= 0.80
+    return [
+        _det(
+            "live_connectors_guardrail_enabled",
+            "charter_authority",
+            "L5",
+            bool(ctx.config.company.allow_live_connectors),
+            "Board enabled allow_live_connectors guardrail",
+            "company.allow_live_connectors is enabled."
+            if ctx.config.company.allow_live_connectors
+            else "company.allow_live_connectors is false (sandbox-only posture).",
+            ("danger", "company", "", "Enable company.allow_live_connectors when live-ready."),
+        ),
+        _det(
+            "held_out_oracles_or_strict_validation",
+            "verification_review",
+            "L5",
+            has_oracle or has_passed_val,
+            "Held-out verification oracles or Plane 1 validation proven",
+            "Held-out .sourdough/oracles/** or passed Plane 1 validation receipt verified."
+            if has_oracle or has_passed_val
+            else "Add a held-out oracle under .sourdough/oracles/ or pass work.validate.",
+            ("danger", "company", ".sourdough/oracles/", "Author oracles or pass work.validate."),
+        ),
+        _check_connector_rate_limits_l5(ctx),
+        _det(
+            "zero_unresolved_friction_or_alerts",
+            "observability_health",
+            "L5",
+            zero_blockers,
+            "Zero open operational alerts, friction clusters, or company pause",
+            "Zero open alert/friction signals, zero unknown outbox, company unpaused."
+            if zero_blockers
+            else (
+                f"open_alert_or_friction={len(open_blockers)}, "
+                f"outcome_unknown={len(ctx.unknown_outbox)}, paused={company_paused}."
+            ),
+            ("danger", "company", "", "Resolve open alert/friction signals and resume pauses."),
+        ),
+        _det(
+            "shift_reliability_and_rate_cards",
+            "economics_budgets",
+            "L5",
+            has_rates and rate_ok,
+            "Cost rate cards configured and shift reliability >= 80%",
+            "Rate cards/subscription billing configured and shift success rate >= 80%."
+            if has_rates and rate_ok
+            else f"has_rates={has_rates}, shift_reliability_ok={rate_ok}.",
+            ("warning", "company", "", "Configure llm.rate_cards and stabilize failing shifts."),
+        ),
+    ]
+
+
+def evaluate_deterministic_checks(ctx: ReadinessProbeContext) -> list[ReadinessCheckResult]:
+    """Run all 24 deterministic $0 checks across L1..L5."""
+    return [
+        *_eval_l1_checks(ctx),
+        *_eval_l2_checks(ctx),
+        *_eval_l3_checks(ctx),
+        *_eval_l4_checks(ctx),
+        *_eval_l5_checks(ctx),
+    ]
+
+
+__all__ = [
+    "CUSTOM_CRITERIA_FILE",
+    "LEVEL_LABELS",
+    "LEVEL_ORDER",
+    "PILLAR_SPECS",
+    "CheckMode",
+    "CheckScope",
+    "CheckSeverity",
+    "CheckStatus",
+    "ReadinessCheckResult",
+    "ReadinessLevel",
+    "ReadinessProbeContext",
+    "build_semantic_check_templates",
+    "collect_probe_context",
+    "evaluate_custom_criteria",
+    "evaluate_deterministic_checks",
+]

@@ -11,8 +11,9 @@ import {
   Stack,
   type IconName,
 } from "@openboa/yogurt";
-import type { Route, WorkspaceId } from "../api/types";
+import type { ApprovalListResponse, Route, WorkspaceId } from "../api/types";
 import { useCompany } from "../state/companyStore";
+import { approvalsQueryKey, useCachedQueryData } from "../state/queryKeys";
 import {
   agentDisplayName,
   countActiveWork,
@@ -224,6 +225,16 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     [baseUrl],
   );
 
+  const pendingApprovalsData = useCachedQueryData<ApprovalListResponse>(
+    approvalsQueryKey("pending"),
+  );
+
+  const pendingApprovalsCount = useMemo(() => {
+    const items = pendingApprovalsData?.items;
+    if (!Array.isArray(items)) return 0;
+    return items.filter((item) => item.status === "pending").length;
+  }, [pendingApprovalsData]);
+
   const decisionCount = useMemo(
     () =>
       countBoardDecisions({
@@ -231,8 +242,8 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
         agents: data.agents,
         outbox: data.outbox,
         repoBranches: data.repoBranches,
-      }),
-    [data.workItems, data.agents, data.outbox, data.repoBranches],
+      }) + pendingApprovalsCount,
+    [data.workItems, data.agents, data.outbox, data.repoBranches, pendingApprovalsCount],
   );
 
   const unknownOutboxCount = useMemo(
