@@ -25,6 +25,8 @@ _ENV_CHECK = "environment IN ('sandbox', 'test', 'live')"
 _ENV_TO_AUTHORITY = {"sandbox": "none", "test": "simulated", "live": "authoritative"}
 _AUTHORITY_TO_ENV = {"none": "sandbox", "simulated": "test", "authoritative": "live"}
 _COMPANION_DENY_PREFIX = "mig0012_deny_"
+_COMPANION_REQAP_PREFIX = "mig0012_reqap_"
+_LEGACY_LIVE_MARKER_SCOPE = "mig0012:legacy_live_connectors"
 
 
 def _sqlite_toggle_fk(bind: sa.Connection, *, enable: bool) -> bool:
@@ -203,6 +205,38 @@ def _build_companion_deny_condition(
     return None
 
 
+def _insert_companion_restriction(
+    bind: sa.Connection,
+    *,
+    row_meta: tuple[str, str, str, str, str],
+    prefix: str,
+    base_parsed: Mapping[str, Any],
+    unprotected: list[str],
+    existing_ids: set[str],
+) -> None:
+    sid, policy_id, effect, action_pat, resource_pat = row_meta
+    comp_cond = _build_companion_deny_condition(base_parsed, unprotected)
+    comp_id = f"{prefix}{hashlib.sha256(sid.encode('utf-8')).hexdigest()[:16]}"
+    if comp_cond is None or comp_id in existing_ids:
+        return
+    bind.execute(
+        sa.text(
+            "INSERT INTO policy_statements (statement_id, policy_id, effect, "
+            "action_pattern, resource_pattern, condition_json) VALUES "
+            "(:sid, :pid, :eff, :act, :res, :cj)"
+        ),
+        {
+            "sid": comp_id,
+            "pid": policy_id,
+            "eff": effect,
+            "act": action_pat,
+            "res": resource_pat,
+            "cj": json.dumps(comp_cond, sort_keys=True),
+        },
+    )
+    existing_ids.add(comp_id)
+
+
 def _preserve_remapped_connector_boundary(
     bind: sa.Connection,
     *,
@@ -213,7 +247,8 @@ def _preserve_remapped_connector_boundary(
     remapped: Sequence[tuple[str, str, str]],
     existing_ids: set[str],
 ) -> None:
-    sid, policy_id, effect, action_pat, resource_pat = row_meta
+    _sid, _policy_id, effect, _action_pat, _resource_pat = row_meta
+    orig_parsed = dict(parsed)
     if effect in {"allow", "require_approval"}:
         newly_exposed = sorted(
             name
@@ -222,35 +257,22 @@ def _preserve_remapped_connector_boundary(
         )
         if newly_exposed:
             _exclude_connectors_in_condition(parsed, newly_exposed)
-        return
-    if effect != "deny":
-        return
-    unprotected = sorted(
-        name
-        for name, old_env, new_auth in remapped
-        if _rule_matches(old_rule, old_env) and not _rule_matches(new_rule, new_auth)
-    )
-    if not unprotected:
-        return
-    comp_cond = _build_companion_deny_condition(parsed, unprotected)
-    comp_id = f"{_COMPANION_DENY_PREFIX}{hashlib.sha256(sid.encode('utf-8')).hexdigest()[:16]}"
-    if comp_cond is None or comp_id in existing_ids:
-        return
-    bind.execute(
-        sa.text(
-            "INSERT INTO policy_statements (statement_id, policy_id, effect, "
-            "action_pattern, resource_pattern, condition_json) VALUES "
-            "(:sid, :pid, 'deny', :act, :res, :cj)"
-        ),
-        {
-            "sid": comp_id,
-            "pid": policy_id,
-            "act": action_pat,
-            "res": resource_pat,
-            "cj": json.dumps(comp_cond, sort_keys=True),
-        },
-    )
-    existing_ids.add(comp_id)
+    if effect in {"deny", "require_approval"}:
+        unprotected = sorted(
+            name
+            for name, old_env, new_auth in remapped
+            if _rule_matches(old_rule, old_env) and not _rule_matches(new_rule, new_auth)
+        )
+        if unprotected:
+            prefix = _COMPANION_DENY_PREFIX if effect == "deny" else _COMPANION_REQAP_PREFIX
+            _insert_companion_restriction(
+                bind,
+                row_meta=row_meta,
+                prefix=prefix,
+                base_parsed=orig_parsed,
+                unprotected=unprotected,
+                existing_ids=existing_ids,
+            )
 
 
 def _parse_migratable_condition(raw_cond: Any, src_key: str, dst_key: str) -> dict[str, Any] | None:
@@ -276,8 +298,14 @@ def _migrate_policy_statement_conditions(
         return
     if downgrade:
         bind.execute(
-            sa.text("DELETE FROM policy_statements WHERE statement_id LIKE :prefix"),
-            {"prefix": f"{_COMPANION_DENY_PREFIX}%"},
+            sa.text(
+                "DELETE FROM policy_statements WHERE statement_id LIKE :deny_pfx "
+                "OR statement_id LIKE :reqap_pfx"
+            ),
+            {
+                "deny_pfx": f"{_COMPANION_DENY_PREFIX}%",
+                "reqap_pfx": f"{_COMPANION_REQAP_PREFIX}%",
+            },
         )
     src_key, dst_key = ("ledger_authority", "env") if downgrade else ("env", "ledger_authority")
     mapping = _AUTHORITY_TO_ENV if downgrade else _ENV_TO_AUTHORITY
@@ -339,6 +367,19 @@ def upgrade() -> None:
     has_ck_env = _has_check_constraint(bind, inspector, "ck_connectors_env")
 
     planned = _compute_connector_backfill(bind) if has_env else []
+    if "board_state" in tables and any(old_env == "live" for _c, _n, old_env, _a in planned):
+        existing_marker = bind.execute(
+            sa.text("SELECT 1 FROM board_state WHERE scope = :scope"),
+            {"scope": _LEGACY_LIVE_MARKER_SCOPE},
+        ).fetchone()
+        if existing_marker is None:
+            bind.execute(
+                sa.text(
+                    "INSERT INTO board_state (scope, ack_at_ns, ack_by, updated_at_ns) "
+                    "VALUES (:scope, 1, 'alembic:0012', 1)"
+                ),
+                {"scope": _LEGACY_LIVE_MARKER_SCOPE},
+            )
     _migrate_policy_statement_conditions(
         bind, inspector, downgrade=False, planned_connectors=planned
     )
@@ -395,7 +436,9 @@ def _collect_migration_excluded_connectors(
         conn_rule = parsed.get("connector_name")
         if not isinstance(conn_rule, dict):
             continue
-        if str(sid).startswith(_COMPANION_DENY_PREFIX) and isinstance(conn_rule.get("in"), list):
+        if str(sid).startswith((_COMPANION_DENY_PREFIX, _COMPANION_REQAP_PREFIX)) and isinstance(
+            conn_rule.get("in"), list
+        ):
             excluded.update(str(n) for n in conn_rule["in"] if isinstance(n, str))
         elif "ledger_authority" in parsed and isinstance(conn_rule.get("not_in"), list):
             excluded.update(str(n) for n in conn_rule["not_in"] if isinstance(n, str))
@@ -405,9 +448,15 @@ def _collect_migration_excluded_connectors(
 def downgrade() -> None:
     bind = op.get_bind()
     inspector = sa.inspect(bind)
+    tables = set(inspector.get_table_names())
+    if "board_state" in tables:
+        bind.execute(
+            sa.text("DELETE FROM board_state WHERE scope = :scope"),
+            {"scope": _LEGACY_LIVE_MARKER_SCOPE},
+        )
     restore_live_names = _collect_migration_excluded_connectors(bind, inspector)
     _migrate_policy_statement_conditions(bind, inspector, downgrade=True)
-    if "connectors" not in set(inspector.get_table_names()):
+    if "connectors" not in tables:
         return
     cols = {c["name"] for c in inspector.get_columns("connectors")}
     has_ck_auth = _has_check_constraint(bind, inspector, "ck_connectors_ledger_authority")

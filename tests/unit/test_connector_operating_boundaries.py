@@ -1309,3 +1309,288 @@ def test_legacy_allow_live_connectors_false_denies_reads_until_board_opt_in(
         assert eff.financial_commit == "deny"
     finally:
         rt_true.state.close()
+
+
+def _prepare_legacy_0011_data_dir_with_live_connector(
+    data_dir: pathlib.Path, *, config_payload: dict[str, object] | None
+) -> None:
+    """Create a pre-0012 SQLite DB with a non-financial live connector and an employee grant."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    if config_payload is not None:
+        (data_dir / "config.json").write_text(json.dumps(config_payload), encoding="utf-8")
+    db_path = data_dir / "company.sqlite"
+    cfg = _alembic_cfg(db_path)
+    alembic_cmd.upgrade(cfg, "head")
+    alembic_cmd.downgrade(cfg, "0011_operational_signals")
+    eng = create_engine(f"sqlite:///{db_path}")
+    try:
+        with eng.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO connectors (connector_id, name, adapter_type, environment, "
+                    "config_json, auth_kind, inbound_mode, call_policy_json, status, "
+                    "created_at_ns, updated_at_ns) VALUES "
+                    "('c-gh', 'github', 'http_webhook', 'live', '{}', 'none', 'webhook', '{}', "
+                    "'active', 1, 1)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO policies (policy_id, name, description, version, "
+                    "created_by, created_at_ns, updated_at_ns) VALUES "
+                    "('p-all', 'all-conn', 'd', 1, 'board:owner', 1, 1)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO policy_statements (statement_id, policy_id, effect, "
+                    "action_pattern, resource_pattern, condition_json) VALUES "
+                    "('s-all', 'p-all', 'allow', 'connector.*', '*', '{}')"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO policy_bindings (binding_id, subject_id, policy_id, "
+                    "binding_kind, resource_scope, granted_by, reason, created_at_ns) VALUES "
+                    "('b-all', 'agent:worker', 'p-all', 'grant', '*', 'board:owner', 'legacy', 1)"
+                )
+            )
+    finally:
+        eng.dispose()
+
+
+def test_alembic_0012_preserves_require_approval_for_remapped_live_connectors(
+    tmp_path: pathlib.Path,
+) -> None:
+    """0012 preserves require_approval on non-financial live connectors alongside broad allow."""
+    from sourdough.company.governance.policy import (
+        AccessRequest,
+        ResolvedBinding,
+        evaluate_access,
+    )
+    from sourdough.foundation.contracts.state_models import (
+        PolicyBindingRecord,
+        PolicyStatementRecord,
+    )
+
+    db_path = tmp_path / "reqap0012.sqlite3"
+    cfg = _alembic_cfg(db_path)
+    alembic_cmd.upgrade(cfg, "head")
+    alembic_cmd.downgrade(cfg, "0011_operational_signals")
+    eng = create_engine(f"sqlite:///{db_path}")
+    try:
+        with eng.begin() as conn:
+            for cid, name, env_val, cfg_json in [
+                ("c-gh", "github", "live", "{}"),
+                ("c-pay", "stripe", "live", '{"event_types":["financial.settled"]}'),
+                ("c-demo", "demo", "sandbox", "{}"),
+            ]:
+                conn.execute(
+                    text(
+                        "INSERT INTO connectors (connector_id, name, adapter_type, environment, "
+                        "config_json, auth_kind, inbound_mode, call_policy_json, status, "
+                        "created_at_ns, updated_at_ns) VALUES "
+                        "(:cid, :name, 'http_webhook', :env, :cfg, 'none', 'webhook', '{}', "
+                        "'active', 1, 1)"
+                    ),
+                    {"cid": cid, "name": name, "env": env_val, "cfg": cfg_json},
+                )
+            conn.execute(
+                text(
+                    "INSERT INTO policies (policy_id, name, description, version, "
+                    "created_by, created_at_ns, updated_at_ns) VALUES "
+                    "('p-combo', 'combo', 'd', 1, 'board:owner', 1, 1)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO policy_statements (statement_id, policy_id, effect, "
+                    "action_pattern, resource_pattern, condition_json) VALUES "
+                    "('s-allow', 'p-combo', 'allow', 'connector.*', '*', '{}'), "
+                    "('s-reqap', 'p-combo', 'require_approval', 'connector.*', '*', :c_live)"
+                ),
+                {"c_live": json.dumps({"env": "live"})},
+            )
+
+        alembic_cmd.upgrade(cfg, "0012_connector_boundaries")
+        alembic_cmd.upgrade(cfg, "0012_connector_boundaries")
+
+        with eng.connect() as conn:
+            rows = conn.execute(
+                text(
+                    "SELECT statement_id, policy_id, effect, action_pattern, resource_pattern, "
+                    "condition_json FROM policy_statements"
+                )
+            ).fetchall()
+            auth_by_name = {
+                str(n): str(a)
+                for n, a in conn.execute(
+                    text("SELECT name, ledger_authority FROM connectors")
+                ).fetchall()
+            }
+
+        stmts = tuple(
+            PolicyStatementRecord(
+                statement_id=str(sid),
+                policy_id=str(pid),
+                effect=(
+                    "allow"
+                    if str(eff) == "allow"
+                    else ("deny" if str(eff) == "deny" else "require_approval")
+                ),
+                action_pattern=str(act),
+                resource_pattern=str(res),
+                condition_json=str(cj),
+            )
+            for sid, pid, eff, act, res, cj in rows
+        )
+        assert sum(1 for s in stmts if s.statement_id.startswith("mig0012_reqap_")) == 1
+        binding = ResolvedBinding(
+            binding=PolicyBindingRecord(
+                binding_id="b-1",
+                subject_id="agent:worker",
+                policy_id="p-combo",
+                binding_kind="grant",
+                resource_scope="*",
+                expires_at_ns=None,
+                revoked_at_ns=None,
+                granted_by="board:owner",
+                reason="",
+                created_at_ns=1,
+            ),
+            statements=stmts,
+        )
+        eff_pol = {
+            "read": "allow",
+            "internal_write": "allow",
+            "external_commit": "require_approval",
+            "financial_commit": "deny",
+        }
+        for cname, eff_cls, exp_allow, exp_req in [
+            ("github", "read", False, True),
+            ("github", "internal_write", False, True),
+            ("stripe", "read", False, True),
+            ("demo", "read", True, False),
+        ]:
+            dec = evaluate_access(
+                AccessRequest(
+                    "agent:worker",
+                    f"connector.{cname}.op",
+                    f"connector:{cname}",
+                    {
+                        "effect_class": eff_cls,
+                        "ledger_authority": auth_by_name[cname],
+                        "connector_name": cname,
+                    },
+                ),
+                [binding],
+                external_effect_policy=eff_pol,
+                now_ns=10,
+            )
+            assert (dec.allowed, dec.requires_approval) == (exp_allow, exp_req)
+
+        alembic_cmd.downgrade(cfg, "0011_operational_signals")
+        with eng.connect() as conn:
+            env_map = {
+                str(n): str(e)
+                for n, e in conn.execute(
+                    text("SELECT name, environment FROM connectors")
+                ).fetchall()
+            }
+            sids = {
+                str(r[0])
+                for r in conn.execute(text("SELECT statement_id FROM policy_statements")).fetchall()
+            }
+            assert env_map == {"github": "live", "stripe": "live", "demo": "sandbox"}
+            assert not any(s.startswith("mig0012_reqap_") for s in sids)
+    finally:
+        eng.dispose()
+
+
+def test_upgrade_with_omitted_legacy_config_and_live_connector_materializes_deny(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Absent or partial config.json on legacy live-connector upgrade stays fail-closed."""
+    from sourdough.foundation.errors import PolicyDeniedError
+
+    # 1. Absent config.json + pre-0012 DB with non-financial live connector -> fail-closed.
+    absent_dir = tmp_path / "absent_cfg"
+    _prepare_legacy_0011_data_dir_with_live_connector(absent_dir, config_payload=None)
+    rt = build_control_plane(absent_dir, sandbox_override=FakeSandboxRuntime(tmp_path / "sbx_a"))
+    try:
+        eff = rt.config_manager.current_config().company.external_effect_policy
+        assert eff.model_dump() == {
+            "read": "deny",
+            "internal_write": "deny",
+            "external_commit": "deny",
+            "financial_commit": "deny",
+        }
+        assert rt.policies is not None
+        with pytest.raises(PolicyDeniedError, match="company_guardrail_effect_denied"):
+            rt.policies.require_allowed(
+                actor_id="agent:worker",
+                action="connector.github.get_repo",
+                resource="connector:github",
+                context={
+                    "effect_class": "read",
+                    "ledger_authority": "none",
+                    "connector_name": "github",
+                },
+            )
+        # Board explicit opt-in persists across restarts.
+        admin = TestClient(rt.server.admin_app)
+        snap = admin.get("/v1/admin/config").json()
+        resp = admin.patch(
+            "/v1/admin/config",
+            json={
+                "base_hash": snap["base_hash"],
+                "patch": {"company": {"external_effect_policy": {"read": "allow"}}},
+            },
+        )
+        assert resp.status_code == 200
+    finally:
+        rt.state.close()
+
+    # Reboot after Board opt-in must retain read="allow".
+    rt_reboot = build_control_plane(
+        absent_dir, sandbox_override=FakeSandboxRuntime(tmp_path / "sbx_a2")
+    )
+    try:
+        assert rt_reboot.config_manager.current_config().company.external_effect_policy.read == (
+            "allow"
+        )
+    finally:
+        rt_reboot.state.close()
+
+    # 2. Partial config.json omitting allow_live_connectors -> preserves name + materializes deny.
+    partial_dir = tmp_path / "partial_cfg"
+    _prepare_legacy_0011_data_dir_with_live_connector(
+        partial_dir, config_payload={"company": {"name": "Partial Legacy Co"}}
+    )
+    rt_part = build_control_plane(
+        partial_dir, sandbox_override=FakeSandboxRuntime(tmp_path / "sbx_p")
+    )
+    try:
+        cfg = rt_part.config_manager.current_config()
+        assert cfg.company.name == "Partial Legacy Co"
+        assert cfg.company.external_effect_policy.read == "deny"
+        assert cfg.company.external_effect_policy.internal_write == "deny"
+    finally:
+        rt_part.state.close()
+
+    # 3. Explicit allow_live_connectors=true + legacy live connector -> keeps RFC 06 defaults.
+    optin_dir = tmp_path / "optin_cfg"
+    _prepare_legacy_0011_data_dir_with_live_connector(
+        optin_dir, config_payload={"company": {"allow_live_connectors": True}}
+    )
+    rt_optin = build_control_plane(
+        optin_dir, sandbox_override=FakeSandboxRuntime(tmp_path / "sbx_o")
+    )
+    try:
+        eff_opt = rt_optin.config_manager.current_config().company.external_effect_policy
+        assert eff_opt.read == "allow"
+        assert eff_opt.internal_write == "allow"
+        assert eff_opt.external_commit == "require_approval"
+        assert eff_opt.financial_commit == "deny"
+    finally:
+        rt_optin.state.close()

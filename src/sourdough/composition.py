@@ -232,6 +232,10 @@ def init_ports(
     )
     db_url = os.environ.get("DATABASE_URL")
     state = SqlStateStore(db_url) if db_url else SqlStateStore.from_data_dir(data_dir)
+    with state.begin_read() as ro:
+        has_legacy_live = ro.board.get_board_ack("mig0012:legacy_live_connectors") is not None
+    if has_legacy_live and config_mgr.materialize_legacy_live_connector_guard():
+        cfg = config_mgr.current_config()
     secrets = create_secret_store(cfg.secrets, data_dir=data_dir)
     repo = create_repo_store(cfg.repo, data_dir=data_dir, secret_store=secrets)
     sandbox = sandbox_override or create_sandbox_runtime(

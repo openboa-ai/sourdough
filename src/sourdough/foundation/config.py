@@ -400,6 +400,45 @@ class ConfigManager:
         )
         return normalized
 
+    def materialize_legacy_live_connector_guard(self) -> bool:
+        """Fail-closed migration when legacy live connectors exist with omitted/false guard."""
+        with self._write_lock:
+            raw: dict[str, Any] = {}
+            if self._path.exists():
+                loaded = json.loads(self._path.read_text(encoding="utf-8"))
+                if not isinstance(loaded, dict):
+                    raise ValidationFailedError("config.json root must be a JSON object.")
+                if contains_redacted_sentinel(loaded):
+                    raise ValidationFailedError("config.json contains reserved redaction sentinel.")
+                raw = loaded
+            company_raw = raw.get("company")
+            company_map = dict(company_raw) if isinstance(company_raw, dict) else {}
+            if "external_effect_policy" in company_map:
+                return False
+            if "allow_live_connectors" in company_map and bool(
+                company_map["allow_live_connectors"]
+            ):
+                return False
+            company_map.pop("allow_live_connectors", None)
+            company_map["external_effect_policy"] = {
+                "read": "deny",
+                "internal_write": "deny",
+                "external_commit": "deny",
+                "financial_commit": "deny",
+            }
+            updated = dict(raw)
+            updated["company"] = company_map
+            validated = RuntimeConfig.model_validate(updated).model_dump(mode="json")
+            self._atomic_write(validated)
+            with self._lock:
+                self._cache = None
+            structlog.get_logger("sourdough.config").warning(
+                "legacy_live_connector_guard_materialized",
+                reason="legacy_live_connectors_without_explicit_effect_policy",
+                external_effect_policy=company_map["external_effect_policy"],
+            )
+            return True
+
     def read_authored(self) -> dict[str, Any]:
         """Load and validate authored config.json with legacy field normalization."""
         return self._read_authored()
