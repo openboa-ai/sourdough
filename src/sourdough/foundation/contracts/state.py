@@ -1,4 +1,4 @@
-"""Port 3: Bounded-context StateStore & UnitOfWork Protocols (20 Core OS tables)."""
+"""Port 3: Bounded-context StateStore & UnitOfWork Protocols (21 Core OS tables)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ from typing import Literal, Protocol, TypedDict, Unpack
 from sourdough.foundation.contracts.state_models import (
     AgentRecord,
     AgentStatus,
+    ApprovalRequestRecord,
+    ApprovalStatus,
     ArtifactKind,
     ArtifactRecord,
     AuditLogRecord,
@@ -43,6 +45,7 @@ from sourdough.foundation.contracts.state_models import (
     WorkRelationKind,
     WorkRelationRecord,
     WorkStatus,
+    WorkSubtreeUsage,
 )
 
 
@@ -278,6 +281,12 @@ class CollabStore(Protocol):
         self, agent_id: str, *, after_entry_id: int = 0, limit: int = 50
     ) -> Sequence[tuple[WorkEntryRecord, WorkItemRecord]]: ...
     def get_work_execution_stats(self, work_id: str) -> WorkExecutionStats: ...
+    def get_work_subtree_usage(
+        self,
+        work_ids: Sequence[str],
+        *,
+        candidate_shift_ids: Sequence[str] | None = None,
+    ) -> WorkSubtreeUsage: ...
 
 
 class OutboxStateOptions(TypedDict, total=False):
@@ -313,6 +322,18 @@ class ConnectorStore(Protocol):
     def list_outbox(
         self, *, states: Sequence[OutboxState] | None = None, limit: int = 50
     ) -> Sequence[ConnectorOutboxRecord]: ...
+
+    def find_succeeded_outbox_ids(
+        self,
+        *,
+        connector_id: str | None = None,
+        action_names: Sequence[str] = (),
+        action_suffix: str | None = None,
+        work_id: str | None = None,
+        idempotency_key: str | None = None,
+        min_created_at_ns: int | None = None,
+        limit: int = 10,
+    ) -> tuple[str, ...]: ...
     def count_outbox_for_connector(
         self,
         connector_id: str,
@@ -364,6 +385,8 @@ class LedgerStore(Protocol):
     def list_transactions(
         self, *, status: LedgerTxStatus | None = None, limit: int = 50
     ) -> Sequence[LedgerTransactionRecord]: ...
+
+    def find_posted_tx_by_source_ref(self, source_ref: str) -> str | None: ...
     def list_entries(self, tx_id: str) -> Sequence[LedgerEntryRecord]: ...
     def compute_balances(self) -> Sequence[DerivedAccountBalance]: ...
     def record_usage(self, usage: UsageRecord) -> bool: ...
@@ -401,6 +424,79 @@ class ArtifactStore(Protocol):
     ) -> Sequence[ArtifactRecord]: ...
 
 
+class ApprovalStore(Protocol):
+    """Durable dual-control approval request store (atomic decide + single-use consume)."""
+
+    def create(self, record: ApprovalRequestRecord) -> ApprovalRequestRecord: ...
+    def get(self, approval_id: str) -> ApprovalRequestRecord | None: ...
+    def find_matching_pending(
+        self,
+        *,
+        requester_id: str,
+        action: str,
+        resource: str,
+        args_hash: str,
+        now_ns: int,
+    ) -> ApprovalRequestRecord | None: ...
+    def find_matching_approved(
+        self,
+        *,
+        requester_id: str,
+        action: str,
+        resource: str,
+        args_hash: str,
+        now_ns: int,
+    ) -> ApprovalRequestRecord | None: ...
+    def list(
+        self,
+        *,
+        status: ApprovalStatus | None = None,
+        requester_id: str | None = None,
+        work_id: str | None = None,
+        limit: int = 50,
+        now_ns: int | None = None,
+    ) -> Sequence[ApprovalRequestRecord]: ...
+    def list_human_gate_candidates(
+        self,
+        work_id: str,
+        *,
+        now_ns: int,
+        action: str | None = None,
+        exclude_deciders: Sequence[str] = (),
+        allowed_deciders: Sequence[str] | None = None,
+        limit: int = 200,
+    ) -> Sequence[ApprovalRequestRecord]: ...
+    def decide(
+        self,
+        approval_id: str,
+        *,
+        status: ApprovalStatus,
+        decided_by: str,
+        decision_note: str = "",
+        consumed_at_ns: int | None = None,
+        executed_at_ns: int | None = None,
+    ) -> ApprovalRequestRecord: ...
+    def consume(
+        self,
+        approval_id: str,
+        *,
+        requester_id: str,
+        action: str,
+        resource: str,
+        args_hash: str,
+        now_ns: int,
+    ) -> ApprovalRequestRecord | None: ...
+    def mark_execution_outcome(
+        self,
+        approval_id: str,
+        *,
+        status: Literal["executed", "failed"],
+        executed_at_ns: int,
+        decision_note: str | None = None,
+    ) -> ApprovalRequestRecord: ...
+    def expire_pending(self, *, now_ns: int, limit: int = 200) -> int: ...
+
+
 class UnitOfWork(Protocol):
     """Transactional unit of work composing all bounded-context Stores."""
 
@@ -422,6 +518,8 @@ class UnitOfWork(Protocol):
     def board(self) -> BoardStateStore: ...
     @property
     def artifacts(self) -> ArtifactStore: ...
+    @property
+    def approvals(self) -> ApprovalStore: ...
 
     def __enter__(self) -> UnitOfWork: ...
     def __exit__(
@@ -447,6 +545,9 @@ class StateStore(Protocol):
 __all__ = [
     "AgentRecord",
     "AgentStore",
+    "ApprovalRequestRecord",
+    "ApprovalStatus",
+    "ApprovalStore",
     "ArtifactKind",
     "ArtifactRecord",
     "ArtifactStore",
@@ -481,4 +582,5 @@ __all__ = [
     "WorkExecutionStats",
     "WorkItemRecord",
     "WorkRelationRecord",
+    "WorkSubtreeUsage",
 ]

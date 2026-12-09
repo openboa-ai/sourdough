@@ -23,6 +23,13 @@ from sourdough.runtime.proxy.admin_schemas_connectors import (
     AppViewListResponse,
     AppViewRenderResponse,
 )
+from sourdough.runtime.proxy.admin_schemas_governance import (
+    ApprovalDecideRequest,
+    ApprovalDecideResponse,
+    ApprovalListResponse,
+    WorkValidateRequest,
+    WorkValidationResponse,
+)
 from sourdough.runtime.proxy.admin_schemas_ops import (
     BriefingListResponse,
     InboxActionResponse,
@@ -196,9 +203,75 @@ def _register_recovery_and_view_routes(router: APIRouter, deps: AdminIngressDeps
         return dto_to_dict(await prod.render_app_view(view_id, actor_id=actor, refresh=refresh))
 
 
+def _register_governance_routes(router: APIRouter, deps: AdminIngressDeps) -> None:
+    @router.get(
+        "/v1/admin/approvals",
+        operation_id="list_approvals",
+        tags=["operations"],
+        response_model=ApprovalListResponse,
+    )
+    async def list_approvals(
+        request: Request,
+        status: str | None = Query(default=None),
+        requester_id: str | None = Query(default=None),
+        work_id: str | None = Query(default=None),
+        limit: Annotated[Limit100Query, Query()] = 100,
+    ) -> dict[str, Any]:
+        prod = _require_prod(deps, "Approvals")
+        actor = extract_admin_actor(request, deps)
+        return dto_to_dict(
+            await prod.list_approvals(
+                status=status or None,
+                requester_id=requester_id or None,
+                work_id=work_id or None,
+                limit=limit,
+                actor_id=actor,
+            )
+        )
+
+    @router.post(
+        "/v1/admin/approvals/{approval_id}/decide",
+        operation_id="decide_approval",
+        tags=["operations"],
+        response_model=ApprovalDecideResponse,
+    )
+    async def decide_approval(
+        approval_id: str,
+        request: Request,
+        body: ApprovalDecideRequest,
+    ) -> dict[str, Any]:
+        prod = _require_prod(deps, "Approvals decide")
+        actor = extract_admin_actor(request, deps)
+        return dto_to_dict(
+            await prod.decide_approval(
+                approval_id,
+                decision=body.decision,
+                note=body.note,
+                actor_id=actor,
+            )
+        )
+
+    @router.post(
+        "/v1/admin/work/{work_id}/validate",
+        operation_id="validate_work",
+        tags=["operations"],
+        response_model=WorkValidationResponse,
+    )
+    async def validate_work(
+        work_id: str,
+        request: Request,
+        body: WorkValidateRequest | None = None,
+    ) -> dict[str, Any]:
+        prod = _require_prod(deps, "Work validate")
+        actor = extract_admin_actor(request, deps)
+        dry_run = body.dry_run if body is not None else False
+        return dto_to_dict(await prod.validate_work(work_id, dry_run=dry_run, actor_id=actor))
+
+
 def build_production_admin_router(deps: AdminIngressDeps) -> APIRouter:
     """Build FastAPI router for :8080 oversight, work approval, inbox/outbox & App Views."""
     router = APIRouter()
     _register_oversight_routes(router, deps)
     _register_recovery_and_view_routes(router, deps)
+    _register_governance_routes(router, deps)
     return router

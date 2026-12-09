@@ -15,6 +15,7 @@ from sourdough.company.work.events import (
     normalize_feedback_hash,
     resolve_active_agent_target,
 )
+from sourdough.company.work.models import CreateWorkInput, UpdateWorkInput
 from sourdough.foundation.contracts.events import EventEnvelope
 from sourdough.foundation.contracts.state import UnitOfWork
 from sourdough.foundation.contracts.state_models import (
@@ -23,6 +24,7 @@ from sourdough.foundation.contracts.state_models import (
     WorkHealth,
     WorkItemRecord,
     WorkKind,
+    WorkRelationRecord,
 )
 from sourdough.foundation.contracts.types import (
     AGENT_ID_PATTERN,
@@ -462,3 +464,70 @@ def execute_add_entry(
         ),
     )
     return WorkEntryResult(saved, False, work, resolved_el_id, targets, tuple(events))
+
+
+def validate_create_input(req: CreateWorkInput) -> None:
+    if not req.title.strip():
+        raise ValidationFailedError("Work item title cannot be empty.")
+    if not (0 <= req.priority <= 4):
+        raise ValidationFailedError("Work item priority must be between 0 and 4.")
+    if req.kind not in {"initiative", "work"}:
+        raise ValidationFailedError("Work item kind must be 'initiative' or 'work'.")
+    if req.status not in {"open", "triage"}:
+        raise ValidationFailedError("Initial work status must be 'open' or 'triage'.")
+
+
+def check_create_targets(uow: UnitOfWork, req: CreateWorkInput) -> bool:
+    has_open_blocker = False
+    for bid in req.blocked_by:
+        blocker = uow.collab.get_work_item(bid)
+        if blocker is None:
+            raise NotFoundError(f"Blocker work item '{bid}' not found.")
+        if blocker.status != "done":
+            has_open_blocker = True
+    for target_id in (*req.follows_up, *req.relates_to):
+        if uow.collab.get_work_item(target_id) is None:
+            raise NotFoundError(f"Related work item '{target_id}' not found.")
+    return has_open_blocker
+
+
+def attach_create_relations(
+    uow: UnitOfWork, saved: WorkItemRecord, req: CreateWorkInput, *, now_ns: int
+) -> None:
+    for bid in req.blocked_by:
+        uow.collab.add_relation(
+            WorkRelationRecord(bid, saved.work_id, "blocks", req.created_by, now_ns)
+        )
+    for fid in req.follows_up:
+        uow.collab.add_relation(
+            WorkRelationRecord(saved.work_id, fid, "follows_up", req.created_by, now_ns)
+        )
+    for rid in req.relates_to:
+        uow.collab.add_relation(
+            WorkRelationRecord(saved.work_id, rid, "relates_to", req.created_by, now_ns)
+        )
+
+
+def apply_relation_edits(
+    uow: UnitOfWork, cur: WorkItemRecord, req: UpdateWorkInput, *, now_ns: int
+) -> None:
+    for bid in req.add_blocked_by:
+        if uow.collab.get_work_item(bid) is None:
+            raise NotFoundError(f"Blocker work item '{bid}' not found.")
+        uow.collab.add_relation(
+            WorkRelationRecord(bid, cur.work_id, "blocks", req.actor_id, now_ns)
+        )
+    for bid in req.remove_blocked_by:
+        uow.collab.remove_relation(bid, cur.work_id, "blocks")
+    for fid in req.add_follows_up:
+        if uow.collab.get_work_item(fid) is None:
+            raise NotFoundError(f"Follow-up target work item '{fid}' not found.")
+        uow.collab.add_relation(
+            WorkRelationRecord(cur.work_id, fid, "follows_up", req.actor_id, now_ns)
+        )
+    for rid in req.add_relates_to:
+        if uow.collab.get_work_item(rid) is None:
+            raise NotFoundError(f"Related work item '{rid}' not found.")
+        uow.collab.add_relation(
+            WorkRelationRecord(cur.work_id, rid, "relates_to", req.actor_id, now_ns)
+        )

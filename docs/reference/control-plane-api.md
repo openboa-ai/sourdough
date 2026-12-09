@@ -15,7 +15,7 @@ Bound strictly to the internal sandbox network. Authenticated exclusively via `A
 |---|---|---|
 | `GET` | `/v1/actions` | List authorized action descriptors for the active shift |
 | `GET` | `/v1/actions/{action}` | Describe input schema and metadata for one authorized action |
-| `POST` | `/v1/actions/call` | Invoke a Core or connector action through `ActionGateway` |
+| `POST` | `/v1/actions/call` | Invoke a Core or connector action through `ActionGateway` (supports optional `approval_id`; attaches `meta.budget_notice` at `>= 80%` utilization) |
 | `GET`, `POST`, `PUT`, `DELETE` | `/v1/llm/{provider}/{path:path}` | Authenticated, budget-checked, metered LLM upstream proxy |
 | `GET`, `POST` | `/v1/git/repo.git/{path:path}` | Git Smart HTTP proxy behind native `pre-receive` path/redaction gate |
 
@@ -77,6 +77,9 @@ Implemented on **FastAPI** with typed Pydantic v2 request/response schemas (`src
 | `GET` | `/v1/admin/shifts/{shift_id}/transcript` | Inspect scrubbed shift NDJSON transcript |
 | `POST` | `/v1/admin/agents/{agent_id}/steer` | 3-mode steer (`follow_up`, `interrupt`, `emergency_pause`) |
 | `POST` | `/v1/admin/work/{work_id}/approve` | Board approval / merge sign-off on a work item |
+| `POST` | `/v1/admin/work/{work_id}/validate` | Evaluate `validation_spec_json` on Plane 1 and stamp an unforgeable `system` verification receipt |
+| `GET` | `/v1/admin/approvals` | List dual-control `approval_requests` filtered by status, requester, or work item |
+| `POST` | `/v1/admin/approvals/{approval_id}/decide` | Approve or reject a pending request (executes local Core actions atomically under CAS; wakes requester for external actions) |
 | `GET` | `/v1/admin/briefings` | List executive briefings |
 | `GET` | `/v1/admin/inbox` | Inspect queued/dead-letter inbox items |
 | `POST` | `/v1/admin/inbox/{item_id}/retry` | Retry a failed/dead-letter inbox item |

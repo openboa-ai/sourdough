@@ -45,24 +45,40 @@ def build_git_auth_env(proxy_url: str, shift_token: str) -> dict[str, str]:
     }
 
 
-def sync_repo_in_sandbox(
+def _apply_oracle_sparse_exclusion(
     runtime: SandboxRuntime,
     handle: SandboxHandle,
     mount: RepoMountSpec,
     *,
-    shift_token: str,
-    ctx: GitSyncContext | None = None,
-) -> str:
-    """Clone or fast-forward pull /repo inside Plane 2 via Plane 1 Git Proxy."""
-    env = build_git_auth_env(mount.proxy_url, shift_token)
-    check_rc, _, _ = exec_git(
+    env: dict[str, str],
+) -> None:
+    """Exclude Board-only held-out oracles from non-Board implementer checkouts."""
+    exec_git(
         runtime,
         handle,
-        argv=("git", "rev-parse", "--is-inside-work-tree"),
+        argv=(
+            "git",
+            "sparse-checkout",
+            "set",
+            "--no-cone",
+            "/*",
+            "!.sourdough/oracles",
+            "!.sourdough/oracles/**",
+        ),
         cwd=mount.mount_path,
         env=env,
     )
-    if check_rc != 0:
+
+
+def _clone_repo_in_sandbox(
+    runtime: SandboxRuntime,
+    handle: SandboxHandle,
+    mount: RepoMountSpec,
+    *,
+    env: dict[str, str],
+    exclude_oracles: bool,
+) -> None:
+    if not exclude_oracles:
         rc, _, err = exec_git(
             runtime,
             handle,
@@ -72,15 +88,125 @@ def sync_repo_in_sandbox(
         )
         if rc != 0:
             raise PreconditionFailedError(f"Sandbox git clone failed: {err}")
-    else:
-        clear_stale_index_lock(runtime, handle, mount, env=env)
+        return
+
+    rc, _, err = exec_git(
+        runtime,
+        handle,
+        argv=(
+            "git",
+            "clone",
+            "--filter=blob:none",
+            "--no-checkout",
+            "--branch",
+            mount.branch,
+            mount.proxy_url,
+            mount.mount_path,
+        ),
+        cwd="/tmp",
+        env=env,
+    )
+    if rc != 0:
         rc, _, err = exec_git(
             runtime,
             handle,
-            argv=("git", "fetch", "origin", mount.branch),
+            argv=(
+                "git",
+                "clone",
+                "--no-checkout",
+                "--branch",
+                mount.branch,
+                mount.proxy_url,
+                mount.mount_path,
+            ),
+            cwd="/tmp",
+            env=env,
+        )
+        if rc != 0:
+            raise PreconditionFailedError(f"Sandbox git clone failed: {err}")
+    _apply_oracle_sparse_exclusion(runtime, handle, mount, env=env)
+    co_rc, _, co_err = exec_git(
+        runtime,
+        handle,
+        argv=("git", "checkout", mount.branch),
+        cwd=mount.mount_path,
+        env=env,
+    )
+    if co_rc != 0:
+        raise PreconditionFailedError(f"Sandbox git checkout failed: {co_err}")
+
+
+def _ensure_partial_clone_filter(
+    runtime: SandboxRuntime,
+    handle: SandboxHandle,
+    mount: RepoMountSpec,
+    *,
+    env: dict[str, str],
+) -> None:
+    """Migrate pre-upgrade full clones to promisor blobless fetches before hitting oracle wall."""
+    for key, val in (
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.partialclonefilter", "blob:none"),
+    ):
+        exec_git(
+            runtime,
+            handle,
+            argv=("git", "config", key, val),
             cwd=mount.mount_path,
             env=env,
         )
+
+
+def sync_repo_in_sandbox(
+    runtime: SandboxRuntime,
+    handle: SandboxHandle,
+    mount: RepoMountSpec,
+    *,
+    shift_token: str,
+    ctx: GitSyncContext | None = None,
+    exclude_oracles: bool | None = None,
+) -> str:
+    """Clone or fast-forward pull /repo inside Plane 2 via Plane 1 Git Proxy."""
+    should_exclude = bool(mount.agent_dir.strip()) if exclude_oracles is None else exclude_oracles
+    env = build_git_auth_env(mount.proxy_url, shift_token)
+    check_rc, _, _ = exec_git(
+        runtime,
+        handle,
+        argv=("git", "rev-parse", "--is-inside-work-tree"),
+        cwd=mount.mount_path,
+        env=env,
+    )
+    if check_rc != 0:
+        _clone_repo_in_sandbox(runtime, handle, mount, env=env, exclude_oracles=should_exclude)
+    else:
+        clear_stale_index_lock(runtime, handle, mount, env=env)
+        if should_exclude:
+            _apply_oracle_sparse_exclusion(runtime, handle, mount, env=env)
+            _ensure_partial_clone_filter(runtime, handle, mount, env=env)
+            rc, _, err = exec_git(
+                runtime,
+                handle,
+                argv=("git", "fetch", "--filter=blob:none", "origin", mount.branch),
+                cwd=mount.mount_path,
+                env=env,
+            )
+            if rc != 0:
+                rc, _, err = exec_git(
+                    runtime,
+                    handle,
+                    argv=("git", "fetch", "origin", mount.branch),
+                    cwd=mount.mount_path,
+                    env=env,
+                )
+        else:
+            rc, _, err = exec_git(
+                runtime,
+                handle,
+                argv=("git", "fetch", "origin", mount.branch),
+                cwd=mount.mount_path,
+                env=env,
+            )
         if rc != 0:
             raise PreconditionFailedError(f"Sandbox git fetch failed: {err}")
         co_rc, _, _ = exec_git(
@@ -97,6 +223,8 @@ def sync_repo_in_sandbox(
             )
         if co_rc != 0 or pull_rc != 0:
             reconcile_clone_to_origin(runtime, handle, mount, env=env, ctx=ctx)
+        if should_exclude:
+            _apply_oracle_sparse_exclusion(runtime, handle, mount, env=env)
 
     _, sha, _ = exec_git(
         runtime, handle, argv=("git", "rev-parse", "HEAD"), cwd=mount.mount_path, env=env

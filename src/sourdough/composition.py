@@ -16,6 +16,7 @@ from sourdough.company import (
     AdminHandlerDeps,
     AdminProductionDeps,
     AgentService,
+    ApprovalService,
     AuditService,
     BootstrapDeps,
     BudgetGuardDeps,
@@ -32,6 +33,7 @@ from sourdough.company import (
     ShiftProgressUpdate,
     TimerScheduler,
     WorkBoardService,
+    WorkValidationService,
 )
 from sourdough.foundation.config import ConfigManager, RuntimeConfig
 from sourdough.foundation.contracts.admin import BackendPortHealthDto
@@ -369,6 +371,8 @@ class AdminStackInput:
     has_secret_fn: Callable[[str], bool] | None = None
     alerts_provider: Callable[[], Sequence[Mapping[str, Any]]] | None = None
     budget_status_provider: Callable[[], Mapping[str, Any] | None] | None = None
+    approvals: ApprovalService | None = None
+    validation: WorkValidationService | None = None
 
 
 def build_active_alerts_provider(
@@ -478,6 +482,8 @@ def build_admin_stack(
             audit=inp.audit,
             alerts_provider=inp.alerts_provider,
             budget_status_provider=inp.budget_status_provider,
+            approvals=inp.approvals,
+            validation=inp.validation,
         )
     )
     return admin_handler, admin_audit, admin_prod

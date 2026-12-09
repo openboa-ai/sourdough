@@ -14,10 +14,14 @@ import structlog
 
 from sourdough.company.governance import (
     ActionCandidate,
+    ApprovalRequestInput,
+    ApprovalService,
     AuditEventInput,
     AuditService,
     OperationalPauseService,
     PolicyService,
+    compute_args_hash,
+    serialize_approval_record,
 )
 from sourdough.company.handlers import ActionSpec
 from sourdough.foundation.contracts.execution import ShiftActionSummary, ShiftActionTrace
@@ -187,10 +191,12 @@ def _resolve_result_provenance(
 
 @dataclass(frozen=True, slots=True)
 class ActionGatewayHooks:
-    """Optional audit & live action observer hooks injected at construction."""
+    """Optional audit, approval, budget-notice & live action observer hooks."""
 
     audit: AuditService | None = None
     on_shift_action: Callable[[str, str, ShiftActionTrace], object] | None = None
+    approvals: ApprovalService | None = None
+    budget_notice_provider: Callable[[str, str | None], Mapping[str, Any] | None] | None = None
 
 
 class ActionGateway:
@@ -219,6 +225,8 @@ class ActionGateway:
             h.on_shift_action
         )
         self._audit: AuditService | None = h.audit
+        self._approvals: ApprovalService | None = h.approvals
+        self._budget_notice_provider = h.budget_notice_provider
 
     def _record_shift_action(self, request: ActionCallRequest, trace: ShiftActionTrace) -> None:
         self._action_recorder.record(request.shift_id, trace)
@@ -325,6 +333,125 @@ class ActionGateway:
             )
         return desc
 
+    def _resolve_budget_meta(self, request: ActionCallRequest) -> dict[str, Any]:
+        if self._budget_notice_provider is None:
+            return {}
+        try:
+            notice = self._budget_notice_provider(request.actor_id, request.shift_id)
+        except Exception as exc:
+            structlog.get_logger().warning("budget_notice_provider_failed", error=str(exc))
+            return {}
+        return {"budget_notice": dict(notice)} if notice else {}
+
+    async def _authorize_or_request_approval(
+        self,
+        request: ActionCallRequest,
+        *,
+        resource: str,
+        context: Mapping[str, Any],
+    ) -> tuple[ActionCallResult | None, str | None]:
+        decision = self._policies.authorize(
+            actor_id=request.actor_id,
+            action=request.action,
+            resource=resource,
+            context=context,
+            shift_id=request.shift_id,
+            record_audit=True,
+        )
+        if decision.allowed:
+            return None, None
+        if not decision.requires_approval:
+            raise PolicyDeniedError(
+                f"Actor '{request.actor_id}' denied '{request.action}' on '{resource}' "
+                f"({decision.reason_code}).",
+                hint="Inspect active policy bindings or request scoped delegation from Board.",
+            )
+        if request.action == "config.stage_patch":
+            # config.stage_patch itself validates patches and creates a Board-required approval.
+            return None, None
+        if self._approvals is None:
+            raise PolicyDeniedError(
+                f"Action '{request.action}' on '{resource}' requires approval "
+                "(approval service not configured).",
+                hint="Configure ApprovalService or request an unconditional allow grant.",
+            )
+        args_hash = compute_args_hash(request.action, resource, request.args)
+        if request.dry_run:
+            return (
+                ActionCallResult(
+                    action=request.action,
+                    data={
+                        "status": "approval_required",
+                        "dry_run": True,
+                        "action": request.action,
+                        "resource": resource,
+                        "args_hash": args_hash,
+                    },
+                    trace_id=request.trace_id or current_trace_id(),
+                    mutating=False,
+                    meta=self._resolve_budget_meta(request),
+                ),
+                None,
+            )
+        consumed = self._approvals.consume_approved(
+            approval_id=request.approval_id,
+            requester_id=request.actor_id,
+            action=request.action,
+            resource=resource,
+            args_hash=args_hash,
+        )
+        if consumed is not None:
+            return None, consumed.approval_id
+        if request.approval_id:
+            if self._audit is not None:
+                self._audit.record(
+                    AuditEventInput(
+                        actor_id=request.actor_id,
+                        action=request.action,
+                        resource=resource,
+                        outcome="denied",
+                        reason_code="approval_invalid_or_consumed",
+                        shift_id=request.shift_id,
+                        metadata={"approval_id": request.approval_id},
+                    )
+                )
+            raise PolicyDeniedError(
+                f"Approval '{request.approval_id}' is missing, expired, mismatched, "
+                "or already consumed.",
+                hint="Request a fresh approval matching the exact action, resource, and args.",
+            )
+        rec, deduped = await self._approvals.request_approval(
+            ApprovalRequestInput(
+                requester_id=request.actor_id,
+                action=request.action,
+                resource=resource,
+                args=request.args,
+            )
+        )
+        return (
+            ActionCallResult(
+                action=request.action,
+                data={
+                    "status": "pending_approval",
+                    "approval_id": rec.approval_id,
+                    "deduplicated": deduped,
+                    "action": rec.action,
+                    "resource": rec.resource,
+                    "args_hash": rec.args_hash,
+                    "expires_at_ns": rec.expires_at_ns,
+                    "approval": serialize_approval_record(rec),
+                },
+                trace_id=request.trace_id or current_trace_id(),
+                mutating=False,
+                meta=self._resolve_budget_meta(request),
+            ),
+            None,
+        )
+
+    def _mark_consumed_failed(self, approval_id: str | None, error: str) -> None:
+        if approval_id is not None and self._approvals is not None:
+            self._approvals.record_consumed_outcome(approval_id, succeeded=False, error=error)
+
     async def _run_authorized(
         self,
         request: ActionCallRequest,
@@ -338,17 +465,26 @@ class ActionGateway:
         eff_mutating = (
             descriptor.mutating if mutating is None else mutating
         ) and not request.dry_run
+        consumed_approval_id: str | None = None
         try:
-            self._policies.require_allowed(
-                actor_id=request.actor_id,
-                action=request.action,
-                resource=resource,
-                context=context,
-                shift_id=request.shift_id,
+            pending_result, consumed_approval_id = await self._authorize_or_request_approval(
+                request, resource=resource, context=context
             )
+            if pending_result is not None:
+                self._record_shift_action(
+                    request,
+                    ShiftActionTrace(
+                        action=request.action,
+                        mutating=False,
+                        outcome="allowed",
+                        resource=resource,
+                    ),
+                )
+                return pending_result
             self._repeat_guard.check_and_record(request.shift_id, request.action, request.args)
             data = await handler(request)
         except (PolicyDeniedError, ThrashingDetectedError) as exc:
+            self._mark_consumed_failed(consumed_approval_id, exc.message)
             if isinstance(exc, ThrashingDetectedError) and self._audit is not None:
                 self._audit.record(
                     AuditEventInput(
@@ -372,6 +508,7 @@ class ActionGateway:
             )
             raise
         except SourdoughError as exc:
+            self._mark_consumed_failed(consumed_approval_id, exc.message)
             conn_name = _extract_connector_name(request.action, request.args)
             if conn_name is not None:
                 exc.with_provenance(
@@ -388,6 +525,11 @@ class ActionGateway:
                 ),
             )
             raise
+        except Exception as exc:
+            self._mark_consumed_failed(consumed_approval_id, type(exc).__name__)
+            raise
+        if consumed_approval_id is not None and self._approvals is not None:
+            self._approvals.record_consumed_outcome(consumed_approval_id, succeeded=True)
         self._record_shift_action(
             request,
             ShiftActionTrace(
@@ -403,6 +545,7 @@ class ActionGateway:
             trace_id=request.trace_id or current_trace_id(),
             mutating=eff_mutating,
             provenance=_resolve_result_provenance(request, data),
+            meta=self._resolve_budget_meta(request),
         )
 
     def _check_shift_fencing(self, request: ActionCallRequest, spec: ActionSpec | None) -> None:

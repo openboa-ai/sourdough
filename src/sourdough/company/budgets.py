@@ -344,6 +344,76 @@ class CompanyBudgetGuard:
             return BudgetCheckDecision(False, f"agent:{clean_aid}", msg, next_mid_ns)
         return BudgetCheckDecision(allowed=True)
 
+    def current_config(self) -> RuntimeConfig:
+        """Return live RuntimeConfig snapshot from ConfigManager."""
+        return self._deps.config_mgr.current_config()
+
+    def inflight_usage_snapshot(self) -> tuple[UsageRecordInput, ...]:
+        """Return live non-destructive snapshot of active in-flight shift LLM usage."""
+        if self._deps.inflight_provider is None:
+            return ()
+        return tuple(self._deps.inflight_provider())
+
+    def evaluate_daily_pressure(
+        self,
+        agent_id: str,
+        *,
+        inflight_usage: Sequence[UsageRecordInput] | None = None,
+        soft_ratio: float = 0.80,
+    ) -> dict[str, Any] | None:
+        """Return a soft wrap-up notice dict when daily company or agent usage is in [80%, 100%)."""
+        cfg = self._deps.config_mgr.current_config()
+        if not cfg.budgets.enabled:
+            return None
+        live = (
+            inflight_usage
+            if inflight_usage is not None
+            else (self._deps.inflight_provider() if self._deps.inflight_provider else ())
+        )
+        day_start_ns, _ = utc_day_window_ns(self._clock.now_ns())
+        comp_usd, comp_tok, usd_map, tok_map = self._aggregate_daily(
+            cfg, day_start_ns=day_start_ns, inflight=live
+        )
+        b = cfg.budgets
+        clean_aid = normalize_agent_id(agent_id)
+        lim_usd, lim_tok = _effective_agent_limits(cfg, self._cached_override(clean_aid))
+        ag_usd = usd_map.get(clean_aid, 0)
+        ag_tok = tok_map.get(clean_aid, 0)
+        dimensions = (
+            ("company_daily_usd_minor", comp_usd, b.company_daily_usd_minor),
+            ("company_daily_tokens", comp_tok, b.company_daily_tokens),
+            ("agent_daily_usd_minor", ag_usd, lim_usd),
+            ("agent_daily_tokens", ag_tok, lim_tok),
+        )
+        peak_ratio = 0.0
+        peak_dim = ""
+        peak_used = 0
+        peak_limit = 0
+        for name, used, limit in dimensions:
+            if limit <= 0:
+                continue
+            ratio = used / limit
+            if ratio >= 1.0:
+                return None
+            if ratio > peak_ratio:
+                peak_ratio, peak_dim, peak_used, peak_limit = ratio, name, used, limit
+        if peak_ratio < soft_ratio:
+            return None
+        remaining = max(0, peak_limit - peak_used)
+        return {
+            "scope": "daily",
+            "dimension": peak_dim,
+            "utilization": round(peak_ratio, 4),
+            "used": peak_used,
+            "limit": peak_limit,
+            "remaining": remaining,
+            "message": (
+                f"Daily budget pressure ({int(peak_ratio * 100)}% of {peak_dim} used: "
+                f"{peak_used}/{peak_limit}, {remaining} remaining). "
+                "Wrap up current work cleanly, save state, and avoid unnecessary turns."
+            ),
+        }
+
     def validate_agent_override(self, req: BudgetOverrideRequest) -> str:
         """Pre-validate a budget override request before committing sibling agent mutations."""
         cfg = self._deps.config_mgr.current_config()
@@ -437,6 +507,10 @@ class CompanyBudgetGuard:
             uow.commit()
         self.after_override_committed(clean_aid, entry, actor_id=req.actor_id, now_ns=now_ns)
         return entry
+
+    def inflight_usage(self) -> Sequence[UsageRecordInput]:
+        """Return live in-flight usage records from the LLM proxy tracker (zero I/O)."""
+        return self._deps.inflight_provider() if self._deps.inflight_provider else ()
 
     def snapshot(self) -> dict[str, Any]:
         """Return authoritative daily budget status for :8080 Board overview & Finance UI."""

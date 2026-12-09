@@ -1,29 +1,29 @@
 # Schema & Configuration Reference
 
-This page is the single authoritative reference for Sourdough's **20 Core Database Tables** (`CORE_METADATA`), **3 Transport-Private Tables**, and **`RuntimeConfig` (`config.json`)**.
+This page is the single authoritative reference for Sourdough's **21 Core Database Tables** (`CORE_METADATA`), **3 Transport-Private Tables**, and **`RuntimeConfig` (`config.json`)**.
 
 ---
 
-## 1. Core Database Tables (20 Tables in `CORE_METADATA`)
+## 1. Core Database Tables (21 Tables in `CORE_METADATA`)
 
-Defined via SQLAlchemy 2.0 Core in `src/sourdough/foundation/storage/` and migrated via Alembic (`0001`..`0009`):
+Defined via SQLAlchemy 2.0 Core in `src/sourdough/foundation/storage/` and migrated via Alembic (`0001`..`0010`):
 
-| Bounded Context | Schema Module | Tables (20 Total) |
+| Bounded Context | Schema Module | Tables (21 Total) |
 |---|---|---|
 | **Org & Identity** | `schema.py` | `agents` |
-| **Dynamic IAM** | `schema.py` | `policies`, `policy_statements`, `policy_bindings` |
+| **Dynamic IAM & Approvals** | `schema.py` | `policies`, `policy_statements` *(`effect IN ('allow', 'deny', 'require_approval')`)*, `policy_bindings`, `approval_requests` |
 | **Scheduling & Execution** | `schema.py` | `event_subscriptions`, `timers`, `inbox`, `shifts` |
-| **Work & Collaboration** | `schema.py`, `schema_work.py` | `work_items`, `work_entries`, `work_relations` |
+| **Work & Collaboration** | `schema.py`, `schema_work.py` | `work_items` *(includes `validation_spec_json`, `validation_status`, `budget_usd_minor`, `budget_tokens`, `budget_max_shifts`)*, `work_entries`, `work_relations` |
 | **External Connectors** | `schema.py` | `connectors`, `connector_outbox` |
 | **Artifacts & Spills** | `schema.py` | `artifacts` *(content-addressed `0o600` blobs under `<data_dir>/artifacts/<sha256[:2]>/<sha256>`)* |
 | **Audit & Board State** | `schema.py` | `audit_log`, `board_state` |
-| **Ledger & AI Usage** | `schema_ledger.py` | `ledger_accounts`, `ledger_transactions`, `ledger_entries`, `usage_records` |
+| **Ledger & AI Usage** | `schema_ledger.py` | `ledger_accounts`, `ledger_transactions`, `ledger_entries`, `usage_records` *(includes `router_reason`)* |
 
 ### Transport-Private Tables (3 Tables in `events.sqlite`)
 Owned exclusively by `SqlEventTransport` (`foundation/storage/event_stream.py`, `transport_metadata`):
 - `event_stream`, `event_consumer_offsets`, `event_outbox`.
 
-*(Planned additive evolution to **22 Core Tables** — adding only `approval_requests` and `operational_signals` — is specified in [RFC 04](../engineering/rfcs/04-validation-governance-readiness-and-signals.md).)*
+*(Planned additive evolution to **22 Core Tables** — adding `operational_signals` — is specified in [RFC 04](../engineering/rfcs/04-validation-governance-readiness-and-signals.md).)*
 
 ---
 

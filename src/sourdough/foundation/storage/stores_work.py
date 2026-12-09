@@ -55,6 +55,15 @@ def row_to_work(row: RowMapping) -> WorkItemRecord:
         version=int(row["version"]),
         due_at_ns=int(row["due_at_ns"]) if row["due_at_ns"] is not None else None,
         completed_at_ns=int(row["completed_at_ns"]) if row["completed_at_ns"] is not None else None,
+        validation_spec_json=row.get("validation_spec_json"),
+        validation_status=row.get("validation_status"),
+        budget_usd_minor=(
+            int(row["budget_usd_minor"]) if row.get("budget_usd_minor") is not None else None
+        ),
+        budget_tokens=int(row["budget_tokens"]) if row.get("budget_tokens") is not None else None,
+        budget_max_shifts=(
+            int(row["budget_max_shifts"]) if row.get("budget_max_shifts") is not None else None
+        ),
         created_at_ns=int(row["created_at_ns"]),
         updated_at_ns=int(row["updated_at_ns"]),
     )

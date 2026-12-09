@@ -7,7 +7,9 @@ import inspect
 import os
 import pathlib
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from typing import Any
 
 from sourdough.agent.adapters.acp import AcpAdapter
 from sourdough.agent.consolidation import ConsolidationPlanner
@@ -16,9 +18,12 @@ from sourdough.agent.sessions import JsonlSessionStore
 from sourdough.company import (
     ActionGateway,
     ActionGatewayHooks,
+    ActionSpec,
     AdminEventHub,
     AgentService,
     AgentServiceHooks,
+    ApprovalService,
+    ApprovalServiceHooks,
     ArtifactService,
     AuditService,
     CompanyDeliveryBudget,
@@ -44,7 +49,10 @@ from sourdough.company import (
     WatchdogConfig,
     WorkBoardHooks,
     WorkBoardService,
+    WorkValidationDeps,
+    WorkValidationService,
     build_core_action_catalog,
+    build_shift_budget_notice,
     import_legacy_board_ack,
 )
 from sourdough.company.connectors.plugin_loader import (
@@ -70,9 +78,11 @@ from sourdough.composition import (
 from sourdough.foundation.config import ConfigManager
 from sourdough.foundation.contracts.admin import BackendPortHealthDto
 from sourdough.foundation.contracts.events import EventTransport
-from sourdough.foundation.contracts.repos import RepoStore
+from sourdough.foundation.contracts.proxy import ActionCallRequest
+from sourdough.foundation.contracts.repos import BranchVerifier, RepoStore
 from sourdough.foundation.contracts.sandbox import SandboxRuntime
 from sourdough.foundation.contracts.secrets import SecretStore
+from sourdough.foundation.errors import NotFoundError
 from sourdough.foundation.storage import SqlStateStore
 from sourdough.foundation.telemetry import get_logger
 from sourdough.runtime.proxy import (
@@ -114,6 +124,57 @@ class ControlPlaneRuntime:
     event_hub: AdminEventHub
     server: DualListenerServer
     run_token: str = ""
+    approvals: ApprovalService | None = None
+    work_validation: WorkValidationService | None = None
+
+
+def _build_governance_and_catalog(
+    *,
+    deps: CoreCatalogDeps,
+    config_mgr: ConfigManager,
+    audit: AuditService,
+    branch_verifier: BranchVerifier,
+    connectors: ConnectorService,
+) -> tuple[ApprovalService, WorkValidationService, dict[str, ActionSpec]]:
+    """Wire ApprovalService (with local action executor), WorkValidationService & Core catalog."""
+    catalog_ref: dict[str, ActionSpec] = {}
+
+    async def _exec_local(
+        action: str, args: Mapping[str, Any], approver_id: str, requester_id: str
+    ) -> Mapping[str, Any]:
+        del requester_id
+        spec = catalog_ref.get(action)
+        if spec is None:
+            raise NotFoundError(f"Approved local action '{action}' is not registered.")
+        return await spec.handler(
+            ActionCallRequest(actor_id=approver_id, action=action, args=dict(args))
+        )
+
+    approvals = ApprovalService(
+        state=deps.state,
+        policies=deps.policies,
+        hooks=ApprovalServiceHooks(
+            config_mgr=config_mgr,
+            transport=deps.transport,
+            audit=audit,
+            local_executor=_exec_local,
+        ),
+    )
+    validation = WorkValidationService(
+        WorkValidationDeps(
+            state=deps.state,
+            config_provider=deps.config_provider,
+            repo=deps.repo,
+            branch_verifier=branch_verifier,
+            connectors=connectors,
+            policies=deps.policies,
+            pause_guard=deps.pause,
+            audit=audit,
+        )
+    )
+    catalog = build_core_action_catalog(replace(deps, approvals=approvals, validation=validation))
+    catalog_ref.update(catalog)
+    return approvals, validation, catalog
 
 
 def _build_connectors_service(
@@ -249,6 +310,7 @@ def build_control_plane(
             config_provider=_cfg_provider,
             repo=repo,
             audit=audit,
+            policies=policies,
             on_work_closed=context_vm.mark_work_closed,
         ),
     )
@@ -276,8 +338,8 @@ def build_control_plane(
     )
     artifacts = ArtifactService(state=state, data_dir=data_dir)
     delivery_budget = CompanyDeliveryBudget(artifacts=artifacts)
-    catalog = build_core_action_catalog(
-        CoreCatalogDeps(
+    approvals, work_validation, catalog = _build_governance_and_catalog(
+        deps=CoreCatalogDeps(
             state=state,
             config_provider=_cfg_provider,
             repo=repo,
@@ -290,7 +352,11 @@ def build_control_plane(
             publish_coordinator=publish_coordinator,
             transport=events,
             artifacts=artifacts,
-        )
+        ),
+        config_mgr=config_mgr,
+        audit=audit,
+        branch_verifier=branch_verifier,
+        connectors=connectors,
     )
     inbox_coordinator = InboxCoordinator(state)
     gateway = ActionGateway(
@@ -302,6 +368,10 @@ def build_control_plane(
         hooks=ActionGatewayHooks(
             audit=audit,
             on_shift_action=make_shift_action_observer(event_hub),
+            approvals=approvals,
+            budget_notice_provider=lambda aid, sid: build_shift_budget_notice(
+                state, budget_guard, actor_id=aid, shift_id=sid
+            ),
         ),
     )
 
@@ -336,6 +406,7 @@ def build_control_plane(
         context_vm=context_vm,
         hooks=DispatcherHooks(
             pause_guard=pause,
+            budget_guard=budget_guard,
             transport=events,
             sessions=sessions,
             repo=repo,
@@ -408,6 +479,8 @@ def build_control_plane(
                 watchdog=watchdog, llm_credentials=llm_credentials, plugin_health=plugin_health
             ),
             budget_status_provider=budget_guard.snapshot,
+            approvals=approvals,
+            validation=work_validation,
         )
     )
     sandbox_app = create_sandbox_proxy_app(
@@ -469,6 +542,8 @@ def build_control_plane(
         event_hub=event_hub,
         server=server,
         run_token=run_token,
+        approvals=approvals,
+        work_validation=work_validation,
     )
 
 

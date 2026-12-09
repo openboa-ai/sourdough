@@ -14,6 +14,12 @@ from sourdough.company.governance.agents import resolve_active_executive_targets
 from sourdough.company.governance.policy_service import is_board_actor
 from sourdough.company.work.board import UpdateWorkInput, WorkBoardService
 from sourdough.company.work.events import clean_agent_id
+from sourdough.company.work.validation_spec import (
+    RepoValidationSnapshot,
+    assert_work_validation_satisfied,
+    compute_oracle_tree_sha256,
+    snapshot_repo_for_validation,
+)
 from sourdough.foundation.checks_config import CHECKS_MANIFEST_FILE, parse_checks_manifest
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
@@ -69,7 +75,12 @@ class VerificationGateContext:
 
 
 def _has_authoritative_verification(
-    state: StateStore, *, work_id: str | None, commit_sha: str, manifest_sha256: str
+    state: StateStore,
+    *,
+    work_id: str | None,
+    commit_sha: str,
+    manifest_sha256: str,
+    oracle_tree_sha256: str = "",
 ) -> bool:
     if not work_id:
         return False
@@ -87,6 +98,7 @@ def _has_authoritative_verification(
             and meta.get("verified_by") == "plane1"
             and meta.get("commit_sha") == commit_sha
             and meta.get("checks_manifest_sha256") == manifest_sha256
+            and (not oracle_tree_sha256 or meta.get("oracle_tree_sha256") == oracle_tree_sha256)
             and meta.get("passed") is True
         ):
             return True
@@ -100,6 +112,7 @@ def _record_system_verification_entry(
     report: BranchVerificationReport,
     manifest_sha256: str,
     now_ns: int,
+    oracle_tree_sha256: str = "",
 ) -> None:
     if not work_id:
         return
@@ -108,6 +121,7 @@ def _record_system_verification_entry(
         "branch": report.branch,
         "commit_sha": report.commit_sha,
         "checks_manifest_sha256": manifest_sha256,
+        "oracle_tree_sha256": oracle_tree_sha256,
         "passed": report.passed,
         "checks": [
             {
@@ -161,8 +175,13 @@ async def enforce_plane1_verification_gate(ctx: VerificationGateContext) -> str 
             )
         head_sha = commits[0].sha
     manifest_sha256 = hashlib.sha256(raw_checks).hexdigest()
+    oracle_tree_sha256 = compute_oracle_tree_sha256(ctx.repo, default_branch=ctx.default_branch)
     if _has_authoritative_verification(
-        ctx.state, work_id=ctx.work_id, commit_sha=head_sha, manifest_sha256=manifest_sha256
+        ctx.state,
+        work_id=ctx.work_id,
+        commit_sha=head_sha,
+        manifest_sha256=manifest_sha256,
+        oracle_tree_sha256=oracle_tree_sha256,
     ):
         return head_sha
     if ctx.branch_verifier is None:
@@ -184,6 +203,7 @@ async def enforce_plane1_verification_gate(ctx: VerificationGateContext) -> str 
         report=report,
         manifest_sha256=manifest_sha256,
         now_ns=ctx.now_ns,
+        oracle_tree_sha256=oracle_tree_sha256,
     )
     if not report.passed:
         raise PreconditionFailedError(
@@ -408,6 +428,8 @@ class PublishCoordinator:
         cfg = self._config_provider()
         is_board = is_board_actor(req.actor_id, cfg)
         verified_head_sha: str | None = None
+        candidate_head_sha: str | None = None
+        pre_merge_snapshot: RepoValidationSnapshot | None = None
         if req.mode == "merge":
             target_work, _ = self._validate_merge_preconditions(req)
             if not req.dry_run:
@@ -420,6 +442,21 @@ class PublishCoordinator:
                         is_board_actor=is_board,
                     )
                 )
+                candidate_head_sha = preview.commit_sha
+                if (
+                    req.complete_work
+                    and target_work is not None
+                    and target_work.validation_spec_json is not None
+                ):
+                    pre_merge_snapshot = await asyncio.to_thread(
+                        snapshot_repo_for_validation,
+                        self._repo,
+                        default_branch=cfg.repo.default_branch,
+                    )
+                    with self._state.begin_read() as ro:
+                        assert_work_validation_satisfied(
+                            ro, target_work, repo_snapshot=pre_merge_snapshot
+                        )
                 verified_head_sha = await enforce_plane1_verification_gate(
                     VerificationGateContext(
                         state=self._state,
@@ -434,6 +471,11 @@ class PublishCoordinator:
                     )
                 )
 
+        validated_head_sha = (
+            next((b.sha for b in pre_merge_snapshot.branches if b.name == req.branch), None)
+            if pre_merge_snapshot is not None
+            else None
+        )
         res = self._repo.publish_change(
             PublishRequest(
                 mode=req.mode,
@@ -446,7 +488,7 @@ class PublishCoordinator:
                 complete_work=req.complete_work,
                 expected_work_version=req.expected_work_version,
                 is_board_actor=is_board,
-                expected_head_sha=verified_head_sha,
+                expected_head_sha=verified_head_sha or validated_head_sha,
             )
         )
         work_id: str | None = None
@@ -465,7 +507,11 @@ class PublishCoordinator:
             )
             if req.complete_work and target_work is not None and not req.dry_run:
                 saved, unblocked = await self._complete_merged_work(
-                    req, target_work, commit_sha=res.commit_sha
+                    req,
+                    target_work,
+                    commit_sha=res.commit_sha,
+                    candidate_commit_sha=candidate_head_sha,
+                    repo_validation_snapshot=pre_merge_snapshot,
                 )
                 work_id = saved.work_id
                 work_status = saved.status
@@ -489,6 +535,8 @@ class PublishCoordinator:
         target_work: WorkItemRecord,
         *,
         commit_sha: str | None,
+        candidate_commit_sha: str | None = None,
+        repo_validation_snapshot: RepoValidationSnapshot | None = None,
     ) -> tuple[WorkItemRecord, tuple[str, ...]]:
         """Transition already-merged work to done with bounded CAS retries on version drift."""
         current = target_work
@@ -505,6 +553,8 @@ class PublishCoordinator:
                         actor_id=req.actor_id,
                         status="done",
                         links=tuple(links),
+                        candidate_commit_sha=candidate_commit_sha,
+                        repo_validation_snapshot=repo_validation_snapshot,
                         trigger_loop_depth=req.trigger_loop_depth,
                         correlation_id=req.correlation_id,
                         causation_id=req.causation_id,

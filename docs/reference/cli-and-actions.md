@@ -1,6 +1,6 @@
 # CLI, Built-In Actions & Error Reference
 
-This page is the single authoritative inventory for both CLIs, all **31 built-in actions** (`27` static Core actions + `2` connector discovery/view actions + `2` Plane 1 Company App View read actions), and all **11 canonical error codes**.
+This page is the single authoritative inventory for both CLIs, all **34 built-in actions** (`30` static Core actions + `2` connector discovery/view actions + `2` Plane 1 Company App View read actions), and all **11 canonical error codes**.
 
 ---
 
@@ -33,7 +33,7 @@ Stdlib-only Plane 2 CLI talking exclusively to `:8000 /v1/actions*`:
 
 ---
 
-## 3. Built-In Action Catalog (31 Total)
+## 3. Built-In Action Catalog (34 Total)
 
 | Domain | Action | Mutating | Handler Owner |
 |---|---|---|---|
@@ -46,12 +46,15 @@ Stdlib-only Plane 2 CLI talking exclusively to `:8000 /v1/actions*`:
 | | `work.update` | Yes | `company/handlers/work.py` |
 | | `work.comment` | Yes | `company/handlers/work.py` |
 | | `work.record_outcome` | Yes | `company/handlers/work.py` |
+| | `work.validate` | Yes | `company/handlers/work.py` |
 | **Governance** | `agent.list` | No | `company/handlers/governance.py` |
 | | `agent.hire` | Yes | `company/handlers/governance.py` |
 | | `agent.update` | Yes | `company/handlers/governance.py` |
 | | `policy.list` | No | `company/handlers/policies.py` |
 | | `policy.upsert` | Yes | `company/handlers/policies.py` |
 | | `policy.binding` | Yes | `company/handlers/policies.py` |
+| **Approvals & Config** | `approval.list` | No | `company/handlers/approvals.py` |
+| | `config.stage_patch` | Yes | `company/handlers/approvals.py` |
 | **Scheduling** | `timer.list` | No | `company/handlers/scheduling.py` |
 | | `timer.set` | Yes | `company/handlers/scheduling.py` |
 | | `subscription.list` | No | `company/handlers/scheduling.py` |

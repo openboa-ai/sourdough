@@ -179,6 +179,7 @@ class StreamRequest:
     endpoint: ProviderEndpoint
     base_headers: dict[str, str] | None = None
     initial_cred: str = ""
+    router_reason: str | None = None
 
 
 def build_base_upstream_headers(raw_headers: Any) -> dict[str, str]:

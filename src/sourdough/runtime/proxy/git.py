@@ -3,23 +3,57 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import pathlib
+import re
 import subprocess
 import threading
+import zlib
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
+from urllib.parse import parse_qs
 
 from starlette.requests import Request
 from starlette.responses import Response
 
 from sourdough.foundation.contracts.proxy import PauseGuard, ShiftPrincipal
-from sourdough.foundation.errors import PolicyDeniedError, PreconditionFailedError, SourdoughError
+from sourdough.foundation.errors import (
+    PolicyDeniedError,
+    PreconditionFailedError,
+    SourdoughError,
+    ValidationFailedError,
+)
+from sourdough.foundation.protected_paths import is_oracle_path
 from sourdough.runtime.proxy.actions import authenticate_shift, error_response
 from sourdough.runtime.proxy.body import MAX_GIT_BODY_BYTES, read_bounded_body
 from sourdough.runtime.proxy.tokens import ShiftTokenRegistry
 
 _GIT_SUBPROCESS_TIMEOUT_SECONDS = 60.0
+_WANT_OID_RE = re.compile(rb"want ([0-9a-f]{40})")
+_ORACLE_OID_CACHE_MAX = 32
+_ORACLE_OID_CACHE: OrderedDict[tuple[str, str], frozenset[str]] = OrderedDict()
+_ORACLE_OID_CACHE_LOCK = threading.Lock()
+_GIT_READ_SEMAPHORE = threading.BoundedSemaphore(8)
+
+
+def _decode_git_request_body(raw_body: bytes, content_encoding: str) -> bytes:
+    """Decode optional gzip-compressed Git Smart HTTP bodies with strict output cap."""
+    if not content_encoding or content_encoding == "identity":
+        return raw_body
+    if content_encoding != "gzip":
+        raise ValidationFailedError(f"Unsupported Git HTTP Content-Encoding '{content_encoding}'.")
+    dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        out = dec.decompress(raw_body, MAX_GIT_BODY_BYTES + 1)
+    except zlib.error as exc:
+        raise ValidationFailedError(f"Invalid gzip Git HTTP body: {exc}") from None
+    if len(out) > MAX_GIT_BODY_BYTES or dec.unconsumed_tail:
+        raise ValidationFailedError(
+            f"Decompressed Git HTTP body exceeds limit ({MAX_GIT_BODY_BYTES} bytes)."
+        )
+    return out
 
 
 class GitPushTracker:
@@ -102,6 +136,7 @@ class _GitCgiCall:
     body: bytes
     principal: ShiftPrincipal
     default_branch: str
+    git_protocol: str = ""
 
 
 def _resolve_verified_hooks_dir(bare_repo_path: pathlib.Path) -> pathlib.Path | None:
@@ -123,6 +158,158 @@ def _resolve_verified_hooks_dir(bare_repo_path: pathlib.Path) -> pathlib.Path | 
     return hooks_dir if override else None
 
 
+def _repo_refs_fingerprint(bare_repo_path: pathlib.Path) -> str:
+    """Fast O(refs) SHA-256 fingerprint of all refs in bare_repo_path for oracle-OID caching."""
+    proc = subprocess.run(
+        [
+            "git",
+            "--git-dir",
+            str(bare_repo_path),
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+        ],
+        capture_output=True,
+        check=False,
+        timeout=10.0,
+    )
+    if proc.returncode != 0:
+        return ""
+    return hashlib.sha256(proc.stdout).hexdigest()
+
+
+def _scan_oracle_only_object_oids(bare_repo_path: pathlib.Path) -> frozenset[str]:
+    ora_proc = subprocess.run(
+        [
+            "git",
+            "--git-dir",
+            str(bare_repo_path),
+            "rev-list",
+            "--objects",
+            "--all",
+            "--",
+            ".sourdough/oracles",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15.0,
+    )
+    if ora_proc.returncode != 0 or not ora_proc.stdout.strip():
+        return frozenset()
+    oracle_oids = {
+        parts[0]
+        for line in ora_proc.stdout.splitlines()
+        if len(parts := line.strip().split(" ", 1)) == 2 and is_oracle_path(parts[1])
+    }
+    if not oracle_oids:
+        return frozenset()
+    all_proc = subprocess.run(
+        ["git", "--git-dir", str(bare_repo_path), "rev-list", "--objects", "--all"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15.0,
+    )
+    if all_proc.returncode == 0:
+        for line in all_proc.stdout.splitlines():
+            parts = line.strip().split(" ", 1)
+            if len(parts) == 2 and not is_oracle_path(parts[1]):
+                oracle_oids.discard(parts[0])
+    return frozenset(oracle_oids)
+
+
+def _oracle_only_object_oids(bare_repo_path: pathlib.Path) -> frozenset[str]:
+    """Return cached Git object OIDs reachable exclusively under .sourdough/oracles/**."""
+    refs_fp = _repo_refs_fingerprint(bare_repo_path)
+    cache_key = (str(bare_repo_path.resolve()), refs_fp)
+    if refs_fp:
+        with _ORACLE_OID_CACHE_LOCK:
+            cached = _ORACLE_OID_CACHE.get(cache_key)
+            if cached is not None:
+                _ORACLE_OID_CACHE.move_to_end(cache_key)
+                return cached
+    result = _scan_oracle_only_object_oids(bare_repo_path)
+    if refs_fp:
+        with _ORACLE_OID_CACHE_LOCK:
+            _ORACLE_OID_CACHE[cache_key] = result
+            _ORACLE_OID_CACHE.move_to_end(cache_key)
+            while len(_ORACLE_OID_CACHE) > _ORACLE_OID_CACHE_MAX:
+                _ORACLE_OID_CACHE.popitem(last=False)
+    return result
+
+
+def _wants_commit_or_tag(bare_repo_path: pathlib.Path, wanted_oids: Sequence[str]) -> bool:
+    if not wanted_oids:
+        return False
+    proc = subprocess.run(
+        [
+            "git",
+            "--git-dir",
+            str(bare_repo_path),
+            "cat-file",
+            "--batch-check=%(objecttype)",
+        ],
+        input=("\n".join(wanted_oids) + "\n").encode("ascii"),
+        capture_output=True,
+        check=False,
+        timeout=15.0,
+    )
+    if proc.returncode != 0:
+        return True
+    return any(t in {b"commit", b"tag"} for t in proc.stdout.splitlines())
+
+
+_SMART_HTTP_SERVICES = frozenset({"git-upload-pack", "git-receive-pack"})
+
+
+def _assert_smart_http_endpoint(method: str, subpath: str, query: str) -> None:
+    """Block dumb-HTTP object/pack/HEAD reads before ever invoking git http-backend."""
+    if "\x00" in subpath or "\\" in subpath or ".." in subpath.split("/"):
+        raise PolicyDeniedError(
+            "Invalid Git HTTP path.",
+            hint="Only Git Smart HTTP endpoints are permitted.",
+        )
+    clean = subpath.strip("/")
+    method_u = method.upper()
+    if method_u == "GET" and clean == "info/refs":
+        services = parse_qs(query).get("service", [])
+        if len(services) == 1 and services[0] in _SMART_HTTP_SERVICES:
+            return
+    if method_u == "POST" and clean in _SMART_HTTP_SERVICES:
+        return
+    raise PolicyDeniedError(
+        f"Dumb-HTTP or unsupported Git endpoint '{method_u} /{clean}' is blocked.",
+        hint="Use Git Smart HTTP (info/refs?service=git-upload-pack|git-receive-pack, "
+        "git-upload-pack, or git-receive-pack).",
+    )
+
+
+def _enforce_oracle_upload_pack_wall(call: _GitCgiCall) -> None:
+    """Block non-Board upload-pack fetches of held-out oracle blobs or unfiltered clones."""
+    if not call.path_info.endswith("git-upload-pack"):
+        return
+    if call.principal.allow_oracle_access:
+        return
+    raw_body = call.body
+    wanted = list(dict.fromkeys(m.decode("ascii") for m in _WANT_OID_RE.findall(raw_body)))
+    if not wanted:
+        return
+    oracle_oids = _oracle_only_object_oids(call.bare_repo_path)
+    if not oracle_oids:
+        return
+    if any(oid in oracle_oids for oid in wanted):
+        raise PolicyDeniedError(
+            "Held-out oracle objects under '.sourdough/oracles/**' cannot be fetched "
+            "by non-Board actors.",
+            hint="Oracles execute exclusively inside Plane 1 verification.",
+        )
+    if b"filter blob:none" not in raw_body and _wants_commit_or_tag(call.bare_repo_path, wanted):
+        raise PolicyDeniedError(
+            "Repository contains held-out oracles; non-Board fetch requires '--filter=blob:none'.",
+            hint="Use Plane 1 synced partial checkout without accessing '.sourdough/oracles/**'.",
+        )
+
+
 def _run_git_http_backend(call: _GitCgiCall) -> tuple[int, dict[str, str], bytes]:
     hooks_override = _resolve_verified_hooks_dir(call.bare_repo_path)
     env = {
@@ -142,10 +329,15 @@ def _run_git_http_backend(call: _GitCgiCall) -> tuple[int, dict[str, str], bytes
         "SOURDOUGH_PUSH_SHIFT_ID": call.principal.shift_id,
         "SOURDOUGH_DEFAULT_BRANCH": call.default_branch,
     }
+    if call.git_protocol:
+        env["HTTP_GIT_PROTOCOL"] = call.git_protocol
+    git_cfg: list[tuple[str, str]] = [("http.getanyfile", "false")]
     if hooks_override is not None:
-        env["GIT_CONFIG_COUNT"] = "1"
-        env["GIT_CONFIG_KEY_0"] = "core.hooksPath"
-        env["GIT_CONFIG_VALUE_0"] = str(hooks_override)
+        git_cfg.append(("core.hooksPath", str(hooks_override)))
+    env["GIT_CONFIG_COUNT"] = str(len(git_cfg))
+    for idx, (k, v) in enumerate(git_cfg):
+        env[f"GIT_CONFIG_KEY_{idx}"] = k
+        env[f"GIT_CONFIG_VALUE_{idx}"] = v
     proc = subprocess.run(
         ["git", "http-backend"],
         input=call.body,
@@ -178,23 +370,28 @@ async def handle_git_proxy(request: Request, *, deps: GitProxyDeps) -> Response:
         principal = authenticate_shift(request, deps.tokens, deps.pause_guard)
         subpath = str(request.path_params.get("path", "")).lstrip("/")
         query = request.url.query
+        _assert_smart_http_endpoint(request.method, subpath, query)
         is_write = subpath.endswith("git-receive-pack") or "service=git-receive-pack" in query
         if is_write and principal.repo_access != "rw":
             raise PolicyDeniedError(
                 "Repository mount is read-only for this shift.",
                 hint="Read-only shifts cannot push to /v1/git/repo.git.",
             )
+        content_encoding = request.headers.get("content-encoding", "").strip().lower()
+        raw_body = await read_bounded_body(
+            request, max_bytes=MAX_GIT_BODY_BYTES, label="Git HTTP body"
+        )
+        decoded_body = _decode_git_request_body(raw_body, content_encoding)
         call = _GitCgiCall(
             bare_repo_path=deps.bare_repo_path,
             method=request.method,
             path_info=subpath,
             query_string=query,
             content_type=request.headers.get("content-type", ""),
-            body=await read_bounded_body(
-                request, max_bytes=MAX_GIT_BODY_BYTES, label="Git HTTP body"
-            ),
+            body=decoded_body,
             principal=principal,
             default_branch=deps.default_branch,
+            git_protocol=request.headers.get("git-protocol", "").strip(),
         )
 
         def _invoke() -> tuple[int, dict[str, str], bytes]:
@@ -209,7 +406,9 @@ async def handle_git_proxy(request: Request, *, deps: GitProxyDeps) -> Response:
                         pushed = [br for br, sha in after.items() if before.get(br) != sha]
                         tracker.record(principal.shift_id, pushed)
                     return result
-            return _run_git_http_backend(call)
+            with _GIT_READ_SEMAPHORE:
+                _enforce_oracle_upload_pack_wall(call)
+                return _run_git_http_backend(call)
 
         status, headers, payload = await asyncio.to_thread(_invoke)
         return Response(content=payload, status_code=status, headers=headers)

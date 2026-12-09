@@ -1,4 +1,4 @@
-"""Authoritative 20-table Core Company OS schema (SQLAlchemy 2.0 Core, SQLite STRICT & PG)."""
+"""Authoritative 21-table Core Company OS schema (SQLAlchemy 2.0 Core, SQLite STRICT & PG)."""
 
 from __future__ import annotations
 
@@ -67,7 +67,10 @@ policy_statements_table = sa.Table(
     sa.Column("action_pattern", sa.Text, nullable=False),
     sa.Column("resource_pattern", sa.Text, nullable=False, server_default="*"),
     sa.Column("condition_json", sa.Text, nullable=False, server_default="{}"),
-    sa.CheckConstraint("effect IN ('allow', 'deny')", name="ck_policy_statements_effect"),
+    sa.CheckConstraint(
+        "effect IN ('allow', 'deny', 'require_approval')",
+        name="ck_policy_statements_effect",
+    ),
     sqlite_strict=True,
 )
 sa.Index("idx_policy_statements_policy", policy_statements_table.c.policy_id)
@@ -241,6 +244,11 @@ work_items_table = sa.Table(
     sa.Column("version", INT64, nullable=False, server_default="1"),
     sa.Column("due_at_ns", INT64, nullable=True),
     sa.Column("completed_at_ns", INT64, nullable=True),
+    sa.Column("validation_spec_json", sa.Text, nullable=True),
+    sa.Column("validation_status", sa.Text, nullable=True),
+    sa.Column("budget_usd_minor", INT64, nullable=True),
+    sa.Column("budget_tokens", INT64, nullable=True),
+    sa.Column("budget_max_shifts", INT64, nullable=True),
     sa.Column("created_at_ns", INT64, nullable=False),
     sa.Column("updated_at_ns", INT64, nullable=False),
     sa.CheckConstraint("kind IN ('initiative', 'work')", name="ck_work_items_kind"),
@@ -258,6 +266,22 @@ work_items_table = sa.Table(
     sa.CheckConstraint(
         "outcome_status IN ('none', 'pending', 'exceeded', 'met', 'missed', 'mixed')",
         name="ck_work_items_outcome_status",
+    ),
+    sa.CheckConstraint(
+        "validation_status IS NULL OR validation_status IN ('pending', 'passed', 'failed')",
+        name="ck_work_items_validation_status",
+    ),
+    sa.CheckConstraint(
+        "budget_usd_minor IS NULL OR budget_usd_minor >= 0",
+        name="ck_work_items_budget_usd",
+    ),
+    sa.CheckConstraint(
+        "budget_tokens IS NULL OR budget_tokens >= 0",
+        name="ck_work_items_budget_tokens",
+    ),
+    sa.CheckConstraint(
+        "budget_max_shifts IS NULL OR budget_max_shifts >= 0",
+        name="ck_work_items_budget_shifts",
     ),
     sqlite_strict=True,
 )
@@ -396,7 +420,7 @@ board_state_table = sa.Table(
     sqlite_strict=True,
 )
 
-# 9. Durable Artifacts & Delivery Spills (1 table -> 20 Core tables total)
+# 9. Durable Artifacts & Delivery Spills (1 table)
 artifacts_table = sa.Table(
     "artifacts",
     CORE_METADATA,
@@ -433,3 +457,47 @@ sa.Index("idx_artifacts_kind_created", artifacts_table.c.kind, artifacts_table.c
 sa.Index("idx_artifacts_work", artifacts_table.c.work_id)
 sa.Index("idx_artifacts_shift", artifacts_table.c.shift_id)
 sa.Index("idx_artifacts_sha256", artifacts_table.c.sha256)
+
+# 10. Dual-Control Approval Requests (1 table -> 21 Core tables total)
+approval_requests_table = sa.Table(
+    "approval_requests",
+    CORE_METADATA,
+    sa.Column("approval_id", sa.Text, primary_key=True),
+    sa.Column("requester_id", sa.Text, nullable=False),
+    sa.Column("action", sa.Text, nullable=False),
+    sa.Column("resource", sa.Text, nullable=False),
+    sa.Column("args_redacted_json", sa.Text, nullable=False, server_default="{}"),
+    sa.Column("payload_json", sa.Text, nullable=True),
+    sa.Column("args_hash", sa.Text, nullable=False),
+    sa.Column("preview_json", sa.Text, nullable=False, server_default="{}"),
+    sa.Column(
+        "work_id",
+        sa.Text,
+        sa.ForeignKey("work_items.work_id", ondelete="SET NULL"),
+        nullable=True,
+    ),
+    sa.Column("required_approver", sa.Text, nullable=False, server_default="board"),
+    sa.Column("status", sa.Text, nullable=False, server_default="pending"),
+    sa.Column("decided_by", sa.Text, nullable=True),
+    sa.Column("decision_note", sa.Text, nullable=False, server_default=""),
+    sa.Column("expires_at_ns", INT64, nullable=True),
+    sa.Column("consumed_at_ns", INT64, nullable=True),
+    sa.Column("executed_at_ns", INT64, nullable=True),
+    sa.Column("created_at_ns", INT64, nullable=False),
+    sa.CheckConstraint(
+        "status IN ('pending', 'approved', 'rejected', 'expired', 'executed', 'failed')",
+        name="ck_approval_requests_status",
+    ),
+    sqlite_strict=True,
+)
+sa.Index(
+    "idx_approval_requests_status_created",
+    approval_requests_table.c.status,
+    approval_requests_table.c.created_at_ns,
+)
+sa.Index(
+    "idx_approval_requests_requester_status",
+    approval_requests_table.c.requester_id,
+    approval_requests_table.c.status,
+)
+sa.Index("idx_approval_requests_work", approval_requests_table.c.work_id)

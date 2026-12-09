@@ -52,6 +52,11 @@ from sourdough.company.dispatch.dispatcher import (
     is_permanent_shift_error,
     retry_backoff_seconds,
 )
+from sourdough.company.dispatch.routing import (
+    ShiftRoutingDecision,
+    ShiftRoutingInput,
+    select_shift_execution_profile,
+)
 from sourdough.company.dispatch.wake_context import (
     MAX_WAKE_CONTEXT_BYTES,
     WakeContextOptions,
@@ -80,6 +85,8 @@ __all__ = [
     "SessionLifecycleTracker",
     "SettlementDisposition",
     "ShiftBuildParams",
+    "ShiftRoutingDecision",
+    "ShiftRoutingInput",
     "ShiftTokenMinter",
     "WakeContextOptions",
     "build_cold_start_hydration_md",
@@ -108,6 +115,7 @@ __all__ = [
     "resolve_session_scope",
     "resolve_shift_max_turns",
     "retry_backoff_seconds",
+    "select_shift_execution_profile",
     "to_shift_triggers",
     "work_scope_name",
 ]

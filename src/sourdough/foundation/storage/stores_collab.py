@@ -19,7 +19,9 @@ from sourdough.foundation.contracts.state_models import (
     WorkRelationKind,
     WorkRelationRecord,
     WorkStatus,
+    WorkSubtreeUsage,
 )
+from sourdough.foundation.contracts.types import normalize_usd_micro
 from sourdough.foundation.errors import NotFoundError, VersionConflictError
 from sourdough.foundation.storage.dialect import MAX_STORAGE_ROWS
 from sourdough.foundation.storage.schema import shifts_table, usage_records_table, work_items_table
@@ -82,6 +84,11 @@ class SqlCollabStore:
                 version=item.version,
                 due_at_ns=item.due_at_ns,
                 completed_at_ns=item.completed_at_ns,
+                validation_spec_json=getattr(item, "validation_spec_json", None),
+                validation_status=getattr(item, "validation_status", None),
+                budget_usd_minor=getattr(item, "budget_usd_minor", None),
+                budget_tokens=getattr(item, "budget_tokens", None),
+                budget_max_shifts=getattr(item, "budget_max_shifts", None),
                 created_at_ns=item.created_at_ns,
                 updated_at_ns=item.updated_at_ns,
             )
@@ -197,6 +204,11 @@ class SqlCollabStore:
                 outcome_review_at_ns=item.outcome_review_at_ns,
                 due_at_ns=item.due_at_ns,
                 completed_at_ns=item.completed_at_ns,
+                validation_spec_json=getattr(item, "validation_spec_json", None),
+                validation_status=getattr(item, "validation_status", None),
+                budget_usd_minor=getattr(item, "budget_usd_minor", None),
+                budget_tokens=getattr(item, "budget_tokens", None),
+                budget_max_shifts=getattr(item, "budget_max_shifts", None),
                 version=new_version,
                 updated_at_ns=item.updated_at_ns,
             )
@@ -342,4 +354,127 @@ class SqlCollabStore:
             total_api_cost_minor=int(agg[3]),
             last_shift_id=str(latest["shift_id"]),
             last_shift_at_ns=int(latest["finished_at_ns"] or latest["started_at_ns"]),
+        )
+
+    def _subtree_work_ids_subq(self, clean_ids: list[str]) -> sa.Select[tuple[str]]:
+        w = work_items_table
+        base = sa.select(
+            w.c.work_id.label("work_id"),
+            sa.literal(0).label("depth"),
+        ).where(w.c.work_id.in_(clean_ids))
+        cte = base.cte(name="work_subtree", recursive=True)
+        step = sa.select(
+            w.c.work_id.label("work_id"),
+            (cte.c.depth + 1).label("depth"),
+        ).where(w.c.parent_id == cte.c.work_id, cte.c.depth < 64)
+        cte = cte.union(step)
+        return sa.select(cte.c.work_id)
+
+    def _match_subtree_shift_ids(
+        self, clean_ids: list[str], candidate_shift_ids: Sequence[str] | None
+    ) -> tuple[str, ...]:
+        work_subq = self._subtree_work_ids_subq(clean_ids)
+        if candidate_shift_ids is not None:
+            cands = list(dict.fromkeys(s for s in candidate_shift_ids if s))
+            if not cands:
+                return ()
+            matched: list[str] = []
+            for start in range(0, len(cands), MAX_STORAGE_ROWS):
+                chunk = cands[start : start + MAX_STORAGE_ROWS]
+                stmt = (
+                    sa.select(shifts_table.c.shift_id)
+                    .distinct()
+                    .where(
+                        shifts_table.c.work_id.in_(work_subq),
+                        shifts_table.c.shift_id.in_(chunk),
+                    )
+                    .limit(MAX_STORAGE_ROWS)
+                )
+                matched.extend(str(r) for r in self._conn.execute(stmt).scalars())
+            return tuple(matched)
+        all_ids: list[str] = []
+        cursor: str | None = None
+        while True:
+            page_stmt = (
+                sa.select(shifts_table.c.shift_id)
+                .distinct()
+                .where(shifts_table.c.work_id.in_(work_subq))
+                .order_by(shifts_table.c.shift_id.asc())
+                .limit(MAX_STORAGE_ROWS)
+            )
+            if cursor is not None:
+                page_stmt = page_stmt.where(shifts_table.c.shift_id > cursor)
+            page = [str(r) for r in self._conn.execute(page_stmt).scalars()]
+            if not page:
+                break
+            all_ids.extend(page)
+            if len(page) < MAX_STORAGE_ROWS:
+                break
+            cursor = page[-1]
+        return tuple(all_ids)
+
+    def get_work_subtree_usage(
+        self,
+        work_ids: Sequence[str],
+        *,
+        candidate_shift_ids: Sequence[str] | None = None,
+    ) -> WorkSubtreeUsage:
+        clean_ids = list(dict.fromkeys(w for w in work_ids if w))
+        if not clean_ids:
+            return WorkSubtreeUsage()
+        work_subq = self._subtree_work_ids_subq(clean_ids)
+        shifts_used = int(
+            self._conn.execute(
+                sa.select(sa.func.count(sa.distinct(shifts_table.c.shift_id))).where(
+                    shifts_table.c.work_id.in_(work_subq)
+                )
+            ).scalar_one()
+            or 0
+        )
+        if shifts_used == 0:
+            return WorkSubtreeUsage()
+        shift_subq = (
+            sa.select(shifts_table.c.shift_id)
+            .distinct()
+            .where(shifts_table.c.work_id.in_(work_subq))
+        )
+        u = usage_records_table
+        api_cost_expr = sa.func.coalesce(
+            sa.func.sum(
+                sa.case(
+                    (u.c.billing_mode == "api_usage", sa.func.coalesce(u.c.cost_minor, 0)),
+                    else_=0,
+                )
+            ),
+            0,
+        )
+        tok_expr = sa.func.coalesce(sa.func.sum(u.c.input_tokens + u.c.output_tokens), 0)
+        usage_stmt = (
+            sa.select(
+                u.c.currency,
+                u.c.minor_exponent,
+                api_cost_expr.label("api_cost_minor"),
+                tok_expr.label("total_tokens"),
+            )
+            .where(u.c.shift_id.in_(shift_subq))
+            .group_by(u.c.currency, u.c.minor_exponent)
+            .limit(MAX_STORAGE_ROWS)
+        )
+        usd_used = 0
+        tokens_used = 0
+        for row in self._conn.execute(usage_stmt).mappings():
+            raw_cost = int(row["api_cost_minor"] or 0)
+            if raw_cost > 0:
+                usd_used += normalize_usd_micro(
+                    raw_cost,
+                    str(row["currency"]) if row["currency"] is not None else None,
+                    int(row["minor_exponent"]) if row["minor_exponent"] is not None else None,
+                )
+            tokens_used += int(row["total_tokens"] or 0)
+        matched_ids = self._match_subtree_shift_ids(clean_ids, candidate_shift_ids)
+        return WorkSubtreeUsage(
+            shifts_used=shifts_used,
+            usd_used_minor=usd_used,
+            tokens_used=tokens_used,
+            shift_ids=matched_ids,
         )

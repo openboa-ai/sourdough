@@ -235,6 +235,7 @@ class UsageRecordResponse(BaseModel):
     cost_minor: int | None = None
     currency: str | None = None
     minor_exponent: int | None = None
+    router_reason: str | None = None
 
 
 class ShiftTranscriptResponse(BaseModel):

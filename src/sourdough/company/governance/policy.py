@@ -1,13 +1,15 @@
-"""Pure Dynamic Policy Engine: pattern matching, 5-step evaluator, partial eval & delegation."""
+"""Pure Dynamic Policy Engine: pattern matching, 6-step lattice, partial eval & delegation."""
 
 from __future__ import annotations
 
 import fnmatch
 import json
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from fractions import Fraction
+from typing import Any, Literal, TypeGuard
 
 from sourdough.foundation.contracts.state_models import PolicyBindingRecord, PolicyStatementRecord
 from sourdough.foundation.errors import PolicyDeniedError, ValidationFailedError
@@ -60,22 +62,29 @@ def parse_condition_json(raw: str) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {"__invalid__": True}
 
 
-def _is_number(val: Any) -> bool:
+def _is_number(val: Any) -> TypeGuard[int | float]:
     return isinstance(val, (int, float)) and not isinstance(val, bool)
 
 
 def _match_numeric(op: str, expected: Any, actual: Any) -> bool:
     if not (_is_number(actual) and _is_number(expected)):
         return False
-    if op == "lte":
-        return bool(actual <= expected)
-    if op == "lt":
-        return bool(actual < expected)
-    if op == "gte":
-        return bool(actual >= expected)
-    if op == "gt":
-        return bool(actual > expected)
-    return False
+    ops = {
+        "lte": actual <= expected,
+        "lt": actual < expected,
+        "gte": actual >= expected,
+        "gt": actual > expected,
+    }
+    return bool(ops.get(op, False))
+
+
+def _active_bindings(bindings: Sequence[ResolvedBinding], now_ns: int) -> list[ResolvedBinding]:
+    return [
+        rb
+        for rb in bindings
+        if rb.binding.revoked_at_ns is None
+        and (rb.binding.expires_at_ns is None or rb.binding.expires_at_ns > now_ns)
+    ]
 
 
 def _match_operator(op: str, expected: Any, actual: Any) -> bool:
@@ -146,6 +155,10 @@ class AccessDecision:
 
     allowed: bool
     reason_code: str
+    requires_approval: bool = False
+
+
+_GRANT_LIKE_EFFECTS = frozenset({"allow", "require_approval"})
 
 
 def _stmt_matches(
@@ -165,26 +178,29 @@ def _has_match(
     bindings: Sequence[ResolvedBinding],
     req: AccessRequest,
     *,
-    effect: str,
+    effect: str | frozenset[str],
     kind: str | None = None,
 ) -> bool:
+    effects = {effect} if isinstance(effect, str) else effect
     for rb in bindings:
         if kind is not None and rb.binding.binding_kind != kind:
             continue
         if any(
-            stmt.effect == effect and _stmt_matches(rb.binding, stmt, req) for stmt in rb.statements
+            stmt.effect in effects and _stmt_matches(rb.binding, stmt, req)
+            for stmt in rb.statements
         ):
             return True
     return False
 
 
 def _boundaries_allow(bindings: Sequence[ResolvedBinding], req: AccessRequest) -> bool:
-    """Return True iff every active boundary binding allows req."""
+    """Return True iff every active boundary binding allows or require_approval-matches req."""
     for rb in bindings:
         if rb.binding.binding_kind != "boundary":
             continue
         if not any(
-            s.effect == "allow" and _stmt_matches(rb.binding, s, req) for s in rb.statements
+            s.effect in _GRANT_LIKE_EFFECTS and _stmt_matches(rb.binding, s, req)
+            for s in rb.statements
         ):
             return False
     return True
@@ -197,14 +213,10 @@ def evaluate_access(
     company_denied_actions: Sequence[str] = (),
     allow_live_connectors: bool = False,
     now_ns: int,
+    approval_granted: bool = False,
 ) -> AccessDecision:
-    """Pure 5-step authorization evaluator: zero I/O, zero wall clock, zero role inspection."""
-    active = [
-        rb
-        for rb in bindings
-        if rb.binding.revoked_at_ns is None
-        and (rb.binding.expires_at_ns is None or rb.binding.expires_at_ns > now_ns)
-    ]
+    """Pure 6-step monotonic lattice (deny > require_approval > allow > default_deny)."""
+    active = _active_bindings(bindings, now_ns)
     if any(action_matches(pat, req.action) for pat in company_denied_actions):
         return AccessDecision(allowed=False, reason_code="company_guardrail_deny")
     if (
@@ -218,9 +230,17 @@ def evaluate_access(
         return AccessDecision(allowed=False, reason_code="explicit_deny")
     if not _boundaries_allow(active, req):
         return AccessDecision(allowed=False, reason_code="boundary_not_allowed")
-    if _has_match(active, req, effect="allow", kind="grant"):
-        return AccessDecision(allowed=True, reason_code="grant_allowed")
-    return AccessDecision(allowed=False, reason_code="default_deny")
+    if not _has_match(active, req, effect=_GRANT_LIKE_EFFECTS, kind="grant"):
+        return AccessDecision(allowed=False, reason_code="default_deny")
+    if _has_match(active, req, effect="require_approval"):
+        if approval_granted:
+            return AccessDecision(
+                allowed=True, reason_code="approval_granted", requires_approval=False
+            )
+        return AccessDecision(
+            allowed=False, reason_code="approval_required", requires_approval=True
+        )
+    return AccessDecision(allowed=True, reason_code="grant_allowed")
 
 
 def _condition_possibly_matches(condition: Mapping[str, Any], context: Mapping[str, Any]) -> bool:
@@ -263,7 +283,9 @@ def _deny_definitely_matches(
 def _allow_possibly_matches(
     binding: PolicyBindingRecord, stmt: PolicyStatementRecord, cand: ActionCandidate
 ) -> bool:
-    if stmt.effect != "allow" or not action_matches(stmt.action_pattern, cand.action):
+    if stmt.effect not in _GRANT_LIKE_EFFECTS or not action_matches(
+        stmt.action_pattern, cand.action
+    ):
         return False
     if cand.resource is not None and not (
         resource_matches(binding.resource_scope, cand.resource)
@@ -292,12 +314,7 @@ def can_action_possibly_be_allowed(
         and cand.context.get("env") == "live"
     ):
         return False
-    active = [
-        rb
-        for rb in bindings
-        if rb.binding.revoked_at_ns is None
-        and (rb.binding.expires_at_ns is None or rb.binding.expires_at_ns > now_ns)
-    ]
+    active = _active_bindings(bindings, now_ns)
     if any(
         _deny_definitely_matches(rb.binding, stmt, cand) for rb in active for stmt in rb.statements
     ):
@@ -367,31 +384,17 @@ def _negation_op_subset(child_rules: Mapping[str, Any], p_op: str, p_val: Any) -
 
 def _numeric_op_subset(child_rules: Mapping[str, Any], p_op: str, p_val: int | float) -> bool:
     c_eq = child_rules.get("eq")
-    if isinstance(c_eq, (int, float)) and not isinstance(c_eq, bool):
-        if p_op == "lte":
-            return c_eq <= p_val
-        if p_op == "lt":
-            return c_eq < p_val
-        if p_op == "gte":
-            return c_eq >= p_val
-        return c_eq > p_val
+    if _is_number(c_eq):
+        return _match_numeric(p_op, p_val, c_eq)
     c_lte, c_lt = child_rules.get("lte"), child_rules.get("lt")
     c_gte, c_gt = child_rules.get("gte"), child_rules.get("gt")
     if p_op == "lte":
-        return (isinstance(c_lte, (int, float)) and c_lte <= p_val) or (
-            isinstance(c_lt, (int, float)) and c_lt <= p_val
-        )
+        return (_is_number(c_lte) and c_lte <= p_val) or (_is_number(c_lt) and c_lt <= p_val)
     if p_op == "lt":
-        return (isinstance(c_lt, (int, float)) and c_lt <= p_val) or (
-            isinstance(c_lte, (int, float)) and c_lte < p_val
-        )
+        return (_is_number(c_lt) and c_lt <= p_val) or (_is_number(c_lte) and c_lte < p_val)
     if p_op == "gte":
-        return (isinstance(c_gte, (int, float)) and c_gte >= p_val) or (
-            isinstance(c_gt, (int, float)) and c_gt >= p_val
-        )
-    return (isinstance(c_gt, (int, float)) and c_gt >= p_val) or (
-        isinstance(c_gte, (int, float)) and c_gte > p_val
-    )
+        return (_is_number(c_gte) and c_gte >= p_val) or (_is_number(c_gt) and c_gt >= p_val)
+    return (_is_number(c_gt) and c_gt >= p_val) or (_is_number(c_gte) and c_gte > p_val)
 
 
 def _op_is_subset(child_rules: Mapping[str, Any], p_op: str, p_val: Any) -> bool:
@@ -447,9 +450,10 @@ def _statement_covered_by_binding(
     child_resource: str,
     child_cond: Mapping[str, Any],
     rb: ResolvedBinding,
+    allowed_effects: frozenset[str] = frozenset({"allow"}),
 ) -> bool:
     for p_stmt in rb.statements:
-        if p_stmt.effect != "allow":
+        if p_stmt.effect not in allowed_effects:
             continue
         p_res = _effective_resource(rb.binding.resource_scope, p_stmt.resource_pattern)
         if p_res == "__disjoint__":
@@ -464,22 +468,210 @@ def _statement_covered_by_binding(
     return False
 
 
-def _is_denied_on_delegator(
-    active: Sequence[ResolvedBinding], action_pattern: str, child_resource: str
+def _globs_intersect(a: str, b: str) -> bool:
+    """Return True if any string can match both wildcard patterns (exact DP; fail-closed >256)."""
+    if a in {"*", ""} or b in {"*", ""}:
+        return True
+    if len(a) > 256 or len(b) > 256 or "[" in a or "[" in b:
+        return True
+    memo: dict[tuple[int, int], bool] = {}
+
+    def _dp(i: int, j: int) -> bool:
+        key = (i, j)
+        if key in memo:
+            return memo[key]
+        if i == len(a) and j == len(b):
+            res = True
+        elif i < len(a) and a[i] == "*":
+            res = _dp(i + 1, j) or (j < len(b) and _dp(i, j + 1))
+        elif j < len(b) and b[j] == "*":
+            res = _dp(i, j + 1) or (i < len(a) and _dp(i + 1, j))
+        elif i < len(a) and j < len(b) and (a[i] == b[j] or a[i] == "?" or b[j] == "?"):
+            res = _dp(i + 1, j + 1)
+        else:
+            res = False
+        memo[key] = res
+        return res
+
+    return _dp(0, 0)
+
+
+def _action_patterns_overlap(a: str, b: str) -> bool:
+    if is_action_pattern_subset(a, b) or is_action_pattern_subset(b, a):
+        return True
+    na = f"{a[:-1]}*" if a.endswith(">") else a
+    nb = f"{b[:-1]}*" if b.endswith(">") else b
+    return _globs_intersect(na, nb)
+
+
+def _resource_pair_overlaps(c_scope: str, c_pat: str, d_scope: str, d_pat: str) -> bool:
+    if not (_globs_intersect(c_scope, c_pat) and _globs_intersect(d_scope, d_pat)):
+        return False
+    return (
+        _globs_intersect(c_scope, d_scope)
+        and _globs_intersect(c_scope, d_pat)
+        and _globs_intersect(c_pat, d_scope)
+        and _globs_intersect(c_pat, d_pat)
+    )
+
+
+def _exact_num(val: Any) -> Fraction | None:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return Fraction(val)
+    return Fraction(val) if isinstance(val, float) and math.isfinite(val) else None
+
+
+def _numeric_bounds(
+    rules: Mapping[str, Any],
+) -> tuple[tuple[Fraction, bool] | None, tuple[Fraction, bool] | None]:
+    if (eq_n := _exact_num(rules.get("eq"))) is not None:
+        return (eq_n, False), (eq_n, False)
+    lo_cands = [
+        (n, s)
+        for op, s in (("gte", False), ("gt", True))
+        if (n := _exact_num(rules.get(op))) is not None
+    ]
+    hi_cands = [
+        (n, s)
+        for op, s in (("lte", False), ("lt", True))
+        if (n := _exact_num(rules.get(op))) is not None
+    ]
+    lo = max(lo_cands, key=lambda x: (x[0], x[1])) if lo_cands else None
+    hi = min(hi_cands, key=lambda x: (x[0], not x[1])) if hi_cands else None
+    return lo, hi
+
+
+def _bounds_disjoint(lo: tuple[Fraction, bool] | None, hi: tuple[Fraction, bool] | None) -> bool:
+    return bool(lo and hi and (hi[0] < lo[0] or (hi[0] == lo[0] and (lo[1] or hi[1]))))
+
+
+def _rules_provably_disjoint(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    """Return True only when no single value can satisfy both normalized rules."""
+    if "eq" in a and "eq" in b and a["eq"] != b["eq"]:
+        return True
+    if ("eq" in a and "neq" in b and a["eq"] == b["neq"]) or (
+        "eq" in b and "neq" in a and b["eq"] == a["neq"]
+    ):
+        return True
+    if ("eq" in a and isinstance(b.get("in"), list) and a["eq"] not in b["in"]) or (
+        "eq" in b and isinstance(a.get("in"), list) and b["eq"] not in a["in"]
+    ):
+        return True
+    if (
+        isinstance(a.get("in"), list)
+        and isinstance(b.get("in"), list)
+        and not any(item in b["in"] for item in a["in"])
+    ):
+        return True
+    a_lo, a_hi = _numeric_bounds(a)
+    b_lo, b_hi = _numeric_bounds(b)
+    return _bounds_disjoint(b_lo, a_hi) or _bounds_disjoint(a_lo, b_hi)
+
+
+def _conditions_may_overlap(c_cond: Mapping[str, Any], d_cond: Mapping[str, Any]) -> bool:
+    if "__invalid__" in c_cond or "__invalid__" in d_cond:
+        return False
+    for key in set(c_cond.keys()) & set(d_cond.keys()):
+        if _rules_provably_disjoint(_normalize_rule(c_cond[key]), _normalize_rule(d_cond[key])):
+            return False
+    return True
+
+
+def _has_overlapping_effect_on_delegator(
+    active: Sequence[ResolvedBinding],
+    action_pattern: str,
+    child_scope: str,
+    child_pattern: str,
+    child_cond: Mapping[str, Any],
+    *,
+    effect: str,
 ) -> bool:
     for rb in active:
         for d_stmt in rb.statements:
+            if d_stmt.effect != effect:
+                continue
             if (
-                d_stmt.effect == "deny"
-                and is_action_pattern_subset(action_pattern, d_stmt.action_pattern)
-                and not parse_condition_json(d_stmt.condition_json)
-                and is_resource_pattern_subset(
-                    child_resource,
-                    _effective_resource(rb.binding.resource_scope, d_stmt.resource_pattern),
+                _action_patterns_overlap(action_pattern, d_stmt.action_pattern)
+                and _resource_pair_overlaps(
+                    child_scope, child_pattern, rb.binding.resource_scope, d_stmt.resource_pattern
                 )
+                and _conditions_may_overlap(child_cond, parse_condition_json(d_stmt.condition_json))
             ):
                 return True
     return False
+
+
+def _check_single_delegated_statement(
+    *,
+    stmt: PolicyStatementRecord,
+    candidate_resource_scope: str,
+    active: Sequence[ResolvedBinding],
+    boundaries: Sequence[ResolvedBinding],
+    grants: Sequence[ResolvedBinding],
+    company_denied_actions: Sequence[str],
+    require_grant_coverage: bool,
+) -> None:
+    if stmt.effect not in _GRANT_LIKE_EFFECTS:
+        return
+    if not _globs_intersect(candidate_resource_scope, stmt.resource_pattern):
+        return
+    c_cond = parse_condition_json(stmt.condition_json)
+    if any(is_action_pattern_subset(stmt.action_pattern, d) for d in company_denied_actions):
+        raise PolicyDeniedError(f"Cannot delegate company-denied action '{stmt.action_pattern}'.")
+    if _has_overlapping_effect_on_delegator(
+        active,
+        stmt.action_pattern,
+        candidate_resource_scope,
+        stmt.resource_pattern,
+        c_cond,
+        effect="deny",
+    ):
+        raise PolicyDeniedError(
+            f"Cannot delegate action '{stmt.action_pattern}' denied on delegator."
+        )
+    if stmt.effect == "allow" and _has_overlapping_effect_on_delegator(
+        active,
+        stmt.action_pattern,
+        candidate_resource_scope,
+        stmt.resource_pattern,
+        c_cond,
+        effect="require_approval",
+    ):
+        raise PolicyDeniedError(
+            f"Cannot delegate unconditional 'allow' for '{stmt.action_pattern}' when delegator "
+            "requires approval."
+        )
+    c_res = _effective_resource(candidate_resource_scope, stmt.resource_pattern)
+    if c_res == "__disjoint__":
+        raise PolicyDeniedError(
+            f"Delegated resource scope '{candidate_resource_scope}' and pattern "
+            f"'{stmt.resource_pattern}' overlap without containment; narrow explicitly."
+        )
+    needed_effects = frozenset({"allow"}) if stmt.effect == "allow" else _GRANT_LIKE_EFFECTS
+    for b_rb in boundaries:
+        if not _statement_covered_by_binding(
+            child_action=stmt.action_pattern,
+            child_resource=c_res,
+            child_cond=c_cond,
+            rb=b_rb,
+            allowed_effects=needed_effects,
+        ):
+            raise PolicyDeniedError(
+                f"Delegated statement '{stmt.action_pattern}' exceeds delegator boundary."
+            )
+    if require_grant_coverage and not any(
+        _statement_covered_by_binding(
+            child_action=stmt.action_pattern,
+            child_resource=c_res,
+            child_cond=c_cond,
+            rb=g_rb,
+            allowed_effects=needed_effects,
+        )
+        for g_rb in grants
+    ):
+        raise PolicyDeniedError(
+            f"Delegated statement '{stmt.action_pattern}' exceeds delegator effective grants."
+        )
 
 
 def verify_non_escalating_delegation(
@@ -491,51 +683,18 @@ def verify_non_escalating_delegation(
     now_ns: int,
     target_binding_kind: Literal["grant", "boundary"] = "grant",
 ) -> None:
-    """Fail closed if any candidate allow statement exceeds delegator authority or boundary."""
-    active = [
-        rb
-        for rb in delegator_bindings
-        if rb.binding.revoked_at_ns is None
-        and (rb.binding.expires_at_ns is None or rb.binding.expires_at_ns > now_ns)
-    ]
+    """Fail closed if any candidate allow/require_approval statement exceeds delegator authority."""
+    active = _active_bindings(delegator_bindings, now_ns)
     grants = [rb for rb in active if rb.binding.binding_kind == "grant"]
     boundaries = [rb for rb in active if rb.binding.binding_kind == "boundary"]
     require_grant_coverage = target_binding_kind != "boundary" or not boundaries
-
     for stmt in candidate_statements:
-        if stmt.effect != "allow":
-            continue
-        c_res = _effective_resource(candidate_resource_scope, stmt.resource_pattern)
-        if c_res == "__disjoint__":
-            continue
-        c_cond = parse_condition_json(stmt.condition_json)
-        if any(is_action_pattern_subset(stmt.action_pattern, d) for d in company_denied_actions):
-            raise PolicyDeniedError(
-                f"Cannot delegate company-denied action '{stmt.action_pattern}'."
-            )
-        if _is_denied_on_delegator(active, stmt.action_pattern, c_res):
-            raise PolicyDeniedError(
-                f"Cannot delegate action '{stmt.action_pattern}' denied on delegator."
-            )
-        for b_rb in boundaries:
-            if not _statement_covered_by_binding(
-                child_action=stmt.action_pattern,
-                child_resource=c_res,
-                child_cond=c_cond,
-                rb=b_rb,
-            ):
-                raise PolicyDeniedError(
-                    f"Delegated statement '{stmt.action_pattern}' exceeds delegator boundary."
-                )
-        if require_grant_coverage and not any(
-            _statement_covered_by_binding(
-                child_action=stmt.action_pattern,
-                child_resource=c_res,
-                child_cond=c_cond,
-                rb=g_rb,
-            )
-            for g_rb in grants
-        ):
-            raise PolicyDeniedError(
-                f"Delegated statement '{stmt.action_pattern}' exceeds delegator effective grants."
-            )
+        _check_single_delegated_statement(
+            stmt=stmt,
+            candidate_resource_scope=candidate_resource_scope,
+            active=active,
+            boundaries=boundaries,
+            grants=grants,
+            company_denied_actions=company_denied_actions,
+            require_grant_coverage=require_grant_coverage,
+        )

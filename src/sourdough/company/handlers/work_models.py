@@ -1,4 +1,4 @@
-"""Single-source Pydantic v2 input models for the 6 work.* Core actions."""
+"""Single-source Pydantic v2 input models for the 7 work.* Core actions."""
 
 from __future__ import annotations
 
@@ -67,6 +67,18 @@ class WorkCreateArgs(ActionArgsModel):
     relates_to: tuple[str, ...] = Field(default=(), description="Cross-referenced work_ids.")
     links: tuple[str, ...] = Field(default=(), description="Branch names, file paths, or refs.")
     due_at_ns: StrictInt | None = None
+    validation_spec: dict[str, Any] | None = Field(
+        default=None, description="Optional declarative Plane 1 ValidationSpec assertions."
+    )
+    budget_usd_minor: StrictInt | None = Field(
+        default=None, ge=0, description="Optional mission USD budget cap (minor units)."
+    )
+    budget_tokens: StrictInt | None = Field(
+        default=None, ge=0, description="Optional mission token budget cap."
+    )
+    budget_max_shifts: StrictInt | None = Field(
+        default=None, ge=0, description="Optional mission shift count cap."
+    )
     idempotency_key: str | None = None
 
 
@@ -85,6 +97,12 @@ class WorkUpdateArgs(ActionArgsModel):
     outcome_review_at_ns: StrictInt | None = None
     outcome_review_after_seconds: StrictInt | None = Field(default=None, ge=1, le=31_536_000)
     due_at_ns: StrictInt | None = None
+    validation_spec: dict[str, Any] | None = Field(
+        default=None, description="Declarative Plane 1 ValidationSpec (assignee cannot tamper)."
+    )
+    budget_usd_minor: StrictInt | None = Field(default=None, ge=0)
+    budget_tokens: StrictInt | None = Field(default=None, ge=0)
+    budget_max_shifts: StrictInt | None = Field(default=None, ge=0)
     links: tuple[str, ...] | None = Field(
         default=None, description="Full links array (include 'work/<agent>/<slug>' for in_review)."
     )
@@ -96,6 +114,10 @@ class WorkUpdateArgs(ActionArgsModel):
     review_feedback: str | None = Field(
         default=None, description="Plain-language critique when returning in_review -> in_progress."
     )
+
+
+class WorkValidateArgs(ActionArgsModel):
+    work_id: NonEmptyStr = Field(description="Target work_id whose validation_spec to evaluate.")
 
 
 class WorkCommentArgs(ActionArgsModel):

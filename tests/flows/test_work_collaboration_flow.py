@@ -68,10 +68,10 @@ async def test_connected_dual_listener_collab_work_review_and_thrashing_guard(
         )
         headers = {"Authorization": f"Bearer {tok}"}
 
-        # Partial evaluation on :8000 GET /v1/actions exposes ONLY authorized 6 work.* actions.
+        # Partial evaluation on :8000 GET /v1/actions exposes ONLY authorized 7 work.* actions.
         listed = proxy.get("/v1/actions", headers=headers)
         assert listed.status_code == 200
-        assert len(listed.json()["data"]["actions"]) == 6
+        assert len(listed.json()["data"]["actions"]) == 7
 
         w_res = proxy.post(
             "/v1/actions/call",

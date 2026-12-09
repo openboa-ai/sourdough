@@ -20,10 +20,21 @@ from sourdough.company.work.events import (
     resolve_completed_target,
     resolve_escalation_target,
 )
+from sourdough.company.work.models import (
+    assert_can_raise_mission_budget,
+    assert_can_reparent_capped_mission,
+    validate_work_budget_fields,
+)
 from sourdough.company.work.outcomes import cancel_outcome_review_timers
+from sourdough.company.work.validation_spec import (
+    assert_can_mutate_validation_spec,
+    canonical_validation_spec_json,
+    compute_validation_spec_sha256,
+)
 from sourdough.foundation.contracts.events import EventEnvelope
 from sourdough.foundation.contracts.state import UnitOfWork
 from sourdough.foundation.contracts.state_models import (
+    ValidationStatus,
     WorkEntryKind,
     WorkEntryRecord,
     WorkItemRecord,
@@ -493,3 +504,123 @@ def collect_work_transition_events(
         events.extend(_append_cancelled_events(uow, ctx, causal=causal, ids=ids))
 
     return unblocked_ids, events
+
+
+@dataclass(frozen=True, slots=True)
+class WorkGovernancePatch:
+    """Validation spec and per-mission budget edits supplied to WorkBoardService.update_item."""
+
+    actor_id: str
+    is_board: bool
+    has_manage_permission: bool
+    has_budget_manage_permission: bool = False
+    validation_spec_set: bool = False
+    validation_spec_json: str | None = None
+    budget_usd_minor_set: bool = False
+    budget_usd_minor: int | None = None
+    budget_tokens_set: bool = False
+    budget_tokens: int | None = None
+    budget_max_shifts_set: bool = False
+    budget_max_shifts: int | None = None
+    parent_id_set: bool = False
+    next_parent_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedWorkGovernance:
+    """Validated next governance fields for a WorkItemRecord."""
+
+    validation_spec_json: str | None
+    validation_status: ValidationStatus | None
+    budget_usd_minor: int | None
+    budget_tokens: int | None
+    budget_max_shifts: int | None
+
+
+def resolve_work_governance_update(
+    uow: UnitOfWork,
+    cur: WorkItemRecord,
+    patch: WorkGovernancePatch,
+    *,
+    audit: AuditService | None = None,
+    now_ns: int = 0,
+) -> ResolvedWorkGovernance:
+    """Validate & resolve validation_spec_json + mission budget caps with synchronous audit."""
+    next_spec = cur.validation_spec_json
+    next_val_status = cur.validation_status
+    if patch.validation_spec_set:
+        next_spec = (
+            canonical_validation_spec_json(patch.validation_spec_json)[0]
+            if patch.validation_spec_json is not None
+            else None
+        )
+        if next_spec != cur.validation_spec_json:
+            assert_can_mutate_validation_spec(
+                cur,
+                actor_id=patch.actor_id,
+                is_board=patch.is_board,
+                has_manage_permission=patch.has_manage_permission,
+            )
+            next_val_status = "pending" if next_spec is not None else None
+            if audit is not None:
+                meta = {
+                    "had_spec": cur.validation_spec_json is not None,
+                    "has_spec": next_spec is not None,
+                    "spec_sha256": compute_validation_spec_sha256(next_spec) if next_spec else None,
+                }
+                ev = AuditEventInput(
+                    actor_id=patch.actor_id,
+                    action="work.validation.manage",
+                    resource=f"work:{cur.work_id}",
+                    outcome="allowed",
+                    reason_code="validation_spec_updated",
+                    metadata=meta,
+                )
+                audit.record_in_uow(uow, ev, now_ns=now_ns)
+    next_usd = patch.budget_usd_minor if patch.budget_usd_minor_set else cur.budget_usd_minor
+    next_tok = patch.budget_tokens if patch.budget_tokens_set else cur.budget_tokens
+    next_sh = patch.budget_max_shifts if patch.budget_max_shifts_set else cur.budget_max_shifts
+    validate_work_budget_fields(next_usd, next_tok, next_sh)
+    raised_fields = assert_can_raise_mission_budget(
+        cur,
+        actor_id=patch.actor_id,
+        is_board=patch.is_board,
+        has_budget_manage_permission=patch.has_budget_manage_permission,
+        next_usd=next_usd,
+        next_tokens=next_tok,
+        next_shifts=next_sh,
+    )
+    escaped_caps = (
+        assert_can_reparent_capped_mission(
+            uow,
+            cur,
+            patch.next_parent_id,
+            actor_id=patch.actor_id,
+            is_board=patch.is_board,
+            has_budget_manage_permission=patch.has_budget_manage_permission,
+        )
+        if patch.parent_id_set
+        else []
+    )
+    if (raised_fields or escaped_caps) and audit is not None:
+        audit.record_in_uow(
+            uow,
+            AuditEventInput(
+                actor_id=patch.actor_id,
+                action="budget.manage",
+                resource=f"work:{cur.work_id}",
+                outcome="allowed",
+                reason_code="mission_budget_raised"
+                if raised_fields
+                else "mission_reparent_uncapped",
+                metadata={"fields": raised_fields, "escaped_ancestors": escaped_caps},
+            ),
+            now_ns=now_ns,
+        )
+    return ResolvedWorkGovernance(
+        validation_spec_json=next_spec,
+        validation_status=next_val_status,
+        budget_usd_minor=next_usd,
+        budget_tokens=next_tok,
+        budget_max_shifts=next_sh,
+    )

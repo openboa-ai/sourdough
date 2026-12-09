@@ -7,7 +7,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
+from sourdough.foundation.checks_config import CHECKS_MANIFEST_FILE
 from sourdough.foundation.contracts.repos import PreReceiveDecision
+from sourdough.foundation.managed_controls import (
+    POLICY_FILES_PREFIX,
+    validate_repo_hard_control_files,
+)
+from sourdough.foundation.protected_paths import PROTECTED_PATHS_CONFIG_FILE, is_oracle_path
 from sourdough.runtime.repos.skill_gate import (
     check_shared_skill_redaction_gate,
     is_nested_shared_in_agent_dir,
@@ -32,6 +38,7 @@ class PushEvaluationInput:
     is_fast_forward: bool
     changed_files: tuple[str, ...]
     new_file_contents: Mapping[str, bytes] = field(default_factory=dict)
+    old_file_contents: Mapping[str, bytes] = field(default_factory=dict)
     old_memory_lines: int | None = None
     is_consolidation: bool = False
     shift_id: str = ""
@@ -109,6 +116,30 @@ def _allowed_feature_branch(ref_name: str, agent_id: str) -> bool:
     return ref_name.startswith(allowed_prefixes)
 
 
+def _check_policy_and_oracle_guards(req: PushEvaluationInput) -> PreReceiveDecision | None:
+    oracle_paths = [p for p in req.changed_files if is_oracle_path(p)]
+    if oracle_paths:
+        return PreReceiveDecision(
+            allowed=False,
+            reason=(
+                f"403: Held-out oracle path(s) cannot be modified by agent pushes: "
+                f"{', '.join(oracle_paths[:5])}."
+            ),
+            hint="Only Board operators may author or update '.sourdough/oracles/**'.",
+        )
+    policy_errors = validate_repo_hard_control_files(req.new_file_contents, req.old_file_contents)
+    if policy_errors:
+        return PreReceiveDecision(
+            allowed=False,
+            reason=f"403: Policy/hard-control gate failed: {'; '.join(policy_errors[:3])}",
+            hint=(
+                "Ensure all '.sourdough/policies/*.json' assertions pass and "
+                "Hard Controls are not weakened."
+            ),
+        )
+    return None
+
+
 def _check_feature_branch_policy(req: PushEvaluationInput) -> PreReceiveDecision:
     if not _allowed_feature_branch(req.ref_name, req.agent_id):
         return PreReceiveDecision(
@@ -138,11 +169,12 @@ def _check_feature_branch_policy(req: PushEvaluationInput) -> PreReceiveDecision
                 ),
             )
         return (
-            _check_personal_doc_guards(req)
+            _check_policy_and_oracle_guards(req)
+            or _check_personal_doc_guards(req)
             or check_shared_skill_redaction_gate(req.new_file_contents)
             or PreReceiveDecision(allowed=True)
         )
-    return PreReceiveDecision(allowed=True)
+    return _check_policy_and_oracle_guards(req) or PreReceiveDecision(allowed=True)
 
 
 def evaluate_push_policy(req: PushEvaluationInput) -> PreReceiveDecision:
@@ -185,9 +217,83 @@ def evaluate_push_policy(req: PushEvaluationInput) -> PreReceiveDecision:
     )
 
 
+def _is_inspected_governance_path(path: str) -> bool:
+    clean = path.lstrip("/")
+    return clean in {CHECKS_MANIFEST_FILE, PROTECTED_PATHS_CONFIG_FILE} or (
+        clean.startswith(POLICY_FILES_PREFIX) and clean.endswith(".json")
+    )
+
+
+def _list_changed_files(old_sha: str, new_sha: str, default_branch: str) -> tuple[str, ...]:
+    import subprocess
+
+    zero = "0" * 40
+    if old_sha != zero:
+        out = subprocess.check_output(
+            [
+                "git",
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--no-renames",
+                "--name-only",
+                f"{old_sha}..{new_sha}",
+            ],
+            text=True,
+            timeout=15.0,
+        )
+        return tuple(f for f in out.splitlines() if f)
+    has_base = (
+        subprocess.run(
+            ["git", "rev-parse", "--verify", f"refs/heads/{default_branch}"],
+            capture_output=True,
+            timeout=15.0,
+        ).returncode
+        == 0
+    )
+    if has_base:
+        diff_proc = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--no-renames",
+                "--name-only",
+                f"{default_branch}...{new_sha}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        if diff_proc.returncode == 0:
+            return tuple(f for f in diff_proc.stdout.splitlines() if f)
+    out = subprocess.check_output(
+        [
+            "git",
+            "-c",
+            "core.quotepath=false",
+            "diff-tree",
+            "--root",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            new_sha,
+        ],
+        text=True,
+        timeout=15.0,
+    )
+    return tuple(f for f in out.splitlines() if f)
+
+
 def _inspect_git_update(
-    old_sha: str, new_sha: str, agent_dir: str, *, is_consolidation: bool
-) -> tuple[bool, tuple[str, ...], dict[str, bytes], int | None]:
+    old_sha: str,
+    new_sha: str,
+    agent_dir: str,
+    *,
+    is_consolidation: bool,
+    default_branch: str = "main",
+) -> tuple[bool, tuple[str, ...], dict[str, bytes], dict[str, bytes], int | None]:
     import subprocess
 
     zero = "0" * 40
@@ -199,22 +305,25 @@ def _inspect_git_update(
         ).returncode
         == 0
     )
-    diff_cmd = (
-        ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", new_sha]
-        if old_sha == zero
-        else ["git", "diff", "--name-only", f"{old_sha}..{new_sha}"]
-    )
-    out = subprocess.check_output(diff_cmd, text=True, timeout=15.0)
-    files = tuple(f for f in out.splitlines() if f)
+    files = _list_changed_files(old_sha, new_sha, default_branch)
     contents: dict[str, bytes] = {}
+    old_contents: dict[str, bytes] = {}
     targets = {f"{agent_dir}/AGENTS.md", f"{agent_dir}/MEMORY.md"}
+    base_ref = default_branch if old_sha == zero else old_sha
     for path in files:
-        if path in targets or "/.agents/skills/" in f"/{path}":
+        is_gov = _is_inspected_governance_path(path)
+        if path in targets or "/.agents/skills/" in f"/{path}" or is_gov:
             p = subprocess.run(
                 ["git", "show", f"{new_sha}:{path}"], capture_output=True, timeout=15.0
             )
             if p.returncode == 0:
                 contents[path] = p.stdout
+        if is_gov:
+            prev = subprocess.run(
+                ["git", "show", f"{base_ref}:{path}"], capture_output=True, timeout=15.0
+            )
+            if prev.returncode == 0:
+                old_contents[path] = prev.stdout
     old_mem: int | None = None
     if is_consolidation and old_sha != zero:
         p = subprocess.run(
@@ -222,7 +331,7 @@ def _inspect_git_update(
         )
         if p.returncode == 0:
             old_mem = len(p.stdout.splitlines())
-    return is_ff, files, contents, old_mem
+    return is_ff, files, contents, old_contents, old_mem
 
 
 def run_hook_from_stdin() -> int:
@@ -253,8 +362,8 @@ def run_hook_from_stdin() -> int:
         if new_sha == zero:
             sys.stderr.write("403: Branch deletion via sandbox push is prohibited.\n")
             return 1
-        is_ff, files, contents, old_mem = _inspect_git_update(
-            old_sha, new_sha, agent_dir, is_consolidation=is_cons
+        is_ff, files, contents, old_contents, old_mem = _inspect_git_update(
+            old_sha, new_sha, agent_dir, is_consolidation=is_cons, default_branch=default_br
         )
         dec = evaluate_push_policy(
             PushEvaluationInput(
@@ -265,6 +374,7 @@ def run_hook_from_stdin() -> int:
                 is_fast_forward=is_ff,
                 changed_files=files,
                 new_file_contents=contents,
+                old_file_contents=old_contents,
                 old_memory_lines=old_mem,
                 is_consolidation=is_cons,
                 shift_id=shift_id,

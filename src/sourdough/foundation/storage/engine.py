@@ -11,6 +11,7 @@ from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.pool import StaticPool
 
 from sourdough.foundation.storage.migrations import upgrade_to_head
+from sourdough.foundation.storage.stores_approvals import SqlApprovalStore
 from sourdough.foundation.storage.stores_artifacts import SqlArtifactStore
 from sourdough.foundation.storage.stores_collab import SqlCollabStore
 from sourdough.foundation.storage.stores_connectors import SqlConnectorStore
@@ -58,6 +59,7 @@ class SqlUnitOfWork:
         self.ledger: SqlLedgerStore
         self.board: SqlBoardStateStore
         self.artifacts: SqlArtifactStore
+        self.approvals: SqlApprovalStore
 
     def __enter__(self) -> SqlUnitOfWork:
         conn = self._engine.connect()
@@ -85,6 +87,7 @@ class SqlUnitOfWork:
         self.ledger = SqlLedgerStore(conn)
         self.board = SqlBoardStateStore(conn)
         self.artifacts = SqlArtifactStore(conn)
+        self.approvals = SqlApprovalStore(conn)
         return self
 
     def commit(self) -> None:

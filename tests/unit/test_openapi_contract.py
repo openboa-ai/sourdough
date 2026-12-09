@@ -87,6 +87,9 @@ EXPECTED_OPERATIONS: frozenset[tuple[str, str]] = frozenset(
         ("get", "/v1/admin/shifts/{shift_id}/transcript"),
         ("post", "/v1/admin/agents/{agent_id}/steer"),
         ("post", "/v1/admin/work/{work_id}/approve"),
+        ("post", "/v1/admin/work/{work_id}/validate"),
+        ("get", "/v1/admin/approvals"),
+        ("post", "/v1/admin/approvals/{approval_id}/decide"),
         ("get", "/v1/admin/briefings"),
         ("get", "/v1/admin/inbox"),
         ("post", "/v1/admin/inbox/{item_id}/retry"),
@@ -274,7 +277,7 @@ def test_openapi_route_operation_and_response_completeness() -> None:
             err_ref = err_content["application/problem+json"].get("schema", {}).get("$ref")
             assert err_ref == "#/components/schemas/ProblemDetailsResponse"
 
-    assert len(EXPECTED_OPERATIONS) == 48
+    assert len(EXPECTED_OPERATIONS) == 51
     assert discovered == EXPECTED_OPERATIONS
     assert len(operation_ids) == len(set(operation_ids))
     schemas = schema.get("components", {}).get("schemas", {})

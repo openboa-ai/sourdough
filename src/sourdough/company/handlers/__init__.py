@@ -1,4 +1,4 @@
-"""Focused domain action handler catalog assembling all 27 Core Company OS actions."""
+"""Focused domain action handler catalog assembling all 30 Core Company OS actions."""
 
 from __future__ import annotations
 
@@ -8,9 +8,11 @@ from dataclasses import dataclass
 from sourdough.company.artifacts import ArtifactService
 from sourdough.company.governance import (
     AgentService,
+    ApprovalService,
     OperationalPauseService,
     PolicyService,
 )
+from sourdough.company.handlers.approvals import build_approval_actions
 from sourdough.company.handlers.artifacts import build_artifact_actions
 from sourdough.company.handlers.common import ActionSpec, paginate_items
 from sourdough.company.handlers.company import build_company_actions
@@ -20,7 +22,7 @@ from sourdough.company.handlers.scheduling import build_scheduling_actions
 from sourdough.company.handlers.work import build_work_actions
 from sourdough.company.ledger import LedgerService
 from sourdough.company.scheduler import TimerScheduler
-from sourdough.company.work import PublishCoordinator, WorkBoardService
+from sourdough.company.work import PublishCoordinator, WorkBoardService, WorkValidationService
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.events import EventTransport
 from sourdough.foundation.contracts.repos import RepoStore
@@ -30,7 +32,7 @@ from sourdough.foundation.contracts.types import Clock, IdGenerator
 
 @dataclass(frozen=True, slots=True)
 class CoreCatalogDeps:
-    """Bounded-context services wired into the 27-action Core catalog."""
+    """Bounded-context services wired into the 30-action Core catalog."""
 
     state: StateStore
     config_provider: Callable[[], RuntimeConfig]
@@ -44,14 +46,17 @@ class CoreCatalogDeps:
     publish_coordinator: PublishCoordinator | None = None
     transport: EventTransport | None = None
     artifacts: ArtifactService | None = None
+    approvals: ApprovalService | None = None
+    validation: WorkValidationService | None = None
     clock: Clock | None = None
     ids: IdGenerator | None = None
 
 
 def build_core_action_catalog(deps: CoreCatalogDeps) -> dict[str, ActionSpec]:
-    """Assemble the exact 27 workflow-consolidated Core actions."""
+    """Assemble the exact 30 workflow-consolidated Core actions."""
     specs: list[ActionSpec] = [
-        *build_work_actions(deps.work_board),
+        *build_work_actions(deps.work_board, validation=deps.validation),
+        *build_approval_actions(deps.approvals),
         *build_artifact_actions(artifacts=deps.artifacts, policies=deps.policies),
         *build_scheduling_actions(
             state=deps.state, timers=deps.timers, clock=deps.clock, ids=deps.ids

@@ -11,10 +11,13 @@ from typing import Any
 from sourdough.foundation.errors import PolicyDeniedError, ValidationFailedError
 
 PROTECTED_PATHS_CONFIG_FILE = ".sourdough/protected_paths.json"
+ORACLE_PATH_GLOB = ".sourdough/oracles/**"
+ORACLE_PATH_PREFIX = ".sourdough/oracles/"
 DEFAULT_PROTECTED_PATHS: tuple[str, ...] = (
     "CHARTER.md",
     ".sourdough/checks.json",
     PROTECTED_PATHS_CONFIG_FILE,
+    ORACLE_PATH_GLOB,
 )
 
 
@@ -100,11 +103,51 @@ def enforce_protected_paths_on_merge(
         )
 
 
+def is_oracle_path(path: str) -> bool:
+    """Return True iff path points inside Board-only held-out verification oracles."""
+    clean = _normalize_rel_path(path)
+    if not clean:
+        return False
+    return (
+        clean == ".sourdough/oracles"
+        or clean.startswith(ORACLE_PATH_PREFIX)
+        or glob_matches_path(clean, ORACLE_PATH_GLOB)
+    )
+
+
+def enforce_oracle_read_wall(path: str, *, is_board: bool) -> None:
+    """Enforce Two-Way Information Wall: non-Board actors cannot read .sourdough/oracles/**."""
+    if not is_board and is_oracle_path(path):
+        rel = _normalize_rel_path(path)
+        raise PolicyDeniedError(
+            f"Held-out oracle path '{rel}' is unreadable by non-Board actors.",
+            hint="Oracles under '.sourdough/oracles/**' execute only inside Plane 1 verification.",
+        )
+
+
+def enforce_oracle_write_wall(paths: Sequence[str], *, is_board: bool) -> None:
+    """Enforce Two-Way Information Wall: non-Board actors cannot mutate .sourdough/oracles/**."""
+    if is_board:
+        return
+    blocked = [m for p in paths if is_oracle_path(p) and (m := _normalize_rel_path(p))]
+    if blocked:
+        raise PolicyDeniedError(
+            f"Held-out oracle path(s) cannot be modified by non-Board actors: "
+            f"{', '.join(dict.fromkeys(blocked))}.",
+            hint="Only Board operators may author or update '.sourdough/oracles/**'.",
+        )
+
+
 __all__ = [
     "DEFAULT_PROTECTED_PATHS",
+    "ORACLE_PATH_GLOB",
+    "ORACLE_PATH_PREFIX",
     "PROTECTED_PATHS_CONFIG_FILE",
+    "enforce_oracle_read_wall",
+    "enforce_oracle_write_wall",
     "enforce_protected_paths_on_merge",
     "glob_matches_path",
+    "is_oracle_path",
     "matches_protected_paths",
     "parse_protected_paths_config",
 ]

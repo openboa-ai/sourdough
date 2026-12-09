@@ -1,4 +1,4 @@
-"""6 workflow-consolidated work.* Core actions (list, get, create, update, comment, outcome)."""
+"""7 workflow-consolidated work.* Core actions."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from sourdough.company.handlers.work_models import (
     WorkListArgs,
     WorkRecordOutcomeArgs,
     WorkUpdateArgs,
+    WorkValidateArgs,
 )
 from sourdough.company.work import (
     AddWorkEntryInput,
@@ -24,6 +25,7 @@ from sourdough.company.work import (
     UpdateWorkInput,
     WorkBoardService,
     WorkItemDetails,
+    WorkValidationService,
 )
 from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor
 from sourdough.foundation.contracts.state_models import (
@@ -31,6 +33,7 @@ from sourdough.foundation.contracts.state_models import (
     WorkItemRecord,
     WorkQueryFilter,
 )
+from sourdough.foundation.errors import PreconditionFailedError
 
 
 def _serialize_entry(entry: WorkEntryRecord) -> dict[str, Any]:
@@ -61,6 +64,7 @@ def _serialize_work(item: WorkItemRecord, *, concise: bool = True) -> dict[str, 
         "assignee_id": item.assignee_id,
         "reviewer_id": item.reviewer_id,
         "parent_id": item.parent_id,
+        "validation_status": item.validation_status,
         "version": item.version,
         "updated_at_ns": item.updated_at_ns,
     }
@@ -71,6 +75,12 @@ def _serialize_work(item: WorkItemRecord, *, concise: bool = True) -> dict[str, 
         out["expected_outcome"] = item.expected_outcome
         out["outcome_summary"] = item.outcome_summary
         out["outcome_review_at_ns"] = item.outcome_review_at_ns
+        out["validation_spec"] = (
+            json.loads(item.validation_spec_json) if item.validation_spec_json else None
+        )
+        out["budget_usd_minor"] = item.budget_usd_minor
+        out["budget_tokens"] = item.budget_tokens
+        out["budget_max_shifts"] = item.budget_max_shifts
         out["created_at_ns"] = item.created_at_ns
         out["due_at_ns"] = item.due_at_ns
         out["completed_at_ns"] = item.completed_at_ns
@@ -186,6 +196,14 @@ async def _handle_create(
             relates_to=args.relates_to,
             idempotency_key=req.idempotency_key or args.idempotency_key,
             due_at_ns=args.due_at_ns,
+            validation_spec_json=(
+                json.dumps(args.validation_spec, sort_keys=True)
+                if args.validation_spec is not None
+                else None
+            ),
+            budget_usd_minor=args.budget_usd_minor,
+            budget_tokens=args.budget_tokens,
+            budget_max_shifts=args.budget_max_shifts,
             trigger_loop_depth=req.trigger_loop_depth,
             correlation_id=req.correlation_id,
             causation_id=req.causation_id,
@@ -206,7 +224,13 @@ async def _handle_update(
             "expected_version": args.expected_version,
             "status": args.status,
         }
-    links = args.links if "links" in args.model_fields_set else None
+    fset = args.model_fields_set
+    links = args.links if "links" in fset else None
+    spec_json = (
+        json.dumps(args.validation_spec, sort_keys=True)
+        if args.validation_spec is not None
+        else None
+    )
     saved, unblocked = await board.update_item(
         UpdateWorkInput(
             work_id=args.work_id,
@@ -225,6 +249,14 @@ async def _handle_update(
             outcome_review_at_ns=args.outcome_review_at_ns,
             outcome_review_after_seconds=args.outcome_review_after_seconds,
             due_at_ns=args.due_at_ns,
+            validation_spec_set="validation_spec" in fset,
+            validation_spec_json=spec_json,
+            budget_usd_minor_set="budget_usd_minor" in fset,
+            budget_usd_minor=args.budget_usd_minor,
+            budget_tokens_set="budget_tokens" in fset,
+            budget_tokens=args.budget_tokens,
+            budget_max_shifts_set="budget_max_shifts" in fset,
+            budget_max_shifts=args.budget_max_shifts,
             links=links,
             add_blocked_by=args.add_blocked_by,
             remove_blocked_by=args.remove_blocked_by,
@@ -330,8 +362,46 @@ async def _handle_record_outcome(
     }
 
 
-def build_work_actions(board: WorkBoardService) -> list[ActionSpec]:
-    """Build the 6 canonical work.* action specs."""
+async def _handle_validate(
+    validation: WorkValidationService | None,
+    req: ActionCallRequest,
+    args: WorkValidateArgs,
+) -> Mapping[str, Any]:
+    if validation is None:
+        raise PreconditionFailedError(
+            "Plane 1 WorkValidationService is not configured on this instance."
+        )
+    res = await validation.validate_work(
+        args.work_id,
+        actor_id=req.actor_id,
+        dry_run=req.dry_run,
+    )
+    return {
+        "work_id": res.work_id,
+        "passed": res.passed,
+        "validation_status": res.validation_status,
+        "spec_sha256": res.spec_sha256,
+        "commit_sha": res.commit_sha,
+        "entry_id": res.entry_id,
+        "dry_run": res.dry_run,
+        "results": [
+            {
+                "kind": r.kind,
+                "passed": r.passed,
+                "summary": r.summary,
+                "details": dict(r.details),
+            }
+            for r in res.results
+        ],
+    }
+
+
+def build_work_actions(
+    board: WorkBoardService,
+    *,
+    validation: WorkValidationService | None = None,
+) -> list[ActionSpec]:
+    """Build the 7 canonical work.* action specs."""
     return [
         typed_action(
             WorkListArgs,
@@ -399,6 +469,19 @@ def build_work_actions(board: WorkBoardService) -> list[ActionSpec]:
                 name="work.record_outcome",
                 namespace="work",
                 summary="Record falsifiable business outcome verdict & optional follow-up works.",
+                input_schema={},
+                mutating=True,
+                supports_dry_run=True,
+            ),
+            resource_fn=_work_resource,
+        ),
+        typed_action(
+            WorkValidateArgs,
+            partial(_handle_validate, validation),
+            descriptor=ActionDescriptor(
+                name="work.validate",
+                namespace="work",
+                summary="Evaluate work validation_spec on Plane 1 and stamp verification receipt.",
                 input_schema={},
                 mutating=True,
                 supports_dry_run=True,

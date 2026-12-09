@@ -8,11 +8,16 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
 from sourdough.company.governance.agents import resolve_executive_from_provider
+from sourdough.company.governance.policy_service import is_board_actor
 from sourdough.company.work.entries import (
     AddWorkEntryInput,
     WorkEntryResult,
+    apply_relation_edits,
+    attach_create_relations,
+    check_create_targets,
     execute_add_entry,
     has_open_blocking_elicitations,
+    validate_create_input,
     validate_parent_hierarchy,
 )
 from sourdough.company.work.events import (
@@ -24,9 +29,11 @@ from sourdough.company.work.events import (
 )
 from sourdough.company.work.models import (
     CreateWorkInput,
+    RepoValidationSnapshot,
     UpdateWorkInput,
     WorkBoardHooks,
     WorkItemDetails,
+    validate_work_budget_fields,
 )
 from sourdough.company.work.outcomes import (
     OutcomeRecordResult,
@@ -37,10 +44,18 @@ from sourdough.company.work.outcomes import (
 from sourdough.company.work.transitions import (
     FeedbackOutcome,
     FeedbackRecordInput,
+    ResolvedWorkGovernance,
     TransitionContext,
+    WorkGovernancePatch,
     collect_work_transition_events,
     record_review_feedback,
+    resolve_work_governance_update,
     unresolved_blockers,
+)
+from sourdough.company.work.validation_spec import (
+    assert_work_validation_satisfied,
+    canonical_validation_spec_json,
+    snapshot_repo_for_validation,
 )
 from sourdough.foundation.contracts.events import EventTransport
 from sourdough.foundation.contracts.repos import RepoBranch, RepoStore
@@ -49,14 +64,18 @@ from sourdough.foundation.contracts.state_models import (
     WorkExecutionStats,
     WorkItemRecord,
     WorkQueryFilter,
-    WorkRelationRecord,
     WorkStatus,
 )
-from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
+from sourdough.foundation.contracts.types import (
+    Clock,
+    IdGenerator,
+    SystemClock,
+    UuidIdGenerator,
+    is_board_principal,
+)
 from sourdough.foundation.errors import (
     NotFoundError,
     PreconditionFailedError,
-    ValidationFailedError,
     VersionConflictError,
 )
 
@@ -72,6 +91,8 @@ class ResolvedWorkUpdate:
     links_json: str
     now_ns: int
     default_outcome_review_seconds: int = 86400
+    governance: ResolvedWorkGovernance | None = None
+    candidate_commit_sha: str | None = None
 
 
 def resolve_outcome_review_at_ns(
@@ -83,73 +104,6 @@ def resolve_outcome_review_at_ns(
     if after_seconds is not None and after_seconds > 0:
         return now_ns + after_seconds * 1_000_000_000
     return None
-
-
-def validate_create_input(req: CreateWorkInput) -> None:
-    if not req.title.strip():
-        raise ValidationFailedError("Work item title cannot be empty.")
-    if not (0 <= req.priority <= 4):
-        raise ValidationFailedError("Work item priority must be between 0 and 4.")
-    if req.kind not in {"initiative", "work"}:
-        raise ValidationFailedError("Work item kind must be 'initiative' or 'work'.")
-    if req.status not in {"open", "triage"}:
-        raise ValidationFailedError("Initial work status must be 'open' or 'triage'.")
-
-
-def check_create_targets(uow: UnitOfWork, req: CreateWorkInput) -> bool:
-    has_open_blocker = False
-    for bid in req.blocked_by:
-        blocker = uow.collab.get_work_item(bid)
-        if blocker is None:
-            raise NotFoundError(f"Blocker work item '{bid}' not found.")
-        if blocker.status != "done":
-            has_open_blocker = True
-    for target_id in (*req.follows_up, *req.relates_to):
-        if uow.collab.get_work_item(target_id) is None:
-            raise NotFoundError(f"Related work item '{target_id}' not found.")
-    return has_open_blocker
-
-
-def attach_create_relations(
-    uow: UnitOfWork, saved: WorkItemRecord, req: CreateWorkInput, *, now_ns: int
-) -> None:
-    for bid in req.blocked_by:
-        uow.collab.add_relation(
-            WorkRelationRecord(bid, saved.work_id, "blocks", req.created_by, now_ns)
-        )
-    for fid in req.follows_up:
-        uow.collab.add_relation(
-            WorkRelationRecord(saved.work_id, fid, "follows_up", req.created_by, now_ns)
-        )
-    for rid in req.relates_to:
-        uow.collab.add_relation(
-            WorkRelationRecord(saved.work_id, rid, "relates_to", req.created_by, now_ns)
-        )
-
-
-def apply_relation_edits(
-    uow: UnitOfWork, cur: WorkItemRecord, req: UpdateWorkInput, *, now_ns: int
-) -> None:
-    for bid in req.add_blocked_by:
-        if uow.collab.get_work_item(bid) is None:
-            raise NotFoundError(f"Blocker work item '{bid}' not found.")
-        uow.collab.add_relation(
-            WorkRelationRecord(bid, cur.work_id, "blocks", req.actor_id, now_ns)
-        )
-    for bid in req.remove_blocked_by:
-        uow.collab.remove_relation(bid, cur.work_id, "blocks")
-    for fid in req.add_follows_up:
-        if uow.collab.get_work_item(fid) is None:
-            raise NotFoundError(f"Follow-up target work item '{fid}' not found.")
-        uow.collab.add_relation(
-            WorkRelationRecord(cur.work_id, fid, "follows_up", req.actor_id, now_ns)
-        )
-    for rid in req.add_relates_to:
-        if uow.collab.get_work_item(rid) is None:
-            raise NotFoundError(f"Related work item '{rid}' not found.")
-        uow.collab.add_relation(
-            WorkRelationRecord(cur.work_id, rid, "relates_to", req.actor_id, now_ns)
-        )
 
 
 def resolve_claim_and_status(
@@ -212,6 +166,7 @@ def build_updated_record(
             next_outcome_status = "pending"
     elif cur.status != "cancelled" and res.status == "cancelled":
         next_completed_at = res.now_ns
+    gov = res.governance
     return replace(
         cur,
         parent_id=res.parent_id,
@@ -227,6 +182,11 @@ def build_updated_record(
         outcome_review_at_ns=next_review_at,
         due_at_ns=req.due_at_ns if req.due_at_ns is not None else cur.due_at_ns,
         completed_at_ns=next_completed_at,
+        validation_spec_json=gov.validation_spec_json if gov else cur.validation_spec_json,
+        validation_status=gov.validation_status if gov else cur.validation_status,
+        budget_usd_minor=gov.budget_usd_minor if gov else cur.budget_usd_minor,
+        budget_tokens=gov.budget_tokens if gov else cur.budget_tokens,
+        budget_max_shifts=gov.budget_max_shifts if gov else cur.budget_max_shifts,
         updated_at_ns=res.now_ns,
     )
 
@@ -251,7 +211,24 @@ class WorkBoardService:
         self._config_provider = h.config_provider
         self._repo = h.repo
         self._audit = h.audit
+        self._policies = h.policies
         self._on_work_closed = h.on_work_closed
+
+    def _is_board(self, actor_id: str) -> bool:
+        if self._config_provider is not None:
+            return is_board_actor(actor_id, self._config_provider())
+        return is_board_principal(actor_id)
+
+    def _has_work_grant(self, actor_id: str, action: str, work_id: str) -> bool:
+        if self._policies is None:
+            return False
+        dec = self._policies.authorize(
+            actor_id=actor_id,
+            action=action,
+            resource=f"work:{work_id}",
+            record_audit=False,
+        )
+        return dec.allowed
 
     def _max_review_rounds(self) -> int:
         if self._config_provider is not None:
@@ -371,6 +348,12 @@ class WorkBoardService:
     async def create_item(self, req: CreateWorkInput) -> tuple[WorkItemRecord, bool]:
         """Create an initiative or work item idempotently, validate hierarchy/DAG & emit wakes."""
         validate_create_input(req)
+        canonical_spec = (
+            canonical_validation_spec_json(req.validation_spec_json)[0]
+            if req.validation_spec_json is not None
+            else None
+        )
+        validate_work_budget_fields(req.budget_usd_minor, req.budget_tokens, req.budget_max_shifts)
         now_ns = self._clock.now_ns()
         new_id = self._ids.new_id("wrk")
 
@@ -400,6 +383,11 @@ class WorkBoardService:
                     ),
                     version=1,
                     due_at_ns=req.due_at_ns,
+                    validation_spec_json=canonical_spec,
+                    validation_status="pending" if canonical_spec is not None else None,
+                    budget_usd_minor=req.budget_usd_minor,
+                    budget_tokens=req.budget_tokens,
+                    budget_max_shifts=req.budget_max_shifts,
                     created_at_ns=now_ns,
                     updated_at_ns=now_ns,
                 )
@@ -429,6 +417,7 @@ class WorkBoardService:
         *,
         actor_id: str,
         branch_snapshot: Sequence[RepoBranch] | None = None,
+        repo_validation_snapshot: RepoValidationSnapshot | None = None,
     ) -> None:
         if (
             cur.status == "needs_input"
@@ -458,17 +447,78 @@ class WorkBoardService:
                 assignee_id=resolved.assignee_id,
                 default_branch=self._default_branch(),
             )
+            eff_spec = (
+                resolved.governance.validation_spec_json
+                if resolved.governance is not None
+                else cur.validation_spec_json
+            )
+            if eff_spec is not None:
+                assert_work_validation_satisfied(
+                    uow,
+                    replace(
+                        cur,
+                        links_json=resolved.links_json,
+                        assignee_id=resolved.assignee_id,
+                        validation_spec_json=eff_spec,
+                    ),
+                    repo_snapshot=repo_validation_snapshot,
+                )
+
+    async def _prefetch_repo_snapshots(
+        self, req: UpdateWorkInput
+    ) -> tuple[list[RepoBranch] | None, RepoValidationSnapshot | None]:
+        repo_val = req.repo_validation_snapshot
+        if repo_val is None and req.status == "done" and self._repo is not None:
+            repo_val = await asyncio.to_thread(
+                snapshot_repo_for_validation, self._repo, default_branch=self._default_branch()
+            )
+        if req.repo_validation_snapshot is None and repo_val is not None:
+            return [b for b in repo_val.branches if b.name.startswith("work/")], repo_val
+        if self._repo is not None and req.status in {"in_review", "done"}:
+            return list(await asyncio.to_thread(self._repo.list_branches, prefix="work/")), repo_val
+        return None, repo_val
+
+    def _build_governance_patch(self, req: UpdateWorkInput) -> WorkGovernancePatch:
+        is_board = self._is_board(req.actor_id)
+        spec_mut = req.validation_spec_set or req.validation_spec_json is not None
+        usd_set = req.budget_usd_minor_set or req.budget_usd_minor is not None
+        tok_set = req.budget_tokens_set or req.budget_tokens is not None
+        sh_set = req.budget_max_shifts_set or req.budget_max_shifts is not None
+        parent_set = req.parent_id is not None
+        has_val = (
+            self._has_work_grant(req.actor_id, "work.validation.manage", req.work_id)
+            if spec_mut and not is_board
+            else False
+        )
+        has_bud = (
+            self._has_work_grant(req.actor_id, "budget.manage", req.work_id)
+            if (usd_set or tok_set or sh_set or parent_set) and not is_board
+            else False
+        )
+        return WorkGovernancePatch(
+            actor_id=req.actor_id,
+            is_board=is_board,
+            has_manage_permission=has_val,
+            has_budget_manage_permission=has_bud,
+            validation_spec_set=spec_mut,
+            validation_spec_json=req.validation_spec_json,
+            budget_usd_minor_set=usd_set,
+            budget_usd_minor=req.budget_usd_minor,
+            budget_tokens_set=tok_set,
+            budget_tokens=req.budget_tokens,
+            budget_max_shifts_set=sh_set,
+            budget_max_shifts=req.budget_max_shifts,
+            parent_id_set=parent_set,
+            next_parent_id=req.parent_id,
+        )
 
     async def update_item(self, req: UpdateWorkInput) -> tuple[WorkItemRecord, tuple[str, ...]]:
         """Apply CAS update, guards, review feedback, parent rollup & outcome timer scheduling."""
         now_ns = self._clock.now_ns()
         clean_fb = req.review_feedback.strip() if req.review_feedback else ""
-        # Pre-fetch Git branch state strictly outside SQLite begin_write().
-        branch_snapshot: list[RepoBranch] | None = (
-            list(await asyncio.to_thread(self._repo.list_branches, prefix="work/"))
-            if self._repo is not None and req.status in {"in_review", "done"}
-            else None
-        )
+        # Pre-fetch Git branch state & governance grants strictly outside begin_write().
+        branch_snapshot, repo_val_snapshot = await self._prefetch_repo_snapshots(req)
+        gov_patch = self._build_governance_patch(req)
 
         with self._state.begin_write() as uow:
             cur = uow.collab.get_work_item(req.work_id)
@@ -485,6 +535,9 @@ class WorkBoardService:
                     uow, child_kind=cur.kind, parent_id=next_parent, work_id=cur.work_id
                 )
             apply_relation_edits(uow, cur, req, now_ns=now_ns)
+            gov = resolve_work_governance_update(
+                uow, cur, gov_patch, audit=self._audit, now_ns=now_ns
+            )
             unresolved_now = unresolved_blockers(uow, cur.work_id)
             next_status, next_assignee = resolve_claim_and_status(
                 uow, cur, req, unresolved=unresolved_now
@@ -512,9 +565,12 @@ class WorkBoardService:
                     reviewer_id=next_reviewer,
                     links_json=next_links_json,
                     now_ns=now_ns,
+                    governance=gov,
+                    candidate_commit_sha=req.candidate_commit_sha,
                 ),
                 actor_id=req.actor_id,
                 branch_snapshot=branch_snapshot,
+                repo_validation_snapshot=repo_val_snapshot,
             )
             fb: FeedbackOutcome | None = None
             if clean_fb:
@@ -552,6 +608,7 @@ class WorkBoardService:
                     links_json=next_links_json,
                     now_ns=now_ns,
                     default_outcome_review_seconds=default_rev_s,
+                    governance=gov,
                 ),
             )
             saved = uow.collab.update_work_item_cas(

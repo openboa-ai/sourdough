@@ -118,6 +118,8 @@ class LocalGitRepoStore:
                 self.bare_repo_path.mkdir(parents=True, exist_ok=True, mode=0o700)
                 self._git(["init", "--bare", f"--initial-branch={self.default_branch}"])
                 self._git(["config", "http.receivepack", "true"])
+            self._git(["config", "uploadpack.allowFilter", "true"])
+            self._git(["config", "uploadpack.allowAnySHA1InWant", "true"])
             install_pre_receive_hook(self.bare_repo_path)
 
             head = self._git(["rev-parse", "--verify", self.default_branch], check=False)

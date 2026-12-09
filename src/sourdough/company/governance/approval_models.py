@@ -1,0 +1,204 @@
+"""Pure DTOs, hashing, serialization & approver authority checks for ApprovalService."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from sourdough.company.governance.audit import AuditService
+from sourdough.company.governance.policy_service import PolicyService
+from sourdough.foundation.config import ConfigManager
+from sourdough.foundation.config_patch import canonical_json_bytes
+from sourdough.foundation.contracts.events import EventTransport
+from sourdough.foundation.contracts.state_models import ApprovalRequestRecord
+from sourdough.foundation.contracts.types import Clock, IdGenerator, normalize_agent_id
+from sourdough.foundation.errors import PolicyDeniedError
+from sourdough.foundation.scrubbing import contains_raw_secret, contains_redacted_sentinel
+
+DEFAULT_APPROVAL_TTL_NS = 24 * 3600 * 1_000_000_000
+LOCAL_CORE_APPROVAL_ACTIONS: frozenset[str] = frozenset(
+    {
+        "config.stage_patch",
+        "agent.hire",
+        "agent.update",
+        "policy.upsert",
+        "policy.binding",
+    }
+)
+
+LocalActionExecutor = Callable[
+    [str, Mapping[str, Any], str, str],
+    Awaitable[Mapping[str, Any]],
+]
+
+
+def compute_args_hash(action: str, resource: str, args: Mapping[str, Any]) -> str:
+    """Compute deterministic SHA-256 over canonical (action, resource, args)."""
+    payload = {"action": action, "resource": resource, "args": dict(args)}
+    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+
+
+def is_local_core_approval_action(action: str) -> bool:
+    """Return True iff action is a secret-free local Core action executed on approval."""
+    if action.startswith("connector."):
+        return False
+    return action in LOCAL_CORE_APPROVAL_ACTIONS
+
+
+def serialize_approval_record(rec: ApprovalRequestRecord) -> dict[str, Any]:
+    """Serialize ApprovalRequestRecord for action responses and :8080 Admin API."""
+    return {
+        "approval_id": rec.approval_id,
+        "requester_id": rec.requester_id,
+        "action": rec.action,
+        "resource": rec.resource,
+        "args_redacted": json.loads(rec.args_redacted_json or "{}"),
+        "args_hash": rec.args_hash,
+        "preview": json.loads(rec.preview_json or "{}"),
+        "work_id": rec.work_id,
+        "required_approver": rec.required_approver,
+        "status": rec.status,
+        "decided_by": rec.decided_by,
+        "decision_note": rec.decision_note,
+        "expires_at_ns": rec.expires_at_ns,
+        "consumed_at_ns": rec.consumed_at_ns,
+        "executed_at_ns": rec.executed_at_ns,
+        "created_at_ns": rec.created_at_ns,
+        "has_local_payload": rec.payload_json is not None,
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalRequestInput:
+    """Validated parameters for creating or deduplicating an approval request."""
+
+    requester_id: str
+    action: str
+    resource: str
+    args: Mapping[str, Any]
+    preview: Mapping[str, Any] | None = None
+    work_id: str | None = None
+    required_approver: str = "board"
+    ttl_ns: int | None = DEFAULT_APPROVAL_TTL_NS
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalDecisionResult:
+    """Outcome of decide_approval covering reject, external approve & atomic local execution."""
+
+    record: ApprovalRequestRecord
+    execution_result: Mapping[str, Any] | None = None
+    execution_error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalServiceHooks:
+    """Optional collaborators wired into ApprovalService."""
+
+    config_mgr: ConfigManager | None = None
+    transport: EventTransport | None = None
+    audit: AuditService | None = None
+    local_executor: LocalActionExecutor | None = None
+    clock: Clock | None = None
+    ids: IdGenerator | None = None
+
+
+def agent_target_from_principal(principal: str) -> tuple[str, ...]:
+    if principal.startswith("agent:"):
+        clean = normalize_agent_id(principal)
+        return (clean,) if clean else ()
+    return ()
+
+
+def is_same_principal(actor_id: str, requester_id: str) -> bool:
+    a = actor_id.strip()
+    b = requester_id.strip()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    na = normalize_agent_id(a)
+    nb = normalize_agent_id(b)
+    return bool(na) and na == nb
+
+
+def check_approver_authority(
+    policies: PolicyService,
+    req: ApprovalRequestRecord,
+    *,
+    actor_id: str,
+    extra_context: Mapping[str, Any] | None = None,
+) -> None:
+    """Verify non-self-approval, required_approver match & non-Board effective authority."""
+    if is_same_principal(actor_id, req.requester_id):
+        raise PolicyDeniedError(
+            f"Self-approval is prohibited: requester '{req.requester_id}' cannot decide "
+            f"approval '{req.approval_id}'.",
+            hint="Request an authorized supervisor or Board operator to decide this approval.",
+        )
+    if policies.is_board_actor(actor_id):
+        return
+    required = (req.required_approver or "board").strip()
+    if required == "board":
+        raise PolicyDeniedError(
+            f"Approval '{req.approval_id}' requires Board authority.",
+            hint="Ask a Board operator to decide this approval request.",
+        )
+    if required not in {"", "*"} and not is_same_principal(actor_id, required):
+        raise PolicyDeniedError(
+            f"Approval '{req.approval_id}' requires '{required}' or Board authority.",
+            hint=f"Ask '{required}' or a Board operator to decide this approval.",
+        )
+    auth_ctx: dict[str, Any] = {}
+    try:
+        parsed_args = json.loads(req.args_redacted_json or "{}")
+        if isinstance(parsed_args, Mapping):
+            auth_ctx.update(parsed_args)
+    except json.JSONDecodeError:
+        pass
+    if extra_context:
+        auth_ctx.update(extra_context)
+    decision = policies.authorize(
+        actor_id=actor_id,
+        action=req.action,
+        resource=req.resource,
+        context=auth_ctx,
+        record_audit=False,
+    )
+    if not decision.allowed:
+        raise PolicyDeniedError(
+            f"Approver '{actor_id}' lacks effective policy authority for "
+            f"'{req.action}' on '{req.resource}' ({decision.reason_code}).",
+            hint="Non-Board approvers must hold unconditional allow authority for the action.",
+        )
+
+
+def build_local_payload_json(action: str, args: Mapping[str, Any]) -> str | None:
+    if not is_local_core_approval_action(action):
+        return None
+    serialized = json.dumps(
+        {"action": action, "args": dict(args)}, sort_keys=True, ensure_ascii=False
+    )
+    if contains_raw_secret(serialized) or contains_redacted_sentinel(args):
+        return None
+    return serialized
+
+
+__all__ = [
+    "DEFAULT_APPROVAL_TTL_NS",
+    "LOCAL_CORE_APPROVAL_ACTIONS",
+    "ApprovalDecisionResult",
+    "ApprovalRequestInput",
+    "ApprovalServiceHooks",
+    "LocalActionExecutor",
+    "agent_target_from_principal",
+    "build_local_payload_json",
+    "check_approver_authority",
+    "compute_args_hash",
+    "is_local_core_approval_action",
+    "is_same_principal",
+    "serialize_approval_record",
+]
