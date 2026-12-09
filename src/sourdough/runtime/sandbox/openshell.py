@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, Protocol, TypedDict, Unpack, cast
 
 import httpx
@@ -19,7 +20,12 @@ from sourdough.foundation.contracts.sandbox import (
     SandboxPolicy,
     SandboxSpec,
 )
-from sourdough.foundation.errors import DomainRefused, SourdoughError, ValidationFailedError
+from sourdough.foundation.errors import (
+    DomainRefused,
+    ExternalTransportError,
+    SourdoughError,
+    ValidationFailedError,
+)
 from sourdough.foundation.telemetry import get_logger
 
 _OPENSHELL_BOUNDARY_ERRORS = (
@@ -31,6 +37,26 @@ _OPENSHELL_BOUNDARY_ERRORS = (
     ValueError,
     KeyError,
 )
+
+
+@contextlib.contextmanager
+def _translate_openshell_errors(operation: str) -> Iterator[None]:
+    """Translate raw httpx/gRPC/OpenShell SDK failures at the OpenShellSandboxRuntime boundary."""
+    try:
+        yield
+    except SourdoughError:
+        raise
+    except httpx.TimeoutException as exc:
+        raise TimeoutError(f"OpenShell sandbox {operation} timed out: {exc}") from exc
+    except httpx.HTTPError as exc:
+        raise ExternalTransportError(
+            f"OpenShell sandbox {operation} transport error: {exc}"
+        ) from exc
+    except Exception as exc:
+        mod = type(exc).__module__
+        if mod.startswith(("openshell", "grpc")):
+            raise ExternalTransportError(f"OpenShell sandbox {operation} failed: {exc}") from exc
+        raise
 
 
 class _OpenShellExecResultProto(Protocol):
@@ -163,7 +189,8 @@ class _OpenShellExecHandle:
         effective = self._timeout if timeout_seconds is None else timeout_seconds
         if cancel_event is not None and cancel_event.is_set():
             self.kill()
-        raw = self._client.wait_exec(self._sandbox_id, self.exec_id, timeout_seconds=effective)
+        with _translate_openshell_errors("wait_exec"):
+            raw = self._client.wait_exec(self._sandbox_id, self.exec_id, timeout_seconds=effective)
         elapsed_ms = int((time.monotonic() - started) * 1000)
         return ExecResult(
             exit_code=int(raw.exit_code),
@@ -280,6 +307,10 @@ class OpenShellSandboxRuntime:
         return removed
 
     def acquire(self, spec: SandboxSpec) -> SandboxHandle:
+        with _translate_openshell_errors("acquire"):
+            return self._acquire_inner(spec)
+
+    def _acquire_inner(self, spec: SandboxSpec) -> SandboxHandle:
         cli = self._client()
         name = f"sd-{spec.instance_id}-{spec.agent_id}"
         existing = None if spec.ephemeral else cli.get_session(name=name, workspace=self._workspace)
@@ -329,16 +360,18 @@ class OpenShellSandboxRuntime:
     def write_file(self, handle: SandboxHandle, sandbox_path: str, content: bytes) -> None:
         if not sandbox_path.startswith("/"):
             raise ValidationFailedError("sandbox_path must be an absolute path inside the sandbox.")
-        self._client().write_file(handle.sandbox_id, sandbox_path, content)
+        with _translate_openshell_errors("write_file"):
+            self._client().write_file(handle.sandbox_id, sandbox_path, content)
 
     def start_exec(self, handle: SandboxHandle, request: ExecRequest) -> _OpenShellExecHandle:
-        exec_id = self._client().start_exec(
-            handle.sandbox_id,
-            argv=list(request.argv),
-            cwd=request.cwd,
-            env=dict(request.env),
-            stdin=False,
-        )
+        with _translate_openshell_errors("start_exec"):
+            exec_id = self._client().start_exec(
+                handle.sandbox_id,
+                argv=list(request.argv),
+                cwd=request.cwd,
+                env=dict(request.env),
+                stdin=False,
+            )
         return _OpenShellExecHandle(
             self._client(), handle.sandbox_id, str(exec_id), request.timeout_seconds
         )
@@ -346,6 +379,7 @@ class OpenShellSandboxRuntime:
     def release(self, handle: SandboxHandle, *, destroy: bool = False) -> None:
         if not destroy:
             return
-        cli = self._client()
-        cli.delete_session(handle.sandbox_id)
-        cli.wait_deleted(expected_sandbox_id=handle.sandbox_id)
+        with _translate_openshell_errors("release"):
+            cli = self._client()
+            cli.delete_session(handle.sandbox_id)
+            cli.wait_deleted(expected_sandbox_id=handle.sandbox_id)

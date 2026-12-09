@@ -7,7 +7,12 @@ import re
 import subprocess
 
 from sourdough.foundation.contracts.secrets import MaskedSecret
-from sourdough.foundation.errors import DomainRefused, NotFoundError, ValidationFailedError
+from sourdough.foundation.errors import (
+    DomainRefused,
+    ExternalTransportError,
+    NotFoundError,
+    ValidationFailedError,
+)
 
 _VALID_KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
@@ -42,6 +47,31 @@ class KeychainSecretStore:
             raise ValidationFailedError(f"Invalid keychain secret key '{secret_ref_or_key}'.")
         return key
 
+    def _run_security(
+        self, args: list[str], *, capture_text: bool = False
+    ) -> subprocess.CompletedProcess[str]:
+        try:
+            if capture_text:
+                return subprocess.run(
+                    ["/usr/bin/security", *args],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=10.0,
+                )
+            return subprocess.run(
+                ["/usr/bin/security", *args],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                check=False,
+                timeout=10.0,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(f"Keychain security command timed out: {exc}") from exc
+        except subprocess.SubprocessError as exc:
+            raise ExternalTransportError(f"Keychain security command failed: {exc}") from exc
+
     def has_secret(self, secret_ref: str) -> bool:
         if platform.system() != "Darwin":
             return False
@@ -49,32 +79,15 @@ class KeychainSecretStore:
             account = self._account(secret_ref)
         except ValidationFailedError:
             return False
-        res = subprocess.run(
-            ["/usr/bin/security", "find-generic-password", "-s", self._service, "-a", account],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-            timeout=10.0,
-        )
+        res = self._run_security(["find-generic-password", "-s", self._service, "-a", account])
         return res.returncode == 0
 
     def resolve_secret(self, secret_ref: str) -> MaskedSecret:
         self._ensure_macos()
         account = self._account(secret_ref)
-        res = subprocess.run(
-            [
-                "/usr/bin/security",
-                "find-generic-password",
-                "-s",
-                self._service,
-                "-a",
-                account,
-                "-w",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=10.0,
+        res = self._run_security(
+            ["find-generic-password", "-s", self._service, "-a", account, "-w"],
+            capture_text=True,
         )
         if res.returncode != 0 or not res.stdout.strip():
             raise NotFoundError(
@@ -87,22 +100,9 @@ class KeychainSecretStore:
         if not secret:
             raise ValidationFailedError("Secret value must be non-empty.")
         account = self._account(key)
-        res = subprocess.run(
-            [
-                "/usr/bin/security",
-                "add-generic-password",
-                "-U",
-                "-s",
-                self._service,
-                "-a",
-                account,
-                "-w",
-                secret,
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=10.0,
+        res = self._run_security(
+            ["add-generic-password", "-U", "-s", self._service, "-a", account, "-w", secret],
+            capture_text=True,
         )
         if res.returncode != 0:
             raise DomainRefused(f"Failed to store Keychain secret '{account}'.")
@@ -111,11 +111,5 @@ class KeychainSecretStore:
     def delete_secret(self, key: str) -> bool:
         self._ensure_macos()
         account = self._account(key)
-        res = subprocess.run(
-            ["/usr/bin/security", "delete-generic-password", "-s", self._service, "-a", account],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-            timeout=10.0,
-        )
+        res = self._run_security(["delete-generic-password", "-s", self._service, "-a", account])
         return res.returncode == 0

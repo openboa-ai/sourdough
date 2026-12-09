@@ -6,13 +6,17 @@ import asyncio
 import contextlib
 import importlib
 import importlib.util
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from typing import Any, Protocol, cast
 
 from sourdough.foundation.config import NatsConfig
 from sourdough.foundation.contracts.events import ConsumerHandle, EventEnvelope, PublishReceipt
 from sourdough.foundation.contracts.types import Clock, SystemClock
-from sourdough.foundation.errors import PreconditionFailedError, SourdoughError
+from sourdough.foundation.errors import (
+    ExternalTransportError,
+    PreconditionFailedError,
+    SourdoughError,
+)
 from sourdough.foundation.storage.event_stream import (
     SqlEventStreamStore,
     deserialize_envelope,
@@ -52,6 +56,17 @@ class _NatsClientProto(Protocol):
     async def close(self) -> None: ...
 
 
+def _load_nats_base_error() -> type[Exception] | None:
+    try:
+        mod = importlib.import_module("nats.errors")
+    except ImportError:
+        return None
+    err_cls = getattr(mod, "Error", None)
+    if isinstance(err_cls, type) and issubclass(err_cls, Exception):
+        return err_cls
+    return None
+
+
 def _nats_boundary_errors() -> tuple[type[Exception], ...]:
     base: list[type[Exception]] = [
         SourdoughError,
@@ -61,18 +76,36 @@ def _nats_boundary_errors() -> tuple[type[Exception], ...]:
         ValueError,
         LookupError,
     ]
-    try:
-        mod = importlib.import_module("nats.errors")
-    except ImportError:
-        return tuple(base)
-    err_cls = getattr(mod, "Error", None)
-    if isinstance(err_cls, type) and issubclass(err_cls, Exception):
-        base.append(err_cls)
+    nats_cls = _load_nats_base_error()
+    if nats_cls is not None:
+        base.append(nats_cls)
     return tuple(base)
 
 
 def _is_nats_timeout(exc: Exception) -> bool:
     return type(exc).__name__ == "TimeoutError" and type(exc).__module__.startswith("nats")
+
+
+def _is_nats_error(exc: Exception) -> bool:
+    if type(exc).__module__.startswith("nats"):
+        return True
+    nats_cls = _load_nats_base_error()
+    return nats_cls is not None and isinstance(exc, nats_cls)
+
+
+@contextlib.contextmanager
+def _translate_nats_boundary(operation: str) -> Iterator[None]:
+    """Translate raw nats-py exceptions into Port 5 TimeoutError / ExternalTransportError."""
+    try:
+        yield
+    except SourdoughError:
+        raise
+    except Exception as exc:
+        if _is_nats_timeout(exc):
+            raise TimeoutError(f"NATS {operation} timed out: {exc}") from exc
+        if _is_nats_error(exc):
+            raise ExternalTransportError(f"NATS {operation} failed: {exc}") from exc
+        raise
 
 
 async def _fetch_nats_batch(sub: _NatsSubProto, batch_size: int) -> Sequence[_NatsMsgProto]:
@@ -137,21 +170,23 @@ class NatsJetStreamTransport:
         ok, err = self.is_available()
         if not ok:
             raise PreconditionFailedError(err or "nats-py is unavailable.")
-        if self._client_factory is not None:
-            nc: _NatsClientProto = await self._client_factory(self._cfg.url)
-        else:
-            import nats  # type: ignore[import-not-found]
+        with _translate_nats_boundary("connect"):
+            if self._client_factory is not None:
+                nc: _NatsClientProto = await self._client_factory(self._cfg.url)
+            else:
+                import nats  # type: ignore[import-not-found]
 
-            nc = await nats.connect(self._cfg.url)
+                nc = await nats.connect(self._cfg.url)
         self._nc = nc
         js = nc.jetstream()
         self._js = js
         try:
-            await js.add_stream(
-                name=self._cfg.stream_name,
-                subjects=[">"],
-                duplicate_window=self._cfg.duplicate_window_seconds,
-            )
+            with _translate_nats_boundary("add_stream"):
+                await js.add_stream(
+                    name=self._cfg.stream_name,
+                    subjects=[">"],
+                    duplicate_window=self._cfg.duplicate_window_seconds,
+                )
         except _nats_boundary_errors() as exc:
             _log.warning(
                 "nats_stream_ensure_warning",
@@ -164,11 +199,12 @@ class NatsJetStreamTransport:
         validate_topic(event.topic)
         js = await self._ensure_js()
         msg_id = event.dedupe_key or event.event_id
-        ack = await js.publish(
-            event.topic,
-            serialize_envelope(event).encode("utf-8"),
-            headers={"Nats-Msg-Id": msg_id},
-        )
+        with _translate_nats_boundary("publish"):
+            ack = await js.publish(
+                event.topic,
+                serialize_envelope(event).encode("utf-8"),
+                headers={"Nats-Msg-Id": msg_id},
+            )
         return PublishReceipt(
             event_id=event.event_id,
             duplicate=bool(getattr(ack, "duplicate", False)),
@@ -202,22 +238,24 @@ class NatsJetStreamTransport:
     ) -> ConsumerHandle:
         validate_topic_filter(topic_filter, allow_catch_all=True)
         js = await self._ensure_js()
-        sub = await js.pull_subscribe(topic_filter, durable=consumer_name)
+        with _translate_nats_boundary("pull_subscribe"):
+            sub = await js.pull_subscribe(topic_filter, durable=consumer_name)
         stop_ev = asyncio.Event()
 
         async def _loop() -> None:
             consecutive_errors = 0
             while not stop_ev.is_set():
                 try:
-                    msgs = await _fetch_nats_batch(sub, batch_size)
-                    if not msgs:
+                    with _translate_nats_boundary("consume"):
+                        msgs = await _fetch_nats_batch(sub, batch_size)
+                        if not msgs:
+                            consecutive_errors = 0
+                            continue
+                        envelopes = [deserialize_envelope(m.data.decode("utf-8")) for m in msgs]
+                        await handler(envelopes)
+                        for msg in msgs:
+                            await msg.ack()
                         consecutive_errors = 0
-                        continue
-                    envelopes = [deserialize_envelope(m.data.decode("utf-8")) for m in msgs]
-                    await handler(envelopes)
-                    for msg in msgs:
-                        await msg.ack()
-                    consecutive_errors = 0
                 except asyncio.CancelledError:
                     raise
                 except _nats_boundary_errors() as exc:
@@ -237,8 +275,11 @@ class NatsJetStreamTransport:
 
     async def close(self) -> None:
         if self._nc is not None:
-            await self._nc.close()
-            self._nc = None
-            self._js = None
+            try:
+                with _translate_nats_boundary("close"):
+                    await self._nc.close()
+            finally:
+                self._nc = None
+                self._js = None
         if self._outbox is not None:
             self._outbox.close()

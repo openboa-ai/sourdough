@@ -21,10 +21,12 @@ from sourdough.foundation.contracts.repos import (
     UpstreamAuth,
 )
 from sourdough.foundation.errors import (
+    ExternalTransportError,
     NotFoundError,
     PreconditionFailedError,
     ValidationFailedError,
 )
+from sourdough.foundation.scrubbing import scrub_text
 from sourdough.runtime.repos.branches import branch_changed_files_and_sha, list_git_branches
 from sourdough.runtime.repos.direct_write import (
     LocalCommitRequest,
@@ -60,14 +62,23 @@ class LocalGitRepoStore:
         check: bool = True,
     ) -> subprocess.CompletedProcess[bytes]:
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(env_extra or {})}
-        return subprocess.run(
-            ["git", *args],
-            cwd=self.bare_repo_path if cwd is None else cwd,
-            env=env,
-            capture_output=True,
-            check=check,
-            timeout=60.0,
-        )
+        try:
+            return subprocess.run(
+                ["git", *args],
+                cwd=self.bare_repo_path if cwd is None else cwd,
+                env=env,
+                capture_output=True,
+                check=check,
+                timeout=60.0,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(f"Git operation timed out: {scrub_text(str(exc))[:300]}") from exc
+        except subprocess.CalledProcessError as exc:
+            raw_err = exc.stderr.decode("utf-8", errors="replace").strip() if exc.stderr else ""
+            detail = scrub_text(raw_err or str(exc))[:300]
+            raise ExternalTransportError(
+                f"Git operation failed (exit {exc.returncode}): {detail}"
+            ) from exc
 
     def _commit_and_push(self, wt: pathlib.Path, spec: LocalCommitRequest) -> str:
         cmd = [

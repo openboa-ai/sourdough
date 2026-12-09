@@ -875,3 +875,184 @@ def test_stream_cursor_flush_recovers_from_storage_operational_error(
         assert mgr._dirty_events["gh"] == 1
     finally:
         state.close()
+
+
+@pytest.mark.asyncio
+async def test_nats_publish_failure_translated_and_dispatcher_preserves_settlement(
+    tmp_path: pathlib.Path,
+) -> None:
+    """NatsJetStreamTransport translates nats.errors.* so lifecycle publish never skips settle."""
+    from sourdough.company.dispatch.dispatcher import CompanyDispatcher, DispatcherHooks
+    from sourdough.foundation.config import NatsConfig, RuntimeConfig
+    from sourdough.foundation.contracts.events import EventEnvelope
+    from sourdough.foundation.contracts.execution import ShiftExecutionResult
+    from sourdough.foundation.contracts.state_models import AgentRecord, InboxItemRecord
+    from sourdough.foundation.errors import ExternalTransportError
+    from sourdough.runtime.events.nats import NatsJetStreamTransport
+    from sourdough.runtime.proxy.tokens import ShiftTokenRegistry
+
+    nats_closed = type("ConnectionClosedError", (Exception,), {"__module__": "nats.errors"})
+
+    class _FailingJs:
+        async def add_stream(self, **_kwargs: Any) -> None:
+            return None
+
+        async def publish(self, *_args: Any, **_kwargs: Any) -> object:
+            raise nats_closed("nats: connection closed")
+
+        async def pull_subscribe(self, *_args: Any, **_kwargs: Any) -> object:
+            raise NotImplementedError
+
+    class _FakeNc:
+        def jetstream(self) -> _FailingJs:
+            return _FailingJs()
+
+        async def close(self) -> None:
+            return None
+
+    async def _factory(_url: str) -> _FakeNc:
+        return _FakeNc()
+
+    nats_transport = NatsJetStreamTransport(NatsConfig(), client_factory=_factory)
+
+    # 1. Direct publish translates nats.errors.ConnectionClosedError -> ExternalTransportError.
+    with pytest.raises(ExternalTransportError, match="NATS publish failed"):
+        await nats_transport.publish(
+            EventEnvelope(
+                event_id="ev-nats-1",
+                topic="shift.started",
+                source="system",
+                payload={"shift_id": "sh-1"},
+                occurred_at_ns=1_000,
+            )
+        )
+
+    # 2. Dispatcher best-effort lifecycle publish absorbs translated NATS failure and runs/settles.
+    state = SqlStateStore.from_data_dir(tmp_path / "nats-disp-db")
+    with state.begin_write() as uow:
+        uow.agents.insert(
+            AgentRecord(
+                agent_id="ceo",
+                name="CEO",
+                agent_dir="agents/ceo",
+                mission="Lead",
+                adapter="acp",
+                provider="openai_codex",
+                execution_profile_ref="default",
+                fencing_token=1,
+                status="active",
+                created_at_ns=1_000,
+            )
+        )
+        uow.scheduler.enqueue_inbox_idempotent(
+            InboxItemRecord(
+                item_id="inb-nats-1",
+                agent_id="ceo",
+                event_id="ev-nats-inb-1",
+                topic="board.steer",
+                event_payload_json='{"message":"go"}',
+                priority=1,
+                state="queued",
+                attempt_count=0,
+                next_attempt_at_ns=0,
+                created_at_ns=1_000,
+                updated_at_ns=1_000,
+            )
+        )
+        uow.commit()
+
+    class _OkRunner:
+        async def run_shift(self, shift_input: ShiftExecutionInput) -> ShiftExecutionResult:
+            return ShiftExecutionResult(shift_id=shift_input.shift_id, status="succeeded")
+
+        async def interrupt_shift(self, agent_id: str, shift_id: str) -> bool:
+            del agent_id, shift_id
+            return False
+
+    try:
+        disp = CompanyDispatcher(
+            state=state,
+            config_provider=RuntimeConfig,
+            runner=_OkRunner(),
+            tokens=ShiftTokenRegistry(),
+            hooks=DispatcherHooks(transport=nats_transport),
+        )
+        outcome = await disp.dispatch_agent("ceo")
+        assert outcome.dispatched is True and outcome.shift_id is not None
+        assert outcome.result is not None and outcome.result.status == "succeeded"
+        with state.begin_read() as ro:
+            sh = ro.scheduler.get_shift(outcome.shift_id)
+            assert sh is not None and sh.status == "succeeded"
+    finally:
+        state.close()
+
+
+@pytest.mark.asyncio
+async def test_local_git_subprocess_failure_translated_and_approval_records_failed(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LocalGitRepoStore translates CalledProcessError so approval execution finalizes cleanly."""
+    import subprocess
+
+    from sourdough.company.governance.approval_models import (
+        ApprovalRequestInput,
+        ApprovalServiceHooks,
+    )
+    from sourdough.company.governance.approvals import ApprovalService
+    from sourdough.company.governance.policy_service import PolicyService
+    from sourdough.foundation.config import RuntimeConfig
+    from sourdough.foundation.errors import ExternalTransportError
+    from sourdough.runtime.repos.local_git import LocalGitRepoStore
+
+    repo = LocalGitRepoStore(tmp_path / "broken-repo.git")
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise subprocess.CalledProcessError(128, ["git", "init"], stderr=b"fatal: disk error")
+
+    monkeypatch.setattr(subprocess, "run", _boom)
+
+    # 1. LocalGitRepoStore._git translates CalledProcessError -> ExternalTransportError.
+    with pytest.raises(ExternalTransportError, match="Git operation failed"):
+        repo.ensure_repo()
+
+    # 2. ApprovalService.decide_approval records terminal 'failed' when local git fails.
+    state = SqlStateStore.from_data_dir(tmp_path / "approval-git-db")
+    try:
+
+        async def _hire_executor(
+            _action: str, _payload: Mapping[str, object], _requester: str, _approver: str
+        ) -> dict[str, object]:
+            repo.ensure_repo()
+            return {"ok": True}
+
+        approvals = ApprovalService(
+            state=state,
+            policies=PolicyService(state=state, config_provider=RuntimeConfig),
+            hooks=ApprovalServiceHooks(local_executor=_hire_executor),
+        )
+        created, _ = await approvals.request_approval(
+            ApprovalRequestInput(
+                requester_id="agent:ceo",
+                action="agent.hire",
+                resource="agent:eng",
+                args={
+                    "agent_id": "eng",
+                    "name": "Eng",
+                    "mission": "Build",
+                    "execution_profile_ref": "default",
+                },
+            )
+        )
+        decided = await approvals.decide_approval(
+            created.approval_id, decision="approve", actor_id="board:owner"
+        )
+        assert decided.record.status == "failed"
+        assert decided.execution_error is not None
+        assert "Git operation failed" in decided.execution_error
+        with state.begin_read() as ro:
+            saved = ro.approvals.get(created.approval_id)
+            assert saved is not None and saved.status == "failed"
+            assert saved.executed_at_ns is not None
+    finally:
+        state.close()
