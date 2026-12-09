@@ -930,6 +930,33 @@ async def test_readiness_core_action_and_assign_fix_http_idempotency(
         assert fix2.json()["work_id"] == data1["work_id"]
         assert fix2.json()["deduplicated"] is True
 
+        # After prior remediation reaches a terminal state (done/cancelled), assigning a fix
+        # again schedules a NEW active remediation work item and deduplicates against it!
+        with rt.state.begin_write() as uow:
+            assert uow._conn is not None
+            uow._conn.execute(
+                sa.text("UPDATE work_items SET status='done' WHERE work_id=:w"),
+                {"w": data1["work_id"]},
+            )
+            uow.commit()
+        fix3 = admin.post(
+            "/v1/admin/readiness/assign-fix",
+            json={"check_id": "live_connectors_guardrail_enabled"},
+        )
+        assert fix3.status_code == 200
+        data3 = fix3.json()
+        assert data3["work_id"] != data1["work_id"]
+        assert data3["status"] == "open"
+        assert data3["deduplicated"] is False
+
+        fix4 = admin.post(
+            "/v1/admin/readiness/assign-fix",
+            json={"check_id": "live_connectors_guardrail_enabled"},
+        )
+        assert fix4.status_code == 200
+        assert fix4.json()["work_id"] == data3["work_id"]
+        assert fix4.json()["deduplicated"] is True
+
         assert (
             admin.post(
                 "/v1/admin/readiness/assign-fix", json={"check_id": "charter_present"}

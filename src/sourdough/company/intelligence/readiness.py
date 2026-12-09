@@ -36,6 +36,7 @@ from sourdough.foundation.contracts.state_models import (
     AuditLogRecord,
     ConnectorRecord,
     OperationalSignalRecord,
+    WorkItemRecord,
 )
 from sourdough.foundation.contracts.types import (
     Clock,
@@ -400,6 +401,41 @@ class ReadinessService:
             report = replace(report, report_artifact_id=art.artifact_id)
         return report
 
+    async def _create_or_dedupe_fix_work(
+        self,
+        *,
+        target: ReadinessCheckResult,
+        desc: str,
+        actor_id: str,
+        assignee_id: str | None,
+    ) -> tuple[WorkItemRecord, bool]:
+        assert self._work_board is not None
+        base_key = f"readiness-fix:{target.check_id}"
+        for gen in range(1, 1001):
+            idem_key = base_key if gen == 1 else f"{base_key}:r{gen}"
+            cand, deduped = await self._work_board.create_item(
+                CreateWorkInput(
+                    title=f"Readiness fix ({target.level}): {target.title}"[:160],
+                    description=desc,
+                    priority=1 if target.severity == "danger" else 2,
+                    created_by=actor_id,
+                    assignee_id=assignee_id,
+                    idempotency_key=idem_key,
+                )
+            )
+            if not deduped or cand.status not in {"done", "cancelled"}:
+                return cand, deduped
+        return await self._work_board.create_item(
+            CreateWorkInput(
+                title=f"Readiness fix ({target.level}): {target.title}"[:160],
+                description=desc,
+                priority=1 if target.severity == "danger" else 2,
+                created_by=actor_id,
+                assignee_id=assignee_id,
+                idempotency_key=f"{base_key}:{self._ids.new_id('fix')}",
+            )
+        )
+
     async def assign_readiness_fix(
         self,
         check_id: str,
@@ -407,7 +443,7 @@ class ReadinessService:
         actor_id: str = "board:owner",
         assignee_id: str | None = None,
     ) -> dict[str, Any]:
-        """Create an idempotent remediation WorkItem for a currently failing readiness check."""
+        """Create an idempotent active remediation WorkItem for a currently failing check."""
         if self._work_board is None:
             raise PreconditionFailedError("WorkBoardService is not configured for assign_fix.")
         clean_id = check_id.strip()
@@ -438,15 +474,11 @@ class ReadinessService:
             f"- Target path: {target.target_path or 'runtime/config'}\n"
             f"- Action: {target.remediation_prompt or target.title}"
         )
-        work, deduped = await self._work_board.create_item(
-            CreateWorkInput(
-                title=f"Readiness fix ({target.level}): {target.title}"[:160],
-                description=desc,
-                priority=1 if target.severity == "danger" else 2,
-                created_by=actor_id,
-                assignee_id=resolved_assignee,
-                idempotency_key=f"readiness-fix:{target.check_id}",
-            )
+        work, deduped = await self._create_or_dedupe_fix_work(
+            target=target,
+            desc=desc,
+            actor_id=actor_id,
+            assignee_id=resolved_assignee,
         )
         if self._audit is not None:
             self._audit.record(
