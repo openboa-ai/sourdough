@@ -636,6 +636,33 @@ def parse_or_cluster_oracle(
     )
 
 
+def resolve_human_gate_approvers(
+    required_approver: str | None, cfg: RuntimeConfig
+) -> tuple[str, ...] | None:
+    if not required_approver:
+        return None
+    req_ap = required_approver.strip()
+    if req_ap == "board":
+        return tuple(cfg.company.admin_ids)
+    c = clean_agent_id(req_ap)
+    return tuple(dict.fromkeys(x for x in (req_ap, c, f"agent:{c}", *cfg.company.admin_ids) if x))
+
+
+def matches_required_approver(
+    decider: str, required_approver: str | None, cfg: RuntimeConfig
+) -> bool:
+    if not required_approver:
+        return True
+    req_ap = required_approver.strip()
+    if req_ap == "board":
+        return is_board_actor(decider, cfg)
+    return (
+        decider == req_ap
+        or clean_agent_id(decider) == clean_agent_id(req_ap)
+        or is_board_actor(decider, cfg)
+    )
+
+
 __all__ = [
     "AssertionCheckResult",
     "AssertionKind",

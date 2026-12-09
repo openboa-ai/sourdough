@@ -37,15 +37,17 @@ from sourdough.runtime.repos.git_sync import build_git_auth_env, sync_repo_in_sa
 _MAX_OUTPUT_TAIL_CHARS = 1500
 _VERIFY_TOKEN_TTL_NS = 300 * 1_000_000_000
 _ORACLE_PREFIXES = (".sourdough/oracles/", "/repo/.sourdough/oracles/")
-_ORACLE_UNLINK_BOOTSTRAP = (
-    "import builtins, shutil, sys; "
-    "p, root, virt = sys.argv[1], sys.argv[2], sys.argv[3]; "
-    "src = open(p, encoding='utf-8').read(); "
-    "shutil.rmtree(root, ignore_errors=True); "
-    "sys.argv = [virt, *sys.argv[4:]]; "
-    "ns = {'__name__': '__main__', '__file__': virt, '__package__': None, "
-    "'__spec__': None, '__cached__': None, '__builtins__': builtins}; "
-    "exec(compile(src, virt, 'exec'), ns)"
+_ORACLE_PIPE_BOOTSTRAP = (
+    'exec 3<"$1"; rm -rf "$2"; py="$3"; virt="$4"; shift 4; '
+    '"$py" -c "import marshal,sys; '
+    "sys.stdout.buffer.write(marshal.dumps(compile(sys.stdin.read(),sys.argv[1],'exec')))\" "
+    '"$virt" <&3 | '
+    'exec "$py" -c "import builtins,marshal,sys; '
+    "sys.argv=[sys.argv[1],*sys.argv[2:]]; "
+    "exec(marshal.loads(sys.stdin.buffer.read()),"
+    "{'__name__':'__main__','__file__':sys.argv[0],'__package__':None,"
+    "'__spec__':None,'__cached__':None,'__builtins__':builtins})\" "
+    '"$virt" "$@" 3<&-'
 )
 
 
@@ -107,11 +109,13 @@ def _rewrite_oracle_exec(spec: RepoCheckSpec, stage_dir: str) -> tuple[tuple[str
             # Stage dir is unlinked before exec; run from /repo when cwd_rel was inside oracles.
             cwd_override = "/repo" if cwd_ora is not None else None
             return (
-                argv[0],
+                "sh",
                 "-c",
-                _ORACLE_UNLINK_BOOTSTRAP,
+                _ORACLE_PIPE_BOOTSTRAP,
+                "_",
                 staged_script,
                 stage_dir,
+                argv[0],
                 virt_file,
                 *argv[2:],
             ), cwd_override
@@ -219,6 +223,7 @@ class SandboxBranchVerifier:
                 expires_at_ns=self._clock.now_ns() + _VERIFY_TOKEN_TTL_NS,
                 repo_access="ro",
                 agent_dir="",
+                allow_oracle_access=True,
             )
         )
         env = build_git_auth_env(proxy_url, ora_tok)
@@ -402,26 +407,14 @@ class SandboxBranchVerifier:
                     summary=f"Failed to check out commit {commit_sha[:12]} in ro sandbox: {detail}",
                 )
             # Never leave .sourdough/oracles inside /repo for candidate or public check code.
-            self._deps.sandbox.start_exec(
-                handle,
-                ExecRequest(
-                    argv=("rm", "-rf", "/repo/.sourdough/oracles"),
-                    cwd="/repo",
-                    timeout_seconds=10.0,
-                ),
-            ).wait(timeout_seconds=15.0)
+            self._exec(handle, ("rm", "-rf", "/repo/.sourdough/oracles"), cwd="/repo", timeout=10.0)
             by_idx: dict[int, BranchCheckOutcome] = {}
             for idx, spec in enumerate(selected):
                 if not spec.oracle:
                     by_idx[idx] = self._run_spec(handle, spec)
             if any(spec.oracle for spec in selected):
                 # Strip /repo/.git before oracle runs so candidate code cannot inspect git.
-                self._deps.sandbox.start_exec(
-                    handle,
-                    ExecRequest(
-                        argv=("rm", "-rf", "/repo/.git"), cwd="/repo", timeout_seconds=10.0
-                    ),
-                ).wait(timeout_seconds=15.0)
+                self._exec(handle, ("rm", "-rf", "/repo/.git"), cwd="/repo", timeout=10.0)
                 for idx, spec in enumerate(selected):
                     if spec.oracle:
                         by_idx[idx] = self._run_oracle_spec(

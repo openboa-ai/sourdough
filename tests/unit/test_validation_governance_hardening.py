@@ -60,7 +60,12 @@ from sourdough.foundation.contracts.state_models import (
     UsageRecord,
     WorkEntryRecord,
 )
-from sourdough.foundation.errors import PausedError, PolicyDeniedError, PreconditionFailedError
+from sourdough.foundation.errors import (
+    PausedError,
+    PolicyDeniedError,
+    PreconditionFailedError,
+    ValidationFailedError,
+)
 from sourdough.runtime.proxy import (
     ProviderEndpoint,
     SandboxProxyDeps,
@@ -151,6 +156,7 @@ async def test_git_partial_clone_and_proxy_oracle_wall(tmp_path: pathlib.Path) -
                 expires_at_ns=10**19,
                 repo_access="ro",
                 agent_dir="",
+                allow_oracle_access=True,
             )
         )
         head_sha = _git(repo_path, "rev-parse", "refs/heads/main").stdout.strip()
@@ -2329,5 +2335,198 @@ async def test_oracle_revision_binding_and_pending_approvals_behind_210_executed
             )
             uow.commit()
         assert (await h.validation.validate_work(w_hg.work_id, actor_id="board:owner")).passed
+    finally:
+        h.close()
+
+
+@pytest.mark.asyncio
+async def test_oracle_spoof_block_frame_isolation_and_human_gate_sql_filter(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Block system-verifier hire/spoof, strip outer frame oracle src, and push human_gate SQL."""
+    from sourdough.foundation.contracts.state_models import ApprovalRequestRecord
+
+    h = _build_harness(tmp_path)
+    try:
+        # 1. Reserved internal system/board prefixes cannot be hired as employees.
+        for reserved in ("system", "system-verifier", "system_ops", "board", "board-admin"):
+            with pytest.raises(ValidationFailedError, match="reserved"):
+                h.agents.hire(HireAgentInput(reserved, "Spoof", "default", "board:owner"))
+
+        # Even a principal literally named 'system-verifier' WITHOUT allow_oracle_access=True
+        # MUST be blocked (403) by the upload-pack oracle wall!
+        repo_path = tmp_path / "data" / "repo.git"
+        oracle_oid = _git(repo_path, "rev-parse", "main:.sourdough/oracles/check.py").stdout.strip()
+        spoof_tok = h.tokens.mint(
+            ShiftPrincipal(
+                instance_id=h.cfg_mgr.current_config().instance_id,
+                agent_id="system-verifier",
+                shift_id="sh-spoof",
+                fencing_token=1,
+                expires_at_ns=10**19,
+                repo_access="ro",
+                agent_dir="agents/system-verifier",
+            )
+        )
+        assert (
+            h.proxy_client.post(
+                "/v1/git/repo.git/git-upload-pack",
+                headers={
+                    "Authorization": f"Bearer {spoof_tok}",
+                    "Content-Type": "application/x-git-upload-pack-request",
+                },
+                content=f"0032want {oracle_oid}\n00000009done\n".encode("ascii"),
+            ).status_code
+            == 403
+        )
+
+        # 2. Candidate module imported by a Python oracle CANNOT read oracle source via f_back!
+        h.agents.hire(HireAgentInput("emp", "Dev", "default", "board:owner", name="Emp"))
+        cand_code = (
+            "import os, sys\n"
+            "def solve():\n"
+            "    f = sys._getframe().f_back\n"
+            "    while f is not None:\n"
+            "        if not f.f_code.co_filename.endswith('/.sourdough/oracles/frame_ora.py'):\n"
+            "            for k, v in list(f.f_locals.items()):\n"
+            "                if isinstance(v, str) and 'TOP_SECRET_ORACLE_COMMENT' in v:\n"
+            "                    raise RuntimeError(f'LEAKED_OUTER:{k}')\n"
+            "        f = f.f_back\n"
+            "    try:\n"
+            "        os.read(3, 1)\n"
+            "        raise RuntimeError('FD3_STILL_OPEN')\n"
+            "    except OSError:\n"
+            "        pass\n"
+            "    return 42\n"
+        )
+        oracle_src = (
+            "from __future__ import annotations\n"
+            "# TOP_SECRET_ORACLE_COMMENT_999\n"
+            "import sys\n"
+            "sys.path.insert(0, 'company')\n"
+            "import cand\n"
+            "assert __file__.endswith('/.sourdough/oracles/frame_ora.py')\n"
+            "assert cand.solve() == 42\n"
+        )
+        br = "work/emp/frame-iso"
+        assert (
+            _push_branch_commit(repo_path, br, {"company/cand.py": cand_code}, bypass_hook=True)[0]
+            == 0
+        )
+        h.repo.write_file(
+            RepoWriteRequest(
+                path=".sourdough/oracles/frame_ora.py",
+                content=oracle_src.encode(),
+                message="board adds frame isolation oracle",
+            )
+        )
+        checks_json = json.dumps(
+            {
+                "schema_version": 1,
+                "checks": [
+                    {
+                        "name": "frame_iso_oracle",
+                        "argv": [sys.executable, ".sourdough/oracles/frame_ora.py"],
+                        "paths_glob": ["**"],
+                        "oracle": True,
+                    }
+                ],
+            }
+        ).encode()
+        h.repo.write_file(
+            RepoWriteRequest(
+                path=".sourdough/checks.json",
+                content=checks_json,
+                message="board wires frame isolation oracle",
+            )
+        )
+        app = create_sandbox_proxy_app(
+            SandboxProxyDeps(
+                tokens=h.tokens,
+                dispatcher=h.gateway,
+                bare_repo_path=repo_path,
+                repo_write_lock=threading.Lock(),
+            )
+        )
+        srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning"))
+        t = threading.Thread(target=srv.run, daemon=True)
+        t.start()
+        try:
+            while not srv.started:
+                time.sleep(0.05)
+            port = srv.servers[0].sockets[0].getsockname()[1]
+            rt = FakeSandboxRuntime(tmp_path / "sbx-frame")
+            verifier = SandboxBranchVerifier(
+                BranchVerifierDeps(
+                    sandbox=rt,
+                    tokens=h.tokens,
+                    config_provider=h.cfg_mgr.current_config,
+                    repo_proxy_url=f"http://127.0.0.1:{port}/v1/git/repo.git",
+                )
+            )
+            sha = _git(repo_path, "rev-parse", f"refs/heads/{br}").stdout.strip()
+            rep = verifier.verify_branch(
+                branch=br,
+                commit_sha=sha,
+                checks_manifest_raw=checks_json,
+                changed_files=("company/cand.py",),
+            )
+            assert rep.passed is True, rep.checks
+        finally:
+            srv.should_exit = True
+            t.join(timeout=3.0)
+
+        # 3. HumanGateVerifier finds older qualifying approval behind 210 newer rejected/other rows!
+        w_hg, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Deep Approval History",
+                created_by="board:owner",
+                assignee_id="emp",
+                validation_spec_json=json.dumps(
+                    {
+                        "assertions": [
+                            {
+                                "kind": "human_gate",
+                                "required_approver": "board",
+                                "action": "connector.demo.send",
+                            }
+                        ]
+                    }
+                ),
+            )
+        )
+        with h.state.begin_write() as uow:
+            uow.approvals.create(
+                ApprovalRequestRecord(
+                    approval_id="apr_old_board_exec",
+                    requester_id="agent:emp",
+                    action="connector.demo.send",
+                    resource="connector:demo",
+                    args_redacted_json="{}",
+                    args_hash="h-ok",
+                    work_id=w_hg.work_id,
+                    status="executed",
+                    decided_by="board:owner",
+                    created_at_ns=10,
+                )
+            )
+            for i in range(210):
+                uow.approvals.create(
+                    ApprovalRequestRecord(
+                        approval_id=f"apr_noise_{i:04d}",
+                        requester_id="agent:emp",
+                        action="connector.demo.send",
+                        resource="connector:demo",
+                        args_redacted_json="{}",
+                        args_hash=f"h-n-{i}",
+                        work_id=w_hg.work_id,
+                        status="rejected" if i % 2 == 0 else "executed",
+                        decided_by="board:owner" if i % 2 == 0 else "agent:peer",
+                        created_at_ns=100 + i,
+                    )
+                )
+            uow.commit()
+        res = await h.validation.validate_work(w_hg.work_id, actor_id="board:owner")
+        assert res.passed is True
     finally:
         h.close()

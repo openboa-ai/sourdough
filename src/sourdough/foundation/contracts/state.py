@@ -453,6 +453,16 @@ class ApprovalStore(Protocol):
         limit: int = 50,
         now_ns: int | None = None,
     ) -> Sequence[ApprovalRequestRecord]: ...
+    def list_human_gate_candidates(
+        self,
+        work_id: str,
+        *,
+        now_ns: int,
+        action: str | None = None,
+        exclude_deciders: Sequence[str] = (),
+        allowed_deciders: Sequence[str] | None = None,
+        limit: int = 200,
+    ) -> Sequence[ApprovalRequestRecord]: ...
     def decide(
         self,
         approval_id: str,

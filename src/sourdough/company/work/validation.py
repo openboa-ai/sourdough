@@ -30,8 +30,10 @@ from sourdough.company.work.validation_spec import (
     compute_validation_spec_sha256,
     evaluate_dot_path_predicate,
     filter_checks_manifest,
+    matches_required_approver,
     parse_or_cluster_oracle,
     parse_validation_spec,
+    resolve_human_gate_approvers,
     resolve_outbox_query_target,
 )
 from sourdough.foundation.checks_config import (
@@ -387,21 +389,6 @@ class ConnectorProbeVerifier:
         )
 
 
-def _matches_required_approver(
-    decider: str, required_approver: str | None, cfg: RuntimeConfig
-) -> bool:
-    if not required_approver:
-        return True
-    req_ap = required_approver.strip()
-    if req_ap == "board":
-        return is_board_actor(decider, cfg)
-    return (
-        decider == req_ap
-        or clean_agent_id(decider) == clean_agent_id(req_ap)
-        or is_board_actor(decider, cfg)
-    )
-
-
 class HumanGateVerifier:
     """Verifies an approved/executed approval_requests row linked to work_id with strict SoD."""
 
@@ -416,26 +403,24 @@ class HumanGateVerifier:
         assert isinstance(assertion, HumanGateAssertion)
         cfg = ctx.config_provider()
         assignee_norm = clean_agent_id(work.assignee_id)
+        excluded = (assignee_norm, f"agent:{assignee_norm}") if assignee_norm else ()
+        allowed = resolve_human_gate_approvers(assertion.required_approver, cfg)
         with ctx.state.begin_read() as ro:
-            rows = ro.approvals.list(work_id=work.work_id, limit=200)
+            rows = ro.approvals.list_human_gate_candidates(
+                work.work_id,
+                now_ns=ctx.now_ns,
+                action=assertion.action,
+                exclude_deciders=excluded,
+                allowed_deciders=allowed,
+                limit=50,
+            )
         for row in rows:
-            if row.status not in {"approved", "executed"} or not row.decided_by:
-                continue
-            if (
-                row.status == "approved"
-                and row.expires_at_ns is not None
-                and ctx.now_ns >= row.expires_at_ns
-            ):
-                continue
-            if assertion.action and row.action != assertion.action:
+            if not row.decided_by:
                 continue
             decider = row.decided_by.strip()
-            if assignee_norm and (
-                decider in {assignee_norm, f"agent:{assignee_norm}"}
-                or clean_agent_id(decider) == assignee_norm
-            ):
+            if assignee_norm and clean_agent_id(decider) == assignee_norm:
                 continue
-            if not _matches_required_approver(decider, assertion.required_approver, cfg):
+            if not matches_required_approver(decider, assertion.required_approver, cfg):
                 continue
             return AssertionCheckResult(
                 "human_gate",

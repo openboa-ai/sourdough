@@ -70,6 +70,7 @@ class ShiftPrincipal:
     max_llm_requests: int = 0
     profile_ref: str = ""
     router_reason: str | None = None
+    allow_oracle_access: bool = False
 
 
 @dataclass(frozen=True, slots=True)

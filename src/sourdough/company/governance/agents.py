@@ -47,6 +47,14 @@ from sourdough.foundation.errors import (
 
 DEFAULT_EXECUTIVE_AGENT_ID = "ceo"
 _AGENT_ID_RE = AGENT_ID_RE
+_RESERVED_AGENT_PREFIXES = ("system", "board")
+
+
+def _is_reserved_agent_id(agent_id: str) -> bool:
+    return any(
+        agent_id == pref or agent_id.startswith((f"{pref}-", f"{pref}_"))
+        for pref in _RESERVED_AGENT_PREFIXES
+    )
 
 
 def resolve_executive_id(config: RuntimeConfig | None = None) -> str:
@@ -317,6 +325,11 @@ class AgentService:
         if not _AGENT_ID_RE.match(req.agent_id):
             raise ValidationFailedError(
                 f"Invalid agent_id '{req.agent_id}'. Must match ^[a-z][a-z0-9_-]{{1,47}}$.",
+            )
+        if _is_reserved_agent_id(req.agent_id):
+            raise ValidationFailedError(
+                f"Agent ID '{req.agent_id}' uses a reserved system/board identity prefix.",
+                hint="Choose an employee agent_id that does not start with 'system' or 'board'.",
             )
         validate_resource_scope(req.resource_scope)
         cfg = self._config_provider()

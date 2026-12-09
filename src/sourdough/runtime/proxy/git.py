@@ -244,7 +244,7 @@ def _enforce_oracle_upload_pack_wall(call: _GitCgiCall) -> None:
     """Block non-Board upload-pack fetches of held-out oracle blobs or unfiltered clones."""
     if not call.path_info.endswith("git-upload-pack"):
         return
-    if call.principal.agent_id == "system-verifier":
+    if call.principal.allow_oracle_access:
         return
     oracle_oids = _oracle_only_object_oids(call.bare_repo_path)
     if not oracle_oids:

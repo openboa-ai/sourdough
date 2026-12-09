@@ -174,6 +174,45 @@ class SqlApprovalStore:
         stmt = stmt.limit(max(1, min(limit, MAX_STORAGE_ROWS)))
         return [_row_to_approval(r) for r in self._conn.execute(stmt).mappings()]
 
+    def list_human_gate_candidates(
+        self,
+        work_id: str,
+        *,
+        now_ns: int,
+        action: str | None = None,
+        exclude_deciders: Sequence[str] = (),
+        allowed_deciders: Sequence[str] | None = None,
+        limit: int = 200,
+    ) -> Sequence[ApprovalRequestRecord]:
+        """Return executed or unexpired approved rows for work_id with SQL-pushed SoD filters."""
+        if allowed_deciders is not None and not allowed_deciders:
+            return []
+        t = approval_requests_table
+        stmt = (
+            sa.select(t)
+            .where(
+                t.c.work_id == work_id,
+                t.c.decided_by.is_not(None),
+                t.c.decided_by != "",
+                sa.or_(
+                    t.c.status == "executed",
+                    sa.and_(
+                        t.c.status == "approved",
+                        sa.or_(t.c.expires_at_ns.is_(None), t.c.expires_at_ns > now_ns),
+                    ),
+                ),
+            )
+            .order_by(t.c.created_at_ns.desc())
+        )
+        if action:
+            stmt = stmt.where(t.c.action == action)
+        if exclude_deciders:
+            stmt = stmt.where(t.c.decided_by.not_in(list(exclude_deciders)))
+        if allowed_deciders is not None:
+            stmt = stmt.where(t.c.decided_by.in_(list(allowed_deciders)))
+        stmt = stmt.limit(max(1, min(limit, MAX_STORAGE_ROWS)))
+        return [_row_to_approval(r) for r in self._conn.execute(stmt).mappings()]
+
     def decide(
         self,
         approval_id: str,
