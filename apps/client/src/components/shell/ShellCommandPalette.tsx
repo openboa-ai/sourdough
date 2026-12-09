@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { Command, Dialog, type IconName } from "@openboa/yogurt";
-import type { AppearanceMode, WorkspaceId } from "../../api/types";
+import type { AppearanceMode, LedgerAuthority, WorkspaceId } from "../../api/types";
 import type { CompanyDataState } from "../../state/snapshotStore";
 import { agentDisplayName } from "../../state/format";
 
@@ -8,7 +8,8 @@ export interface AppViewNavEntry {
   connectorName: string;
   viewId: string;
   title: string;
-  environment: "sandbox" | "test" | "live";
+  ledgerAuthority: LedgerAuthority;
+  targetAccount?: string;
   hasUnknown: boolean;
 }
 
@@ -102,7 +103,9 @@ export function ShellCommandPalette({
     const appItems = appViewEntries.map((entry) => ({
       id: `app:${entry.connectorName}:${entry.viewId}`,
       label: entry.title,
-      hint: `${entry.environment} app`,
+      hint: entry.targetAccount
+        ? `${entry.targetAccount} · ledger:${entry.ledgerAuthority}`
+        : `ledger:${entry.ledgerAuthority} app`,
       icon: "puzzle" as IconName,
     }));
     const widgetItems = data.repoWidgets.map((w) => ({

@@ -478,9 +478,9 @@ def test_alembic_0008_durability_columns_upgrade_downgrade_fk_safe(tmp_path: pat
             )
             conn.execute(
                 text(
-                    "INSERT INTO connectors (connector_id, name, adapter_type, environment, "
+                    "INSERT INTO connectors (connector_id, name, adapter_type, ledger_authority, "
                     "status, config_json, auth_kind, created_at_ns, updated_at_ns) "
-                    "VALUES ('c1', 'alpha', 'webhook', 'sandbox', 'active', '{}', 'none', 1, 1)"
+                    "VALUES ('c1', 'alpha', 'webhook', 'none', 'active', '{}', 'none', 1, 1)"
                 )
             )
             conn.execute(
@@ -588,7 +588,7 @@ async def test_active_outbox_reconciler_backoff_restart_and_exhaustion(
             RegisterConnectorInput(
                 name="pay",
                 adapter_type=adapter.adapter_type,
-                environment="sandbox",
+                ledger_authority="none",
                 config={"mode": "pending"},
             )
         )
@@ -658,7 +658,7 @@ async def test_outbox_reconciler_unsupported_and_confirmed_settlement(
             RegisterConnectorInput(
                 name="pay",
                 adapter_type=adapter.adapter_type,
-                environment="sandbox",
+                ledger_authority="none",
                 config={"mode": "pending"},
             )
         )
@@ -820,7 +820,7 @@ async def test_sse_stream_cursor_persists_across_restart_and_patch(tmp_path: pat
             RegisterConnectorInput(
                 name="feed",
                 adapter_type=adapter1.adapter_type,
-                environment="sandbox",
+                ledger_authority="none",
                 config={"url": "https://stream.example.test/events"},
                 inbound_mode="stream",
             )
@@ -915,7 +915,7 @@ def _make_oauth_fixture(
         RegisterConnectorInput(
             name="my_oauth",
             adapter_type=adapter.adapter_type,
-            environment="sandbox",
+            ledger_authority="none",
             config={"url": "https://api.example.test"},
             secret_ref="oauth_my_tok",
             call_policy={"allow_http": True, "allow_private_ips": True},
@@ -1373,7 +1373,7 @@ async def test_startup_reconcile_preserves_backoff_and_alerts_on_errors(
             RegisterConnectorInput(
                 name="pay",
                 adapter_type=adapter.adapter_type,
-                environment="sandbox",
+                ledger_authority="none",
                 config={"mode": "pending"},
             )
         )
@@ -1461,7 +1461,7 @@ def _setup_stream_feed(
         RegisterConnectorInput(
             name="feed",
             adapter_type=adapter.adapter_type,
-            environment="sandbox",
+            ledger_authority="none",
             config={"url": "https://stream.example.test/events"},
             inbound_mode="stream",
         )
@@ -1644,7 +1644,7 @@ async def test_work_non_transition_update_and_pkce_symlink_dir(tmp_path: pathlib
             RegisterConnectorInput(
                 name="sym_oauth",
                 adapter_type=adapter.adapter_type,
-                environment="sandbox",
+                ledger_authority="none",
                 config={"url": "https://api.example.test"},
             )
         )
@@ -1697,7 +1697,7 @@ async def test_paused_connector_outbox_rows_do_not_starve_active_connectors(
             RegisterConnectorInput(
                 name="paused_api",
                 adapter_type=adapter.adapter_type,
-                environment="sandbox",
+                ledger_authority="none",
                 config={"mode": "ok"},
             )
         )
@@ -1705,7 +1705,7 @@ async def test_paused_connector_outbox_rows_do_not_starve_active_connectors(
             RegisterConnectorInput(
                 name="healthy_api",
                 adapter_type=adapter.adapter_type,
-                environment="sandbox",
+                ledger_authority="none",
                 config={"mode": "ok"},
             )
         )

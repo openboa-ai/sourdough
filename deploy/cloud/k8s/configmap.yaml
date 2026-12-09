@@ -23,7 +23,12 @@ data:
         "admin_ids": ["board:owner"],
         "max_parallel_agents": 8,
         "denied_actions": [],
-        "allow_live_connectors": false
+        "external_effect_policy": {
+          "read": "allow",
+          "internal_write": "allow",
+          "external_commit": "require_approval",
+          "financial_commit": "deny"
+        }
       },
       "execution_profiles": {
         "default": {

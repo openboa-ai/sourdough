@@ -12,6 +12,7 @@ import type {
   BriefingItem,
   CompanyReadinessReportDto,
   CompanyScorecardResponse,
+  ConfigPatchPayload,
   ConfigSnapshot,
   ConnectorCatalogEntry,
   ConnectorItem,
@@ -489,14 +490,14 @@ export class SourdoughAdminClient {
   }
 
   patchConfig(
-    payload: Schemas["ConfigPatchRequest"],
+    payload: ConfigPatchPayload,
     opts?: RequestOptions,
   ): Promise<Schemas["ConfigPatchResponse"]> {
     return this.exec(
       (ctx) =>
         this.raw.PATCH("/v1/admin/config", {
           ...ctx,
-          body: payload,
+          body: payload as Schemas["ConfigPatchRequest"],
         }),
       opts,
     );

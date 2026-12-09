@@ -138,7 +138,7 @@ async def test_connector_service_outbox_request_hash_outcome_unknown_and_schema_
             RegisterConnectorInput(
                 name="billing",
                 adapter_type="http_webhook",
-                environment="test",
+                ledger_authority="simulated",
                 config={
                     "outbound_actions": {
                         "charge": {"url": "https://api.vendor.test/charge", "method": "POST"}
@@ -202,7 +202,7 @@ async def test_connector_service_outbox_request_hash_outcome_unknown_and_schema_
             RegisterConnectorInput(
                 name="mcp_pay",
                 adapter_type="mcp",
-                environment="test",
+                ledger_authority="simulated",
                 config={
                     "server_url": "https://api.vendor.test/mcp",
                     "pinned_tool_hashes": {"pay": orig_pin},
@@ -319,7 +319,9 @@ async def test_bounded_view_cache_ttl_lru_and_stale_while_error(tmp_path: pathli
             transport=FakeEventTransport(),
             adapters={"view_demo": _DemoViewAdapter()},
         )
-        svc.register_connector(RegisterConnectorInput("demo", "view_demo", "test", {}))
+        svc.register_connector(
+            RegisterConnectorInput("demo", "view_demo", {}, ledger_authority="simulated")
+        )
         view = await svc.fetch_view("demo", "summary", params={})
         assert view["layout"] == "metrics"
         assert view["data"]["items"][0]["value"] == 42
@@ -375,14 +377,16 @@ async def test_wave2_outbox_unknown_terminal_guard_and_strict_policy(
         for bad_pol in ({"allowed_host": ["x"]}, {"allow_http": "false"}):
             with pytest.raises(ValidationFailedError):
                 svc.register_connector(
-                    RegisterConnectorInput("bad", "http_webhook", "test", {}, call_policy=bad_pol)
+                    RegisterConnectorInput(
+                        "bad", "http_webhook", {}, ledger_authority="simulated", call_policy=bad_pol
+                    )
                 )
 
         svc.register_connector(
             RegisterConnectorInput(
                 name="pay",
                 adapter_type="http_webhook",
-                environment="test",
+                ledger_authority="simulated",
                 config={
                     "outbound_actions": {
                         "charge": {"url": "https://api.vendor.test/charge", "method": "POST"}
@@ -454,24 +458,24 @@ async def test_wave2_patch_connector_atomic_reject_and_view_cache_invalidation(
     )
     try:
         svc.register_connector(
-            RegisterConnectorInput("demo", "view_cnt", "sandbox", {}, call_policy={})
+            RegisterConnectorInput("demo", "view_cnt", {}, ledger_authority="none", call_policy={})
         )
         first = await svc.fetch_view("demo", "summary", params={})
         assert first["data"]["items"][0]["value"] == 1
 
         # Invalid patches (bad call_policy, unknown key, invalid status) MUST NOT mutate DB.
         for bad_patch in (
-            {"environment": "live", "call_policy": {"allow_http": "false"}},
+            {"ledger_authority": "authoritative", "call_policy": {"allow_http": "false"}},
             {"unknown_field": 123},
             {"status": ""},
         ):
             with pytest.raises(ValidationFailedError):
                 svc.patch_connector("demo", bad_patch)
-        assert svc.get_connector("demo").environment == "sandbox"
+        assert svc.get_connector("demo").ledger_authority == "none"
         assert svc.get_connector("demo").status == "active"
 
         # Valid patch invalidates cached views so next fetch_view hits upstream again.
-        svc.patch_connector("demo", {"environment": "test"})
+        svc.patch_connector("demo", {"ledger_authority": "simulated"})
         second = await svc.fetch_view("demo", "summary", params={})
         assert second["data"]["items"][0]["value"] == 2
     finally:
@@ -513,7 +517,9 @@ async def test_wave2_outbox_separates_schema_drift_precondition_and_unexpected_e
         adapters={"err_demo": _ErrAdapter()},
     )
     try:
-        svc.register_connector(RegisterConnectorInput("demo", "err_demo", "test", {}))
+        svc.register_connector(
+            RegisterConnectorInput("demo", "err_demo", {}, ledger_authority="simulated")
+        )
         await svc.sync_actions("demo")
 
         exc_box["exc"] = PreconditionFailedError("upstream locked")
@@ -599,7 +605,9 @@ async def test_wave2_outbox_blocks_inflight_reconcile_and_handles_rejected_final
         adapters={"slow_demo": _SlowAdapter()},
     )
     try:
-        svc.register_connector(RegisterConnectorInput("demo", "slow_demo", "test", {}))
+        svc.register_connector(
+            RegisterConnectorInput("demo", "slow_demo", {}, ledger_authority="simulated")
+        )
         await svc.sync_actions("demo")
 
         task = asyncio.create_task(

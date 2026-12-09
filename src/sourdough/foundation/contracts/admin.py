@@ -71,7 +71,8 @@ class ConnectorSummaryDto:
     connector_id: str
     name: str
     adapter_type: str
-    environment: str
+    ledger_authority: str
+    target_binding: Mapping[str, Any]
     auth_kind: str
     inbound_mode: str
     status: str
@@ -84,6 +85,7 @@ class ConnectorSummaryDto:
     webhook_secret_present: bool = False
     stream_status: str | None = None
     actions: tuple[str, ...] = ()
+    action_effect_classes: Mapping[str, str] = field(default_factory=dict)
     preset_id: str | None = None
 
 
@@ -97,7 +99,8 @@ class ConnectorRegistrationDto:
     connector_id: str
     name: str
     adapter_type: str
-    environment: str
+    ledger_authority: str
+    target_binding: Mapping[str, Any]
     status: str
     actions: tuple[str, ...]
     preset_id: str | None = None
@@ -371,7 +374,8 @@ class ConnectorPatchDto:
     connector_id: str
     name: str
     adapter_type: str
-    environment: str
+    ledger_authority: str
+    target_binding: Mapping[str, Any]
     auth_kind: str
     inbound_mode: str
     status: str

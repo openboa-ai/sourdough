@@ -862,7 +862,7 @@ async def test_non_code_validation_enforcement_tamper_proof_and_sod(
             RegisterConnectorInput(
                 name="demo",
                 adapter_type="demo",
-                environment="sandbox",
+                ledger_authority="none",
                 config={},
                 call_policy={"action_policies": {"status": {"read_only": True}}},
             )
@@ -1224,7 +1224,10 @@ def test_managed_controls_clamping_and_pre_receive_policy_tests(tmp_path: pathli
                         {"effect": "deny", "action_pattern": "agent.hire"},
                     ],
                     "hard_controls": {
-                        "allow_live_connectors": False,
+                        "external_effect_policy": {
+                            "external_commit": "require_approval",
+                            "financial_commit": "deny",
+                        },
                         "denied_actions": ["agent.hire"],
                     },
                     "expect_allow": [{"action": "work.list"}],
@@ -1279,7 +1282,13 @@ def test_managed_controls_clamping_and_pre_receive_policy_tests(tmp_path: pathli
             ".sourdough/policies/base.json": json.dumps(
                 {
                     "statements": [{"effect": "allow", "action_pattern": "work.*"}],
-                    "hard_controls": {"allow_live_connectors": True, "denied_actions": []},
+                    "hard_controls": {
+                        "external_effect_policy": {
+                            "external_commit": "allow",
+                            "financial_commit": "allow",
+                        },
+                        "denied_actions": [],
+                    },
                 }
             )
         },
@@ -1304,7 +1313,7 @@ async def test_require_approval_lattice_delegation_and_external_single_use(
         h.agents.hire(HireAgentInput("mgr", "Manage", "default", "board:owner", name="Mgr"))
         h.connectors.register_connector(
             RegisterConnectorInput(
-                name="demo", adapter_type="demo", environment="sandbox", config={}
+                name="demo", adapter_type="demo", ledger_authority="none", config={}
             )
         )
         await h.connectors.sync_actions_with_pins("demo", approve=True, actor_id="board:owner")

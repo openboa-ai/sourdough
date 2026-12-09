@@ -232,6 +232,10 @@ def init_ports(
     )
     db_url = os.environ.get("DATABASE_URL")
     state = SqlStateStore(db_url) if db_url else SqlStateStore.from_data_dir(data_dir)
+    with state.begin_read() as ro:
+        has_legacy_live = ro.board.get_board_ack("mig0012:legacy_live_connectors") is not None
+    if has_legacy_live and config_mgr.materialize_legacy_live_connector_guard():
+        cfg = config_mgr.current_config()
     secrets = create_secret_store(cfg.secrets, data_dir=data_dir)
     repo = create_repo_store(cfg.repo, data_dir=data_dir, secret_store=secrets)
     sandbox = sandbox_override or create_sandbox_runtime(
@@ -362,6 +366,7 @@ class IntelligenceBuildInput:
     pause: OperationalPauseService
     sandbox: SandboxRuntime
     transport: EventTransport | None = None
+    connector_requires_explicit_read_only_fn: Callable[[Any], bool] | None = None
 
 
 def build_intelligence_services(
@@ -378,6 +383,7 @@ def build_intelligence_services(
             audit=inp.audit,
             sandbox_health_fn=inp.sandbox.is_available,
             active_pauses_fn=lambda: tuple(sorted(inp.pause.list_active().keys())),
+            connector_requires_explicit_read_only_fn=inp.connector_requires_explicit_read_only_fn,
         ),
     )
     signals = SignalService(
@@ -504,6 +510,11 @@ def build_admin_stack(
             on_secret_mutated=inp.on_secret_mutated,
             has_secret_fn=inp.has_secret_fn,
             audit=inp.audit,
+            autonomous_effect_policy_gate=(
+                inp.readiness.enforce_autonomous_effect_policy_gate
+                if inp.readiness is not None
+                else None
+            ),
         )
     )
     admin_audit = CompanyAdminAuditOps(

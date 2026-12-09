@@ -232,7 +232,15 @@ class AppViewRegistry:
         except NotFoundError:
             rec = None
         if not is_board and self._deps.policies is not None:
-            ctx: Mapping[str, Any] = {"env": rec.environment} if rec is not None else {}
+            ctx: Mapping[str, Any] = (
+                {
+                    "effect_class": "read",
+                    "ledger_authority": rec.ledger_authority,
+                    "connector_name": rec.name,
+                }
+                if rec is not None
+                else {"effect_class": "read"}
+            )
             self._deps.policies.require_allowed(
                 actor_id=actor_id,
                 action="connector.view",

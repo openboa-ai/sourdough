@@ -286,6 +286,8 @@ class AdminHandler(Protocol):
         base_hash: str,
         replace_paths: Sequence[str] = (),
         actor_id: str = "board:owner",
+        override_readiness_gate: bool = False,
+        override_reason: str | None = None,
     ) -> ConfigPatchResponseDto: ...
 
     async def fetch_connector_view(

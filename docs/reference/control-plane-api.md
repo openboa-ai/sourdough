@@ -43,7 +43,7 @@ Implemented on **FastAPI** with typed Pydantic v2 request/response schemas (`src
 | `POST` | `/v1/admin/signals/{signal_id}/resolve` | Resolve an operational signal with optional note (audited) |
 | `POST` | `/v1/admin/board/ack` | Persist Board acknowledgement state (`board_state`) |
 | `GET` | `/v1/admin/config` | Read redacted `RuntimeConfig`, `base_hash`, and JSON schema |
-| `PATCH` | `/v1/admin/config` | CAS (`base_hash`) RFC 7396 Merge Patch + `replace_paths` |
+| `PATCH` | `/v1/admin/config` | CAS (`base_hash`) RFC 7396 Merge Patch + `replace_paths` (elevating `company.external_effect_policy.{external_commit, financial_commit}` to `"allow"` enforces Readiness `L5` gate unless Board supplies `override_readiness_gate=true` + `override_reason`) |
 | `POST` | `/v1/admin/bootstrap` | Idempotent Day-0 founding company initialization (`sourdough init`) |
 | `POST` | `/v1/admin/export` | Secret-free portable company template export (`sourdough export`) |
 | `POST` | `/v1/admin/pause` | Engage `Operational Pause` (`company:all`, `agent:<id>`, `connector:<name>`) |
@@ -56,8 +56,8 @@ Implemented on **FastAPI** with typed Pydantic v2 request/response schemas (`src
 |---|---|---|
 | `GET` | `/v1/admin/connectors/catalog` | List installed Tier-A drivers and Tier-B declarative presets |
 | `GET` | `/v1/admin/connectors` | List registered company connectors |
-| `POST` | `/v1/admin/connectors` | Register a new connector instance (`environment="live"` enforces Readiness `L5` gate unless Board supplies `override_readiness_gate=true` + `override_reason`) |
-| `PATCH` | `/v1/admin/connectors/{name}` | Update connector configuration, policy, status, or environment (promoting to `"live"` enforces Readiness `L5` gate unless Board overrides) |
+| `POST` | `/v1/admin/connectors` | Register a new connector instance (`ledger_authority="authoritative"` enforces Readiness `L5` gate unless Board supplies `override_readiness_gate=true` + `override_reason`) |
+| `PATCH` | `/v1/admin/connectors/{name}` | Update connector configuration, policy, status, `target_binding`, or `ledger_authority` (promoting to `"authoritative"` enforces Readiness `L5` gate unless Board overrides) |
 | `DELETE` | `/v1/admin/connectors/{name}` | Remove a connector instance |
 | `POST` | `/v1/admin/connectors/{name}/sync` | Preview or approve (`expected_pins`) connector tool schemas |
 | `POST` | `/v1/admin/connectors/{name}/test` | Execute connector health check |

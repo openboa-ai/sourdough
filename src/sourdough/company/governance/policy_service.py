@@ -123,7 +123,7 @@ class PolicyService:
                 ),
                 resolved,
                 company_denied_actions=cfg.company.denied_actions,
-                allow_live_connectors=cfg.company.allow_live_connectors,
+                external_effect_policy=cfg.company.external_effect_policy.model_dump(),
                 now_ns=now_ns,
                 approval_granted=approval_granted,
             )
@@ -193,7 +193,7 @@ class PolicyService:
                 cand,
                 resolved,
                 company_denied_actions=cfg.company.denied_actions,
-                allow_live_connectors=cfg.company.allow_live_connectors,
+                external_effect_policy=cfg.company.external_effect_policy.model_dump(),
                 now_ns=now_ns,
             )
         ]

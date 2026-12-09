@@ -13,7 +13,7 @@ import type {
 import {
   actionMatches,
   computeEffectiveConnectorAccess,
-  isLiveConnectorsAllowed,
+  getExternalEffectPolicy,
   resolvePermissionPresetsForConnector,
 } from "../connectors/connectorAccess";
 import { ConnectorAccessPanel } from "../connectors/ConnectorAccessPanel";
@@ -28,9 +28,21 @@ vi.mock("../state/companyStore", () => ({
   useCompany: () => mockUseCompany(),
 }));
 
-function makeConfigSnapshot(allowLive: boolean): ConfigSnapshot {
+function makeConfigSnapshot(
+  effectOverrides: Partial<Record<"read" | "internal_write" | "external_commit" | "financial_commit", "allow" | "require_approval" | "deny">> = {},
+): ConfigSnapshot {
   return {
-    config: { company: { allow_live_connectors: allowLive } },
+    config: {
+      company: {
+        external_effect_policy: {
+          read: "allow",
+          internal_write: "allow",
+          external_commit: "require_approval",
+          financial_commit: "deny",
+          ...effectOverrides,
+        },
+      },
+    },
     base_hash: "h1",
     json_schema: {},
     env_overrides: {},
@@ -44,7 +56,8 @@ function makeBaseConnector(overrides: Partial<ConnectorItem> = {}): ConnectorIte
     name: "nt_paper",
     adapter_type: "http_webhook",
     preset_id: "demo_service",
-    environment: "sandbox",
+    ledger_authority: "none",
+    target_binding: { account_label: "demo-workspace", resource_scopes: [], allowed_auth_hosts: [] },
     auth_kind: "bearer",
     secret_ref: "file:nt_token",
     secret_present: true,
@@ -54,7 +67,12 @@ function makeBaseConnector(overrides: Partial<ConnectorItem> = {}): ConnectorIte
     status: "active",
     stream_status: null,
     config: {},
-    call_policy: {},
+    call_policy: {
+      action_policies: {
+        get_diagnostics: { effect_class: "read" },
+        deploy_paper: { effect_class: "internal_write" },
+      },
+    },
     actions: ["connector.nt_paper.get_diagnostics", "connector.nt_paper.deploy_paper"],
     views: [],
     ...overrides,
@@ -109,7 +127,7 @@ function makeCompanyCtx(overrides: Record<string, unknown> = {}) {
         repo_available: true,
         repo_error: null,
       },
-      configSnapshot: makeConfigSnapshot(false),
+      configSnapshot: makeConfigSnapshot(),
       agents: [],
       policies: [],
       policyBindings: [],
@@ -136,10 +154,12 @@ describe("P0-3: ConnectorAccess logic & zero shared-boundary mutation", () => {
     vi.clearAllMocks();
   });
 
-  it("reads company.allow_live_connectors, fixes 0-grant live badge, aligns globs, and resolves preset_id", () => {
-    expect(isLiveConnectorsAllowed(null)).toBe(false);
-    expect(isLiveConnectorsAllowed(makeConfigSnapshot(false))).toBe(false);
-    expect(isLiveConnectorsAllowed(makeConfigSnapshot(true))).toBe(true);
+  it("reads company.external_effect_policy, honors require_approval statements, and resolves preset_id", () => {
+    expect(getExternalEffectPolicy(null).external_commit).toBe("require_approval");
+    expect(getExternalEffectPolicy(makeConfigSnapshot()).financial_commit).toBe("deny");
+    expect(
+      getExternalEffectPolicy(makeConfigSnapshot({ financial_commit: "allow" })).financial_commit,
+    ).toBe("allow");
 
     expect(actionMatches("connector.nt.*", "connector.nt.sub.action")).toBe(true);
     expect(actionMatches("connector.*", "connector.nt.get")).toBe(true);
@@ -152,7 +172,8 @@ describe("P0-3: ConnectorAccess logic & zero shared-boundary mutation", () => {
         category: "Engineering",
         description: "GitHub MCP",
         adapter_type: "mcp",
-        default_environment: "sandbox",
+        default_ledger_authority: "none",
+        default_target_binding: { account_label: "github-org" },
         default_auth_kind: "oauth2",
         default_inbound_mode: "webhook",
         default_config: {},
@@ -177,60 +198,147 @@ describe("P0-3: ConnectorAccess logic & zero shared-boundary mutation", () => {
     expect(resolved[0]?.preset_id).toBe("gh_ro");
     expect(resolved[0]?.action_patterns).toEqual(["connector.my_custom_code_conn.list_issues"]);
 
-    // Live connector: employee with 0 grants MUST be "none", NOT "blocked_live_guardrail".
-    const liveConn = makeBaseConnector({ name: "broker_live", environment: "live" });
+    // Financial commit connector: employee with 0 grants MUST be "none", NOT "blocked_effect_policy".
+    const payConn = makeBaseConnector({
+      name: "billing_auth",
+      ledger_authority: "authoritative",
+      actions: ["connector.billing_auth.transfer_funds"],
+      call_policy: { action_policies: { transfer_funds: { effect_class: "financial_commit" } } },
+    });
     const alice = makeAgent("alice", "Alice");
     const bob = makeAgent("bob", "Bob");
+    const carol = makeAgent("carol", "Carol");
     const grantStmts = [
       {
         statement_id: "st-1",
         effect: "allow" as const,
-        action_pattern: "connector.broker_live.*",
-        resource_pattern: "connector:broker_live",
+        action_pattern: "connector.billing_auth.*",
+        resource_pattern: "connector:billing_auth",
+        condition: {},
+      },
+    ];
+    const reqApprovalStmts = [
+      {
+        statement_id: "st-2",
+        effect: "require_approval" as const,
+        action_pattern: "connector.billing_auth.*",
+        resource_pattern: "connector:billing_auth",
         condition: {},
       },
     ];
     const grantPol: PolicyItem = {
       policy_id: "p-grant",
-      name: "conn-grant-broker_live-bob",
+      name: "conn-grant-billing_auth-bob",
       description: "",
       version: 1,
       statements: grantStmts,
+    };
+    const reqPol: PolicyItem = {
+      policy_id: "p-req",
+      name: "conn-grant-billing_auth-carol",
+      description: "",
+      version: 1,
+      statements: reqApprovalStmts,
     };
     const bindings: PolicyBindingItem[] = [
       {
         binding_id: "b-bob",
         subject_id: "agent:bob",
         policy_id: "p-grant",
-        policy_name: "conn-grant-broker_live-bob",
+        policy_name: "conn-grant-billing_auth-bob",
         binding_kind: "grant",
-        resource_scope: "connector:broker_live",
+        resource_scope: "connector:billing_auth",
         granted_by: "board:owner",
         reason: "grant",
         expires_at_ns: null,
         statements: grantStmts,
       },
+      {
+        binding_id: "b-carol",
+        subject_id: "agent:carol",
+        policy_id: "p-req",
+        policy_name: "conn-grant-billing_auth-carol",
+        binding_kind: "grant",
+        resource_scope: "connector:billing_auth",
+        granted_by: "board:owner",
+        reason: "approval-gated grant",
+        expires_at_ns: null,
+        statements: reqApprovalStmts,
+      },
     ];
     const blockedRows = computeEffectiveConnectorAccess({
-      connector: liveConn,
-      agents: [alice, bob],
-      policies: [grantPol],
+      connector: payConn,
+      agents: [alice, bob, carol],
+      policies: [grantPol, reqPol],
       bindings,
-      configSnapshot: makeConfigSnapshot(false),
+      configSnapshot: makeConfigSnapshot({ financial_commit: "deny" }),
     });
     expect(blockedRows.find((r) => r.agent.agent_id === "alice")?.status).toBe("none");
     expect(blockedRows.find((r) => r.agent.agent_id === "bob")?.status).toBe(
-      "blocked_live_guardrail",
+      "blocked_effect_policy",
+    );
+    expect(blockedRows.find((r) => r.agent.agent_id === "carol")?.status).toBe(
+      "blocked_effect_policy",
     );
 
     const allowedRows = computeEffectiveConnectorAccess({
-      connector: liveConn,
-      agents: [alice, bob],
-      policies: [grantPol],
+      connector: payConn,
+      agents: [alice, bob, carol],
+      policies: [grantPol, reqPol],
       bindings,
-      configSnapshot: makeConfigSnapshot(true),
+      configSnapshot: makeConfigSnapshot({ financial_commit: "allow" }),
     });
     expect(allowedRows.find((r) => r.agent.agent_id === "bob")?.status).toBe("allowed");
+    expect(allowedRows.find((r) => r.agent.agent_id === "carol")?.status).toBe(
+      "requires_approval",
+    );
+
+    // Server-resolved action_effect_classes classifies HTTP GET read actions as "read"
+    // without requiring an explicit call_policy.action_policies override.
+    const httpReadConn = makeBaseConnector({
+      name: "http_reader",
+      actions: ["connector.http_reader.get_status"],
+      action_effect_classes: { "connector.http_reader.get_status": "read" },
+      call_policy: { allowed_hosts: ["api.example.com"] },
+    });
+    const readerGrant = [
+      {
+        statement_id: "st-read",
+        effect: "allow" as const,
+        action_pattern: "connector.http_reader.get_status",
+        resource_pattern: "connector:http_reader",
+        condition: {},
+      },
+    ];
+    const readRows = computeEffectiveConnectorAccess({
+      connector: httpReadConn,
+      agents: [bob],
+      policies: [
+        {
+          policy_id: "p-read",
+          name: "conn-grant-http_reader-bob",
+          description: "",
+          version: 1,
+          statements: readerGrant,
+        },
+      ],
+      bindings: [
+        {
+          binding_id: "b-read",
+          subject_id: "agent:bob",
+          policy_id: "p-read",
+          policy_name: "conn-grant-http_reader-bob",
+          binding_kind: "grant",
+          resource_scope: "connector:http_reader",
+          granted_by: "board:owner",
+          reason: "read grant",
+          expires_at_ns: null,
+          statements: readerGrant,
+        },
+      ],
+      configSnapshot: makeConfigSnapshot({ external_commit: "deny" }),
+    });
+    expect(readRows[0]?.status).toBe("allowed");
   });
 
   it("ConnectorAccessPanel upserts dedicated conn-grant, revokes stale grant, and NEVER mutates shared boundary", async () => {
@@ -570,7 +678,7 @@ describe("P1-6 & P2: Widget refresh clamp/TTL, instance cache reset, 2-step sync
     const resolveOutbox = vi.fn(async () => ({}));
     const conn = makeBaseConnector({
       name: "nt_paper",
-      environment: "sandbox",
+      ledger_authority: "none",
       auth_kind: "bearer",
       secret_present: false,
       inbound_mode: "stream",

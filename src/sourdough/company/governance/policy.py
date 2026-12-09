@@ -26,9 +26,8 @@ def validate_resource_scope(scope: str) -> str:
         raise ValidationFailedError(
             f"Invalid policy resource_scope '{scope}'.",
             hint=(
-                "Omit resource_scope or use '*' for general employees, or use a typed Core OS "
-                "resource pattern like 'channel:<id>', 'work:<id>', or 'connector:<name>' "
-                "(Git repository paths are NOT valid policy resource scopes)."
+                "Use '*' or typed scope ('channel:<id>', 'work:<id>', 'connector:<name>'); "
+                "Git repository paths are NOT valid policy resource scopes."
             ),
         )
     return cleaned
@@ -69,13 +68,8 @@ def _is_number(val: Any) -> TypeGuard[int | float]:
 def _match_numeric(op: str, expected: Any, actual: Any) -> bool:
     if not (_is_number(actual) and _is_number(expected)):
         return False
-    ops = {
-        "lte": actual <= expected,
-        "lt": actual < expected,
-        "gte": actual >= expected,
-        "gt": actual > expected,
-    }
-    return bool(ops.get(op, False))
+    ops = {"lte": actual <= expected, "lt": actual < expected, "gte": actual >= expected}
+    return bool(ops.get(op, actual > expected if op == "gt" else False))
 
 
 def _active_bindings(bindings: Sequence[ResolvedBinding], now_ns: int) -> list[ResolvedBinding]:
@@ -88,14 +82,12 @@ def _active_bindings(bindings: Sequence[ResolvedBinding], now_ns: int) -> list[R
 
 
 def _match_operator(op: str, expected: Any, actual: Any) -> bool:
-    if op == "eq":
-        return bool(actual == expected)
-    if op == "neq":
-        return bool(actual != expected)
-    if op == "in":
-        return isinstance(expected, list) and actual in expected
-    if op == "not_in":
-        return isinstance(expected, list) and actual not in expected
+    if op in {"eq", "neq"}:
+        return bool(actual == expected) if op == "eq" else bool(actual != expected)
+    if op in {"in", "not_in"}:
+        return isinstance(expected, list) and (
+            (actual in expected) if op == "in" else (actual not in expected)
+        )
     if op == "prefix":
         return isinstance(actual, str) and isinstance(expected, str) and actual.startswith(expected)
     return _match_numeric(op, expected, actual)
@@ -159,6 +151,22 @@ class AccessDecision:
 
 
 _GRANT_LIKE_EFFECTS = frozenset({"allow", "require_approval"})
+_VALID_EFFECT_DISPOSITIONS = frozenset({"allow", "require_approval", "deny"})
+
+
+def _connector_effect_disposition(
+    action: str, context: Mapping[str, Any], policy: Mapping[str, str] | None
+) -> str | None:
+    if policy is None or not action.startswith("connector.") or action == "connector.list":
+        return None
+    raw_eff = context.get("effect_class")
+    eff = (
+        raw_eff
+        if isinstance(raw_eff, str) and raw_eff
+        else ("read" if action == "connector.view" else "external_commit")
+    )
+    disp = policy.get(eff, "deny")
+    return disp if disp in _VALID_EFFECT_DISPOSITIONS else "deny"
 
 
 def _stmt_matches(
@@ -182,28 +190,26 @@ def _has_match(
     kind: str | None = None,
 ) -> bool:
     effects = {effect} if isinstance(effect, str) else effect
-    for rb in bindings:
-        if kind is not None and rb.binding.binding_kind != kind:
-            continue
-        if any(
+    return any(
+        (kind is None or rb.binding.binding_kind == kind)
+        and any(
             stmt.effect in effects and _stmt_matches(rb.binding, stmt, req)
             for stmt in rb.statements
-        ):
-            return True
-    return False
+        )
+        for rb in bindings
+    )
 
 
 def _boundaries_allow(bindings: Sequence[ResolvedBinding], req: AccessRequest) -> bool:
     """Return True iff every active boundary binding allows or require_approval-matches req."""
-    for rb in bindings:
-        if rb.binding.binding_kind != "boundary":
-            continue
-        if not any(
+    return all(
+        any(
             s.effect in _GRANT_LIKE_EFFECTS and _stmt_matches(rb.binding, s, req)
             for s in rb.statements
-        ):
-            return False
-    return True
+        )
+        for rb in bindings
+        if rb.binding.binding_kind == "boundary"
+    )
 
 
 def evaluate_access(
@@ -211,7 +217,7 @@ def evaluate_access(
     bindings: Sequence[ResolvedBinding],
     *,
     company_denied_actions: Sequence[str] = (),
-    allow_live_connectors: bool = False,
+    external_effect_policy: Mapping[str, str] | None = None,
     now_ns: int,
     approval_granted: bool = False,
 ) -> AccessDecision:
@@ -219,24 +225,18 @@ def evaluate_access(
     active = _active_bindings(bindings, now_ns)
     if any(action_matches(pat, req.action) for pat in company_denied_actions):
         return AccessDecision(allowed=False, reason_code="company_guardrail_deny")
-    if (
-        not allow_live_connectors
-        and req.action.startswith("connector.")
-        and req.action != "connector.list"
-        and req.context.get("env") == "live"
-    ):
-        return AccessDecision(allowed=False, reason_code="company_guardrail_live_denied")
+    eff_disp = _connector_effect_disposition(req.action, req.context, external_effect_policy)
+    if eff_disp == "deny":
+        return AccessDecision(allowed=False, reason_code="company_guardrail_effect_denied")
     if _has_match(active, req, effect="deny"):
         return AccessDecision(allowed=False, reason_code="explicit_deny")
     if not _boundaries_allow(active, req):
         return AccessDecision(allowed=False, reason_code="boundary_not_allowed")
     if not _has_match(active, req, effect=_GRANT_LIKE_EFFECTS, kind="grant"):
         return AccessDecision(allowed=False, reason_code="default_deny")
-    if _has_match(active, req, effect="require_approval"):
+    if eff_disp == "require_approval" or _has_match(active, req, effect="require_approval"):
         if approval_granted:
-            return AccessDecision(
-                allowed=True, reason_code="approval_granted", requires_approval=False
-            )
+            return AccessDecision(allowed=True, reason_code="approval_granted")
         return AccessDecision(
             allowed=False, reason_code="approval_required", requires_approval=True
         )
@@ -300,19 +300,14 @@ def can_action_possibly_be_allowed(
     bindings: Sequence[ResolvedBinding],
     *,
     company_denied_actions: Sequence[str] = (),
-    allow_live_connectors: bool = False,
+    external_effect_policy: Mapping[str, str] | None = None,
     now_ns: int,
 ) -> bool:
     """Resource- and context-aware partial evaluator for discovery across all surfaces."""
     cand = action if isinstance(action, ActionCandidate) else ActionCandidate(action=action)
     if any(action_matches(pat, cand.action) for pat in company_denied_actions):
         return False
-    if (
-        not allow_live_connectors
-        and cand.action.startswith("connector.")
-        and cand.action != "connector.list"
-        and cand.context.get("env") == "live"
-    ):
+    if _connector_effect_disposition(cand.action, cand.context, external_effect_policy) == "deny":
         return False
     active = _active_bindings(bindings, now_ns)
     if any(

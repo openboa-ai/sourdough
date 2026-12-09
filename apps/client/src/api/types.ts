@@ -118,15 +118,28 @@ export type ApprovalItem = Schemas["ApprovalItemResponse"];
 export type ApprovalListResponse = Schemas["ApprovalListResponse"];
 export type ApprovalDecideResponse = Schemas["ApprovalDecideResponse"];
 
+export type LedgerAuthority = "none" | "simulated" | "authoritative";
+export type ConnectorTargetBinding = Schemas["ConnectorTargetBindingSchema"];
+
+export type ConfigPatchPayload = Omit<
+  Schemas["ConfigPatchRequest"],
+  "override_readiness_gate" | "override_reason"
+> & {
+  override_readiness_gate?: boolean;
+  override_reason?: string | null;
+};
+
 export type RegisterConnectorPayload = Omit<
   Schemas["RegisterConnectorRequest"],
-  | "environment"
+  | "ledger_authority"
+  | "target_binding"
   | "auth_kind"
   | "inbound_mode"
   | "override_readiness_gate"
   | "override_reason"
 > & {
-  environment?: Schemas["RegisterConnectorRequest"]["environment"];
+  ledger_authority?: LedgerAuthority;
+  target_binding?: Partial<ConnectorTargetBinding> | null;
   auth_kind?: Schemas["RegisterConnectorRequest"]["auth_kind"];
   inbound_mode?: Schemas["RegisterConnectorRequest"]["inbound_mode"];
   override_readiness_gate?: boolean;
@@ -175,8 +188,9 @@ export type ConnectorViewSpec = SchemaOmit<Schemas["ConnectorViewSpecResponse"],
 
 export type ConnectorPresetManifest = SchemaOmit<
   Schemas["ConnectorPresetManifestResponse"],
-  "agent_guide" | "auth_fields" | "permission_presets"
+  "agent_guide" | "auth_fields" | "permission_presets" | "default_target_binding"
 > & {
+  default_target_binding?: Partial<ConnectorTargetBinding>;
   agent_guide?: string;
   auth_fields: Array<
     SchemaOmit<CredentialFieldSpec, "description" | "kind" | "target"> & {
@@ -190,14 +204,16 @@ export type ConnectorPresetManifest = SchemaOmit<
 
 export type ConnectorItem = SchemaOmit<
   Schemas["ConnectorSummaryResponse"],
-  | "environment"
+  | "ledger_authority"
+  | "target_binding"
   | "call_policy"
   | "config"
   | "secret_present"
   | "webhook_secret_present"
   | "views"
 > & {
-  environment: "sandbox" | "test" | "live";
+  ledger_authority: LedgerAuthority;
+  target_binding?: Partial<ConnectorTargetBinding>;
   call_policy?: Record<string, unknown>;
   config?: Record<string, unknown>;
   secret_present?: boolean;
@@ -545,7 +561,7 @@ export interface UsageSummary {
 
 interface PolicyStatementItem {
   statement_id: string;
-  effect: "allow" | "deny";
+  effect: "allow" | "deny" | "require_approval";
   action_pattern: string;
   resource_pattern: string;
   condition?: Record<string, unknown>;

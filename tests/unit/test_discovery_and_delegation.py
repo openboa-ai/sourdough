@@ -96,7 +96,7 @@ def _register_test_http_connectors(rt: Any) -> None:
         RegisterConnectorInput(
             name="ops_svc",
             adapter_type="http_webhook",
-            environment="sandbox",
+            ledger_authority="none",
             preset_id="http_webhook",
             config={
                 "base_url": "https://svc.example.test",
@@ -125,7 +125,7 @@ def _register_test_http_connectors(rt: Any) -> None:
         RegisterConnectorInput(
             name="live_svc",
             adapter_type="http_webhook",
-            environment="live",
+            ledger_authority="authoritative",
             override_readiness_gate=True,
             override_reason="Test fixture verifying live connector discovery boundaries",
             actor_id="board:owner",
@@ -166,7 +166,12 @@ def test_cw2_01_mcp_self_describing_and_byte_cap() -> None:
 async def _assert_company_status_and_hire_hint(rt: Any) -> None:
     status_res = await rt.gateway.call_action(ActionCallRequest("agent:ceo", "company.status", {}))
     assert status_res.data["executive_agent_id"] == "ceo"
-    assert status_res.data["allow_live_connectors"] is False
+    assert status_res.data["external_effect_policy"] == {
+        "read": "allow",
+        "internal_write": "allow",
+        "external_commit": "require_approval",
+        "financial_commit": "deny",
+    }
     assert all("secret_ref" not in p for p in status_res.data["execution_profiles"].values())
     with pytest.raises(NotFoundError) as err:
         rt.agents.hire(HireAgentInput("bad_prof", "Test", "nonexistent", actor_id="board:owner"))
@@ -322,10 +327,10 @@ async def test_cw2_02_is_self_abac_and_sandbox_only_delegation(tmp_path: pathlib
                     ActionCallRequest("agent:spec_a", "usage.report", bad_args)
                 )
 
-        # CEO delegates sandbox/test connector policy to specialist; live/wildcard denied.
+        # CEO delegates non-authoritative connector policy; authoritative/wildcard denied.
         sandbox_pol = rt.policies.upsert_policy(
             name="spec-a-sandbox-svc",
-            description="Sandbox connector grant",
+            description="Non-authoritative connector grant",
             statements=[
                 PolicyStatementRecord(
                     "",
@@ -333,7 +338,7 @@ async def test_cw2_02_is_self_abac_and_sandbox_only_delegation(tmp_path: pathlib
                     "allow",
                     "connector.ops_svc.*",
                     "connector:ops_svc",
-                    '{"env": "sandbox"}',
+                    '{"ledger_authority": "none"}',
                 )
             ],
             actor_id="agent:ceo",
@@ -351,18 +356,18 @@ async def test_cw2_02_is_self_abac_and_sandbox_only_delegation(tmp_path: pathlib
             actor_id="agent:spec_a",
             action="connector.ops_svc.ping",
             resource="connector:ops_svc",
-            context={"env": "sandbox"},
+            context={"ledger_authority": "none", "effect_class": "read"},
         ).allowed
         assert not rt.policies.authorize(
             actor_id="agent:spec_a",
             action="connector.ops_svc.ping",
             resource="connector:ops_svc",
-            context={"env": "live"},
+            context={"ledger_authority": "authoritative", "effect_class": "read"},
         ).allowed
         with pytest.raises(PolicyDeniedError):
             rt.policies.upsert_policy(
                 name="ceo-live-escalation",
-                description="Live escalation",
+                description="Authoritative escalation",
                 statements=[
                     PolicyStatementRecord(
                         "",
@@ -370,7 +375,7 @@ async def test_cw2_02_is_self_abac_and_sandbox_only_delegation(tmp_path: pathlib
                         "allow",
                         "connector.ops_svc.*",
                         "connector:ops_svc",
-                        json.dumps({"env": "live"}),
+                        json.dumps({"ledger_authority": "authoritative"}),
                     )
                 ],
                 actor_id="agent:ceo",
@@ -379,13 +384,13 @@ async def test_cw2_02_is_self_abac_and_sandbox_only_delegation(tmp_path: pathlib
             actor_id="agent:rev",
             action="connector.view",
             resource="connector:ops_svc",
-            context={"env": "sandbox"},
+            context={"ledger_authority": "none", "effect_class": "read"},
         ).allowed
         assert not rt.policies.authorize(
             actor_id="agent:rev",
             action="connector.view",
             resource="connector:ops_svc",
-            context={"env": "live"},
+            context={"ledger_authority": "authoritative", "effect_class": "read"},
         ).allowed
     finally:
         rt.state.close()
@@ -451,7 +456,7 @@ async def test_cw2_03_direct_repo_file_write_cas_and_lifecycle_events(
                     json={
                         "name": "hook_a",
                         "adapter_type": "http_webhook",
-                        "environment": "sandbox",
+                        "ledger_authority": "none",
                         "config": {"webhook_preset": "standard_webhooks"},
                     },
                 ).status_code

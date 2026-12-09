@@ -121,10 +121,10 @@ def test_p0_1_alembic_0006_fk_safe_upgrade_with_existing_outbox_rows(
         conn.execute(text("PRAGMA foreign_keys = ON"))
         conn.execute(
             text(
-                "INSERT INTO connectors (connector_id, name, adapter_type, environment, "
+                "INSERT INTO connectors (connector_id, name, adapter_type, ledger_authority, "
                 "config_json, auth_kind, inbound_mode, call_policy_json, status, "
                 "created_at_ns, updated_at_ns) VALUES "
-                "('conn-1', 'broker', 'http_webhook', 'sandbox', '{}', 'none', 'webhook', "
+                "('conn-1', 'broker', 'http_webhook', 'none', '{}', 'none', 'webhook', "
                 "'{}', 'active', 1, 1)"
             )
         )
@@ -158,7 +158,7 @@ def test_p0_1_alembic_0006_fk_safe_upgrade_with_existing_outbox_rows(
                     connector_id="conn-2",
                     name="gh",
                     adapter_type="mcp",
-                    environment="sandbox",
+                    ledger_authority="none",
                     config_json="{}",
                     auth_kind="none",
                     inbound_mode="stream",
@@ -255,12 +255,12 @@ async def test_p0_2_ceo_hires_specialist_with_connector_boundary_without_wildcar
                 actor_id="agent:ceo",
             )
 
-        # 3. Analyst starts with ZERO sandbox connector access until Board grants it.
+        # 3. Analyst starts with ZERO connector access until Board grants it.
         assert not rt.policies.authorize(
             actor_id="agent:analyst",
             action="connector.nt.get_diagnostics",
             resource="connector:nt",
-            context={"env": "sandbox"},
+            context={"ledger_authority": "none", "effect_class": "read"},
         ).allowed
         grant_pol = rt.policies.upsert_policy(
             name="conn-grant-nt-analyst",
@@ -285,21 +285,21 @@ async def test_p0_2_ceo_hires_specialist_with_connector_boundary_without_wildcar
             actor_id="agent:analyst",
             action="connector.nt.get_diagnostics",
             resource="connector:nt",
-            context={"env": "sandbox"},
+            context={"ledger_authority": "none", "effect_class": "read"},
         ).allowed
-        # Wave 2 (REQ-CW2-02): CEO holds sandbox/test connector authority for autonomous
-        # delegation, while live connectors remain strictly Board-gated (denied by default).
+        # CEO holds non-authoritative connector authority for autonomous delegation,
+        # while authoritative ledger connectors remain strictly Board-gated.
         assert rt.policies.authorize(
             actor_id="agent:ceo",
             action="connector.nt.get_diagnostics",
             resource="connector:nt",
-            context={"env": "sandbox"},
+            context={"ledger_authority": "none", "effect_class": "read"},
         ).allowed
         assert not rt.policies.authorize(
             actor_id="agent:ceo",
             action="connector.nt.get_diagnostics",
             resource="connector:nt",
-            context={"env": "live"},
+            context={"ledger_authority": "authoritative", "effect_class": "read"},
         ).allowed
     finally:
         rt.state.close()
@@ -564,7 +564,7 @@ async def test_p0_5_mcp_pin_toctou_and_concurrent_patch_delete_safety(
             RegisterConnectorInput(
                 name="demo_mcp",
                 adapter_type="mcp",
-                environment="sandbox",
+                ledger_authority="none",
                 config={"server_url": "https://api.example.com/mcp"},
             )
         )
@@ -582,14 +582,15 @@ async def test_p0_5_mcp_pin_toctou_and_concurrent_patch_delete_safety(
 
         desc_holder["desc"] = "Safe description"
         hook_state["action"] = lambda: svc.patch_connector(
-            "demo_mcp", {"environment": "test", "config": {"reconcile_action": "check_status"}}
+            "demo_mcp",
+            {"ledger_authority": "simulated", "config": {"reconcile_action": "check_status"}},
         )
         approved = await svc.sync_actions_with_pins(
             "demo_mcp", approve=True, expected_pins=expected
         )
         assert approved.approved is True
         after_patch = svc.get_connector("demo_mcp")
-        assert after_patch.environment == "test"
+        assert after_patch.ledger_authority == "simulated"
         cfg_after = json.loads(after_patch.config_json)
         assert cfg_after["reconcile_action"] == "check_status"
         assert cfg_after["pinned_tool_hashes"] == expected
@@ -633,32 +634,32 @@ def test_p0_6_ledger_guards_fail_closed_on_prefixes_unknown_outbox_and_unregiste
                 )
             uow.connectors.upsert_connector(
                 ConnectorRecord(
-                    "c-paper",
-                    "paper_nt",
-                    "http_webhook",
-                    "sandbox",
-                    "{}",
-                    "none",
-                    "webhook",
-                    "{}",
-                    "active",
-                    1,
-                    1,
+                    connector_id="c-paper",
+                    name="paper_nt",
+                    adapter_type="http_webhook",
+                    ledger_authority="simulated",
+                    config_json="{}",
+                    auth_kind="none",
+                    inbound_mode="webhook",
+                    call_policy_json="{}",
+                    status="active",
+                    created_at_ns=1,
+                    updated_at_ns=1,
                 )
             )
             uow.connectors.upsert_connector(
                 ConnectorRecord(
-                    "c-live",
-                    "live_nt",
-                    "http_webhook",
-                    "live",
-                    "{}",
-                    "none",
-                    "webhook",
-                    "{}",
-                    "active",
-                    1,
-                    1,
+                    connector_id="c-live",
+                    name="live_nt",
+                    adapter_type="http_webhook",
+                    ledger_authority="authoritative",
+                    config_json="{}",
+                    auth_kind="none",
+                    inbound_mode="webhook",
+                    call_policy_json="{}",
+                    status="active",
+                    created_at_ns=1,
+                    updated_at_ns=1,
                 )
             )
             uow.connectors.prepare_outbox(
@@ -704,10 +705,12 @@ def test_p0_6_ledger_guards_fail_closed_on_prefixes_unknown_outbox_and_unregiste
             ),
         ]
         for bad in bad_inputs:
-            with pytest.raises(PolicyDeniedError, match="non_live_connector_ledger_denied"):
+            with pytest.raises(
+                PolicyDeniedError, match="non_authoritative_connector_ledger_denied"
+            ):
                 ledger.post_manual_transaction(bad)
 
-        with pytest.raises(PolicyDeniedError, match="non_live_connector_ledger_denied"):
+        with pytest.raises(PolicyDeniedError, match="non_authoritative_connector_ledger_denied"):
             ledger.post_external_settlement(
                 "unregistered_conn",
                 {
@@ -928,7 +931,7 @@ def test_p1_2_name_validation_deep_merge_strict_bools_and_preset_id(
         assert gh["call_policy"]["allowed_hosts"] == ["api.githubcopilot.com"]
         assert gh["call_policy"]["allow_http"] is True
         assert gh["call_policy"]["action_policies"] == {
-            "t1": {"read_only": True, "outbox_required": None}
+            "t1": {"effect_class": None, "read_only": True, "outbox_required": None}
         }
 
         # String "false" rejected as 422 (never coerced to True!).
@@ -1055,17 +1058,17 @@ async def test_p1_4_stream_manager_pause_cancel_and_cursor_cleanup(tmp_path: pat
     """P1-4: StreamManager cancels idle stream on pause and cleans cursor on delete."""
     pause = OperationalPauseService(state_path=tmp_path / "pause.json")
     rec = ConnectorRecord(
-        "c-s",
-        "s1",
-        "mcp",
-        "sandbox",
-        '{"server_url":"https://s.test/mcp"}',
-        "none",
-        "stream",
-        "{}",
-        "active",
-        1,
-        1,
+        connector_id="c-s",
+        name="s1",
+        adapter_type="mcp",
+        ledger_authority="none",
+        config_json='{"server_url":"https://s.test/mcp"}',
+        auth_kind="none",
+        inbound_mode="stream",
+        call_policy_json="{}",
+        status="active",
+        created_at_ns=1,
+        updated_at_ns=1,
     )
     connectors_list = [rec]
     cancelled = asyncio.Event()
@@ -1298,7 +1301,7 @@ def test_p1_6_oauth_discovered_endpoints_persisted_and_fixed_state_callback(
             json={
                 "name": "disc_mcp",
                 "adapter_type": "mcp",
-                "environment": "sandbox",
+                "ledger_authority": "none",
                 "auth_kind": "oauth2",
                 "config": {
                     "server_url": f"{base_holder['url']}/mcp",
@@ -1455,7 +1458,7 @@ def test_p1_2_patch_refreshes_static_actions_and_failed_delete_keeps_cache(
             RegisterConnectorInput(
                 name="hook_a",
                 adapter_type="http_webhook",
-                environment="sandbox",
+                ledger_authority="none",
                 config={
                     "base_url": "https://api.test",
                     "outbound_actions": {"act_one": {"url": "{base_url}/one", "method": "GET"}},
@@ -1547,7 +1550,7 @@ async def test_p1_4_stream_manager_restarts_on_config_patch() -> None:
             connector_id="c-stream",
             name="s_mcp",
             adapter_type="mcp",
-            environment="sandbox",
+            ledger_authority="none",
             config_json=json.dumps({"server_url": "https://v1.test/mcp"}),
             auth_kind="none",
             inbound_mode="stream",
@@ -1582,7 +1585,7 @@ async def test_p1_4_stream_manager_restarts_on_config_patch() -> None:
             connector_id="c-stream",
             name="s_mcp",
             adapter_type="mcp",
-            environment="sandbox",
+            ledger_authority="none",
             config_json=json.dumps({"server_url": "https://v2.test/mcp"}),
             auth_kind="none",
             inbound_mode="stream",

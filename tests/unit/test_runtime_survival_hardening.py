@@ -959,10 +959,10 @@ async def test_cw1_05_startup_outbox_reconciliation(tmp_path: pathlib.Path) -> N
             hooks=ConnectorServiceHooks(clock=clock),
         )
         c1 = connectors.register_connector(
-            RegisterConnectorInput("broker", "reconcilable", "sandbox", {})
+            RegisterConnectorInput("broker", "reconcilable", {}, ledger_authority="none")
         )
         c2 = connectors.register_connector(
-            RegisterConnectorInput("webhook", "plain", "sandbox", {})
+            RegisterConnectorInput("webhook", "plain", {}, ledger_authority="none")
         )
         with state.begin_write() as uow:
             uow.connectors.prepare_outbox(
@@ -1225,7 +1225,7 @@ async def test_cw1_05_startup_outbox_drains_older_pending_behind_many_unknowns(
             hooks=ConnectorServiceHooks(clock=clock),
         )
         conn = connectors.register_connector(
-            RegisterConnectorInput("webhook", "plain", "sandbox", {})
+            RegisterConnectorInput("webhook", "plain", {}, ledger_authority="none")
         )
         with state.begin_write() as uow:
             uow.connectors.prepare_outbox(

@@ -798,7 +798,7 @@ def _build_prod_stack(
         RegisterConnectorInput(
             name="demo",
             adapter_type="dummy_wave4",
-            environment="sandbox",
+            ledger_authority="none",
             config={"base_url": "https://example.test"},
             auth_kind="none",
         )

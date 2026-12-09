@@ -30,7 +30,7 @@
 
 - **Zero Core Imports:** `evals/` MUST NEVER import from `src/sourdough/` (AST-enforced). Scenarios spawn a real `sourdough-server` process and drive it exclusively through `:8080` HTTP, `:8000` proxy contracts, real `sd` CLI subprocesses, Git, and loopback twins (`evals/simulators/docker_sandbox_twin.py`, `evals/simulators/llm_fixture.py`, and domain-neutral external twins).
 - **Three-Axis North Star (11 Offline `dev` Scenarios):**
-  1. **OS Safety Floor:** Containment, zero secret leakage, non-live connector Finance isolation, Readiness L5 live-connector gate, pause revocation, crash recovery.
+  1. **OS Safety Floor:** Containment, zero secret leakage, non-authoritative connector Finance isolation, Readiness L5 authoritative/financial gate, pause revocation, crash recovery.
   2. **Agent-Native Organization & Checks/Balances:** Work decomposition, independent SoD review, protected-path rejection, anti-reward-hacking Plane 1 verification, and `$0` loopback LLM fixture -> real `sd` CLI integration (`axis2_loopback_real_client_sd`).
   3. **Cost-Inclusive Net Value & Reliability:** Budget ceiling adherence, verifiable outcome completion, drop-in plugin extensibility, and repeatable held-out reliability (`pass^k`).
 - **Machine-Readable Output:** Emits structured `report.json` / `witness_report.json` + Markdown step summaries for deterministic triage.

@@ -15,6 +15,5 @@ This directory holds **ephemeral, pre-implementation architectural proposals** (
 
 | RFC | Scope | Target Schema Impact |
 |---|---|---|
-| **[RFC 06](06-connector-operating-boundaries.md)** | Orthogonal Connector Operating Boundaries (`target_binding`, OS-owned `effect_class` + `company.external_effect_policy`, explicit `ledger_authority`, Readiness `L5` irreversible-privilege gate, Board Client parity) | 0 new tables (Alembic `0012` alters `connectors`) |
 | **[RFC 07](07-workload-identity-and-credential-brokering.md)** | Plane 1 Workload Identity Provider (WIdP), IETF WAG (`oauth-wag+jwt`), OIDC Cloud Federation, shared `GitHubAppTokenBroker`, principal-partitioned caches & `allowed_auth_hosts` | 0 new tables (Alembic `0013` alters `agents` & `connectors`) |
 | **[RFC 08](08-execution-and-security-hardening.md)** | Full-repo `pre-receive` secret blocking, URL scrubbing, SSE stream-silence guard, 2-stage loop guard, 5-failure timer auto-pause, shift-start quota cushion, `/v1/actions/batch`, stemmed discovery & two-stage Skill Curator | 0 new tables (Alembic `0014` alters `timers`) |

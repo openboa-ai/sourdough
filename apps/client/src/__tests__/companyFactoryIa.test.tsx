@@ -273,7 +273,8 @@ function createControlPlaneFetchMock(opts: MockControlPlaneOptions = {}) {
             inbound_mode: "webhook",
             actions: ["create_issue"],
             status: "active",
-            environment: "sandbox",
+            ledger_authority: "none",
+            target_binding: { account_label: "acme-org" },
             views: [
               {
                 view_id: "prs",

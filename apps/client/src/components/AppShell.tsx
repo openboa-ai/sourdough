@@ -277,7 +277,8 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
         connectorName: conn.name,
         viewId: conn.views[0]?.view_id ?? "__summary__",
         title: conn.name,
-        environment: conn.environment,
+        ledgerAuthority: conn.ledger_authority,
+        targetAccount: conn.target_binding?.account_label || "",
         hasUnknown: data.outbox.some(
           (o) => o.connector_id === conn.connector_id && o.state === "outcome_unknown",
         ),

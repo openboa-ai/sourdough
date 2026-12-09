@@ -6,7 +6,12 @@
   "display_name": "Remote MCP Server",
   "category": "protocol",
   "description": "Connect any Streamable HTTP Remote MCP server with SHA-256 tool pinning and optional SSE stream.",
-  "default_environment": "sandbox",
+  "default_ledger_authority": "none",
+  "default_target_binding": {
+    "account_label": "",
+    "resource_scopes": [],
+    "allowed_auth_hosts": []
+  },
   "default_auth_kind": "bearer",
   "default_inbound_mode": "none",
   "default_config": { "server_url": "" },

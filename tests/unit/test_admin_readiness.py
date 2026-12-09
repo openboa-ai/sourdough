@@ -121,8 +121,10 @@ class _FakeAdmin:
         base_hash: str,
         replace_paths: Sequence[str] = (),
         actor_id: str = "board:owner",
+        override_readiness_gate: bool = False,
+        override_reason: str | None = None,
     ) -> ConfigPatchResponseDto:
-        del patch, base_hash, replace_paths, actor_id
+        del patch, base_hash, replace_paths, actor_id, override_readiness_gate, override_reason
         return ConfigPatchResponseDto(config={}, base_hash="h2", env_overrides={})
 
     async def fetch_connector_view(

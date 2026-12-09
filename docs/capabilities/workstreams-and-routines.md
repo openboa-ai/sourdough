@@ -32,7 +32,7 @@ flowchart LR
 
 ### 4. Built-In Standard Topics & Proactive Routines
 - **Work lifecycle:** `work.created`, `work.triaged_in`, `work.assigned`, `work.ready_unassigned`, `work.status_updated`, `work.commented`, `work.input_requested`, `work.input_provided`, `work.review_requested`, `work.changes_requested`, `work.unblocked`, `work.completed`, `work.children_completed`, `work.cancelled`, `work.outcome_recorded`.
-- **Connectors:** `connector.ready`, `connector.updated`, `connector.reconciled`, `connector.<name>.schema_drift`, `connector.<name>.outcome_unknown`, `connector.<name>.<event_type>`, `connector.<name>.financial.settled` (rewritten to `sandbox_settlement` when `environment != 'live'`).
+- **Connectors:** `connector.ready`, `connector.updated`, `connector.reconciled`, `connector.<name>.schema_drift`, `connector.<name>.outcome_unknown`, `connector.<name>.<event_type>`, `connector.<name>.financial.settled` (rewritten to `simulated_settlement` when `ledger_authority == 'simulated'` and `non_ledger_settlement` when `ledger_authority == 'none'`).
 - **Governance, Finance, Alerts & Routines:** `timer.due`, `memory.consolidation_due`, `board.steer`, `board.escalation`, `company.health_alert` (including budget threshold alerts), `company.paused`, `company.resumed`, `company.published`, `company.charter_updated`, `agent.hired`, `agent.updated`, `agent.retired`, `agent.consolidation_flagged`, `agent.sync_conflict`, `policy.updated`, `ledger.posted`, `shift.started`, `shift.finished`.
 - Every hired employee automatically receives standing `work-checkin` and `dreaming` recurring timers so the company runs continuously with zero human nudges.
 

@@ -62,12 +62,12 @@ def _grant_sandbox_connector_sod(admin: TestClient) -> None:
                     {
                         "effect": "allow",
                         "action_pattern": "connector.sandbox_orders.get_account",
-                        "condition": {"env": "sandbox"},
+                        "condition": {"ledger_authority": "simulated"},
                     },
                     {
                         "effect": "allow",
                         "action_pattern": "connector.sandbox_orders.place_order",
-                        "condition": {"env": "sandbox"},
+                        "condition": {"ledger_authority": "simulated"},
                     },
                     {"effect": "deny", "action_pattern": "ledger.post"},
                 ],
@@ -90,12 +90,12 @@ def _grant_sandbox_connector_sod(admin: TestClient) -> None:
                     {
                         "effect": "allow",
                         "action_pattern": "connector.sandbox_orders.get_account",
-                        "condition": {"env": "sandbox"},
+                        "condition": {"ledger_authority": "simulated"},
                     },
                     {
                         "effect": "allow",
                         "action_pattern": "connector.sandbox_orders.list_receipts",
-                        "condition": {"env": "sandbox"},
+                        "condition": {"ledger_authority": "simulated"},
                     },
                     {"effect": "deny", "action_pattern": "connector.*.place_order"},
                 ],
@@ -104,17 +104,20 @@ def _grant_sandbox_connector_sod(admin: TestClient) -> None:
     )
 
 
-def _register_order_connector(admin: TestClient, base_url: str, env_name: str, name: str) -> Any:
+def _register_order_connector(
+    admin: TestClient, base_url: str, ledger_authority: str, name: str
+) -> Any:
     return admin.post(
         "/v1/admin/connectors",
         json={
             "name": name,
             "adapter_type": "http_webhook",
-            "environment": env_name,
-            "override_readiness_gate": env_name == "live",
+            "ledger_authority": ledger_authority,
+            "target_binding": {"account_label": f"{name}-acct", "resource_scopes": []},
+            "override_readiness_gate": ledger_authority == "authoritative",
             "override_reason": (
-                "Test fixture verifying downstream live-connector guardrails"
-                if env_name == "live"
+                "Test fixture verifying downstream authoritative-connector guardrails"
+                if ledger_authority == "authoritative"
                 else None
             ),
             "auth_kind": "bearer",
@@ -125,6 +128,7 @@ def _register_order_connector(admin: TestClient, base_url: str, env_name: str, n
                 "allowed_hosts": ["127.0.0.1"],
                 "allow_http": True,
                 "allow_private_ips": True,
+                "action_policies": {"place_order": {"effect_class": "internal_write"}},
             },
             "config": {
                 "webhook_preset": "standard_webhooks",
@@ -219,7 +223,7 @@ def _assert_outbox_and_sod(
         == 403
     )
 
-    _register_order_connector(admin, base_url, "live", "sandbox_orders")
+    _register_order_connector(admin, base_url, "authoritative", "sandbox_orders")
     assert (
         sbx.post(
             "/v1/actions/call",
@@ -231,7 +235,7 @@ def _assert_outbox_and_sod(
         ).status_code
         == 403
     )
-    _register_order_connector(admin, base_url, "sandbox", "sandbox_orders")
+    _register_order_connector(admin, base_url, "simulated", "sandbox_orders")
     return ext_ref
 
 
@@ -311,10 +315,10 @@ def _assert_webhook_and_ledger(
         },
     )
     assert sandbox_post.status_code == 403
-    assert "non_live_connector_ledger_denied" in sandbox_post.json()["error"]["message"]
+    assert "non_authoritative_connector_ledger_denied" in sandbox_post.json()["error"]["message"]
 
-    # Once Board explicitly promotes a live connector, Finance CAN post real settled fees.
-    _register_order_connector(admin, base_url, "live", "live_orders")
+    # Once Board explicitly promotes an authoritative connector, Finance CAN post settled fees.
+    _register_order_connector(admin, base_url, "authoritative", "live_orders")
     post_tx = sbx.post(
         "/v1/actions/call",
         headers={"Authorization": f"Bearer {fin_tok}"},
@@ -388,7 +392,7 @@ async def test_sandbox_connector_end_to_end_sod_outbox_and_webhook_settlement(
         admin = TestClient(runtime.server.admin_app)
         sbx = TestClient(runtime.server.sandbox_app)
 
-        reg = _register_order_connector(admin, base_url, "sandbox", "sandbox_orders")
+        reg = _register_order_connector(admin, base_url, "simulated", "sandbox_orders")
         assert reg.status_code == 201
         assert "connector.sandbox_orders.place_order" in reg.json()["actions"]
         assert admin.post("/v1/admin/connectors/sandbox_orders/test").json()["ok"] is True

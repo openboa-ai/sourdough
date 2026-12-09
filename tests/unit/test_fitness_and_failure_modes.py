@@ -201,7 +201,7 @@ async def test_connector_invoke_transport_faults_mark_outbox_outcome_unknown(
         RegisterConnectorInput(
             name="broker",
             adapter_type="mcp",
-            environment="sandbox",
+            ledger_authority="none",
             config=McpConnectorConfig(
                 server_url="https://api.vendor.test/mcp",
                 pinned_tool_hashes={"place_order": pin},
@@ -372,7 +372,7 @@ async def test_mcp_non_terminal_and_is_error_reconcile_end_to_end(
         RegisterConnectorInput(
             name="orders",
             adapter_type="mcp",
-            environment="sandbox",
+            ledger_authority="none",
             config=McpConnectorConfig(
                 server_url="https://api.vendor.test/mcp",
                 pinned_tool_hashes={"check_order": pin},

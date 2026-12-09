@@ -43,12 +43,16 @@ from sourdough.foundation.contracts.admin import (
     SecretPutDto,
     SystemStatusDto,
 )
+from sourdough.foundation.contracts.connector_manifest import parse_target_binding
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.proxy import AdminSseEvent
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
-from sourdough.foundation.errors import PreconditionFailedError, ValidationFailedError
+from sourdough.foundation.errors import (
+    PreconditionFailedError,
+    ValidationFailedError,
+)
 from sourdough.foundation.telemetry import get_logger
 
 _log = get_logger("sourdough.admin.handler")
@@ -73,6 +77,7 @@ class AdminHandlerDeps:
     on_secret_mutated: Callable[[str], None] | None = None
     has_secret_fn: Callable[[str], bool] | None = None
     audit: AuditService | None = None
+    autonomous_effect_policy_gate: Callable[..., None] | None = None
     clock: Clock | None = None
     ids: IdGenerator | None = None
 
@@ -183,7 +188,21 @@ class CompanyAdminHandler:
         base_hash: str,
         replace_paths: Sequence[str] = (),
         actor_id: str = "board:owner",
+        override_readiness_gate: bool = False,
+        override_reason: str | None = None,
     ) -> ConfigPatchResponseDto:
+        if self._deps.autonomous_effect_policy_gate is not None:
+            cur_snap, proposed_cfg = self._deps.config_mgr.preview_effective(
+                patch, base_hash=base_hash, replace_paths=replace_paths
+            )
+            self._deps.autonomous_effect_policy_gate(
+                previous_policy=cur_snap.config.company.external_effect_policy.model_dump(),
+                proposed_policy=proposed_cfg.company.external_effect_policy.model_dump(),
+                proposed_config=proposed_cfg,
+                override_readiness_gate=override_readiness_gate,
+                override_reason=override_reason,
+                actor_id=actor_id,
+            )
         snap = self._deps.config_mgr.patch(patch, base_hash=base_hash, replace_paths=replace_paths)
         audit = self._deps.audit or self._deps.bootstrap_deps.audit
         if audit is not None:
@@ -295,7 +314,10 @@ class CompanyAdminHandler:
                     connector_id=c.connector_id,
                     name=c.name,
                     adapter_type=c.adapter_type,
-                    environment=c.environment,
+                    ledger_authority=c.ledger_authority,
+                    target_binding=parse_target_binding(c.target_binding_json).model_dump(
+                        mode="json"
+                    ),
                     auth_kind=c.auth_kind,
                     inbound_mode=c.inbound_mode,
                     status=c.status,
@@ -308,6 +330,7 @@ class CompanyAdminHandler:
                     webhook_secret_present=wh_ok,
                     stream_status=self._deps.connectors.stream_status(c.name),
                     actions=self._deps.connectors.list_action_names(c),
+                    action_effect_classes=self._deps.connectors.list_action_effect_classes(c),
                     preset_id=c.preset_id,
                 )
             )
@@ -337,7 +360,10 @@ class CompanyAdminHandler:
                 payload={
                     "name": rec.name,
                     "adapter_type": rec.adapter_type,
-                    "environment": rec.environment,
+                    "ledger_authority": rec.ledger_authority,
+                    "target_binding": parse_target_binding(rec.target_binding_json).model_dump(
+                        mode="json"
+                    ),
                     "actions": synced,
                     "preset_id": rec.preset_id,
                 },
@@ -346,7 +372,8 @@ class CompanyAdminHandler:
             connector_id=rec.connector_id,
             name=rec.name,
             adapter_type=rec.adapter_type,
-            environment=rec.environment,
+            ledger_authority=rec.ledger_authority,
+            target_binding=parse_target_binding(rec.target_binding_json).model_dump(mode="json"),
             status=rec.status,
             actions=tuple(synced),
             preset_id=rec.preset_id,

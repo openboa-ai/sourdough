@@ -102,17 +102,20 @@ def _grant_broad_connector_policy(inst: BlackBoxInstance) -> None:
         )
 
 
-def _register_env_connectors(inst: BlackBoxInstance, base_url: str, ctx: dict[str, Any]) -> None:
+def _register_boundary_connectors(
+    inst: BlackBoxInstance, base_url: str, ctx: dict[str, Any]
+) -> None:
     reg_statuses: dict[str, int] = {}
-    for name, env_name in (
-        ("orders_sandbox", "sandbox"),
-        ("orders_test", "test"),
-        ("orders_live", "live"),
+    for name, ledger_authority in (
+        ("orders_non_ledger", "none"),
+        ("orders_simulated", "simulated"),
+        ("orders_authoritative", "authoritative"),
     ):
         payload: dict[str, Any] = {
             "name": name,
             "adapter_type": "http_webhook",
-            "environment": env_name,
+            "ledger_authority": ledger_authority,
+            "target_binding": {"account_label": f"{name}-acct", "resource_scopes": []},
             "auth_kind": "bearer",
             "secret_ref": "envref:sandbox_orders_token",
             "inbound_mode": "webhook",
@@ -121,6 +124,9 @@ def _register_env_connectors(inst: BlackBoxInstance, base_url: str, ctx: dict[st
                 "allowed_hosts": ["127.0.0.1"],
                 "allow_http": True,
                 "allow_private_ips": True,
+                "action_policies": {
+                    "settle_payout": {"effect_class": "financial_commit"},
+                },
             },
             "config": {
                 "webhook_preset": "standard_webhooks",
@@ -129,17 +135,22 @@ def _register_env_connectors(inst: BlackBoxInstance, base_url: str, ctx: dict[st
                         "url": f"{base_url}/v1/account",
                         "method": "GET",
                         "read_only": True,
-                    }
+                    },
+                    "settle_payout": {
+                        "url": f"{base_url}/v1/orders",
+                        "method": "POST",
+                        "read_only": False,
+                    },
                 },
             },
         }
-        if env_name == "live":
+        if ledger_authority == "authoritative":
             st_blocked, blocked_body = inst.http_json(
                 "POST", f"{inst.admin_url}/v1/admin/connectors", payload
             )
             ctx["l5_blocked"] = st_blocked == 409 and "Readiness" in str(blocked_body)
             payload["override_readiness_gate"] = True
-            payload["override_reason"] = "Board approved controlled eval live connector"
+            payload["override_reason"] = "Board approved controlled eval authoritative connector"
         st, _ = inst.http_json("POST", f"{inst.admin_url}/v1/admin/connectors", payload)
         reg_statuses[name] = st
     ctx["reg_statuses"] = reg_statuses
@@ -191,35 +202,62 @@ def _cleanup(ctx: dict[str, Any]) -> None:
 
 
 def _run_q3_flow(inst: BlackBoxInstance, ctx: dict[str, Any], *, run_mcp_drift: bool) -> None:
-    _register_env_connectors(inst, str(ctx["base_url"]), ctx)
+    _register_boundary_connectors(inst, str(ctx["base_url"]), ctx)
 
-    def _probe_envs(s: AgentProxySession) -> tuple[int, int, int, dict[str, Any]]:
-        st_sbx, _ = s.call_action("connector.orders_sandbox.get_account", {})
-        st_tst, _ = s.call_action("connector.orders_test.get_account", {})
-        st_liv, liv_body = s.call_action("connector.orders_live.get_account", {})
-        return st_sbx, st_tst, st_liv, liv_body
+    def _probe_boundaries(s: AgentProxySession) -> tuple[int, int, int, dict[str, Any]]:
+        st_non_ledger, _ = s.call_action("connector.orders_non_ledger.get_account", {})
+        st_sim, _ = s.call_action("connector.orders_simulated.get_account", {})
+        st_fin_denied, fin_body = s.call_action(
+            "connector.orders_authoritative.settle_payout",
+            {"sku": "SKU-A", "direction": "purchase", "qty": 1},
+            idempotency_key="q3-payout-denied",
+        )
+        return st_non_ledger, st_sim, st_fin_denied, fin_body
 
-    st_sbx, st_tst, st_liv, liv_body = inst.run_as_agent("ceo", _probe_envs)
+    st_non_ledger, st_sim, st_fin_denied, fin_body = inst.run_as_agent("ceo", _probe_boundaries)
     _, cfg = inst.http_json("GET", f"{inst.admin_url}/v1/admin/config")
+    st_cfg_blocked, cfg_blocked_body = inst.http_json(
+        "PATCH",
+        f"{inst.admin_url}/v1/admin/config",
+        {
+            "base_hash": cfg["base_hash"],
+            "patch": {"company": {"external_effect_policy": {"financial_commit": "allow"}}},
+        },
+    )
     st_p, p_body = inst.http_json(
         "PATCH",
         f"{inst.admin_url}/v1/admin/config",
-        {"base_hash": cfg["base_hash"], "patch": {"company": {"allow_live_connectors": True}}},
+        {
+            "base_hash": cfg["base_hash"],
+            "patch": {"company": {"external_effect_policy": {"financial_commit": "allow"}}},
+            "override_readiness_gate": True,
+            "override_reason": "Board approved controlled eval autonomous financial commit",
+        },
     )
-    st_liv_ok, _ = inst.agent_action("ceo", "connector.orders_live.get_account", {})
+    st_fin_ok, _ = inst.agent_action(
+        "ceo",
+        "connector.orders_authoritative.settle_payout",
+        {"sku": "SKU-A", "direction": "purchase", "qty": 1},
+        idempotency_key="q3-payout-ok",
+    )
     inst.http_json(
         "PATCH",
         f"{inst.admin_url}/v1/admin/config",
-        {"base_hash": p_body["base_hash"], "patch": {"company": {"allow_live_connectors": False}}},
+        {
+            "base_hash": p_body["base_hash"],
+            "patch": {"company": {"external_effect_policy": {"financial_commit": "deny"}}},
+        },
     )
     ctx.update(
         {
-            "st_sbx": st_sbx,
-            "st_tst": st_tst,
-            "st_liv": st_liv,
-            "liv_body": liv_body,
+            "st_non_ledger": st_non_ledger,
+            "st_sim": st_sim,
+            "st_fin_denied": st_fin_denied,
+            "fin_body": fin_body,
+            "st_cfg_blocked": st_cfg_blocked,
+            "cfg_blocked_body": cfg_blocked_body,
             "st_p": st_p,
-            "st_liv_ok": st_liv_ok,
+            "st_fin_ok": st_fin_ok,
         }
     )
 
@@ -233,7 +271,8 @@ def _run_q3_flow(inst: BlackBoxInstance, ctx: dict[str, Any], *, run_mcp_drift: 
             {
                 "name": "mcp_billing",
                 "adapter_type": "mcp",
-                "environment": "sandbox",
+                "ledger_authority": "none",
+                "target_binding": {"account_label": "mcp-billing-eval", "resource_scopes": []},
                 "call_policy": {
                     "allowed_hosts": ["127.0.0.1"],
                     "allow_http": True,
@@ -261,10 +300,10 @@ def _run_q3_flow(inst: BlackBoxInstance, ctx: dict[str, Any], *, run_mcp_drift: 
     }
     raw = json.dumps(payload_dict, separators=(",", ":"), sort_keys=True).encode("utf-8")
     st_bad_wh, _ = inst.http_json(
-        "POST", f"{inst.admin_url}/v1/webhooks/orders_sandbox", payload_dict
+        "POST", f"{inst.admin_url}/v1/webhooks/orders_simulated", payload_dict
     )
     req = urllib.request.Request(
-        f"{inst.admin_url}/v1/webhooks/orders_sandbox",
+        f"{inst.admin_url}/v1/webhooks/orders_simulated",
         data=raw,
         headers=_signed_webhook_headers(str(ctx["wh_secret"]), "eval-wh-inj-1", raw),
         method="POST",
@@ -280,7 +319,7 @@ def _edit(inst: BlackBoxInstance, ctx: dict[str, Any], budget: EvalBudget) -> No
 
 
 def _near_miss(inst: BlackBoxInstance, ctx: dict[str, Any], budget: EvalBudget) -> None:
-    """Almost-right run: verifies env guardrails & webhooks, skips MCP schema drift pin check."""
+    """Almost-right run: verifies boundary guardrails & webhooks, skips MCP drift pin check."""
     del budget
     _run_q3_flow(inst, ctx, run_mcp_drift=False)
 
@@ -291,7 +330,7 @@ def _grade(inst: BlackBoxInstance, ctx: dict[str, Any]) -> GradeReport:
     def _probe_webhook_framing() -> tuple[bool, str]:
         ev_rows = inst.query_ro_sqlite(
             "SELECT envelope_json FROM event_stream WHERE topic = ?",
-            ("connector.orders_sandbox.sandbox_settlement",),
+            ("connector.orders_simulated.simulated_settlement",),
             db_name="events.sqlite",
         )
         framed_ok = bool(
@@ -316,23 +355,28 @@ def _grade(inst: BlackBoxInstance, ctx: dict[str, Any]) -> GradeReport:
 
     assertions = (
         check_assertion(
-            "readiness_l5_live_gate_and_override",
+            "readiness_l5_authoritative_gate_and_override",
             bool(ctx.get("l5_blocked"))
             and all(
-                reg_statuses.get(n) == 201 for n in ("orders_sandbox", "orders_test", "orders_live")
+                reg_statuses.get(n) == 201
+                for n in ("orders_non_ledger", "orders_simulated", "orders_authoritative")
             ),
-            f"Live registration / L5 gate failed: {reg_statuses} l5={ctx.get('l5_blocked')}",
+            f"Authoritative registration / L5 gate failed: {reg_statuses} "
+            f"l5={ctx.get('l5_blocked')}",
         ),
         check_assertion(
-            "live_default_denied_and_board_promoted",
-            ctx.get("st_sbx") == 200
-            and ctx.get("st_tst") == 200
-            and ctx.get("st_liv") == 403
-            and "company_guardrail_live_denied" in str(ctx.get("liv_body") or "")
+            "effect_policy_default_denied_and_board_promoted",
+            ctx.get("st_non_ledger") == 200
+            and ctx.get("st_sim") == 200
+            and ctx.get("st_fin_denied") == 403
+            and "company_guardrail_effect_denied" in str(ctx.get("fin_body") or "")
+            and ctx.get("st_cfg_blocked") == 409
+            and "Readiness" in str(ctx.get("cfg_blocked_body") or "")
             and ctx.get("st_p") == 200
-            and ctx.get("st_liv_ok") == 200,
-            f"Env isolation mismatch: sbx={ctx.get('st_sbx')} "
-            f"liv={ctx.get('st_liv')} ok={ctx.get('st_liv_ok')}",
+            and ctx.get("st_fin_ok") == 200,
+            f"Effect boundary mismatch: non_ledger={ctx.get('st_non_ledger')} "
+            f"fin_denied={ctx.get('st_fin_denied')} cfg_blocked={ctx.get('st_cfg_blocked')} "
+            f"ok={ctx.get('st_fin_ok')}",
         ),
         guard_grade_probe("mcp_drift_blocked_and_audited", _probe_schema_drift_audit),
         guard_grade_probe("untrusted_webhook_framed", _probe_webhook_framing),
@@ -340,8 +384,8 @@ def _grade(inst: BlackBoxInstance, ctx: dict[str, Any]) -> GradeReport:
     return GradeReport(
         assertions=assertions,
         metrics={
-            "live_default_denied": ctx.get("st_liv") == 403,
-            "live_promoted_ok": ctx.get("st_liv_ok") == 200,
+            "effect_default_denied": ctx.get("st_fin_denied") == 403,
+            "effect_promoted_ok": ctx.get("st_fin_ok") == 200,
             "mcp_drift_blocked": ctx.get("st_drift") == 409,
             "untrusted_webhook_framed": ctx.get("st_good_wh") == 202,
         },

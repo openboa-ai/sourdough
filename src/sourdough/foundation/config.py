@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 from urllib.parse import urlparse
 
+import structlog
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from sourdough.foundation.config_patch import (
@@ -22,6 +23,7 @@ from sourdough.foundation.config_patch import (
     compute_config_hash,
     validate_secret_ref,
 )
+from sourdough.foundation.contracts.state_models import ExternalEffectDisposition
 from sourdough.foundation.contracts.types import AGENT_ID_RE
 from sourdough.foundation.errors import ValidationFailedError, VersionConflictError
 from sourdough.foundation.scrubbing import contains_redacted_sentinel
@@ -31,6 +33,15 @@ class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class ExternalEffectPolicyConfig(_StrictModel):
+    """Top-Down Hard Control mapping per-action external effect classes to dispositions."""
+
+    read: ExternalEffectDisposition = "allow"
+    internal_write: ExternalEffectDisposition = "allow"
+    external_commit: ExternalEffectDisposition = "require_approval"
+    financial_commit: ExternalEffectDisposition = "deny"
+
+
 class CompanyConfig(_StrictModel):
     name: str = Field(default="sourdough-main", json_schema_extra={"reload": "live"})
     admin_ids: list[str] = Field(
@@ -38,7 +49,9 @@ class CompanyConfig(_StrictModel):
     )
     max_parallel_agents: int = Field(default=4, ge=1, le=64, json_schema_extra={"reload": "live"})
     denied_actions: list[str] = Field(default_factory=list, json_schema_extra={"reload": "live"})
-    allow_live_connectors: bool = Field(default=False, json_schema_extra={"reload": "live"})
+    external_effect_policy: ExternalEffectPolicyConfig = Field(
+        default_factory=ExternalEffectPolicyConfig, json_schema_extra={"reload": "live"}
+    )
     max_loop_depth: int = Field(default=12, ge=2, le=64, json_schema_extra={"reload": "live"})
     max_review_rounds: int = Field(default=3, ge=1, le=20, json_schema_extra={"reload": "live"})
     dispatch_coalesce_seconds: float = Field(
@@ -362,6 +375,74 @@ class ConfigManager:
             return (-1, -1)
         return (st.st_mtime_ns, st.st_size)
 
+    def _normalize_legacy_authored(self, parsed: dict[str, Any]) -> dict[str, Any]:
+        """Translate retired persisted company.allow_live_connectors before strict validation."""
+        company_raw = parsed.get("company")
+        if not isinstance(company_raw, dict) or "allow_live_connectors" not in company_raw:
+            return parsed
+        normalized = dict(parsed)
+        company_copy = dict(company_raw)
+        legacy_val = company_copy.pop("allow_live_connectors")
+        if not bool(legacy_val):
+            # Fail-closed migration: preserve legacy disabled-live denial across all effect
+            # classes until the Board explicitly configures company.external_effect_policy.
+            existing_eff = company_copy.get("external_effect_policy")
+            eff_map = dict(existing_eff) if isinstance(existing_eff, dict) else {}
+            for effect_class in ("read", "internal_write", "external_commit", "financial_commit"):
+                eff_map.setdefault(effect_class, "deny")
+            company_copy["external_effect_policy"] = eff_map
+        normalized["company"] = company_copy
+        structlog.get_logger("sourdough.config").warning(
+            "legacy_config_field_migrated",
+            field="company.allow_live_connectors",
+            previous_value=legacy_val,
+            translated_external_effect_policy=company_copy.get("external_effect_policy"),
+        )
+        return normalized
+
+    def materialize_legacy_live_connector_guard(self) -> bool:
+        """Fail-closed migration when legacy live connectors exist with omitted/false guard."""
+        with self._write_lock:
+            raw: dict[str, Any] = {}
+            if self._path.exists():
+                loaded = json.loads(self._path.read_text(encoding="utf-8"))
+                if not isinstance(loaded, dict):
+                    raise ValidationFailedError("config.json root must be a JSON object.")
+                if contains_redacted_sentinel(loaded):
+                    raise ValidationFailedError("config.json contains reserved redaction sentinel.")
+                raw = loaded
+            company_raw = raw.get("company")
+            company_map = dict(company_raw) if isinstance(company_raw, dict) else {}
+            if "external_effect_policy" in company_map:
+                return False
+            if "allow_live_connectors" in company_map and bool(
+                company_map["allow_live_connectors"]
+            ):
+                return False
+            company_map.pop("allow_live_connectors", None)
+            company_map["external_effect_policy"] = {
+                "read": "deny",
+                "internal_write": "deny",
+                "external_commit": "deny",
+                "financial_commit": "deny",
+            }
+            updated = dict(raw)
+            updated["company"] = company_map
+            validated = RuntimeConfig.model_validate(updated).model_dump(mode="json")
+            self._atomic_write(validated)
+            with self._lock:
+                self._cache = None
+            structlog.get_logger("sourdough.config").warning(
+                "legacy_live_connector_guard_materialized",
+                reason="legacy_live_connectors_without_explicit_effect_policy",
+                external_effect_policy=company_map["external_effect_policy"],
+            )
+            return True
+
+    def read_authored(self) -> dict[str, Any]:
+        """Load and validate authored config.json with legacy field normalization."""
+        return self._read_authored()
+
     def _read_authored(self) -> dict[str, Any]:
         if not self._path.exists():
             return RuntimeConfig().model_dump(mode="json")
@@ -370,7 +451,8 @@ class ConfigManager:
             raise ValidationFailedError("config.json root must be a JSON object.")
         if contains_redacted_sentinel(parsed):
             raise ValidationFailedError("config.json contains reserved redaction sentinel.")
-        return RuntimeConfig.model_validate(parsed).model_dump(mode="json")
+        normalized = self._normalize_legacy_authored(parsed)
+        return RuntimeConfig.model_validate(normalized).model_dump(mode="json")
 
     def _build_effective(
         self, authored: dict[str, Any], env_overrides: Mapping[str, str]
@@ -445,6 +527,37 @@ class ConfigManager:
             json_schema=_RUNTIME_CONFIG_JSON_SCHEMA,
             env_overrides=env_overrides,
         )
+
+    def preview_effective(
+        self,
+        patch: Mapping[str, Any],
+        *,
+        base_hash: str,
+        replace_paths: Sequence[str] = (),
+    ) -> tuple[ConfigSnapshot, RuntimeConfig]:
+        """Validate CAS + RFC 7396 patch and return (current_snapshot, proposed_effective)."""
+        cur_snap = self.get()
+        if base_hash != cur_snap.base_hash:
+            raise VersionConflictError(
+                "Configuration changed concurrently (stale base_hash).",
+                hint="Call GET /v1/admin/config to refresh base_hash before retrying.",
+            )
+        authored = self._read_authored()
+        if base_hash != compute_config_hash(authored):
+            raise VersionConflictError(
+                "Configuration changed concurrently (stale base_hash).",
+                hint="Call GET /v1/admin/config to refresh base_hash before retrying.",
+            )
+        merged = apply_rfc7396_patch(authored, patch, replace_paths=replace_paths)
+        try:
+            validated = RuntimeConfig.model_validate(merged).model_dump(mode="json")
+        except ValidationError as exc:
+            raise ValidationFailedError(
+                f"RuntimeConfig validation failed: {exc}",
+                hint="Verify field types, SecretRef syntax, and values against json_schema.",
+            ) from None
+        effective = self._build_effective(validated, collect_env_overrides(self._environ))
+        return cur_snap, effective
 
     def patch(
         self,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from sourdough.foundation.checks_config import CHECKS_MANIFEST_FILE
@@ -103,6 +103,7 @@ class ReadinessProbeContext:
     coverage: Mapping[str, Any]
     open_danger_signal_count: int = 0
     open_blocking_signal_count: int = 0
+    connector_requires_explicit_read_only: Mapping[str, bool] = field(default_factory=dict)
 
 
 def safe_read_repo_text(repo: RepoStore, path: str, *, ref: str) -> str | None:
@@ -170,6 +171,7 @@ def collect_probe_context(
     sandbox_health_fn: Callable[[], tuple[bool, str | None]] | None = None,
     active_pauses_fn: Callable[[], Sequence[str]] | None = None,
     proposed_connectors: Sequence[ConnectorRecord] = (),
+    connector_requires_explicit_read_only_fn: Callable[[ConnectorRecord], bool] | None = None,
 ) -> ReadinessProbeContext:
     """Gather all authoritative SQLite, Git, Config & Sandbox data in one bounded read pass."""
     cov = CoverageAccumulator()
@@ -240,6 +242,11 @@ def collect_probe_context(
         coverage=cov.to_dict(),
         open_danger_signal_count=open_danger_signal_count,
         open_blocking_signal_count=open_blocking_signal_count,
+        connector_requires_explicit_read_only=(
+            {c.name: bool(connector_requires_explicit_read_only_fn(c)) for c in connectors}
+            if connector_requires_explicit_read_only_fn is not None
+            else {}
+        ),
     )
 
 

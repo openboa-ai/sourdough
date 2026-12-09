@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -18,6 +17,7 @@ from sourdough.company.connectors.catalog import (
     describe_adapter_views,
     describe_preset_catalog,
     deserialize_action_specs,
+    resolve_connector_action_effect_classes,
     resolve_connector_action_spec,
     resolve_effective_adapter,
 )
@@ -29,7 +29,7 @@ from sourdough.company.connectors.discovery import (
     invoke_connector_list_action,
     invoke_connector_view_action,
 )
-from sourdough.company.connectors.http_client import PinnedSsrfHttpClient
+from sourdough.company.connectors.http_client import ConnectorHttpPool, PinnedSsrfHttpClient
 from sourdough.company.connectors.ingress import (
     ConnectorHttpTarget,
     ConnectorWebhookTarget,
@@ -73,7 +73,7 @@ from sourdough.company.connectors.sync import (
     record_schema_drift_event,
     run_connector_sync,
 )
-from sourdough.company.connectors.transport import ConnectorResilienceGuard, ResilientHttpClient
+from sourdough.company.connectors.transport import ResilientHttpClient
 from sourdough.company.connectors.view_cache import BoundedViewCache
 from sourdough.foundation.contracts.connector import (
     ConnectorActionSpec,
@@ -135,7 +135,7 @@ class ConnectorService:
         self._audit = h.audit
         self._pause_guard = h.pause_guard
         self._policies = h.policies
-        self._live_readiness_gate = h.live_readiness_gate
+        self._authoritative_readiness_gate = h.authoritative_readiness_gate
         self._clock: Clock = h.clock or SystemClock()
         self._ids: IdGenerator = h.ids or UuidIdGenerator()
         self._resolver = h.dns_resolver
@@ -144,9 +144,7 @@ class ConnectorService:
         self._oauth_tokens = OAuthTokenManager(self._secrets, clock=self._clock)
         self._cached_actions: dict[str, list[ConnectorActionSpec]] = {}
         self._inflight_outbox_ids: set[str] = set()
-        self._http_pools: dict[str, tuple[str, PinnedSsrfHttpClient, ResilientHttpClient]] = {}
-        self._orphaned_clients: list[PinnedSsrfHttpClient] = []
-        self._closing_tasks: set[asyncio.Task[None]] = set()
+        self._http_pool = ConnectorHttpPool(clock=self._clock)
         self._sessions: dict[str, _RuntimeSessionState] = {}
         self._app_views: AppViewRegistry | None = (
             AppViewRegistry(
@@ -241,58 +239,25 @@ class ConnectorService:
         except TypeError:
             return adapter.oauth_config()
 
-    def _schedule_client_close(self, client: PinnedSsrfHttpClient) -> None:
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            self._orphaned_clients.append(client)
-            return
-        task = loop.create_task(client.aclose())
-        self._closing_tasks.add(task)
-        task.add_done_callback(self._closing_tasks.discard)
-
     def _evict_connector_runtime(self, name: str) -> None:
-        entry = self._http_pools.pop(name, None)
-        if entry is not None:
-            self._schedule_client_close(entry[1])
+        self._http_pool.evict(name)
         self._sessions.pop(name, None)
 
     async def aclose(self) -> None:
         """Close all pooled SSRF HTTP clients cleanly on Control Plane shutdown."""
-        clients = [entry[1] for entry in self._http_pools.values()]
-        self._http_pools.clear()
-        clients.extend(self._orphaned_clients)
-        self._orphaned_clients.clear()
         self._sessions.clear()
-        for client in clients:
-            await client.aclose()
-        if self._closing_tasks:
-            pending = list(self._closing_tasks)
-            await asyncio.gather(*pending, return_exceptions=True)
+        await self._http_pool.aclose()
 
     def _get_or_create_http(self, rec: ConnectorRecord) -> ResilientHttpClient:
-        existing = self._http_pools.get(rec.name)
-        if existing is not None and existing[0] == rec.call_policy_json:
-            return existing[2]
-        if existing is not None:
-            self._schedule_client_close(existing[1])
         pol = call_policy_from_record(rec)
-        raw_client = PinnedSsrfHttpClient(
-            pol.to_ssrf_policy(),
+        return self._http_pool.get_or_create(
+            rec.name,
+            policy_fingerprint=rec.call_policy_json,
+            ssrf_policy=pol.to_ssrf_policy(),
+            call_policy=pol,
             resolver=self._resolver,
-            transport=self._http_transport,
+            http_transport=self._http_transport,
         )
-        guard = ConnectorResilienceGuard(
-            connector_name=rec.name,
-            max_concurrency=pol.max_concurrency,
-            rate_limit_rpm=pol.rate_limit_rpm,
-            failure_threshold=pol.circuit_breaker_failure_threshold,
-            recovery_seconds=pol.circuit_breaker_recovery_seconds,
-            clock=self._clock,
-        )
-        wrapped = ResilientHttpClient(raw_client, guard)
-        self._http_pools[rec.name] = (rec.call_policy_json, raw_client, wrapped)
-        return wrapped
 
     def build_http_client(self, name: str) -> PinnedSsrfHttpClient:
         rec = self.get_connector(name)
@@ -406,7 +371,7 @@ class ConnectorService:
             adapter=adapter,
             ids=self._ids,
             now_ns=self._clock.now_ns(),
-            live_readiness_gate=self._live_readiness_gate,
+            authoritative_readiness_gate=self._authoritative_readiness_gate,
         )
         self._refresh_caches(req.name)
         return rec
@@ -421,7 +386,7 @@ class ConnectorService:
             adapter_lookup=self._adapter_for,
             now_ns=self._clock.now_ns(),
             audit_actor=(self._audit, actor_id),
-            live_readiness_gate=self._live_readiness_gate,
+            authoritative_readiness_gate=self._authoritative_readiness_gate,
         )
         self._refresh_caches(name)
         return updated
@@ -531,6 +496,12 @@ class ConnectorService:
 
     def list_action_names(self, rec: ConnectorRecord) -> tuple[str, ...]:
         return tuple(f"connector.{rec.name}.{s.name}" for s in self._hydrate_static_actions(rec))
+
+    def list_action_effect_classes(self, rec: ConnectorRecord) -> dict[str, str]:
+        specs = self._hydrate_static_actions(rec)
+        return dict(
+            resolve_connector_action_effect_classes(rec, specs=specs, adapters=self._adapters)
+        )
 
     def list_connector_descriptors(self) -> Sequence[ActionDescriptor]:
         return build_all_connector_descriptors(

@@ -360,7 +360,10 @@ def test_pre_receive_blocks_multi_commit_oracle_tamper_and_hard_control_deletion
                 {
                     "statements": [{"effect": "allow", "action_pattern": "work.*"}],
                     "hard_controls": {
-                        "allow_live_connectors": False,
+                        "external_effect_policy": {
+                            "external_commit": "require_approval",
+                            "financial_commit": "deny",
+                        },
                         "denied_actions": ["agent.hire"],
                     },
                 }
@@ -473,7 +476,11 @@ async def test_delegation_subset_conditional_approval_concurrency_expiry_and_sta
         h.agents.hire(HireAgentInput("mgr", "Mgr", "default", "board:owner", name="Mgr"))
         h.connectors.register_connector(
             RegisterConnectorInput(
-                name="demo", adapter_type="demo", environment="sandbox", config={}
+                name="demo",
+                adapter_type="demo",
+                ledger_authority="none",
+                config={},
+                call_policy={"action_policies": {"send": {"effect_class": "internal_write"}}},
             )
         )
         await h.connectors.sync_actions_with_pins("demo", approve=True, actor_id="board:owner")
@@ -602,12 +609,16 @@ async def test_connector_probe_view_outbox_isolation_explicit_branch_and_infligh
         h.agents.hire(HireAgentInput("worker", "Deliver", "default", "board:owner", name="Worker"))
         demo = h.connectors.register_connector(
             RegisterConnectorInput(
-                name="demo", adapter_type="demo", environment="sandbox", config={}
+                name="demo",
+                adapter_type="demo",
+                ledger_authority="none",
+                config={},
+                call_policy={"action_policies": {"send": {"effect_class": "internal_write"}}},
             )
         )
         h.connectors.register_connector(
             RegisterConnectorInput(
-                name="stripe", adapter_type="demo", environment="sandbox", config={}
+                name="stripe", adapter_type="demo", ledger_authority="none", config={}
             )
         )
         with h.state.begin_write() as uow:
@@ -917,7 +928,11 @@ async def test_dry_run_preserves_approval_and_receipt_pagination_beyond_100(
         h.agents.hire(HireAgentInput("emp", "Work", "default", "board:owner", name="Emp"))
         h.connectors.register_connector(
             RegisterConnectorInput(
-                name="demo", adapter_type="demo", environment="sandbox", config={}
+                name="demo",
+                adapter_type="demo",
+                ledger_authority="none",
+                config={},
+                call_policy={"action_policies": {"send": {"effect_class": "internal_write"}}},
             )
         )
         await h.connectors.sync_actions_with_pins("demo", approve=True, actor_id="board:owner")
@@ -1463,7 +1478,11 @@ async def test_security_connector_probe_iam_pause_and_dumb_http_object_block(
         h.agents.hire(HireAgentInput("emp", "Work", "default", "board:owner", name="Emp"))
         h.connectors.register_connector(
             RegisterConnectorInput(
-                name="demo", adapter_type="demo", environment="sandbox", config={}
+                name="demo",
+                adapter_type="demo",
+                ledger_authority="none",
+                config={},
+                call_policy={"action_policies": {"send": {"effect_class": "internal_write"}}},
             )
         )
         await h.connectors.sync_actions_with_pins("demo", approve=True, actor_id="board:owner")
@@ -1846,12 +1865,16 @@ async def test_outbox_confirmed_work_binding_and_idempotency_key(
         h.agents.hire(HireAgentInput("emp", "Dev", "default", "board:owner", name="Emp"))
         demo = h.connectors.register_connector(
             RegisterConnectorInput(
-                name="demo", adapter_type="demo", environment="sandbox", config={}
+                name="demo",
+                adapter_type="demo",
+                ledger_authority="none",
+                config={},
+                call_policy={"action_policies": {"send": {"effect_class": "internal_write"}}},
             )
         )
         other = h.connectors.register_connector(
             RegisterConnectorInput(
-                name="noise", adapter_type="demo", environment="sandbox", config={}
+                name="noise", adapter_type="demo", ledger_authority="none", config={}
             )
         )
         w_other, _ = await h.work_board.create_item(

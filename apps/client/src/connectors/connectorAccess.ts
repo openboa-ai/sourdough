@@ -8,12 +8,36 @@ import type {
   PolicyItem,
 } from "../api/types";
 
+export type ExternalEffectDisposition = "allow" | "require_approval" | "deny";
+export type ConnectorEffectClass =
+  | "read"
+  | "internal_write"
+  | "external_commit"
+  | "financial_commit";
+
+export interface ExternalEffectPolicy {
+  read: ExternalEffectDisposition;
+  internal_write: ExternalEffectDisposition;
+  external_commit: ExternalEffectDisposition;
+  financial_commit: ExternalEffectDisposition;
+}
+
+export const DEFAULT_EXTERNAL_EFFECT_POLICY: ExternalEffectPolicy = {
+  read: "allow",
+  internal_write: "allow",
+  external_commit: "require_approval",
+  financial_commit: "deny",
+};
+
+const GRANT_LIKE_EFFECTS = new Set(["allow", "require_approval"]);
+
 export interface EffectiveEmployeeAccess {
   agent: AgentItem;
   subjectId: string;
   status:
     | "allowed"
-    | "blocked_live_guardrail"
+    | "requires_approval"
+    | "blocked_effect_policy"
     | "blocked_boundary"
     | "denied"
     | "none";
@@ -103,16 +127,105 @@ function isConnectorDedicatedGrantBinding(binding: PolicyBindingItem, connectorN
   );
 }
 
-export function isLiveConnectorsAllowed(configSnapshot: ConfigSnapshot | null): boolean {
-  const cfg = configSnapshot?.config;
-  if (!cfg || typeof cfg !== "object") return false;
-  const company = (cfg as Record<string, unknown>).company;
-  if (company && typeof company === "object") {
-    const flag = (company as Record<string, unknown>).allow_live_connectors;
-    if (typeof flag === "boolean") return flag;
+function normalizeDisposition(
+  raw: unknown,
+  fallback: ExternalEffectDisposition,
+): ExternalEffectDisposition {
+  if (raw === "allow" || raw === "require_approval" || raw === "deny") {
+    return raw;
   }
-  const direct = (cfg as Record<string, unknown>).allow_live_connectors;
-  return direct === true;
+  return fallback;
+}
+
+export function getExternalEffectPolicy(
+  configSnapshot: ConfigSnapshot | null,
+): ExternalEffectPolicy {
+  const cfg = configSnapshot?.config;
+  if (!cfg || typeof cfg !== "object") return { ...DEFAULT_EXTERNAL_EFFECT_POLICY };
+  const company = (cfg as Record<string, unknown>).company;
+  const rawPolicy =
+    company && typeof company === "object"
+      ? (company as Record<string, unknown>).external_effect_policy
+      : (cfg as Record<string, unknown>).external_effect_policy;
+  if (!rawPolicy || typeof rawPolicy !== "object") {
+    return { ...DEFAULT_EXTERNAL_EFFECT_POLICY };
+  }
+  const map = rawPolicy as Record<string, unknown>;
+  return {
+    read: normalizeDisposition(map.read, DEFAULT_EXTERNAL_EFFECT_POLICY.read),
+    internal_write: normalizeDisposition(
+      map.internal_write,
+      DEFAULT_EXTERNAL_EFFECT_POLICY.internal_write,
+    ),
+    external_commit: normalizeDisposition(
+      map.external_commit,
+      DEFAULT_EXTERNAL_EFFECT_POLICY.external_commit,
+    ),
+    financial_commit: normalizeDisposition(
+      map.financial_commit,
+      DEFAULT_EXTERNAL_EFFECT_POLICY.financial_commit,
+    ),
+  };
+}
+
+function resolveActionEffectClass(
+  connector: ConnectorItem,
+  fullAction: string,
+): ConnectorEffectClass {
+  const shortName = fullAction.startsWith(`connector.${connector.name}.`)
+    ? fullAction.slice(`connector.${connector.name}.`.length)
+    : fullAction;
+  const resolvedMap = connector.action_effect_classes;
+  if (resolvedMap && typeof resolvedMap === "object") {
+    const serverEff = resolvedMap[fullAction] ?? resolvedMap[shortName];
+    if (
+      serverEff === "read" ||
+      serverEff === "internal_write" ||
+      serverEff === "external_commit" ||
+      serverEff === "financial_commit"
+    ) {
+      return serverEff;
+    }
+  }
+  const actionPolicies = (connector.call_policy as Record<string, unknown> | undefined)
+    ?.action_policies;
+  if (actionPolicies && typeof actionPolicies === "object") {
+    const override = (actionPolicies as Record<string, unknown>)[shortName];
+    if (override && typeof override === "object") {
+      const ov = override as Record<string, unknown>;
+      const eff = ov.effect_class;
+      if (
+        eff === "read" ||
+        eff === "internal_write" ||
+        eff === "external_commit" ||
+        eff === "financial_commit"
+      ) {
+        return eff;
+      }
+      if (ov.outbox_required === true) return "external_commit";
+      if (ov.read_only === true) return "read";
+    }
+  }
+  return "external_commit";
+}
+
+function evaluateEffectDispositionsForGrantedActions(
+  connector: ConnectorItem,
+  candidateActions: readonly string[],
+  grantedPatterns: readonly string[],
+  effectPolicy: ExternalEffectPolicy,
+): { allDenied: boolean; anyRequiresApproval: boolean } {
+  const matchedActions = candidateActions.filter((act) =>
+    grantedPatterns.some((pat) => actionMatches(pat, act)),
+  );
+  const actionsToCheck = matchedActions.length > 0 ? matchedActions : candidateActions;
+  const dispositions = actionsToCheck.map(
+    (act) => effectPolicy[resolveActionEffectClass(connector, act)],
+  );
+  const allDenied = dispositions.length > 0 && dispositions.every((d) => d === "deny");
+  const anyAllowed = dispositions.some((d) => d === "allow");
+  const anyRequiresApproval = !anyAllowed && dispositions.some((d) => d === "require_approval");
+  return { allDenied, anyRequiresApproval };
 }
 
 export function computeEffectiveConnectorAccess(params: {
@@ -128,7 +241,7 @@ export function computeEffectiveConnectorAccess(params: {
     connector.actions && connector.actions.length > 0
       ? connector.actions
       : [`connector.${connector.name}.call`];
-  const liveAllowed = isLiveConnectorsAllowed(configSnapshot);
+  const effectPolicy = getExternalEffectPolicy(configSnapshot);
   const policyById = new Map(policies.map((p) => [p.policy_id, p]));
 
   return agents
@@ -140,16 +253,22 @@ export function computeEffectiveConnectorAccess(params: {
       const grantBindings = subjBindings.filter((b) => b.binding_kind === "grant");
       const matchedPatterns = new Set<string>();
       const connectorGrantBindings: PolicyBindingItem[] = [];
+      let hasRequireApprovalStatement = false;
       for (const b of grantBindings) {
         const matchedStmts = b.statements.filter(
           (s) =>
-            s.effect === "allow" &&
+            GRANT_LIKE_EFFECTS.has(s.effect) &&
             resourceMatches(b.resource_scope, resource) &&
             resourceMatches(s.resource_pattern, resource) &&
             actionAppliesToConnector(s.action_pattern, connector.name, candidateActions),
         );
         if (matchedStmts.length > 0) {
-          for (const st of matchedStmts) matchedPatterns.add(st.action_pattern);
+          for (const st of matchedStmts) {
+            matchedPatterns.add(st.action_pattern);
+            if (st.effect === "require_approval") {
+              hasRequireApprovalStatement = true;
+            }
+          }
           if (isConnectorDedicatedGrantBinding(b, connector.name)) {
             connectorGrantBindings.push(b);
           }
@@ -165,9 +284,10 @@ export function computeEffectiveConnectorAccess(params: {
             s.effect === "deny" &&
             resourceMatches(b.resource_scope, resource) &&
             resourceMatches(s.resource_pattern, resource) &&
-            targetsToCheck.some((target) =>
-              actionPatternCoveredBy(target, s.action_pattern) ||
-              actionMatches(s.action_pattern, target),
+            targetsToCheck.some(
+              (target) =>
+                actionPatternCoveredBy(target, s.action_pattern) ||
+                actionMatches(s.action_pattern, target),
             ),
         ),
       );
@@ -179,13 +299,28 @@ export function computeEffectiveConnectorAccess(params: {
         const coversAll = targetsToCheck.every((target) =>
           b.statements.some(
             (s) =>
-              s.effect === "allow" &&
+              GRANT_LIKE_EFFECTS.has(s.effect) &&
               resourceMatches(b.resource_scope, resource) &&
               resourceMatches(s.resource_pattern, resource) &&
               (actionPatternCoveredBy(target, s.action_pattern) ||
                 actionMatches(s.action_pattern, target)),
           ),
         );
+        if (
+          b.statements.some(
+            (s) =>
+              s.effect === "require_approval" &&
+              resourceMatches(b.resource_scope, resource) &&
+              resourceMatches(s.resource_pattern, resource) &&
+              targetsToCheck.some(
+                (target) =>
+                  actionPatternCoveredBy(target, s.action_pattern) ||
+                  actionMatches(s.action_pattern, target),
+              ),
+          )
+        ) {
+          hasRequireApprovalStatement = true;
+        }
         if (!coversAll) {
           restrictingBoundaryBindings.push(b);
           const pol = policyById.get(b.policy_id);
@@ -193,13 +328,28 @@ export function computeEffectiveConnectorAccess(params: {
         }
       }
 
+      const effectEval =
+        matchedPatterns.size > 0
+          ? evaluateEffectDispositionsForGrantedActions(
+              connector,
+              candidateActions,
+              grantedList,
+              effectPolicy,
+            )
+          : { allDenied: false, anyRequiresApproval: false };
+
       let status: EffectiveEmployeeAccess["status"] = "none";
       if (hasExplicitDeny) {
         status = "denied";
-      } else if (matchedPatterns.size > 0 && connector.environment === "live" && !liveAllowed) {
-        status = "blocked_live_guardrail";
+      } else if (matchedPatterns.size > 0 && effectEval.allDenied) {
+        status = "blocked_effect_policy";
       } else if (matchedPatterns.size > 0 && restrictingBoundaryBindings.length > 0) {
         status = "blocked_boundary";
+      } else if (
+        matchedPatterns.size > 0 &&
+        (hasRequireApprovalStatement || effectEval.anyRequiresApproval)
+      ) {
+        status = "requires_approval";
       } else if (matchedPatterns.size > 0) {
         status = "allowed";
       }
@@ -229,7 +379,7 @@ export function arePatternsBlockedByBoundaries(
       !actionPatterns.every((target) =>
         b.statements.some(
           (s) =>
-            s.effect === "allow" &&
+            GRANT_LIKE_EFFECTS.has(s.effect) &&
             resourceMatches(b.resource_scope, resource) &&
             resourceMatches(s.resource_pattern, resource) &&
             (actionPatternCoveredBy(target, s.action_pattern) ||

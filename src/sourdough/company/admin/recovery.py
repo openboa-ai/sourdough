@@ -38,6 +38,7 @@ from sourdough.foundation.contracts.admin import (
     RepoRollbackDto,
     WorkApprovalDto,
 )
+from sourdough.foundation.contracts.connector_manifest import parse_target_binding
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.repos import RepoStore, RepoWriteRequest
 from sourdough.foundation.contracts.state import StateStore
@@ -588,10 +589,12 @@ class BoardRecoveryOps:
         rec = self._deps.connectors.patch_connector(name, payload, actor_id=actor_id)
         cfg = self._deps.config_mgr.current_config()
         targets = resolve_active_executive_targets(self._deps.state, cfg)
+        binding_dict = parse_target_binding(rec.target_binding_json).model_dump(mode="json")
         ev_payload = {
             "name": rec.name,
             "adapter_type": rec.adapter_type,
-            "environment": rec.environment,
+            "ledger_authority": rec.ledger_authority,
+            "target_binding": binding_dict,
             "status": rec.status,
             "patched_fields": sorted(
                 str(k) for k in payload if k not in {"override_readiness_gate", "override_reason"}
@@ -616,7 +619,8 @@ class BoardRecoveryOps:
             connector_id=rec.connector_id,
             name=rec.name,
             adapter_type=rec.adapter_type,
-            environment=rec.environment,
+            ledger_authority=rec.ledger_authority,
+            target_binding=binding_dict,
             auth_kind=rec.auth_kind,
             inbound_mode=rec.inbound_mode,
             status=rec.status,

@@ -125,7 +125,7 @@ def build_company_actions(
             "instance_id": cfg.instance_id,
             "company_name": cfg.company.name,
             "executive_agent_id": resolve_executive_id(cfg),
-            "allow_live_connectors": cfg.company.allow_live_connectors,
+            "external_effect_policy": cfg.company.external_effect_policy.model_dump(),
             "execution_profiles": profiles,
             "active_agents": len(active_agents),
             "triage_work_items": len(triage_work),

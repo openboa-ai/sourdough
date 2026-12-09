@@ -23,8 +23,8 @@ HARD_CONTROL_KEYS: frozenset[str] = frozenset(
     {
         "denied_actions",
         "company.denied_actions",
-        "allow_live_connectors",
-        "company.allow_live_connectors",
+        "external_effect_policy",
+        "company.external_effect_policy",
         "boundary",
         "protected_paths",
         "budgets.company_daily_usd_minor",
@@ -56,13 +56,32 @@ OPERATING_DEFAULT_KEYS: frozenset[str] = frozenset(
 
 _VALID_EFFECTS = frozenset({"allow", "deny", "require_approval"})
 _VALID_EFFORTS = frozenset({"low", "medium", "high"})
+_EFFECT_POLICY_DISPOSITION_RANK: Mapping[str, int] = {
+    "deny": 0,
+    "require_approval": 1,
+    "allow": 2,
+}
+_DEFAULT_EFFECT_POLICY: Mapping[str, str] = {
+    "read": "allow",
+    "internal_write": "allow",
+    "external_commit": "require_approval",
+    "financial_commit": "deny",
+}
+_EFFECT_POLICY_KEYS = frozenset({"external_effect_policy", "company.external_effect_policy"})
+_EFFECT_POLICY_PREFIXES = ("external_effect_policy.", "company.external_effect_policy.")
 
 
 def classify_control(key: str) -> ControlDirection:
     """Classify a governance/config key into Top-Down Hard Control vs. Bottom-Up Default."""
     clean = key.strip()
     if clean in HARD_CONTROL_KEYS or clean.startswith(
-        ("budgets.company_", "sandbox.", "pace_caps.")
+        (
+            "budgets.company_",
+            "sandbox.",
+            "pace_caps.",
+            "external_effect_policy.",
+            "company.external_effect_policy.",
+        )
     ):
         return "hard_control"
     if clean in OPERATING_DEFAULT_KEYS:
@@ -122,17 +141,67 @@ def _check_numeric_ceiling(key: str, base_val: Any, prop_val: Any, violations: l
         violations.append(f"Hard control '{key}' cannot weaken ceiling ({base_val} -> {prop_val}).")
 
 
+def _check_effect_disposition(
+    label: str, base_disp: Any, prop_disp: Any, violations: list[str]
+) -> None:
+    base_rank = _EFFECT_POLICY_DISPOSITION_RANK.get(str(base_disp))
+    prop_rank = _EFFECT_POLICY_DISPOSITION_RANK.get(str(prop_disp))
+    if base_rank is None:
+        return
+    if prop_rank is None or prop_rank > base_rank:
+        violations.append(
+            f"Hard control '{label}' cannot weaken disposition ({base_disp} -> {prop_disp})."
+        )
+
+
+def _check_effect_policy_mapping(
+    key: str, base_val: Any, prop_val: Any, violations: list[str]
+) -> None:
+    if not isinstance(base_val, Mapping):
+        return
+    if not isinstance(prop_val, Mapping):
+        violations.append(f"Hard control '{key}' cannot be cleared or replaced with non-object.")
+        return
+    for eff_cls, base_disp in base_val.items():
+        if eff_cls not in prop_val:
+            if _EFFECT_POLICY_DISPOSITION_RANK.get(str(base_disp), 2) < 2:
+                violations.append(f"Hard control '{key}.{eff_cls}' cannot be dropped.")
+            continue
+        _check_effect_disposition(f"{key}.{eff_cls}", base_disp, prop_val[eff_cls], violations)
+    for eff_cls, prop_disp in prop_val.items():
+        if eff_cls not in base_val:
+            default_disp = _DEFAULT_EFFECT_POLICY.get(str(eff_cls))
+            if default_disp is not None:
+                _check_effect_disposition(f"{key}.{eff_cls}", default_disp, prop_disp, violations)
+
+
+def _check_new_effect_policy(key: str, prop_val: Any, violations: list[str]) -> None:
+    if key in _EFFECT_POLICY_KEYS and isinstance(prop_val, Mapping):
+        for eff_cls, prop_disp in prop_val.items():
+            default_disp = _DEFAULT_EFFECT_POLICY.get(str(eff_cls))
+            if default_disp is not None:
+                _check_effect_disposition(f"{key}.{eff_cls}", default_disp, prop_disp, violations)
+        return
+    if key.startswith(_EFFECT_POLICY_PREFIXES):
+        eff_cls = key.rsplit(".", 1)[-1]
+        default_disp = _DEFAULT_EFFECT_POLICY.get(eff_cls)
+        if default_disp is not None:
+            _check_effect_disposition(key, default_disp, prop_val, violations)
+
+
 def _check_single_hard_control(
     key: str, base_val: Any, prop_val: Any, violations: list[str]
 ) -> None:
     if key in {"denied_actions", "company.denied_actions", "protected_paths"}:
         _check_set_hard_control(key, base_val, prop_val, violations)
         return
-    if key in {
-        "allow_live_connectors",
-        "company.allow_live_connectors",
-        "sandbox.policy.allow_network",
-    }:
+    if key in _EFFECT_POLICY_KEYS:
+        _check_effect_policy_mapping(key, base_val, prop_val, violations)
+        return
+    if key.startswith(_EFFECT_POLICY_PREFIXES):
+        _check_effect_disposition(key, base_val, prop_val, violations)
+        return
+    if key == "sandbox.policy.allow_network":
         if base_val is False and prop_val is not False:
             violations.append(f"Hard control '{key}' cannot be weakened from false.")
         return
@@ -148,16 +217,24 @@ def _check_single_hard_control(
     _check_numeric_ceiling(key, base_val, prop_val, violations)
 
 
+def _is_restrictive_effect_policy(key: str, base_val: Any) -> bool:
+    if key in _EFFECT_POLICY_KEYS and isinstance(base_val, Mapping):
+        return any(_EFFECT_POLICY_DISPOSITION_RANK.get(str(v), 2) < 2 for v in base_val.values())
+    if key.startswith(_EFFECT_POLICY_PREFIXES):
+        return _EFFECT_POLICY_DISPOSITION_RANK.get(str(base_val), 2) < 2
+    return False
+
+
 def _check_dropped_hard_control(key: str, base_val: Any, violations: list[str]) -> None:
     if key in {"denied_actions", "company.denied_actions", "protected_paths"}:
         if isinstance(base_val, list) and base_val:
             violations.append(f"Hard control '{key}' cannot be dropped.")
         return
-    if key in {
-        "allow_live_connectors",
-        "company.allow_live_connectors",
-        "sandbox.policy.allow_network",
-    }:
+    if key in _EFFECT_POLICY_KEYS or key.startswith(_EFFECT_POLICY_PREFIXES):
+        if _is_restrictive_effect_policy(key, base_val):
+            violations.append(f"Hard control '{key}' cannot be dropped.")
+        return
+    if key == "sandbox.policy.allow_network":
         if base_val is False:
             violations.append(f"Hard control '{key}' cannot be dropped.")
         return
@@ -186,11 +263,8 @@ def validate_hard_control_non_weakening(
         if classify_control(key) != "hard_control":
             continue
         if key not in base_controls:
-            if (
-                key in {"allow_live_connectors", "company.allow_live_connectors"}
-                and prop_val is True
-            ):
-                violations.append(f"Hard control '{key}' cannot enable live connectors via push.")
+            if key in _EFFECT_POLICY_KEYS or key.startswith(_EFFECT_POLICY_PREFIXES):
+                _check_new_effect_policy(key, prop_val, violations)
             if key == "require_verification_for_merge" and prop_val is False:
                 violations.append(f"Hard control '{key}' cannot disable verification via push.")
             if (

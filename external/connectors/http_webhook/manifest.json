@@ -6,7 +6,12 @@
   "display_name": "HTTP & Webhook Service",
   "category": "protocol",
   "description": "Connect any JSON HTTP endpoint with signed webhooks and declarative read-through views.",
-  "default_environment": "sandbox",
+  "default_ledger_authority": "none",
+  "default_target_binding": {
+    "account_label": "",
+    "resource_scopes": [],
+    "allowed_auth_hosts": []
+  },
   "default_auth_kind": "none",
   "default_inbound_mode": "webhook",
   "default_config": { "webhook_preset": "standard_webhooks" },

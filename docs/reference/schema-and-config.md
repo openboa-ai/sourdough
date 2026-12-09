@@ -6,7 +6,7 @@ This page is the single authoritative reference for Sourdough's **22 Core Databa
 
 ## 1. Core Database Tables (22 Tables in `CORE_METADATA`)
 
-Defined via SQLAlchemy 2.0 Core in `src/sourdough/foundation/storage/` and migrated via Alembic (`0001`..`0011`):
+Defined via SQLAlchemy 2.0 Core in `src/sourdough/foundation/storage/` and migrated via Alembic (`0001`..`0012`):
 
 | Bounded Context | Schema Module | Tables (22 Total) |
 |---|---|---|
@@ -14,7 +14,7 @@ Defined via SQLAlchemy 2.0 Core in `src/sourdough/foundation/storage/` and migra
 | **Dynamic IAM & Approvals** | `schema.py` | `policies`, `policy_statements` *(`effect IN ('allow', 'deny', 'require_approval')`)*, `policy_bindings`, `approval_requests` |
 | **Scheduling & Execution** | `schema.py` | `event_subscriptions`, `timers`, `inbox`, `shifts` |
 | **Work & Collaboration** | `schema.py`, `schema_work.py` | `work_items` *(includes `validation_spec_json`, `validation_status`, `budget_usd_minor`, `budget_tokens`, `budget_max_shifts`)*, `work_entries`, `work_relations` |
-| **External Connectors** | `schema.py` | `connectors`, `connector_outbox` |
+| **External Connectors** | `schema.py` | `connectors` *(includes `ledger_authority IN ('none', 'simulated', 'authoritative')` and `target_binding_json`)*, `connector_outbox` |
 | **Artifacts & Spills** | `schema.py` | `artifacts` *(content-addressed `0o600` blobs under `<data_dir>/artifacts/<sha256[:2]>/<sha256>`)* |
 | **Audit, Signals & Board State** | `schema.py` | `audit_log`, `board_state`, `operational_signals` *(partial unique index `uq_operational_signals_active_dedupe` on active `dedupe_key WHERE status != 'resolved'`)* |
 | **Ledger & AI Usage** | `schema_ledger.py` | `ledger_accounts`, `ledger_transactions`, `ledger_entries`, `usage_records` *(includes `router_reason`)* |
@@ -32,7 +32,7 @@ Validated strictly with Pydantic v2 (`extra="forbid"`) in `src/sourdough/foundat
 | Top-Level Section | Reload Mode | Owns |
 |---|---|---|
 | `instance_id` | `restart_required` | Unique instance scope for sandboxes, secrets, and logs |
-| `company` | `live` | `name`, `admin_ids`, `executive_agent_id`, `max_parallel_agents`, `denied_actions`, `allow_live_connectors`, `max_loop_depth`, `max_review_rounds` |
+| `company` | `live` | `name`, `admin_ids`, `executive_agent_id`, `max_parallel_agents`, `denied_actions`, `external_effect_policy` (`read`, `internal_write`, `external_commit`, `financial_commit`), `max_loop_depth`, `max_review_rounds` |
 | `budgets` | `live` | `enabled`, company and default per-agent daily USD/token limits, and deprecated migration-only `agent_overrides` (runtime overrides persist in `agents.budget_override_json`) |
 | `execution_profiles` | `live` | Named compute/model presets (`adapter`, `provider`, `model`, `reasoning_effort`, `auth_mode`, `secret_ref`, `billing_mode`, context rollover thresholds) |
 | `events` | `restart_required` | Port 5 `EventTransport` backend (`sql`, `nats`) and consumer settings |

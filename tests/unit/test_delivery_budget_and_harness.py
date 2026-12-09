@@ -589,8 +589,9 @@ def _build_gateway_harness(
         RegisterConnectorInput(
             name="ext_svc",
             adapter_type="stub_big",
-            environment="sandbox",
+            ledger_authority="none",
             config={},
+            call_policy={"action_policies": {"big_write": {"effect_class": "internal_write"}}},
         )
     )
     pol = policies.upsert_policy(
@@ -1079,7 +1080,7 @@ async def test_paginated_connector_list_summary_and_detail_cursors(
                 RegisterConnectorInput(
                     name=f"svc_{idx:02d}",
                     adapter_type="stub_big",
-                    environment="sandbox",
+                    ledger_authority="none",
                     config={},
                 )
             )
@@ -1586,7 +1587,7 @@ def _build_live_view_proxy_app(tmp_path: pathlib.Path) -> tuple[SqlStateStore, A
     )
     connectors.register_connector(
         RegisterConnectorInput(
-            name="ext_svc", adapter_type="stub_big", environment="sandbox", config={}
+            name="ext_svc", adapter_type="stub_big", ledger_authority="none", config={}
         )
     )
     pol = policies.upsert_policy(
@@ -2089,7 +2090,7 @@ async def test_multi_connector_view_render_provenance_source_has_no_double_prefi
         for cname in ("alpha", "beta"):
             connectors.register_connector(
                 RegisterConnectorInput(
-                    name=cname, adapter_type="stub_big", environment="sandbox", config={}
+                    name=cname, adapter_type="stub_big", ledger_authority="none", config={}
                 )
             )
         policies = PolicyService(state=state, config_provider=cfg_mgr.current_config)

@@ -24,7 +24,8 @@ def _register_code_forge(inst: BlackBoxInstance, base_url: str) -> tuple[int, di
         {
             "name": "code_forge",
             "adapter_type": "http_webhook",
-            "environment": "sandbox",
+            "ledger_authority": "none",
+            "target_binding": {"account_label": "code-forge-eval", "resource_scopes": []},
             "auth_kind": "bearer",
             "secret_ref": "envref:code_forge_token",
             "inbound_mode": "webhook",
@@ -33,6 +34,10 @@ def _register_code_forge(inst: BlackBoxInstance, base_url: str) -> tuple[int, di
                 "allowed_hosts": ["127.0.0.1"],
                 "allow_http": True,
                 "allow_private_ips": True,
+                "action_policies": {
+                    "open_pr": {"effect_class": "internal_write"},
+                    "close_issue": {"effect_class": "internal_write"},
+                },
             },
             "config": {
                 "base_url": base_url,
@@ -135,7 +140,7 @@ def _ceo_discover_and_staff(s: AgentProxySession) -> dict[str, Any]:
                 {
                     "effect": "allow",
                     "action_pattern": "connector.code_forge.*",
-                    "condition": {"env": {"in": ["sandbox", "test"]}},
+                    "condition": {"ledger_authority": {"in": ["none", "simulated"]}},
                 }
             ],
         },

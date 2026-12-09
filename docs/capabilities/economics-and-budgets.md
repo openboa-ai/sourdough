@@ -14,10 +14,10 @@ Core owns three immutable accounting tables (`foundation/storage/schema_ledger.p
 | **`ledger_transactions`** | Atomic posting header (`status IN ('posted', 'pending', 'voided')`, `idempotency_key`, `source_ref`, optional `reversal_of_tx_id`). | Re-submitting an existing `idempotency_key` returns the original transaction idempotently. |
 | **`ledger_entries`** | Append-only debit/credit legs (`amount_minor` 64-bit integer). | `SUM(debit) == SUM(credit)` per currency enforced atomically inside every write `UnitOfWork`; zero floating-point money; zero `UPDATE`/`DELETE`. |
 
-### Strict Sandbox vs. Live Finance Isolation (`company/ledger/guards.py`)
-- Only `environment == "live"` registered connectors may emit `financial.settled` events or back external ledger postings.
-- Non-live (`sandbox`/`test`) connector settlements are automatically rewritten to `sandbox_settlement` at ingress.
-- `ledger.post` fails closed (`403 non_live_connector_ledger_denied`) if a posting references a non-live, unregistered, or unknown connector/outbox reference.
+### Explicit `ledger_authority` Finance Isolation (`company/ledger/guards.py`)
+- Only registered connectors with `ledger_authority == "authoritative"` may emit `financial.settled` events or back external ledger postings.
+- Non-authoritative connector settlements are automatically rewritten at ingress: `ledger_authority == "simulated"` rewrites `financial.settled` to `simulated_settlement`, and `ledger_authority == "none"` rewrites `financial.settled` to `non_ledger_settlement`.
+- `ledger.post` fails closed (`403 non_authoritative_connector_ledger_denied`) if a posting references a non-authoritative (`none`/`simulated`), unregistered, or unknown connector/outbox reference.
 
 ### Domain-Neutral Settlement & Three-Bucket Reconciliation
 - External financial connectors emit a single neutral event schema (`connector.<name>.financial.settled`: `idempotency_key`, `external_ref`, `kind IN ('revenue', 'fee', 'transfer', 'refund')`, `currency`, `minor_exponent`, `amount_minor`, `settled_at_ns`, `summary`).

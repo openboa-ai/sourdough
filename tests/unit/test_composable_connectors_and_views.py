@@ -306,7 +306,7 @@ async def test_unified_github_v2_preset_mcp_fixes_webhooks_and_rest_views() -> N
             RegisterConnectorInput(
                 name="github",
                 adapter_type="composite",
-                environment="sandbox",
+                ledger_authority="none",
                 config=gh_cfg,
                 auth_kind="bearer",
                 inbound_mode="webhook",
@@ -432,7 +432,7 @@ async def test_outbox_pace_caps_and_pool_eviction_on_patch_delete() -> None:
             RegisterConnectorInput(
                 name="paced_api",
                 adapter_type="http_webhook",
-                environment="sandbox",
+                ledger_authority="none",
                 config={
                     "base_url": "https://api.example.com",
                     "outbound_actions": {
@@ -503,7 +503,7 @@ async def test_outbox_pace_caps_and_pool_eviction_on_patch_delete() -> None:
             RegisterConnectorInput(
                 name="ephemeral_api",
                 adapter_type="http_webhook",
-                environment="sandbox",
+                ledger_authority="none",
                 config={"base_url": "https://api.example.com"},
             )
         )
@@ -714,7 +714,7 @@ def _build_app_views_test_stack(
         RegisterConnectorInput(
             name="demo_svc",
             adapter_type="http_webhook",
-            environment="sandbox",
+            ledger_authority="none",
             config={
                 "base_url": "https://api.example.com",
                 "views": {"summary": {"title": "Summary", "layout": "metrics", "url": "/summary"}},

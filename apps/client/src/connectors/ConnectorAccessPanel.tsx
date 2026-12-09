@@ -143,14 +143,14 @@ export function ConnectorAccessPanel({ connector }: { connector: ConnectorItem }
         );
 
         const nextStatements: Array<{
-          effect: "allow" | "deny";
+          effect: "allow" | "deny" | "require_approval";
           action_pattern: string;
           resource_pattern: string;
           condition: Record<string, unknown>;
         }> = [];
         const seenKey = new Set<string>();
         const pushUnique = (st: {
-          effect: "allow" | "deny";
+          effect: "allow" | "deny" | "require_approval";
           action_pattern: string;
           resource_pattern: string;
           condition?: Record<string, unknown>;
@@ -257,12 +257,13 @@ export function ConnectorAccessPanel({ connector }: { connector: ConnectorItem }
     }
   };
 
-  const liveBlocked = effectiveRows.some((r) => r.status === "blocked_live_guardrail");
+  const effectBlocked = effectiveRows.some((r) => r.status === "blocked_effect_policy");
+  const approvalGated = effectiveRows.some((r) => r.status === "requires_approval");
 
   return (
     <Card
       title="Effective employee access"
-      description="Computed from grant ∩ boundary − deny on this connector."
+      description="Computed from external_effect_policy ∩ grant ∩ boundary − deny on this connector."
       headerAction={
         presets.length > 1 ? (
           <Select
@@ -276,11 +277,17 @@ export function ConnectorAccessPanel({ connector }: { connector: ConnectorItem }
       }
     >
       <Stack gap={10}>
-        {liveBlocked && (
-          <Notice tone="warning" title="Live connector guardrail active">
-            This connector runs in environment=&quot;live&quot; while company.allow_live_connectors
-            is disabled. Granted employees stay blocked until Board enables live connectors in
-            System settings.
+        {effectBlocked && (
+          <Notice tone="danger" title="Blocked by company external_effect_policy">
+            Granted actions on this connector are currently denied by company.external_effect_policy
+            (e.g. financial_commit=&quot;deny&quot;). Update external_effect_policy in System
+            settings or reclassify action effect_class in connector call_policy.
+          </Notice>
+        )}
+        {!effectBlocked && approvalGated && (
+          <Notice tone="warning" title="Approval gate active">
+            Some granted actions require Board or supervisor sign-off via approval_requests before
+            execution (external_commit or require_approval policy).
           </Notice>
         )}
 
@@ -294,21 +301,23 @@ export function ConnectorAccessPanel({ connector }: { connector: ConnectorItem }
               const badgeTone =
                 row.status === "allowed"
                   ? "success"
-                  : row.status === "denied" || row.status === "blocked_live_guardrail"
+                  : row.status === "denied" || row.status === "blocked_effect_policy"
                     ? "danger"
-                    : row.status === "blocked_boundary"
+                    : row.status === "blocked_boundary" || row.status === "requires_approval"
                       ? "warning"
                       : "neutral";
               const badgeLabel =
                 row.status === "allowed"
                   ? "Allowed"
-                  : row.status === "blocked_live_guardrail"
-                    ? "Blocked (live guardrail)"
-                    : row.status === "blocked_boundary"
-                      ? "Blocked (boundary)"
-                      : row.status === "denied"
-                        ? "Denied"
-                        : "No access";
+                  : row.status === "requires_approval"
+                    ? "Requires approval"
+                    : row.status === "blocked_effect_policy"
+                      ? "Blocked (effect policy)"
+                      : row.status === "blocked_boundary"
+                        ? "Blocked (boundary)"
+                        : row.status === "denied"
+                          ? "Denied"
+                          : "No access";
               return (
                 <div key={row.agent.agent_id} className="sd-access-row">
                   <Inline gap={8} align="center" wrap>

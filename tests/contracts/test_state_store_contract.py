@@ -328,7 +328,17 @@ def test_connectors_outbox_request_hash_and_ledger_conservation(state_store: Sql
     with state_store.begin_write() as uow:
         uow.connectors.upsert_connector(
             ConnectorRecord(
-                "c-1", "billing", "http_webhook", "test", "{}", "none", "none", "{}", "active", 1, 1
+                connector_id="c-1",
+                name="billing",
+                adapter_type="http_webhook",
+                ledger_authority="simulated",
+                config_json="{}",
+                auth_kind="none",
+                inbound_mode="none",
+                call_policy_json="{}",
+                status="active",
+                created_at_ns=1,
+                updated_at_ns=1,
             )
         )
         ob = uow.connectors.prepare_outbox(

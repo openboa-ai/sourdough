@@ -1603,6 +1603,22 @@
             "title": "Base Hash",
             "type": "string"
           },
+          "override_readiness_gate": {
+            "default": false,
+            "title": "Override Readiness Gate",
+            "type": "boolean"
+          },
+          "override_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Override Reason"
+          },
           "patch": {
             "additionalProperties": true,
             "title": "Patch",
@@ -1981,22 +1997,6 @@
             ],
             "title": "Config"
           },
-          "environment": {
-            "anyOf": [
-              {
-                "enum": [
-                  "sandbox",
-                  "test",
-                  "live"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Environment"
-          },
           "inbound_mode": {
             "anyOf": [
               {
@@ -2013,6 +2013,22 @@
               }
             ],
             "title": "Inbound Mode"
+          },
+          "ledger_authority": {
+            "anyOf": [
+              {
+                "enum": [
+                  "none",
+                  "simulated",
+                  "authoritative"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ledger Authority"
           },
           "override_readiness_gate": {
             "default": false,
@@ -2067,6 +2083,18 @@
             ],
             "title": "Status"
           },
+          "target_binding": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Binding"
+          },
           "webhook_secret_ref": {
             "anyOf": [
               {
@@ -2097,12 +2125,17 @@
             "title": "Connector Id",
             "type": "string"
           },
-          "environment": {
-            "title": "Environment",
-            "type": "string"
-          },
           "inbound_mode": {
             "title": "Inbound Mode",
+            "type": "string"
+          },
+          "ledger_authority": {
+            "enum": [
+              "none",
+              "simulated",
+              "authoritative"
+            ],
+            "title": "Ledger Authority",
             "type": "string"
           },
           "name": {
@@ -2112,13 +2145,16 @@
           "status": {
             "title": "Status",
             "type": "string"
+          },
+          "target_binding": {
+            "$ref": "#/components/schemas/ConnectorTargetBindingSchema"
           }
         },
         "required": [
           "connector_id",
           "name",
           "adapter_type",
-          "environment",
+          "ledger_authority",
           "auth_kind",
           "inbound_mode",
           "status"
@@ -2170,16 +2206,6 @@
             "title": "Default Config",
             "type": "object"
           },
-          "default_environment": {
-            "default": "sandbox",
-            "enum": [
-              "sandbox",
-              "test",
-              "live"
-            ],
-            "title": "Default Environment",
-            "type": "string"
-          },
           "default_inbound_mode": {
             "default": "none",
             "enum": [
@@ -2190,6 +2216,19 @@
             ],
             "title": "Default Inbound Mode",
             "type": "string"
+          },
+          "default_ledger_authority": {
+            "default": "none",
+            "enum": [
+              "none",
+              "simulated",
+              "authoritative"
+            ],
+            "title": "Default Ledger Authority",
+            "type": "string"
+          },
+          "default_target_binding": {
+            "$ref": "#/components/schemas/ConnectorTargetBindingSchema"
           },
           "default_views_hint": {
             "items": {
@@ -2317,8 +2356,13 @@
             "title": "Connector Id",
             "type": "string"
           },
-          "environment": {
-            "title": "Environment",
+          "ledger_authority": {
+            "enum": [
+              "none",
+              "simulated",
+              "authoritative"
+            ],
+            "title": "Ledger Authority",
             "type": "string"
           },
           "name": {
@@ -2339,13 +2383,16 @@
           "status": {
             "title": "Status",
             "type": "string"
+          },
+          "target_binding": {
+            "$ref": "#/components/schemas/ConnectorTargetBindingSchema"
           }
         },
         "required": [
           "connector_id",
           "name",
           "adapter_type",
-          "environment",
+          "ledger_authority",
           "status",
           "actions"
         ],
@@ -2355,6 +2402,19 @@
       "ConnectorSummaryResponse": {
         "description": "Registered company connector summary returned by GET /v1/admin/connectors.",
         "properties": {
+          "action_effect_classes": {
+            "additionalProperties": {
+              "enum": [
+                "read",
+                "internal_write",
+                "external_commit",
+                "financial_commit"
+              ],
+              "type": "string"
+            },
+            "title": "Action Effect Classes",
+            "type": "object"
+          },
           "actions": {
             "items": {
               "type": "string"
@@ -2384,12 +2444,17 @@
             "title": "Connector Id",
             "type": "string"
           },
-          "environment": {
-            "title": "Environment",
-            "type": "string"
-          },
           "inbound_mode": {
             "title": "Inbound Mode",
+            "type": "string"
+          },
+          "ledger_authority": {
+            "enum": [
+              "none",
+              "simulated",
+              "authoritative"
+            ],
+            "title": "Ledger Authority",
             "type": "string"
           },
           "name": {
@@ -2438,6 +2503,9 @@
             ],
             "title": "Stream Status"
           },
+          "target_binding": {
+            "$ref": "#/components/schemas/ConnectorTargetBindingSchema"
+          },
           "views": {
             "items": {
               "$ref": "#/components/schemas/ConnectorViewSpecResponse"
@@ -2466,7 +2534,7 @@
           "connector_id",
           "name",
           "adapter_type",
-          "environment",
+          "ledger_authority",
           "auth_kind",
           "inbound_mode",
           "status",
@@ -2551,6 +2619,55 @@
           "actions"
         ],
         "title": "ConnectorSyncResponse",
+        "type": "object"
+      },
+      "ConnectorTargetBindingSchema": {
+        "additionalProperties": false,
+        "description": "Explicit external account, workspace, and scope binding for a connector.",
+        "properties": {
+          "account_label": {
+            "default": "",
+            "title": "Account Label",
+            "type": "string"
+          },
+          "allowed_auth_hosts": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Allowed Auth Hosts",
+            "type": "array"
+          },
+          "aud_tenant": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Aud Tenant"
+          },
+          "installation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Installation Id"
+          },
+          "resource_scopes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Resource Scopes",
+            "type": "array"
+          }
+        },
+        "title": "ConnectorTargetBindingSchema",
         "type": "object"
       },
       "ConnectorTestResponse": {
@@ -3650,16 +3767,6 @@
             ],
             "title": "Config"
           },
-          "environment": {
-            "default": "sandbox",
-            "enum": [
-              "sandbox",
-              "test",
-              "live"
-            ],
-            "title": "Environment",
-            "type": "string"
-          },
           "inbound_mode": {
             "default": "none",
             "enum": [
@@ -3669,6 +3776,16 @@
               "stream"
             ],
             "title": "Inbound Mode",
+            "type": "string"
+          },
+          "ledger_authority": {
+            "default": "none",
+            "enum": [
+              "none",
+              "simulated",
+              "authoritative"
+            ],
+            "title": "Ledger Authority",
             "type": "string"
           },
           "name": {
@@ -3712,6 +3829,16 @@
               }
             ],
             "title": "Secret Ref"
+          },
+          "target_binding": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConnectorTargetBindingSchema"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "webhook_secret_ref": {
             "anyOf": [

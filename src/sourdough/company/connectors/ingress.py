@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from sourdough.company.connectors.auth import SecretStoreAuthContext
 from sourdough.company.connectors.catalog import (
     action_accepts_idempotency_key,
+    resolve_effective_effect_class,
     resolve_effective_read_only,
 )
 from sourdough.company.connectors.composite import CompositeConnectorAdapter
@@ -42,6 +43,7 @@ from sourdough.foundation.contracts.connector import (
     SessionAwareConnectorAdapter,
     WebhookParseResult,
 )
+from sourdough.foundation.contracts.connector_manifest import parse_target_binding
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.proxy import (
     ActionCallRequest,
@@ -191,7 +193,10 @@ async def dispatch_connector_action(
             "dry_run": True,
             "connector": target.rec.name,
             "action": act_name,
-            "environment": target.rec.environment,
+            "ledger_authority": target.rec.ledger_authority,
+            "target_binding": parse_target_binding(target.rec.target_binding_json).model_dump(
+                mode="json"
+            ),
         }
     if read_only:
         return await invoke_read_only_action(
@@ -236,19 +241,28 @@ async def invoke_outbound_connector_action(
         if isinstance(adapter, CompositeConnectorAdapter)
         else adapter.capabilities.requires_explicit_read_only_policy
     )
+    call_policy = parse_call_policy(json.loads(rec.call_policy_json or "{}"))
     read_only = is_read_only_action(
         spec,
         connector_name=conn_name,
         action_name=act_name,
         requires_explicit_read_only=req_explicit_ro,
-        call_policy=parse_call_policy(json.loads(rec.call_policy_json or "{}")),
+        call_policy=call_policy,
     )
     if request.dry_run:
+        assert spec is not None
+        eff_class = resolve_effective_effect_class(
+            spec,
+            requires_explicit_read_only=req_explicit_ro,
+            call_policy=call_policy,
+        )
         return {
             "dry_run": True,
             "connector": conn_name,
             "action": act_name,
-            "environment": rec.environment,
+            "effect_class": eff_class,
+            "ledger_authority": rec.ledger_authority,
+            "target_binding": parse_target_binding(rec.target_binding_json).model_dump(mode="json"),
         }
     http, auth = await prepare_http_auth(rec, adapter, cfg)
     accepts_idem = action_accepts_idempotency_key(spec)
@@ -288,7 +302,7 @@ async def publish_normalized_inbound_event(
     fallback_ns: int,
     dedupe_prefix: str = "wh",
 ) -> bool:
-    """Publish one inbound event with PauseGuard, environment stamping & non-live finance guard."""
+    """Publish one inbound event with PauseGuard, ledger_authority stamping & settlement guard."""
     if rec.status != "active":
         raise PreconditionFailedError(f"Connector '{rec.name}' is disabled.")
     if deps.pause_guard is not None and deps.pause_guard.is_paused(connector_name=rec.name):
@@ -297,9 +311,13 @@ async def publish_normalized_inbound_event(
             hint="Resume the connector pause scope before delivering inbound events.",
         )
     ev_type = ev.event_type
-    # Layer 1 Paper/Sandbox vs Live Finance isolation: never wake finance on non-live settlements.
-    if rec.environment != "live" and ev_type == "financial.settled":
-        ev_type = "sandbox_settlement"
+    # Explicit ledger_authority isolation: block authoritative financial.settled unless authorized.
+    if ev_type == "financial.settled":
+        if rec.ledger_authority == "simulated":
+            ev_type = "simulated_settlement"
+        elif rec.ledger_authority != "authoritative":
+            ev_type = "non_ledger_settlement"
+    binding = parse_target_binding(rec.target_binding_json)
     receipt = await deps.transport.publish(
         EventEnvelope(
             event_id=deps.ids.new_id("ev"),
@@ -312,7 +330,8 @@ async def publish_normalized_inbound_event(
             payload={
                 "trust": "untrusted_external",
                 "source": f"connector:{rec.name}",
-                "environment": rec.environment,
+                "ledger_authority": rec.ledger_authority,
+                "target_account": scrub_value(binding.account_label),
                 "data": scrub_value(dict(ev.payload)),
             },
         )
