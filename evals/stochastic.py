@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal
 
 DifficultyBand = Literal["too_hard", "in_band", "too_easy", "incomplete"]
@@ -11,6 +12,16 @@ StochasticOutcome = Literal["passed", "failed", "unfinished_error", "unscored", 
 StopReason = Literal["band_classified", "budget", "retry_limit"]
 
 _FINISHED_OUTCOMES: frozenset[str] = frozenset({"passed", "failed"})
+_MICRO_USD_SCALE = Decimal("1000000")
+
+
+def _to_micro_usd(amount_usd: float) -> int:
+    return int(
+        (Decimal(str(amount_usd)) * _MICRO_USD_SCALE).quantize(
+            Decimal("1"),
+            rounding=ROUND_HALF_UP,
+        )
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,12 +122,16 @@ def is_difficulty_record_stale(record: Mapping[str, Any], current_task_sha256: s
     return not recorded or recorded != current_task_sha256
 
 
-def _should_stop_for_budget(spent_usd: float, max_cost_so_far: float, budget_usd: float) -> bool:
-    if budget_usd < 0:
+def _should_stop_for_budget(
+    spent_micro: int,
+    max_cost_micro: int,
+    budget_micro: int,
+) -> bool:
+    if budget_micro < 0:
         return True
-    if spent_usd > budget_usd:
+    if spent_micro > budget_micro:
         return True
-    return max_cost_so_far > 0.0 and (spent_usd + max_cost_so_far) > budget_usd
+    return max_cost_micro > 0 and (spent_micro + max_cost_micro) > budget_micro
 
 
 def run_adaptive_stochastic_eval(
@@ -130,8 +145,9 @@ def run_adaptive_stochastic_eval(
     records: list[StochasticTrialRecord] = []
     finished_passes: list[bool] = []
     unfinished_count = 0
-    spent_usd = 0.0
-    max_cost_so_far = 0.0
+    budget_micro = _to_micro_usd(float(config.budget_usd))
+    spent_micro = 0
+    max_cost_micro = 0
     stopped: StopReason = "band_classified"
     attempt = 0
 
@@ -140,16 +156,16 @@ def run_adaptive_stochastic_eval(
         if band != "incomplete":
             stopped = "band_classified"
             break
-        if _should_stop_for_budget(spent_usd, max_cost_so_far, config.budget_usd):
+        if _should_stop_for_budget(spent_micro, max_cost_micro, budget_micro):
             stopped = "budget"
             break
         attempt += 1
         rec = trial_fn(attempt)
         records.append(rec)
-        cost = max(0.0, float(rec.cost_usd))
-        spent_usd += cost
-        if cost > max_cost_so_far:
-            max_cost_so_far = cost
+        cost_micro = max(0, _to_micro_usd(float(rec.cost_usd)))
+        spent_micro += cost_micro
+        if cost_micro > max_cost_micro:
+            max_cost_micro = cost_micro
         if rec.is_finished:
             finished_passes.append(rec.outcome == "passed")
         else:
@@ -170,8 +186,8 @@ def run_adaptive_stochastic_eval(
         passed_trials=passed_n,
         unfinished_trials=unfinished_count,
         pass_rate=pass_rate,
-        spent_usd=spent_usd,
-        max_cost_so_far_usd=max_cost_so_far,
+        spent_usd=spent_micro / 1_000_000,
+        max_cost_so_far_usd=max_cost_micro / 1_000_000,
         budget_usd=config.budget_usd,
         records=tuple(records),
     )

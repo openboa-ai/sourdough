@@ -457,3 +457,199 @@ def test_default_dev_suite_enforces_witness_and_seed_cleans_up_on_setup_failure(
     with pytest.raises(RuntimeError, match="boom during restart"):
         axis1_q2_outbox_crash_reconcile._seed(_BoomInst(), EvalBudget())  # type: ignore[arg-type]
     assert stopped == ["shutdown", "close"]
+
+
+def test_witness_trial_preserves_undecided_and_unscored_outcomes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    import evals.run_evals as runner_mod
+    from evals.harness import EvalBudget
+    from evals.witness import WitnessValidationResult
+
+    for stage_outcome in ("undecided", "unscored"):
+        wit = WitnessValidationResult(
+            scenario_id=f"sc_{stage_outcome}",
+            axis="axis1",
+            task_sha256="sha-123",
+            passed=False,
+            duration_seconds=0.1,
+            failures=(f"Stage 'after_edit' expected outcome='passed', got '{stage_outcome}'",),
+            stages={"after_edit": {"outcome": stage_outcome, "assertions": [], "metrics": {}}},
+            teardown={"clean": True},
+        )
+        trial = runner_mod._trial_from_witness(wit, EvalBudget())
+        assert trial.passed is False
+        assert trial.outcome == stage_outcome
+
+    # Passing after_edit with failed Witness invariant still records failed (never passed)
+    wit_failed = WitnessValidationResult(
+        scenario_id="sc_vacuous",
+        axis="axis1",
+        task_sha256="sha-456",
+        passed=False,
+        duration_seconds=0.1,
+        failures=("Stage 'near_miss' failed to discriminate",),
+        stages={"after_edit": {"outcome": "passed", "assertions": [], "metrics": {}}},
+        teardown={"clean": True},
+    )
+    trial_vacuous = runner_mod._trial_from_witness(wit_failed, EvalBudget())
+    assert trial_vacuous.passed is False
+    assert trial_vacuous.outcome == "failed"
+
+    # End-to-end report.json preserves "undecided" while exiting non-zero
+    class _FakeUndecidedMod:
+        SCENARIO_ID = "sc_undecided_e2e"
+        AXIS = "axis1"
+        __file__ = str(tmp_path / "sc_undecided_e2e.py")
+
+    (tmp_path / "sc_undecided_e2e.py").write_text("# stub\n", encoding="utf-8")
+    monkeypatch.setattr(runner_mod, "DEV_SCENARIOS", (_FakeUndecidedMod,))
+    monkeypatch.setattr(
+        runner_mod,
+        "run_witness_for_module",
+        lambda _m, *, budget: WitnessValidationResult(
+            scenario_id="sc_undecided_e2e",
+            axis="axis1",
+            task_sha256="sha-u",
+            passed=False,
+            duration_seconds=0.1,
+            failures=("SQLite database locked",),
+            stages={"after_edit": {"outcome": "undecided", "assertions": [], "metrics": {}}},
+            teardown={"clean": True},
+        ),
+    )
+    monkeypatch.setattr(runner_mod, "compute_codebase_sha256", lambda _root=None: "fixed-sha")
+    monkeypatch.setattr(runner_mod, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(runner_mod, "_VERIFIER_PATHS", ())
+    assert run_evals_main(["--suite", "dev"]) == 1
+    reports = list((tmp_path / "evals" / "runs").glob("*/report.json"))
+    assert len(reports) == 1
+    payload = json.loads(reports[0].read_text(encoding="utf-8"))
+    assert payload["all_passed"] is False
+    assert payload["scenarios"][0]["outcomes"] == ["undecided"]
+
+
+def _launch_twin_sleeper(url: str, name: str, pid_file: pathlib.Path) -> int:
+    import threading
+    import time
+    import urllib.request
+
+    def _post(path: str, body: dict[str, Any]) -> dict[str, Any]:
+        req = urllib.request.Request(
+            f"{url}{path}",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            raw = resp.read().decode("utf-8")
+            return dict(json.loads(raw)) if raw else {}
+
+    cid = str(_post(f"/containers/create?name={name}", {"Image": "test:dev"})["Id"])
+    _post(f"/containers/{cid}/start", {})
+    cmd = (
+        "import os, pathlib, time; "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); "
+        "time.sleep(30)"
+    )
+    eid = str(_post(f"/containers/{cid}/exec", {"Cmd": ["python3", "-c", cmd]})["Id"])
+
+    def _run_exec() -> None:
+        try:
+            urllib.request.urlopen(
+                urllib.request.Request(
+                    f"{url}/exec/{eid}/start",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                ),
+                timeout=15.0,
+            ).read()
+        except Exception:
+            return
+
+    threading.Thread(target=_run_exec, daemon=True).start()
+    deadline = time.monotonic() + 5.0
+    while not pid_file.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert pid_file.exists()
+    return int(pid_file.read_text(encoding="utf-8").strip())
+
+
+def test_docker_twin_stop_terminates_inflight_subprocess_and_reports_leaked_pids(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    import evals.simulators.docker_sandbox_twin as twin_mod
+    from evals.harness import BlackBoxInstance
+
+    inst = BlackBoxInstance(tmp_path / "inst-clean")
+    child_pid = _launch_twin_sleeper(inst.sandbox_twin.start(), "sleeper", tmp_path / "child.pid")
+    assert twin_mod._pid_alive(child_pid) is True
+
+    receipt = inst.close()
+    assert receipt.clean is True
+    assert receipt.leaked_pids == ()
+    assert twin_mod._pid_alive(child_pid) is False
+
+    # Prove surviving child PID marks TeardownReceipt clean=False with leaked_pids!
+    inst_leak = BlackBoxInstance(tmp_path / "inst-leak")
+    url2 = inst_leak.sandbox_twin.start()
+    real_terminate = twin_mod._terminate_proc
+    survivors: list[Any] = []
+
+    def _refuse_stop(proc: Any, *, timeout: float = 1.5) -> bool:
+        del timeout
+        survivors.append(proc)
+        return False
+
+    monkeypatch.setattr(twin_mod, "_terminate_proc", _refuse_stop)
+    try:
+        stubborn_pid = _launch_twin_sleeper(url2, "stubborn", tmp_path / "stubborn.pid")
+        leak_receipt = inst_leak.close()
+        assert leak_receipt.clean is False
+        assert stubborn_pid in leak_receipt.leaked_pids
+    finally:
+        monkeypatch.setattr(twin_mod, "_terminate_proc", real_terminate)
+        for p in survivors:
+            real_terminate(p)
+
+
+def test_stochastic_exact_monetary_budget_no_float_overshoot() -> None:
+    # Exact $0.30 budget with $0.10 trials (binary float 0.2 + 0.1 == 0.30000000000000004)
+    rep_30 = run_adaptive_stochastic_eval(
+        scenario_id="exact_30",
+        task_sha256="sha-30",
+        trial_fn=lambda i: StochasticTrialRecord(i, "passed", cost_usd=0.10),
+        config=AdaptiveBandConfig(budget_usd=0.30),
+    )
+    assert rep_30.finished_trials == 3
+    assert rep_30.band == "too_easy"
+    assert rep_30.stopped == "band_classified"
+    assert rep_30.spent_usd == 0.3
+
+    # Exact $0.15 budget with $0.05 trials
+    rep_15 = run_adaptive_stochastic_eval(
+        scenario_id="exact_15",
+        task_sha256="sha-15",
+        trial_fn=lambda i: StochasticTrialRecord(i, "failed", cost_usd=0.05),
+        config=AdaptiveBandConfig(budget_usd=0.15),
+    )
+    assert rep_15.finished_trials == 3
+    assert rep_15.band == "too_hard"
+    assert rep_15.stopped == "band_classified"
+    assert rep_15.spent_usd == 0.15
+
+    # Exact $0.50 budget with 5x $0.10 trials for 1-3/5 in_band
+    outcomes = ("passed", "failed", "passed", "failed", "passed")
+    rep_50 = run_adaptive_stochastic_eval(
+        scenario_id="exact_50",
+        task_sha256="sha-50",
+        trial_fn=lambda i: StochasticTrialRecord(i, outcomes[i - 1], cost_usd=0.10),  # type: ignore[arg-type]
+        config=AdaptiveBandConfig(budget_usd=0.50),
+    )
+    assert rep_50.finished_trials == 5
+    assert rep_50.band == "in_band"
+    assert rep_50.stopped == "band_classified"
+    assert rep_50.spent_usd == 0.5

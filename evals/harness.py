@@ -267,10 +267,14 @@ class BlackBoxInstance:
         finally:
             self.sandbox_twin.stop()
         leaked: list[int] = []
-        if self._last_pid is not None and _pid_alive(self._last_pid):
+        server_alive = self._last_pid is not None and _pid_alive(self._last_pid)
+        if server_alive and self._last_pid is not None:
             leaked.append(self._last_pid)
+        for pid in self.sandbox_twin.leaked_pids:
+            if pid not in leaked:
+                leaked.append(pid)
         remaining = self.sandbox_twin.active_container_count
-        server_exited = self._proc is None and not leaked
+        server_exited = self._proc is None and not server_alive
         return TeardownReceipt(
             server_exited=server_exited,
             remaining_containers=remaining,

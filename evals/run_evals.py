@@ -60,15 +60,13 @@ _VERIFIER_PATHS: tuple[pathlib.Path, ...] = (
 
 
 def _coerce_outcome(raw: str, *, passed: bool) -> ScenarioOutcome:
-    if not passed:
-        return "failed"
-    if raw == "passed":
-        return "passed"
     if raw == "undecided":
         return "undecided"
     if raw == "unscored":
         return "unscored"
-    return "failed"
+    if not passed:
+        return "failed"
+    return "passed" if raw == "passed" else "failed"
 
 
 def _trial_from_witness(res: WitnessValidationResult, budget: EvalBudget) -> TrialResult:
