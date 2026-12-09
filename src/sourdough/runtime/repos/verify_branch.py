@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import pathlib
+import secrets
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -34,6 +36,41 @@ from sourdough.runtime.repos.git_sync import build_git_auth_env, sync_repo_in_sa
 
 _MAX_OUTPUT_TAIL_CHARS = 1500
 _VERIFY_TOKEN_TTL_NS = 300 * 1_000_000_000
+_ORACLE_PREFIXES = (".sourdough/oracles/", "/repo/.sourdough/oracles/")
+_ORACLE_UNLINK_BOOTSTRAP = (
+    "import shutil, sys; "
+    "p, root = sys.argv[1], sys.argv[2]; "
+    "src = open(p, encoding='utf-8').read(); "
+    "shutil.rmtree(root, ignore_errors=True); "
+    "sys.argv = ['<oracle>', *sys.argv[3:]]; "
+    "exec(compile(src, '<oracle>', 'exec'), {'__name__': '__main__'})"
+)
+
+
+def _strip_oracle_prefix(arg: str) -> str | None:
+    clean = arg.lstrip("./") if arg.startswith("./") else arg
+    for pref in _ORACLE_PREFIXES:
+        if clean.startswith(pref):
+            return clean[len(pref) :].lstrip("/")
+    return None
+
+
+def _is_python_interpreter(exe: str) -> bool:
+    name = pathlib.PurePosixPath(exe.replace("\\", "/")).name.lower()
+    return name == "python" or name.startswith("python3")
+
+
+def _rewrite_oracle_argv(argv: tuple[str, ...], stage_dir: str) -> tuple[str, ...]:
+    if len(argv) >= 2 and _is_python_interpreter(argv[0]):
+        rel = _strip_oracle_prefix(argv[1])
+        if rel:
+            staged_script = f"{stage_dir}/{rel}"
+            return (argv[0], "-c", _ORACLE_UNLINK_BOOTSTRAP, staged_script, stage_dir, *argv[2:])
+    rewritten: list[str] = []
+    for arg in argv:
+        rel = _strip_oracle_prefix(arg)
+        rewritten.append(f"{stage_dir}/{rel}" if rel else arg)
+    return tuple(rewritten)
 
 
 def _policy_sha(policy: SandboxPolicy) -> str:
@@ -97,74 +134,98 @@ class SandboxBranchVerifier:
         self._clock: Clock = deps.clock or SystemClock()
         self._ids: IdGenerator = deps.ids or UuidIdGenerator()
 
-    def _overlay_trusted_oracles(
+    def _stage_private_oracles(
         self,
         handle: SandboxHandle,
         *,
-        default_branch: str,
+        cfg: RuntimeConfig,
         proxy_url: str,
-        token: str,
+        stage_dir: str,
     ) -> None:
-        """Overlay trusted default_branch:.sourdough/oracles/** into the ro-sandbox."""
-        env = build_git_auth_env(proxy_url, token)
-        self._deps.sandbox.start_exec(
-            handle,
-            ExecRequest(
-                argv=("git", "-C", "/repo", "fetch", "origin", default_branch),
-                cwd="/repo",
-                env=env,
-                timeout_seconds=30.0,
-            ),
-        ).wait(timeout_seconds=35.0)
-        self._deps.sandbox.start_exec(
-            handle,
-            ExecRequest(
-                argv=("rm", "-rf", "/repo/.sourdough/oracles"),
-                cwd="/repo",
-                timeout_seconds=10.0,
-            ),
-        ).wait(timeout_seconds=15.0)
-        ls_res = self._deps.sandbox.start_exec(
-            handle,
-            ExecRequest(
-                argv=(
-                    "git",
-                    "-C",
-                    "/repo",
-                    "ls-tree",
-                    "-d",
-                    f"origin/{default_branch}",
-                    ".sourdough/oracles",
-                ),
-                cwd="/repo",
-                env=env,
-                timeout_seconds=15.0,
-            ),
-        ).wait(timeout_seconds=20.0)
-        if ls_res.exit_code == 0 and ls_res.stdout.strip():
+        """Stage trusted default_branch:.sourdough/oracles/** OUTSIDE /repo and revoke token."""
+        tmp_git = f"/tmp/.sd-ogit-{secrets.token_hex(8)}"
+        ora_sid = self._ids.new_id("ver-ora")
+        ora_tok = self._deps.tokens.mint(
+            ShiftPrincipal(
+                instance_id=cfg.instance_id,
+                agent_id="system-verifier",
+                shift_id=ora_sid,
+                fencing_token=1,
+                expires_at_ns=self._clock.now_ns() + _VERIFY_TOKEN_TTL_NS,
+                repo_access="ro",
+                agent_dir="",
+            )
+        )
+        env = build_git_auth_env(proxy_url, ora_tok)
+        try:
             self._deps.sandbox.start_exec(
                 handle,
                 ExecRequest(
                     argv=(
                         "git",
-                        "-C",
-                        "/repo",
-                        "checkout",
-                        f"origin/{default_branch}",
-                        "--",
-                        ".sourdough/oracles",
+                        "clone",
+                        "--no-checkout",
+                        "--depth",
+                        "1",
+                        "--branch",
+                        cfg.repo.default_branch,
+                        proxy_url,
+                        tmp_git,
                     ),
-                    cwd="/repo",
+                    cwd="/tmp",
+                    env=env,
+                    timeout_seconds=30.0,
+                ),
+            ).wait(timeout_seconds=35.0)
+            co = self._deps.sandbox.start_exec(
+                handle,
+                ExecRequest(
+                    argv=("git", "-C", tmp_git, "checkout", "HEAD", "--", ".sourdough/oracles"),
+                    cwd="/tmp",
                     env=env,
                     timeout_seconds=20.0,
                 ),
             ).wait(timeout_seconds=25.0)
+            if co.exit_code == 0:
+                self._deps.sandbox.start_exec(
+                    handle,
+                    ExecRequest(
+                        argv=("mv", f"{tmp_git}/.sourdough/oracles", stage_dir),
+                        cwd="/tmp",
+                        timeout_seconds=15.0,
+                    ),
+                ).wait(timeout_seconds=20.0)
+            else:
+                self._deps.sandbox.start_exec(
+                    handle,
+                    ExecRequest(argv=("mkdir", "-p", stage_dir), cwd="/tmp", timeout_seconds=10.0),
+                ).wait(timeout_seconds=15.0)
+            self._deps.sandbox.start_exec(
+                handle,
+                ExecRequest(
+                    argv=("chmod", "-R", "700", stage_dir), cwd="/tmp", timeout_seconds=10.0
+                ),
+            ).wait(timeout_seconds=15.0)
+        finally:
+            self._deps.tokens.revoke_shift(ora_sid)
+            self._deps.sandbox.start_exec(
+                handle,
+                ExecRequest(argv=("rm", "-rf", tmp_git), cwd="/tmp", timeout_seconds=10.0),
+            ).wait(timeout_seconds=15.0)
 
-    def _run_spec(self, handle: SandboxHandle, spec: RepoCheckSpec) -> BranchCheckOutcome:
+    def _run_spec(
+        self,
+        handle: SandboxHandle,
+        spec: RepoCheckSpec,
+        *,
+        argv_override: tuple[str, ...] | None = None,
+    ) -> BranchCheckOutcome:
         cwd = "/repo" if spec.cwd_rel in {"", "."} else f"/repo/{spec.cwd_rel.strip('/')}"
         res = self._deps.sandbox.start_exec(
             handle,
-            ExecRequest(argv=spec.argv, cwd=cwd, timeout_seconds=spec.timeout_seconds),
+            ExecRequest(
+                argv=argv_override or spec.argv, cwd=cwd, timeout_seconds=spec.timeout_seconds
+            ),
         ).wait(timeout_seconds=spec.timeout_seconds + 5.0)
         combined = (
             res.stdout.decode("utf-8", errors="replace")
@@ -185,11 +246,30 @@ class SandboxBranchVerifier:
         return BranchCheckOutcome(
             name=spec.name,
             passed=passed,
-            exit_code=res.exit_code,
+            exit_code=0 if (spec.oracle and passed) else (1 if spec.oracle else res.exit_code),
             timed_out=res.timed_out,
             duration_ms=res.duration_ms,
             output_tail=tail,
         )
+
+    def _run_oracle_spec(
+        self,
+        handle: SandboxHandle,
+        spec: RepoCheckSpec,
+        *,
+        cfg: RuntimeConfig,
+        proxy_url: str,
+    ) -> BranchCheckOutcome:
+        stage_dir = f"/tmp/.sd-ora-{secrets.token_hex(8)}"
+        self._stage_private_oracles(handle, cfg=cfg, proxy_url=proxy_url, stage_dir=stage_dir)
+        try:
+            argv = _rewrite_oracle_argv(spec.argv, stage_dir)
+            return self._run_spec(handle, spec, argv_override=argv)
+        finally:
+            self._deps.sandbox.start_exec(
+                handle,
+                ExecRequest(argv=("rm", "-rf", stage_dir), cwd="/tmp", timeout_seconds=10.0),
+            ).wait(timeout_seconds=15.0)
 
     def verify_branch(
         self,
@@ -228,7 +308,7 @@ class SandboxBranchVerifier:
         token = self._deps.tokens.mint(
             ShiftPrincipal(
                 instance_id=cfg.instance_id,
-                agent_id="system-verifier",
+                agent_id="system-verifier-public",
                 shift_id=verify_id,
                 fencing_token=1,
                 expires_at_ns=self._clock.now_ns() + _VERIFY_TOKEN_TTL_NS,
@@ -265,6 +345,7 @@ class SandboxBranchVerifier:
                     timeout_seconds=30.0,
                 ),
             ).wait(timeout_seconds=35.0)
+            self._deps.tokens.revoke_shift(verify_id)
             if co.exit_code != 0:
                 detail = co.stderr.decode("utf-8", errors="replace").strip()[-400:]
                 return BranchVerificationReport(
@@ -274,14 +355,33 @@ class SandboxBranchVerifier:
                     checks=(),
                     summary=f"Failed to check out commit {commit_sha[:12]} in ro sandbox: {detail}",
                 )
+            # Never leave .sourdough/oracles inside /repo for candidate or public check code.
+            self._deps.sandbox.start_exec(
+                handle,
+                ExecRequest(
+                    argv=("rm", "-rf", "/repo/.sourdough/oracles"),
+                    cwd="/repo",
+                    timeout_seconds=10.0,
+                ),
+            ).wait(timeout_seconds=15.0)
+            by_idx: dict[int, BranchCheckOutcome] = {}
+            for idx, spec in enumerate(selected):
+                if not spec.oracle:
+                    by_idx[idx] = self._run_spec(handle, spec)
             if any(spec.oracle for spec in selected):
-                self._overlay_trusted_oracles(
+                # Strip /repo/.git before oracle runs so candidate code cannot inspect git.
+                self._deps.sandbox.start_exec(
                     handle,
-                    default_branch=cfg.repo.default_branch,
-                    proxy_url=proxy_url,
-                    token=token,
-                )
-            outcomes = tuple(self._run_spec(handle, spec) for spec in selected)
+                    ExecRequest(
+                        argv=("rm", "-rf", "/repo/.git"), cwd="/repo", timeout_seconds=10.0
+                    ),
+                ).wait(timeout_seconds=15.0)
+                for idx, spec in enumerate(selected):
+                    if spec.oracle:
+                        by_idx[idx] = self._run_oracle_spec(
+                            handle, spec, cfg=cfg, proxy_url=proxy_url
+                        )
+            outcomes = tuple(by_idx[i] for i in range(len(selected)))
             all_ok = all(o.passed for o in outcomes)
             passed_cnt = sum(1 for o in outcomes if o.passed)
             return BranchVerificationReport(

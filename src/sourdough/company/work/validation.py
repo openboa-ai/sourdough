@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from sourdough.company.governance.audit import AuditEventInput, AuditService
-from sourdough.company.governance.policy_service import is_board_actor
+from sourdough.company.governance.policy_service import PolicyService, is_board_actor
 from sourdough.company.work.events import clean_agent_id
 from sourdough.company.work.validation_spec import (
     AssertionCheckResult,
@@ -25,6 +25,7 @@ from sourdough.company.work.validation_spec import (
     StateQueryAssertion,
     ValidationAssertion,
     ValidationEvalContext,
+    authorize_connector_probe,
     compute_validation_spec_sha256,
     evaluate_dot_path_predicate,
     filter_checks_manifest,
@@ -37,7 +38,7 @@ from sourdough.foundation.checks_config import (
     parse_checks_manifest,
 )
 from sourdough.foundation.config import RuntimeConfig
-from sourdough.foundation.contracts.proxy import ActionCallRequest
+from sourdough.foundation.contracts.proxy import ActionCallRequest, PauseGuard
 from sourdough.foundation.contracts.repos import BranchVerifier, PublishRequest, RepoStore
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import WorkEntryRecord, WorkItemRecord
@@ -332,11 +333,7 @@ class ConnectorProbeVerifier:
             return AssertionCheckResult(
                 "connector_probe", False, "ConnectorService is not configured for probes."
             )
-        rec = ctx.connectors.get_connector(assertion.connector_name)
-        if rec.environment == "live" and not ctx.config_provider().company.allow_live_connectors:
-            raise PolicyDeniedError(
-                f"connector_probe refused: live connector '{rec.name}' is blocked by guardrail."
-            )
+        rec, full_action = authorize_connector_probe(assertion, ctx)
         if assertion.view_id is not None:
             raw_view = await ctx.connectors.fetch_view(
                 rec.name, assertion.view_id, params=dict(assertion.args), refresh=True
@@ -348,22 +345,19 @@ class ConnectorProbeVerifier:
                 else raw_view
             )
         else:
-            assert assertion.action is not None
-            clean_act = assertion.action.strip().removeprefix(f"connector.{rec.name}.")
-            full_action = f"connector.{rec.name}.{clean_act}"
+            assert full_action is not None
             resolved = ctx.connectors.resolve_connector_action(full_action, args=assertion.args)
             if resolved is None:
-                raise NotFoundError(
-                    f"Connector action '{full_action}' is not registered or active."
-                )
-            desc, _, _ = resolved
-            if desc.mutating:
+                raise NotFoundError(f"Connector action '{full_action}' is not registered.")
+            if resolved[0].mutating:
                 raise PolicyDeniedError(
                     f"connector_probe refused: '{full_action}' is not OS-owned read_only=True.",
                     hint="Probes may only invoke explicitly read-only connector actions or views.",
                 )
             raw_act = await ctx.connectors.invoke_connector_action(
-                ActionCallRequest(actor_id="system", action=full_action, args=dict(assertion.args))
+                ActionCallRequest(
+                    actor_id=ctx.actor_id, action=full_action, args=dict(assertion.args)
+                )
             )
             act_res = raw_act.get("result")
             payload = (
@@ -510,6 +504,8 @@ class WorkValidationDeps:
     repo: RepoStore | None = None
     branch_verifier: BranchVerifier | None = None
     connectors: ConnectorProbePort | None = None
+    policies: PolicyService | None = None
+    pause_guard: PauseGuard | None = None
     audit: AuditService | None = None
     clock: Clock | None = None
 
@@ -544,9 +540,12 @@ class WorkValidationService:
         ctx = ValidationEvalContext(
             state=self._deps.state,
             config_provider=self._deps.config_provider,
+            actor_id=actor_id,
             repo=self._deps.repo,
             branch_verifier=self._deps.branch_verifier,
             connectors=self._deps.connectors,
+            policies=self._deps.policies,
+            pause_guard=self._deps.pause_guard,
         )
         results: list[AssertionCheckResult] = []
         commit_sha: str | None = None

@@ -10,12 +10,13 @@ from typing import Annotated, Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, model_validator
 
+from sourdough.company.governance.policy_service import PolicyService, is_board_actor
 from sourdough.company.work.events import clean_agent_id
 from sourdough.company.work.models import RepoValidationSnapshot
 from sourdough.foundation.checks_config import CHECKS_MANIFEST_FILE, cluster_oracle_diagnostics
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.config_patch import canonical_json_bytes
-from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor
+from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor, PauseGuard
 from sourdough.foundation.contracts.repos import BranchVerifier, RepoBranch, RepoStore
 from sourdough.foundation.contracts.state import StateStore, UnitOfWork
 from sourdough.foundation.contracts.state_models import (
@@ -25,6 +26,7 @@ from sourdough.foundation.contracts.state_models import (
 )
 from sourdough.foundation.errors import (
     NotFoundError,
+    PausedError,
     PolicyDeniedError,
     PreconditionFailedError,
     ValidationFailedError,
@@ -510,9 +512,12 @@ class ValidationEvalContext:
 
     state: StateStore
     config_provider: Callable[[], RuntimeConfig]
+    actor_id: str = "system"
     repo: RepoStore | None = None
     branch_verifier: BranchVerifier | None = None
     connectors: ConnectorProbePort | None = None
+    policies: PolicyService | None = None
+    pause_guard: PauseGuard | None = None
 
 
 class AssertionVerifier(Protocol):
@@ -526,6 +531,54 @@ class AssertionVerifier(Protocol):
         assertion: ValidationAssertion,
         ctx: ValidationEvalContext,
     ) -> AssertionCheckResult: ...
+
+
+def authorize_connector_probe(
+    assertion: ConnectorProbeAssertion,
+    ctx: ValidationEvalContext,
+) -> tuple[ConnectorRecord, str | None]:
+    """Enforce caller IAM, pause guard, active status & live guardrail before any probe call."""
+    assert ctx.connectors is not None
+    cfg = ctx.config_provider()
+    is_privileged = ctx.actor_id == "system" or is_board_actor(ctx.actor_id, cfg)
+    try:
+        rec: ConnectorRecord | None = ctx.connectors.get_connector(assertion.connector_name)
+    except NotFoundError:
+        rec = None
+    full_action: str | None = None
+    if assertion.view_id is not None:
+        iam_action = "connector.view"
+        iam_ctx: dict[str, Any] = {"env": rec.environment} if rec is not None else {}
+    else:
+        assert assertion.action is not None
+        clean_act = assertion.action.strip().removeprefix(f"connector.{assertion.connector_name}.")
+        full_action = f"connector.{assertion.connector_name}.{clean_act}"
+        iam_action = full_action
+        iam_ctx = {**assertion.args, **({"env": rec.environment} if rec is not None else {})}
+    if not is_privileged:
+        if ctx.policies is None:
+            raise PolicyDeniedError(
+                "connector_probe requires PolicyService to authorize non-Board caller."
+            )
+        ctx.policies.require_allowed(
+            actor_id=ctx.actor_id,
+            action=iam_action,
+            resource=f"connector:{assertion.connector_name}",
+            context=iam_ctx,
+        )
+        if ctx.pause_guard is not None and ctx.pause_guard.is_paused(
+            connector_name=assertion.connector_name
+        ):
+            raise PausedError(f"Connector '{assertion.connector_name}' is paused.")
+    if rec is None:
+        raise NotFoundError(f"Connector '{assertion.connector_name}' not found.")
+    if rec.status != "active":
+        raise PreconditionFailedError(f"Connector '{rec.name}' is disabled.")
+    if rec.environment == "live" and not cfg.company.allow_live_connectors:
+        raise PolicyDeniedError(
+            f"connector_probe refused: live connector '{rec.name}' is blocked by guardrail."
+        )
+    return rec, full_action
 
 
 def filter_checks_manifest(

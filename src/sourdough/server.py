@@ -167,6 +167,8 @@ def _build_governance_and_catalog(
             repo=deps.repo,
             branch_verifier=branch_verifier,
             connectors=connectors,
+            policies=deps.policies,
+            pause_guard=deps.pause,
             audit=audit,
         )
     )

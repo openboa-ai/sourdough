@@ -437,6 +437,8 @@ def _build_harness(tmp_path: pathlib.Path, *, oracle_output: str = "") -> _Harne
             repo=repo,
             branch_verifier=verifier,
             connectors=connectors,
+            policies=policies,
+            pause_guard=pause,
             audit=audit,
             clock=clock,
         )

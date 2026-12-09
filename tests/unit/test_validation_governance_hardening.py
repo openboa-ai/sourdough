@@ -60,7 +60,7 @@ from sourdough.foundation.contracts.state_models import (
     UsageRecord,
     WorkEntryRecord,
 )
-from sourdough.foundation.errors import PolicyDeniedError, PreconditionFailedError
+from sourdough.foundation.errors import PausedError, PolicyDeniedError, PreconditionFailedError
 from sourdough.runtime.proxy import (
     ProviderEndpoint,
     SandboxProxyDeps,
@@ -1438,5 +1438,220 @@ async def test_manifest_change_nonwork_branch_and_unlimited_sql_mission_budget(
         assert snap.tokens_used == 500
         assert snap.usd_used_minor == 1500
         assert snap.exhausted is True
+    finally:
+        h.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. Security Hardening Regressions (Connector Probe IAM, Dumb-HTTP, Oracle Isolation)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_security_connector_probe_iam_pause_and_dumb_http_object_block(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Enforce caller IAM + pause on connector_probe and block dumb-HTTP object reads."""
+    h = _build_harness(tmp_path)
+    try:
+        h.agents.hire(HireAgentInput("emp", "Work", "default", "board:owner", name="Emp"))
+        h.connectors.register_connector(
+            RegisterConnectorInput(
+                name="demo", adapter_type="demo", environment="sandbox", config={}
+            )
+        )
+        await h.connectors.sync_actions_with_pins("demo", approve=True, actor_id="board:owner")
+        # Employee has work.* ONLY — NO connector.demo.* or connector.view grant!
+        _grant_actions(
+            h,
+            subject_id="agent:emp",
+            name="emp-work-only",
+            statements=(PolicyStatementRecord("ew1", "p", "allow", "work.*"),),
+        )
+        w_act, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Unauthorized Action Probe",
+                created_by="agent:emp",
+                validation_spec_json=json.dumps(
+                    {
+                        "assertions": [
+                            {
+                                "kind": "connector_probe",
+                                "connector_name": "demo",
+                                "action": "status",
+                                "path": "status",
+                                "op": "eq",
+                                "expected": "settled",
+                            }
+                        ]
+                    }
+                ),
+            )
+        )
+        w_view, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Unauthorized View Probe",
+                created_by="agent:emp",
+                validation_spec_json=json.dumps(
+                    {
+                        "assertions": [
+                            {
+                                "kind": "connector_probe",
+                                "connector_name": "demo",
+                                "view_id": "summary_view",
+                                "path": "status",
+                                "op": "eq",
+                                "expected": "ready",
+                            }
+                        ]
+                    }
+                ),
+            )
+        )
+        with pytest.raises(PolicyDeniedError):
+            await h.gateway.call_action(
+                ActionCallRequest("agent:emp", "work.validate", {"work_id": w_act.work_id})
+            )
+        with pytest.raises(PolicyDeniedError):
+            await h.gateway.call_action(
+                ActionCallRequest("agent:emp", "work.validate", {"work_id": w_view.work_id})
+            )
+
+        # Grant explicit connector read permissions -> probes succeed, then pause blocks them!
+        _grant_actions(
+            h,
+            subject_id="agent:emp",
+            name="emp-conn-ro",
+            statements=(
+                PolicyStatementRecord("ec1", "p", "allow", "connector.demo.status"),
+                PolicyStatementRecord("ec2", "p", "allow", "connector.view"),
+            ),
+        )
+        ok_a = await h.gateway.call_action(
+            ActionCallRequest("agent:emp", "work.validate", {"work_id": w_act.work_id})
+        )
+        ok_v = await h.gateway.call_action(
+            ActionCallRequest("agent:emp", "work.validate", {"work_id": w_view.work_id})
+        )
+        assert ok_a.data["passed"] is True and ok_v.data["passed"] is True
+        h.pause.engage("connector:demo", reason="maintenance", actor_id="board:owner")
+        with pytest.raises(PausedError):
+            await h.gateway.call_action(
+                ActionCallRequest("agent:emp", "work.validate", {"work_id": w_view.work_id})
+            )
+
+        # Dumb-HTTP loose object, HEAD, and bare info/refs reads MUST be blocked (403)!
+        repo_path = tmp_path / "data" / "repo.git"
+        oracle_oid = _git(repo_path, "rev-parse", "main:.sourdough/oracles/check.py").stdout.strip()
+        emp_tok = h.tokens.mint(
+            ShiftPrincipal(
+                instance_id=h.cfg_mgr.current_config().instance_id,
+                agent_id="emp",
+                shift_id="sh-dumb",
+                fencing_token=1,
+                expires_at_ns=10**19,
+                repo_access="ro",
+                agent_dir="agents/emp",
+            )
+        )
+        hdrs = {"Authorization": f"Bearer {emp_tok}"}
+        for bad_path in (
+            f"/v1/git/repo.git/objects/{oracle_oid[:2]}/{oracle_oid[2:]}",
+            "/v1/git/repo.git/HEAD",
+            "/v1/git/repo.git/info/refs",
+            "/v1/git/repo.git/objects/info/packs",
+        ):
+            resp = h.proxy_client.get(bad_path, headers=hdrs)
+            assert resp.status_code == 403, f"expected 403 for {bad_path}, got {resp.status_code}"
+    finally:
+        h.close()
+
+
+@pytest.mark.asyncio
+async def test_security_oracle_unlinked_outside_repo_and_no_count_side_channel(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Candidate code cannot read oracle files from /repo or /tmp or leak N via error counts."""
+    h = _build_harness(tmp_path)
+    try:
+        h.agents.hire(HireAgentInput("worker", "Code", "default", "board:owner", name="Worker"))
+        repo_path = tmp_path / "data" / "repo.git"
+        rt = FakeSandboxRuntime(tmp_path / "sbx")
+        branch = "work/worker/oracle-exfil"
+        candidate_probe = (
+            "import pathlib, sys\n"
+            "def solve():\n"
+            "    if pathlib.Path('.sourdough/oracles/secret.py').exists():\n"
+            "        raise RuntimeError('LEAK_IN_REPO')\n"
+            "    if pathlib.Path('.git').exists():\n"
+            "        raise RuntimeError('LEAK_GIT_DIR')\n"
+            "    for _ in range(42):\n"
+            "        print('AssertionError: channel probe', file=sys.stderr)\n"
+            "    sys.exit(77)\n"
+        )
+        assert (
+            _push_branch_commit(
+                repo_path, branch, {"company/cand.py": candidate_probe}, bypass_hook=True
+            )[0]
+            == 0
+        )
+        oracle_code = (
+            "import pathlib, sys\n"
+            "sys.path.insert(0, str(pathlib.Path('company').resolve()))\n"
+            "assert not pathlib.Path('.sourdough/oracles').exists(), 'oracle_dir_present'\n"
+            "assert not pathlib.Path('.git').exists(), 'git_dir_present'\n"
+            "import cand\n"
+            "cand.solve()\n"
+        )
+        h.repo.write_file(
+            RepoWriteRequest(
+                path=".sourdough/oracles/secret.py",
+                content=oracle_code.encode("utf-8"),
+                message="board adds isolated oracle",
+            )
+        )
+        checks_raw = json.dumps(
+            {
+                "schema_version": 1,
+                "require_verification_for_merge": True,
+                "checks": [
+                    {
+                        "name": "secret_oracle",
+                        "argv": [sys.executable, ".sourdough/oracles/secret.py"],
+                        "paths_glob": ["**"],
+                        "oracle": True,
+                    }
+                ],
+            }
+        ).encode("utf-8")
+        h.repo.write_file(
+            RepoWriteRequest(path=".sourdough/checks.json", content=checks_raw, message="checks")
+        )
+        verifier = SandboxBranchVerifier(
+            BranchVerifierDeps(
+                sandbox=rt,
+                tokens=h.tokens,
+                config_provider=h.cfg_mgr.current_config,
+                repo_proxy_url=repo_path.as_uri(),
+                clock=h.clock,
+            )
+        )
+        head_sha = _git(repo_path, "rev-parse", f"refs/heads/{branch}").stdout.strip()
+        rep = verifier.verify_branch(
+            branch=branch,
+            commit_sha=head_sha,
+            checks_manifest_raw=checks_raw,
+            changed_files=("company/cand.py",),
+        )
+        assert rep.passed is False and len(rep.checks) == 1
+        chk = rep.checks[0]
+        # Normalized binary exit code (NOT 77!) and presence-only cluster (NOT count=42!).
+        assert chk.exit_code == 1
+        parsed = json.loads(chk.output_tail)
+        assert parsed["exit_code"] == 1
+        assert "total_failures" not in parsed
+        assert parsed["clusters"] == [{"category": "assertion_failure"}]
+        assert "42" not in chk.output_tail and "77" not in chk.output_tail
+        assert "LEAK_IN_REPO" not in chk.output_tail and "LEAK_GIT_DIR" not in chk.output_tail
     finally:
         h.close()

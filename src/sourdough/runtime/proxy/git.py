@@ -11,6 +11,7 @@ import threading
 import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass
+from urllib.parse import parse_qs
 
 from starlette.requests import Request
 from starlette.responses import Response
@@ -214,6 +215,31 @@ def _wants_commit_or_tag(bare_repo_path: pathlib.Path, wanted_oids: Sequence[str
     return any(t in {b"commit", b"tag"} for t in proc.stdout.splitlines())
 
 
+_SMART_HTTP_SERVICES = frozenset({"git-upload-pack", "git-receive-pack"})
+
+
+def _assert_smart_http_endpoint(method: str, subpath: str, query: str) -> None:
+    """Block dumb-HTTP object/pack/HEAD reads before ever invoking git http-backend."""
+    if "\x00" in subpath or "\\" in subpath or ".." in subpath.split("/"):
+        raise PolicyDeniedError(
+            "Invalid Git HTTP path.",
+            hint="Only Git Smart HTTP endpoints are permitted.",
+        )
+    clean = subpath.strip("/")
+    method_u = method.upper()
+    if method_u == "GET" and clean == "info/refs":
+        services = parse_qs(query).get("service", [])
+        if len(services) == 1 and services[0] in _SMART_HTTP_SERVICES:
+            return
+    if method_u == "POST" and clean in _SMART_HTTP_SERVICES:
+        return
+    raise PolicyDeniedError(
+        f"Dumb-HTTP or unsupported Git endpoint '{method_u} /{clean}' is blocked.",
+        hint="Use Git Smart HTTP (info/refs?service=git-upload-pack|git-receive-pack, "
+        "git-upload-pack, or git-receive-pack).",
+    )
+
+
 def _enforce_oracle_upload_pack_wall(call: _GitCgiCall) -> None:
     """Block non-Board upload-pack fetches of held-out oracle blobs or unfiltered clones."""
     if not call.path_info.endswith("git-upload-pack"):
@@ -259,10 +285,13 @@ def _run_git_http_backend(call: _GitCgiCall) -> tuple[int, dict[str, str], bytes
     }
     if call.git_protocol:
         env["HTTP_GIT_PROTOCOL"] = call.git_protocol
+    git_cfg: list[tuple[str, str]] = [("http.getanyfile", "false")]
     if hooks_override is not None:
-        env["GIT_CONFIG_COUNT"] = "1"
-        env["GIT_CONFIG_KEY_0"] = "core.hooksPath"
-        env["GIT_CONFIG_VALUE_0"] = str(hooks_override)
+        git_cfg.append(("core.hooksPath", str(hooks_override)))
+    env["GIT_CONFIG_COUNT"] = str(len(git_cfg))
+    for idx, (k, v) in enumerate(git_cfg):
+        env[f"GIT_CONFIG_KEY_{idx}"] = k
+        env[f"GIT_CONFIG_VALUE_{idx}"] = v
     proc = subprocess.run(
         ["git", "http-backend"],
         input=call.body,
@@ -295,6 +324,7 @@ async def handle_git_proxy(request: Request, *, deps: GitProxyDeps) -> Response:
         principal = authenticate_shift(request, deps.tokens, deps.pause_guard)
         subpath = str(request.path_params.get("path", "")).lstrip("/")
         query = request.url.query
+        _assert_smart_http_endpoint(request.method, subpath, query)
         is_write = subpath.endswith("git-receive-pack") or "service=git-receive-pack" in query
         if is_write and principal.repo_access != "rw":
             raise PolicyDeniedError(

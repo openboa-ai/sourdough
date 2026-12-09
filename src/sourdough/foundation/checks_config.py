@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import fnmatch
 import json
-from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -138,36 +137,33 @@ def cluster_oracle_diagnostics(
     exit_code: int,
     timed_out: bool = False,
 ) -> dict[str, Any]:
-    """Summarize held-out oracle output into bounded category/count clusters (zero raw content)."""
+    """Summarize held-out oracle output into bounded presence-only categories (zero raw leaks)."""
+    del exit_code
     if passed:
         return {
             "oracle": True,
             "passed": True,
-            "exit_code": exit_code,
+            "exit_code": 0,
             "timed_out": False,
-            "total_failures": 0,
             "clusters": [],
         }
-    counts: Counter[str] = Counter()
+    categories: set[str] = set()
     if timed_out:
-        counts["timeout"] += 1
+        categories.add("timeout")
     for line in raw_output.splitlines()[:2000]:
         low = line.lower()
         for token, category in _ORACLE_ERROR_CATEGORIES:
             if token in low:
-                counts[category] += 1
+                categories.add(category)
                 break
-    if not counts:
-        counts["nonzero_exit"] = 1
-    clusters = [
-        {"category": cat, "count": cnt} for cat, cnt in counts.most_common(_MAX_ORACLE_CLUSTERS)
-    ]
+    if not categories:
+        categories.add("nonzero_exit")
+    clusters = [{"category": cat} for cat in sorted(categories)[:_MAX_ORACLE_CLUSTERS]]
     return {
         "oracle": True,
         "passed": False,
-        "exit_code": exit_code,
+        "exit_code": 1,
         "timed_out": timed_out,
-        "total_failures": sum(counts.values()),
         "clusters": clusters,
     }
 
