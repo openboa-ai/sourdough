@@ -356,9 +356,24 @@ class SqlCollabStore:
             last_shift_at_ns=int(latest["finished_at_ns"] or latest["started_at_ns"]),
         )
 
+    def _subtree_work_ids_subq(self, clean_ids: list[str]) -> sa.Select[tuple[str]]:
+        w = work_items_table
+        base = sa.select(
+            w.c.work_id.label("work_id"),
+            sa.literal(0).label("depth"),
+        ).where(w.c.work_id.in_(clean_ids))
+        cte = base.cte(name="work_subtree", recursive=True)
+        step = sa.select(
+            w.c.work_id.label("work_id"),
+            (cte.c.depth + 1).label("depth"),
+        ).where(w.c.parent_id == cte.c.work_id, cte.c.depth < 64)
+        cte = cte.union(step)
+        return sa.select(cte.c.work_id)
+
     def _match_subtree_shift_ids(
         self, clean_ids: list[str], candidate_shift_ids: Sequence[str] | None
     ) -> tuple[str, ...]:
+        work_subq = self._subtree_work_ids_subq(clean_ids)
         if candidate_shift_ids is not None:
             cands = list(dict.fromkeys(s for s in candidate_shift_ids if s))
             if not cands:
@@ -370,7 +385,7 @@ class SqlCollabStore:
                     sa.select(shifts_table.c.shift_id)
                     .distinct()
                     .where(
-                        shifts_table.c.work_id.in_(clean_ids),
+                        shifts_table.c.work_id.in_(work_subq),
                         shifts_table.c.shift_id.in_(chunk),
                     )
                     .limit(MAX_STORAGE_ROWS)
@@ -383,7 +398,7 @@ class SqlCollabStore:
             page_stmt = (
                 sa.select(shifts_table.c.shift_id)
                 .distinct()
-                .where(shifts_table.c.work_id.in_(clean_ids))
+                .where(shifts_table.c.work_id.in_(work_subq))
                 .order_by(shifts_table.c.shift_id.asc())
                 .limit(MAX_STORAGE_ROWS)
             )
@@ -407,10 +422,11 @@ class SqlCollabStore:
         clean_ids = list(dict.fromkeys(w for w in work_ids if w))
         if not clean_ids:
             return WorkSubtreeUsage()
+        work_subq = self._subtree_work_ids_subq(clean_ids)
         shifts_used = int(
             self._conn.execute(
                 sa.select(sa.func.count(sa.distinct(shifts_table.c.shift_id))).where(
-                    shifts_table.c.work_id.in_(clean_ids)
+                    shifts_table.c.work_id.in_(work_subq)
                 )
             ).scalar_one()
             or 0
@@ -420,7 +436,7 @@ class SqlCollabStore:
         shift_subq = (
             sa.select(shifts_table.c.shift_id)
             .distinct()
-            .where(shifts_table.c.work_id.in_(clean_ids))
+            .where(shifts_table.c.work_id.in_(work_subq))
         )
         u = usage_records_table
         api_cost_expr = sa.func.coalesce(

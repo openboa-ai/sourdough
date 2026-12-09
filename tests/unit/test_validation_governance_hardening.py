@@ -2060,3 +2060,138 @@ async def test_ledger_iam_live_http_oracle_verifier_and_budget_alert_routing(
         assert exec_out.dispatched is True and len(runner.inputs) == 1
     finally:
         h.close()
+
+
+@pytest.mark.asyncio
+async def test_oracle_cwd_dunder_file_and_wide_three_level_budget_subtree(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify oracle cwd_rel + __file__ globals and >2000-node 3-level recursive SQL rollup."""
+    from sourdough.foundation.contracts.state_models import WorkItemRecord
+
+    h = _build_harness(tmp_path)
+    try:
+        h.agents.hire(HireAgentInput("emp", "Dev", "default", "board:owner", name="Emp"))
+        rp = tmp_path / "data" / "repo.git"
+        br = "work/emp/cwd-ora"
+        assert _push_branch_commit(rp, br, {"company/ans.txt": "ok\n"}, bypass_hook=True)[0] == 0
+        head_sha = _git(rp, "rev-parse", f"refs/heads/{br}").stdout.strip()
+
+        h.repo.write_file(
+            RepoWriteRequest(
+                path=".sourdough/oracles/cwd_file_check.py",
+                content=(
+                    b"import pathlib\n"
+                    b"assert pathlib.Path(__file__).name == 'cwd_file_check.py'\n"
+                    b"assert not pathlib.Path(__file__).exists()\n"
+                ),
+                message="board adds __file__ + cwd_rel oracle",
+            )
+        )
+        cwd_checks = json.dumps(
+            {
+                "schema_version": 1,
+                "require_verification_for_merge": True,
+                "checks": [
+                    {
+                        "name": "cwd_file_oracle",
+                        "argv": [sys.executable, "cwd_file_check.py"],
+                        "cwd_rel": ".sourdough/oracles",
+                        "paths_glob": ["**"],
+                        "oracle": True,
+                    }
+                ],
+            }
+        ).encode("utf-8")
+        h.repo.write_file(
+            RepoWriteRequest(path=".sourdough/checks.json", content=cwd_checks, message="checks")
+        )
+        rt_cwd = FakeSandboxRuntime(tmp_path / "sbx-cwd")
+        ver_cwd = SandboxBranchVerifier(
+            BranchVerifierDeps(
+                sandbox=rt_cwd,
+                tokens=h.tokens,
+                config_provider=h.cfg_mgr.current_config,
+                repo_proxy_url=rp.as_uri(),
+            )
+        )
+        rep_cwd = ver_cwd.verify_branch(
+            branch=br,
+            commit_sha=head_sha,
+            checks_manifest_raw=cwd_checks,
+            changed_files=("company/ans.txt",),
+        )
+        assert rep_cwd.passed is True and len(rep_cwd.checks) == 1
+
+        root_init, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Wide Initiative",
+                kind="initiative",
+                created_by="board:owner",
+                budget_tokens=100,
+            )
+        )
+        with h.state.begin_write() as uow:
+            for i in range(2005):
+                uow.collab.create_work_item(
+                    WorkItemRecord(
+                        work_id=f"wrk_wide_{i:04d}",
+                        title=f"Child {i}",
+                        description="",
+                        kind="work",
+                        status="open",
+                        priority=2,
+                        parent_id=root_init.work_id,
+                        created_by="board:owner",
+                        links_json="[]",
+                        version=1,
+                        created_at_ns=1,
+                        updated_at_ns=1,
+                    )
+                )
+            uow.collab.create_work_item(
+                WorkItemRecord(
+                    work_id="wrk_grandchild_0001",
+                    title="Grandchild",
+                    description="",
+                    kind="work",
+                    status="open",
+                    priority=2,
+                    parent_id="wrk_wide_2004",
+                    created_by="board:owner",
+                    links_json="[]",
+                    version=1,
+                    created_at_ns=1,
+                    updated_at_ns=1,
+                )
+            )
+            uow.scheduler.insert_shift(
+                ShiftRecord(
+                    "sh-grandchild", "emp", 1, "{}", "succeeded", 10, work_id="wrk_grandchild_0001"
+                )
+            )
+            uow.ledger.record_usage(
+                UsageRecord(
+                    usage_id="u-grandchild",
+                    agent_id="emp",
+                    shift_id="sh-grandchild",
+                    provider="openai_codex",
+                    model="gpt-test-mini",
+                    billing_mode="api_usage",
+                    request_count=1,
+                    input_tokens=120,
+                    output_tokens=30,
+                    cost_minor=500,
+                    currency="USD",
+                    minor_exponent=6,
+                    recorded_at_ns=20,
+                )
+            )
+            uow.commit()
+        with h.state.begin_read() as ro:
+            wide_snap = evaluate_work_budget_in_uow(ro, root_init)
+        assert (
+            wide_snap is not None and wide_snap.tokens_used == 150 and wide_snap.exhausted is True
+        )
+    finally:
+        h.close()

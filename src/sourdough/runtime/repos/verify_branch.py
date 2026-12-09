@@ -8,7 +8,7 @@ import pathlib
 import secrets
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from sourdough.foundation.checks_config import (
@@ -38,22 +38,39 @@ _MAX_OUTPUT_TAIL_CHARS = 1500
 _VERIFY_TOKEN_TTL_NS = 300 * 1_000_000_000
 _ORACLE_PREFIXES = (".sourdough/oracles/", "/repo/.sourdough/oracles/")
 _ORACLE_UNLINK_BOOTSTRAP = (
-    "import shutil, sys; "
-    "p, root = sys.argv[1], sys.argv[2]; "
+    "import builtins, shutil, sys; "
+    "p, root, virt = sys.argv[1], sys.argv[2], sys.argv[3]; "
     "src = open(p, encoding='utf-8').read(); "
     "shutil.rmtree(root, ignore_errors=True); "
-    "sys.argv = ['<oracle>', *sys.argv[3:]]; "
-    "exec(compile(src, '<oracle>', 'exec'), {'__name__': '__main__'})"
+    "sys.argv = [virt, *sys.argv[4:]]; "
+    "ns = {'__name__': '__main__', '__file__': virt, '__package__': None, "
+    "'__spec__': None, '__cached__': None, '__builtins__': builtins}; "
+    "exec(compile(src, virt, 'exec'), ns)"
 )
 
 
-def _strip_oracle_prefix(arg: str) -> str | None:
-    clean = arg
+def _strip_leading_dot_slash(raw: str) -> str:
+    clean = raw
     while clean.startswith("./"):
         clean = clean[2:]
+    return clean
+
+
+def _strip_oracle_prefix(arg: str) -> str | None:
+    clean = _strip_leading_dot_slash(arg)
     for pref in _ORACLE_PREFIXES:
         if clean.startswith(pref):
             return clean[len(pref) :].lstrip("/")
+    return None
+
+
+def _oracle_cwd_rel(cwd_rel: str) -> str | None:
+    """Return path relative to .sourdough/oracles when cwd_rel points inside oracles dir."""
+    clean = _strip_leading_dot_slash(cwd_rel.strip()).strip("/")
+    if clean == ".sourdough/oracles":
+        return ""
+    if clean.startswith(".sourdough/oracles/"):
+        return clean[len(".sourdough/oracles/") :].strip("/")
     return None
 
 
@@ -62,17 +79,50 @@ def _is_python_interpreter(exe: str) -> bool:
     return name == "python" or name.startswith("python3")
 
 
-def _rewrite_oracle_argv(argv: tuple[str, ...], stage_dir: str) -> tuple[str, ...]:
+def _resolve_oracle_script_rel(arg: str, cwd_ora_rel: str | None) -> str | None:
+    direct = _strip_oracle_prefix(arg)
+    if direct:
+        return direct
+    if cwd_ora_rel is None or not arg or arg.startswith(("/", "-")):
+        return None
+    clean_arg = _strip_leading_dot_slash(arg)
+    joined = (
+        pathlib.PurePosixPath(cwd_ora_rel, clean_arg)
+        if cwd_ora_rel
+        else pathlib.PurePosixPath(clean_arg)
+    )
+    if ".." in joined.parts:
+        return None
+    return joined.as_posix().lstrip("/")
+
+
+def _rewrite_oracle_exec(spec: RepoCheckSpec, stage_dir: str) -> tuple[tuple[str, ...], str | None]:
+    argv = spec.argv
+    cwd_ora = _oracle_cwd_rel(spec.cwd_rel)
     if len(argv) >= 2 and _is_python_interpreter(argv[0]):
-        rel = _strip_oracle_prefix(argv[1])
+        rel = _resolve_oracle_script_rel(argv[1], cwd_ora)
         if rel:
             staged_script = f"{stage_dir}/{rel}"
-            return (argv[0], "-c", _ORACLE_UNLINK_BOOTSTRAP, staged_script, stage_dir, *argv[2:])
+            virt_file = f"/repo/.sourdough/oracles/{rel}"
+            # Stage dir is unlinked before exec; run from /repo when cwd_rel was inside oracles.
+            cwd_override = "/repo" if cwd_ora is not None else None
+            return (
+                argv[0],
+                "-c",
+                _ORACLE_UNLINK_BOOTSTRAP,
+                staged_script,
+                stage_dir,
+                virt_file,
+                *argv[2:],
+            ), cwd_override
     rewritten: list[str] = []
     for arg in argv:
         rel = _strip_oracle_prefix(arg)
         rewritten.append(f"{stage_dir}/{rel}" if rel else arg)
-    return tuple(rewritten)
+    cwd_override = (
+        (f"{stage_dir}/{cwd_ora}" if cwd_ora else stage_dir) if cwd_ora is not None else None
+    )
+    return tuple(rewritten), cwd_override
 
 
 def _policy_sha(policy: SandboxPolicy) -> str:
@@ -136,6 +186,19 @@ class SandboxBranchVerifier:
         self._clock: Clock = deps.clock or SystemClock()
         self._ids: IdGenerator = deps.ids or UuidIdGenerator()
 
+    def _exec(
+        self,
+        handle: SandboxHandle,
+        argv: tuple[str, ...],
+        *,
+        cwd: str = "/tmp",
+        env: dict[str, str] | None = None,
+        timeout: float = 15.0,
+    ) -> Any:
+        return self._deps.sandbox.start_exec(
+            handle, ExecRequest(argv=argv, cwd=cwd, env=env or {}, timeout_seconds=timeout)
+        ).wait(timeout_seconds=timeout + 5.0)
+
     def _stage_private_oracles(
         self,
         handle: SandboxHandle,
@@ -160,60 +223,36 @@ class SandboxBranchVerifier:
         )
         env = build_git_auth_env(proxy_url, ora_tok)
         try:
-            self._deps.sandbox.start_exec(
+            self._exec(
                 handle,
-                ExecRequest(
-                    argv=(
-                        "git",
-                        "clone",
-                        "--no-checkout",
-                        "--depth",
-                        "1",
-                        "--branch",
-                        cfg.repo.default_branch,
-                        proxy_url,
-                        tmp_git,
-                    ),
-                    cwd="/tmp",
-                    env=env,
-                    timeout_seconds=30.0,
+                (
+                    "git",
+                    "clone",
+                    "--no-checkout",
+                    "--depth",
+                    "1",
+                    "--branch",
+                    cfg.repo.default_branch,
+                    proxy_url,
+                    tmp_git,
                 ),
-            ).wait(timeout_seconds=35.0)
-            co = self._deps.sandbox.start_exec(
+                env=env,
+                timeout=30.0,
+            )
+            co = self._exec(
                 handle,
-                ExecRequest(
-                    argv=("git", "-C", tmp_git, "checkout", "HEAD", "--", ".sourdough/oracles"),
-                    cwd="/tmp",
-                    env=env,
-                    timeout_seconds=20.0,
-                ),
-            ).wait(timeout_seconds=25.0)
+                ("git", "-C", tmp_git, "checkout", "HEAD", "--", ".sourdough/oracles"),
+                env=env,
+                timeout=20.0,
+            )
             if co.exit_code == 0:
-                self._deps.sandbox.start_exec(
-                    handle,
-                    ExecRequest(
-                        argv=("mv", f"{tmp_git}/.sourdough/oracles", stage_dir),
-                        cwd="/tmp",
-                        timeout_seconds=15.0,
-                    ),
-                ).wait(timeout_seconds=20.0)
+                self._exec(handle, ("mv", f"{tmp_git}/.sourdough/oracles", stage_dir))
             else:
-                self._deps.sandbox.start_exec(
-                    handle,
-                    ExecRequest(argv=("mkdir", "-p", stage_dir), cwd="/tmp", timeout_seconds=10.0),
-                ).wait(timeout_seconds=15.0)
-            self._deps.sandbox.start_exec(
-                handle,
-                ExecRequest(
-                    argv=("chmod", "-R", "700", stage_dir), cwd="/tmp", timeout_seconds=10.0
-                ),
-            ).wait(timeout_seconds=15.0)
+                self._exec(handle, ("mkdir", "-p", stage_dir), timeout=10.0)
+            self._exec(handle, ("chmod", "-R", "700", stage_dir), timeout=10.0)
         finally:
             self._deps.tokens.revoke_shift(ora_sid)
-            self._deps.sandbox.start_exec(
-                handle,
-                ExecRequest(argv=("rm", "-rf", tmp_git), cwd="/tmp", timeout_seconds=10.0),
-            ).wait(timeout_seconds=15.0)
+            self._exec(handle, ("rm", "-rf", tmp_git), timeout=10.0)
 
     def _run_spec(
         self,
@@ -221,8 +260,11 @@ class SandboxBranchVerifier:
         spec: RepoCheckSpec,
         *,
         argv_override: tuple[str, ...] | None = None,
+        cwd_override: str | None = None,
     ) -> BranchCheckOutcome:
-        cwd = "/repo" if spec.cwd_rel in {"", "."} else f"/repo/{spec.cwd_rel.strip('/')}"
+        cwd = cwd_override or (
+            "/repo" if spec.cwd_rel in {"", "."} else f"/repo/{spec.cwd_rel.strip('/')}"
+        )
         res = self._deps.sandbox.start_exec(
             handle,
             ExecRequest(
@@ -265,8 +307,8 @@ class SandboxBranchVerifier:
         stage_dir = f"/tmp/.sd-ora-{secrets.token_hex(8)}"
         self._stage_private_oracles(handle, cfg=cfg, proxy_url=proxy_url, stage_dir=stage_dir)
         try:
-            argv = _rewrite_oracle_argv(spec.argv, stage_dir)
-            return self._run_spec(handle, spec, argv_override=argv)
+            argv, cwd_override = _rewrite_oracle_exec(spec, stage_dir)
+            return self._run_spec(handle, spec, argv_override=argv, cwd_override=cwd_override)
         finally:
             self._deps.sandbox.start_exec(
                 handle,

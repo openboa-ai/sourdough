@@ -16,7 +16,6 @@ from sourdough.foundation.contracts.state_models import WorkItemRecord
 from sourdough.foundation.contracts.types import normalize_agent_id, normalize_usd_micro
 
 SOFT_WRAP_UP_RATIO = 0.80
-_MAX_SUBTREE_NODES = 2000
 _MAX_ANCESTOR_DEPTH = 16
 
 
@@ -92,11 +91,11 @@ class MissionBudgetSnapshot:
 
 
 def collect_work_subtree_ids(uow: UnitOfWork, root_work_id: str) -> tuple[str, ...]:
-    """Return deduplicated (root + descendants) work_ids bounded against cycles."""
+    """Return deduplicated (root + all descendants) work_ids with cycle protection."""
     seen: set[str] = {root_work_id}
     ordered: list[str] = [root_work_id]
     queue: deque[str] = deque([root_work_id])
-    while queue and len(ordered) < _MAX_SUBTREE_NODES:
+    while queue:
         cur_id = queue.popleft()
         for child in uow.collab.list_children(cur_id):
             if child.work_id not in seen:
@@ -147,9 +146,8 @@ def evaluate_work_budget_in_uow(
     """Evaluate exact deduplicated subtree spend (persisted + live in-flight) against caps."""
     if not _has_any_budget_cap(work):
         return None
-    subtree_ids = collect_work_subtree_ids(uow, work.work_id)
     inflight_ids = tuple(r.shift_id for r in inflight_usage if r.shift_id)
-    usage = uow.collab.get_work_subtree_usage(subtree_ids, candidate_shift_ids=inflight_ids)
+    usage = uow.collab.get_work_subtree_usage((work.work_id,), candidate_shift_ids=inflight_ids)
     live_usd, live_tok = _inflight_subtree_delta(usage.shift_ids, inflight_usage, config)
     usd_used = usage.usd_used_minor + live_usd
     tokens_used = usage.tokens_used + live_tok
