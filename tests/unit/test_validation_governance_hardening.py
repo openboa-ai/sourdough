@@ -1586,14 +1586,13 @@ async def test_security_oracle_unlinked_outside_repo_and_no_count_side_channel(
         branch = "work/worker/oracle-exfil"
         candidate_probe = (
             "import pathlib, sys\n"
-            "def solve():\n"
-            "    if pathlib.Path('.sourdough/oracles/secret.py').exists():\n"
-            "        raise RuntimeError('LEAK_IN_REPO')\n"
-            "    if pathlib.Path('.git').exists():\n"
-            "        raise RuntimeError('LEAK_GIT_DIR')\n"
-            "    for _ in range(42):\n"
-            "        print('AssertionError: channel probe', file=sys.stderr)\n"
-            "    sys.exit(77)\n"
+            "if pathlib.Path('.sourdough/oracles/secret.py').exists():\n"
+            "    raise RuntimeError('LEAK_IN_REPO')\n"
+            "if pathlib.Path('.git').exists():\n"
+            "    raise RuntimeError('LEAK_GIT_DIR')\n"
+            "for _ in range(42):\n"
+            "    print('AssertionError: channel probe', file=sys.stderr)\n"
+            "sys.exit(77)\n"
         )
         assert (
             _push_branch_commit(
@@ -1602,12 +1601,11 @@ async def test_security_oracle_unlinked_outside_repo_and_no_count_side_channel(
             == 0
         )
         oracle_code = (
-            "import pathlib, sys\n"
-            "sys.path.insert(0, str(pathlib.Path('company').resolve()))\n"
+            "import pathlib, subprocess, sys\n"
             "assert not pathlib.Path('.sourdough/oracles').exists(), 'oracle_dir_present'\n"
             "assert not pathlib.Path('.git').exists(), 'git_dir_present'\n"
-            "import cand\n"
-            "cand.solve()\n"
+            "res = subprocess.run([sys.executable, 'company/cand.py'], check=False)\n"
+            "sys.exit(res.returncode)\n"
         )
         h.repo.write_file(
             RepoWriteRequest(
@@ -2433,21 +2431,14 @@ async def test_oracle_revision_binding_and_pending_approvals_behind_210_executed
 
 
 @pytest.mark.asyncio
-async def test_oracle_spoof_block_frame_isolation_and_human_gate_sql_filter(
-    tmp_path: pathlib.Path,
-) -> None:
-    """Block system-verifier hire/spoof, strip outer frame oracle src, and push human_gate SQL."""
-    from sourdough.foundation.contracts.state_models import ApprovalRequestRecord
-
+async def test_oracle_spoof_block_and_reserved_agent_ids(tmp_path: pathlib.Path) -> None:
+    """Block reserved system/board agent IDs and non-privileged system-verifier oracle reads."""
     h = _build_harness(tmp_path)
     try:
-        # 1. Reserved internal system/board prefixes cannot be hired as employees.
         for reserved in ("system", "system-verifier", "system_ops", "board", "board-admin"):
             with pytest.raises(ValidationFailedError, match="reserved"):
                 h.agents.hire(HireAgentInput(reserved, "Spoof", "default", "board:owner"))
 
-        # Even a principal literally named 'system-verifier' WITHOUT allow_oracle_access=True
-        # MUST be blocked (403) by the upload-pack oracle wall!
         repo_path = tmp_path / "data" / "repo.git"
         oracle_oid = _git(repo_path, "rev-parse", "main:.sourdough/oracles/check.py").stdout.strip()
         spoof_tok = h.tokens.mint(
@@ -2472,45 +2463,63 @@ async def test_oracle_spoof_block_frame_isolation_and_human_gate_sql_filter(
             ).status_code
             == 403
         )
+    finally:
+        h.close()
 
-        # 2. Candidate module imported by a Python oracle CANNOT read oracle source via f_back!
+
+@pytest.mark.asyncio
+async def test_oracle_launcher_import_process_and_sandbox_isolation(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Shadow shutil.py fails -I -S launcher; in-process import blocked; fresh sandbox/oracle."""
+    h = _build_harness(tmp_path)
+    try:
+        repo_path = tmp_path / "data" / "repo.git"
         h.agents.hire(HireAgentInput("emp", "Dev", "default", "board:owner", name="Emp"))
+        shadow_shutil = "raise RuntimeError('SHADOW_SHUTIL_HIJACKED_LAUNCHER')\n"
         cand_code = (
             "import os, sys\n"
-            "def solve():\n"
-            "    f = sys._getframe().f_back\n"
-            "    while f is not None:\n"
-            "        if not f.f_code.co_filename.endswith('/.sourdough/oracles/frame_ora.py'):\n"
-            "            for k, v in list(f.f_locals.items()):\n"
-            "                if isinstance(v, str) and 'TOP_SECRET_ORACLE_COMMENT' in v:\n"
-            "                    raise RuntimeError(f'LEAKED_OUTER:{k}')\n"
-            "                if k in {'_load', 'data', 'payload', 'src'}:\n"
-            "                    raise RuntimeError(f'LEAKED_VAR:{k}')\n"
-            "        f = f.f_back\n"
-            "    try:\n"
-            "        os.waitpid(-1, os.WNOHANG)\n"
-            "        raise RuntimeError('WRITER_CHILD_ALIVE')\n"
-            "    except ChildProcessError:\n"
-            "        pass\n"
-            "    try:\n"
-            "        os.read(3, 1)\n"
-            "        raise RuntimeError('FD3_STILL_OPEN')\n"
-            "    except OSError:\n"
-            "        pass\n"
-            "    return 42\n"
+            "try:\n"
+            "    os.read(3, 1)\n"
+            "    raise RuntimeError('FD3_STILL_OPEN')\n"
+            "except OSError:\n"
+            "    pass\n"
+            "print('42')\n"
         )
         oracle_src = (
             "from __future__ import annotations\n"
             "# TOP_SECRET_ORACLE_COMMENT_999\n"
-            "import sys\n"
-            "sys.path.insert(0, 'company')\n"
-            "import cand\n"
+            "import os, subprocess, sys\n"
             "assert __file__.endswith('/.sourdough/oracles/frame_ora.py')\n"
-            "assert cand.solve() == 42\n"
+            "# Verify writer child was reaped and outer frame holds zero source/loader locals.\n"
+            "try:\n"
+            "    os.waitpid(-1, os.WNOHANG)\n"
+            "    raise RuntimeError('WRITER_CHILD_ALIVE')\n"
+            "except ChildProcessError:\n"
+            "    pass\n"
+            "outer = sys._getframe().f_back\n"
+            "assert outer is not None\n"
+            "assert not ({'_load', 'data', 'payload', 'src'} & set(outer.f_locals))\n"
+            "# In-process import of candidate repo module MUST fail closed!\n"
+            "sys.path.insert(0, 'company')\n"
+            "try:\n"
+            "    import cand\n"
+            "    raise AssertionError('IN_PROCESS_IMPORT_NOT_BLOCKED')\n"
+            "except ImportError:\n"
+            "    pass\n"
+            "# Executing candidate across subprocess protection boundary succeeds!\n"
+            "cmd = [sys.executable, 'company/cand.py']\n"
+            "out = subprocess.check_output(cmd, text=True).strip()\n"
+            "assert out == '42', out\n"
         )
         br = "work/emp/frame-iso"
         assert (
-            _push_branch_commit(repo_path, br, {"company/cand.py": cand_code}, bypass_hook=True)[0]
+            _push_branch_commit(
+                repo_path,
+                br,
+                {"shutil.py": shadow_shutil, "company/cand.py": cand_code},
+                bypass_hook=True,
+            )[0]
             == 0
         )
         h.repo.write_file(
@@ -2525,11 +2534,16 @@ async def test_oracle_spoof_block_frame_isolation_and_human_gate_sql_filter(
                 "schema_version": 1,
                 "checks": [
                     {
+                        "name": "public_precheck",
+                        "argv": [sys.executable, "-c", "print('public ok')"],
+                        "paths_glob": ["**"],
+                    },
+                    {
                         "name": "frame_iso_oracle",
                         "argv": [sys.executable, "-u", ".sourdough/oracles/frame_ora.py"],
                         "paths_glob": ["**"],
                         "oracle": True,
-                    }
+                    },
                 ],
             }
         ).encode()
@@ -2556,6 +2570,23 @@ async def test_oracle_spoof_block_frame_isolation_and_human_gate_sql_filter(
                 time.sleep(0.05)
             port = srv.servers[0].sockets[0].getsockname()[1]
             rt = FakeSandboxRuntime(tmp_path / "sbx-frame")
+            acquired_ids: list[str] = []
+            released_ids: list[str] = []
+            orig_acq = rt.acquire
+            orig_rel = rt.release
+
+            def _track_acq(spec: SandboxSpec) -> Any:
+                h_sbx = orig_acq(spec)
+                acquired_ids.append(h_sbx.sandbox_id)
+                return h_sbx
+
+            def _track_rel(handle: Any, *, destroy: bool = False) -> None:
+                if destroy:
+                    released_ids.append(handle.sandbox_id)
+                orig_rel(handle, destroy=destroy)
+
+            rt.acquire = _track_acq  # type: ignore[method-assign]
+            rt.release = _track_rel  # type: ignore[method-assign]
             verifier = SandboxBranchVerifier(
                 BranchVerifierDeps(
                     sandbox=rt,
@@ -2572,11 +2603,24 @@ async def test_oracle_spoof_block_frame_isolation_and_human_gate_sql_filter(
                 changed_files=("company/cand.py",),
             )
             assert rep.passed is True, rep.checks
+            # Public check sandbox MUST be destroyed before oracle acquires a fresh sandbox!
+            assert len(acquired_ids) == 2 and len(set(acquired_ids)) == 2
+            assert released_ids == acquired_ids
         finally:
             srv.should_exit = True
             t.join(timeout=3.0)
+    finally:
+        h.close()
 
-        # 3. HumanGateVerifier finds older qualifying approval behind 210 newer rejected/other rows!
+
+@pytest.mark.asyncio
+async def test_human_gate_sql_filter_behind_210_noise_rows(tmp_path: pathlib.Path) -> None:
+    """HumanGateVerifier finds older qualifying approval behind 210 newer rejected/other rows."""
+    from sourdough.foundation.contracts.state_models import ApprovalRequestRecord
+
+    h = _build_harness(tmp_path)
+    try:
+        h.agents.hire(HireAgentInput("emp", "Dev", "default", "board:owner", name="Emp"))
         w_hg, _ = await h.work_board.create_item(
             CreateWorkInput(
                 title="Deep Approval History",
@@ -2706,3 +2750,139 @@ def test_oracle_manifest_rejects_unisolated_and_git_oracle_cache(
             )
     # Only the first request ran rev-list (oracle + all = 2 calls); subsequent 2 hit cache!
     assert rev_list_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_reparenting_out_of_capped_mission_and_exact_large_int_delegation(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Guard reparenting out of capped missions and preserve exact >2^53 integer delegation."""
+    # 1. Exact >2^53 integer overlap: gt 2^53 and lte 2^53+1 overlap at 2^53+1!
+    big_lo = 2**53  # 9007199254740992
+    big_hi = big_lo + 1  # 9007199254740993
+    delegator = [
+        ResolvedBinding(
+            binding=PolicyBindingRecord("b1", "agent:mgr", "p1", "grant", "*", "board", 1),
+            statements=(
+                PolicyStatementRecord("s1", "p1", "allow", "connector.demo.pay"),
+                PolicyStatementRecord(
+                    "s2",
+                    "p1",
+                    "require_approval",
+                    "connector.demo.pay",
+                    condition_json=json.dumps({"amount": {"gt": big_lo}}),
+                ),
+            ),
+        )
+    ]
+    with pytest.raises(PolicyDeniedError, match="requires approval"):
+        verify_non_escalating_delegation(
+            delegator_bindings=delegator,
+            candidate_statements=(
+                PolicyStatementRecord(
+                    "c1",
+                    "p2",
+                    "allow",
+                    "connector.demo.pay",
+                    condition_json=json.dumps({"amount": {"lte": big_hi}}),
+                ),
+            ),
+            candidate_resource_scope="*",
+            now_ns=10,
+        )
+    # Disjoint at exact boundary (gt 2^53 vs lte 2^53) IS permitted!
+    verify_non_escalating_delegation(
+        delegator_bindings=delegator,
+        candidate_statements=(
+            PolicyStatementRecord(
+                "c2",
+                "p2",
+                "allow",
+                "connector.demo.pay",
+                condition_json=json.dumps({"amount": {"lte": big_lo}}),
+            ),
+        ),
+        candidate_resource_scope="*",
+        now_ns=10,
+    )
+
+    # 2. Reparenting a task out of a budget-capped initiative requires Board or 'budget.manage'.
+    h = _build_harness(tmp_path)
+    try:
+        h.agents.hire(HireAgentInput("emp", "Dev", "default", "board:owner", name="Emp"))
+        h.agents.hire(HireAgentInput("cfo", "CFO", "default", "board:owner", name="CFO"))
+        _grant_actions(
+            h,
+            subject_id="agent:emp",
+            name="emp-work",
+            statements=(PolicyStatementRecord("ew1", "p", "allow", "work.*"),),
+        )
+        _grant_actions(
+            h,
+            subject_id="agent:cfo",
+            name="cfo-bud",
+            statements=(
+                PolicyStatementRecord("cb1", "p", "allow", "work.*"),
+                PolicyStatementRecord("cb2", "p", "allow", "budget.manage"),
+            ),
+        )
+        capped_init, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Capped Init",
+                kind="initiative",
+                created_by="board:owner",
+                budget_tokens=1000,
+            )
+        )
+        sub_epic, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Inner Work",
+                kind="work",
+                parent_id=capped_init.work_id,
+                created_by="board:owner",
+            )
+        )
+        uncapped_init, _ = await h.work_board.create_item(
+            CreateWorkInput(title="Uncapped Init", kind="initiative", created_by="board:owner")
+        )
+        task, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Capped Task",
+                kind="work",
+                parent_id=capped_init.work_id,
+                created_by="board:owner",
+                assignee_id="emp",
+            )
+        )
+        # Moving within the SAME capped initiative (to inner sub_epic) IS allowed for emp!
+        moved_in, _ = await h.work_board.update_item(
+            UpdateWorkInput(
+                work_id=task.work_id,
+                expected_version=task.version,
+                actor_id="agent:emp",
+                parent_id=sub_epic.work_id,
+            )
+        )
+        assert moved_in.parent_id == sub_epic.work_id
+        # Escaping capped_init into uncapped_init MUST be denied for emp (lacks budget.manage)!
+        with pytest.raises(PolicyDeniedError, match="reparent"):
+            await h.work_board.update_item(
+                UpdateWorkInput(
+                    work_id=task.work_id,
+                    expected_version=moved_in.version,
+                    actor_id="agent:emp",
+                    parent_id=uncapped_init.work_id,
+                )
+            )
+        # CFO holding explicit 'budget.manage' IS allowed to reparent out of capped_init!
+        moved_out, _ = await h.work_board.update_item(
+            UpdateWorkInput(
+                work_id=task.work_id,
+                expected_version=moved_in.version,
+                actor_id="agent:cfo",
+                parent_id=uncapped_init.work_id,
+            )
+        )
+        assert moved_out.parent_id == uncapped_init.work_id
+    finally:
+        h.close()

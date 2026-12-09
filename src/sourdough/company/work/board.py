@@ -33,6 +33,7 @@ from sourdough.company.work.models import (
     UpdateWorkInput,
     WorkBoardHooks,
     WorkItemDetails,
+    validate_work_budget_fields,
 )
 from sourdough.company.work.outcomes import (
     OutcomeRecordResult,
@@ -50,7 +51,6 @@ from sourdough.company.work.transitions import (
     record_review_feedback,
     resolve_work_governance_update,
     unresolved_blockers,
-    validate_work_budget_fields,
 )
 from sourdough.company.work.validation_spec import (
     assert_work_validation_satisfied,
@@ -484,6 +484,7 @@ class WorkBoardService:
         usd_set = req.budget_usd_minor_set or req.budget_usd_minor is not None
         tok_set = req.budget_tokens_set or req.budget_tokens is not None
         sh_set = req.budget_max_shifts_set or req.budget_max_shifts is not None
+        parent_set = req.parent_id is not None
         has_val = (
             self._has_work_grant(req.actor_id, "work.validation.manage", req.work_id)
             if spec_mut and not is_board
@@ -491,7 +492,7 @@ class WorkBoardService:
         )
         has_bud = (
             self._has_work_grant(req.actor_id, "budget.manage", req.work_id)
-            if (usd_set or tok_set or sh_set) and not is_board
+            if (usd_set or tok_set or sh_set or parent_set) and not is_board
             else False
         )
         return WorkGovernancePatch(
@@ -507,6 +508,8 @@ class WorkBoardService:
             budget_tokens=req.budget_tokens,
             budget_max_shifts_set=sh_set,
             budget_max_shifts=req.budget_max_shifts,
+            parent_id_set=parent_set,
+            next_parent_id=req.parent_id,
         )
 
     async def update_item(self, req: UpdateWorkInput) -> tuple[WorkItemRecord, tuple[str, ...]]:

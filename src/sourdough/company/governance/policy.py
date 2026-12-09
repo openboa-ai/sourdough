@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import Any, Literal, TypeGuard
 
 from sourdough.foundation.contracts.state_models import PolicyBindingRecord, PolicyStatementRecord
@@ -513,34 +515,34 @@ def _resource_pair_overlaps(c_scope: str, c_pat: str, d_scope: str, d_pat: str) 
     )
 
 
+def _exact_num(val: Any) -> Fraction | None:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return Fraction(val)
+    return Fraction(val) if isinstance(val, float) and math.isfinite(val) else None
+
+
 def _numeric_bounds(
     rules: Mapping[str, Any],
-) -> tuple[tuple[float, bool] | None, tuple[float, bool] | None]:
-    """Return ((lower, strict_lower), (upper, strict_upper)) bounds from a numeric rule."""
-    lower: tuple[float, bool] | None = None
-    upper: tuple[float, bool] | None = None
-    eq_val = rules.get("eq")
-    if _is_number(eq_val):
-        return (float(eq_val), False), (float(eq_val), False)
-    for op, is_strict in (("gte", False), ("gt", True)):
-        val = rules.get(op)
-        if _is_number(val):
-            cand = (float(val), is_strict)
-            if lower is None or cand[0] > lower[0] or (cand[0] == lower[0] and cand[1]):
-                lower = cand
-    for op, is_strict in (("lte", False), ("lt", True)):
-        val = rules.get(op)
-        if _is_number(val):
-            cand = (float(val), is_strict)
-            if upper is None or cand[0] < upper[0] or (cand[0] == upper[0] and cand[1]):
-                upper = cand
-    return lower, upper
+) -> tuple[tuple[Fraction, bool] | None, tuple[Fraction, bool] | None]:
+    if (eq_n := _exact_num(rules.get("eq"))) is not None:
+        return (eq_n, False), (eq_n, False)
+    lo_cands = [
+        (n, s)
+        for op, s in (("gte", False), ("gt", True))
+        if (n := _exact_num(rules.get(op))) is not None
+    ]
+    hi_cands = [
+        (n, s)
+        for op, s in (("lte", False), ("lt", True))
+        if (n := _exact_num(rules.get(op))) is not None
+    ]
+    lo = max(lo_cands, key=lambda x: (x[0], x[1])) if lo_cands else None
+    hi = min(hi_cands, key=lambda x: (x[0], not x[1])) if hi_cands else None
+    return lo, hi
 
 
-def _bounds_disjoint(lo: tuple[float, bool] | None, hi: tuple[float, bool] | None) -> bool:
-    if lo is None or hi is None:
-        return False
-    return hi[0] < lo[0] or (hi[0] == lo[0] and (lo[1] or hi[1]))
+def _bounds_disjoint(lo: tuple[Fraction, bool] | None, hi: tuple[Fraction, bool] | None) -> bool:
+    return bool(lo and hi and (hi[0] < lo[0] or (hi[0] == lo[0] and (lo[1] or hi[1]))))
 
 
 def _rules_provably_disjoint(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
