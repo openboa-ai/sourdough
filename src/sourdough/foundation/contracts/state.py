@@ -329,6 +329,9 @@ class ConnectorStore(Protocol):
         connector_id: str | None = None,
         action_names: Sequence[str] = (),
         action_suffix: str | None = None,
+        work_id: str | None = None,
+        idempotency_key: str | None = None,
+        min_created_at_ns: int | None = None,
         limit: int = 10,
     ) -> tuple[str, ...]: ...
     def count_outbox_for_connector(

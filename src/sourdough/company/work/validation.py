@@ -235,6 +235,9 @@ class StateQueryVerifier:
                     connector_id=conn_id,
                     action_names=action_names,
                     action_suffix=short_act if full_act is None else None,
+                    work_id=work.work_id,
+                    idempotency_key=assertion.idempotency_key,
+                    min_created_at_ns=work.created_at_ns,
                     limit=10,
                 )
             )

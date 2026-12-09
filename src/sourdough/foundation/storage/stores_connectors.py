@@ -16,7 +16,12 @@ from sourdough.foundation.contracts.state_models import (
 )
 from sourdough.foundation.errors import PreconditionFailedError
 from sourdough.foundation.storage.dialect import MAX_STORAGE_ROWS, insert_or_ignore
-from sourdough.foundation.storage.schema import connector_outbox_table, connectors_table
+from sourdough.foundation.storage.schema import (
+    connector_outbox_table,
+    connectors_table,
+    shifts_table,
+    work_items_table,
+)
 
 
 def _row_to_connector(row: RowMapping) -> ConnectorRecord:
@@ -279,12 +284,31 @@ class SqlConnectorStore:
         stmt = stmt.limit(max(1, min(limit, 5000)))
         return [_row_to_outbox(r) for r in self._conn.execute(stmt).mappings()]
 
+    def _work_subtree_shifts_subq(self, work_id: str) -> sa.Select[tuple[str]]:
+        w = work_items_table
+        base = sa.select(
+            w.c.work_id.label("work_id"),
+            sa.literal(0).label("depth"),
+        ).where(w.c.work_id == work_id)
+        cte = base.cte(name="outbox_work_subtree", recursive=True)
+        step = sa.select(
+            w.c.work_id.label("work_id"),
+            (cte.c.depth + 1).label("depth"),
+        ).where(w.c.parent_id == cte.c.work_id, cte.c.depth < 64)
+        cte = cte.union(step)
+        return sa.select(shifts_table.c.shift_id).where(
+            shifts_table.c.work_id.in_(sa.select(cte.c.work_id))
+        )
+
     def find_succeeded_outbox_ids(
         self,
         *,
         connector_id: str | None = None,
         action_names: Sequence[str] = (),
         action_suffix: str | None = None,
+        work_id: str | None = None,
+        idempotency_key: str | None = None,
+        min_created_at_ns: int | None = None,
         limit: int = 10,
     ) -> tuple[str, ...]:
         t = connector_outbox_table
@@ -295,6 +319,14 @@ class SqlConnectorStore:
         )
         if connector_id is not None:
             stmt = stmt.where(t.c.connector_id == connector_id)
+        if idempotency_key:
+            stmt = stmt.where(t.c.idempotency_key == idempotency_key.strip())
+        elif work_id:
+            stmt = stmt.where(t.c.shift_id.in_(self._work_subtree_shifts_subq(work_id)))
+            if min_created_at_ns is not None:
+                stmt = stmt.where(t.c.created_at_ns >= min_created_at_ns)
+        elif min_created_at_ns is not None:
+            stmt = stmt.where(t.c.created_at_ns >= min_created_at_ns)
         preds = []
         clean_names = [n for n in action_names if n]
         if clean_names:

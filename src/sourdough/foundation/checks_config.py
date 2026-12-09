@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import pathlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -15,6 +16,99 @@ CHECKS_MANIFEST_FILE = ".sourdough/checks.json"
 DEFAULT_CHECK_TIMEOUT_SECONDS = 60.0
 MAX_CHECK_TIMEOUT_SECONDS = 300.0
 _MAX_ORACLE_CLUSTERS = 10
+_SAFE_PY_BOOL_FLAGS = frozenset("BEIOPSbdqsuv")
+_ORACLE_PREFIXES = (".sourdough/oracles/", "/repo/.sourdough/oracles/")
+
+
+@dataclass(frozen=True, slots=True)
+class IsolatedPythonOracleCmd:
+    """Validated Python oracle command eligible for unlink-before-exec source isolation."""
+
+    interpreter: str
+    py_flags: tuple[str, ...]
+    script_rel: str
+    script_args: tuple[str, ...]
+    cwd_in_oracles: bool
+
+
+def _strip_dot_slash(raw: str) -> str:
+    while raw.startswith("./"):
+        raw = raw[2:]
+    return raw
+
+
+def _oracle_cwd_rel(cwd_rel: str) -> str | None:
+    clean = _strip_dot_slash(cwd_rel.strip()).strip("/")
+    if clean == ".sourdough/oracles":
+        return ""
+    if clean.startswith(".sourdough/oracles/"):
+        return clean[len(".sourdough/oracles/") :].strip("/")
+    return None
+
+
+def _resolve_oracle_rel(arg: str, cwd_ora_rel: str | None) -> str | None:
+    clean = _strip_dot_slash(arg)
+    for pref in _ORACLE_PREFIXES:
+        if clean.startswith(pref):
+            rel = clean[len(pref) :].lstrip("/")
+            return rel if rel and ".." not in pathlib.PurePosixPath(rel).parts else None
+    if cwd_ora_rel is None or not arg or arg.startswith(("/", "-")):
+        return None
+    joined = (
+        pathlib.PurePosixPath(cwd_ora_rel, clean) if cwd_ora_rel else pathlib.PurePosixPath(clean)
+    )
+    if ".." in joined.parts:
+        return None
+    return joined.as_posix().lstrip("/") or None
+
+
+def _parse_leading_py_flags(argv: Sequence[str]) -> tuple[tuple[str, ...], int] | None:
+    flags: list[str] = []
+    idx = 1
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok in {"-W", "-X"}:
+            if idx + 1 >= len(argv):
+                return None
+            flags.extend((tok, argv[idx + 1]))
+            idx += 2
+        elif tok.startswith(("-W", "-X")) and len(tok) > 2:
+            flags.append(tok)
+            idx += 1
+        elif tok.startswith("-"):
+            if len(tok) < 2 or not all(ch in _SAFE_PY_BOOL_FLAGS for ch in tok[1:]):
+                return None
+            flags.append(tok)
+            idx += 1
+        else:
+            return tuple(flags), idx
+    return None
+
+
+def parse_isolated_python_oracle_argv(
+    argv: Sequence[str], cwd_rel: str = "."
+) -> IsolatedPythonOracleCmd | None:
+    """Parse an oracle argv strictly as `python[3] [safe_flags...] <oracle_script> [args...]`."""
+    if len(argv) < 2:
+        return None
+    exe_name = pathlib.PurePosixPath(argv[0].replace("\\", "/")).name.lower()
+    if exe_name != "python" and not exe_name.startswith("python3"):
+        return None
+    parsed = _parse_leading_py_flags(argv)
+    if parsed is None:
+        return None
+    py_flags, script_idx = parsed
+    cwd_ora = _oracle_cwd_rel(cwd_rel)
+    rel = _resolve_oracle_rel(argv[script_idx], cwd_ora)
+    if not rel:
+        return None
+    return IsolatedPythonOracleCmd(
+        interpreter=argv[0],
+        py_flags=py_flags,
+        script_rel=rel,
+        script_args=tuple(argv[script_idx + 1 :]),
+        cwd_in_oracles=cwd_ora is not None,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +195,12 @@ def _parse_check_spec(item: object, idx: int) -> RepoCheckSpec:
             for tok in raw_argv
         )
     )
+    if touches_oracle and parse_isolated_python_oracle_argv(raw_argv, cwd_rel) is None:
+        raise ValidationFailedError(
+            f"Oracle check '{name}' must invoke a Python script under '{ORACLE_PATH_PREFIX}' "
+            "(e.g. ['python3', '-u', '.sourdough/oracles/check.py']) so Plane 1 can enforce "
+            "source isolation before execution."
+        )
     return RepoCheckSpec(
         name=name,
         argv=tuple(raw_argv),
@@ -185,9 +285,11 @@ def matches_check_paths(globs: Sequence[str], changed_files: Sequence[str]) -> b
 
 __all__ = [
     "CHECKS_MANIFEST_FILE",
+    "IsolatedPythonOracleCmd",
     "RepoCheckSpec",
     "RepoChecksManifest",
     "cluster_oracle_diagnostics",
     "matches_check_paths",
     "parse_checks_manifest",
+    "parse_isolated_python_oracle_argv",
 ]

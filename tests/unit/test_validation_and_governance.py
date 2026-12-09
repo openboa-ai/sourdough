@@ -793,6 +793,18 @@ async def _seed_non_code_evidence(h: _Harness, work_id: str, connector_id: str) 
         work_id=work_id,
     )
     with h.state.begin_write() as uow:
+        uow.scheduler.insert_shift(
+            ShiftRecord(
+                "sh-non-code-1",
+                "worker",
+                1,
+                "[]",
+                "succeeded",
+                h.clock.now_ns(),
+                finished_at_ns=h.clock.now_ns(),
+                work_id=work_id,
+            )
+        )
         uow.connectors.prepare_outbox(
             ConnectorOutboxRecord(
                 outbox_id="obx-1",
@@ -801,11 +813,12 @@ async def _seed_non_code_evidence(h: _Harness, work_id: str, connector_id: str) 
                 connector_id=connector_id,
                 action_name="connector.demo.send",
                 actor_id="agent:worker",
+                shift_id="sh-non-code-1",
                 state="succeeded",
                 attempt_count=1,
                 request_redacted_json="{}",
-                created_at_ns=1,
-                updated_at_ns=1,
+                created_at_ns=h.clock.now_ns(),
+                updated_at_ns=h.clock.now_ns(),
             )
         )
         # Strict SoD: self-approved DB row by assignee_id MUST NOT satisfy human_gate.

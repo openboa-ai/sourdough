@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import pathlib
 import secrets
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -16,6 +15,7 @@ from sourdough.foundation.checks_config import (
     cluster_oracle_diagnostics,
     matches_check_paths,
     parse_checks_manifest,
+    parse_isolated_python_oracle_argv,
 )
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.proxy import ShiftPrincipal
@@ -31,102 +31,74 @@ from sourdough.foundation.contracts.sandbox import (
     SandboxSpec,
 )
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
+from sourdough.foundation.errors import ValidationFailedError
 from sourdough.runtime.proxy.tokens import ShiftTokenRegistry
 from sourdough.runtime.repos.git_sync import build_git_auth_env, sync_repo_in_sandbox
 
 _MAX_OUTPUT_TAIL_CHARS = 1500
 _VERIFY_TOKEN_TTL_NS = 300 * 1_000_000_000
-_ORACLE_PREFIXES = (".sourdough/oracles/", "/repo/.sourdough/oracles/")
-_ORACLE_PIPE_BOOTSTRAP = (
-    'exec 3<"$1"; rm -rf "$2"; py="$3"; virt="$4"; shift 4; '
-    '"$py" -c "import marshal,sys; '
-    "sys.stdout.buffer.write(marshal.dumps(compile(sys.stdin.read(),sys.argv[1],'exec')))\" "
-    '"$virt" <&3 | '
-    'exec "$py" -c "import builtins,marshal,sys; '
-    "sys.argv=[sys.argv[1],*sys.argv[2:]]; "
-    "exec(marshal.loads(sys.stdin.buffer.read()),"
+_ORACLE_READER = (
+    "import builtins,marshal,os,sys\n"
+    "def _load():\n"
+    " data=sys.stdin.buffer.read()\n"
+    " try:\n"
+    "  os.waitpid(-1,0)\n"
+    " except ChildProcessError:\n"
+    "  pass\n"
+    " return marshal.loads(data)\n"
+    "sys.argv=[sys.argv[1],*sys.argv[2:]]\n"
+    "exec((_load,globals().pop('_load'))[0](),"
     "{'__name__':'__main__','__file__':sys.argv[0],'__package__':None,"
-    "'__spec__':None,'__cached__':None,'__builtins__':builtins})\" "
-    '"$virt" "$@" 3<&-'
+    "'__spec__':None,'__cached__':None,'__builtins__':builtins})\n"
+)
+_ORACLE_LAUNCHER = (
+    "import marshal,os,shutil,sys\n"
+    f"_R={_ORACLE_READER!r}\n"
+    "p,root,py,virt,nf=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4],int(sys.argv[5])\n"
+    "flags,rest=sys.argv[6:6+nf],sys.argv[6+nf:]\n"
+    "with open(p,encoding='utf-8') as fh:\n"
+    " src=fh.read()\n"
+    "shutil.rmtree(root,ignore_errors=True)\n"
+    "payload=marshal.dumps(compile(src,virt,'exec'))\n"
+    "del src\n"
+    "r,w=os.pipe()\n"
+    "if os.fork()==0:\n"
+    " os.close(r)\n"
+    " v=memoryview(payload)\n"
+    " while v:\n"
+    "  v=v[os.write(w,v):]\n"
+    " os.close(w)\n"
+    " os._exit(0)\n"
+    "os.close(w)\n"
+    "os.dup2(r,0)\n"
+    "os.close(r)\n"
+    "os.execvp(py,[py,*flags,'-c',_R,virt,*rest])\n"
 )
 
 
-def _strip_leading_dot_slash(raw: str) -> str:
-    clean = raw
-    while clean.startswith("./"):
-        clean = clean[2:]
-    return clean
-
-
-def _strip_oracle_prefix(arg: str) -> str | None:
-    clean = _strip_leading_dot_slash(arg)
-    for pref in _ORACLE_PREFIXES:
-        if clean.startswith(pref):
-            return clean[len(pref) :].lstrip("/")
-    return None
-
-
-def _oracle_cwd_rel(cwd_rel: str) -> str | None:
-    """Return path relative to .sourdough/oracles when cwd_rel points inside oracles dir."""
-    clean = _strip_leading_dot_slash(cwd_rel.strip()).strip("/")
-    if clean == ".sourdough/oracles":
-        return ""
-    if clean.startswith(".sourdough/oracles/"):
-        return clean[len(".sourdough/oracles/") :].strip("/")
-    return None
-
-
-def _is_python_interpreter(exe: str) -> bool:
-    name = pathlib.PurePosixPath(exe.replace("\\", "/")).name.lower()
-    return name == "python" or name.startswith("python3")
-
-
-def _resolve_oracle_script_rel(arg: str, cwd_ora_rel: str | None) -> str | None:
-    direct = _strip_oracle_prefix(arg)
-    if direct:
-        return direct
-    if cwd_ora_rel is None or not arg or arg.startswith(("/", "-")):
-        return None
-    clean_arg = _strip_leading_dot_slash(arg)
-    joined = (
-        pathlib.PurePosixPath(cwd_ora_rel, clean_arg)
-        if cwd_ora_rel
-        else pathlib.PurePosixPath(clean_arg)
-    )
-    if ".." in joined.parts:
-        return None
-    return joined.as_posix().lstrip("/")
-
-
 def _rewrite_oracle_exec(spec: RepoCheckSpec, stage_dir: str) -> tuple[tuple[str, ...], str | None]:
-    argv = spec.argv
-    cwd_ora = _oracle_cwd_rel(spec.cwd_rel)
-    if len(argv) >= 2 and _is_python_interpreter(argv[0]):
-        rel = _resolve_oracle_script_rel(argv[1], cwd_ora)
-        if rel:
-            staged_script = f"{stage_dir}/{rel}"
-            virt_file = f"/repo/.sourdough/oracles/{rel}"
-            # Stage dir is unlinked before exec; run from /repo when cwd_rel was inside oracles.
-            cwd_override = "/repo" if cwd_ora is not None else None
-            return (
-                "sh",
-                "-c",
-                _ORACLE_PIPE_BOOTSTRAP,
-                "_",
-                staged_script,
-                stage_dir,
-                argv[0],
-                virt_file,
-                *argv[2:],
-            ), cwd_override
-    rewritten: list[str] = []
-    for arg in argv:
-        rel = _strip_oracle_prefix(arg)
-        rewritten.append(f"{stage_dir}/{rel}" if rel else arg)
-    cwd_override = (
-        (f"{stage_dir}/{cwd_ora}" if cwd_ora else stage_dir) if cwd_ora is not None else None
-    )
-    return tuple(rewritten), cwd_override
+    """Rewrite oracle spec to execvp-isolated launcher; fail closed on unsupported forms."""
+    cmd = parse_isolated_python_oracle_argv(spec.argv, spec.cwd_rel)
+    if cmd is None:
+        raise ValidationFailedError(
+            f"Refusing unisolated oracle command for check '{spec.name}'; "
+            "oracles must invoke a Python script under '.sourdough/oracles/'."
+        )
+    staged_script = f"{stage_dir}/{cmd.script_rel}"
+    virt_file = f"/repo/.sourdough/oracles/{cmd.script_rel}"
+    cwd_override = "/repo" if cmd.cwd_in_oracles else None
+    return (
+        cmd.interpreter,
+        "-c",
+        _ORACLE_LAUNCHER,
+        staged_script,
+        stage_dir,
+        cmd.interpreter,
+        virt_file,
+        str(len(cmd.py_flags)),
+        *cmd.py_flags,
+        *cmd.script_args,
+    ), cwd_override
 
 
 def _policy_sha(policy: SandboxPolicy) -> str:

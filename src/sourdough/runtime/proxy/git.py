@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import pathlib
 import re
 import subprocess
 import threading
 import zlib
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from urllib.parse import parse_qs
@@ -30,6 +32,10 @@ from sourdough.runtime.proxy.tokens import ShiftTokenRegistry
 
 _GIT_SUBPROCESS_TIMEOUT_SECONDS = 60.0
 _WANT_OID_RE = re.compile(rb"want ([0-9a-f]{40})")
+_ORACLE_OID_CACHE_MAX = 32
+_ORACLE_OID_CACHE: OrderedDict[tuple[str, str], frozenset[str]] = OrderedDict()
+_ORACLE_OID_CACHE_LOCK = threading.Lock()
+_GIT_READ_SEMAPHORE = threading.BoundedSemaphore(8)
 
 
 def _decode_git_request_body(raw_body: bytes, content_encoding: str) -> bytes:
@@ -152,8 +158,26 @@ def _resolve_verified_hooks_dir(bare_repo_path: pathlib.Path) -> pathlib.Path | 
     return hooks_dir if override else None
 
 
-def _oracle_only_object_oids(bare_repo_path: pathlib.Path) -> set[str]:
-    """Return Git object OIDs reachable exclusively under Board-only .sourdough/oracles/**."""
+def _repo_refs_fingerprint(bare_repo_path: pathlib.Path) -> str:
+    """Fast O(refs) SHA-256 fingerprint of all refs in bare_repo_path for oracle-OID caching."""
+    proc = subprocess.run(
+        [
+            "git",
+            "--git-dir",
+            str(bare_repo_path),
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+        ],
+        capture_output=True,
+        check=False,
+        timeout=10.0,
+    )
+    if proc.returncode != 0:
+        return ""
+    return hashlib.sha256(proc.stdout).hexdigest()
+
+
+def _scan_oracle_only_object_oids(bare_repo_path: pathlib.Path) -> frozenset[str]:
     ora_proc = subprocess.run(
         [
             "git",
@@ -171,14 +195,14 @@ def _oracle_only_object_oids(bare_repo_path: pathlib.Path) -> set[str]:
         timeout=15.0,
     )
     if ora_proc.returncode != 0 or not ora_proc.stdout.strip():
-        return set()
-    oracle_oids: set[str] = set()
-    for line in ora_proc.stdout.splitlines():
-        parts = line.strip().split(" ", 1)
-        if len(parts) == 2 and is_oracle_path(parts[1]):
-            oracle_oids.add(parts[0])
+        return frozenset()
+    oracle_oids = {
+        parts[0]
+        for line in ora_proc.stdout.splitlines()
+        if len(parts := line.strip().split(" ", 1)) == 2 and is_oracle_path(parts[1])
+    }
     if not oracle_oids:
-        return set()
+        return frozenset()
     all_proc = subprocess.run(
         ["git", "--git-dir", str(bare_repo_path), "rev-list", "--objects", "--all"],
         capture_output=True,
@@ -191,7 +215,27 @@ def _oracle_only_object_oids(bare_repo_path: pathlib.Path) -> set[str]:
             parts = line.strip().split(" ", 1)
             if len(parts) == 2 and not is_oracle_path(parts[1]):
                 oracle_oids.discard(parts[0])
-    return oracle_oids
+    return frozenset(oracle_oids)
+
+
+def _oracle_only_object_oids(bare_repo_path: pathlib.Path) -> frozenset[str]:
+    """Return cached Git object OIDs reachable exclusively under .sourdough/oracles/**."""
+    refs_fp = _repo_refs_fingerprint(bare_repo_path)
+    cache_key = (str(bare_repo_path.resolve()), refs_fp)
+    if refs_fp:
+        with _ORACLE_OID_CACHE_LOCK:
+            cached = _ORACLE_OID_CACHE.get(cache_key)
+            if cached is not None:
+                _ORACLE_OID_CACHE.move_to_end(cache_key)
+                return cached
+    result = _scan_oracle_only_object_oids(bare_repo_path)
+    if refs_fp:
+        with _ORACLE_OID_CACHE_LOCK:
+            _ORACLE_OID_CACHE[cache_key] = result
+            _ORACLE_OID_CACHE.move_to_end(cache_key)
+            while len(_ORACLE_OID_CACHE) > _ORACLE_OID_CACHE_MAX:
+                _ORACLE_OID_CACHE.popitem(last=False)
+    return result
 
 
 def _wants_commit_or_tag(bare_repo_path: pathlib.Path, wanted_oids: Sequence[str]) -> bool:
@@ -246,11 +290,13 @@ def _enforce_oracle_upload_pack_wall(call: _GitCgiCall) -> None:
         return
     if call.principal.allow_oracle_access:
         return
+    raw_body = call.body
+    wanted = list(dict.fromkeys(m.decode("ascii") for m in _WANT_OID_RE.findall(raw_body)))
+    if not wanted:
+        return
     oracle_oids = _oracle_only_object_oids(call.bare_repo_path)
     if not oracle_oids:
         return
-    raw_body = call.body
-    wanted = [m.decode("ascii") for m in _WANT_OID_RE.findall(raw_body)]
     if any(oid in oracle_oids for oid in wanted):
         raise PolicyDeniedError(
             "Held-out oracle objects under '.sourdough/oracles/**' cannot be fetched "
@@ -360,8 +406,9 @@ async def handle_git_proxy(request: Request, *, deps: GitProxyDeps) -> Response:
                         pushed = [br for br, sha in after.items() if before.get(br) != sha]
                         tracker.record(principal.shift_id, pushed)
                     return result
-            _enforce_oracle_upload_pack_wall(call)
-            return _run_git_http_backend(call)
+            with _GIT_READ_SEMAPHORE:
+                _enforce_oracle_upload_pack_wall(call)
+                return _run_git_http_backend(call)
 
         status, headers, payload = await asyncio.to_thread(_invoke)
         return Response(content=payload, status_code=status, headers=headers)

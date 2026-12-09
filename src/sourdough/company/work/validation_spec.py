@@ -62,11 +62,14 @@ class StateQueryAssertion(_StrictAssertionModel):
     min_count: StrictInt = Field(default=1, ge=1)
     action: str | None = None
     connector_name: str | None = None
+    idempotency_key: str | None = None
 
     @model_validator(mode="after")
     def _validate_query_params(self) -> StateQueryAssertion:
         if self.query == "outbox_confirmed" and (not self.action or not self.action.strip()):
             raise ValueError("state_query 'outbox_confirmed' requires non-empty 'action'.")
+        if self.idempotency_key is not None and not self.idempotency_key.strip():
+            raise ValueError("state_query 'idempotency_key' must be non-empty when provided.")
         return self
 
 

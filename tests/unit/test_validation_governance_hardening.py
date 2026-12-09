@@ -1834,8 +1834,18 @@ async def test_security_wildcard_delegation_budget_authority_nonwork_checks_and_
         )
         main_res = await real_val.validate_work(w_main_fail.work_id, actor_id="board:owner")
         assert main_res.passed is False
+    finally:
+        h.close()
 
-        # 4. outbox_confirmed finds matching record even behind >500 newer unrelated outbox rows!
+
+@pytest.mark.asyncio
+async def test_outbox_confirmed_work_binding_and_idempotency_key(
+    tmp_path: pathlib.Path,
+) -> None:
+    """outbox_confirmed binds to current work shifts (rejecting historical/unrelated rows)."""
+    h = _build_harness(tmp_path)
+    try:
+        h.agents.hire(HireAgentInput("emp", "Dev", "default", "board:owner", name="Emp"))
         demo = h.connectors.register_connector(
             RegisterConnectorInput(
                 name="demo", adapter_type="demo", environment="sandbox", config={}
@@ -1846,39 +1856,9 @@ async def test_security_wildcard_delegation_budget_authority_nonwork_checks_and_
                 name="noise", adapter_type="demo", environment="sandbox", config={}
             )
         )
-        with h.state.begin_write() as uow:
-            uow.connectors.prepare_outbox(
-                ConnectorOutboxRecord(
-                    outbox_id="obx-old-target",
-                    idempotency_key="ik-old",
-                    request_hash="h-old",
-                    connector_id=demo.connector_id,
-                    action_name="send",
-                    actor_id="agent:emp",
-                    state="succeeded",
-                    attempt_count=1,
-                    request_redacted_json="{}",
-                    created_at_ns=1,
-                    updated_at_ns=1,
-                )
-            )
-            for i in range(520):
-                uow.connectors.prepare_outbox(
-                    ConnectorOutboxRecord(
-                        outbox_id=f"obx-noise-{i:04d}",
-                        idempotency_key=f"ik-n-{i}",
-                        request_hash=f"h-n-{i}",
-                        connector_id=other.connector_id,
-                        action_name="ping",
-                        actor_id="agent:emp",
-                        state="succeeded",
-                        attempt_count=1,
-                        request_redacted_json="{}",
-                        created_at_ns=100 + i,
-                        updated_at_ns=100 + i,
-                    )
-                )
-            uow.commit()
+        w_other, _ = await h.work_board.create_item(
+            CreateWorkInput(title="Unrelated Work", created_by="board:owner")
+        )
         w_obx, _ = await h.work_board.create_item(
             CreateWorkInput(
                 title="Deep Outbox Evidence",
@@ -1896,8 +1876,121 @@ async def test_security_wildcard_delegation_budget_authority_nonwork_checks_and_
                 ),
             )
         )
+        with h.state.begin_write() as uow:
+            uow.scheduler.insert_shift(
+                ShiftRecord(
+                    "sh-other",
+                    "emp",
+                    1,
+                    "[]",
+                    "succeeded",
+                    w_obx.created_at_ns,
+                    work_id=w_other.work_id,
+                )
+            )
+            # Historical pre-work outbox AND unrelated-work outbox MUST NOT satisfy w_obx!
+            uow.connectors.prepare_outbox(
+                ConnectorOutboxRecord(
+                    outbox_id="obx-hist-prework",
+                    idempotency_key="ik-hist",
+                    request_hash="h-hist",
+                    connector_id=demo.connector_id,
+                    action_name="send",
+                    actor_id="agent:emp",
+                    state="succeeded",
+                    attempt_count=1,
+                    request_redacted_json="{}",
+                    created_at_ns=1,
+                    updated_at_ns=1,
+                )
+            )
+            uow.connectors.prepare_outbox(
+                ConnectorOutboxRecord(
+                    outbox_id="obx-other-work",
+                    idempotency_key="ik-other",
+                    request_hash="h-other",
+                    connector_id=demo.connector_id,
+                    action_name="send",
+                    actor_id="agent:emp",
+                    shift_id="sh-other",
+                    state="succeeded",
+                    attempt_count=1,
+                    request_redacted_json="{}",
+                    created_at_ns=w_obx.created_at_ns + 1,
+                    updated_at_ns=w_obx.created_at_ns + 1,
+                )
+            )
+            uow.commit()
+        assert not (await h.validation.validate_work(w_obx.work_id, actor_id="board:owner")).passed
+
+        with h.state.begin_write() as uow:
+            uow.scheduler.insert_shift(
+                ShiftRecord(
+                    "sh-w-obx",
+                    "emp",
+                    1,
+                    "[]",
+                    "succeeded",
+                    w_obx.created_at_ns,
+                    work_id=w_obx.work_id,
+                )
+            )
+            uow.connectors.prepare_outbox(
+                ConnectorOutboxRecord(
+                    outbox_id="obx-work-target",
+                    idempotency_key="ik-work-target",
+                    request_hash="h-work-target",
+                    connector_id=demo.connector_id,
+                    action_name="send",
+                    actor_id="agent:emp",
+                    shift_id="sh-w-obx",
+                    state="succeeded",
+                    attempt_count=1,
+                    request_redacted_json="{}",
+                    created_at_ns=w_obx.created_at_ns + 2,
+                    updated_at_ns=w_obx.created_at_ns + 2,
+                )
+            )
+            for i in range(520):
+                uow.connectors.prepare_outbox(
+                    ConnectorOutboxRecord(
+                        outbox_id=f"obx-noise-{i:04d}",
+                        idempotency_key=f"ik-n-{i}",
+                        request_hash=f"h-n-{i}",
+                        connector_id=other.connector_id,
+                        action_name="ping",
+                        actor_id="agent:emp",
+                        state="succeeded",
+                        attempt_count=1,
+                        request_redacted_json="{}",
+                        created_at_ns=w_obx.created_at_ns + 100 + i,
+                        updated_at_ns=w_obx.created_at_ns + 100 + i,
+                    )
+                )
+            uow.commit()
         obx_res = await h.validation.validate_work(w_obx.work_id, actor_id="board:owner")
         assert obx_res.passed is True
+
+        # Explicit Board-pinned idempotency_key binds strictly to that exact key.
+        w_key, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Exact Idempotency Key Outbox",
+                created_by="board:owner",
+                validation_spec_json=json.dumps(
+                    {
+                        "assertions": [
+                            {
+                                "kind": "state_query",
+                                "query": "outbox_confirmed",
+                                "action": "connector.demo.send",
+                                "idempotency_key": "ik-work-target",
+                            }
+                        ]
+                    }
+                ),
+            )
+        )
+        assert (await h.validation.validate_work(w_key.work_id, actor_id="board:owner")).passed
     finally:
         h.close()
 
@@ -2391,7 +2484,14 @@ async def test_oracle_spoof_block_frame_isolation_and_human_gate_sql_filter(
             "            for k, v in list(f.f_locals.items()):\n"
             "                if isinstance(v, str) and 'TOP_SECRET_ORACLE_COMMENT' in v:\n"
             "                    raise RuntimeError(f'LEAKED_OUTER:{k}')\n"
+            "                if k in {'_load', 'data', 'payload', 'src'}:\n"
+            "                    raise RuntimeError(f'LEAKED_VAR:{k}')\n"
             "        f = f.f_back\n"
+            "    try:\n"
+            "        os.waitpid(-1, os.WNOHANG)\n"
+            "        raise RuntimeError('WRITER_CHILD_ALIVE')\n"
+            "    except ChildProcessError:\n"
+            "        pass\n"
             "    try:\n"
             "        os.read(3, 1)\n"
             "        raise RuntimeError('FD3_STILL_OPEN')\n"
@@ -2426,7 +2526,7 @@ async def test_oracle_spoof_block_frame_isolation_and_human_gate_sql_filter(
                 "checks": [
                     {
                         "name": "frame_iso_oracle",
-                        "argv": [sys.executable, ".sourdough/oracles/frame_ora.py"],
+                        "argv": [sys.executable, "-u", ".sourdough/oracles/frame_ora.py"],
                         "paths_glob": ["**"],
                         "oracle": True,
                     }
@@ -2530,3 +2630,79 @@ async def test_oracle_spoof_block_frame_isolation_and_human_gate_sql_filter(
         assert res.passed is True
     finally:
         h.close()
+
+
+def test_oracle_manifest_rejects_unisolated_and_git_oracle_cache(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject non-isolated oracle commands and cache oracle OID scans by repo refs."""
+    from sourdough.foundation.checks_config import parse_checks_manifest
+    from sourdough.runtime.proxy import git as git_proxy
+
+    for bad_argv in (
+        ["sh", ".sourdough/oracles/check.sh"],
+        ["python3", "-c", "print(1)"],
+        ["python3", "-m", "pytest", ".sourdough/oracles/check.py"],
+        ["python3", "company/not_oracle.py"],
+    ):
+        raw = json.dumps(
+            {
+                "schema_version": 1,
+                "checks": [{"name": "bad", "argv": bad_argv, "oracle": True}],
+            }
+        ).encode()
+        with pytest.raises(ValidationFailedError, match="source isolation"):
+            parse_checks_manifest(raw)
+
+    # Leading flags (-u, -W ignore) are accepted cleanly.
+    good = parse_checks_manifest(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "checks": [
+                    {
+                        "name": "good",
+                        "argv": ["python3", "-u", "-W", "ignore", ".sourdough/oracles/check.py"],
+                        "oracle": True,
+                    }
+                ],
+            }
+        ).encode()
+    )
+    assert len(good.checks) == 1 and good.checks[0].oracle is True
+
+    # Verify empty upload-pack skips rev-list AND repeated requests hit the ref-keyed OID cache.
+    rp = tmp_path / "cache_repo.git"
+    LocalGitRepoStore(rp).ensure_repo(
+        initial_files={".sourdough/oracles/check.py": b"assert True\n", "CHARTER.md": b"hi\n"}
+    )
+    rev_list_calls = 0
+    orig_run = subprocess.run
+
+    def _counting_run(*args: Any, **kwargs: Any) -> Any:
+        nonlocal rev_list_calls
+        cmd = args[0] if args else kwargs.get("args", ())
+        if isinstance(cmd, (list, tuple)) and "rev-list" in cmd:
+            rev_list_calls += 1
+        return orig_run(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _counting_run)
+    git_proxy._ORACLE_OID_CACHE.clear()
+    principal = ShiftPrincipal("inst", "emp", "sh-c", 1, 10**19, "ro", "agents/emp")
+    # Empty body -> zero rev-list calls!
+    git_proxy._enforce_oracle_upload_pack_wall(
+        git_proxy._GitCgiCall(rp, "POST", "git-upload-pack", "", "", b"", principal, "main")
+    )
+    assert rev_list_calls == 0
+
+    head_sha = _git(rp, "rev-parse", "refs/heads/main").stdout.strip()
+    body = f"0032want {head_sha}\n00000009done\n".encode("ascii")
+    for _ in range(3):
+        with pytest.raises(PolicyDeniedError, match="filter=blob:none"):
+            git_proxy._enforce_oracle_upload_pack_wall(
+                git_proxy._GitCgiCall(
+                    rp, "POST", "git-upload-pack", "", "", body, principal, "main"
+                )
+            )
+    # Only the first request ran rev-list (oracle + all = 2 calls); subsequent 2 hit cache!
+    assert rev_list_calls == 2
