@@ -267,6 +267,7 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
   const [charterRaw, setCharterRaw] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draftContent, setDraftContent] = useState("");
+  const [draftBaseSha, setDraftBaseSha] = useState<string | null>(null);
   const [commitMsg, setCommitMsg] = useState("");
   const [saving, setSaving] = useState(false);
   const [conflictMsg, setConflictMsg] = useState<string | null>(null);
@@ -293,6 +294,7 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
     const result = await charterQuery.refetch();
     if (result.data) {
       setDraftContent(result.data.content);
+      setDraftBaseSha(result.data.blob_sha);
       setConflictMsg(null);
     }
   };
@@ -305,7 +307,7 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
       const res = await client.writeRepoFile({
         path: "CHARTER.md",
         content: draftContent,
-        expected_blob_sha: charter.blob_sha,
+        expected_blob_sha: draftBaseSha ?? charter.blob_sha,
         message: commitMsg.trim() || "chore(board): update CHARTER.md",
       });
       queryClient.setQueryData<RepoFileContent>(charterQueryKey, {
@@ -316,6 +318,7 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
       });
       void queryClient.invalidateQueries({ queryKey: REPO_DETAIL_QUERY_ROOT });
       setEditing(false);
+      setDraftBaseSha(null);
       setCommitMsg("");
       pushToast("Saved CHARTER.md and notified Executive Lead.");
       await refreshAll();
@@ -361,6 +364,7 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
                 emphasis="soft"
                 onClick={() => {
                   setDraftContent(charter.content);
+                  setDraftBaseSha(charter.blob_sha);
                   setConflictMsg(null);
                   setEditing(true);
                 }}
@@ -401,6 +405,7 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
           onCommitMsgChange={setCommitMsg}
           onCancelEdit={() => {
             setEditing(false);
+            setDraftBaseSha(null);
             setConflictMsg(null);
             if (charter) setDraftContent(charter.content);
           }}
