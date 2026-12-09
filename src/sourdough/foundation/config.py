@@ -480,6 +480,37 @@ class ConfigManager:
             env_overrides=env_overrides,
         )
 
+    def preview_effective(
+        self,
+        patch: Mapping[str, Any],
+        *,
+        base_hash: str,
+        replace_paths: Sequence[str] = (),
+    ) -> tuple[ConfigSnapshot, RuntimeConfig]:
+        """Validate CAS + RFC 7396 patch and return (current_snapshot, proposed_effective)."""
+        cur_snap = self.get()
+        if base_hash != cur_snap.base_hash:
+            raise VersionConflictError(
+                "Configuration changed concurrently (stale base_hash).",
+                hint="Call GET /v1/admin/config to refresh base_hash before retrying.",
+            )
+        authored = self._read_authored()
+        if base_hash != compute_config_hash(authored):
+            raise VersionConflictError(
+                "Configuration changed concurrently (stale base_hash).",
+                hint="Call GET /v1/admin/config to refresh base_hash before retrying.",
+            )
+        merged = apply_rfc7396_patch(authored, patch, replace_paths=replace_paths)
+        try:
+            validated = RuntimeConfig.model_validate(merged).model_dump(mode="json")
+        except ValidationError as exc:
+            raise ValidationFailedError(
+                f"RuntimeConfig validation failed: {exc}",
+                hint="Verify field types, SecretRef syntax, and values against json_schema.",
+            ) from None
+        effective = self._build_effective(validated, collect_env_overrides(self._environ))
+        return cur_snap, effective
+
     def patch(
         self,
         patch: Mapping[str, Any],

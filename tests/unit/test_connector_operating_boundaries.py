@@ -917,3 +917,54 @@ def test_parse_connector_preset_manifest_normalizes_legacy_default_environment()
                 "default_environment": "bogus",
             }
         )
+
+
+def test_autonomous_effect_policy_gate_evaluates_proposed_config(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Simultaneous policy elevation + sandbox/budget weakening evaluates proposed config."""
+    from sourdough.foundation.errors import PreconditionFailedError
+
+    rt = build_control_plane(
+        tmp_path / "data", sandbox_override=FakeSandboxRuntime(tmp_path / "sbx")
+    )
+    try:
+        assert rt.readiness is not None
+        base_cfg = rt.config_manager.current_config()
+        weakened = RuntimeConfig.model_validate(
+            {
+                **base_cfg.model_dump(mode="json"),
+                "sandbox": {
+                    **base_cfg.sandbox.model_dump(mode="json"),
+                    "policy": {
+                        **base_cfg.sandbox.policy.model_dump(mode="json"),
+                        "allow_network": True,
+                    },
+                },
+                "company": {
+                    **base_cfg.company.model_dump(mode="json"),
+                    "external_effect_policy": {
+                        **base_cfg.company.external_effect_policy.model_dump(mode="json"),
+                        "external_commit": "allow",
+                    },
+                },
+            }
+        )
+        # Verify evaluate(proposed_config=weakened) catches the L2 sandbox isolation failure
+        # even though current persisted config has allow_network=False.
+        cur_checks = {c.check_id: c.status for c in rt.readiness.evaluate().checks}
+        prop_checks = {
+            c.check_id: c.status for c in rt.readiness.evaluate(proposed_config=weakened).checks
+        }
+        assert cur_checks["sandbox_isolation_hardened"] == "passed"
+        assert prop_checks["sandbox_isolation_hardened"] == "failed"
+
+        with pytest.raises(PreconditionFailedError, match="sandbox_isolation_hardened"):
+            rt.readiness.enforce_autonomous_effect_policy_gate(
+                previous_policy=base_cfg.company.external_effect_policy.model_dump(),
+                proposed_policy=weakened.company.external_effect_policy.model_dump(),
+                proposed_config=weakened,
+                actor_id="board:owner",
+            )
+    finally:
+        rt.state.close()

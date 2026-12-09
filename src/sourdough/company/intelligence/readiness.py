@@ -259,6 +259,14 @@ class ReadinessServiceHooks:
     ids: IdGenerator | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _L5GateSpec:
+    subject_label: str
+    audit_action: str
+    resource: str
+    dedupe_key: str
+
+
 class ReadinessService:
     """Evaluates 8-pillar L1-L5 Company Readiness, enforces L5 live gate, and assigns fixes."""
 
@@ -348,10 +356,11 @@ class ReadinessService:
         persist_report: bool = False,
         actor_id: str = "system",
         proposed_connectors: Sequence[ConnectorRecord] = (),
+        proposed_config: RuntimeConfig | None = None,
     ) -> CompanyReadinessReport:
         """Run deterministic ($0) + optional prior-grounded semantic Readiness evaluation."""
         now_ns = self._clock.now_ns()
-        cfg = self._config_provider()
+        cfg = proposed_config if proposed_config is not None else self._config_provider()
         ctx = collect_probe_context(
             state=self._state,
             config=cfg,
@@ -513,12 +522,10 @@ class ReadinessService:
 
     def _enforce_l5_gate(
         self,
+        spec: _L5GateSpec,
         *,
-        subject_label: str,
-        audit_action: str,
-        resource: str,
-        dedupe_key: str,
         proposed_connectors: Sequence[ConnectorRecord] = (),
+        proposed_config: RuntimeConfig | None = None,
         override_readiness_gate: bool = False,
         override_reason: str | None = None,
         actor_id: str | None = None,
@@ -527,13 +534,14 @@ class ReadinessService:
             include_custom=False,
             persist_report=False,
             proposed_connectors=proposed_connectors,
+            proposed_config=proposed_config,
         )
         if report.level == "L5":
             return
         failing_ids = [c.check_id for c in report.checks if c.status == "failed"]
         if not override_readiness_gate:
             raise PreconditionFailedError(
-                f"Cannot {subject_label} at Readiness {report.level} ({report.level_label}); "
+                f"Cannot {spec.subject_label} at Readiness {report.level} ({report.level_label}); "
                 "Readiness L5 (Live-Ready) is required. "
                 f"Failing checks: {', '.join(failing_ids[:8])}.",
                 hint=(
@@ -566,8 +574,8 @@ class ReadinessService:
                     uow,
                     AuditEventInput(
                         actor_id=actor_id,
-                        action=audit_action,
-                        resource=resource,
+                        action=spec.audit_action,
+                        resource=spec.resource,
                         outcome="allowed",
                         reason_code="readiness_l5_override",
                         metadata=meta,
@@ -581,8 +589,8 @@ class ReadinessService:
                         occurred_at_ns=now_ns,
                         actor_id=actor_id,
                         shift_id=None,
-                        action=audit_action,
-                        resource=resource,
+                        action=spec.audit_action,
+                        resource=spec.resource,
                         outcome="allowed",
                         reason_code="readiness_l5_override",
                         trace_id="",
@@ -594,11 +602,11 @@ class ReadinessService:
                     signal_id=self._ids.new_id("sig"),
                     category="readiness",
                     severity="warning",
-                    dedupe_key=dedupe_key,
-                    resource_ref=resource,
+                    dedupe_key=spec.dedupe_key,
+                    resource_ref=spec.resource,
                     status="open",
                     summary=(
-                        f"Board ({actor_id}) overrode Readiness L5 gate to {subject_label} "
+                        f"Board ({actor_id}) overrode Readiness L5 gate to {spec.subject_label} "
                         f"at {report.level}: {clean_reason}"
                     ),
                     details_json=json.dumps(meta, sort_keys=True, ensure_ascii=False),
@@ -626,12 +634,14 @@ class ReadinessService:
         ):
             return
         self._enforce_l5_gate(
-            subject_label=(
-                f"promote connector '{connector_name}' to ledger_authority='authoritative'"
+            _L5GateSpec(
+                subject_label=(
+                    f"promote connector '{connector_name}' to ledger_authority='authoritative'"
+                ),
+                audit_action="connector.authoritative_readiness_override",
+                resource=f"connector:{connector_name}",
+                dedupe_key=f"readiness:authoritative_override:{connector_name}",
             ),
-            audit_action="connector.authoritative_readiness_override",
-            resource=f"connector:{connector_name}",
-            dedupe_key=f"readiness:authoritative_override:{connector_name}",
             proposed_connectors=(proposed_connector,) if proposed_connector is not None else (),
             override_readiness_gate=override_readiness_gate,
             override_reason=override_reason,
@@ -643,6 +653,7 @@ class ReadinessService:
         *,
         previous_policy: Mapping[str, str],
         proposed_policy: Mapping[str, str],
+        proposed_config: RuntimeConfig | None = None,
         override_readiness_gate: bool = False,
         override_reason: str | None = None,
         actor_id: str | None = None,
@@ -658,10 +669,13 @@ class ReadinessService:
         elevated_desc = ", ".join(f"{k}=allow" for k in elevated)
         label = f"enable autonomous external_effect_policy ({elevated_desc})"
         self._enforce_l5_gate(
-            subject_label=label,
-            audit_action="config.effect_policy_readiness_override",
-            resource="config:company.external_effect_policy",
-            dedupe_key="readiness:effect_policy_override:company",
+            _L5GateSpec(
+                subject_label=label,
+                audit_action="config.effect_policy_readiness_override",
+                resource="config:company.external_effect_policy",
+                dedupe_key="readiness:effect_policy_override:company",
+            ),
+            proposed_config=proposed_config,
             override_readiness_gate=override_readiness_gate,
             override_reason=override_reason,
             actor_id=actor_id,

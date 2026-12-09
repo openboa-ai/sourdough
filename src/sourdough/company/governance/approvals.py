@@ -423,28 +423,17 @@ class ApprovalService:
             patch_dict = dict(payload_obj["patch"])
             rep_paths = tuple(payload_obj.get("replace_paths") or ())
             if self._autonomous_effect_policy_gate is not None:
-                cur_snap = self._config_mgr.get()
-                if base_hash.strip() != cur_snap.base_hash:
-                    raise VersionConflictError(
-                        "Configuration changed concurrently (stale base_hash)."
-                    )
-                merged = apply_rfc7396_patch(
-                    cur_snap.config.model_dump(mode="json"), patch_dict, replace_paths=rep_paths
+                cur_snap, proposed_cfg = self._config_mgr.preview_effective(
+                    patch_dict, base_hash=base_hash.strip(), replace_paths=rep_paths
                 )
-                prop_comp = merged.get("company")
-                prop_eff = (
-                    prop_comp.get("external_effect_policy")
-                    if isinstance(prop_comp, Mapping)
-                    else None
+                self._autonomous_effect_policy_gate(
+                    previous_policy=cur_snap.config.company.external_effect_policy.model_dump(),
+                    proposed_policy=proposed_cfg.company.external_effect_policy.model_dump(),
+                    proposed_config=proposed_cfg,
+                    override_readiness_gate=False,
+                    override_reason=None,
+                    actor_id=approver_id,
                 )
-                if isinstance(prop_eff, Mapping):
-                    self._autonomous_effect_policy_gate(
-                        previous_policy=cur_snap.config.company.external_effect_policy.model_dump(),
-                        proposed_policy=prop_eff,
-                        override_readiness_gate=False,
-                        override_reason=None,
-                        actor_id=approver_id,
-                    )
             snap = self._config_mgr.patch(
                 patch_dict,
                 base_hash=base_hash.strip(),

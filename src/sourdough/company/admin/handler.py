@@ -24,7 +24,6 @@ from sourdough.company.governance import (
     resolve_active_executive_targets,
 )
 from sourdough.foundation.config import ConfigManager
-from sourdough.foundation.config_patch import apply_rfc7396_patch
 from sourdough.foundation.contracts.admin import (
     BackendPortHealthDto,
     ConfigPatchResponseDto,
@@ -53,7 +52,6 @@ from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock
 from sourdough.foundation.errors import (
     PreconditionFailedError,
     ValidationFailedError,
-    VersionConflictError,
 )
 from sourdough.foundation.telemetry import get_logger
 
@@ -194,27 +192,17 @@ class CompanyAdminHandler:
         override_reason: str | None = None,
     ) -> ConfigPatchResponseDto:
         if self._deps.autonomous_effect_policy_gate is not None:
-            cur_snap = self._deps.config_mgr.get()
-            if base_hash != cur_snap.base_hash:
-                raise VersionConflictError(
-                    "Configuration changed concurrently (stale base_hash).",
-                    hint="Call GET /v1/admin/config to refresh base_hash before retrying.",
-                )
-            merged = apply_rfc7396_patch(
-                cur_snap.config.model_dump(mode="json"), patch, replace_paths=replace_paths
+            cur_snap, proposed_cfg = self._deps.config_mgr.preview_effective(
+                patch, base_hash=base_hash, replace_paths=replace_paths
             )
-            prop_comp = merged.get("company")
-            prop_eff = (
-                prop_comp.get("external_effect_policy") if isinstance(prop_comp, Mapping) else None
+            self._deps.autonomous_effect_policy_gate(
+                previous_policy=cur_snap.config.company.external_effect_policy.model_dump(),
+                proposed_policy=proposed_cfg.company.external_effect_policy.model_dump(),
+                proposed_config=proposed_cfg,
+                override_readiness_gate=override_readiness_gate,
+                override_reason=override_reason,
+                actor_id=actor_id,
             )
-            if isinstance(prop_eff, Mapping):
-                self._deps.autonomous_effect_policy_gate(
-                    previous_policy=cur_snap.config.company.external_effect_policy.model_dump(),
-                    proposed_policy=prop_eff,
-                    override_readiness_gate=override_readiness_gate,
-                    override_reason=override_reason,
-                    actor_id=actor_id,
-                )
         snap = self._deps.config_mgr.patch(patch, base_hash=base_hash, replace_paths=replace_paths)
         audit = self._deps.audit or self._deps.bootstrap_deps.audit
         if audit is not None:
