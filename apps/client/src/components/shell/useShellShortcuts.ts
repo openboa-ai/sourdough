@@ -123,6 +123,7 @@ export function useShellShortcuts(opts: ShellShortcutsOptions): { gChordVisible:
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (e.metaKey || e.ctrlKey) {
         if (handleModKey(e, opts)) e.preventDefault();
         return;

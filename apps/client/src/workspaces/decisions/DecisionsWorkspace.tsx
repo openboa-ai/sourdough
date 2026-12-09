@@ -710,7 +710,7 @@ function useDecisionKeyboardTriage({
   useWindowEvent(
     "keydown",
     (e: KeyboardEvent) => {
-      if (isEditableEventTarget(e.target)) return;
+      if (e.defaultPrevented || isEditableEventTarget(e.target)) return;
       if (e.key === "j" || e.key === "k") {
         const nextId = stepSelectionId(visibleEntries, activeEntryId, e.key === "j" ? 1 : -1);
         if (nextId) onSelect(nextId);

@@ -9,7 +9,7 @@ import type {
   LoadedRepoWidget,
 } from "../api/types";
 import { useCompany } from "../state/companyStore";
-import { createSourdoughQueryClient } from "../state/queryKeys";
+import { COMPANY_WIDGET_QUERY_ROOT, createSourdoughQueryClient } from "../state/queryKeys";
 import { type WidgetGridItem, WidgetGridRenderer } from "./WidgetGridRenderer";
 
 const MIN_REFRESH_SECONDS = 5;
@@ -168,7 +168,7 @@ export function CompanyWidgetView({
   const widgetQuery = useQuery<AppViewRenderResponse>(
     {
       queryKey: [
-        "company-widget",
+        ...COMPANY_WIDGET_QUERY_ROOT,
         baseUrl ?? "",
         data.status?.instance_id ?? "",
         viewKey,
@@ -184,7 +184,7 @@ export function CompanyWidgetView({
       },
       enabled: Boolean(client) && hasWidget,
       retry: false,
-      staleTime: Number.POSITIVE_INFINITY,
+      staleTime: 0,
       refetchInterval: (query) => {
         const seconds = normalizeRefreshSeconds(
           query.state.data?.refresh_seconds ?? manifestRefreshSeconds,

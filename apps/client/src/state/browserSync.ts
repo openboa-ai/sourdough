@@ -65,14 +65,21 @@ export function useClockTick(intervalMs: number, enabled = true): number {
   return useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
 }
 
+export interface WindowEventOptions {
+  enabled?: boolean;
+  capture?: boolean;
+}
+
 /**
  * Subscribes a typed browser window event listener cleanly inside the state layer.
  */
 export function useWindowEvent<K extends keyof WindowEventMap>(
   type: K,
   listener: (event: WindowEventMap[K]) => void,
-  enabled = true,
+  options: boolean | WindowEventOptions = true,
 ): void {
+  const enabled = typeof options === "boolean" ? options : (options.enabled ?? true);
+  const capture = typeof options === "boolean" ? false : (options.capture ?? false);
   const listenerRef = useRef(listener);
   listenerRef.current = listener;
 
@@ -81,11 +88,11 @@ export function useWindowEvent<K extends keyof WindowEventMap>(
     const handler = (event: WindowEventMap[K]) => {
       listenerRef.current(event);
     };
-    window.addEventListener(type, handler);
+    window.addEventListener(type, handler, capture);
     return () => {
-      window.removeEventListener(type, handler);
+      window.removeEventListener(type, handler, capture);
     };
-  }, [type, enabled]);
+  }, [type, enabled, capture]);
 }
 
 /**

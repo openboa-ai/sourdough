@@ -14,6 +14,10 @@ export const SCORECARD_QUERY_ROOT = ["sourdough", "scorecard"] as const;
 export const READINESS_QUERY_ROOT = ["sourdough", "readiness"] as const;
 export const SIGNALS_QUERY_ROOT = ["sourdough", "signals"] as const;
 export const APPROVALS_QUERY_ROOT = ["sourdough", "approvals"] as const;
+export const REPO_DETAIL_QUERY_ROOT = ["sourdough", "repo"] as const;
+export const CONNECTOR_VIEW_QUERY_ROOT = ["sourdough", "connector_view"] as const;
+export const COMPANY_WIDGET_QUERY_ROOT = ["sourdough", "company_widget"] as const;
+export const SHIFT_TRANSCRIPT_QUERY_ROOT = ["sourdough", "shift-transcript"] as const;
 
 export type SnapshotSliceId =
   | "status"

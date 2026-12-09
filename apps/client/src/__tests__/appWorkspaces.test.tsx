@@ -1257,4 +1257,48 @@ describe("Sourdough Board Client v3 production workflows", () => {
 
     vi.unstubAllGlobals();
   });
+
+  it("revalidates cached repository files when revisiting Repository after remote edits", async () => {
+    let charterVersion = 1;
+    const baseFetch = makeSeededFetch({ bootstrapped: true });
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/v1/admin/repos/file") && url.includes("CHARTER.md")) {
+        return jsonResponse({
+          path: "CHARTER.md",
+          ref: "main",
+          content: `# Company Charter Revision ${charterVersion}`,
+          size_bytes: 32,
+          blob_sha: `blob-charter-v${charterVersion}`,
+        });
+      }
+      return baseFetch(input, init);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByLabelText("Living organization")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /^Repo$/i, hidden: true }));
+    await waitFor(() => {
+      expect(screen.getByText(/Company Charter Revision 1/)).toBeInTheDocument();
+    });
+
+    // Leave Repository, mutate CHARTER.md remotely, then revisit Repository
+    fireEvent.click(screen.getByRole("button", { name: /^Company$/i, hidden: true }));
+    await waitFor(() => {
+      expect(screen.getByLabelText("Living organization")).toBeInTheDocument();
+    });
+
+    charterVersion = 2;
+    fireEvent.click(screen.getByRole("button", { name: /^Repo$/i, hidden: true }));
+    await waitFor(() => {
+      expect(screen.getByText(/Company Charter Revision 2/)).toBeInTheDocument();
+    });
+
+    vi.unstubAllGlobals();
+  });
 });

@@ -5,6 +5,7 @@ import type { AgentItem, RepoFileContent, ShiftTranscript } from "../../api/type
 import { useWindowEvent } from "../../state/browserSync";
 import { useCompany } from "../../state/companyStore";
 import { extractWorkBranch, formatRelativeNs } from "../../state/format";
+import { REPO_DETAIL_QUERY_ROOT, SHIFT_TRANSCRIPT_QUERY_ROOT } from "../../state/queryKeys";
 import { AgentGlyph } from "../../ui/AgentGlyph";
 import { ShiftRhythmStrip } from "./DeskMiniVisual";
 import type { AgentDeskViewport, DeskTraceLine } from "./deskViewportModel";
@@ -557,18 +558,22 @@ export function SemiDetailDock({
     }));
   };
 
-  useWindowEvent("keydown", (e) => {
-    if (e.key !== "Escape" || isEditableEventTarget(e.target)) return;
-    e.preventDefault();
-    e.stopPropagation();
-    onSelect(null);
-  });
+  useWindowEvent(
+    "keydown",
+    (e) => {
+      if (e.key !== "Escape" || isEditableEventTarget(e.target)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onSelect(null);
+    },
+    { enabled: selected !== null, capture: true },
+  );
 
   const activeShiftId = selected?.latestShift?.shift_id ?? null;
   const isShiftRunning = selected?.runningShift !== null;
 
   const transcriptQuery = useQuery({
-    queryKey: ["sourdough", "shift-transcript", client?.baseUrl ?? "", activeShiftId ?? ""],
+    queryKey: [...SHIFT_TRANSCRIPT_QUERY_ROOT, client?.baseUrl ?? "", activeShiftId ?? ""],
     queryFn: async ({ signal }) => {
       if (!client || !activeShiftId) {
         throw new Error("Missing shift transcript query context.");
@@ -577,13 +582,13 @@ export function SemiDetailDock({
     },
     enabled: Boolean(client && activeShiftId),
     refetchInterval: isShiftRunning ? 3500 : false,
-    staleTime: isShiftRunning ? 0 : 15_000,
+    staleTime: 0,
   });
 
   const filePreviewQuery = useQuery({
     queryKey: [
-      "sourdough",
-      "repo-file-preview",
+      ...REPO_DETAIL_QUERY_ROOT,
+      "preview",
       client?.baseUrl ?? "",
       activeDraft.selectedFilePath ?? "",
     ],
@@ -594,6 +599,7 @@ export function SemiDetailDock({
       return client.readRepoFile(activeDraft.selectedFilePath, "main", { signal });
     },
     enabled: Boolean(client && activeDraft.selectedFilePath),
+    staleTime: 0,
   });
 
   const transcript = transcriptQuery.data ?? null;

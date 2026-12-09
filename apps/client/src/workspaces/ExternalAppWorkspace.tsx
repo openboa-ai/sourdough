@@ -8,7 +8,7 @@ import { ConnectorAccessPanel } from "../connectors/ConnectorAccessPanel";
 import { type WidgetGridItem, WidgetGridRenderer } from "../connectors/WidgetGridRenderer";
 import { useCompany } from "../state/companyStore";
 import { formatRelativeNs } from "../state/format";
-import { createSourdoughQueryClient } from "../state/queryKeys";
+import { CONNECTOR_VIEW_QUERY_ROOT, createSourdoughQueryClient } from "../state/queryKeys";
 
 type PendingOutboxResolution = {
   outboxId: string;
@@ -23,7 +23,7 @@ function connectorViewQueryKey(
   connectorName: string,
   viewId: string,
 ) {
-  return ["sourdough", "connector_view", baseUrl, instanceId, connectorName, viewId] as const;
+  return [...CONNECTOR_VIEW_QUERY_ROOT, baseUrl, instanceId, connectorName, viewId] as const;
 }
 
 function queryErrorMessage(error: unknown): string | null {
@@ -332,6 +332,7 @@ export function ExternalAppWorkspace() {
         !isCompanyWidget && client && connector
           ? declaredViews.map((v) => ({
               queryKey: connectorViewQueryKey(baseUrl, instanceId, connector.name, v.view_id),
+              staleTime: 0,
               queryFn: ({ signal }: { signal: AbortSignal }) =>
                 client.fetchConnectorView(connector.name, v.view_id, false, { signal }),
             }))

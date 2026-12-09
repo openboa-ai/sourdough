@@ -13,6 +13,7 @@ import type {
 import { ConsequenceConfirmDialog } from "../../components/ConsequenceConfirmDialog";
 import { useCompany } from "../../state/companyStore";
 import { agentDisplayName } from "../../state/format";
+import { REPO_DETAIL_QUERY_ROOT } from "../../state/queryKeys";
 import { RepoReaderPane } from "./RepoReaderPane";
 import {
   type ContractQuickFilter,
@@ -265,8 +266,9 @@ function useRepositoryQueries({
   repoCommits: RepoCommitItem[];
 }) {
   const repoFileQuery = useQuery<RepoFileQueryResult>({
-    queryKey: ["sourdough", "repo", "file", baseUrl, selectedPath],
+    queryKey: [...REPO_DETAIL_QUERY_ROOT, "file", baseUrl, selectedPath],
     enabled: Boolean(client && selectedPath && tab === "files"),
+    staleTime: 0,
     queryFn: async () => {
       if (!client || !selectedPath) {
         return { content: null, latestCommit: null };
@@ -284,14 +286,14 @@ function useRepositoryQueries({
 
   const branchDiffQuery = useQuery<string>({
     queryKey: [
-      "sourdough",
-      "repo",
+      ...REPO_DETAIL_QUERY_ROOT,
       "branchDiff",
       baseUrl,
       selectedBranch?.name,
       selectedBranch?.sha,
     ],
     enabled: Boolean(client && tab === "branches" && selectedBranch),
+    staleTime: 0,
     queryFn: async () => {
       if (!client || !selectedBranch) return "";
       return client
@@ -308,8 +310,15 @@ function useRepositoryQueries({
   }, [repoCommits, selectedCommit]);
 
   const commitDiffQuery = useQuery<string>({
-    queryKey: ["sourdough", "repo", "commitDiff", baseUrl, selectedCommit?.sha, commitParentSha],
+    queryKey: [
+      ...REPO_DETAIL_QUERY_ROOT,
+      "commitDiff",
+      baseUrl,
+      selectedCommit?.sha,
+      commitParentSha,
+    ],
     enabled: Boolean(client && tab === "history" && selectedCommit && commitParentSha),
+    staleTime: 0,
     queryFn: async () => {
       if (!client || !selectedCommit || !commitParentSha) return "";
       return client
@@ -410,7 +419,7 @@ export function RepositoryWorkspace() {
     pushToast(
       `Restored /repo/agents/${rollbackTarget.agentId}/ to ${rollbackTarget.sha.slice(0, 8)}.`,
     );
-    await queryClient.invalidateQueries({ queryKey: ["sourdough", "repo"] });
+    await queryClient.invalidateQueries({ queryKey: REPO_DETAIL_QUERY_ROOT });
     await refreshAll();
   };
 

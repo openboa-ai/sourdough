@@ -30,8 +30,14 @@ import {
   formatMinorAmount,
   normalizeAgentId,
 } from "../../state/format";
+import { REPO_DETAIL_QUERY_ROOT } from "../../state/queryKeys";
 
-const CHARTER_FILE_QUERY_KEY = ["sourdough", "repoFile", "main", "CHARTER.md"] as const;
+const CHARTER_FILE_QUERY_KEY = [
+  ...REPO_DETAIL_QUERY_ROOT,
+  "charter",
+  "main",
+  "CHARTER.md",
+] as const;
 
 type CharterTab = "charter" | "matrix";
 
@@ -305,6 +311,7 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
         size_bytes: res.size_bytes,
         blob_sha: res.blob_sha,
       });
+      void queryClient.invalidateQueries({ queryKey: REPO_DETAIL_QUERY_ROOT });
       setEditing(false);
       setCommitMsg("");
       pushToast("Saved CHARTER.md and notified Executive Lead.");
