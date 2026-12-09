@@ -1186,7 +1186,8 @@ def test_alembic_0012_preserves_legacy_denial_for_non_financial_live_connectors(
         assert _eval(deny_pfx_and_allow, "connector.github.get_repo", "github") is False
         assert _eval(deny_pfx_and_allow, "connector.demo.ping", "demo") is True
 
-        # Downgrade removes synthetic companion deny statements and restores env predicates cleanly.
+        # Downgrade restores excluded non-financial connectors fail-closed to 'live', removes
+        # synthetic companion denies, and restores env predicates cleanly.
         alembic_cmd.downgrade(cfg, "0011_operational_signals")
         with eng.connect() as conn:
             after_down = {
@@ -1195,10 +1196,24 @@ def test_alembic_0012_preserves_legacy_denial_for_non_financial_live_connectors(
                     text("SELECT statement_id, condition_json FROM policy_statements")
                 ).fetchall()
             }
+            env_after_down = {
+                str(n): str(e)
+                for n, e in conn.execute(
+                    text("SELECT name, environment FROM connectors")
+                ).fetchall()
+            }
+            assert env_after_down == {
+                "github": "live",
+                "staging_gh": "live",
+                "stripe": "live",
+                "demo": "sandbox",
+            }
             assert not any(sid.startswith("mig0012_deny_") for sid in after_down)
-            assert json.loads(after_down["s-nonlive"]) == {"env": {"in": ["sandbox", "test"]}}
-            assert json.loads(after_down["s-sbx"]) == {"env": "sandbox"}
-            assert json.loads(after_down["s-denylive"]) == {"env": "live"}
+            assert {k: json.loads(after_down[k]) for k in ("s-nonlive", "s-sbx", "s-denylive")} == {
+                "s-nonlive": {"env": {"in": ["sandbox", "test"]}},
+                "s-sbx": {"env": "sandbox"},
+                "s-denylive": {"env": "live"},
+            }
     finally:
         eng.dispose()
 

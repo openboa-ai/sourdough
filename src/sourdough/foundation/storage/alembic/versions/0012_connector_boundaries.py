@@ -373,9 +373,39 @@ def upgrade() -> None:
     )
 
 
+def _collect_migration_excluded_connectors(
+    bind: sa.Connection, inspector: sa.Inspector
+) -> set[str]:
+    """Collect connector names guarded by 0012 exclusions so downgrade restores them fail-closed."""
+    if "policy_statements" not in set(inspector.get_table_names()):
+        return set()
+    excluded: set[str] = set()
+    rows = bind.execute(
+        sa.text("SELECT statement_id, condition_json FROM policy_statements")
+    ).fetchall()
+    for sid, raw_cond in rows:
+        if not raw_cond or "connector_name" not in str(raw_cond):
+            continue
+        try:
+            parsed = json.loads(str(raw_cond))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        conn_rule = parsed.get("connector_name")
+        if not isinstance(conn_rule, dict):
+            continue
+        if str(sid).startswith(_COMPANION_DENY_PREFIX) and isinstance(conn_rule.get("in"), list):
+            excluded.update(str(n) for n in conn_rule["in"] if isinstance(n, str))
+        elif "ledger_authority" in parsed and isinstance(conn_rule.get("not_in"), list):
+            excluded.update(str(n) for n in conn_rule["not_in"] if isinstance(n, str))
+    return excluded
+
+
 def downgrade() -> None:
     bind = op.get_bind()
     inspector = sa.inspect(bind)
+    restore_live_names = _collect_migration_excluded_connectors(bind, inspector)
     _migrate_policy_statement_conditions(bind, inspector, downgrade=True)
     if "connectors" not in set(inspector.get_table_names()):
         return
@@ -397,6 +427,14 @@ def downgrade() -> None:
                 "ELSE 'sandbox' END"
             )
         )
+        for cname in sorted(restore_live_names):
+            bind.execute(
+                sa.text(
+                    "UPDATE connectors SET environment = 'live' "
+                    "WHERE name = :cname AND ledger_authority = 'none'"
+                ),
+                {"cname": cname},
+            )
     drop_cols = tuple(c for c in ("ledger_authority", "target_binding_json") if c in cols)
     _rewrite_connectors_constraints(
         bind,
