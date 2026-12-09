@@ -26,7 +26,7 @@ def extract_hard_controls_from_config(cfg: RuntimeConfig) -> dict[str, Any]:
     """Project live RuntimeConfig Top-Down Hard Controls into a flat canonical mapping."""
     return {
         "company.denied_actions": list(cfg.company.denied_actions),
-        "company.allow_live_connectors": cfg.company.allow_live_connectors,
+        "company.external_effect_policy": cfg.company.external_effect_policy.model_dump(),
         "company.max_parallel_agents": cfg.company.max_parallel_agents,
         "company.max_loop_depth": cfg.company.max_loop_depth,
         "company.max_review_rounds": cfg.company.max_review_rounds,

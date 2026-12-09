@@ -11,7 +11,15 @@ from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    ValidationError,
+    model_validator,
+)
 
 from sourdough.company.connectors.transport import (
     DnsResolver,
@@ -22,6 +30,7 @@ from sourdough.company.connectors.transport import (
     resolve_and_validate_ips,
 )
 from sourdough.foundation.contracts.connector import HttpResponse
+from sourdough.foundation.contracts.state_models import ConnectorEffectClass
 from sourdough.foundation.errors import (
     ExternalTransportError,
     PolicyDeniedError,
@@ -62,12 +71,28 @@ class SsrfPolicy:
 
 
 class ActionPolicyOverride(BaseModel):
-    """OS-owned per-action read-only / outbox override (takes precedence over upstream hints)."""
+    """OS-owned per-action effect_class / read-only / outbox override (overrides upstream hints)."""
 
     model_config = ConfigDict(extra="forbid")
 
+    effect_class: ConnectorEffectClass | None = None
     read_only: StrictBool | None = None
     outbox_required: StrictBool | None = None
+
+    @model_validator(mode="after")
+    def _reject_contradictory_flags(self) -> ActionPolicyOverride:
+        if self.effect_class == "read":
+            if self.outbox_required is True:
+                raise ValueError(
+                    "effect_class='read' cannot be combined with outbox_required=true."
+                )
+            if self.read_only is False:
+                raise ValueError("effect_class='read' cannot be combined with read_only=false.")
+        elif self.effect_class is not None and self.read_only is True:
+            raise ValueError(
+                f"effect_class='{self.effect_class}' cannot be combined with read_only=true."
+            )
+        return self
 
 
 class OutboxPaceCapConfig(BaseModel):

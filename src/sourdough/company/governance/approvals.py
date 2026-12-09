@@ -67,6 +67,7 @@ class ApprovalService:
         self._transport = h.transport
         self._audit = h.audit
         self._local_executor = h.local_executor
+        self._autonomous_effect_policy_gate = h.autonomous_effect_policy_gate
         self._clock: Clock = h.clock or SystemClock()
         self._ids: IdGenerator = h.ids or UuidIdGenerator()
 
@@ -422,10 +423,35 @@ class ApprovalService:
             base_hash = payload_obj.get("base_hash")
             if not isinstance(base_hash, str) or not base_hash.strip():
                 raise ValidationFailedError("Staged config patch payload missing CAS 'base_hash'.")
+            patch_dict = dict(payload_obj["patch"])
+            rep_paths = tuple(payload_obj.get("replace_paths") or ())
+            if self._autonomous_effect_policy_gate is not None:
+                cur_snap = self._config_mgr.get()
+                if base_hash.strip() != cur_snap.base_hash:
+                    raise VersionConflictError(
+                        "Configuration changed concurrently (stale base_hash)."
+                    )
+                merged = apply_rfc7396_patch(
+                    cur_snap.config.model_dump(mode="json"), patch_dict, replace_paths=rep_paths
+                )
+                prop_comp = merged.get("company")
+                prop_eff = (
+                    prop_comp.get("external_effect_policy")
+                    if isinstance(prop_comp, Mapping)
+                    else None
+                )
+                if isinstance(prop_eff, Mapping):
+                    self._autonomous_effect_policy_gate(
+                        previous_policy=cur_snap.config.company.external_effect_policy.model_dump(),
+                        proposed_policy=prop_eff,
+                        override_readiness_gate=False,
+                        override_reason=None,
+                        actor_id=approver_id,
+                    )
             snap = self._config_mgr.patch(
-                dict(payload_obj["patch"]),
+                patch_dict,
                 base_hash=base_hash.strip(),
-                replace_paths=tuple(payload_obj.get("replace_paths") or ()),
+                replace_paths=rep_paths,
             )
             return {
                 "base_hash": snap.base_hash,
@@ -482,7 +508,29 @@ class ApprovalService:
                 conn_name = preview_req.resource.removeprefix("connector:")
                 conn_rec = ro.connectors.get_connector(conn_name)
                 if conn_rec is not None:
-                    extra_ctx["env"] = conn_rec.environment
+                    extra_ctx["ledger_authority"] = conn_rec.ledger_authority
+                    if preview_req.action == "connector.view":
+                        extra_ctx["effect_class"] = "read"
+                    else:
+                        act_name = preview_req.action.removeprefix(f"connector.{conn_name}.")
+                        eff_class = "external_commit"
+                        try:
+                            pol_obj = json.loads(conn_rec.call_policy_json or "{}")
+                        except json.JSONDecodeError:
+                            pol_obj = {}
+                        act_pols = (
+                            pol_obj.get("action_policies") if isinstance(pol_obj, dict) else None
+                        )
+                        ov = act_pols.get(act_name) if isinstance(act_pols, dict) else None
+                        if isinstance(ov, dict):
+                            if isinstance(ov.get("effect_class"), str):
+                                eff_class = ov["effect_class"]
+                            elif (
+                                ov.get("read_only") is True
+                                and ov.get("outbox_required") is not True
+                            ):
+                                eff_class = "read"
+                        extra_ctx["effect_class"] = eff_class
         if preview_req is None:
             raise NotFoundError(f"Approval request '{approval_id}' not found.")
         return preview_req, extra_ctx

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from sourdough.foundation.contracts.connector import (
     MAX_AGENT_GUIDE_BYTES,
@@ -16,14 +17,75 @@ from sourdough.foundation.contracts.connector import (
 )
 from sourdough.foundation.contracts.state_models import (
     ConnectorAuthKind,
-    ConnectorEnv,
     ConnectorInboundMode,
+    LedgerAuthority,
 )
+from sourdough.foundation.errors import ValidationFailedError
 
 MAX_CONNECTOR_MANIFEST_BYTES = 256 * 1024
 SUPPORTED_MANIFEST_SCHEMA_VERSION = 2
 SUPPORTED_MANIFEST_SCHEMA_VERSIONS: tuple[int, ...] = (1, 2)
 SUPPORTED_PLUGIN_API_VERSION = 1
+
+
+class ConnectorTargetBinding(BaseModel):
+    """Explicit external account, organization, workspace, and scope binding for a connector."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    account_label: str = Field(default="", max_length=160)
+    aud_tenant: str | None = Field(default=None, max_length=160)
+    installation_id: str | None = Field(default=None, max_length=160)
+    resource_scopes: list[str] = Field(default_factory=list, max_length=128)
+    allowed_auth_hosts: list[str] = Field(default_factory=list, max_length=64)
+
+    @field_validator("account_label")
+    @classmethod
+    def _strip_account_label(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("aud_tenant", "installation_id")
+    @classmethod
+    def _strip_optional_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("resource_scopes", "allowed_auth_hosts")
+    @classmethod
+    def _clean_string_list(cls, values: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for item in values:
+            text = item.strip()
+            if not text:
+                continue
+            if len(text) > 256:
+                raise ValueError("Target binding list entries must be <= 256 characters.")
+            cleaned.append(text)
+        return cleaned
+
+
+def parse_target_binding(raw: Mapping[str, Any] | str | None) -> ConnectorTargetBinding:
+    """Strictly parse a connector target_binding JSON string or mapping (422 on invalid)."""
+    if raw is None:
+        return ConnectorTargetBinding()
+    data: Any
+    if isinstance(raw, str):
+        if not raw.strip():
+            return ConnectorTargetBinding()
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValidationFailedError(f"Invalid connector target_binding JSON: {exc}") from exc
+    else:
+        data = dict(raw)
+    if not isinstance(data, Mapping):
+        raise ValidationFailedError("Connector 'target_binding' must be a JSON object.")
+    try:
+        return ConnectorTargetBinding.model_validate(dict(data))
+    except ValidationError as exc:
+        raise ValidationFailedError(f"Invalid connector target_binding: {exc}") from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,7 +134,8 @@ class DeclarativePresetFile(BaseModel):
     display_name: str = Field(min_length=1, max_length=120)
     category: str = Field(min_length=1, max_length=80)
     description: str = Field(min_length=1, max_length=600)
-    default_environment: ConnectorEnv = "sandbox"
+    default_ledger_authority: LedgerAuthority = "none"
+    default_target_binding: ConnectorTargetBinding = Field(default_factory=ConnectorTargetBinding)
     default_auth_kind: ConnectorAuthKind = "none"
     default_inbound_mode: ConnectorInboundMode = "none"
     default_config: dict[str, Any] = Field(default_factory=dict)
@@ -123,7 +186,8 @@ def parse_connector_preset_manifest(
         display_name=parsed.display_name,
         category=parsed.category,
         description=parsed.description,
-        default_environment=parsed.default_environment,
+        default_ledger_authority=parsed.default_ledger_authority,
+        default_target_binding=parsed.default_target_binding.model_dump(mode="json"),
         default_auth_kind=parsed.default_auth_kind,
         default_inbound_mode=parsed.default_inbound_mode,
         default_config=dict(parsed.default_config),
@@ -142,9 +206,11 @@ __all__ = [
     "SUPPORTED_MANIFEST_SCHEMA_VERSION",
     "SUPPORTED_MANIFEST_SCHEMA_VERSIONS",
     "SUPPORTED_PLUGIN_API_VERSION",
+    "ConnectorTargetBinding",
     "CredentialFieldManifest",
     "DeclarativePresetFile",
     "PermissionPresetManifest",
     "PluginLoadIssue",
     "parse_connector_preset_manifest",
+    "parse_target_binding",
 ]

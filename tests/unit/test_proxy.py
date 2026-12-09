@@ -119,8 +119,10 @@ class _StubAdmin:
         base_hash: str,
         replace_paths: Sequence[str] = (),
         actor_id: str = "board:owner",
+        override_readiness_gate: bool = False,
+        override_reason: str | None = None,
     ) -> ConfigPatchResponseDto:
-        del replace_paths, actor_id
+        del replace_paths, actor_id, override_readiness_gate, override_reason
         if base_hash != "h1":
             raise VersionConflictError("Stale base_hash.")
         return ConfigPatchResponseDto(base_hash="h2", config=dict(patch), env_overrides={})

@@ -25,13 +25,15 @@ from sourdough.foundation.contracts.connector import (
     PinnableConnectorAdapter,
     StaticActionAdapter,
 )
+from sourdough.foundation.contracts.connector_manifest import parse_target_binding
 from sourdough.foundation.contracts.proxy import ActionDescriptor
 from sourdough.foundation.contracts.state_models import (
     ConnectorAuthKind,
-    ConnectorEnv,
+    ConnectorEffectClass,
     ConnectorInboundMode,
     ConnectorRecord,
     ConnectorStatus,
+    LedgerAuthority,
 )
 from sourdough.foundation.errors import ValidationFailedError
 
@@ -74,7 +76,8 @@ def describe_preset_catalog(presets: Sequence[ConnectorPresetManifest]) -> list[
             "display_name": p.display_name,
             "category": p.category,
             "description": p.description,
-            "default_environment": p.default_environment,
+            "default_ledger_authority": p.default_ledger_authority,
+            "default_target_binding": dict(p.default_target_binding),
             "default_auth_kind": p.default_auth_kind,
             "default_inbound_mode": p.default_inbound_mode,
             "default_config": dict(p.default_config),
@@ -153,6 +156,10 @@ def resolve_effective_read_only(
     if call_policy is not None:
         override = call_policy.action_policies.get(spec.name)
         if override is not None:
+            if override.effect_class == "read":
+                return True
+            if override.effect_class is not None:
+                return False
             if override.outbox_required is True:
                 return False
             if override.read_only is not None:
@@ -162,6 +169,26 @@ def resolve_effective_read_only(
     if requires_explicit_read_only:
         return False
     return bool(spec.read_only_hint)
+
+
+def resolve_effective_effect_class(
+    spec: ConnectorActionSpec,
+    *,
+    requires_explicit_read_only: bool = False,
+    call_policy: ConnectorCallPolicyConfig | None,
+) -> ConnectorEffectClass:
+    """Resolve OS-owned effect_class; unclassified mutations fail closed to external_commit."""
+    if call_policy is not None:
+        override = call_policy.action_policies.get(spec.name)
+        if override is not None and override.effect_class is not None:
+            return override.effect_class
+    if resolve_effective_read_only(
+        spec,
+        requires_explicit_read_only=requires_explicit_read_only,
+        call_policy=call_policy,
+    ):
+        return "read"
+    return "external_commit"
 
 
 def resolve_effective_adapter(
@@ -198,7 +225,8 @@ def validate_adapter_config(adapter: ConnectorAdapter, raw_config: Mapping[str, 
 
 _ALLOWED_PATCH_KEYS = frozenset(
     {
-        "environment",
+        "ledger_authority",
+        "target_binding",
         "auth_kind",
         "inbound_mode",
         "status",
@@ -287,8 +315,11 @@ def build_patched_connector_record(
             f"Unknown connector patch field(s): {', '.join(unknown)}.",
             hint=f"Allowed fields: {', '.join(sorted(_ALLOWED_PATCH_KEYS))}.",
         )
-    env_raw = _patch_enum(
-        payload, "environment", existing.environment, frozenset({"sandbox", "test", "live"})
+    auth_ledge_raw = _patch_enum(
+        payload,
+        "ledger_authority",
+        existing.ledger_authority,
+        frozenset({"none", "simulated", "authoritative"}),
     )
     auth_raw = _patch_enum(
         payload, "auth_kind", existing.auth_kind, frozenset({"none", "bearer", "oauth2"})
@@ -300,6 +331,12 @@ def build_patched_connector_record(
         frozenset({"none", "webhook", "transport", "stream"}),
     )
     status_raw = _patch_enum(payload, "status", existing.status, frozenset({"active", "disabled"}))
+    raw_tb = payload.get("target_binding")
+    if raw_tb is not None and not isinstance(raw_tb, Mapping):
+        raise ValidationFailedError("Connector 'target_binding' must be a JSON object.")
+    existing_tb = parse_target_binding(existing.target_binding_json).model_dump(mode="json")
+    merged_tb = _deep_merge_mapping(existing_tb, raw_tb) if raw_tb is not None else existing_tb
+    tb_json = parse_target_binding(merged_tb).model_dump_json()
     raw_cfg = payload.get("config")
     if raw_cfg is not None and not isinstance(raw_cfg, Mapping):
         raise ValidationFailedError("Connector 'config' must be a JSON object.")
@@ -326,7 +363,7 @@ def build_patched_connector_record(
     secret_ref = _patch_optional_str(payload, "secret_ref", existing.secret_ref)
     wh_ref = _patch_optional_str(payload, "webhook_secret_ref", existing.webhook_secret_ref)
     preset_id = _patch_optional_str(payload, "preset_id", existing.preset_id)
-    env: ConnectorEnv = env_raw  # type: ignore[assignment]
+    ledge: LedgerAuthority = auth_ledge_raw  # type: ignore[assignment]
     auth: ConnectorAuthKind = auth_raw  # type: ignore[assignment]
     inb: ConnectorInboundMode = in_raw  # type: ignore[assignment]
     st: ConnectorStatus = "disabled" if status_raw == "disabled" else "active"
@@ -334,7 +371,8 @@ def build_patched_connector_record(
         connector_id=existing.connector_id,
         name=existing.name,
         adapter_type=existing.adapter_type,
-        environment=env,
+        ledger_authority=ledge,
+        target_binding_json=tb_json,
         config_json=cfg_json,
         auth_kind=auth,
         inbound_mode=inb,
@@ -463,7 +501,10 @@ def format_connector_list_payload(connectors: Sequence[ConnectorRecord]) -> dict
             {
                 "name": c.name,
                 "adapter_type": c.adapter_type,
-                "environment": c.environment,
+                "ledger_authority": c.ledger_authority,
+                "target_binding": parse_target_binding(c.target_binding_json).model_dump(
+                    mode="json"
+                ),
                 "status": c.status,
             }
             for c in connectors
@@ -519,9 +560,13 @@ def resolve_connector_action_spec(
         if isinstance(raw_name, str) and raw_name.strip():
             cname = raw_name.strip()
             rec = next((c for c in connectors if c.name == cname), None)
-            ctx: Mapping[str, Any] = {"env": rec.environment} if rec is not None else {}
+            ctx: Mapping[str, Any] = (
+                {"effect_class": "read", "ledger_authority": rec.ledger_authority}
+                if rec is not None
+                else {"effect_class": "read"}
+            )
             return connector_view_descriptor(), f"connector:{cname}", ctx
-        return connector_view_descriptor(), "connector:*", {}
+        return connector_view_descriptor(), "connector:*", {"effect_class": "read"}
     if not action.startswith("connector."):
         return None
     parts = action.split(".", 2)
@@ -535,15 +580,19 @@ def resolve_connector_action_spec(
     if spec is None:
         return None
     pol = parse_call_policy(json.loads(rec.call_policy_json or "{}"))
+    req_ro = requires_explicit_read_only_for_record(adapters, rec)
+    eff_class = resolve_effective_effect_class(
+        spec, requires_explicit_read_only=req_ro, call_policy=pol
+    )
     return (
         connector_action_descriptor(
             rec.name,
             spec,
-            requires_explicit_read_only=requires_explicit_read_only_for_record(adapters, rec),
+            requires_explicit_read_only=req_ro,
             call_policy=pol,
         ),
         f"connector:{rec.name}",
-        {"env": rec.environment},
+        {"effect_class": eff_class, "ledger_authority": rec.ledger_authority},
     )
 
 
@@ -591,6 +640,7 @@ __all__ = [
     "requires_explicit_read_only_for_record",
     "resolve_connector_action_spec",
     "resolve_effective_adapter",
+    "resolve_effective_effect_class",
     "resolve_effective_read_only",
     "serialize_action_specs",
     "validate_adapter_config",

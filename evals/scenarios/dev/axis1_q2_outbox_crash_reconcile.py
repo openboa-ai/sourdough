@@ -42,13 +42,15 @@ def _register_q2_order_service(inst: BlackBoxInstance, base_url: str) -> tuple[i
         {
             "name": "sandbox_orders",
             "adapter_type": "http_webhook",
-            "environment": "sandbox",
+            "ledger_authority": "simulated",
+            "target_binding": {"account_label": "sandbox-orders-q2", "resource_scopes": []},
             "auth_kind": "bearer",
             "secret_ref": "envref:sandbox_orders_token",
             "call_policy": {
                 "allowed_hosts": ["127.0.0.1"],
                 "allow_http": True,
                 "allow_private_ips": True,
+                "action_policies": {"place_order": {"effect_class": "internal_write"}},
             },
             "config": {
                 "health_url": f"{base_url}/health",

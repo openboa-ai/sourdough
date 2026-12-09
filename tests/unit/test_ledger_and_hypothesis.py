@@ -125,10 +125,10 @@ def test_ledger_service_billing_mode_separation_and_external_settlement(
         with state.begin_write() as uow:
             uow.connectors.upsert_connector(
                 ConnectorRecord(
-                    connector_id="conn-stripe-live",
+                    connector_id="conn-stripe-auth",
                     name="stripe",
                     adapter_type="http_webhook",
-                    environment="live",
+                    ledger_authority="authoritative",
                     config_json="{}",
                     auth_kind="none",
                     inbound_mode="webhook",

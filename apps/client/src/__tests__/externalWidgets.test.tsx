@@ -208,12 +208,14 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
     expect(screen.getByText("Offline")).toBeInTheDocument();
   });
 
-  it("computes real effective employee access (grant ∩ boundary − deny + live guardrail)", () => {
+  it("computes real effective employee access (effect_policy ∩ grant ∩ boundary − deny)", () => {
     const connector: ConnectorItem = {
       connector_id: "c1",
       name: "demo_service",
       adapter_type: "http_webhook",
-      environment: "sandbox",
+      ledger_authority: "none",
+      target_binding: { account_label: "demo-acct" },
+      call_policy: { action_policies: { get_overview: { effect_class: "read" } } },
       auth_kind: "bearer",
       inbound_mode: "webhook",
       status: "active",
@@ -339,23 +341,28 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
     expect(res.find((r) => r.agent.agent_id === "analyst")?.status).toBe("allowed");
     expect(res.find((r) => r.agent.agent_id === "ceo")?.status).toBe("blocked_boundary");
 
-    const liveRes = computeEffectiveConnectorAccess({
-      connector: { ...connector, environment: "live" },
+    const financialRes = computeEffectiveConnectorAccess({
+      connector: {
+        ...connector,
+        ledger_authority: "authoritative",
+        call_policy: { action_policies: { get_overview: { effect_class: "financial_commit" } } },
+      },
       agents,
       policies,
       bindings,
       configSnapshot: null,
     });
-    expect(liveRes.every((r) => r.status === "blocked_live_guardrail")).toBe(true);
+    expect(financialRes.every((r) => r.status === "blocked_effect_policy")).toBe(true);
 
     // Backend catalog preset schema parity (preset_id + {name} template expansion)
     const backendPreset: ConnectorPresetManifest = {
       preset_id: "demo_service",
       display_name: "Demo Service",
       category: "operations",
-      description: "Sandbox service boundary",
+      description: "Service boundary",
       adapter_type: "http_webhook",
-      default_environment: "sandbox",
+      default_ledger_authority: "none",
+      default_target_binding: { account_label: "demo-acct" },
       default_auth_kind: "none",
       default_inbound_mode: "webhook",
       default_config: {},

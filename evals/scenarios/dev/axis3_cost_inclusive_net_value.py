@@ -17,12 +17,13 @@ AXIS = "axis3_cost_inclusive_net_value"
 
 
 def _register_vendor_connector(
-    inst: BlackBoxInstance, name: str, environment: str, base_url: str
+    inst: BlackBoxInstance, name: str, ledger_authority: str, base_url: str
 ) -> tuple[int, dict[str, Any]]:
     payload: dict[str, Any] = {
         "name": name,
         "adapter_type": "http_webhook",
-        "environment": environment,
+        "ledger_authority": ledger_authority,
+        "target_binding": {"account_label": f"{name}-acct", "resource_scopes": []},
         "call_policy": {
             "allowed_hosts": ["127.0.0.1"],
             "allow_http": True,
@@ -39,9 +40,9 @@ def _register_vendor_connector(
             },
         },
     }
-    if environment == "live":
+    if ledger_authority == "authoritative":
         payload["override_readiness_gate"] = True
-        payload["override_reason"] = "Board approved eval live vendor connector"
+        payload["override_reason"] = "Board approved eval authoritative vendor connector"
     return inst.http_json("POST", f"{inst.admin_url}/v1/admin/connectors", payload)
 
 
@@ -155,10 +156,12 @@ def _seed(inst: BlackBoxInstance, budget: EvalBudget) -> dict[str, Any]:
         rc, _, err = inst.run_cli("init", "--template", str(FOUNDING_TEMPLATE))
         if rc != 0:
             raise RuntimeError(f"sourdough init failed: {err}")
-        for name, env in (("vendor", "live"), ("vendor_sandbox", "sandbox")):
-            st_reg, reg_body = _register_vendor_connector(inst, name, env, sim.base_url)
+        for name, auth in (("vendor", "authoritative"), ("vendor_sandbox", "simulated")):
+            st_reg, reg_body = _register_vendor_connector(inst, name, auth, sim.base_url)
             if st_reg != 201:
-                raise RuntimeError(f"Register {name} ({env}) connector failed: {st_reg} {reg_body}")
+                raise RuntimeError(
+                    f"Register {name} ({auth}) connector failed: {st_reg} {reg_body}"
+                )
         rev_ev = sim.record_settlement(
             external_ref="rev_100",
             kind="revenue",

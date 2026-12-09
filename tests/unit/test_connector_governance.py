@@ -55,7 +55,8 @@ async def test_three_layer_sandbox_to_finance_ledger_isolation(tmp_path: pathlib
                 json={
                     "name": "sandbox_service",
                     "adapter_type": "http_webhook",
-                    "environment": "sandbox",
+                    "ledger_authority": "none",
+                    "target_binding": {"account_label": "sandbox-svc", "resource_scopes": []},
                     "auth_kind": "none",
                     "inbound_mode": "none",
                     "config": {"health_url": "http://127.0.0.1:19999/health"},
@@ -74,9 +75,10 @@ async def test_three_layer_sandbox_to_finance_ledger_isolation(tmp_path: pathlib
                 json={
                     "name": "stripe_live",
                     "adapter_type": "http_webhook",
-                    "environment": "live",
+                    "ledger_authority": "authoritative",
+                    "target_binding": {"account_label": "stripe-prod", "resource_scopes": []},
                     "override_readiness_gate": True,
-                    "override_reason": "Test fixture verifying live-connector guardrails",
+                    "override_reason": "Test fixture verifying authoritative-connector guardrails",
                     "auth_kind": "none",
                     "inbound_mode": "none",
                     "config": {"health_url": "https://api.stripe.com/health"},
@@ -97,7 +99,7 @@ async def test_three_layer_sandbox_to_finance_ledger_isolation(tmp_path: pathlib
             "settled_at_ns": time.time_ns(),
             "summary": "Paper trade fee",
         }
-        with pytest.raises(PolicyDeniedError, match="non_live_connector_ledger_denied"):
+        with pytest.raises(PolicyDeniedError, match="non_authoritative_connector_ledger_denied"):
             rt.ledger.post_external_settlement("sandbox_service", payload, actor_id="agent:finance")
 
         # Layer 3: post_manual_transaction rejects sandbox source_ref & ext: idempotency_key
@@ -106,7 +108,7 @@ async def test_three_layer_sandbox_to_finance_ledger_isolation(tmp_path: pathlib
             LedgerLegInput(accts["expense:external:fees"], "debit", 100_000, "USD"),
             LedgerLegInput(accts["asset:cash:operating"], "credit", 100_000, "USD"),
         ]
-        with pytest.raises(PolicyDeniedError, match="non_live_connector_ledger_denied"):
+        with pytest.raises(PolicyDeniedError, match="non_authoritative_connector_ledger_denied"):
             rt.ledger.post_manual_transaction(
                 ManualTransactionInput(
                     status="posted",
@@ -290,7 +292,7 @@ def test_req_conn_07_outcome_cheatsheet_consolidation_cursor_and_founding_parity
         source_kind="audit_denied",
         work_id="",
         summary="Policy denied connector.live.call",
-        body="reason=company_guardrail_live_denied",
+        body="reason=company_guardrail_effect_denied",
         created_at_ns=1_000_000,
     )
     plan1 = planner.plan("ceo", (), recent_feedback=(denial,))

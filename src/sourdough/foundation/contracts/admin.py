@@ -71,7 +71,8 @@ class ConnectorSummaryDto:
     connector_id: str
     name: str
     adapter_type: str
-    environment: str
+    ledger_authority: str
+    target_binding: Mapping[str, Any]
     auth_kind: str
     inbound_mode: str
     status: str
@@ -97,7 +98,8 @@ class ConnectorRegistrationDto:
     connector_id: str
     name: str
     adapter_type: str
-    environment: str
+    ledger_authority: str
+    target_binding: Mapping[str, Any]
     status: str
     actions: tuple[str, ...]
     preset_id: str | None = None
@@ -371,7 +373,8 @@ class ConnectorPatchDto:
     connector_id: str
     name: str
     adapter_type: str
-    environment: str
+    ledger_authority: str
+    target_binding: Mapping[str, Any]
     auth_kind: str
     inbound_mode: str
     status: str

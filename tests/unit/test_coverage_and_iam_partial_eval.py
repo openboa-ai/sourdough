@@ -615,7 +615,7 @@ async def test_wake_context_emits_explicit_omitted_indicators(tmp_path: pathlib.
 def _setup_scoped_connector_env(
     state: SqlStateStore, clock: _FakeClock
 ) -> tuple[RuntimeConfig, PolicyService, AgentService, ActionGateway, str]:
-    cfg = RuntimeConfig.model_validate({"company": {"allow_live_connectors": False}})
+    cfg = RuntimeConfig()
     policies = PolicyService(
         state=state, config_provider=lambda: cfg, hooks=PolicyServiceHooks(clock=clock)
     )
@@ -632,17 +632,26 @@ def _setup_scoped_connector_env(
     )
     connectors.register_connector(
         RegisterConnectorInput(
-            name="alpha", adapter_type="stub_svc", environment="sandbox", config={}
+            name="alpha", adapter_type="stub_svc", ledger_authority="none", config={}
         )
     )
     connectors.register_connector(
         RegisterConnectorInput(
-            name="beta", adapter_type="stub_svc", environment="sandbox", config={}
+            name="beta", adapter_type="stub_svc", ledger_authority="none", config={}
         )
     )
     connectors.register_connector(
         RegisterConnectorInput(
-            name="live_svc", adapter_type="stub_svc", environment="live", config={}
+            name="live_svc",
+            adapter_type="stub_svc",
+            ledger_authority="authoritative",
+            config={},
+            call_policy={
+                "action_policies": {
+                    "read_item": {"effect_class": "financial_commit"},
+                    "write_item": {"effect_class": "financial_commit"},
+                }
+            },
         )
     )
     pol_list = policies.upsert_policy(
@@ -662,7 +671,7 @@ def _setup_scoped_connector_env(
     )
     pol_live = policies.upsert_policy(
         name="conn-live-wildcard",
-        description="blocked by allow_live_connectors=False",
+        description="blocked by external_effect_policy financial_commit=deny",
         statements=[_stmt("connector.live_svc.*", resource_pattern="connector:live_svc")],
         actor_id="board:owner",
     )
@@ -781,32 +790,66 @@ def test_partial_evaluator_enforces_abac_conditions_and_company_denies() -> None
         granted_by="board:owner",
         created_at_ns=1,
     )
-    stmt = _stmt("connector.*", resource_pattern="connector:*", condition_json='{"env": "sandbox"}')
+    stmt = _stmt(
+        "connector.*", resource_pattern="connector:*", condition_json='{"ledger_authority": "none"}'
+    )
     resolved = [ResolvedBinding(binding=binding, statements=(stmt,))]
+    eff_policy = {
+        "read": "allow",
+        "internal_write": "allow",
+        "external_commit": "require_approval",
+        "financial_commit": "deny",
+    }
 
     assert can_action_possibly_be_allowed(
-        ActionCandidate("connector.alpha.read", "connector:alpha", {"env": "sandbox"}),
+        ActionCandidate(
+            "connector.alpha.read",
+            "connector:alpha",
+            {"ledger_authority": "none", "effect_class": "read"},
+        ),
         resolved,
-        allow_live_connectors=True,
+        external_effect_policy=eff_policy,
         now_ns=10,
     )
     assert not can_action_possibly_be_allowed(
-        ActionCandidate("connector.beta.read", "connector:beta", {"env": "sandbox"}),
+        ActionCandidate(
+            "connector.beta.read",
+            "connector:beta",
+            {"ledger_authority": "none", "effect_class": "read"},
+        ),
         resolved,
-        allow_live_connectors=True,
+        external_effect_policy=eff_policy,
         now_ns=10,
     )
     assert not can_action_possibly_be_allowed(
-        ActionCandidate("connector.alpha.read", "connector:alpha", {"env": "live"}),
+        ActionCandidate(
+            "connector.alpha.read",
+            "connector:alpha",
+            {"ledger_authority": "authoritative", "effect_class": "read"},
+        ),
         resolved,
-        allow_live_connectors=True,
+        external_effect_policy=eff_policy,
         now_ns=10,
     )
     assert not can_action_possibly_be_allowed(
-        ActionCandidate("connector.alpha.read", "connector:alpha", {"env": "sandbox"}),
+        ActionCandidate(
+            "connector.alpha.read",
+            "connector:alpha",
+            {"ledger_authority": "none", "effect_class": "read"},
+        ),
         resolved,
         company_denied_actions=("connector.alpha.*",),
-        allow_live_connectors=True,
+        external_effect_policy=eff_policy,
+        now_ns=10,
+    )
+    assert not can_action_possibly_be_allowed(
+        ActionCandidate(
+            "connector.alpha.transfer",
+            "connector:alpha",
+            {"ledger_authority": "none", "effect_class": "financial_commit"},
+        ),
+        resolved,
+        external_effect_policy=eff_policy,
         now_ns=10,
     )
 

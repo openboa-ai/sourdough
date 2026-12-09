@@ -38,7 +38,7 @@ Unlocking `Level N` requires `Level N-1` unlocked AND `score(Level N) >= 80%` (c
 | `L2` | **Sandboxed** | Plane 2 sandbox isolation hardened, protected paths valid, daily USD/token budgets active, non-ephemeral `SecretStore`, safe active connector egress. |
 | `L3` | **Standardized** *(24/7 unattended floor)* | `.sourdough/checks.json` configured, every active employee has `AGENTS.md` and scoped grant bindings, zero open `danger` signals/dead letters, bounded shift/loop/review caps. |
 | `L4` | **Optimized** *(multi-day autonomous missions)* | `require_verification_for_merge=true`, balanced double-entry ledger chart, `MEMORY.md`/`SKILL.md` committed, validation specs/outcomes or `>= 80%` shift reliability, clean connector outbox. |
-| `L5` | **Live-Ready** | `company.allow_live_connectors=true`, held-out `.sourdough/oracles/**` or passed Plane 1 validation receipt, active connector rate/circuit limits enforced, zero open alert/friction signals or pauses, rate cards/shift reliability verified. |
+| `L5` | **Live-Ready** | Explicit `company.external_effect_policy` and `target_binding` governance (`external_effect_policy_and_bindings_explicit`), held-out `.sourdough/oracles/**` or passed Plane 1 validation receipt, active connector rate/circuit limits and strict egress enforced, zero open alert/friction signals or pauses, rate cards/shift reliability verified. |
 
 ### Hybrid Low-Variance Evaluation, Custom Criteria & Assign Readiness Fix
 - **Deterministic + Prior-Grounded Semantic Evaluation:** Combines **24 `$0` deterministic structural probes** (`0.0%` variance) from SQLite, Git, `RuntimeConfig`, connectors, and sandbox health with **8 semantic checks** (`passed | failed | skipped`, scoped `company | entity`). Semantic checks remain `skipped` at `$0` unless a lightweight `ReadinessSemanticGrader` is configured; when configured, the grader receives the immediately preceding saved Readiness report loaded from `artifacts(kind='report', metadata.report_type='company_readiness')` to constrain run-to-run variance and fails closed to `skipped` on error.
@@ -47,12 +47,17 @@ Unlocking `Level N` requires `Level N-1` unlocked AND `score(Level N) >= 80%` (c
 
 ---
 
-## 3. Hard `L5` Live-Connector Promotion Gate
+## 3. Hard `L5` Dual Irreversible-Privilege Promotion Gate
 
-Registering a new connector with `environment="live"` (`POST /v1/admin/connectors`) or promoting an existing non-`live` connector to `environment="live"` (`PATCH /v1/admin/connectors/{name}`) executes `ReadinessService.enforce_live_connector_gate` before persisting:
+`ReadinessService` enforces a dual Readiness `L5` hard gate before persisting two irreversible privilege promotions:
+
+1. **Authoritative Ledger Connector Gate (`ReadinessService.enforce_authoritative_connector_gate`):** Registering a connector with `ledger_authority="authoritative"` (`POST /v1/admin/connectors`) or promoting an existing non-authoritative connector to `ledger_authority="authoritative"` (`PATCH /v1/admin/connectors/{name}`).
+2. **Autonomous External/Financial Effect Policy Gate (`ReadinessService.enforce_autonomous_effect_policy_gate`):** Elevating `company.external_effect_policy.external_commit` or `company.external_effect_policy.financial_commit` to `"allow"` (unattended autonomous execution without per-call approval) via `PATCH /v1/admin/config` or an approved `config.stage_patch` request.
+
+Both gates enforce identical fail-closed semantics:
 
 - At Readiness **`L5`**: succeeds cleanly with no override required.
-- Below Readiness **`L5`**: fails closed with **`409 precondition_failed`** listing the current level and failing checks.
-- **Explicit Board Override:** Overridable ONLY by an authorized Board principal (`is_board_actor`) supplying `override_readiness_gate=true` and a non-empty `override_reason` (`>= 5` chars; non-Board rejected `403`, missing/short reason rejected `422`). Override flags are stripped before storing `config_json` and atomically write both an immutable `audit_log(action='connector.live_readiness_override')` row and an `operational_signals(category='readiness', severity='warning')` signal.
+- Below Readiness **`L5`**: fails closed with **`409 precondition_failed`** listing the current level and failing checks (evaluated after `base_hash` CAS verification on config patches so stale patches never write override records).
+- **Explicit Board Override:** Overridable ONLY by an authorized Board principal (`is_board_actor`) supplying `override_readiness_gate=true` and a non-empty `override_reason` (`>= 5` chars; non-Board rejected `403`, missing/short reason rejected `422`). Override flags are stripped before storing `config_json` and atomically write both an immutable `audit_log` row (`connector.authoritative_readiness_override` or `config.effect_policy_readiness_override`) and an `operational_signals(category='readiness', severity='warning')` signal.
 
 See **[D-14](../engineering/decisions/D-14-readiness-effectiveness-rsi.md)** for full decision rationale.

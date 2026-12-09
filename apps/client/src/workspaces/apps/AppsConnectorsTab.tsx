@@ -153,7 +153,7 @@ export function AppsConnectorsTab() {
                 <tr>
                   <th scope="col">App</th>
                   <th scope="col">3-Channel Status</th>
-                  <th scope="col">Environment</th>
+                  <th scope="col">Target / Ledger</th>
                   <th scope="col">Status</th>
                   <th scope="col" data-align="right">Actions</th>
                 </tr>
@@ -192,15 +192,17 @@ export function AppsConnectorsTab() {
                       <td>
                         <Badge
                           tone={
-                            c.environment === "live"
+                            c.ledger_authority === "authoritative"
                               ? "danger"
-                              : c.environment === "test"
+                              : c.ledger_authority === "simulated"
                                 ? "warning"
                                 : "neutral"
                           }
                           dot={false}
                         >
-                          {c.environment}
+                          {c.ledger_authority === "none"
+                            ? c.target_binding?.account_label || "non-ledger"
+                            : `ledger:${c.ledger_authority}`}
                         </Badge>
                       </td>
                       <td>

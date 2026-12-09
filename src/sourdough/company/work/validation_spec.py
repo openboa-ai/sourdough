@@ -594,7 +594,7 @@ def authorize_connector_probe(
     assertion: ConnectorProbeAssertion,
     ctx: ValidationEvalContext,
 ) -> tuple[ConnectorRecord, str | None]:
-    """Enforce caller IAM, pause guard, active status & live guardrail before any probe call."""
+    """Enforce caller IAM, pause guard, active status & effect policy before any probe call."""
     assert ctx.connectors is not None
     cfg = ctx.config_provider()
     is_privileged = ctx.actor_id == "system" or is_board_actor(ctx.actor_id, cfg)
@@ -603,15 +603,19 @@ def authorize_connector_probe(
     except NotFoundError:
         rec = None
     full_action: str | None = None
+    base_ctx: dict[str, Any] = {
+        "effect_class": "read",
+        **({"ledger_authority": rec.ledger_authority} if rec is not None else {}),
+    }
     if assertion.view_id is not None:
         iam_action = "connector.view"
-        iam_ctx: dict[str, Any] = {"env": rec.environment} if rec is not None else {}
+        iam_ctx = base_ctx
     else:
         assert assertion.action is not None
         clean_act = assertion.action.strip().removeprefix(f"connector.{assertion.connector_name}.")
         full_action = f"connector.{assertion.connector_name}.{clean_act}"
         iam_action = full_action
-        iam_ctx = {**assertion.args, **({"env": rec.environment} if rec is not None else {})}
+        iam_ctx = {**assertion.args, **base_ctx}
     if not is_privileged:
         if ctx.policies is None:
             raise PolicyDeniedError(
@@ -631,10 +635,8 @@ def authorize_connector_probe(
         raise NotFoundError(f"Connector '{assertion.connector_name}' not found.")
     if rec.status != "active":
         raise PreconditionFailedError(f"Connector '{rec.name}' is disabled.")
-    if rec.environment == "live" and not cfg.company.allow_live_connectors:
-        raise PolicyDeniedError(
-            f"connector_probe refused: live connector '{rec.name}' is blocked by guardrail."
-        )
+    if cfg.company.external_effect_policy.read == "deny":
+        raise PolicyDeniedError(f"connector_probe refused: reads on '{rec.name}' denied by policy.")
     return rec, full_action
 
 

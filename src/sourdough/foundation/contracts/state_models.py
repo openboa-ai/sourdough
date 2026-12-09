@@ -32,7 +32,9 @@ WorkEntryKind = Literal[
     "outcome",
 ]
 WorkRelationKind = Literal["blocks", "follows_up", "relates_to", "duplicates"]
-ConnectorEnv = Literal["sandbox", "test", "live"]
+LedgerAuthority = Literal["none", "simulated", "authoritative"]
+ConnectorEffectClass = Literal["read", "internal_write", "external_commit", "financial_commit"]
+ExternalEffectDisposition = Literal["allow", "require_approval", "deny"]
 ConnectorAuthKind = Literal["none", "bearer", "oauth2"]
 ConnectorInboundMode = Literal["none", "webhook", "transport", "stream"]
 ConnectorStatus = Literal["active", "disabled"]
@@ -248,7 +250,6 @@ class ConnectorRecord:
     connector_id: str
     name: str
     adapter_type: str
-    environment: ConnectorEnv
     config_json: str
     auth_kind: ConnectorAuthKind
     inbound_mode: ConnectorInboundMode
@@ -256,6 +257,8 @@ class ConnectorRecord:
     status: ConnectorStatus
     created_at_ns: int
     updated_at_ns: int
+    ledger_authority: LedgerAuthority = "none"
+    target_binding_json: str = "{}"
     secret_ref: str | None = None
     webhook_secret_ref: str | None = None
     cached_actions_json: str = "[]"

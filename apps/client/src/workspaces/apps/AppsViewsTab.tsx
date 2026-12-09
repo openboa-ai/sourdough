@@ -11,7 +11,8 @@ export function AppsViewsTab() {
     conn.views.map((view) => ({
       key: `${conn.name}:${view.view_id}`,
       connectorName: conn.name,
-      environment: conn.environment,
+      ledgerAuthority: conn.ledger_authority,
+      targetAccount: conn.target_binding?.account_label || "",
       viewId: view.view_id,
       title: view.title,
       layout: view.layout,
@@ -166,15 +167,17 @@ export function AppsViewsTab() {
                     <span className="sd-label">{entry.title}</span>
                     <Badge
                       tone={
-                        entry.environment === "live"
+                        entry.ledgerAuthority === "authoritative"
                           ? "danger"
-                          : entry.environment === "test"
+                          : entry.ledgerAuthority === "simulated"
                             ? "warning"
                             : "neutral"
                       }
                       dot={false}
                     >
-                      {entry.environment}
+                      {entry.ledgerAuthority === "none"
+                        ? entry.targetAccount || "non-ledger"
+                        : `ledger:${entry.ledgerAuthority}`}
                     </Badge>
                   </Inline>
                   <span className="sd-muted-small sd-mono">

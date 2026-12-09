@@ -6,7 +6,12 @@
   "display_name": "GitHub",
   "category": "engineering",
   "description": "Unified GitHub connector composing Remote MCP actions, signed webhooks, and REST table views.",
-  "default_environment": "sandbox",
+  "default_ledger_authority": "none",
+  "default_target_binding": {
+    "account_label": "github-org",
+    "resource_scopes": [],
+    "allowed_auth_hosts": ["github.com"]
+  },
   "default_auth_kind": "bearer",
   "default_inbound_mode": "webhook",
   "default_config": {

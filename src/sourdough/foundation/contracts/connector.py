@@ -84,7 +84,8 @@ class ConnectorPresetManifest:
     display_name: str
     category: str
     description: str
-    default_environment: Literal["sandbox", "test", "live"] = "sandbox"
+    default_ledger_authority: Literal["none", "simulated", "authoritative"] = "none"
+    default_target_binding: Mapping[str, Any] = field(default_factory=dict)
     default_auth_kind: Literal["none", "bearer", "oauth2"] = "none"
     default_inbound_mode: Literal["none", "webhook", "transport", "stream"] = "none"
     default_config: Mapping[str, Any] = field(default_factory=dict)

@@ -131,7 +131,7 @@ async def test_mcp_pin_ttl_cache_never_poisoned_on_failure_and_blocks_sibling_ru
             RegisterConnectorInput(
                 name="gh",
                 adapter_type="composite",
-                environment="sandbox",
+                ledger_authority="none",
                 config={
                     "channels": {
                         "outbound": {
@@ -289,7 +289,7 @@ async def test_mcp_404_stateless_fallback_and_rate_limit_and_circuit_breaker_out
             RegisterConnectorInput(
                 name="mcp_s",
                 adapter_type="composite",
-                environment="sandbox",
+                ledger_authority="none",
                 config={
                     "channels": {
                         "outbound": {
@@ -342,7 +342,7 @@ async def test_mcp_404_stateless_fallback_and_rate_limit_and_circuit_breaker_out
             RegisterConnectorInput(
                 name="cb_api",
                 adapter_type="http_webhook",
-                environment="sandbox",
+                ledger_authority="none",
                 config={
                     "base_url": "https://api.example.com",
                     "outbound_actions": {
@@ -536,7 +536,7 @@ async def test_composite_channels_mcp_resource_view_sse_generic_and_reconcile() 
             RegisterConnectorInput(
                 name="comp_a",
                 adapter_type="composite",
-                environment="sandbox",
+                ledger_authority="none",
                 inbound_mode="stream",
                 config={
                     "channels": {
@@ -616,7 +616,7 @@ async def test_composite_mcp_sse_pin_invalidation_oauth_and_auth_mode_none(
             RegisterConnectorInput(
                 name="comp_mcp",
                 adapter_type="composite",
-                environment="sandbox",
+                ledger_authority="none",
                 inbound_mode="stream",
                 config={
                     "channels": {
@@ -675,7 +675,7 @@ async def test_composite_mcp_sse_pin_invalidation_oauth_and_auth_mode_none(
             RegisterConnectorInput(
                 name="pub_oa",
                 adapter_type="composite",
-                environment="sandbox",
+                ledger_authority="none",
                 auth_kind="oauth2",
                 secret_ref="envref:BROKEN_OA",
                 config={
@@ -872,7 +872,7 @@ async def test_app_views_edge_cases_and_tier_b_v2_manifest_rejection(
                 effect="allow",
                 action_pattern="connector.view",
                 resource_pattern="connector:*",
-                condition_json="{}",
+                condition_json='{"ledger_authority": {"in": ["none", "simulated"]}}',
             )
         ],
         actor_id="board:owner",
@@ -905,16 +905,16 @@ async def test_app_views_edge_cases_and_tier_b_v2_manifest_rejection(
         ),
     )
     try:
-        for cname, env in (
-            ("dis_conn", "sandbox"),
-            ("pause_conn", "sandbox"),
-            ("live_conn", "live"),
+        for cname, auth in (
+            ("dis_conn", "none"),
+            ("pause_conn", "none"),
+            ("live_conn", "authoritative"),
         ):
             svc.register_connector(
                 RegisterConnectorInput(
                     name=cname,
                     adapter_type="http_webhook",
-                    environment=env,  # type: ignore[arg-type]
+                    ledger_authority=auth,  # type: ignore[arg-type]
                     config={
                         "base_url": "https://api.example.com",
                         "views": {"s": {"title": "S", "layout": "metrics", "url": "/s"}},

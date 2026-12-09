@@ -254,6 +254,8 @@ def _register_company_routes(router: APIRouter, deps: AdminIngressDeps) -> None:
             base_hash=body.base_hash,
             replace_paths=body.replace_paths or [],
             actor_id=actor,
+            override_readiness_gate=body.override_readiness_gate,
+            override_reason=body.override_reason,
         )
         return dto_to_dict(snap)
 

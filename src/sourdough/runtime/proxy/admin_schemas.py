@@ -122,6 +122,8 @@ class ConfigPatchRequest(BaseModel):
     base_hash: StrictStr
     patch: dict[str, Any]
     replace_paths: list[StrictStr] | None = None
+    override_readiness_gate: StrictBool = False
+    override_reason: StrictStr | None = None
 
 
 class ConfigPatchResponse(BaseModel):

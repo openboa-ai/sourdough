@@ -2,8 +2,8 @@
 # Tier 3 Live Two-Agent Sandbox Connector E2E Smoke Test (gpt-6-luna + external sandbox-orders)
 # Proves end-to-end across real hardened Colima containers:
 #   1. Standalone `sandbox-orders` container attached ONLY to `sourdough_egress` (Plane 2 unreachable!)
-#   2. Board registers & tests `sandbox_orders` over :8080 /v1/admin/connectors (environment="sandbox")
-#   3. Strict SoD Policy: CEO gets sandbox order execution ONLY (env=="sandbox", zero ledger.post);
+#   2. Board registers & tests `sandbox_orders` over :8080 /v1/admin/connectors (ledger_authority="simulated")
+#   3. Strict SoD Policy: CEO gets simulated order execution ONLY (ledger_authority=="simulated", zero ledger.post);
 #      Finance gets read-only `list_receipts` + `ledger.*` ONLY (zero `place_order`).
 #   4. CEO (real `gpt-6-luna` in Plane 2) places ONE sandbox purchase order via `sd call` ->
 #      Plane 1 Outbox + SSRF HttpClient + Bearer Secret -> `sandbox-orders` fulfills & pushes a real
@@ -95,7 +95,8 @@ curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/admin/connectors" \
   -d '{
     "name": "sandbox_orders",
     "adapter_type": "http_webhook",
-    "environment": "sandbox",
+    "ledger_authority": "simulated",
+    "target_binding": {"account_label": "sandbox-orders", "resource_scopes": []},
     "auth_kind": "bearer",
     "secret_ref": "file:sandbox_orders_token",
     "inbound_mode": "webhook",
@@ -103,7 +104,8 @@ curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/admin/connectors" \
     "call_policy": {
       "allowed_hosts": ["sandbox-orders"],
       "allow_http": true,
-      "allow_private_ips": true
+      "allow_private_ips": true,
+      "action_policies": {"place_order": {"effect_class": "internal_write"}}
     },
     "config": {
       "webhook_preset": "standard_webhooks",
@@ -182,8 +184,8 @@ call("policy.upsert", {
         {"effect": "allow", "action_pattern": "outbox.list"},
         {"effect": "allow", "action_pattern": "audit.list"},
         {"effect": "allow", "action_pattern": "connector.list"},
-        {"effect": "allow", "action_pattern": "connector.sandbox_orders.get_account", "condition": {"env": "sandbox"}},
-        {"effect": "allow", "action_pattern": "connector.sandbox_orders.place_order", "condition": {"env": "sandbox"}},
+        {"effect": "allow", "action_pattern": "connector.sandbox_orders.get_account", "condition": {"ledger_authority": "simulated"}},
+        {"effect": "allow", "action_pattern": "connector.sandbox_orders.place_order", "condition": {"ledger_authority": "simulated"}},
         {"effect": "deny", "action_pattern": "ledger.post"},
     ],
 })
@@ -201,8 +203,8 @@ call("policy.upsert", {
         {"effect": "allow", "action_pattern": "subscription.*"},
         {"effect": "allow", "action_pattern": "company.*"},
         {"effect": "allow", "action_pattern": "connector.list"},
-        {"effect": "allow", "action_pattern": "connector.sandbox_orders.get_account", "condition": {"env": "sandbox"}},
-        {"effect": "allow", "action_pattern": "connector.sandbox_orders.list_receipts", "condition": {"env": "sandbox"}},
+        {"effect": "allow", "action_pattern": "connector.sandbox_orders.get_account", "condition": {"ledger_authority": "simulated"}},
+        {"effect": "allow", "action_pattern": "connector.sandbox_orders.list_receipts", "condition": {"ledger_authority": "simulated"}},
         {"effect": "deny", "action_pattern": "connector.*.place_order"},
         {"effect": "deny", "action_pattern": "agent.*"},
         {"effect": "deny", "action_pattern": "policy.*"},

@@ -21,6 +21,7 @@ from sourdough.company.connectors.catalog import (
     describe_adapter_views,
     requires_explicit_read_only_for_record,
     resolve_effective_adapter,
+    resolve_effective_effect_class,
     resolve_effective_read_only,
     view_list_descriptor,
     view_render_descriptor,
@@ -37,6 +38,7 @@ from sourdough.foundation.contracts.connector import (
     ConnectorPresetManifest,
     SelfDescribingConnectorAdapter,
 )
+from sourdough.foundation.contracts.connector_manifest import parse_target_binding
 from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor
 from sourdough.foundation.contracts.state_models import ConnectorRecord
 from sourdough.foundation.errors import (
@@ -140,11 +142,17 @@ def build_connector_action_candidates(
         return items
     for rec in active:
         res = f"connector:{rec.name}"
-        ctx: Mapping[str, Any] = {"env": rec.environment}
-        items.append((view_desc, res, ctx))
+        view_ctx: Mapping[str, Any] = {
+            "effect_class": "read",
+            "ledger_authority": rec.ledger_authority,
+        }
+        items.append((view_desc, res, view_ctx))
         pol = parse_call_policy(json.loads(rec.call_policy_json or "{}"))
         req_ro = requires_explicit_read_only_for_record(adapters, rec)
         for spec in hydrate_actions(rec):
+            eff_class = resolve_effective_effect_class(
+                spec, requires_explicit_read_only=req_ro, call_policy=pol
+            )
             items.append(
                 (
                     connector_action_descriptor(
@@ -154,7 +162,7 @@ def build_connector_action_candidates(
                         call_policy=pol,
                     ),
                     res,
-                    ctx,
+                    {"effect_class": eff_class, "ledger_authority": rec.ledger_authority},
                 )
             )
     return items
@@ -166,6 +174,7 @@ def filter_connectors_for_actor(
     actor_id: str,
     policies: PolicyService | None,
     hydrate_actions: Callable[[ConnectorRecord], Sequence[ConnectorActionSpec]],
+    adapters: Mapping[str, ConnectorAdapter] | None = None,
 ) -> tuple[list[ConnectorRecord], dict[str, ConnectorVisibility] | None]:
     """Filter connectors for non-Board actors to those with >=1 authorized action or view."""
     if policies is None or policies.is_board_actor(actor_id):
@@ -174,13 +183,24 @@ def filter_connectors_for_actor(
     action_names_by_conn: dict[str, list[str]] = {}
     for rec in connectors:
         res = f"connector:{rec.name}"
-        ctx = {"env": rec.environment}
-        candidates.append(ActionCandidate(action="connector.view", resource=res, context=ctx))
+        view_ctx = {"effect_class": "read", "ledger_authority": rec.ledger_authority}
+        candidates.append(ActionCandidate(action="connector.view", resource=res, context=view_ctx))
+        pol = parse_call_policy(json.loads(rec.call_policy_json or "{}"))
+        req_ro = requires_explicit_read_only_for_record(adapters, rec)
         names: list[str] = []
         for spec in hydrate_actions(rec):
             full = f"connector.{rec.name}.{spec.name}"
+            eff_class = resolve_effective_effect_class(
+                spec, requires_explicit_read_only=req_ro, call_policy=pol
+            )
             names.append(full)
-            candidates.append(ActionCandidate(action=full, resource=res, context=ctx))
+            candidates.append(
+                ActionCandidate(
+                    action=full,
+                    resource=res,
+                    context={"effect_class": eff_class, "ledger_authority": rec.ledger_authority},
+                )
+            )
         action_names_by_conn[rec.name] = names
     allowed = {
         (c.action, c.resource) for c in policies.filter_authorized_candidates(actor_id, candidates)
@@ -222,6 +242,9 @@ def _format_detail_entry(
             "read_only": resolve_effective_read_only(
                 spec, requires_explicit_read_only=req_ro, call_policy=pol
             ),
+            "effect_class": resolve_effective_effect_class(
+                spec, requires_explicit_read_only=req_ro, call_policy=pol
+            ),
             "input_schema": dict(spec.input_schema),
         }
         for spec in deps.hydrate_actions(rec)
@@ -251,7 +274,8 @@ def _format_detail_entry(
     entry: dict[str, Any] = {
         "name": rec.name,
         "adapter_type": rec.adapter_type,
-        "environment": rec.environment,
+        "ledger_authority": rec.ledger_authority,
+        "target_binding": parse_target_binding(rec.target_binding_json).model_dump(mode="json"),
         "status": rec.status,
         "preset_id": rec.preset_id,
         "inbound_mode": rec.inbound_mode,
@@ -362,7 +386,10 @@ def build_connector_list_payload(
             {
                 "name": c.name,
                 "adapter_type": c.adapter_type,
-                "environment": c.environment,
+                "ledger_authority": c.ledger_authority,
+                "target_binding": parse_target_binding(c.target_binding_json).model_dump(
+                    mode="json"
+                ),
                 "status": c.status,
                 "action_prefix": f"connector.{c.name}.*",
                 "action_count": _summary_action_count(
@@ -405,6 +432,7 @@ def invoke_connector_list_action(
         actor_id=request.actor_id,
         policies=policies,
         hydrate_actions=deps.hydrate_actions,
+        adapters=deps.adapters,
     )
     return build_connector_list_payload(
         visible,

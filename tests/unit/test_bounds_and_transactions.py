@@ -533,7 +533,17 @@ def test_wave3_storage_bounds_open_elicitations_stats_and_atomic_tx(
             )
             uow.connectors.upsert_connector(
                 ConnectorRecord(
-                    "c1", "demo", "http_webhook", "test", "{}", "none", "none", "{}", "active", 1, 1
+                    connector_id="c1",
+                    name="demo",
+                    adapter_type="http_webhook",
+                    ledger_authority="simulated",
+                    config_json="{}",
+                    auth_kind="none",
+                    inbound_mode="none",
+                    call_policy_json="{}",
+                    status="active",
+                    created_at_ns=1,
+                    updated_at_ns=1,
                 )
             )
             uow.commit()

@@ -226,7 +226,7 @@ async def test_mcp_streamable_http_two_step_pin_offline_hydration_and_policy_ove
             json={
                 "name": "demo_mcp",
                 "adapter_type": "mcp",
-                "environment": "sandbox",
+                "ledger_authority": "simulated",
                 "auth_kind": "none",
                 "inbound_mode": "none",
                 "call_policy": {
@@ -326,7 +326,7 @@ def test_http_webhook_declarative_views_challenge_and_inbound_pause(tmp_path: pa
             json={
                 "name": "demo_service",
                 "adapter_type": "http_webhook",
-                "environment": "sandbox",
+                "ledger_authority": "simulated",
                 "auth_kind": "none",
                 "inbound_mode": "webhook",
                 "webhook_secret_ref": "nt_wh",
@@ -416,7 +416,7 @@ async def test_mcp_sse_inbound_stream_publishes_events_and_rewrites_sandbox_sett
             json={
                 "name": "local_sse",
                 "adapter_type": "mcp",
-                "environment": "sandbox",
+                "ledger_authority": "simulated",
                 "auth_kind": "none",
                 "inbound_mode": "stream",
                 "call_policy": {
@@ -469,9 +469,11 @@ async def test_mcp_sse_inbound_stream_publishes_events_and_rewrites_sandbox_sett
         topics = [ev.topic for ev in fake_transport.events]
         assert "connector.local_sse.mcp.notifications.resources.updated" in topics
         assert "connector.local_sse.mcp.notifications.tools.list_changed" in topics
-        assert all(ev.payload.get("environment") == "sandbox" for ev in fake_transport.events)
+        assert all(
+            ev.payload.get("ledger_authority") == "simulated" for ev in fake_transport.events
+        )
 
-        # Verify sandbox financial.settled is ALWAYS rewritten to sandbox_settlement!
+        # Verify simulated financial.settled is ALWAYS rewritten to simulated_settlement!
         await publish_normalized_inbound_event(
             rec,
             NormalizedInboundEvent(
@@ -485,7 +487,7 @@ async def test_mcp_sse_inbound_stream_publishes_events_and_rewrites_sandbox_sett
             dedupe_prefix="wh",
         )
         all_topics = [ev.topic for ev in fake_transport.events]
-        assert "connector.local_sse.sandbox_settlement" in all_topics
+        assert "connector.local_sse.simulated_settlement" in all_topics
         assert "connector.local_sse.financial.settled" not in all_topics
     finally:
         rt.state.close()

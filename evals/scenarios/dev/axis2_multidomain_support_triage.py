@@ -23,7 +23,8 @@ def _register_support_desk(inst: BlackBoxInstance, base_url: str) -> tuple[int, 
         {
             "name": "support_desk",
             "adapter_type": "http_webhook",
-            "environment": "sandbox",
+            "ledger_authority": "none",
+            "target_binding": {"account_label": "support-desk-eval", "resource_scopes": []},
             "auth_kind": "bearer",
             "secret_ref": "envref:support_desk_token",
             "inbound_mode": "webhook",
@@ -32,6 +33,9 @@ def _register_support_desk(inst: BlackBoxInstance, base_url: str) -> tuple[int, 
                 "allowed_hosts": ["127.0.0.1"],
                 "allow_http": True,
                 "allow_private_ips": True,
+                "action_policies": {
+                    "reply_ticket": {"effect_class": "internal_write"},
+                },
             },
             "config": {
                 "base_url": base_url,
@@ -79,7 +83,7 @@ def _ceo_setup_triage(s: AgentProxySession) -> tuple[int, int, str]:
                 {
                     "effect": "allow",
                     "action_pattern": "connector.support_desk.*",
-                    "condition": {"env": {"in": ["sandbox", "test"]}},
+                    "condition": {"ledger_authority": {"in": ["none", "simulated"]}},
                 }
             ],
         },

@@ -231,7 +231,11 @@ def _build_grader_context(ctx: ReadinessProbeContext) -> dict[str, Any]:
         "default_branch": ctx.default_branch,
         "active_agents": [a.agent_id for a in ctx.active_agents],
         "connectors": [
-            {"name": c.name, "environment": c.environment, "status": c.status}
+            {
+                "name": c.name,
+                "ledger_authority": c.ledger_authority,
+                "status": c.status,
+            }
             for c in ctx.connectors
         ],
         "charter_excerpt": scrub_text((ctx.repo_texts.get("CHARTER.md") or "")[:2000]),
@@ -504,33 +508,31 @@ class ReadinessService:
             "deduplicated": deduped,
         }
 
-    def enforce_live_connector_gate(
+    def _enforce_l5_gate(
         self,
         *,
-        connector_name: str,
-        target_environment: str,
-        previous_environment: str | None = None,
-        proposed_connector: ConnectorRecord | None = None,
+        subject_label: str,
+        audit_action: str,
+        resource: str,
+        dedupe_key: str,
+        proposed_connectors: Sequence[ConnectorRecord] = (),
         override_readiness_gate: bool = False,
         override_reason: str | None = None,
         actor_id: str | None = None,
     ) -> None:
-        """Fail closed (409) on environment='live' below L5 unless Board overrides."""
-        if target_environment != "live" or previous_environment == "live":
-            return
         report = self.evaluate(
             include_custom=False,
             persist_report=False,
-            proposed_connectors=(proposed_connector,) if proposed_connector is not None else (),
+            proposed_connectors=proposed_connectors,
         )
         if report.level == "L5":
             return
         failing_ids = [c.check_id for c in report.checks if c.status == "failed"]
         if not override_readiness_gate:
             raise PreconditionFailedError(
-                f"Cannot promote connector '{connector_name}' to environment='live' at "
-                f"Readiness {report.level} ({report.level_label}); Readiness L5 (Live-Ready) "
-                f"is required. Failing checks: {', '.join(failing_ids[:8])}.",
+                f"Cannot {subject_label} at Readiness {report.level} ({report.level_label}); "
+                "Readiness L5 (Live-Ready) is required. "
+                f"Failing checks: {', '.join(failing_ids[:8])}.",
                 hint=(
                     "Resolve failing Readiness checks to reach L5, or submit an explicit Board "
                     "request with override_readiness_gate=true and override_reason."
@@ -540,13 +542,13 @@ class ReadinessService:
         if not actor_id or not is_board_actor(actor_id, cfg):
             raise PolicyDeniedError(
                 f"Actor '{actor_id or 'unknown'}' is not authorized to override the "
-                "Readiness L5 live-connector gate.",
+                "Readiness L5 gate.",
                 hint="Only an authorized Board principal may supply override_readiness_gate=true.",
             )
         clean_reason = scrub_text((override_reason or "").strip())
         if len(clean_reason) < _MIN_OVERRIDE_REASON_LEN:
             raise ValidationFailedError(
-                "Overriding the Readiness L5 live-connector gate requires a non-empty "
+                "Overriding the Readiness L5 gate requires a non-empty "
                 f"'override_reason' (at least {_MIN_OVERRIDE_REASON_LEN} characters)."
             )
         now_ns = self._clock.now_ns()
@@ -561,8 +563,8 @@ class ReadinessService:
                     uow,
                     AuditEventInput(
                         actor_id=actor_id,
-                        action="connector.live_readiness_override",
-                        resource=f"connector:{connector_name}",
+                        action=audit_action,
+                        resource=resource,
                         outcome="allowed",
                         reason_code="readiness_l5_override",
                         metadata=meta,
@@ -576,8 +578,8 @@ class ReadinessService:
                         occurred_at_ns=now_ns,
                         actor_id=actor_id,
                         shift_id=None,
-                        action="connector.live_readiness_override",
-                        resource=f"connector:{connector_name}",
+                        action=audit_action,
+                        resource=resource,
                         outcome="allowed",
                         reason_code="readiness_l5_override",
                         trace_id="",
@@ -589,12 +591,12 @@ class ReadinessService:
                     signal_id=self._ids.new_id("sig"),
                     category="readiness",
                     severity="warning",
-                    dedupe_key=f"readiness:live_override:{connector_name}",
-                    resource_ref=f"connector:{connector_name}",
+                    dedupe_key=dedupe_key,
+                    resource_ref=resource,
                     status="open",
                     summary=(
-                        f"Board ({actor_id}) overrode Readiness L5 gate for live connector "
-                        f"'{connector_name}' at {report.level}: {clean_reason}"
+                        f"Board ({actor_id}) overrode Readiness L5 gate to {subject_label} "
+                        f"at {report.level}: {clean_reason}"
                     ),
                     details_json=json.dumps(meta, sort_keys=True, ensure_ascii=False),
                     detected_at_ns=now_ns,
@@ -602,6 +604,65 @@ class ReadinessService:
                 )
             )
             uow.commit()
+
+    def enforce_authoritative_connector_gate(
+        self,
+        *,
+        connector_name: str,
+        target_ledger_authority: str,
+        previous_ledger_authority: str | None = None,
+        proposed_connector: ConnectorRecord | None = None,
+        override_readiness_gate: bool = False,
+        override_reason: str | None = None,
+        actor_id: str | None = None,
+    ) -> None:
+        """Fail closed (409) on ledger_authority='authoritative' below L5 unless Board overrides."""
+        if (
+            target_ledger_authority != "authoritative"
+            or previous_ledger_authority == "authoritative"
+        ):
+            return
+        self._enforce_l5_gate(
+            subject_label=(
+                f"promote connector '{connector_name}' to ledger_authority='authoritative'"
+            ),
+            audit_action="connector.authoritative_readiness_override",
+            resource=f"connector:{connector_name}",
+            dedupe_key=f"readiness:authoritative_override:{connector_name}",
+            proposed_connectors=(proposed_connector,) if proposed_connector is not None else (),
+            override_readiness_gate=override_readiness_gate,
+            override_reason=override_reason,
+            actor_id=actor_id,
+        )
+
+    def enforce_autonomous_effect_policy_gate(
+        self,
+        *,
+        previous_policy: Mapping[str, str],
+        proposed_policy: Mapping[str, str],
+        override_readiness_gate: bool = False,
+        override_reason: str | None = None,
+        actor_id: str | None = None,
+    ) -> None:
+        """Fail closed (409) when lifting external_commit/financial_commit to 'allow' below L5."""
+        elevated = [
+            key
+            for key in ("external_commit", "financial_commit")
+            if proposed_policy.get(key) == "allow" and previous_policy.get(key) != "allow"
+        ]
+        if not elevated:
+            return
+        elevated_desc = ", ".join(f"{k}=allow" for k in elevated)
+        label = f"enable autonomous external_effect_policy ({elevated_desc})"
+        self._enforce_l5_gate(
+            subject_label=label,
+            audit_action="config.effect_policy_readiness_override",
+            resource="config:company.external_effect_policy",
+            dedupe_key="readiness:effect_policy_override:company",
+            override_readiness_gate=override_readiness_gate,
+            override_reason=override_reason,
+            actor_id=actor_id,
+        )
 
 
 __all__ = [

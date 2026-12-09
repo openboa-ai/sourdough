@@ -14,14 +14,15 @@ import {
   Textarea,
 } from "@openboa/yogurt";
 import { openExternalUrl } from "../api/desktopBridge";
+import type { LedgerAuthority } from "../api/types";
 import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
 import { useCompany } from "../state/companyStore";
 import { isDesktopWebView } from "../state/format";
 
-const EDIT_ENV_OPTIONS = [
-  { id: "sandbox", label: "Sandbox" },
-  { id: "test", label: "Test / staging" },
-  { id: "live", label: "Live production" },
+const EDIT_LEDGER_AUTHORITY_OPTIONS = [
+  { id: "none", label: "None (non-ledger)" },
+  { id: "simulated", label: "Simulated (isolated from ledger)" },
+  { id: "authoritative", label: "Authoritative (Corporate Ledger eligible, L5 gated)" },
 ];
 
 export function AppSettingsPage({ connectorName }: { connectorName: string }) {
@@ -39,8 +40,11 @@ export function AppSettingsPage({ connectorName }: { connectorName: string }) {
     [connector, data.catalog],
   );
 
-  const [env, setEnv] = useState<"sandbox" | "test" | "live">(
-    connector?.environment ?? "sandbox",
+  const [ledgerAuthority, setLedgerAuthority] = useState<LedgerAuthority>(
+    connector?.ledger_authority ?? "none",
+  );
+  const [accountLabel, setAccountLabel] = useState(
+    connector?.target_binding?.account_label ?? "",
   );
   const [secretRef, setSecretRef] = useState(connector?.secret_ref ?? "");
   const [secretValue, setSecretValue] = useState("");
@@ -97,7 +101,8 @@ export function AppSettingsPage({ connectorName }: { connectorName: string }) {
         setSecretValue("");
       }
       await client.patchConnector(connector.name, {
-        environment: env,
+        ledger_authority: ledgerAuthority,
+        target_binding: { account_label: accountLabel.trim() },
         call_policy: {
           allow_http: allowHttp,
           allow_private_ips: allowPrivateIps,
@@ -117,7 +122,7 @@ export function AppSettingsPage({ connectorName }: { connectorName: string }) {
 
   const handleSave = () => {
     if (offline) return;
-    if (env === "live" && connector.environment !== "live") {
+    if (ledgerAuthority === "authoritative" && connector.ledger_authority !== "authoritative") {
       setConfirmLiveSwitch(true);
       return;
     }
@@ -288,13 +293,22 @@ export function AppSettingsPage({ connectorName }: { connectorName: string }) {
       )}
 
       <section className="sd-card-block" style={{ gap: 16 }}>
-        <Select
-          id="edit-conn-env"
-          label="Environment"
-          options={EDIT_ENV_OPTIONS}
-          value={env}
-          onValueChange={(next) => setEnv(next as "sandbox" | "test" | "live")}
-        />
+        <div className="sd-radio-cards">
+          <Select
+            id="edit-conn-ledger-authority"
+            label="Ledger authority"
+            options={EDIT_LEDGER_AUTHORITY_OPTIONS}
+            value={ledgerAuthority}
+            onValueChange={(next) => setLedgerAuthority(next as LedgerAuthority)}
+          />
+          <TextField
+            id="edit-conn-target-account"
+            label="Target account / binding label"
+            placeholder="e.g. acme-org or billing-prod"
+            value={accountLabel}
+            onChange={(e) => setAccountLabel(e.target.value)}
+          />
+        </div>
 
         <div className="sd-radio-cards">
           <TextField
@@ -367,10 +381,10 @@ export function AppSettingsPage({ connectorName }: { connectorName: string }) {
       <ConsequenceConfirmDialog
         open={confirmLiveSwitch}
         onOpenChange={setConfirmLiveSwitch}
-        title={`Promote "${connector.name}" to live environment?`}
-        whatChanges={`Changes '${connector.name}' from '${connector.environment}' to 'live', making settled events eligible for Corporate Finance ledger posting and enabling real external execution once company.allow_live_connectors is enabled.`}
-        whatStaysUntouched="Existing employee grant policies and company.allow_live_connectors remain unchanged."
-        confirmLabel="Promote to live"
+        title={`Promote "${connector.name}" to authoritative ledger access?`}
+        whatChanges={`Changes '${connector.name}' from ledger_authority='${connector.ledger_authority}' to 'authoritative', making settled events eligible for Corporate General Ledger posting (gated by Readiness L5).`}
+        whatStaysUntouched="Existing employee grant policies and company.external_effect_policy remain unchanged."
+        confirmLabel="Promote to authoritative"
         tone="danger"
         requireHold
         onConfirm={executeSave}

@@ -91,7 +91,8 @@ def test_k8s_kustomize_pack_structure_and_security_invariants() -> None:
         "\n".join(line[4:] for line in m.group(1).splitlines())
     )
     parsed = RuntimeConfig.model_validate(embedded_cfg)
-    assert parsed.company.allow_live_connectors is False
+    assert parsed.company.external_effect_policy.external_commit == "require_approval"
+    assert parsed.company.external_effect_policy.financial_commit == "deny"
     assert parsed.events.transport == "nats"
     assert parsed.sandbox_proxy.bind_port == 8000
     assert parsed.admin_ingress.bind_port == 8080

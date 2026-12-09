@@ -476,20 +476,22 @@ describe("OpenAPI generated schema & openapi-fetch typed client", () => {
         }
         if (parsed.pathname === "/v1/admin/connectors" && method === "POST") {
           return makeJsonResponse({
-            connector_id: "conn_live_1",
-            name: "live_api",
+            connector_id: "conn_auth_1",
+            name: "billing_api",
             adapter_type: "http_webhook",
-            environment: "live",
+            ledger_authority: "authoritative",
+            target_binding: { account_label: "prod-billing", resource_scopes: [], allowed_auth_hosts: [] },
             status: "active",
             actions: [],
           });
         }
-        if (parsed.pathname === "/v1/admin/connectors/live_api" && method === "PATCH") {
+        if (parsed.pathname === "/v1/admin/connectors/billing_api" && method === "PATCH") {
           return makeJsonResponse({
-            connector_id: "conn_live_1",
-            name: "live_api",
+            connector_id: "conn_auth_1",
+            name: "billing_api",
             adapter_type: "http_webhook",
-            environment: "live",
+            ledger_authority: "authoritative",
+            target_binding: { account_label: "prod-billing", resource_scopes: [], allowed_auth_hosts: [] },
             auth_kind: "bearer",
             inbound_mode: "none",
             status: "active",
@@ -537,14 +539,15 @@ describe("OpenAPI generated schema & openapi-fetch typed client", () => {
     expect(decided.execution_result).toEqual({ ok: true });
 
     await client.registerConnector({
-      name: "live_api",
+      name: "billing_api",
       adapter_type: "http_webhook",
-      environment: "live",
+      ledger_authority: "authoritative",
+      target_binding: { account_label: "prod-billing" },
       override_readiness_gate: true,
       override_reason: "Board emergency rollout approval",
     });
-    await client.patchConnector("live_api", {
-      environment: "live",
+    await client.patchConnector("billing_api", {
+      ledger_authority: "authoritative",
       override_readiness_gate: true,
       override_reason: "Board confirmed readiness override",
     });

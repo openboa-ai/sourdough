@@ -6,11 +6,23 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, field_validator
 
-ConnectorEnvironment = Literal["sandbox", "test", "live"]
+ConnectorLedgerAuthority = Literal["none", "simulated", "authoritative"]
 ConnectorAuthKind = Literal["none", "bearer", "oauth2"]
 ConnectorInboundMode = Literal["none", "webhook", "transport", "stream"]
 ConnectorStatus = Literal["active", "disabled"]
 ViewLayout = Literal["metrics", "table", "series", "json", "markdown", "progress"]
+
+
+class ConnectorTargetBindingSchema(BaseModel):
+    """Explicit external account, workspace, and scope binding for a connector."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    account_label: str = ""
+    aud_tenant: str | None = None
+    installation_id: str | None = None
+    resource_scopes: list[str] = Field(default_factory=list)
+    allowed_auth_hosts: list[str] = Field(default_factory=list)
 
 
 class ConnectorViewSpecResponse(BaseModel):
@@ -92,7 +104,10 @@ class ConnectorPresetManifestResponse(BaseModel):
     display_name: str
     category: str
     description: str
-    default_environment: ConnectorEnvironment = "sandbox"
+    default_ledger_authority: ConnectorLedgerAuthority = "none"
+    default_target_binding: ConnectorTargetBindingSchema = Field(
+        default_factory=ConnectorTargetBindingSchema
+    )
     default_auth_kind: ConnectorAuthKind = "none"
     default_inbound_mode: ConnectorInboundMode = "none"
     default_config: dict[str, Any] = Field(default_factory=dict)
@@ -117,7 +132,10 @@ class ConnectorSummaryResponse(BaseModel):
     connector_id: str
     name: str
     adapter_type: str
-    environment: str
+    ledger_authority: ConnectorLedgerAuthority
+    target_binding: ConnectorTargetBindingSchema = Field(
+        default_factory=ConnectorTargetBindingSchema
+    )
     auth_kind: str
     inbound_mode: str
     status: str
@@ -144,7 +162,8 @@ class RegisterConnectorRequest(BaseModel):
 
     name: StrictStr
     adapter_type: StrictStr
-    environment: ConnectorEnvironment = "sandbox"
+    ledger_authority: ConnectorLedgerAuthority = "none"
+    target_binding: ConnectorTargetBindingSchema | None = None
     auth_kind: ConnectorAuthKind = "none"
     inbound_mode: ConnectorInboundMode = "none"
     config: dict[str, Any] | None = None
@@ -163,7 +182,10 @@ class ConnectorRegistrationResponse(BaseModel):
     connector_id: str
     name: str
     adapter_type: str
-    environment: str
+    ledger_authority: ConnectorLedgerAuthority
+    target_binding: ConnectorTargetBindingSchema = Field(
+        default_factory=ConnectorTargetBindingSchema
+    )
     status: str
     actions: list[str]
     preset_id: str | None = None
@@ -174,7 +196,8 @@ class ConnectorPatchRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    environment: ConnectorEnvironment | None = None
+    ledger_authority: ConnectorLedgerAuthority | None = None
+    target_binding: dict[str, Any] | None = None
     auth_kind: ConnectorAuthKind | None = None
     inbound_mode: ConnectorInboundMode | None = None
     status: ConnectorStatus | None = None
@@ -193,7 +216,10 @@ class ConnectorPatchResponse(BaseModel):
     connector_id: str
     name: str
     adapter_type: str
-    environment: str
+    ledger_authority: ConnectorLedgerAuthority
+    target_binding: ConnectorTargetBindingSchema = Field(
+        default_factory=ConnectorTargetBindingSchema
+    )
     auth_kind: str
     inbound_mode: str
     status: str

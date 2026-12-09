@@ -206,7 +206,7 @@ export function ExternalAppWorkspace() {
     };
   });
 
-  // Keep header badge density <= 2 (environment badge + at most one prioritized operational badge).
+  // Keep header badge density <= 2 (operating boundary badge + at most one operational badge).
   const secondaryStatusBadge = isConnectorPaused ? (
     <Badge tone="danger" dot={false}>
       Paused
@@ -221,8 +221,10 @@ export function ExternalAppWorkspace() {
     </Badge>
   ) : null;
 
+  const targetAccount = connector.target_binding?.account_label?.trim() || "";
   const metaParts: string[] = [
     connector.adapter_type,
+    ...(targetAccount ? [targetAccount] : []),
     `${declaredViews.length} view${declaredViews.length === 1 ? "" : "s"}`,
   ];
   if (connector.auth_kind !== "none" && connector.secret_present) {
@@ -239,15 +241,17 @@ export function ExternalAppWorkspace() {
           <Inline gap={8} align="center" wrap>
             <Badge
               tone={
-                connector.environment === "live"
+                connector.ledger_authority === "authoritative"
                   ? "danger"
-                  : connector.environment === "test"
+                  : connector.ledger_authority === "simulated"
                     ? "warning"
                     : "neutral"
               }
               dot={false}
             >
-              {connector.environment}
+              {connector.ledger_authority === "none"
+                ? targetAccount || "non-ledger"
+                : `ledger:${connector.ledger_authority}`}
             </Badge>
             {secondaryStatusBadge}
             <Text variant="help">{metaParts.join(" · ")}</Text>

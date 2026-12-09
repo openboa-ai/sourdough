@@ -154,7 +154,7 @@ def test_non_escalating_delegation_and_policy_service_persistence(tmp_path: path
                     "s-mgr",
                     action="connector.billing.*",
                     resource="connector:billing",
-                    cond={"env": "test", "amount_minor": {"lte": 10_000}},
+                    cond={"ledger_authority": "simulated", "amount_minor": {"lte": 10_000}},
                 )
             ],
             actor_id="board:owner",
@@ -169,7 +169,7 @@ def test_non_escalating_delegation_and_policy_service_persistence(tmp_path: path
             )
         )
 
-        # Manager CAN delegate strictly narrower subset (amount_minor <= 5000, env=test).
+        # Manager CAN delegate strictly narrower subset (amount_minor <= 5000, simulated).
         narrow = svc.upsert_policy(
             name="junior-billing",
             description="Junior narrowed billing",
@@ -178,7 +178,7 @@ def test_non_escalating_delegation_and_policy_service_persistence(tmp_path: path
                     "s-jr",
                     action="connector.billing.pay",
                     resource="connector:billing",
-                    cond={"env": "test", "amount_minor": {"lte": 5_000}},
+                    cond={"ledger_authority": "simulated", "amount_minor": {"lte": 5_000}},
                 )
             ],
             actor_id="agent:mgr",
@@ -203,35 +203,39 @@ def test_non_escalating_delegation_and_policy_service_persistence(tmp_path: path
                         "s-esc",
                         action="connector.billing.pay",
                         resource="connector:billing",
-                        cond={"env": "test", "amount_minor": {"lte": 20_000}},
+                        cond={"ledger_authority": "simulated", "amount_minor": {"lte": 20_000}},
                     )
                 ],
                 actor_id="agent:mgr",
             )
 
-        # Manager CANNOT grant live env when only test env granted.
+        # Manager CANNOT grant authoritative ledger when only simulated granted.
         with pytest.raises(PolicyDeniedError):
             svc.upsert_policy(
-                name="live-billing",
-                description="Live escalation",
+                name="auth-billing",
+                description="Authoritative escalation",
                 statements=[
                     _stmt(
-                        "s-live",
+                        "s-auth",
                         action="connector.billing.pay",
                         resource="connector:billing",
-                        cond={"env": "live", "amount_minor": {"lte": 1_000}},
+                        cond={"ledger_authority": "authoritative", "amount_minor": {"lte": 1_000}},
                     )
                 ],
                 actor_id="agent:mgr",
             )
 
-        # Junior allowed for 4000 in test, denied for 6000.
+        # Junior allowed for 4000 in simulated internal_write, denied for 6000.
         assert (
             svc.authorize(
                 actor_id="agent:junior",
                 action="connector.billing.pay",
                 resource="connector:billing",
-                context={"env": "test", "amount_minor": 4_000},
+                context={
+                    "ledger_authority": "simulated",
+                    "effect_class": "internal_write",
+                    "amount_minor": 4_000,
+                },
             ).allowed
             is True
         )
@@ -240,7 +244,11 @@ def test_non_escalating_delegation_and_policy_service_persistence(tmp_path: path
                 actor_id="agent:junior",
                 action="connector.billing.pay",
                 resource="connector:billing",
-                context={"env": "test", "amount_minor": 6_000},
+                context={
+                    "ledger_authority": "simulated",
+                    "effect_class": "internal_write",
+                    "amount_minor": 6_000,
+                },
             ).allowed
             is False
         )

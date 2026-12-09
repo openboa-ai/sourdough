@@ -135,7 +135,7 @@ class ConnectorService:
         self._audit = h.audit
         self._pause_guard = h.pause_guard
         self._policies = h.policies
-        self._live_readiness_gate = h.live_readiness_gate
+        self._authoritative_readiness_gate = h.authoritative_readiness_gate
         self._clock: Clock = h.clock or SystemClock()
         self._ids: IdGenerator = h.ids or UuidIdGenerator()
         self._resolver = h.dns_resolver
@@ -406,7 +406,7 @@ class ConnectorService:
             adapter=adapter,
             ids=self._ids,
             now_ns=self._clock.now_ns(),
-            live_readiness_gate=self._live_readiness_gate,
+            authoritative_readiness_gate=self._authoritative_readiness_gate,
         )
         self._refresh_caches(req.name)
         return rec
@@ -421,7 +421,7 @@ class ConnectorService:
             adapter_lookup=self._adapter_for,
             now_ns=self._clock.now_ns(),
             audit_actor=(self._audit, actor_id),
-            live_readiness_gate=self._live_readiness_gate,
+            authoritative_readiness_gate=self._authoritative_readiness_gate,
         )
         self._refresh_caches(name)
         return updated

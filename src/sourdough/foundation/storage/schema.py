@@ -320,7 +320,8 @@ connectors_table = sa.Table(
     sa.Column("connector_id", sa.Text, primary_key=True),
     sa.Column("name", sa.Text, nullable=False, unique=True),
     sa.Column("adapter_type", sa.Text, nullable=False),
-    sa.Column("environment", sa.Text, nullable=False),
+    sa.Column("ledger_authority", sa.Text, nullable=False, server_default="none"),
+    sa.Column("target_binding_json", sa.Text, nullable=False, server_default="{}"),
     sa.Column("config_json", sa.Text, nullable=False, server_default="{}"),
     sa.Column("auth_kind", sa.Text, nullable=False, server_default="none"),
     sa.Column("secret_ref", sa.Text, nullable=True),
@@ -334,7 +335,10 @@ connectors_table = sa.Table(
     sa.Column("status", sa.Text, nullable=False, server_default="active"),
     sa.Column("created_at_ns", INT64, nullable=False),
     sa.Column("updated_at_ns", INT64, nullable=False),
-    sa.CheckConstraint("environment IN ('sandbox', 'test', 'live')", name="ck_connectors_env"),
+    sa.CheckConstraint(
+        "ledger_authority IN ('none', 'simulated', 'authoritative')",
+        name="ck_connectors_ledger_authority",
+    ),
     sa.CheckConstraint("auth_kind IN ('none', 'bearer', 'oauth2')", name="ck_connectors_auth"),
     sa.CheckConstraint(
         "inbound_mode IN ('none', 'webhook', 'transport', 'stream')",

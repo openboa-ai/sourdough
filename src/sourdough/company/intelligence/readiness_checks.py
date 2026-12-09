@@ -5,7 +5,11 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 
-from sourdough.company.connectors.http_client import parse_call_policy
+from sourdough.company.connectors.catalog import (
+    deserialize_action_specs,
+    resolve_effective_effect_class,
+)
+from sourdough.company.connectors.http_client import ConnectorCallPolicyConfig, parse_call_policy
 from sourdough.company.governance import resolve_executive_id
 from sourdough.company.intelligence.readiness_probes import (
     CUSTOM_CRITERIA_FILE,
@@ -24,7 +28,9 @@ from sourdough.company.intelligence.readiness_probes import (
     evaluate_custom_criteria,
 )
 from sourdough.foundation.checks_config import CHECKS_MANIFEST_FILE, parse_checks_manifest
+from sourdough.foundation.contracts.connector_manifest import parse_target_binding
 from sourdough.foundation.contracts.state import DerivedAccountBalance
+from sourdough.foundation.contracts.state_models import ConnectorRecord
 from sourdough.foundation.errors import ValidationFailedError
 from sourdough.foundation.protected_paths import (
     ORACLE_PATH_PREFIX,
@@ -141,6 +147,22 @@ def _check_protected_paths(ctx: ReadinessProbeContext) -> ReadinessCheckResult:
     )
 
 
+def _connector_requires_strict_egress(
+    conn: ConnectorRecord, pol: ConnectorCallPolicyConfig
+) -> bool:
+    if conn.ledger_authority == "authoritative":
+        return True
+    for ov in pol.action_policies.values():
+        if ov.effect_class in {"internal_write", "external_commit", "financial_commit"}:
+            return True
+        if ov.outbox_required is True or ov.read_only is False:
+            return True
+    for spec in deserialize_action_specs(conn.cached_actions_json):
+        if resolve_effective_effect_class(spec, call_policy=pol) != "read":
+            return True
+    return False
+
+
 def _check_connector_egress_l2(ctx: ReadinessProbeContext) -> ReadinessCheckResult:
     issues: list[str] = []
     for conn in ctx.connectors:
@@ -148,13 +170,18 @@ def _check_connector_egress_l2(ctx: ReadinessProbeContext) -> ReadinessCheckResu
             continue
         try:
             pol = parse_call_policy(json.loads(conn.call_policy_json or "{}"))
+            parse_target_binding(conn.target_binding_json)
         except ValidationFailedError, json.JSONDecodeError, TypeError, ValueError:
-            issues.append(f"{conn.name}: invalid call_policy")
+            issues.append(f"{conn.name}: invalid call_policy or target_binding")
             continue
         if not pol.allowed_hosts:
             issues.append(f"{conn.name}: empty allowed_hosts")
-        if conn.environment == "live" and (pol.allow_http or pol.allow_private_ips):
-            issues.append(f"{conn.name}: live connector allows insecure HTTP or private IPs")
+        if _connector_requires_strict_egress(conn, pol) and (
+            pol.allow_http or pol.allow_private_ips
+        ):
+            issues.append(
+                f"{conn.name}: authoritative/mutating connector allows insecure HTTP or private IPs"
+            )
     active_cnt = len([c for c in ctx.connectors if c.status == "active"])
     return _det(
         "connector_egress_safe",
@@ -169,7 +196,7 @@ def _check_connector_egress_l2(ctx: ReadinessProbeContext) -> ReadinessCheckResu
             "danger",
             "company",
             "",
-            "Set allowed_hosts and disable allow_http/allow_private_ips on live connectors.",
+            "Set allowed_hosts and disable HTTP/private IPs on authoritative/mutating connectors.",
         ),
     )
 
@@ -411,8 +438,12 @@ def _check_connector_rate_limits_l5(ctx: ReadinessProbeContext) -> ReadinessChec
             continue
         if not pol.allowed_hosts or pol.rate_limit_rpm <= 0:
             issues.append(f"{conn.name}: requires allowed_hosts and rate_limit_rpm > 0")
-        if conn.environment == "live" and (pol.allow_http or pol.allow_private_ips):
-            issues.append(f"{conn.name}: live connector permits HTTP or private IPs")
+        if _connector_requires_strict_egress(conn, pol) and (
+            pol.allow_http or pol.allow_private_ips
+        ):
+            issues.append(
+                f"{conn.name}: authoritative/mutating connector permits HTTP or private IPs"
+            )
     return _det(
         "connector_rate_and_circuit_limits",
         "connector_egress",
@@ -423,6 +454,45 @@ def _check_connector_rate_limits_l5(ctx: ReadinessProbeContext) -> ReadinessChec
         if not issues
         else "; ".join(issues[:5]),
         ("danger", "company", "", "Set allowed_hosts and rate_limit_rpm > 0 on active connectors."),
+    )
+
+
+def _check_effect_policy_and_bindings_l5(ctx: ReadinessProbeContext) -> ReadinessCheckResult:
+    issues: list[str] = []
+    for conn in ctx.connectors:
+        if conn.status != "active":
+            continue
+        try:
+            binding = parse_target_binding(conn.target_binding_json)
+        except ValidationFailedError:
+            issues.append(f"{conn.name}: invalid target_binding")
+            continue
+        if conn.ledger_authority == "authoritative" and not binding.account_label:
+            issues.append(
+                f"{conn.name}: authoritative connector requires target_binding.account_label"
+            )
+    eff = ctx.config.company.external_effect_policy
+    return _det(
+        "external_effect_policy_and_bindings_explicit",
+        "charter_authority",
+        "L5",
+        not issues,
+        "External effect policy & connector target bindings explicit",
+        (
+            f"external_effect_policy explicit (read={eff.read}, "
+            f"internal_write={eff.internal_write}, "
+            f"external_commit={eff.external_commit}, "
+            f"financial_commit={eff.financial_commit}) "
+            "and connector target bindings valid."
+        )
+        if not issues
+        else "; ".join(issues[:5]),
+        (
+            "danger",
+            "company",
+            "",
+            "Set target_binding.account_label on authoritative connectors.",
+        ),
     )
 
 
@@ -442,17 +512,7 @@ def _eval_l5_checks(ctx: ReadinessProbeContext) -> list[ReadinessCheckResult]:
     )
     rate_ok = succ_rate >= 0.80
     return [
-        _det(
-            "live_connectors_guardrail_enabled",
-            "charter_authority",
-            "L5",
-            bool(ctx.config.company.allow_live_connectors),
-            "Board enabled allow_live_connectors guardrail",
-            "company.allow_live_connectors is enabled."
-            if ctx.config.company.allow_live_connectors
-            else "company.allow_live_connectors is false (sandbox-only posture).",
-            ("danger", "company", "", "Enable company.allow_live_connectors when live-ready."),
-        ),
+        _check_effect_policy_and_bindings_l5(ctx),
         _det(
             "held_out_oracles_or_strict_validation",
             "verification_review",

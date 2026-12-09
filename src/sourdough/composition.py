@@ -504,6 +504,11 @@ def build_admin_stack(
             on_secret_mutated=inp.on_secret_mutated,
             has_secret_fn=inp.has_secret_fn,
             audit=inp.audit,
+            autonomous_effect_policy_gate=(
+                inp.readiness.enforce_autonomous_effect_policy_gate
+                if inp.readiness is not None
+                else None
+            ),
         )
     )
     admin_audit = CompanyAdminAuditOps(

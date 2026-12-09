@@ -192,7 +192,6 @@ async def _elevate_company_to_level(rt: ControlPlaneRuntime, *, target: str) -> 
         )
     )
     cfg_patch: dict[str, Any] = {
-        "company": {"allow_live_connectors": target == "L5"},
         "budgets": {
             "enabled": True,
             "company_daily_usd_minor": 50_000_000,
@@ -781,7 +780,8 @@ async def test_readiness_l5_live_connector_hard_gate_service_and_http(
         base_live_payload = {
             "name": "billing_live",
             "adapter_type": "http_webhook",
-            "environment": "live",
+            "ledger_authority": "authoritative",
+            "target_binding": {"account_label": "billing-prod", "resource_scopes": []},
             "auth_kind": "none",
             "inbound_mode": "none",
             "config": {"health_url": "https://api.example.test/health"},
@@ -792,11 +792,15 @@ async def test_readiness_l5_live_connector_hard_gate_service_and_http(
         assert blocked.status_code == 409
         assert "Readiness L4" in blocked.json()["detail"]
 
-        # Register as sandbox -> 201, then attempt PATCH to live -> 409
-        sbx_payload = {**base_live_payload, "name": "billing_promote", "environment": "sandbox"}
+        # Register as non-authoritative -> 201, then attempt PATCH to authoritative -> 409
+        sbx_payload = {
+            **base_live_payload,
+            "name": "billing_promote",
+            "ledger_authority": "none",
+        }
         assert admin.post("/v1/admin/connectors", json=sbx_payload).status_code == 201
         blocked_patch = admin.patch(
-            "/v1/admin/connectors/billing_promote", json={"environment": "live"}
+            "/v1/admin/connectors/billing_promote", json={"ledger_authority": "authoritative"}
         )
         assert blocked_patch.status_code == 409
 
@@ -806,7 +810,8 @@ async def test_readiness_l5_live_connector_hard_gate_service_and_http(
                 RegisterConnectorInput(
                     name="billing_live",
                     adapter_type="http_webhook",
-                    environment="live",
+                    ledger_authority="authoritative",
+                    target_binding={"account_label": "billing-prod"},
                     config={"health_url": "https://api.example.test/health"},
                     call_policy={"allowed_hosts": ["api.example.test"], "rate_limit_rpm": 60},
                     override_readiness_gate=True,
@@ -835,46 +840,69 @@ async def test_readiness_l5_live_connector_hard_gate_service_and_http(
         with rt.state.begin_read() as ro:
             conn_rec = ro.connectors.get_connector("billing_live")
             assert conn_rec is not None
-            assert conn_rec.environment == "live"
+            assert conn_rec.ledger_authority == "authoritative"
             stored_cfg = json.loads(conn_rec.config_json)
             assert "override_readiness_gate" not in stored_cfg
             assert "override_reason" not in stored_cfg
-            audits = ro.audit.list_by_action("connector.live_readiness_override", limit=10)
+            audits = ro.audit.list_by_action("connector.authoritative_readiness_override", limit=10)
             assert len(audits) == 1
             assert audits[0].resource == "connector:billing_live"
-            sig = ro.signals.get_active_by_dedupe_key("readiness:live_override:billing_live")
+            sig = ro.signals.get_active_by_dedupe_key(
+                "readiness:authoritative_override:billing_live"
+            )
             assert sig is not None
             assert sig.category == "readiness"
             assert sig.severity == "warning"
 
-        # Reaching L5 allows promotion to live cleanly WITHOUT override!
+        # Reaching L5 allows promotion to authoritative cleanly WITHOUT override!
         await _elevate_company_to_level(rt, target="L5")
-        promoted = admin.patch("/v1/admin/connectors/billing_promote", json={"environment": "live"})
-        assert promoted.status_code == 200
-        assert promoted.json()["environment"] == "live"
+        promoted = admin.patch(
+            "/v1/admin/connectors/billing_promote", json={"ledger_authority": "authoritative"}
+        )
+        assert (
+            promoted.status_code == 200 and promoted.json()["ledger_authority"] == "authoritative"
+        )
 
-        # Patching an already-live connector's config works without override even below L5.
-        await _elevate_company_to_level(rt, target="L4")
+        # Patching an already-authoritative connector's config works without override below L5.
+        with rt.state.begin_write() as uow:
+            uow.signals.upsert_active(
+                OperationalSignalRecord(
+                    signal_id="sig-demote-l4",
+                    category="alert",
+                    severity="danger",
+                    dedupe_key="alert:demote:l4",
+                    resource_ref="company:all",
+                    status="open",
+                    summary="Temp alert to drop readiness below L5",
+                    detected_at_ns=1_700_000_000_000_000_000,
+                    updated_at_ns=1_700_000_000_000_000_000,
+                )
+            )
+            uow.commit()
         patched_live = admin.patch(
             "/v1/admin/connectors/billing_promote",
             json={"config": {"health_url": "https://api.example.test/healthz"}},
         )
-        assert patched_live.status_code == 200
-        assert patched_live.json()["environment"] == "live"
+        assert (
+            patched_live.status_code == 200
+            and patched_live.json()["ledger_authority"] == "authoritative"
+        )
 
-        # Promoting sandbox -> live via PATCH with Board override succeeds & writes audit/signal.
-        sbx2 = {**base_live_payload, "name": "billing_patch_ovr", "environment": "sandbox"}
+        # Promoting non-authoritative -> authoritative via PATCH with Board override succeeds.
+        sbx2 = {**base_live_payload, "name": "billing_patch_ovr", "ledger_authority": "none"}
         assert admin.post("/v1/admin/connectors", json=sbx2).status_code == 201
         patched_ovr = admin.patch(
             "/v1/admin/connectors/billing_patch_ovr",
             json={
-                "environment": "live",
+                "ledger_authority": "authoritative",
                 "override_readiness_gate": True,
                 "override_reason": "Board approved PATCH promotion",
             },
         )
-        assert patched_ovr.status_code == 200
-        assert patched_ovr.json()["environment"] == "live"
+        assert (
+            patched_ovr.status_code == 200
+            and patched_ovr.json()["ledger_authority"] == "authoritative"
+        )
 
         # Smuggling override_* keys inside connector config is rejected (422).
         smuggled = admin.post(
@@ -915,7 +943,7 @@ async def test_readiness_core_action_and_assign_fix_http_idempotency(
 
         fix1 = admin.post(
             "/v1/admin/readiness/assign-fix",
-            json={"check_id": "live_connectors_guardrail_enabled"},
+            json={"check_id": "held_out_oracles_or_strict_validation"},
         )
         assert fix1.status_code == 200
         data1 = fix1.json()
@@ -924,7 +952,7 @@ async def test_readiness_core_action_and_assign_fix_http_idempotency(
 
         fix2 = admin.post(
             "/v1/admin/readiness/assign-fix",
-            json={"check_id": "live_connectors_guardrail_enabled"},
+            json={"check_id": "held_out_oracles_or_strict_validation"},
         )
         assert fix2.status_code == 200
         assert fix2.json()["work_id"] == data1["work_id"]
@@ -941,7 +969,7 @@ async def test_readiness_core_action_and_assign_fix_http_idempotency(
             uow.commit()
         fix3 = admin.post(
             "/v1/admin/readiness/assign-fix",
-            json={"check_id": "live_connectors_guardrail_enabled"},
+            json={"check_id": "held_out_oracles_or_strict_validation"},
         )
         assert fix3.status_code == 200
         data3 = fix3.json()
@@ -951,7 +979,7 @@ async def test_readiness_core_action_and_assign_fix_http_idempotency(
 
         fix4 = admin.post(
             "/v1/admin/readiness/assign-fix",
-            json={"check_id": "live_connectors_guardrail_enabled"},
+            json={"check_id": "held_out_oracles_or_strict_validation"},
         )
         assert fix4.status_code == 200
         assert fix4.json()["work_id"] == data3["work_id"]
@@ -1938,7 +1966,8 @@ async def test_l5_live_gate_evaluates_proposed_connector_and_exact_signal_counts
         sbx_insecure = {
             "name": "insecure_promote",
             "adapter_type": "http_webhook",
-            "environment": "sandbox",
+            "ledger_authority": "none",
+            "target_binding": {"account_label": "insecure-acct", "resource_scopes": []},
             "auth_kind": "none",
             "inbound_mode": "none",
             "config": {"health_url": "http://127.0.0.1:9999/health"},
@@ -1952,15 +1981,19 @@ async def test_l5_live_gate_evaluates_proposed_connector_and_exact_signal_counts
         assert admin.post("/v1/admin/connectors", json=sbx_insecure).status_code == 201
         assert admin.get("/v1/admin/readiness").json()["level"] == "L5"
         blocked_promote = admin.patch(
-            "/v1/admin/connectors/insecure_promote", json={"environment": "live"}
+            "/v1/admin/connectors/insecure_promote", json={"ledger_authority": "authoritative"}
         )
         assert blocked_promote.status_code == 409
         assert "connector_egress_safe" in blocked_promote.json()["detail"]
 
-        # 2. Brand-new live registration with insecure egress MUST also fail closed at L5!
+        # 2. Brand-new authoritative registration with insecure egress MUST also fail closed at L5!
         blocked_new = admin.post(
             "/v1/admin/connectors",
-            json={**sbx_insecure, "name": "insecure_new_live", "environment": "live"},
+            json={
+                **sbx_insecure,
+                "name": "insecure_new_live",
+                "ledger_authority": "authoritative",
+            },
         )
         assert blocked_new.status_code == 409
         assert "connector_egress_safe" in blocked_new.json()["detail"]
@@ -2009,7 +2042,8 @@ async def test_l5_live_gate_evaluates_proposed_connector_and_exact_signal_counts
             json={
                 "name": "secure_live_blocked",
                 "adapter_type": "http_webhook",
-                "environment": "live",
+                "ledger_authority": "authoritative",
+                "target_binding": {"account_label": "secure-prod", "resource_scopes": []},
                 "config": {"health_url": "https://api.example.test/health"},
                 "call_policy": {"allowed_hosts": ["api.example.test"], "rate_limit_rpm": 60},
             },

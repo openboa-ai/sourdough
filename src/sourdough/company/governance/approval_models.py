@@ -102,6 +102,7 @@ class ApprovalServiceHooks:
     transport: EventTransport | None = None
     audit: AuditService | None = None
     local_executor: LocalActionExecutor | None = None
+    autonomous_effect_policy_gate: Callable[..., None] | None = None
     clock: Clock | None = None
     ids: IdGenerator | None = None
 

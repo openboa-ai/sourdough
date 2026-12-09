@@ -13,16 +13,16 @@ import {
   TokenInput,
 } from "@openboa/yogurt";
 import { openExternalUrl } from "../api/desktopBridge";
-import type { ConnectorPresetManifest } from "../api/types";
+import type { ConnectorPresetManifest, LedgerAuthority } from "../api/types";
 import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
 import { SchemaFormFields } from "../components/SchemaFormFields";
 import { useCompany } from "../state/companyStore";
 import { isDesktopWebView } from "../state/format";
 
-const ENV_OPTIONS = [
-  { id: "sandbox", label: "Sandbox (isolated default)" },
-  { id: "test", label: "Test / staging" },
-  { id: "live", label: "Live production (Board confirmation required)" },
+const LEDGER_AUTHORITY_OPTIONS = [
+  { id: "none", label: "None (general tool / SaaS — default)" },
+  { id: "simulated", label: "Simulated (paper / test settlement, isolated from ledger)" },
+  { id: "authoritative", label: "Authoritative (Corporate Ledger eligible, L5 gated)" },
 ];
 
 const AUTH_OPTIONS = [
@@ -45,7 +45,8 @@ export function AppConnectPage() {
   const [selectedPresetId, setSelectedPresetId] = useState<string | null>(null);
   const [connName, setConnName] = useState("");
   const [adapterType, setAdapterType] = useState("");
-  const [env, setEnv] = useState<"sandbox" | "test" | "live">("sandbox");
+  const [ledgerAuthority, setLedgerAuthority] = useState<LedgerAuthority>("none");
+  const [accountLabel, setAccountLabel] = useState("");
   const [authKind, setAuthKind] = useState<"none" | "bearer" | "oauth2">("none");
   const [secretRef, setSecretRef] = useState("");
   const [secretValue, setSecretValue] = useState("");
@@ -84,7 +85,8 @@ export function AppConnectPage() {
     setSelectedPresetId(preset.preset_id);
     setConnName(preset.preset_id);
     setAdapterType(preset.adapter_type);
-    setEnv(preset.default_environment);
+    setLedgerAuthority(preset.default_ledger_authority ?? "none");
+    setAccountLabel(preset.default_target_binding?.account_label ?? "");
     setAuthKind(preset.default_auth_kind);
     setInboundMode(preset.default_inbound_mode);
     setConfigValues({ ...(preset.default_config ?? {}) });
@@ -170,7 +172,10 @@ export function AppConnectPage() {
         name: targetName,
         adapter_type: selectedAdapter.adapter_type,
         preset_id: selectedPresetId ?? undefined,
-        environment: env,
+        ledger_authority: ledgerAuthority,
+        target_binding: accountLabel.trim()
+          ? { account_label: accountLabel.trim() }
+          : undefined,
         auth_kind: authKind,
         secret_ref: resolvedSecretRef || undefined,
         inbound_mode: inboundMode,
@@ -214,7 +219,7 @@ export function AppConnectPage() {
         }
       }
 
-      pushToast(`Connected '${targetName}' (${env}).`);
+      pushToast(`Connected '${targetName}' (${ledgerAuthority}).`);
       await refreshAll();
       const adapterViews = selectedAdapter.views ?? [];
       if (adapterViews.length > 0) {
@@ -232,7 +237,7 @@ export function AppConnectPage() {
   const handleRegister = (e: FormEvent) => {
     e.preventDefault();
     if (offline || !connName.trim() || !selectedAdapter) return;
-    if (env === "live") {
+    if (ledgerAuthority === "authoritative") {
       setLiveConfirmOpen(true);
       return;
     }
@@ -408,12 +413,12 @@ export function AppConnectPage() {
 
         <div className="sd-radio-cards">
           <Select
-            id="app-conn-env"
-            label="Environment"
-            options={ENV_OPTIONS}
-            value={env}
+            id="app-conn-ledger-authority"
+            label="Ledger authority"
+            options={LEDGER_AUTHORITY_OPTIONS}
+            value={ledgerAuthority}
             onValueChange={(next) => {
-              setEnv(next as "sandbox" | "test" | "live");
+              setLedgerAuthority(next as LedgerAuthority);
             }}
           />
           <Select
@@ -424,6 +429,14 @@ export function AppConnectPage() {
             onValueChange={(next) => setAuthKind(next as "none" | "bearer" | "oauth2")}
           />
         </div>
+
+        <TextField
+          id="app-conn-target-account"
+          label="Target account / binding label (optional)"
+          placeholder="e.g. acme-org, billing-prod, or workspace-staging"
+          value={accountLabel}
+          onChange={(e) => setAccountLabel(e.target.value)}
+        />
 
         {authKind !== "none" && (
           <div className="sd-radio-cards">
@@ -513,11 +526,11 @@ export function AppConnectPage() {
           />
         )}
 
-        {env === "live" && (
-          <Notice tone="danger" title="Live environment safeguard">
-            Live connectors stay denied to autonomous employees by default until explicit Board
-            policy and company.allow_live_connectors allow them. You will be asked to confirm
-            before registering.
+        {ledgerAuthority === "authoritative" && (
+          <Notice tone="danger" title="Authoritative ledger safeguard (Readiness L5)">
+            Authoritative connectors may emit Corporate General Ledger settlements and require
+            Readiness L5 (or explicit Board override). External side-effect actions remain governed
+            by per-action effect_class and company.external_effect_policy.
           </Notice>
         )}
 
@@ -543,10 +556,10 @@ export function AppConnectPage() {
       <ConsequenceConfirmDialog
         open={liveConfirmOpen}
         onOpenChange={setLiveConfirmOpen}
-        title={`Connect "${connName.trim()}" in live environment?`}
-        whatChanges={`Registers '${connName.trim()}' (${selectedAdapter?.adapter_type ?? ""}) with environment='live', enabling real external side effects and Corporate Ledger settlement eligibility once granted.`}
-        whatStaysUntouched="Existing connectors, employee policy grants, and company.allow_live_connectors remain unchanged."
-        confirmLabel="Connect live app"
+        title={`Connect "${connName.trim()}" with authoritative ledger access?`}
+        whatChanges={`Registers '${connName.trim()}' (${selectedAdapter?.adapter_type ?? ""}) with ledger_authority='authoritative', enabling Corporate General Ledger settlement eligibility (gated by Readiness L5).`}
+        whatStaysUntouched="Existing connectors, employee policy grants, and company.external_effect_policy remain unchanged."
+        confirmLabel="Connect authoritative app"
         tone="danger"
         requireHold
         onConfirm={executeRegister}

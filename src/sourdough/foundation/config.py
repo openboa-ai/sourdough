@@ -22,6 +22,7 @@ from sourdough.foundation.config_patch import (
     compute_config_hash,
     validate_secret_ref,
 )
+from sourdough.foundation.contracts.state_models import ExternalEffectDisposition
 from sourdough.foundation.contracts.types import AGENT_ID_RE
 from sourdough.foundation.errors import ValidationFailedError, VersionConflictError
 from sourdough.foundation.scrubbing import contains_redacted_sentinel
@@ -31,6 +32,15 @@ class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class ExternalEffectPolicyConfig(_StrictModel):
+    """Top-Down Hard Control mapping per-action external effect classes to dispositions."""
+
+    read: ExternalEffectDisposition = "allow"
+    internal_write: ExternalEffectDisposition = "allow"
+    external_commit: ExternalEffectDisposition = "require_approval"
+    financial_commit: ExternalEffectDisposition = "deny"
+
+
 class CompanyConfig(_StrictModel):
     name: str = Field(default="sourdough-main", json_schema_extra={"reload": "live"})
     admin_ids: list[str] = Field(
@@ -38,7 +48,9 @@ class CompanyConfig(_StrictModel):
     )
     max_parallel_agents: int = Field(default=4, ge=1, le=64, json_schema_extra={"reload": "live"})
     denied_actions: list[str] = Field(default_factory=list, json_schema_extra={"reload": "live"})
-    allow_live_connectors: bool = Field(default=False, json_schema_extra={"reload": "live"})
+    external_effect_policy: ExternalEffectPolicyConfig = Field(
+        default_factory=ExternalEffectPolicyConfig, json_schema_extra={"reload": "live"}
+    )
     max_loop_depth: int = Field(default=12, ge=2, le=64, json_schema_extra={"reload": "live"})
     max_review_rounds: int = Field(default=3, ge=1, le=20, json_schema_extra={"reload": "live"})
     dispatch_coalesce_seconds: float = Field(

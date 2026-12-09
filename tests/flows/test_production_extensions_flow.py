@@ -521,17 +521,21 @@ def test_connector_patch_oauth_and_outbox_resolve(tmp_path: pathlib.Path) -> Non
                 json={
                     "name": "crm",
                     "adapter_type": "demo_oauth",
-                    "environment": "sandbox",
+                    "ledger_authority": "none",
+                    "target_binding": {"account_label": "crm-dev", "resource_scopes": []},
                     "config": {"endpoint": "https://api.example.test/v1"},
                 },
             )
             assert reg.status_code == 201, reg.text
             patched = client.patch(
                 "/v1/admin/connectors/crm",
-                json={"environment": "test", "config": {"endpoint": "https://api.example.test/v2"}},
+                json={
+                    "ledger_authority": "simulated",
+                    "config": {"endpoint": "https://api.example.test/v2"},
+                },
             )
             assert patched.status_code == 200
-            assert patched.json()["environment"] == "test"
+            assert patched.json()["ledger_authority"] == "simulated"
 
             started = client.post("/v1/admin/connectors/crm/oauth/start").json()
             assert "code_challenge=" in started["authorize_url"]

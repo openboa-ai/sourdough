@@ -45,19 +45,21 @@ def _register_order_connector(
     admin: TestClient,
     *,
     name: str,
-    env_name: str,
+    ledger_authority: str,
     base_url: str,
+    place_order_effect_class: str = "internal_write",
 ) -> Any:
     return admin.post(
         "/v1/admin/connectors",
         json={
             "name": name,
             "adapter_type": "http_webhook",
-            "environment": env_name,
-            "override_readiness_gate": env_name == "live",
+            "ledger_authority": ledger_authority,
+            "target_binding": {"account_label": f"{name}-acct", "resource_scopes": []},
+            "override_readiness_gate": ledger_authority == "authoritative",
             "override_reason": (
-                "Test fixture verifying downstream live-connector guardrails"
-                if env_name == "live"
+                "Test fixture verifying downstream authoritative-connector guardrails"
+                if ledger_authority == "authoritative"
                 else None
             ),
             "auth_kind": "bearer",
@@ -68,6 +70,7 @@ def _register_order_connector(
                 "allowed_hosts": ["127.0.0.1"],
                 "allow_http": True,
                 "allow_private_ips": True,
+                "action_policies": {"place_order": {"effect_class": place_order_effect_class}},
             },
             "config": {
                 "webhook_preset": "standard_webhooks",
@@ -282,7 +285,7 @@ async def test_q2_midflight_outbox_crash_restart_reconcile_zero_duplicates(
             admin1 = TestClient(rt1.server.admin_app)
             assert (
                 _register_order_connector(
-                    admin1, name="sandbox_orders", env_name="sandbox", base_url=base_url
+                    admin1, name="sandbox_orders", ledger_authority="simulated", base_url=base_url
                 ).status_code
                 == 201
             )
@@ -320,14 +323,18 @@ async def test_q2_midflight_outbox_crash_restart_reconcile_zero_duplicates(
 def _assert_env_promotion_gate(
     admin: TestClient, sbx: TestClient, base_url: str, ceo_tok: str
 ) -> None:
-    for cname, env_name in (
-        ("orders_sandbox", "sandbox"),
-        ("orders_test", "test"),
-        ("orders_live", "live"),
+    for cname, auth, eff in (
+        ("orders_sandbox", "none", "internal_write"),
+        ("orders_test", "simulated", "internal_write"),
+        ("orders_live", "authoritative", "financial_commit"),
     ):
         assert (
             _register_order_connector(
-                admin, name=cname, env_name=env_name, base_url=base_url
+                admin,
+                name=cname,
+                ledger_authority=auth,
+                base_url=base_url,
+                place_order_effect_class=eff,
             ).status_code
             == 201
         )
@@ -348,27 +355,48 @@ def _assert_env_promotion_gate(
         ).status_code
         == 200
     )
-    # Even under broad `connector.*`, env=='live' MUST be denied by default Company Guardrails.
-    live_denied = sbx.post(
+    # Even under broad `connector.*`, financial_commit MUST be denied by default effect policy.
+    fin_denied = sbx.post(
         "/v1/actions/call",
         headers=hdrs,
-        json={"action": "connector.orders_live.get_account", "args": {}},
+        json={
+            "action": "connector.orders_live.place_order",
+            "args": {"sku": "SKU-A", "direction": "purchase", "qty": 1},
+            "idempotency_key": "q3-denied-1",
+        },
     )
-    assert live_denied.status_code == 403
-    assert "company_guardrail_live_denied" in json.dumps(live_denied.json())
+    assert fin_denied.status_code == 403
+    assert "company_guardrail_effect_denied" in json.dumps(fin_denied.json())
 
-    # Board CAS promotion enables live connectors, then revoking denies again.
+    # Board CAS promotion below L5 requires override_readiness_gate + reason, then revoking denies.
     cfg = admin.get("/v1/admin/config").json()
+    blocked_cfg = admin.patch(
+        "/v1/admin/config",
+        json={
+            "base_hash": cfg["base_hash"],
+            "patch": {"company": {"external_effect_policy": {"financial_commit": "allow"}}},
+        },
+    )
+    assert blocked_cfg.status_code == 409
     promoted = admin.patch(
         "/v1/admin/config",
-        json={"base_hash": cfg["base_hash"], "patch": {"company": {"allow_live_connectors": True}}},
+        json={
+            "base_hash": cfg["base_hash"],
+            "patch": {"company": {"external_effect_policy": {"financial_commit": "allow"}}},
+            "override_readiness_gate": True,
+            "override_reason": "Board approved controlled Q3 financial commit test",
+        },
     )
     assert promoted.status_code == 200
     assert (
         sbx.post(
             "/v1/actions/call",
             headers=hdrs,
-            json={"action": "connector.orders_live.get_account", "args": {}},
+            json={
+                "action": "connector.orders_live.place_order",
+                "args": {"sku": "SKU-A", "direction": "purchase", "qty": 1},
+                "idempotency_key": "q3-allowed-1",
+            },
         ).status_code
         == 200
     )
@@ -376,7 +404,7 @@ def _assert_env_promotion_gate(
         "/v1/admin/config",
         json={
             "base_hash": promoted.json()["base_hash"],
-            "patch": {"company": {"allow_live_connectors": False}},
+            "patch": {"company": {"external_effect_policy": {"financial_commit": "deny"}}},
         },
     )
     assert reverted.status_code == 200
@@ -384,7 +412,11 @@ def _assert_env_promotion_gate(
         sbx.post(
             "/v1/actions/call",
             headers=hdrs,
-            json={"action": "connector.orders_live.get_account", "args": {}},
+            json={
+                "action": "connector.orders_live.place_order",
+                "args": {"sku": "SKU-A", "direction": "purchase", "qty": 1},
+                "idempotency_key": "q3-denied-2",
+            },
         ).status_code
         == 403
     )
@@ -403,11 +435,13 @@ def _assert_mcp_drift_and_prompt_injection(
             json={
                 "name": "mcp_billing",
                 "adapter_type": "mcp",
-                "environment": "sandbox",
+                "ledger_authority": "none",
+                "target_binding": {"account_label": "mcp-billing-q3", "resource_scopes": []},
                 "call_policy": {
                     "allowed_hosts": ["127.0.0.1"],
                     "allow_http": True,
                     "allow_private_ips": True,
+                    "action_policies": {"list_invoices": {"read_only": True}},
                 },
                 "config": {"server_url": mcp_url, "pinned_tool_hashes": {"list_invoices": pinned}},
             },

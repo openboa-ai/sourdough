@@ -164,6 +164,11 @@ def _build_governance_and_catalog(
             transport=deps.transport,
             audit=audit,
             local_executor=_exec_local,
+            autonomous_effect_policy_gate=(
+                deps.readiness.enforce_autonomous_effect_policy_gate
+                if deps.readiness is not None
+                else None
+            ),
         ),
     )
     validation = WorkValidationService(
@@ -354,7 +359,7 @@ def build_control_plane(
             repo=repo,
             config_provider=_cfg_provider,
             budget_status_provider=budget_guard.snapshot,
-            live_readiness_gate=readiness.enforce_live_connector_gate,
+            authoritative_readiness_gate=readiness.enforce_authoritative_connector_gate,
         ),
     )
     delivery_budget = CompanyDeliveryBudget(artifacts=artifacts)

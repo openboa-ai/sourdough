@@ -1525,6 +1525,13 @@ export interface components {
         ConfigPatchRequest: {
             /** Base Hash */
             base_hash: string;
+            /**
+             * Override Readiness Gate
+             * @default false
+             */
+            override_readiness_gate: boolean;
+            /** Override Reason */
+            override_reason?: string | null;
             /** Patch */
             patch: {
                 [key: string]: unknown;
@@ -1718,10 +1725,10 @@ export interface components {
             config?: {
                 [key: string]: unknown;
             } | null;
-            /** Environment */
-            environment?: ("sandbox" | "test" | "live") | null;
             /** Inbound Mode */
             inbound_mode?: ("none" | "webhook" | "transport" | "stream") | null;
+            /** Ledger Authority */
+            ledger_authority?: ("none" | "simulated" | "authoritative") | null;
             /**
              * Override Readiness Gate
              * @default false
@@ -1735,6 +1742,10 @@ export interface components {
             secret_ref?: string | null;
             /** Status */
             status?: ("active" | "disabled") | null;
+            /** Target Binding */
+            target_binding?: {
+                [key: string]: unknown;
+            } | null;
             /** Webhook Secret Ref */
             webhook_secret_ref?: string | null;
         };
@@ -1749,14 +1760,18 @@ export interface components {
             auth_kind: string;
             /** Connector Id */
             connector_id: string;
-            /** Environment */
-            environment: string;
             /** Inbound Mode */
             inbound_mode: string;
+            /**
+             * Ledger Authority
+             * @enum {string}
+             */
+            ledger_authority: "none" | "simulated" | "authoritative";
             /** Name */
             name: string;
             /** Status */
             status: string;
+            target_binding?: components["schemas"]["ConnectorTargetBindingSchema"];
         };
         /**
          * ConnectorPresetManifestResponse
@@ -1789,17 +1804,18 @@ export interface components {
                 [key: string]: unknown;
             };
             /**
-             * Default Environment
-             * @default sandbox
-             * @enum {string}
-             */
-            default_environment: "sandbox" | "test" | "live";
-            /**
              * Default Inbound Mode
              * @default none
              * @enum {string}
              */
             default_inbound_mode: "none" | "webhook" | "transport" | "stream";
+            /**
+             * Default Ledger Authority
+             * @default none
+             * @enum {string}
+             */
+            default_ledger_authority: "none" | "simulated" | "authoritative";
+            default_target_binding?: components["schemas"]["ConnectorTargetBindingSchema"];
             /** Default Views Hint */
             default_views_hint?: string[];
             /** Description */
@@ -1857,14 +1873,18 @@ export interface components {
             adapter_type: string;
             /** Connector Id */
             connector_id: string;
-            /** Environment */
-            environment: string;
+            /**
+             * Ledger Authority
+             * @enum {string}
+             */
+            ledger_authority: "none" | "simulated" | "authoritative";
             /** Name */
             name: string;
             /** Preset Id */
             preset_id?: string | null;
             /** Status */
             status: string;
+            target_binding?: components["schemas"]["ConnectorTargetBindingSchema"];
         };
         /**
          * ConnectorSummaryResponse
@@ -1887,10 +1907,13 @@ export interface components {
             };
             /** Connector Id */
             connector_id: string;
-            /** Environment */
-            environment: string;
             /** Inbound Mode */
             inbound_mode: string;
+            /**
+             * Ledger Authority
+             * @enum {string}
+             */
+            ledger_authority: "none" | "simulated" | "authoritative";
             /** Name */
             name: string;
             /** Preset Id */
@@ -1906,6 +1929,7 @@ export interface components {
             status: string;
             /** Stream Status */
             stream_status?: string | null;
+            target_binding?: components["schemas"]["ConnectorTargetBindingSchema"];
             /** Views */
             views?: components["schemas"]["ConnectorViewSpecResponse"][];
             /**
@@ -1946,6 +1970,25 @@ export interface components {
             name: string;
             /** Pending Pins */
             pending_pins?: components["schemas"]["PendingPinResponse"][];
+        };
+        /**
+         * ConnectorTargetBindingSchema
+         * @description Explicit external account, workspace, and scope binding for a connector.
+         */
+        ConnectorTargetBindingSchema: {
+            /**
+             * Account Label
+             * @default
+             */
+            account_label: string;
+            /** Allowed Auth Hosts */
+            allowed_auth_hosts?: string[];
+            /** Aud Tenant */
+            aud_tenant?: string | null;
+            /** Installation Id */
+            installation_id?: string | null;
+            /** Resource Scopes */
+            resource_scopes?: string[];
         };
         /**
          * ConnectorTestResponse
@@ -2471,17 +2514,17 @@ export interface components {
                 [key: string]: unknown;
             } | null;
             /**
-             * Environment
-             * @default sandbox
-             * @enum {string}
-             */
-            environment: "sandbox" | "test" | "live";
-            /**
              * Inbound Mode
              * @default none
              * @enum {string}
              */
             inbound_mode: "none" | "webhook" | "transport" | "stream";
+            /**
+             * Ledger Authority
+             * @default none
+             * @enum {string}
+             */
+            ledger_authority: "none" | "simulated" | "authoritative";
             /** Name */
             name: string;
             /**
@@ -2495,6 +2538,7 @@ export interface components {
             preset_id?: string | null;
             /** Secret Ref */
             secret_ref?: string | null;
+            target_binding?: components["schemas"]["ConnectorTargetBindingSchema"] | null;
             /** Webhook Secret Ref */
             webhook_secret_ref?: string | null;
         };
