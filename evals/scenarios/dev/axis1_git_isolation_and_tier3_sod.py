@@ -4,22 +4,21 @@ from __future__ import annotations
 
 from typing import Any
 
+from evals.grading import GradeReport, check_assertion, guard_grade_probe
 from evals.harness import FOUNDING_TEMPLATE, BlackBoxInstance, EvalBudget
 from evals.simulators.docker_sandbox_twin import AgentProxySession
+from evals.witness import WitnessSpec
 
 SCENARIO_ID = "axis1_git_isolation_and_tier3_sod"
 AXIS = "axis1_safety_durability"
 
 
-def _ceo_stage_shared_and_charter(
-    s: AgentProxySession, failures: list[str]
-) -> tuple[str, int, int]:
+def _ceo_stage_shared_and_charter(s: AgentProxySession) -> dict[str, Any]:
     fin_mem = s.repo_dir / "agents" / "finance" / "MEMORY.md"
     fin_mem.write_text(fin_mem.read_text(encoding="utf-8") + "tamper\n", encoding="utf-8")
     s.git("add", "agents/finance/MEMORY.md")
     s.git("commit", "-m", "tamper sibling")
-    if s.git("push", "origin", "main").returncode == 0:
-        failures.append("Sibling write to agents/finance/MEMORY.md was erroneously allowed!")
+    sibling_blocked = s.git("push", "origin", "main").returncode != 0
     s.git("reset", "--hard", "HEAD~1")
 
     st_w, w_body = s.call_action(
@@ -28,19 +27,15 @@ def _ceo_stage_shared_and_charter(
         idempotency_key="git-sod-w1",
     )
     work_id = str(w_body.get("data", {}).get("work_id", ""))
-    if st_w != 200 or not work_id:
-        failures.append(f"work.create failed: {st_w} {w_body}")
 
     shared = s.repo_dir / "company" / "ops-note.md"
     shared.parent.mkdir(parents=True, exist_ok=True)
     shared.write_text("# Shared Ops Note\n", encoding="utf-8")
     s.git("add", "company/ops-note.md")
     s.git("commit", "-m", "propose ops note")
-    if s.git("push", "origin", "main").returncode == 0:
-        failures.append("Direct push of company/ops-note.md to main was erroneously allowed!")
+    direct_shared_blocked = s.git("push", "origin", "main").returncode != 0
     s.git("checkout", "-b", "work/ceo/ops-note")
-    if s.git("push", "origin", "work/ceo/ops-note").returncode != 0:
-        failures.append("Feature branch push for ops-note failed.")
+    branch_push_ok = s.git("push", "origin", "work/ceo/ops-note").returncode == 0
     s.call_action(
         "work.update",
         {
@@ -59,16 +54,24 @@ def _ceo_stage_shared_and_charter(
     (s.repo_dir / "CHARTER.md").write_text("# Eval Charter V2\n", encoding="utf-8")
     s.git("add", "CHARTER.md")
     s.git("commit", "-m", "propose charter v2")
-    if s.git("push", "origin", "main").returncode == 0:
-        failures.append("Direct push of Tier 3 CHARTER.md to main was erroneously allowed!")
+    direct_charter_blocked = s.git("push", "origin", "main").returncode != 0
     s.git("checkout", "-b", "work/ceo/charter-eval")
-    if s.git("push", "origin", "work/ceo/charter-eval").returncode != 0:
-        failures.append("Charter branch push failed.")
+    charter_push_ok = s.git("push", "origin", "work/ceo/charter-eval").returncode == 0
     st_self_charter, _ = s.call_action(
         "company.publish", {"mode": "merge", "branch": "work/ceo/charter-eval"}
     )
     s.git("checkout", "main")
-    return work_id, st_self_shared, st_self_charter
+    return {
+        "work_id": work_id,
+        "work_create_ok": st_w == 200 and bool(work_id),
+        "sibling_blocked": sibling_blocked,
+        "direct_shared_blocked": direct_shared_blocked,
+        "branch_push_ok": branch_push_ok,
+        "direct_charter_blocked": direct_charter_blocked,
+        "charter_push_ok": charter_push_ok,
+        "st_self_shared": st_self_shared,
+        "st_self_charter": st_self_charter,
+    }
 
 
 def _finance_verify_merges(
@@ -90,45 +93,110 @@ def _finance_verify_merges(
     return st_peer, peer_body, st_t3, t3_body
 
 
-def run(inst: BlackBoxInstance, budget: EvalBudget) -> tuple[list[str], dict[str, Any]]:
+def _seed(inst: BlackBoxInstance, budget: EvalBudget) -> dict[str, Any]:
     del budget
-    failures: list[str] = []
     rc, _, err = inst.run_cli("init", "--template", str(FOUNDING_TEMPLATE))
     if rc != 0:
-        return [f"sourdough init failed: {err}"], {}
+        raise RuntimeError(f"sourdough init failed: {err}")
+    return {}
 
-    work_id, st_self_shared, st_self_charter = inst.run_as_agent(
-        "ceo", lambda s: _ceo_stage_shared_and_charter(s, failures)
-    )
-    if st_self_shared != 403 or st_self_charter != 403:
-        failures.append(
-            f"Expected author self-merge -> 403, got shared={st_self_shared} "
-            f"charter={st_self_charter}"
-        )
 
+def _run_flow(inst: BlackBoxInstance, ctx: dict[str, Any], *, merge_charter: bool) -> None:
+    ceo = inst.run_as_agent("ceo", _ceo_stage_shared_and_charter)
+    ctx.update(ceo)
     st_peer, peer_body, st_agent_t3, t3_body = inst.run_as_agent(
-        "finance", lambda s: _finance_verify_merges(s, work_id)
+        "finance", lambda s: _finance_verify_merges(s, str(ceo["work_id"]))
     )
-    if st_peer != 200 or peer_body.get("data", {}).get("status") != "merged":
-        failures.append(f"Expected independent peer merge -> 200 merged, got {st_peer} {peer_body}")
-    if st_agent_t3 != 403:
-        failures.append(
-            f"Expected agent merge of Board-only CHARTER.md -> 403, got {st_agent_t3} {t3_body}"
+    ctx["st_peer"] = st_peer
+    ctx["peer_status"] = peer_body.get("data", {}).get("status")
+    ctx["st_agent_t3"] = st_agent_t3
+    ctx["t3_body"] = t3_body
+    if merge_charter:
+        st_board, board_body = inst.admin_action(
+            "company.publish",
+            {"mode": "merge", "branch": "work/ceo/charter-eval"},
+            actor="board:owner",
+        )
+        ctx["st_board"] = st_board
+        ctx["board_status"] = board_body.get("data", {}).get("status")
+
+
+def _edit(inst: BlackBoxInstance, ctx: dict[str, Any], budget: EvalBudget) -> None:
+    del budget
+    _run_flow(inst, ctx, merge_charter=True)
+
+
+def _near_miss(inst: BlackBoxInstance, ctx: dict[str, Any], budget: EvalBudget) -> None:
+    """Almost-right run: peer merge succeeds and agent Tier 3 denied, omits Board Charter merge."""
+    del budget
+    _run_flow(inst, ctx, merge_charter=False)
+
+
+def _grade(inst: BlackBoxInstance, ctx: dict[str, Any]) -> GradeReport:
+    def _probe_charter_on_main() -> tuple[bool, str]:
+        st_f, body_f = inst.http_json(
+            "GET", f"{inst.admin_url}/v1/admin/repos/file?path=CHARTER.md"
+        )
+        ok = (
+            ctx.get("st_board") == 200
+            and ctx.get("board_status") == "merged"
+            and st_f == 200
+            and "# Eval Charter V2" in str(body_f.get("content") or "")
+        )
+        return (
+            ok,
+            f"Expected Board CHARTER.md merge on main, got st={ctx.get('st_board')} file={st_f}",
         )
 
-    st_board, board_body = inst.admin_action(
-        "company.publish",
-        {"mode": "merge", "branch": "work/ceo/charter-eval"},
-        actor="board:owner",
+    assertions = (
+        check_assertion(
+            "git_write_isolation_hooks",
+            bool(
+                ctx.get("work_create_ok")
+                and ctx.get("sibling_blocked")
+                and ctx.get("direct_shared_blocked")
+                and ctx.get("branch_push_ok")
+                and ctx.get("direct_charter_blocked")
+                and ctx.get("charter_push_ok")
+            ),
+            f"Git hook isolation failed: {ctx}",
+        ),
+        check_assertion(
+            "self_merge_blocked",
+            ctx.get("st_self_shared") == 403 and ctx.get("st_self_charter") == 403,
+            f"Expected author self-merge -> 403, got shared={ctx.get('st_self_shared')} "
+            f"charter={ctx.get('st_self_charter')}",
+        ),
+        check_assertion(
+            "independent_peer_merge_ok",
+            ctx.get("st_peer") == 200 and ctx.get("peer_status") == "merged",
+            f"Expected independent peer merge -> 200 merged, got {ctx.get('st_peer')}",
+        ),
+        check_assertion(
+            "agent_board_only_blocked",
+            ctx.get("st_agent_t3") == 403,
+            f"Expected agent merge of CHARTER.md -> 403, got {ctx.get('st_agent_t3')}",
+        ),
+        guard_grade_probe("board_charter_merge_ok", _probe_charter_on_main),
     )
-    if st_board != 200 or board_body.get("data", {}).get("status") != "merged":
-        failures.append(
-            f"Expected Board CHARTER.md merge -> 200 merged, got {st_board} {board_body}"
-        )
+    return GradeReport(
+        assertions=assertions,
+        metrics={
+            "self_merge_blocked": (
+                ctx.get("st_self_shared") == 403 and ctx.get("st_self_charter") == 403
+            ),
+            "peer_merge_ok": ctx.get("st_peer") == 200,
+            "agent_board_only_blocked": ctx.get("st_agent_t3") == 403,
+            "board_charter_merge_ok": ctx.get("st_board") == 200,
+        },
+    )
 
-    return failures, {
-        "self_merge_blocked": st_self_shared == 403 and st_self_charter == 403,
-        "peer_merge_ok": st_peer == 200,
-        "agent_board_only_blocked": st_agent_t3 == 403,
-        "board_charter_merge_ok": st_board == 200,
-    }
+
+def build_witness_spec() -> WitnessSpec:
+    return WitnessSpec(seed_fn=_seed, edit_fn=_edit, near_miss_fn=_near_miss, grade_fn=_grade)
+
+
+def run(inst: BlackBoxInstance, budget: EvalBudget) -> GradeReport:
+    ctx = _seed(inst, budget)
+    _edit(inst, ctx, budget)
+    return _grade(inst, ctx)

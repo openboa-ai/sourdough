@@ -15,6 +15,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -125,6 +126,49 @@ class AgentProxySession:
             check=False,
         )
 
+    def run_sd(
+        self,
+        *args: str,
+        stdin_text: str | None = None,
+        token_override: str | None = None,
+        timeout: float = 20.0,
+    ) -> tuple[int, dict[str, Any], str]:
+        """Execute real `sd` CLI subprocess (`python -m sourdough.sdk.cli`) via Plane 1 token."""
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"),
+            "HOME": str(self.agent_dir.parent),
+            "SOURDOUGH_GATEWAY_URL": self.gateway_url,
+            "SOURDOUGH_SHIFT_TOKEN": (
+                token_override if token_override is not None else self.shift_token
+            ),
+            "SOURDOUGH_REPO_ROOT": str(self.repo_dir),
+        }
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        proc = subprocess.run(
+            [sys.executable, "-m", "sourdough.sdk.cli", *args],
+            cwd=self.repo_dir,
+            env=env,
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        raw_out = proc.stdout.strip()
+        raw_err = proc.stderr.strip()
+        parsed: dict[str, Any] = {}
+        for candidate in (raw_out, raw_err):
+            if candidate:
+                try:
+                    loaded = json.loads(candidate)
+                    if isinstance(loaded, dict):
+                        parsed = loaded
+                        break
+                except json.JSONDecodeError:
+                    continue
+        return proc.returncode, parsed, raw_err
+
 
 @dataclass
 class _ContainerState:
@@ -204,6 +248,53 @@ def _rewrite_arg(root: pathlib.Path, token: str) -> str:
     return token
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _signal_proc(proc: subprocess.Popen[bytes], sig: int) -> None:
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+        else:
+            return
+    try:
+        if sig == signal.SIGKILL:
+            proc.kill()
+        else:
+            proc.terminate()
+    except ProcessLookupError:
+        return
+
+
+def _terminate_proc(proc: subprocess.Popen[bytes], *, timeout: float = 1.5) -> bool:
+    """Terminate a twin subprocess (and POSIX process group); return True once exited."""
+    if proc.poll() is not None:
+        return True
+    _signal_proc(proc, signal.SIGTERM)
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _signal_proc(proc, signal.SIGKILL)
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return False
+    return proc.poll() is not None and not _pid_alive(proc.pid)
+
+
 class DockerSandboxTwin:
     """Loopback Docker Engine HTTP server with isolated per-container sandboxes."""
 
@@ -215,6 +306,9 @@ class DockerSandboxTwin:
         self._execs: dict[str, _ExecState] = {}
         self._callbacks: dict[str, _PendingShiftCallback] = {}
         self._ambient_handlers: dict[str, Callable[[AgentProxySession], Any]] = {}
+        self._active_procs: dict[subprocess.Popen[bytes], str] = {}
+        self._leaked_pids: list[int] = []
+        self._stopping: bool = False
         self._server: http.server.ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.url: str = ""
@@ -336,14 +430,43 @@ class DockerSandboxTwin:
     def start(self) -> str:
         if self._server is not None:
             return self.url
-        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self._build_handler())
-        port = self._server.server_address[1]
+        with self._lock:
+            self._stopping = False
+            self._leaked_pids.clear()
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self._build_handler())
+        server.daemon_threads = True
+        server.block_on_close = False
+        self._server = server
+        port = server.server_address[1]
         self.url = f"http://127.0.0.1:{port}"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(target=server.serve_forever, daemon=True)
         self._thread.start()
         return self.url
 
+    @property
+    def active_container_count(self) -> int:
+        with self._lock:
+            return len(self._containers)
+
+    @property
+    def leaked_pids(self) -> tuple[int, ...]:
+        with self._lock:
+            candidates = set(self._leaked_pids)
+            candidates.update(p.pid for p in self._active_procs if p.poll() is None)
+        return tuple(sorted(pid for pid in candidates if _pid_alive(pid)))
+
+    def _terminate_procs(self, procs: list[subprocess.Popen[bytes]]) -> None:
+        for proc in procs:
+            if not _terminate_proc(proc):
+                with self._lock:
+                    if proc.pid not in self._leaked_pids:
+                        self._leaked_pids.append(proc.pid)
+
     def stop(self) -> None:
+        with self._lock:
+            self._stopping = True
+            running_procs = list(self._active_procs)
+        self._terminate_procs(running_procs)
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()
@@ -351,6 +474,17 @@ class DockerSandboxTwin:
         if self._thread is not None:
             self._thread.join(timeout=3.0)
             self._thread = None
+        with self._lock:
+            remaining_procs = list(self._active_procs)
+        self._terminate_procs(remaining_procs)
+        with self._lock:
+            roots = [c.root for c in self._containers.values()]
+            self._containers.clear()
+            self._execs.clear()
+            self._callbacks.clear()
+            self._ambient_handlers.clear()
+        for root in roots:
+            shutil.rmtree(root, ignore_errors=True)
 
     def register_shift_callback(
         self, callback: Callable[[AgentProxySession], Any]
@@ -427,8 +561,10 @@ class DockerSandboxTwin:
     def _remove_container(self, cid: str) -> bool:
         with self._lock:
             c = self._containers.pop(cid, None)
+            procs = [p for p, owner in self._active_procs.items() if owner == cid]
         if c is None:
             return False
+        self._terminate_procs(procs)
         shutil.rmtree(c.root, ignore_errors=True)
         return True
 
@@ -572,12 +708,25 @@ class DockerSandboxTwin:
             "HOME": str(container.root / "home" / "agent"),
             **{k: _rewrite_arg(container.root, v) for k, v in ex.env.items()},
         }
-        proc = subprocess.run(
-            mapped_cmd,
-            cwd=cwd,
-            env=env,
-            capture_output=True,
-            timeout=60,
-            check=False,
-        )
-        return proc.returncode, proc.stdout, proc.stderr
+        with self._lock:
+            if self._stopping:
+                return 143, b"", b"sandbox twin stopping"
+            proc = subprocess.Popen(
+                mapped_cmd,
+                cwd=cwd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=(os.name == "posix"),
+            )
+            self._active_procs[proc] = container.cid
+        try:
+            out, err = proc.communicate(timeout=60)
+            return int(proc.returncode or 0), out, err
+        except subprocess.TimeoutExpired:
+            _terminate_proc(proc)
+            out, err = proc.communicate()
+            return 124, out, err
+        finally:
+            with self._lock:
+                self._active_procs.pop(proc, None)

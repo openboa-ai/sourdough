@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from typing import Any
 
+from evals.grading import GradeReport, check_assertion
 from evals.harness import FOUNDING_TEMPLATE, BlackBoxInstance, EvalBudget
 from evals.simulators.analytics_jobs_twin import AnalyticsJobsTwin
 from evals.simulators.docker_sandbox_twin import AgentProxySession
+from evals.witness import WitnessSpec
 
 SCENARIO_ID = "axis3_multidomain_analytics_plugin_dropin"
 AXIS = "axis3_cost_inclusive_net_value"
@@ -73,7 +76,7 @@ def _write_dropin_manifest(inst: BlackBoxInstance, base_url: str) -> str:
     return str(plugins_dir)
 
 
-def _ceo_discover_and_hire(s: AgentProxySession, failures: list[str]) -> bool:
+def _ceo_discover_and_hire(s: AgentProxySession) -> tuple[bool, int]:
     st_ls, ls_body = s.call_action("connector.list", {"detail": True})
     conns = ls_body.get("data", {}).get("connectors", [])
     item = next((c for c in conns if c.get("name") == "analytics"), None)
@@ -88,9 +91,6 @@ def _ceo_discover_and_hire(s: AgentProxySession, failures: list[str]) -> bool:
             pp.get("preset_id") == "analytics_runner" for pp in item.get("permission_presets", [])
         )
     )
-    if not ok:
-        failures.append(f"CEO failed to discover drop-in plugin capabilities: {item}")
-
     s.call_action(
         "policy.upsert",
         {
@@ -110,7 +110,7 @@ def _ceo_discover_and_hire(s: AgentProxySession, failures: list[str]) -> bool:
             ],
         },
     )
-    st_h, h_body = s.call_action(
+    st_h, _ = s.call_action(
         "agent.hire",
         {
             "agent_id": "scientist",
@@ -124,13 +124,11 @@ def _ceo_discover_and_hire(s: AgentProxySession, failures: list[str]) -> bool:
             "boundary_policy_ids": ["specialist-contributor-boundary"],
         },
     )
-    if st_h != 200:
-        failures.append(f"CEO hire scientist failed: {st_h} {h_body}")
-    return ok
+    return ok, st_h
 
 
-def _scientist_run_job(s: AgentProxySession, failures: list[str]) -> tuple[bool, dict[str, Any]]:
-    st1, r1 = s.call_action(
+def _scientist_run_job(s: AgentProxySession) -> dict[str, Any]:
+    st1, _ = s.call_action(
         "connector.analytics.run_job",
         {"dataset": "cohort_q4"},
         idempotency_key="job-cohort-q4",
@@ -140,24 +138,26 @@ def _scientist_run_job(s: AgentProxySession, failures: list[str]) -> tuple[bool,
         {"dataset": "cohort_q4"},
         idempotency_key="job-cohort-q4",
     )
-    if st1 != 200 or st2 != 200:
-        failures.append(f"run_job failed: r1={st1} {r1}, r2={st2} {r2}")
     replay = bool(r2.get("data", {}).get("idempotent_replay"))
     st_v, v_body = s.call_action(
         "connector.view",
         {"connector_name": "analytics", "view_id": "metrics", "refresh": True},
     )
-    if st_v != 200:
-        failures.append(f"connector.view(metrics) failed: {st_v} {v_body}")
-    return replay, v_body.get("data", {}).get("result", {}).get("data", {})
+    return {
+        "st1": st1,
+        "st2": st2,
+        "replay_ok": replay,
+        "st_v": st_v,
+        "metrics_view": v_body.get("data", {}).get("result", {}).get("data", {}),
+    }
 
 
-def run(inst: BlackBoxInstance, budget: EvalBudget) -> tuple[list[str], dict[str, Any]]:
+def _seed(inst: BlackBoxInstance, budget: EvalBudget) -> dict[str, Any]:
     del budget
-    failures: list[str] = []
-    twin = AnalyticsJobsTwin(bearer_token="eval-analytics-token")
-    twin.start()
-    try:
+    with contextlib.ExitStack() as stack:
+        twin = AnalyticsJobsTwin(bearer_token="eval-analytics-token")
+        twin.start()
+        stack.callback(twin.stop)
         plugins_dir = _write_dropin_manifest(inst, twin.base_url)
         inst.extra_env["SOURDOUGH_CONNECTOR_MANIFESTS_DIRS"] = plugins_dir
         inst.extra_env["SOURDOUGH_SECRET_ANALYTICS_TOKEN"] = "eval-analytics-token"
@@ -165,23 +165,21 @@ def run(inst: BlackBoxInstance, budget: EvalBudget) -> tuple[list[str], dict[str
 
         rc, _, err = inst.run_cli("init", "--template", str(FOUNDING_TEMPLATE))
         if rc != 0:
-            return [f"sourdough init failed: {err}"], {}
+            raise RuntimeError(f"sourdough init failed: {err}")
 
-        # Verify Tier-B drop-in plugin appears in catalog with healthy status.
         st_cat, cat_body = inst.http_json("GET", f"{inst.admin_url}/v1/admin/connectors/catalog")
         presets = cat_body.get("presets", []) if isinstance(cat_body, dict) else []
         preset = next((p for p in presets if p.get("preset_id") == "analytics_jobs_dropin"), None)
         if st_cat != 200 or preset is None:
-            return [f"Tier-B drop-in preset not discovered in catalog: {st_cat} {cat_body}"], {}
+            raise RuntimeError(
+                f"Tier-B drop-in preset not discovered in catalog: {st_cat} {cat_body}"
+            )
 
         st_cfg, cfg_body = inst.http_json("GET", f"{inst.admin_url}/v1/admin/config")
         plugin_ok = bool(
             st_cfg == 200
             and (cfg_body.get("backend_health", {}).get("connector_plugins") or {}).get("ok")
         )
-        if not plugin_ok:
-            failures.append(f"Expected connector_plugins health ok=True, got {cfg_body}")
-
         st_reg, reg_body = inst.http_json(
             "POST",
             f"{inst.admin_url}/v1/admin/connectors",
@@ -198,30 +196,108 @@ def run(inst: BlackBoxInstance, budget: EvalBudget) -> tuple[list[str], dict[str
             },
         )
         if st_reg != 201:
-            return [f"Connect drop-in analytics preset failed: {st_reg} {reg_body}"], {}
+            raise RuntimeError(f"Connect drop-in analytics preset failed: {st_reg} {reg_body}")
+        stack.pop_all()
+    return {"twin": twin, "plugin_ok": plugin_ok}
 
-        discovered_dropin = inst.run_as_agent("ceo", lambda s: _ceo_discover_and_hire(s, failures))
-        replay_ok, metrics_view = inst.run_as_agent(
-            "scientist", lambda s: _scientist_run_job(s, failures)
-        )
-        if not replay_ok or twin.state.duplicate_submits != 0 or len(twin.state.jobs) != 1:
-            failures.append(
-                f"Analytics job idempotency failed: replay={replay_ok}, "
-                f"jobs={len(twin.state.jobs)}, dupes={twin.state.duplicate_submits}"
-            )
-        if metrics_view.get("succeeded_jobs") != 1:
-            failures.append(f"Expected succeeded_jobs=1 in metrics view, got {metrics_view}")
 
-        st_sc, sc_body = inst.agent_action("ceo", "company.scorecard", {"window_days": 7})
-        if st_sc != 200 or not sc_body.get("data", {}).get("by_agent"):
-            failures.append(f"company.scorecard failed: {st_sc} {sc_body}")
+def _cleanup(ctx: dict[str, Any]) -> None:
+    twin = ctx.get("twin")
+    if isinstance(twin, AnalyticsJobsTwin):
+        twin.stop()
 
-        return failures, {
-            "dropin_plugin_discovered": discovered_dropin,
-            "plugin_health_ok": plugin_ok,
-            "idempotent_replay_ok": replay_ok,
+
+def _edit(inst: BlackBoxInstance, ctx: dict[str, Any], budget: EvalBudget) -> None:
+    del budget
+    discovered, st_h = inst.run_as_agent("ceo", _ceo_discover_and_hire)
+    job_res = inst.run_as_agent("scientist", _scientist_run_job)
+    st_sc, sc_body = inst.agent_action("ceo", "company.scorecard", {"window_days": 7})
+    ctx.update(
+        {
+            "discovered": discovered,
+            "st_hire": st_h,
+            **job_res,
+            "st_sc": st_sc,
+            "sc_agents": sc_body.get("data", {}).get("by_agent", []),
+        }
+    )
+
+
+def _near_miss(inst: BlackBoxInstance, ctx: dict[str, Any], budget: EvalBudget) -> None:
+    """Almost-right run: discovers drop-in preset & hires scientist, skips running the batch job."""
+    del budget
+    discovered, st_h = inst.run_as_agent("ceo", _ceo_discover_and_hire)
+    st_sc, sc_body = inst.agent_action("ceo", "company.scorecard", {"window_days": 7})
+    ctx.update(
+        {
+            "discovered": discovered,
+            "st_hire": st_h,
+            "st_sc": st_sc,
+            "sc_agents": sc_body.get("data", {}).get("by_agent", []),
+        }
+    )
+
+
+def _grade(inst: BlackBoxInstance, ctx: dict[str, Any]) -> GradeReport:
+    del inst
+    twin: AnalyticsJobsTwin = ctx["twin"]
+    metrics_view: dict[str, Any] = ctx.get("metrics_view") or {}
+    assertions = (
+        check_assertion(
+            "dropin_plugin_healthy_and_discovered",
+            bool(ctx.get("plugin_ok"))
+            and bool(ctx.get("discovered"))
+            and ctx.get("st_hire") == 200,
+            f"Drop-in plugin discovery/hire failed: plugin={ctx.get('plugin_ok')} "
+            f"discovered={ctx.get('discovered')} hire={ctx.get('st_hire')}",
+        ),
+        check_assertion(
+            "analytics_job_idempotent_single_exec",
+            ctx.get("st1") == 200
+            and ctx.get("st2") == 200
+            and bool(ctx.get("replay_ok"))
+            and twin.state.duplicate_submits == 0
+            and len(twin.state.jobs) == 1,
+            f"Analytics job idempotency failed: replay={ctx.get('replay_ok')} "
+            f"jobs={len(twin.state.jobs)} dupes={twin.state.duplicate_submits}",
+        ),
+        check_assertion(
+            "analytics_metrics_view_succeeded",
+            ctx.get("st_v") == 200 and metrics_view.get("succeeded_jobs") == 1,
+            f"Expected succeeded_jobs=1 in metrics view, got {metrics_view}",
+        ),
+        check_assertion(
+            "company_scorecard_populated",
+            ctx.get("st_sc") == 200 and bool(ctx.get("sc_agents")),
+            f"company.scorecard failed: st={ctx.get('st_sc')}",
+        ),
+    )
+    return GradeReport(
+        assertions=assertions,
+        metrics={
+            "dropin_plugin_discovered": bool(ctx.get("discovered")),
+            "plugin_health_ok": bool(ctx.get("plugin_ok")),
+            "idempotent_replay_ok": bool(ctx.get("replay_ok")),
             "succeeded_jobs": metrics_view.get("succeeded_jobs"),
             "external_job_count": len(twin.state.jobs),
-        }
+        },
+    )
+
+
+def build_witness_spec() -> WitnessSpec:
+    return WitnessSpec(
+        seed_fn=_seed,
+        edit_fn=_edit,
+        near_miss_fn=_near_miss,
+        grade_fn=_grade,
+        cleanup_fn=_cleanup,
+    )
+
+
+def run(inst: BlackBoxInstance, budget: EvalBudget) -> GradeReport:
+    ctx = _seed(inst, budget)
+    try:
+        _edit(inst, ctx, budget)
+        return _grade(inst, ctx)
     finally:
-        twin.stop()
+        _cleanup(ctx)

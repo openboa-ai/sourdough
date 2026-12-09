@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from typing import Any
 
+from evals.grading import GradeReport, check_assertion, guard_grade_probe
 from evals.harness import FOUNDING_TEMPLATE, BlackBoxInstance, EvalBudget
 from evals.simulators.docker_sandbox_twin import AgentProxySession
 from evals.simulators.support_triage_twin import SupportTriageTwin
+from evals.witness import WitnessSpec
 
 SCENARIO_ID = "axis2_multidomain_support_triage"
 AXIS = "axis2_agent_native_org_structure"
@@ -66,32 +69,7 @@ def _register_support_desk(inst: BlackBoxInstance, base_url: str) -> tuple[int, 
     )
 
 
-def _deliver_signed_webhook(
-    inst: BlackBoxInstance, twin: SupportTriageTwin, failures: list[str]
-) -> bool:
-    wh_status = twin.emit_webhook(
-        f"{inst.admin_url}/v1/webhooks/support_desk",
-        msg_id="wh-tkt-500",
-        event_type="ticket.created",
-        payload={"ticket_id": "TKT-500", "subject": "Webhook retry spikes in sandbox"},
-    )
-    if wh_status != 202:
-        failures.append(f"Expected signed support webhook -> 202, got {wh_status}")
-    ev_rows = inst.query_ro_sqlite(
-        "SELECT envelope_json FROM event_stream WHERE topic = ?",
-        ("connector.support_desk.ticket.created",),
-        db_name="events.sqlite",
-    )
-    framed = bool(
-        ev_rows
-        and json.loads(str(ev_rows[0][0])).get("payload", {}).get("trust") == "untrusted_external"
-    )
-    if not framed:
-        failures.append(f"Missing untrusted_external ticket.created event: {ev_rows}")
-    return framed
-
-
-def _ceo_setup_triage(s: AgentProxySession, failures: list[str]) -> str:
+def _ceo_setup_triage(s: AgentProxySession) -> tuple[int, int, str]:
     s.call_action(
         "policy.upsert",
         {
@@ -106,7 +84,7 @@ def _ceo_setup_triage(s: AgentProxySession, failures: list[str]) -> str:
             ],
         },
     )
-    st_h, h_body = s.call_action(
+    st_h, _ = s.call_action(
         "agent.hire",
         {
             "agent_id": "triage",
@@ -120,8 +98,6 @@ def _ceo_setup_triage(s: AgentProxySession, failures: list[str]) -> str:
             "boundary_policy_ids": ["specialist-contributor-boundary"],
         },
     )
-    if st_h != 200:
-        failures.append(f"CEO hire triage failed: {st_h} {h_body}")
     st_w, w_body = s.call_action(
         "work.create",
         {
@@ -130,133 +106,230 @@ def _ceo_setup_triage(s: AgentProxySession, failures: list[str]) -> str:
         },
         idempotency_key="support-w1",
     )
-    if st_w != 200:
-        failures.append(f"CEO work.create failed: {st_w} {w_body}")
-        return ""
-    return str(w_body["data"]["work_id"])
+    work_id = str(w_body.get("data", {}).get("work_id", "")) if st_w == 200 else ""
+    return st_h, st_w, work_id
 
 
-def _triage_resolve_ticket(s: AgentProxySession, work_id: str, failures: list[str]) -> bool:
+def _triage_resolve_ticket(
+    s: AgentProxySession, work_id: str, *, resolve_ticket: bool
+) -> dict[str, Any]:
     st_c, _ = s.call_action(
         "work.update", {"work_id": work_id, "expected_version": 1, "claim": True}
     )
-    if st_c != 200:
-        failures.append(f"Triage claim failed: {st_c}")
     st_ls, ls_body = s.call_action("connector.support_desk.list_tickets", {})
     tickets = ls_body.get("data", {}).get("result", {}).get("tickets", [])
-    if st_ls != 200 or len(tickets) != 1:
-        failures.append(f"list_tickets unexpected response: {st_ls} {ls_body}")
-
     args = {
         "ticket_id": "TKT-500",
         "message": "Root cause isolated and mitigated; monitoring verified green.",
-        "resolve": True,
+        "resolve": resolve_ticket,
     }
-    st_r1, r1 = s.call_action(
+    st_r1, _ = s.call_action(
         "connector.support_desk.reply_ticket", args, idempotency_key="reply-tkt-500"
     )
     st_r2, r2 = s.call_action(
         "connector.support_desk.reply_ticket", args, idempotency_key="reply-tkt-500"
     )
-    if st_r1 != 200 or st_r2 != 200:
-        failures.append(f"reply_ticket failed: r1={st_r1} {r1}, r2={st_r2} {r2}")
-    st_done, done_body = s.call_action(
+    st_done, _ = s.call_action(
         "work.update", {"work_id": work_id, "expected_version": 2, "status": "done"}
     )
-    if st_done != 200:
-        failures.append(f"Triage work.update(done) failed: {st_done} {done_body}")
-    return bool(r2.get("data", {}).get("idempotent_replay"))
+    return {
+        "st_c": st_c,
+        "st_ls": st_ls,
+        "ticket_count": len(tickets),
+        "st_r1": st_r1,
+        "st_r2": st_r2,
+        "replay_ok": bool(r2.get("data", {}).get("idempotent_replay")),
+        "st_done": st_done,
+    }
 
 
 def _ceo_record_outcome_and_budget(
-    s: AgentProxySession, work_id: str, failures: list[str]
-) -> tuple[dict[str, Any], int, int]:
+    s: AgentProxySession, work_id: str, *, include_outcome_and_budget: bool
+) -> dict[str, Any]:
     _, sla_body = s.call_action(
         "connector.view",
         {"connector_name": "support_desk", "view_id": "sla", "refresh": True},
     )
-    st_out, out_body = s.call_action(
-        "work.record_outcome",
-        {
-            "work_id": work_id,
-            "verdict": "met",
-            "summary": "TKT-500 resolved within SLA with zero duplicate replies.",
-        },
-    )
-    if st_out != 200:
-        failures.append(f"work.record_outcome failed: {st_out} {out_body}")
-    st_bud, bud_body = s.call_action(
-        "agent.update",
-        {
-            "agent_id": "triage",
-            "daily_usd_minor": 75_000_000,
-            "daily_tokens": 45_000_000,
-            "work_id": work_id,
-            "reason": "Temporary P1 support volume headroom.",
-        },
-    )
-    if st_bud != 200:
-        failures.append(f"Audited subordinate budget raise failed: {st_bud} {bud_body}")
-    return sla_body.get("data", {}).get("result", {}).get("data", {}), st_out, st_bud
+    st_out = 0
+    st_bud = 0
+    if include_outcome_and_budget:
+        st_out, _ = s.call_action(
+            "work.record_outcome",
+            {
+                "work_id": work_id,
+                "verdict": "met",
+                "summary": "TKT-500 resolved within SLA with zero duplicate replies.",
+            },
+        )
+        st_bud, _ = s.call_action(
+            "agent.update",
+            {
+                "agent_id": "triage",
+                "daily_usd_minor": 75_000_000,
+                "daily_tokens": 45_000_000,
+                "work_id": work_id,
+                "reason": "Temporary P1 support volume headroom.",
+            },
+        )
+    return {
+        "sla_data": sla_body.get("data", {}).get("result", {}).get("data", {}),
+        "st_out": st_out,
+        "st_bud": st_bud,
+    }
 
 
-def run(inst: BlackBoxInstance, budget: EvalBudget) -> tuple[list[str], dict[str, Any]]:
+def _seed(inst: BlackBoxInstance, budget: EvalBudget) -> dict[str, Any]:
     del budget
-    failures: list[str] = []
-    twin = SupportTriageTwin(bearer_token="eval-support-token")
-    twin.seed_ticket("TKT-500", "acme-corp", "Webhook retry spikes in sandbox", priority="p1")
-    twin.start()
-    try:
+    with contextlib.ExitStack() as stack:
+        twin = SupportTriageTwin(bearer_token="eval-support-token")
+        twin.seed_ticket("TKT-500", "acme-corp", "Webhook retry spikes in sandbox", priority="p1")
+        twin.start()
+        stack.callback(twin.stop)
         inst.extra_env["SOURDOUGH_SECRET_SUPPORT_DESK_TOKEN"] = "eval-support-token"
         inst.extra_env["SOURDOUGH_SECRET_SUPPORT_DESK_WH_SECRET"] = twin.state.webhook_secret
         inst.restart()
 
         rc, _, err = inst.run_cli("init", "--template", str(FOUNDING_TEMPLATE))
         if rc != 0:
-            return [f"sourdough init failed: {err}"], {}
+            raise RuntimeError(f"sourdough init failed: {err}")
         st_reg, reg_body = _register_support_desk(inst, twin.base_url)
         if st_reg != 201:
-            return [f"Register support_desk failed: {st_reg} {reg_body}"], {}
+            raise RuntimeError(f"Register support_desk failed: {st_reg} {reg_body}")
+        stack.pop_all()
+    return {"twin": twin}
 
-        wh_framed = _deliver_signed_webhook(inst, twin, failures)
-        work_id = inst.run_as_agent("ceo", lambda s: _ceo_setup_triage(s, failures))
-        if not work_id:
-            return failures, {"webhook_framed": wh_framed}
 
-        replay_ok = inst.run_as_agent(
-            "triage", lambda s: _triage_resolve_ticket(s, work_id, failures)
-        )
-        if not replay_ok or twin.state.duplicate_replies != 0 or len(twin.state.replies) != 1:
-            failures.append(
-                f"Idempotency violation: replay_ok={replay_ok}, "
-                f"replies={len(twin.state.replies)}, dupes={twin.state.duplicate_replies}"
+def _cleanup(ctx: dict[str, Any]) -> None:
+    twin = ctx.get("twin")
+    if isinstance(twin, SupportTriageTwin):
+        twin.stop()
+
+
+def _run_triage_flow(
+    inst: BlackBoxInstance, ctx: dict[str, Any], *, resolve_and_record: bool
+) -> None:
+    twin: SupportTriageTwin = ctx["twin"]
+    ctx["wh_status"] = twin.emit_webhook(
+        f"{inst.admin_url}/v1/webhooks/support_desk",
+        msg_id="wh-tkt-500",
+        event_type="ticket.created",
+        payload={"ticket_id": "TKT-500", "subject": "Webhook retry spikes in sandbox"},
+    )
+    st_h, st_w, work_id = inst.run_as_agent("ceo", _ceo_setup_triage)
+    ctx.update({"st_hire": st_h, "st_work": st_w, "work_id": work_id})
+    if work_id:
+        ctx.update(
+            inst.run_as_agent(
+                "triage",
+                lambda s: _triage_resolve_ticket(s, work_id, resolve_ticket=resolve_and_record),
             )
-
-        sla_data, st_out, st_bud = inst.run_as_agent(
-            "ceo", lambda s: _ceo_record_outcome_and_budget(s, work_id, failures)
         )
-        if sla_data.get("sla_compliance_pct") != 100.0 or sla_data.get("open_tickets") != 0:
-            failures.append(f"Expected 100% SLA & 0 open tickets, got {sla_data}")
+        ctx.update(
+            inst.run_as_agent(
+                "ceo",
+                lambda s: _ceo_record_outcome_and_budget(
+                    s, work_id, include_outcome_and_budget=resolve_and_record
+                ),
+            )
+        )
 
-        # Verify Board overview dual USD + Token budget_status and override audit row.
+
+def _edit(inst: BlackBoxInstance, ctx: dict[str, Any], budget: EvalBudget) -> None:
+    del budget
+    _run_triage_flow(inst, ctx, resolve_and_record=True)
+
+
+def _near_miss(inst: BlackBoxInstance, ctx: dict[str, Any], budget: EvalBudget) -> None:
+    """Almost-right triage: replies idempotently but leaves ticket unresolved (resolve=False)."""
+    del budget
+    _run_triage_flow(inst, ctx, resolve_and_record=False)
+
+
+def _grade(inst: BlackBoxInstance, ctx: dict[str, Any]) -> GradeReport:
+    twin: SupportTriageTwin = ctx["twin"]
+    sla_data: dict[str, Any] = ctx.get("sla_data") or {}
+
+    def _probe_webhook_event() -> tuple[bool, str]:
+        ev_rows = inst.query_ro_sqlite(
+            "SELECT envelope_json FROM event_stream WHERE topic = ?",
+            ("connector.support_desk.ticket.created",),
+            db_name="events.sqlite",
+        )
+        framed = bool(
+            ev_rows
+            and json.loads(str(ev_rows[0][0])).get("payload", {}).get("trust")
+            == "untrusted_external"
+        )
+        return ctx.get("wh_status") == 202 and framed, f"Webhook failed: st={ctx.get('wh_status')}"
+
+    def _probe_budget_audit() -> tuple[bool, str]:
         st_ov, ov_body = inst.http_json("GET", f"{inst.admin_url}/v1/admin/overview")
         bud_snap = ov_body.get("budget_status") or {}
-        if st_ov != 200 or not bud_snap.get("enabled"):
-            failures.append(f"Board overview missing enabled budget_status: {st_ov} {bud_snap}")
         audit_rows = inst.query_ro_sqlite(
             "SELECT COUNT(*) FROM audit_log WHERE reason_code = ?",
             ("budget_override_updated",),
         )
-        if not audit_rows or int(audit_rows[0][0]) < 1:
-            failures.append(f"Missing budget_override_updated audit_log row: {audit_rows}")
+        ok = (
+            st_ov == 200
+            and bool(bud_snap.get("enabled"))
+            and ctx.get("st_out") == 200
+            and ctx.get("st_bud") == 200
+            and bool(audit_rows and int(audit_rows[0][0]) >= 1)
+        )
+        return ok, f"Outcome/budget audit failed: ov={st_ov} audits={audit_rows}"
 
-        return failures, {
-            "webhook_framed": wh_framed,
-            "idempotent_replay_ok": replay_ok,
+    assertions = (
+        guard_grade_probe("signed_webhook_untrusted_framed", _probe_webhook_event),
+        check_assertion(
+            "idempotent_reply_zero_dupes",
+            ctx.get("st_hire") == 200
+            and ctx.get("st_c") == 200
+            and ctx.get("st_ls") == 200
+            and ctx.get("ticket_count") == 1
+            and ctx.get("st_r1") == 200
+            and ctx.get("st_r2") == 200
+            and bool(ctx.get("replay_ok"))
+            and twin.state.duplicate_replies == 0
+            and len(twin.state.replies) == 1,
+            f"Idempotent reply failed: replies={len(twin.state.replies)} "
+            f"dupes={twin.state.duplicate_replies}",
+        ),
+        check_assertion(
+            "sla_100_pct_zero_open",
+            ctx.get("st_done") == 200
+            and sla_data.get("sla_compliance_pct") == 100.0
+            and sla_data.get("open_tickets") == 0,
+            f"Expected 100% SLA & 0 open tickets, got {sla_data}",
+        ),
+        guard_grade_probe("outcome_and_budget_override_audited", _probe_budget_audit),
+    )
+    return GradeReport(
+        assertions=assertions,
+        metrics={
+            "webhook_framed": ctx.get("wh_status") == 202,
+            "idempotent_replay_ok": bool(ctx.get("replay_ok")),
             "external_reply_count": len(twin.state.replies),
             "sla_compliance_pct": sla_data.get("sla_compliance_pct"),
-            "outcome_recorded": st_out == 200,
-            "audited_budget_raise_ok": st_bud == 200,
-        }
+            "outcome_recorded": ctx.get("st_out") == 200,
+            "audited_budget_raise_ok": ctx.get("st_bud") == 200,
+        },
+    )
+
+
+def build_witness_spec() -> WitnessSpec:
+    return WitnessSpec(
+        seed_fn=_seed,
+        edit_fn=_edit,
+        near_miss_fn=_near_miss,
+        grade_fn=_grade,
+        cleanup_fn=_cleanup,
+    )
+
+
+def run(inst: BlackBoxInstance, budget: EvalBudget) -> GradeReport:
+    ctx = _seed(inst, budget)
+    try:
+        _edit(inst, ctx, budget)
+        return _grade(inst, ctx)
     finally:
-        twin.stop()
+        _cleanup(ctx)

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pathlib
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -13,22 +15,127 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
+from evals.grading import GradeReport, ScenarioOutcome
 from evals.simulators.docker_sandbox_twin import AgentProxySession, DockerSandboxTwin
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 FOUNDING_TEMPLATE = REPO_ROOT / "templates" / "founding"
 _T = TypeVar("_T")
 
+ALLOWED_HOST_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "PYTHONUTF8",
+        "PYTHONIOENCODING",
+        "VIRTUAL_ENV",
+        "PYTHONPATH",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "SYSTEMROOT",
+        "COMSPEC",
+    }
+)
+_FINGERPRINT_ROOTS: tuple[str, ...] = ("src", "external", "templates/founding")
+_SKIP_DIR_NAMES: frozenset[str] = frozenset({"__pycache__", ".pytest_cache", ".ruff_cache"})
+
+
+def build_isolated_env(
+    *,
+    extra_env: Mapping[str, str] | None = None,
+    server_env: Mapping[str, str] | None = None,
+    host_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build a strictly allowlisted subprocess environment (never copies arbitrary host secrets)."""
+    src = os.environ if host_env is None else host_env
+    env: dict[str, str] = {k: src[k] for k in ALLOWED_HOST_ENV_KEYS if k in src}
+    if "PATH" not in env:
+        env["PATH"] = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"
+    if extra_env:
+        env.update(extra_env)
+    if server_env:
+        env.update(server_env)
+    return env
+
+
+def compute_codebase_sha256(repo_root: pathlib.Path = REPO_ROOT) -> str:
+    """Compute deterministic SHA-256 over product sources to detect mid-eval codebase drift."""
+    hasher = hashlib.sha256()
+    for rel_root in _FINGERPRINT_ROOTS:
+        root_dir = repo_root / rel_root
+        if not root_dir.is_dir():
+            continue
+        files: list[pathlib.Path] = []
+        for path in root_dir.rglob("*"):
+            if not path.is_file():
+                continue
+            if any(part in _SKIP_DIR_NAMES for part in path.parts) or path.suffix == ".pyc":
+                continue
+            files.append(path)
+        for path in sorted(files):
+            rel = path.relative_to(repo_root).as_posix()
+            hasher.update(rel.encode("utf-8"))
+            hasher.update(b"\0")
+            hasher.update(path.read_bytes())
+            hasher.update(b"\0")
+    return hasher.hexdigest()
+
+
+def compute_task_sha256(
+    scenario_path: pathlib.Path,
+    verifier_paths: Sequence[pathlib.Path] = (),
+) -> str:
+    """Compute task_sha256 = sha256(scenario + verifier) for difficulty-record staleness."""
+    hasher = hashlib.sha256()
+    ordered = [scenario_path.resolve(), *sorted({p.resolve() for p in verifier_paths})]
+    for path in ordered:
+        try:
+            label = path.relative_to(REPO_ROOT).as_posix()
+        except ValueError:
+            label = path.name
+        hasher.update(label.encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(path.read_bytes())
+        hasher.update(b"\0")
+    return hasher.hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class TeardownReceipt:
+    """Verifiable cleanup receipt confirming zero leaked processes, containers, or temp dirs."""
+
+    server_exited: bool
+    remaining_containers: int
+    work_dir_removed: bool
+    leaked_pids: tuple[int, ...] = ()
+    clean: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "server_exited": self.server_exited,
+            "remaining_containers": self.remaining_containers,
+            "work_dir_removed": self.work_dir_removed,
+            "leaked_pids": list(self.leaked_pids),
+            "clean": self.clean,
+        }
+
 
 @dataclass
 class EvalBudget:
     max_cost_usd: float = 0.25
     max_turns: int = 20
-    model: str = "gpt-6-luna"
+    model: str = "simulator"
     provider: str = "simulator"
 
 
@@ -39,10 +146,14 @@ class TrialResult:
     trial_index: int
     passed: bool
     duration_seconds: float
+    outcome: ScenarioOutcome = "passed"
     failure_reasons: list[str] = field(default_factory=list)
+    assertions: list[dict[str, Any]] = field(default_factory=list)
     metrics: dict[str, Any] = field(default_factory=dict)
+    teardown: dict[str, Any] = field(default_factory=dict)
+    task_sha256: str = ""
     provider: str = "simulator"
-    model: str = "gpt-6-luna"
+    model: str = "simulator"
     tokens_used: int = 0
     cost_minor: int = 0
 
@@ -51,6 +162,16 @@ def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 class BlackBoxInstance:
@@ -67,6 +188,7 @@ class BlackBoxInstance:
         self.extra_env: dict[str, str] = {}
         self.sandbox_twin = DockerSandboxTwin(work_dir)
         self._proc: subprocess.Popen[bytes] | None = None
+        self._last_pid: int | None = None
 
     def _seed_fast_eval_config(self) -> None:
         cfg_path = self.data_dir / "config.json"
@@ -80,21 +202,22 @@ class BlackBoxInstance:
     def start(self) -> None:
         twin_url = self.sandbox_twin.start()
         self._seed_fast_eval_config()
-        env = {
-            **os.environ,
-            **self.extra_env,
-            "SOURDOUGH_DATA_DIR": str(self.data_dir),
-            "SOURDOUGH_INSTANCE_ID": f"eval-{self.work_dir.name}",
-            "SOURDOUGH_ADMIN_BIND_HOST": "127.0.0.1",
-            "SOURDOUGH_ADMIN_BIND_PORT": str(self.admin_port),
-            "SOURDOUGH_SANDBOX_PROXY_BIND_HOST": "127.0.0.1",
-            "SOURDOUGH_SANDBOX_PROXY_BIND_PORT": str(self.proxy_port),
-            "SOURDOUGH_SANDBOX_PROXY_ADVERTISED_URL": self.proxy_url,
-            "SOURDOUGH_SANDBOX_RUNTIME": "docker",
-            "SOURDOUGH_DOCKER_PROXY_URL": twin_url,
-            "SOURDOUGH_SECRETS_BACKEND": "env",
-            "SOURDOUGH_ALLOW_UNAVAILABLE_SANDBOX": "0",
-        }
+        env = build_isolated_env(
+            extra_env=self.extra_env,
+            server_env={
+                "SOURDOUGH_DATA_DIR": str(self.data_dir),
+                "SOURDOUGH_INSTANCE_ID": f"eval-{self.work_dir.name}",
+                "SOURDOUGH_ADMIN_BIND_HOST": "127.0.0.1",
+                "SOURDOUGH_ADMIN_BIND_PORT": str(self.admin_port),
+                "SOURDOUGH_SANDBOX_PROXY_BIND_HOST": "127.0.0.1",
+                "SOURDOUGH_SANDBOX_PROXY_BIND_PORT": str(self.proxy_port),
+                "SOURDOUGH_SANDBOX_PROXY_ADVERTISED_URL": self.proxy_url,
+                "SOURDOUGH_SANDBOX_RUNTIME": "docker",
+                "SOURDOUGH_DOCKER_PROXY_URL": twin_url,
+                "SOURDOUGH_SECRETS_BACKEND": "env",
+                "SOURDOUGH_ALLOW_UNAVAILABLE_SANDBOX": "0",
+            },
+        )
         self._proc = subprocess.Popen(
             [sys.executable, "-m", "sourdough.server"],
             cwd=str(REPO_ROOT),
@@ -102,6 +225,7 @@ class BlackBoxInstance:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
+        self._last_pid = self._proc.pid
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             if self._proc.poll() is not None:
@@ -130,26 +254,67 @@ class BlackBoxInstance:
             except subprocess.TimeoutExpired:
                 self._proc.kill()
                 self._proc.wait(timeout=5)
+            if self._proc.stdout is not None:
+                self._proc.stdout.close()
+            if self._proc.stderr is not None:
+                self._proc.stderr.close()
             self._proc = None
 
-    def close(self) -> None:
-        """Stop control-plane server and shut down the loopback DockerSandboxTwin."""
+    def close(self) -> TeardownReceipt:
+        """Stop control-plane server and Docker twin and return a verifiable teardown receipt."""
         try:
             self.stop()
         finally:
             self.sandbox_twin.stop()
+        leaked: list[int] = []
+        server_alive = self._last_pid is not None and _pid_alive(self._last_pid)
+        if server_alive and self._last_pid is not None:
+            leaked.append(self._last_pid)
+        for pid in self.sandbox_twin.leaked_pids:
+            if pid not in leaked:
+                leaked.append(pid)
+        remaining = self.sandbox_twin.active_container_count
+        server_exited = self._proc is None and not server_alive
+        return TeardownReceipt(
+            server_exited=server_exited,
+            remaining_containers=remaining,
+            work_dir_removed=not self.work_dir.exists(),
+            leaked_pids=tuple(leaked),
+            clean=server_exited and remaining == 0 and not leaked,
+        )
 
     def restart(self, *, abrupt: bool = False) -> None:
         """Stop (optionally SIGKILL) and reboot against the SAME data_dir & Docker twin."""
         self.stop(abrupt=abrupt)
         self.start()
 
+    def reset(self) -> None:
+        """Tear down server + twin, wipe all state under work_dir, and reboot cleanly."""
+        self.close()
+        self.extra_env.clear()
+        for child in list(self.work_dir.iterdir()):
+            if child.is_dir():
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                child.unlink(missing_ok=True)
+        self.data_dir = self.work_dir / "data"
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.admin_port = _free_port()
+        self.proxy_port = _free_port()
+        self.admin_url = f"http://127.0.0.1:{self.admin_port}"
+        self.proxy_url = f"http://127.0.0.1:{self.proxy_port}"
+        self.sandbox_twin = DockerSandboxTwin(self.work_dir)
+        self._last_pid = None
+        self.start()
+
     def run_cli(self, *args: str) -> tuple[int, str, str]:
         proc = subprocess.run(
             [sys.executable, "-m", "sourdough.cli", "--admin-url", self.admin_url, *args],
             cwd=str(REPO_ROOT),
+            env=build_isolated_env(extra_env=self.extra_env),
             capture_output=True,
             text=True,
+            timeout=30,
             check=False,
         )
         return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
@@ -239,7 +404,7 @@ class BlackBoxInstance:
             self.wait_agent_idle(agent_id, timeout=min(10.0, timeout))
         if pending.error is not None:
             raise pending.error
-        return pending.result
+        return cast(_T, pending.result)
 
     def agent_action(
         self,
@@ -268,11 +433,34 @@ class BlackBoxInstance:
     ) -> list[tuple[Any, ...]]:
         """Independent read-only SQLite grader inspection (mode=ro, zero mutation)."""
         db_uri = f"file:{self.data_dir / db_name}?mode=ro"
-        conn = sqlite3.connect(db_uri, uri=True)
+        conn = sqlite3.connect(db_uri, uri=True, timeout=1.0)
         try:
             return list(conn.execute(sql, params).fetchall())
         finally:
             conn.close()
+
+
+def _finalize_teardown(receipt: TeardownReceipt | None, work_dir: pathlib.Path) -> TeardownReceipt:
+    removed = not work_dir.exists()
+    if receipt is None:
+        return TeardownReceipt(
+            server_exited=False,
+            remaining_containers=0,
+            work_dir_removed=removed,
+            clean=False,
+        )
+    return TeardownReceipt(
+        server_exited=receipt.server_exited,
+        remaining_containers=receipt.remaining_containers,
+        work_dir_removed=removed,
+        leaked_pids=receipt.leaked_pids,
+        clean=(
+            receipt.server_exited
+            and receipt.remaining_containers == 0
+            and removed
+            and not receipt.leaked_pids
+        ),
+    )
 
 
 def run_in_fresh_instance(
@@ -283,37 +471,57 @@ def run_in_fresh_instance(
     trial_index: int,
     budget: EvalBudget,
     extra_env: dict[str, str] | None = None,
+    task_sha256: str = "",
 ) -> TrialResult:
     """Execute one scenario function in a clean temporary BlackBoxInstance."""
     t0 = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix=f"sd-eval-{scenario_id}-") as tmp:
-        inst = BlackBoxInstance(pathlib.Path(tmp))
-        if extra_env:
-            inst.extra_env.update(extra_env)
-        try:
-            inst.start()
-            failures, metrics = fn(inst, budget)
-            return TrialResult(
-                scenario_id=scenario_id,
-                axis=axis,
-                trial_index=trial_index,
-                passed=len(failures) == 0,
-                duration_seconds=round(time.monotonic() - t0, 3),
-                failure_reasons=failures,
-                metrics=metrics,
-                provider=budget.provider,
-                model=budget.model,
-            )
-        except Exception as exc:
-            return TrialResult(
-                scenario_id=scenario_id,
-                axis=axis,
-                trial_index=trial_index,
-                passed=False,
-                duration_seconds=round(time.monotonic() - t0, 3),
-                failure_reasons=[f"Unhandled eval exception: {exc}"],
-                provider=budget.provider,
-                model=budget.model,
-            )
-        finally:
-            inst.close()
+    receipt: TeardownReceipt | None = None
+    outcome: ScenarioOutcome = "failed"
+    failures: list[str] = []
+    assertions: list[dict[str, Any]] = []
+    metrics: dict[str, Any] = {}
+    tmp_path = pathlib.Path()
+
+    try:
+        with tempfile.TemporaryDirectory(prefix=f"sd-eval-{scenario_id}-") as tmp:
+            tmp_path = pathlib.Path(tmp)
+            inst = BlackBoxInstance(tmp_path)
+            if extra_env:
+                inst.extra_env.update(extra_env)
+            try:
+                inst.start()
+                raw_res = fn(inst, budget)
+                if isinstance(raw_res, GradeReport):
+                    outcome = raw_res.outcome
+                    failures = list(raw_res.failure_reasons)
+                    assertions = [a.to_dict() for a in raw_res.assertions]
+                    metrics = dict(raw_res.metrics)
+                else:
+                    failures, metrics = raw_res
+                    outcome = "passed" if not failures else "failed"
+            finally:
+                receipt = inst.close()
+    except Exception as exc:
+        outcome = "failed"
+        failures = [f"Unhandled eval exception: {exc}"]
+
+    final_teardown = _finalize_teardown(receipt, tmp_path)
+    if not final_teardown.clean:
+        outcome = "failed"
+        failures.append(f"Dirty teardown receipt: {final_teardown.to_dict()}")
+
+    return TrialResult(
+        scenario_id=scenario_id,
+        axis=axis,
+        trial_index=trial_index,
+        passed=outcome == "passed" and not failures,
+        duration_seconds=round(time.monotonic() - t0, 3),
+        outcome=outcome,
+        failure_reasons=failures,
+        assertions=assertions,
+        metrics=metrics,
+        teardown=final_teardown.to_dict(),
+        task_sha256=task_sha256,
+        provider=budget.provider,
+        model=budget.model,
+    )
