@@ -356,19 +356,72 @@ class SqlCollabStore:
             last_shift_at_ns=int(latest["finished_at_ns"] or latest["started_at_ns"]),
         )
 
-    def get_work_subtree_usage(self, work_ids: Sequence[str]) -> WorkSubtreeUsage:
+    def _match_subtree_shift_ids(
+        self, clean_ids: list[str], candidate_shift_ids: Sequence[str] | None
+    ) -> tuple[str, ...]:
+        if candidate_shift_ids is not None:
+            cands = list(dict.fromkeys(s for s in candidate_shift_ids if s))
+            if not cands:
+                return ()
+            matched: list[str] = []
+            for start in range(0, len(cands), MAX_STORAGE_ROWS):
+                chunk = cands[start : start + MAX_STORAGE_ROWS]
+                stmt = (
+                    sa.select(shifts_table.c.shift_id)
+                    .distinct()
+                    .where(
+                        shifts_table.c.work_id.in_(clean_ids),
+                        shifts_table.c.shift_id.in_(chunk),
+                    )
+                    .limit(MAX_STORAGE_ROWS)
+                )
+                matched.extend(str(r) for r in self._conn.execute(stmt).scalars())
+            return tuple(matched)
+        all_ids: list[str] = []
+        cursor: str | None = None
+        while True:
+            page_stmt = (
+                sa.select(shifts_table.c.shift_id)
+                .distinct()
+                .where(shifts_table.c.work_id.in_(clean_ids))
+                .order_by(shifts_table.c.shift_id.asc())
+                .limit(MAX_STORAGE_ROWS)
+            )
+            if cursor is not None:
+                page_stmt = page_stmt.where(shifts_table.c.shift_id > cursor)
+            page = [str(r) for r in self._conn.execute(page_stmt).scalars()]
+            if not page:
+                break
+            all_ids.extend(page)
+            if len(page) < MAX_STORAGE_ROWS:
+                break
+            cursor = page[-1]
+        return tuple(all_ids)
+
+    def get_work_subtree_usage(
+        self,
+        work_ids: Sequence[str],
+        *,
+        candidate_shift_ids: Sequence[str] | None = None,
+    ) -> WorkSubtreeUsage:
         clean_ids = list(dict.fromkeys(w for w in work_ids if w))
         if not clean_ids:
             return WorkSubtreeUsage()
-        shift_stmt = (
+        shifts_used = int(
+            self._conn.execute(
+                sa.select(sa.func.count(sa.distinct(shifts_table.c.shift_id))).where(
+                    shifts_table.c.work_id.in_(clean_ids)
+                )
+            ).scalar_one()
+            or 0
+        )
+        if shifts_used == 0:
+            return WorkSubtreeUsage()
+        shift_subq = (
             sa.select(shifts_table.c.shift_id)
             .distinct()
             .where(shifts_table.c.work_id.in_(clean_ids))
-            .limit(MAX_STORAGE_ROWS)
         )
-        shift_ids = tuple(str(r) for r in self._conn.execute(shift_stmt).scalars())
-        if not shift_ids:
-            return WorkSubtreeUsage()
         u = usage_records_table
         api_cost_expr = sa.func.coalesce(
             sa.func.sum(
@@ -387,7 +440,7 @@ class SqlCollabStore:
                 api_cost_expr.label("api_cost_minor"),
                 tok_expr.label("total_tokens"),
             )
-            .where(u.c.shift_id.in_(list(shift_ids)))
+            .where(u.c.shift_id.in_(shift_subq))
             .group_by(u.c.currency, u.c.minor_exponent)
             .limit(MAX_STORAGE_ROWS)
         )
@@ -402,9 +455,10 @@ class SqlCollabStore:
                     int(row["minor_exponent"]) if row["minor_exponent"] is not None else None,
                 )
             tokens_used += int(row["total_tokens"] or 0)
+        matched_ids = self._match_subtree_shift_ids(clean_ids, candidate_shift_ids)
         return WorkSubtreeUsage(
-            shifts_used=len(shift_ids),
+            shifts_used=shifts_used,
             usd_used_minor=usd_used,
             tokens_used=tokens_used,
-            shift_ids=shift_ids,
+            shift_ids=matched_ids,
         )

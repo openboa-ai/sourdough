@@ -21,14 +21,21 @@ from sourdough.company.work.events import (
     resolve_escalation_target,
 )
 from sourdough.company.work.outcomes import cancel_outcome_review_timers
+from sourdough.company.work.validation_spec import (
+    assert_can_mutate_validation_spec,
+    canonical_validation_spec_json,
+    compute_validation_spec_sha256,
+)
 from sourdough.foundation.contracts.events import EventEnvelope
 from sourdough.foundation.contracts.state import UnitOfWork
 from sourdough.foundation.contracts.state_models import (
+    ValidationStatus,
     WorkEntryKind,
     WorkEntryRecord,
     WorkItemRecord,
 )
 from sourdough.foundation.contracts.types import IdGenerator, is_board_principal
+from sourdough.foundation.errors import PolicyDeniedError, ValidationFailedError
 from sourdough.foundation.scrubbing import scrub_text
 
 
@@ -493,3 +500,137 @@ def collect_work_transition_events(
         events.extend(_append_cancelled_events(uow, ctx, causal=causal, ids=ids))
 
     return unblocked_ids, events
+
+
+def validate_work_budget_fields(
+    budget_usd_minor: int | None,
+    budget_tokens: int | None,
+    budget_max_shifts: int | None,
+) -> None:
+    """Reject negative per-mission delivery budget caps."""
+    for name, val in (
+        ("budget_usd_minor", budget_usd_minor),
+        ("budget_tokens", budget_tokens),
+        ("budget_max_shifts", budget_max_shifts),
+    ):
+        if val is not None and val < 0:
+            raise ValidationFailedError(f"{name} must be >= 0 (got {val}).")
+
+
+def assert_assignee_not_raising_budget(
+    cur: WorkItemRecord,
+    *,
+    actor_id: str,
+    is_board: bool,
+    next_usd: int | None,
+    next_tokens: int | None,
+    next_shifts: int | None,
+) -> None:
+    """Prevent an assignee from raising or clearing their own per-mission budget caps."""
+    if is_board:
+        return
+    actor_clean = clean_agent_id(actor_id)
+    assignee_clean = clean_agent_id(cur.assignee_id)
+    if not (assignee_clean and actor_clean == assignee_clean):
+        return
+    checks = (
+        ("budget_usd_minor", cur.budget_usd_minor, next_usd),
+        ("budget_tokens", cur.budget_tokens, next_tokens),
+        ("budget_max_shifts", cur.budget_max_shifts, next_shifts),
+    )
+    for field_name, old_val, new_val in checks:
+        if old_val is not None and (new_val is None or new_val > old_val):
+            raise PolicyDeniedError(
+                f"Assignee '{cur.assignee_id}' cannot raise or clear '{field_name}' "
+                f"on work '{cur.work_id}'.",
+                hint="Only Board or a non-assignee manager/creator may raise mission budgets.",
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class WorkGovernancePatch:
+    """Validation spec and per-mission budget edits supplied to WorkBoardService.update_item."""
+
+    actor_id: str
+    is_board: bool
+    has_manage_permission: bool
+    validation_spec_set: bool = False
+    validation_spec_json: str | None = None
+    budget_usd_minor_set: bool = False
+    budget_usd_minor: int | None = None
+    budget_tokens_set: bool = False
+    budget_tokens: int | None = None
+    budget_max_shifts_set: bool = False
+    budget_max_shifts: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedWorkGovernance:
+    """Validated next governance fields for a WorkItemRecord."""
+
+    validation_spec_json: str | None
+    validation_status: ValidationStatus | None
+    budget_usd_minor: int | None
+    budget_tokens: int | None
+    budget_max_shifts: int | None
+
+
+def resolve_work_governance_update(
+    uow: UnitOfWork,
+    cur: WorkItemRecord,
+    patch: WorkGovernancePatch,
+    *,
+    audit: AuditService | None = None,
+    now_ns: int = 0,
+) -> ResolvedWorkGovernance:
+    """Validate & resolve validation_spec_json + mission budget caps with synchronous audit."""
+    next_spec = cur.validation_spec_json
+    next_val_status = cur.validation_status
+    if patch.validation_spec_set:
+        next_spec = (
+            canonical_validation_spec_json(patch.validation_spec_json)[0]
+            if patch.validation_spec_json is not None
+            else None
+        )
+        if next_spec != cur.validation_spec_json:
+            assert_can_mutate_validation_spec(
+                cur,
+                actor_id=patch.actor_id,
+                is_board=patch.is_board,
+                has_manage_permission=patch.has_manage_permission,
+            )
+            next_val_status = "pending" if next_spec is not None else None
+            if audit is not None:
+                meta = {
+                    "had_spec": cur.validation_spec_json is not None,
+                    "has_spec": next_spec is not None,
+                    "spec_sha256": compute_validation_spec_sha256(next_spec) if next_spec else None,
+                }
+                ev = AuditEventInput(
+                    actor_id=patch.actor_id,
+                    action="work.validation.manage",
+                    resource=f"work:{cur.work_id}",
+                    outcome="allowed",
+                    reason_code="validation_spec_updated",
+                    metadata=meta,
+                )
+                audit.record_in_uow(uow, ev, now_ns=now_ns)
+    next_usd = patch.budget_usd_minor if patch.budget_usd_minor_set else cur.budget_usd_minor
+    next_tok = patch.budget_tokens if patch.budget_tokens_set else cur.budget_tokens
+    next_sh = patch.budget_max_shifts if patch.budget_max_shifts_set else cur.budget_max_shifts
+    validate_work_budget_fields(next_usd, next_tok, next_sh)
+    assert_assignee_not_raising_budget(
+        cur,
+        actor_id=patch.actor_id,
+        is_board=patch.is_board,
+        next_usd=next_usd,
+        next_tokens=next_tok,
+        next_shifts=next_sh,
+    )
+    return ResolvedWorkGovernance(
+        validation_spec_json=next_spec,
+        validation_status=next_val_status,
+        budget_usd_minor=next_usd,
+        budget_tokens=next_tok,
+        budget_max_shifts=next_sh,
+    )

@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from sourdough.company.governance.audit import AuditService
 from sourdough.company.governance.policy_service import PolicyService
 from sourdough.foundation.config import RuntimeConfig
-from sourdough.foundation.contracts.repos import RepoStore
+from sourdough.foundation.contracts.repos import RepoBranch, RepoStore
 from sourdough.foundation.contracts.state_models import (
     WorkEntryRecord,
     WorkExecutionStats,
@@ -16,6 +16,14 @@ from sourdough.foundation.contracts.state_models import (
     WorkKind,
     WorkStatus,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class RepoValidationSnapshot:
+    """Immutable Git snapshot (all branch heads + default_branch checks.json) for receipt checks."""
+
+    branches: tuple[RepoBranch, ...]
+    checks_manifest_raw: bytes | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +86,7 @@ class UpdateWorkInput:
     budget_max_shifts_set: bool = False
     budget_max_shifts: int | None = None
     candidate_commit_sha: str | None = None
+    repo_validation_snapshot: RepoValidationSnapshot | None = None
     links: tuple[str, ...] | None = None
     add_blocked_by: tuple[str, ...] = ()
     remove_blocked_by: tuple[str, ...] = ()

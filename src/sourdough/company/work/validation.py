@@ -94,21 +94,41 @@ class RepoCheckVerifier:
                 f"Requested check(s) not declared in {CHECKS_MANIFEST_FILE}: {', '.join(missing)}.",
             )
         manifest_sha = hashlib.sha256(effective_raw).hexdigest()
-        preview = ctx.repo.publish_change(
-            PublishRequest(
-                mode="propose", branch=branch, actor_id="system", dry_run=True, is_board_actor=True
+        if branch.startswith("work/"):
+            preview = ctx.repo.publish_change(
+                PublishRequest(
+                    mode="propose",
+                    branch=branch,
+                    actor_id="system",
+                    dry_run=True,
+                    is_board_actor=True,
+                )
             )
-        )
-        commit_sha = (preview.commit_sha or "").strip()
-        if not commit_sha:
-            commits = ctx.repo.log(ref=branch, limit=1)
-            commit_sha = commits[0].sha if commits else ""
+            commit_sha = (preview.commit_sha or "").strip()
+            changed_files = tuple(preview.changed_files)
+            if not commit_sha:
+                commits = ctx.repo.log(ref=branch, limit=1)
+                commit_sha = commits[0].sha if commits else ""
+        else:
+            all_branches = {b.name: b.sha for b in ctx.repo.list_branches() if b.sha}
+            commit_sha = all_branches.get(branch, "")
+            if not commit_sha and branch == default_branch:
+                try:
+                    commits = ctx.repo.log(ref=branch, limit=1)
+                except NotFoundError, RuntimeError:
+                    commits = ()
+                commit_sha = commits[0].sha if commits else ""
+            if not commit_sha:
+                return AssertionCheckResult(
+                    "repo_check", False, f"Branch '{branch}' not found in repository."
+                )
+            changed_files = ()
         report = await asyncio.to_thread(
             ctx.branch_verifier.verify_branch,
             branch=branch,
             commit_sha=commit_sha,
             checks_manifest_raw=effective_raw,
-            changed_files=tuple(preview.changed_files),
+            changed_files=changed_files,
         )
         oracle_names = {c.name for c in manifest.checks if c.oracle}
         checks_out = [

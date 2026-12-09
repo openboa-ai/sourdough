@@ -148,7 +148,8 @@ def evaluate_work_budget_in_uow(
     if not _has_any_budget_cap(work):
         return None
     subtree_ids = collect_work_subtree_ids(uow, work.work_id)
-    usage = uow.collab.get_work_subtree_usage(subtree_ids)
+    inflight_ids = tuple(r.shift_id for r in inflight_usage if r.shift_id)
+    usage = uow.collab.get_work_subtree_usage(subtree_ids, candidate_shift_ids=inflight_ids)
     live_usd, live_tok = _inflight_subtree_delta(usage.shift_ids, inflight_usage, config)
     usd_used = usage.usd_used_minor + live_usd
     tokens_used = usage.tokens_used + live_tok

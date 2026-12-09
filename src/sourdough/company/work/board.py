@@ -29,6 +29,7 @@ from sourdough.company.work.events import (
 )
 from sourdough.company.work.models import (
     CreateWorkInput,
+    RepoValidationSnapshot,
     UpdateWorkInput,
     WorkBoardHooks,
     WorkItemDetails,
@@ -42,20 +43,19 @@ from sourdough.company.work.outcomes import (
 from sourdough.company.work.transitions import (
     FeedbackOutcome,
     FeedbackRecordInput,
+    ResolvedWorkGovernance,
     TransitionContext,
+    WorkGovernancePatch,
     collect_work_transition_events,
     record_review_feedback,
+    resolve_work_governance_update,
     unresolved_blockers,
+    validate_work_budget_fields,
 )
 from sourdough.company.work.validation_spec import (
-    ResolvedWorkGovernance,
-    WorkGovernancePatch,
     assert_work_validation_satisfied,
     canonical_validation_spec_json,
-    resolve_candidate_commit_sha,
-    resolve_candidate_commit_shas,
-    resolve_work_governance_update,
-    validate_work_budget_fields,
+    snapshot_repo_for_validation,
 )
 from sourdough.foundation.contracts.events import EventTransport
 from sourdough.foundation.contracts.repos import RepoBranch, RepoStore
@@ -417,6 +417,7 @@ class WorkBoardService:
         *,
         actor_id: str,
         branch_snapshot: Sequence[RepoBranch] | None = None,
+        repo_validation_snapshot: RepoValidationSnapshot | None = None,
     ) -> None:
         if (
             cur.status == "needs_input"
@@ -452,35 +453,37 @@ class WorkBoardService:
                 else cur.validation_spec_json
             )
             if eff_spec is not None:
-                cand_shas = resolve_candidate_commit_shas(
-                    resolved.links_json,
-                    resolved.assignee_id,
-                    branch_snapshot,
-                    validation_spec_json=eff_spec,
-                )
-                cand_sha = resolved.candidate_commit_sha or resolve_candidate_commit_sha(
-                    resolved.links_json,
-                    resolved.assignee_id,
-                    branch_snapshot,
-                    validation_spec_json=eff_spec,
-                )
                 assert_work_validation_satisfied(
                     uow,
-                    replace(cur, validation_spec_json=eff_spec),
-                    candidate_commit_sha=cand_sha,
-                    candidate_commit_shas=cand_shas or None,
+                    replace(
+                        cur,
+                        links_json=resolved.links_json,
+                        assignee_id=resolved.assignee_id,
+                        validation_spec_json=eff_spec,
+                    ),
+                    repo_snapshot=repo_validation_snapshot,
                 )
+
+    async def _prefetch_repo_snapshots(
+        self, req: UpdateWorkInput
+    ) -> tuple[list[RepoBranch] | None, RepoValidationSnapshot | None]:
+        repo_val = req.repo_validation_snapshot
+        if repo_val is None and req.status == "done" and self._repo is not None:
+            repo_val = await asyncio.to_thread(
+                snapshot_repo_for_validation, self._repo, default_branch=self._default_branch()
+            )
+        if req.repo_validation_snapshot is None and repo_val is not None:
+            return [b for b in repo_val.branches if b.name.startswith("work/")], repo_val
+        if self._repo is not None and req.status in {"in_review", "done"}:
+            return list(await asyncio.to_thread(self._repo.list_branches, prefix="work/")), repo_val
+        return None, repo_val
 
     async def update_item(self, req: UpdateWorkInput) -> tuple[WorkItemRecord, tuple[str, ...]]:
         """Apply CAS update, guards, review feedback, parent rollup & outcome timer scheduling."""
         now_ns = self._clock.now_ns()
         clean_fb = req.review_feedback.strip() if req.review_feedback else ""
         # Pre-fetch Git branch state & validation.manage grant strictly outside begin_write().
-        branch_snapshot: list[RepoBranch] | None = (
-            list(await asyncio.to_thread(self._repo.list_branches, prefix="work/"))
-            if self._repo is not None and req.status in {"in_review", "done"}
-            else None
-        )
+        branch_snapshot, repo_val_snapshot = await self._prefetch_repo_snapshots(req)
         is_board = self._is_board(req.actor_id)
         spec_mutated = req.validation_spec_set or req.validation_spec_json is not None
         has_manage = (
@@ -557,6 +560,7 @@ class WorkBoardService:
                 ),
                 actor_id=req.actor_id,
                 branch_snapshot=branch_snapshot,
+                repo_validation_snapshot=repo_val_snapshot,
             )
             fb: FeedbackOutcome | None = None
             if clean_fb:

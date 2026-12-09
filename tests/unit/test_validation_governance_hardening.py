@@ -32,7 +32,10 @@ from sourdough.company.governance import (
     ResolvedBinding,
     verify_non_escalating_delegation,
 )
-from sourdough.company.mission_budgets import build_shift_budget_notice
+from sourdough.company.mission_budgets import (
+    build_shift_budget_notice,
+    evaluate_work_budget_in_uow,
+)
 from sourdough.company.work import (
     CreateWorkInput,
     PublishCoordinator,
@@ -54,6 +57,7 @@ from sourdough.foundation.contracts.state_models import (
     PolicyBindingRecord,
     PolicyStatementRecord,
     ShiftRecord,
+    UsageRecord,
     WorkEntryRecord,
 )
 from sourdough.foundation.errors import PolicyDeniedError, PreconditionFailedError
@@ -1242,5 +1246,197 @@ def test_preupgrade_full_clone_migrates_to_partial_clone_under_oracle_wall(
         finally:
             srv.should_exit = True
             thread.join(timeout=3.0)
+    finally:
+        h.close()
+
+
+@pytest.mark.asyncio
+async def test_manifest_change_nonwork_branch_and_unlimited_sql_mission_budget(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify manifest digest, non-work/deleted branch fail-closed, and >5000 shift SQL rollup."""
+    h = _build_harness(tmp_path)
+    try:
+        h.agents.hire(HireAgentInput("w1", "Dev", "default", "board:owner", name="W1"))
+        rp = tmp_path / "data" / "repo.git"
+
+        # 1a. Unchanged feature branch receipt MUST fail closed when checks.json changes on main!
+        br_mf = "work/w1/manifest-bind"
+        assert _push_branch_commit(rp, br_mf, {"company/m.txt": "1\n"}, bypass_hook=True)[0] == 0
+        w_mf, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Manifest Digest Binding",
+                created_by="board:owner",
+                validation_spec_json=json.dumps(
+                    {
+                        "assertions": [
+                            {
+                                "kind": "repo_check",
+                                "branch": br_mf,
+                                "check_names": ["held_out_oracle"],
+                            }
+                        ]
+                    }
+                ),
+            )
+        )
+        assert (await h.validation.validate_work(w_mf.work_id, actor_id="board:owner")).passed
+        h.repo.write_file(
+            RepoWriteRequest(
+                path=".sourdough/checks.json",
+                content=json.dumps(
+                    {
+                        "schema_version": 1,
+                        "require_verification_for_merge": True,
+                        "checks": [
+                            {
+                                "name": "held_out_oracle",
+                                "argv": ["python3", ".sourdough/oracles/check.py", "--strict"],
+                                "paths_glob": ["**"],
+                                "oracle": True,
+                            }
+                        ],
+                    }
+                ).encode("utf-8"),
+                message="board tightens held_out_oracle",
+            )
+        )
+        cur_mf = h.work_board.get_details(w_mf.work_id).item
+        with pytest.raises(PreconditionFailedError, match="validation_spec_json"):
+            await h.work_board.update_item(
+                UpdateWorkInput(
+                    work_id=w_mf.work_id,
+                    expected_version=cur_mf.version,
+                    actor_id="board:owner",
+                    status="done",
+                )
+            )
+
+        # 1b. Explicit non-work branch ('main') passes validation, then FAILS CLOSED on new commit!
+        w_main, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Main Branch Repo Check",
+                created_by="board:owner",
+                validation_spec_json=json.dumps(
+                    {
+                        "assertions": [
+                            {
+                                "kind": "repo_check",
+                                "branch": "main",
+                                "check_names": ["held_out_oracle"],
+                            }
+                        ]
+                    }
+                ),
+            )
+        )
+        assert (await h.validation.validate_work(w_main.work_id, actor_id="board:owner")).passed
+        h.repo.write_file(
+            RepoWriteRequest(
+                path="company/extra.txt", content=b"next\n", message="advance main after validate"
+            )
+        )
+        cur_m2 = h.work_board.get_details(w_main.work_id).item
+        with pytest.raises(PreconditionFailedError, match="validation_spec_json"):
+            await h.work_board.update_item(
+                UpdateWorkInput(
+                    work_id=w_main.work_id,
+                    expected_version=cur_m2.version,
+                    actor_id="board:owner",
+                    status="done",
+                )
+            )
+        assert (await h.validation.validate_work(w_main.work_id, actor_id="board:owner")).passed
+        cur_m3 = h.work_board.get_details(w_main.work_id).item
+        done_m, _ = await h.work_board.update_item(
+            UpdateWorkInput(
+                work_id=w_main.work_id,
+                expected_version=cur_m3.version,
+                actor_id="board:owner",
+                status="done",
+            )
+        )
+        assert done_m.status == "done"
+
+        # 2. Deleted repo_check branch MUST fail closed instead of skipping freshness check!
+        br_del = "work/w1/temp-del"
+        assert _push_branch_commit(rp, br_del, {"company/d.txt": "1\n"}, bypass_hook=True)[0] == 0
+        w_del, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Deleted Branch Check",
+                created_by="board:owner",
+                validation_spec_json=json.dumps(
+                    {
+                        "assertions": [
+                            {
+                                "kind": "repo_check",
+                                "branch": br_del,
+                                "check_names": ["held_out_oracle"],
+                            }
+                        ]
+                    }
+                ),
+            )
+        )
+        assert (await h.validation.validate_work(w_del.work_id, actor_id="board:owner")).passed
+        assert _git(rp, "branch", "-D", br_del).returncode == 0
+        cur_d = h.work_board.get_details(w_del.work_id).item
+        with pytest.raises(PreconditionFailedError, match="validation_spec_json"):
+            await h.work_board.update_item(
+                UpdateWorkInput(
+                    work_id=w_del.work_id,
+                    expected_version=cur_d.version,
+                    actor_id="board:owner",
+                    status="done",
+                )
+            )
+
+        # 3. Mission budget SQL aggregation MUST NOT truncate at MAX_STORAGE_ROWS (5000)!
+        big_mission, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Long Running Initiative",
+                kind="initiative",
+                created_by="board:owner",
+                budget_max_shifts=5001,
+            )
+        )
+        with h.state.begin_write() as uow:
+            for i in range(5005):
+                uow.scheduler.insert_shift(
+                    ShiftRecord(
+                        f"sh-bulk-{i:05d}",
+                        "w1",
+                        1,
+                        "{}",
+                        "succeeded",
+                        i + 1,
+                        work_id=big_mission.work_id,
+                    )
+                )
+            uow.ledger.record_usage(
+                UsageRecord(
+                    usage_id="u-bulk-tail",
+                    agent_id="w1",
+                    shift_id="sh-bulk-05004",
+                    provider="openai_codex",
+                    model="gpt-test-mini",
+                    billing_mode="api_usage",
+                    request_count=1,
+                    input_tokens=300,
+                    output_tokens=200,
+                    cost_minor=1500,
+                    currency="USD",
+                    minor_exponent=6,
+                    recorded_at_ns=6000,
+                )
+            )
+            uow.commit()
+        with h.state.begin_read() as ro:
+            snap = evaluate_work_budget_in_uow(ro, big_mission)
+        assert snap is not None
+        assert snap.shifts_used == 5005
+        assert snap.tokens_used == 500
+        assert snap.usd_used_minor == 1500
+        assert snap.exhausted is True
     finally:
         h.close()

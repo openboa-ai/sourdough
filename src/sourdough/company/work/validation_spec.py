@@ -10,9 +10,9 @@ from typing import Annotated, Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, model_validator
 
-from sourdough.company.governance.audit import AuditEventInput, AuditService
 from sourdough.company.work.events import clean_agent_id
-from sourdough.foundation.checks_config import cluster_oracle_diagnostics
+from sourdough.company.work.models import RepoValidationSnapshot
+from sourdough.foundation.checks_config import CHECKS_MANIFEST_FILE, cluster_oracle_diagnostics
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.config_patch import canonical_json_bytes
 from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor
@@ -21,10 +21,10 @@ from sourdough.foundation.contracts.state import StateStore, UnitOfWork
 from sourdough.foundation.contracts.state_models import (
     ArtifactKind,
     ConnectorRecord,
-    ValidationStatus,
     WorkItemRecord,
 )
 from sourdough.foundation.errors import (
+    NotFoundError,
     PolicyDeniedError,
     PreconditionFailedError,
     ValidationFailedError,
@@ -279,29 +279,77 @@ def assert_can_mutate_validation_spec(
     )
 
 
-def _receipt_matches_commits(
+def snapshot_repo_for_validation(repo: RepoStore, *, default_branch: str) -> RepoValidationSnapshot:
+    """Snapshot all branch heads (including default_branch) and trusted checks.json."""
+    branches = list(repo.list_branches())
+    if not any(b.name == default_branch for b in branches):
+        try:
+            head_log = repo.log(ref=default_branch, limit=1)
+        except NotFoundError, RuntimeError:
+            head_log = ()
+        if head_log and head_log[0].sha:
+            branches.append(
+                RepoBranch(
+                    name=default_branch,
+                    sha=head_log[0].sha,
+                    timestamp_ns=head_log[0].timestamp_ns,
+                    subject=head_log[0].subject,
+                    merged=True,
+                )
+            )
+    try:
+        raw_checks: bytes | None = repo.read_file(CHECKS_MANIFEST_FILE, ref=default_branch)
+    except NotFoundError:
+        raw_checks = None
+    return RepoValidationSnapshot(branches=tuple(branches), checks_manifest_raw=raw_checks)
+
+
+def _receipt_matches_repo_assertions(
     meta: Mapping[str, Any],
     *,
-    needs_repo_sha: bool,
-    candidate_commit_sha: str | None,
-    candidate_commit_shas: Mapping[str, str] | None,
+    spec: ValidationSpec,
+    work: WorkItemRecord,
+    repo_snapshot: RepoValidationSnapshot | None,
 ) -> bool:
-    if not needs_repo_sha:
+    repo_assertions = [a for a in spec.assertions if isinstance(a, RepoCheckAssertion)]
+    if not repo_assertions:
         return True
-    raw_map = meta.get("commit_shas_by_branch")
-    by_br = raw_map if isinstance(raw_map, Mapping) else {}
-    if not meta.get("commit_sha") and not by_br:
+    if repo_snapshot is None or repo_snapshot.checks_manifest_raw is None:
         return False
-    if candidate_commit_shas:
-        if by_br:
-            return all(by_br.get(br) == sha for br, sha in candidate_commit_shas.items())
-        return len(candidate_commit_shas) == 1 and (
-            meta.get("commit_sha") == next(iter(candidate_commit_shas.values()))
-        )
-    if candidate_commit_sha:
-        return (
-            meta.get("commit_sha") == candidate_commit_sha or candidate_commit_sha in by_br.values()
-        )
+    by_name = {b.name: b.sha for b in repo_snapshot.branches if b.sha}
+    work_names = [b.name for b in repo_snapshot.branches if b.name.startswith("work/")]
+    fallback = resolve_work_branch(work.links_json, work.assignee_id, work_names)
+    raw_results = meta.get("results")
+    rec_results = [
+        r
+        for r in (raw_results if isinstance(raw_results, list) else [])
+        if isinstance(r, Mapping) and r.get("kind") == "repo_check"
+    ]
+    if len(rec_results) != len(repo_assertions):
+        return False
+    for assertion, rec in zip(repo_assertions, rec_results, strict=True):
+        target = (assertion.branch or "").strip() or fallback
+        if not target or target not in by_name:
+            return False
+        try:
+            eff_raw, missing = filter_checks_manifest(
+                repo_snapshot.checks_manifest_raw, assertion.check_names
+            )
+        except ValueError, UnicodeDecodeError:
+            return False
+        if missing:
+            return False
+        want_sha = by_name[target]
+        want_manifest = hashlib.sha256(eff_raw).hexdigest()
+        det = rec.get("details")
+        if (
+            rec.get("passed") is not True
+            or not isinstance(det, Mapping)
+            or det.get("branch") != target
+            or det.get("commit_sha") != want_sha
+            or det.get("checks_manifest_sha256") != want_manifest
+        ):
+            return False
     return True
 
 
@@ -325,15 +373,13 @@ def has_current_validation_receipt(
     uow: UnitOfWork,
     work: WorkItemRecord,
     *,
-    candidate_commit_sha: str | None = None,
-    candidate_commit_shas: Mapping[str, str] | None = None,
+    repo_snapshot: RepoValidationSnapshot | None = None,
 ) -> bool:
-    """Return True iff an unforgeable Plane 1 system verification receipt matches current spec."""
+    """Return True iff the newest Plane 1 receipt for current spec passed and matches repo state."""
     if work.validation_spec_json is None:
         return True
     spec = parse_validation_spec(work.validation_spec_json)
     spec_sha = compute_validation_spec_sha256(work.validation_spec_json)
-    needs_repo = any(a.kind == "repo_check" for a in spec.assertions)
     for entry in reversed(_iter_verification_entries(uow, work.work_id)):
         if entry.author_id != "system":
             continue
@@ -347,11 +393,8 @@ def has_current_validation_receipt(
             or meta.get("spec_sha256") != spec_sha
         ):
             continue
-        return meta.get("passed") is True and _receipt_matches_commits(
-            meta,
-            needs_repo_sha=needs_repo,
-            candidate_commit_sha=candidate_commit_sha,
-            candidate_commit_shas=candidate_commit_shas,
+        return meta.get("passed") is True and _receipt_matches_repo_assertions(
+            meta, spec=spec, work=work, repo_snapshot=repo_snapshot
         )
     return False
 
@@ -360,157 +403,17 @@ def assert_work_validation_satisfied(
     uow: UnitOfWork,
     work: WorkItemRecord,
     *,
-    candidate_commit_sha: str | None = None,
-    candidate_commit_shas: Mapping[str, str] | None = None,
+    repo_snapshot: RepoValidationSnapshot | None = None,
 ) -> None:
     """Fail closed (409) before ANY transition to done unless a current Plane 1 receipt exists."""
     if work.validation_spec_json is None:
         return
-    if not has_current_validation_receipt(
-        uow,
-        work,
-        candidate_commit_sha=candidate_commit_sha,
-        candidate_commit_shas=candidate_commit_shas,
-    ):
+    if not has_current_validation_receipt(uow, work, repo_snapshot=repo_snapshot):
         raise PreconditionFailedError(
             f"Work '{work.work_id}' cannot transition to 'done': missing current Plane 1 "
             "validation receipt matching validation_spec_json.",
             hint=f"Run work.validate for '{work.work_id}' and ensure all assertions pass.",
         )
-
-
-def validate_work_budget_fields(
-    budget_usd_minor: int | None,
-    budget_tokens: int | None,
-    budget_max_shifts: int | None,
-) -> None:
-    """Reject negative per-mission delivery budget caps."""
-    for name, val in (
-        ("budget_usd_minor", budget_usd_minor),
-        ("budget_tokens", budget_tokens),
-        ("budget_max_shifts", budget_max_shifts),
-    ):
-        if val is not None and val < 0:
-            raise ValidationFailedError(f"{name} must be >= 0 (got {val}).")
-
-
-def assert_assignee_not_raising_budget(
-    cur: WorkItemRecord,
-    *,
-    actor_id: str,
-    is_board: bool,
-    next_usd: int | None,
-    next_tokens: int | None,
-    next_shifts: int | None,
-) -> None:
-    """Prevent an assignee from raising or clearing their own per-mission budget caps."""
-    if is_board:
-        return
-    actor_clean = clean_agent_id(actor_id)
-    assignee_clean = clean_agent_id(cur.assignee_id)
-    if not (assignee_clean and actor_clean == assignee_clean):
-        return
-    checks = (
-        ("budget_usd_minor", cur.budget_usd_minor, next_usd),
-        ("budget_tokens", cur.budget_tokens, next_tokens),
-        ("budget_max_shifts", cur.budget_max_shifts, next_shifts),
-    )
-    for field_name, old_val, new_val in checks:
-        if old_val is not None and (new_val is None or new_val > old_val):
-            raise PolicyDeniedError(
-                f"Assignee '{cur.assignee_id}' cannot raise or clear '{field_name}' "
-                f"on work '{cur.work_id}'.",
-                hint="Only Board or a non-assignee manager/creator may raise mission budgets.",
-            )
-
-
-@dataclass(frozen=True, slots=True)
-class WorkGovernancePatch:
-    """Validation spec and per-mission budget edits supplied to WorkBoardService.update_item."""
-
-    actor_id: str
-    is_board: bool
-    has_manage_permission: bool
-    validation_spec_set: bool = False
-    validation_spec_json: str | None = None
-    budget_usd_minor_set: bool = False
-    budget_usd_minor: int | None = None
-    budget_tokens_set: bool = False
-    budget_tokens: int | None = None
-    budget_max_shifts_set: bool = False
-    budget_max_shifts: int | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class ResolvedWorkGovernance:
-    """Validated next governance fields for a WorkItemRecord."""
-
-    validation_spec_json: str | None
-    validation_status: ValidationStatus | None
-    budget_usd_minor: int | None
-    budget_tokens: int | None
-    budget_max_shifts: int | None
-
-
-def resolve_work_governance_update(
-    uow: UnitOfWork,
-    cur: WorkItemRecord,
-    patch: WorkGovernancePatch,
-    *,
-    audit: AuditService | None = None,
-    now_ns: int = 0,
-) -> ResolvedWorkGovernance:
-    """Validate & resolve validation_spec_json + mission budget caps with synchronous audit."""
-    next_spec = cur.validation_spec_json
-    next_val_status = cur.validation_status
-    if patch.validation_spec_set:
-        next_spec = (
-            canonical_validation_spec_json(patch.validation_spec_json)[0]
-            if patch.validation_spec_json is not None
-            else None
-        )
-        if next_spec != cur.validation_spec_json:
-            assert_can_mutate_validation_spec(
-                cur,
-                actor_id=patch.actor_id,
-                is_board=patch.is_board,
-                has_manage_permission=patch.has_manage_permission,
-            )
-            next_val_status = "pending" if next_spec is not None else None
-            if audit is not None:
-                meta = {
-                    "had_spec": cur.validation_spec_json is not None,
-                    "has_spec": next_spec is not None,
-                    "spec_sha256": compute_validation_spec_sha256(next_spec) if next_spec else None,
-                }
-                ev = AuditEventInput(
-                    actor_id=patch.actor_id,
-                    action="work.validation.manage",
-                    resource=f"work:{cur.work_id}",
-                    outcome="allowed",
-                    reason_code="validation_spec_updated",
-                    metadata=meta,
-                )
-                audit.record_in_uow(uow, ev, now_ns=now_ns)
-    next_usd = patch.budget_usd_minor if patch.budget_usd_minor_set else cur.budget_usd_minor
-    next_tok = patch.budget_tokens if patch.budget_tokens_set else cur.budget_tokens
-    next_sh = patch.budget_max_shifts if patch.budget_max_shifts_set else cur.budget_max_shifts
-    validate_work_budget_fields(next_usd, next_tok, next_sh)
-    assert_assignee_not_raising_budget(
-        cur,
-        actor_id=patch.actor_id,
-        is_board=patch.is_board,
-        next_usd=next_usd,
-        next_tokens=next_tok,
-        next_shifts=next_sh,
-    )
-    return ResolvedWorkGovernance(
-        validation_spec_json=next_spec,
-        validation_status=next_val_status,
-        budget_usd_minor=next_usd,
-        budget_tokens=next_tok,
-        budget_max_shifts=next_sh,
-    )
 
 
 def resolve_candidate_commit_shas(
@@ -666,13 +569,11 @@ __all__ = [
     "LedgerInvariantAssertion",
     "PredicateOp",
     "RepoCheckAssertion",
-    "ResolvedWorkGovernance",
+    "RepoValidationSnapshot",
     "StateQueryAssertion",
     "ValidationAssertion",
     "ValidationEvalContext",
     "ValidationSpec",
-    "WorkGovernancePatch",
-    "assert_assignee_not_raising_budget",
     "assert_can_mutate_validation_spec",
     "assert_work_validation_satisfied",
     "canonical_validation_spec_json",
@@ -686,6 +587,5 @@ __all__ = [
     "resolve_candidate_commit_shas",
     "resolve_dot_path",
     "resolve_outbox_query_target",
-    "resolve_work_governance_update",
-    "validate_work_budget_fields",
+    "snapshot_repo_for_validation",
 ]

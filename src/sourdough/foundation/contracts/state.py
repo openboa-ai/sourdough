@@ -281,7 +281,12 @@ class CollabStore(Protocol):
         self, agent_id: str, *, after_entry_id: int = 0, limit: int = 50
     ) -> Sequence[tuple[WorkEntryRecord, WorkItemRecord]]: ...
     def get_work_execution_stats(self, work_id: str) -> WorkExecutionStats: ...
-    def get_work_subtree_usage(self, work_ids: Sequence[str]) -> WorkSubtreeUsage: ...
+    def get_work_subtree_usage(
+        self,
+        work_ids: Sequence[str],
+        *,
+        candidate_shift_ids: Sequence[str] | None = None,
+    ) -> WorkSubtreeUsage: ...
 
 
 class OutboxStateOptions(TypedDict, total=False):

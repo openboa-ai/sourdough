@@ -14,7 +14,11 @@ from sourdough.company.governance.agents import resolve_active_executive_targets
 from sourdough.company.governance.policy_service import is_board_actor
 from sourdough.company.work.board import UpdateWorkInput, WorkBoardService
 from sourdough.company.work.events import clean_agent_id
-from sourdough.company.work.validation_spec import assert_work_validation_satisfied
+from sourdough.company.work.validation_spec import (
+    RepoValidationSnapshot,
+    assert_work_validation_satisfied,
+    snapshot_repo_for_validation,
+)
 from sourdough.foundation.checks_config import CHECKS_MANIFEST_FILE, parse_checks_manifest
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
@@ -410,6 +414,7 @@ class PublishCoordinator:
         is_board = is_board_actor(req.actor_id, cfg)
         verified_head_sha: str | None = None
         candidate_head_sha: str | None = None
+        pre_merge_snapshot: RepoValidationSnapshot | None = None
         if req.mode == "merge":
             target_work, _ = self._validate_merge_preconditions(req)
             if not req.dry_run:
@@ -428,9 +433,14 @@ class PublishCoordinator:
                     and target_work is not None
                     and target_work.validation_spec_json is not None
                 ):
+                    pre_merge_snapshot = await asyncio.to_thread(
+                        snapshot_repo_for_validation,
+                        self._repo,
+                        default_branch=cfg.repo.default_branch,
+                    )
                     with self._state.begin_read() as ro:
                         assert_work_validation_satisfied(
-                            ro, target_work, candidate_commit_sha=candidate_head_sha
+                            ro, target_work, repo_snapshot=pre_merge_snapshot
                         )
                 verified_head_sha = await enforce_plane1_verification_gate(
                     VerificationGateContext(
@@ -481,6 +491,7 @@ class PublishCoordinator:
                     target_work,
                     commit_sha=res.commit_sha,
                     candidate_commit_sha=candidate_head_sha,
+                    repo_validation_snapshot=pre_merge_snapshot,
                 )
                 work_id = saved.work_id
                 work_status = saved.status
@@ -505,6 +516,7 @@ class PublishCoordinator:
         *,
         commit_sha: str | None,
         candidate_commit_sha: str | None = None,
+        repo_validation_snapshot: RepoValidationSnapshot | None = None,
     ) -> tuple[WorkItemRecord, tuple[str, ...]]:
         """Transition already-merged work to done with bounded CAS retries on version drift."""
         current = target_work
@@ -522,6 +534,7 @@ class PublishCoordinator:
                         status="done",
                         links=tuple(links),
                         candidate_commit_sha=candidate_commit_sha,
+                        repo_validation_snapshot=repo_validation_snapshot,
                         trigger_loop_depth=req.trigger_loop_depth,
                         correlation_id=req.correlation_id,
                         causation_id=req.causation_id,
