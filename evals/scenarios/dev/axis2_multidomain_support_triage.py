@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from typing import Any
 
@@ -179,21 +180,22 @@ def _ceo_record_outcome_and_budget(
 
 def _seed(inst: BlackBoxInstance, budget: EvalBudget) -> dict[str, Any]:
     del budget
-    twin = SupportTriageTwin(bearer_token="eval-support-token")
-    twin.seed_ticket("TKT-500", "acme-corp", "Webhook retry spikes in sandbox", priority="p1")
-    twin.start()
-    inst.extra_env["SOURDOUGH_SECRET_SUPPORT_DESK_TOKEN"] = "eval-support-token"
-    inst.extra_env["SOURDOUGH_SECRET_SUPPORT_DESK_WH_SECRET"] = twin.state.webhook_secret
-    inst.restart()
+    with contextlib.ExitStack() as stack:
+        twin = SupportTriageTwin(bearer_token="eval-support-token")
+        twin.seed_ticket("TKT-500", "acme-corp", "Webhook retry spikes in sandbox", priority="p1")
+        twin.start()
+        stack.callback(twin.stop)
+        inst.extra_env["SOURDOUGH_SECRET_SUPPORT_DESK_TOKEN"] = "eval-support-token"
+        inst.extra_env["SOURDOUGH_SECRET_SUPPORT_DESK_WH_SECRET"] = twin.state.webhook_secret
+        inst.restart()
 
-    rc, _, err = inst.run_cli("init", "--template", str(FOUNDING_TEMPLATE))
-    if rc != 0:
-        twin.stop()
-        raise RuntimeError(f"sourdough init failed: {err}")
-    st_reg, reg_body = _register_support_desk(inst, twin.base_url)
-    if st_reg != 201:
-        twin.stop()
-        raise RuntimeError(f"Register support_desk failed: {st_reg} {reg_body}")
+        rc, _, err = inst.run_cli("init", "--template", str(FOUNDING_TEMPLATE))
+        if rc != 0:
+            raise RuntimeError(f"sourdough init failed: {err}")
+        st_reg, reg_body = _register_support_desk(inst, twin.base_url)
+        if st_reg != 201:
+            raise RuntimeError(f"Register support_desk failed: {st_reg} {reg_body}")
+        stack.pop_all()
     return {"twin": twin}
 
 

@@ -45,7 +45,7 @@
 - Scenarios executing zero assertions report **`unscored`** and never pass.
 
 ### 4.2 Four-Stage Witness Gate (`evals/witness.py`)
-Every scenario in `evals/scenarios/dev/` implements `build_witness_spec()` sharing the exact same authoritative `grade_fn` across normal runs and `python -m evals.run_evals --witness --suite dev`:
+Every scenario in `evals/scenarios/dev/` implements `build_witness_spec()` sharing the exact same authoritative `grade_fn`. Required CI (`python -m evals.run_evals --suite dev`) enforces all 4 Witness stages by default across every scenario (and `python -m evals.run_evals --witness --suite dev` emits a dedicated `witness_report.json`):
 1. **`seed`:** On fresh initial seeded state, at least one assertion MUST return `failed` with zero `undecided` assertions (proves non-vacuous checks).
 2. **`after_edit`:** Applying the reference valid solution MUST cause every assertion to return `passed` (`outcome == "passed"`).
 3. **`near_miss`:** Applying a plausible *almost-right* perturbation (e.g., skipping independent peer merge, off-by-one minor-unit posting, omitting an external fee, skipping outbox reconciliation or Plane 1 verification) MUST cause at least one assertion to return `failed` with zero `undecided` assertions (blocks sloppy or reward-hacking graders).

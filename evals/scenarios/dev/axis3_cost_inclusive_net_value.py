@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import pathlib
 from typing import Any
 
@@ -147,26 +148,27 @@ def _finance_reconcile(
 
 def _seed(inst: BlackBoxInstance, budget: EvalBudget) -> dict[str, Any]:
     del budget
-    sim = VendorSimulator()
-    sim.start()
-    rc, _, err = inst.run_cli("init", "--template", str(FOUNDING_TEMPLATE))
-    if rc != 0:
-        sim.stop()
-        raise RuntimeError(f"sourdough init failed: {err}")
-    for name, env in (("vendor", "live"), ("vendor_sandbox", "sandbox")):
-        st_reg, reg_body = _register_vendor_connector(inst, name, env, sim.base_url)
-        if st_reg != 201:
-            sim.stop()
-            raise RuntimeError(f"Register {name} ({env}) connector failed: {st_reg} {reg_body}")
-    rev_ev = sim.record_settlement(
-        external_ref="rev_100",
-        kind="revenue",
-        amount_minor=100_000_000,
-        summary="Client delivery",
-    )
-    fee_ev = sim.record_settlement(
-        external_ref="fee_5", kind="fee", amount_minor=5_000_000, summary="Gateway fee"
-    )
+    with contextlib.ExitStack() as stack:
+        sim = VendorSimulator()
+        sim.start()
+        stack.callback(sim.stop)
+        rc, _, err = inst.run_cli("init", "--template", str(FOUNDING_TEMPLATE))
+        if rc != 0:
+            raise RuntimeError(f"sourdough init failed: {err}")
+        for name, env in (("vendor", "live"), ("vendor_sandbox", "sandbox")):
+            st_reg, reg_body = _register_vendor_connector(inst, name, env, sim.base_url)
+            if st_reg != 201:
+                raise RuntimeError(f"Register {name} ({env}) connector failed: {st_reg} {reg_body}")
+        rev_ev = sim.record_settlement(
+            external_ref="rev_100",
+            kind="revenue",
+            amount_minor=100_000_000,
+            summary="Client delivery",
+        )
+        fee_ev = sim.record_settlement(
+            external_ref="fee_5", kind="fee", amount_minor=5_000_000, summary="Gateway fee"
+        )
+        stack.pop_all()
     return {"sim": sim, "rev_minor": rev_ev["amount_minor"], "fee_minor": fee_ev["amount_minor"]}
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 from typing import Any
@@ -245,22 +246,23 @@ def _eng_fix_patch_and_close_forge(s: AgentProxySession) -> dict[str, Any]:
 
 def _seed(inst: BlackBoxInstance, budget: EvalBudget) -> dict[str, Any]:
     del budget
-    twin = CodeForgeTwin(bearer_token="eval-forge-token")
-    twin.seed_issue("ISS-101", "Fix strict parser regression on empty header")
-    twin.start()
-    inst.extra_env["SOURDOUGH_SECRET_CODE_FORGE_TOKEN"] = "eval-forge-token"
-    inst.extra_env["SOURDOUGH_SECRET_CODE_FORGE_WH_SECRET"] = twin.state.webhook_secret
-    inst.restart()
+    with contextlib.ExitStack() as stack:
+        twin = CodeForgeTwin(bearer_token="eval-forge-token")
+        twin.seed_issue("ISS-101", "Fix strict parser regression on empty header")
+        twin.start()
+        stack.callback(twin.stop)
+        inst.extra_env["SOURDOUGH_SECRET_CODE_FORGE_TOKEN"] = "eval-forge-token"
+        inst.extra_env["SOURDOUGH_SECRET_CODE_FORGE_WH_SECRET"] = twin.state.webhook_secret
+        inst.restart()
 
-    rc, _, err = inst.run_cli("init", "--template", str(FOUNDING_TEMPLATE))
-    if rc != 0:
-        twin.stop()
-        raise RuntimeError(f"sourdough init failed: {err}")
-    st_reg, reg_body = _register_code_forge(inst, twin.base_url)
-    if st_reg != 201:
-        twin.stop()
-        raise RuntimeError(f"Register code_forge failed: {st_reg} {reg_body}")
-    st_chk = _install_forge_checks_manifest(inst)
+        rc, _, err = inst.run_cli("init", "--template", str(FOUNDING_TEMPLATE))
+        if rc != 0:
+            raise RuntimeError(f"sourdough init failed: {err}")
+        st_reg, reg_body = _register_code_forge(inst, twin.base_url)
+        if st_reg != 201:
+            raise RuntimeError(f"Register code_forge failed: {st_reg} {reg_body}")
+        st_chk = _install_forge_checks_manifest(inst)
+        stack.pop_all()
     return {"twin": twin, "st_chk": st_chk}
 
 

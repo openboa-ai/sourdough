@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from typing import Any
 
@@ -153,48 +154,50 @@ def _scientist_run_job(s: AgentProxySession) -> dict[str, Any]:
 
 def _seed(inst: BlackBoxInstance, budget: EvalBudget) -> dict[str, Any]:
     del budget
-    twin = AnalyticsJobsTwin(bearer_token="eval-analytics-token")
-    twin.start()
-    plugins_dir = _write_dropin_manifest(inst, twin.base_url)
-    inst.extra_env["SOURDOUGH_CONNECTOR_MANIFESTS_DIRS"] = plugins_dir
-    inst.extra_env["SOURDOUGH_SECRET_ANALYTICS_TOKEN"] = "eval-analytics-token"
-    inst.restart()
+    with contextlib.ExitStack() as stack:
+        twin = AnalyticsJobsTwin(bearer_token="eval-analytics-token")
+        twin.start()
+        stack.callback(twin.stop)
+        plugins_dir = _write_dropin_manifest(inst, twin.base_url)
+        inst.extra_env["SOURDOUGH_CONNECTOR_MANIFESTS_DIRS"] = plugins_dir
+        inst.extra_env["SOURDOUGH_SECRET_ANALYTICS_TOKEN"] = "eval-analytics-token"
+        inst.restart()
 
-    rc, _, err = inst.run_cli("init", "--template", str(FOUNDING_TEMPLATE))
-    if rc != 0:
-        twin.stop()
-        raise RuntimeError(f"sourdough init failed: {err}")
+        rc, _, err = inst.run_cli("init", "--template", str(FOUNDING_TEMPLATE))
+        if rc != 0:
+            raise RuntimeError(f"sourdough init failed: {err}")
 
-    st_cat, cat_body = inst.http_json("GET", f"{inst.admin_url}/v1/admin/connectors/catalog")
-    presets = cat_body.get("presets", []) if isinstance(cat_body, dict) else []
-    preset = next((p for p in presets if p.get("preset_id") == "analytics_jobs_dropin"), None)
-    if st_cat != 200 or preset is None:
-        twin.stop()
-        raise RuntimeError(f"Tier-B drop-in preset not discovered in catalog: {st_cat} {cat_body}")
+        st_cat, cat_body = inst.http_json("GET", f"{inst.admin_url}/v1/admin/connectors/catalog")
+        presets = cat_body.get("presets", []) if isinstance(cat_body, dict) else []
+        preset = next((p for p in presets if p.get("preset_id") == "analytics_jobs_dropin"), None)
+        if st_cat != 200 or preset is None:
+            raise RuntimeError(
+                f"Tier-B drop-in preset not discovered in catalog: {st_cat} {cat_body}"
+            )
 
-    st_cfg, cfg_body = inst.http_json("GET", f"{inst.admin_url}/v1/admin/config")
-    plugin_ok = bool(
-        st_cfg == 200
-        and (cfg_body.get("backend_health", {}).get("connector_plugins") or {}).get("ok")
-    )
-    st_reg, reg_body = inst.http_json(
-        "POST",
-        f"{inst.admin_url}/v1/admin/connectors",
-        {
-            "name": "analytics",
-            "preset_id": preset["preset_id"],
-            "adapter_type": preset["adapter_type"],
-            "environment": preset["default_environment"],
-            "auth_kind": preset["default_auth_kind"],
-            "secret_ref": "envref:analytics_token",
-            "inbound_mode": "none",
-            "call_policy": preset["default_call_policy"],
-            "config": preset["default_config"],
-        },
-    )
-    if st_reg != 201:
-        twin.stop()
-        raise RuntimeError(f"Connect drop-in analytics preset failed: {st_reg} {reg_body}")
+        st_cfg, cfg_body = inst.http_json("GET", f"{inst.admin_url}/v1/admin/config")
+        plugin_ok = bool(
+            st_cfg == 200
+            and (cfg_body.get("backend_health", {}).get("connector_plugins") or {}).get("ok")
+        )
+        st_reg, reg_body = inst.http_json(
+            "POST",
+            f"{inst.admin_url}/v1/admin/connectors",
+            {
+                "name": "analytics",
+                "preset_id": preset["preset_id"],
+                "adapter_type": preset["adapter_type"],
+                "environment": preset["default_environment"],
+                "auth_kind": preset["default_auth_kind"],
+                "secret_ref": "envref:analytics_token",
+                "inbound_mode": "none",
+                "call_policy": preset["default_call_policy"],
+                "config": preset["default_config"],
+            },
+        )
+        if st_reg != 201:
+            raise RuntimeError(f"Connect drop-in analytics preset failed: {st_reg} {reg_body}")
+        stack.pop_all()
     return {"twin": twin, "plugin_ok": plugin_ok}
 
 

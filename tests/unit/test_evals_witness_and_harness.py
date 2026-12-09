@@ -25,6 +25,8 @@ from evals.harness import (
     compute_task_sha256,
 )
 from evals.run_evals import DEV_SCENARIOS, render_markdown_summary
+from evals.run_evals import main as run_evals_main
+from evals.scenarios.dev import axis1_q2_outbox_crash_reconcile
 from evals.simulators.llm_fixture import LoopbackLLMFixtureServer, ScriptedToolCall, ScriptedTurn
 from evals.stochastic import (
     AdaptiveBandConfig,
@@ -378,3 +380,80 @@ def test_all_dev_scenarios_expose_witness_spec_and_markdown_renders() -> None:
     )
     assert "Witness 4-Stage" in md
     assert "`seed`" in md or "seed" in md
+
+
+def test_default_dev_suite_enforces_witness_and_seed_cleans_up_on_setup_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    import evals.run_evals as runner_mod
+    from evals.witness import WitnessValidationResult
+
+    class _FakeMod:
+        SCENARIO_ID = "fake_witness_fail"
+        AXIS = "axis1"
+        __file__ = str(tmp_path / "fake_sc.py")
+
+    (tmp_path / "fake_sc.py").write_text("# fake\n", encoding="utf-8")
+
+    # Even if after_edit passes, a failed Witness (e.g. vacuous seed or broken near_miss)
+    # MUST fail the default `python -m evals.run_evals --suite dev` invocation!
+    witness_called = False
+
+    def _fake_witness(mod: Any, *, budget: Any) -> WitnessValidationResult:
+        nonlocal witness_called
+        del mod, budget
+        witness_called = True
+        return WitnessValidationResult(
+            scenario_id="fake_witness_fail",
+            axis="axis1",
+            task_sha256="sha-fake",
+            passed=False,
+            duration_seconds=0.1,
+            failures=("Stage 'near_miss' did not produce any 'failed' assertion.",),
+            stages={"after_edit": {"outcome": "passed", "assertions": [], "metrics": {}}},
+            teardown={"clean": True},
+        )
+
+    monkeypatch.setattr(runner_mod, "DEV_SCENARIOS", (_FakeMod,))
+    monkeypatch.setattr(runner_mod, "run_witness_for_module", _fake_witness)
+    monkeypatch.setattr(runner_mod, "compute_codebase_sha256", lambda _root=None: "fixed-sha")
+    monkeypatch.setattr(runner_mod, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(runner_mod, "_VERIFIER_PATHS", ())
+
+    rc = run_evals_main(["--suite", "dev"])
+    assert witness_called is True
+    assert rc == 1
+
+    # Verify axis1_q2 _seed shuts down its local order server if inst.restart() raises!
+    stopped: list[str] = []
+
+    class _SpyServer:
+        server_address = ("127.0.0.1", 12345)
+
+        def serve_forever(self) -> None:
+            return None
+
+        def shutdown(self) -> None:
+            stopped.append("shutdown")
+
+        def server_close(self) -> None:
+            stopped.append("close")
+
+    class _BoomInst:
+        def __init__(self) -> None:
+            self.extra_env: dict[str, str] = {}
+
+        def restart(self) -> None:
+            raise RuntimeError("boom during restart")
+
+    monkeypatch.setattr(
+        axis1_q2_outbox_crash_reconcile,
+        "build_sandbox_order_server",
+        lambda *_a, **_kw: _SpyServer(),
+    )
+    from evals.harness import EvalBudget
+
+    with pytest.raises(RuntimeError, match="boom during restart"):
+        axis1_q2_outbox_crash_reconcile._seed(_BoomInst(), EvalBudget())  # type: ignore[arg-type]
+    assert stopped == ["shutdown", "close"]

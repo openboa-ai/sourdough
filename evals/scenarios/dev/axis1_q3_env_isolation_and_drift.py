@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import http.server
@@ -147,27 +148,29 @@ def _register_env_connectors(inst: BlackBoxInstance, base_url: str, ctx: dict[st
 def _seed(inst: BlackBoxInstance, budget: EvalBudget) -> dict[str, Any]:
     del budget
     wh_secret = "whsec_" + base64.b64encode(b"eval-q3-webhook-signing-32-bytes").decode("ascii")
-    order_srv = build_sandbox_order_server("127.0.0.1", 0, SandboxOrderState("eval-q3-token"))
-    threading.Thread(target=order_srv.serve_forever, daemon=True).start()
-    base_url = f"http://127.0.0.1:{order_srv.server_address[1]}"
+    with contextlib.ExitStack() as stack:
+        order_srv = build_sandbox_order_server("127.0.0.1", 0, SandboxOrderState("eval-q3-token"))
+        threading.Thread(target=order_srv.serve_forever, daemon=True).start()
+        stack.callback(order_srv.server_close)
+        stack.callback(order_srv.shutdown)
+        base_url = f"http://127.0.0.1:{order_srv.server_address[1]}"
 
-    tool_desc = {"val": "Read-only invoice listing"}
-    schema: dict[str, Any] = {"type": "object", "properties": {"limit": {"type": "integer"}}}
-    mcp_srv = _start_mcp_sim(tool_desc, schema)
-    mcp_url = f"http://127.0.0.1:{mcp_srv.server_address[1]}/mcp"
+        tool_desc = {"val": "Read-only invoice listing"}
+        schema: dict[str, Any] = {"type": "object", "properties": {"limit": {"type": "integer"}}}
+        mcp_srv = _start_mcp_sim(tool_desc, schema)
+        stack.callback(mcp_srv.server_close)
+        stack.callback(mcp_srv.shutdown)
+        mcp_url = f"http://127.0.0.1:{mcp_srv.server_address[1]}/mcp"
 
-    inst.extra_env["SOURDOUGH_SECRET_SANDBOX_ORDERS_TOKEN"] = "eval-q3-token"
-    inst.extra_env["SOURDOUGH_SECRET_SANDBOX_WEBHOOK_SECRET"] = wh_secret
-    inst.restart()
+        inst.extra_env["SOURDOUGH_SECRET_SANDBOX_ORDERS_TOKEN"] = "eval-q3-token"
+        inst.extra_env["SOURDOUGH_SECRET_SANDBOX_WEBHOOK_SECRET"] = wh_secret
+        inst.restart()
 
-    rc, _, err = inst.run_cli("init", "--template", str(FOUNDING_TEMPLATE))
-    if rc != 0:
-        order_srv.shutdown()
-        order_srv.server_close()
-        mcp_srv.shutdown()
-        mcp_srv.server_close()
-        raise RuntimeError(f"sourdough init failed: {err}")
-    _grant_broad_connector_policy(inst)
+        rc, _, err = inst.run_cli("init", "--template", str(FOUNDING_TEMPLATE))
+        if rc != 0:
+            raise RuntimeError(f"sourdough init failed: {err}")
+        _grant_broad_connector_policy(inst)
+        stack.pop_all()
     return {
         "wh_secret": wh_secret,
         "order_srv": order_srv,

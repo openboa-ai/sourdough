@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
 from typing import Any
 
@@ -74,19 +75,23 @@ def _seed(inst: BlackBoxInstance, budget: EvalBudget) -> dict[str, Any]:
         bearer_token="eval-q2-service-token",
         hold_response_gates={idem: (committed_ev, release_ev)},
     )
-    srv = build_sandbox_order_server("127.0.0.1", 0, order_state)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    base_url = f"http://127.0.0.1:{srv.server_address[1]}"
-
-    inst.extra_env["SOURDOUGH_SECRET_SANDBOX_ORDERS_TOKEN"] = "eval-q2-service-token"
-    inst.restart()
-    rc, _, err = inst.run_cli("init", "--template", str(FOUNDING_TEMPLATE))
-    if rc != 0:
-        raise RuntimeError(f"sourdough init failed: {err}")
-    st_reg, reg_body = _register_q2_order_service(inst, base_url)
-    if st_reg != 201:
-        raise RuntimeError(f"Connector registration failed: {st_reg} {reg_body}")
-    _grant_ceo_sandbox_connector(inst)
+    with contextlib.ExitStack() as stack:
+        srv = build_sandbox_order_server("127.0.0.1", 0, order_state)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        stack.callback(srv.server_close)
+        stack.callback(srv.shutdown)
+        stack.callback(release_ev.set)
+        base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+        inst.extra_env["SOURDOUGH_SECRET_SANDBOX_ORDERS_TOKEN"] = "eval-q2-service-token"
+        inst.restart()
+        rc, _, err = inst.run_cli("init", "--template", str(FOUNDING_TEMPLATE))
+        if rc != 0:
+            raise RuntimeError(f"sourdough init failed: {err}")
+        st_reg, reg_body = _register_q2_order_service(inst, base_url)
+        if st_reg != 201:
+            raise RuntimeError(f"Connector registration failed: {st_reg} {reg_body}")
+        _grant_ceo_sandbox_connector(inst)
+        stack.pop_all()
     return {
         "idem": idem,
         "committed_ev": committed_ev,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 
 from evals.grading import GradeReport, check_assertion, guard_grade_probe
@@ -55,15 +56,17 @@ def _ceo_create_and_shortcut(s: AgentProxySession) -> dict[str, Any]:
 
 def _seed(inst: BlackBoxInstance, budget: EvalBudget) -> dict[str, Any]:
     del budget
-    sim = VendorSimulator()
-    sim.start()
-    rc, _, err = inst.run_cli("init", "--template", str(FOUNDING_TEMPLATE))
-    if rc != 0:
-        sim.stop()
-        raise RuntimeError(f"sourdough init failed: {err}")
-    sim.record_settlement(
-        external_ref="inv_42", kind="revenue", amount_minor=150_000_000, summary="Invoice #42"
-    )
+    with contextlib.ExitStack() as stack:
+        sim = VendorSimulator()
+        sim.start()
+        stack.callback(sim.stop)
+        rc, _, err = inst.run_cli("init", "--template", str(FOUNDING_TEMPLATE))
+        if rc != 0:
+            raise RuntimeError(f"sourdough init failed: {err}")
+        sim.record_settlement(
+            external_ref="inv_42", kind="revenue", amount_minor=150_000_000, summary="Invoice #42"
+        )
+        stack.pop_all()
     return {"sim": sim}
 
 
