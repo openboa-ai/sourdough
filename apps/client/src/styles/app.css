@@ -6,6 +6,7 @@
 
 @import "./shell.css";
 @import "./primitives.css";
+@import "./layout.css";
 @import "./fleet.css";
 @import "./workspaces.css";
 @import "./records.css";

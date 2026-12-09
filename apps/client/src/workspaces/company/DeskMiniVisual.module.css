@@ -1,0 +1,27 @@
+@layer components.yg-patterns {
+  .grooveSvg {
+    display: block;
+    inline-size: 100%;
+    block-size: 100%;
+  }
+
+  .grooveFill {
+    fill: var(--yg-text);
+  }
+
+  .gaugeSvg {
+    display: block;
+    inline-size: 100%;
+    block-size: 24px;
+  }
+
+  .gaugeTick {
+    fill: var(--yg-text-subtle);
+    opacity: 0.45;
+  }
+
+  .gaugeTick[data-high="true"] {
+    fill: var(--yg-text);
+    opacity: 0.88;
+  }
+}

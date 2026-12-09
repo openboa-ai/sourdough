@@ -1,10 +1,25 @@
-import { useEffect, useMemo, useState } from "react";
-import type { RepoBranchItem, RepoCommitItem, RepoFileContent, RepoTabMode } from "../../api/types";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMemo, useState } from "react";
+import type { SourdoughAdminClient } from "../../api/client";
+import type {
+  AgentItem,
+  RepoBranchItem,
+  RepoCommitItem,
+  RepoFileContent,
+  RepoFileEntry,
+  RepoTabMode,
+  Route,
+} from "../../api/types";
 import { ConsequenceConfirmDialog } from "../../components/ConsequenceConfirmDialog";
 import { useCompany } from "../../state/companyStore";
 import { agentDisplayName } from "../../state/format";
 import { RepoReaderPane } from "./RepoReaderPane";
-import { type ContractQuickFilter, RepoSidebarRail, type TreeNode } from "./RepoSidebarRail";
+import {
+  type ContractQuickFilter,
+  type EmployeeTreeGroup,
+  RepoSidebarRail,
+  type TreeNode,
+} from "./RepoSidebarRail";
 
 const COMPANY_CONTRACT_FILTERS: readonly ContractQuickFilter[] = [
   { id: "all", label: "All", query: "" },
@@ -29,33 +44,287 @@ function isCompanyContractPath(path: string): boolean {
   );
 }
 
+function isHiddenKeepFile(path: string): boolean {
+  return path.endsWith("/.gitkeep") || path === ".gitkeep";
+}
+
+function insertTreePath(root: TreeNode[], fullPath: string, stripPrefix: string): void {
+  const rel = stripPrefix ? fullPath.slice(stripPrefix.length) : fullPath;
+  const parts = rel.split("/").filter(Boolean);
+  let level = root;
+  let running = stripPrefix;
+
+  for (let idx = 0; idx < parts.length; idx += 1) {
+    const part = parts[idx];
+    if (!part) continue;
+    const isLast = idx === parts.length - 1;
+    const segment = `${part}${isLast ? "" : "/"}`;
+    running = running ? `${running}${segment}` : segment;
+    let existing = level.find((n) => n.name === part && n.isDir === !isLast);
+    if (!existing) {
+      existing = { name: part, path: isLast ? fullPath : running, isDir: !isLast, children: [] };
+      level.push(existing);
+    }
+    level = existing.children;
+  }
+}
+
+function sortTreeNodes(nodes: TreeNode[]): TreeNode[] {
+  return nodes
+    .sort((a, b) => (a.isDir !== b.isDir ? (a.isDir ? -1 : 1) : a.name.localeCompare(b.name)))
+    .map((n) => ({ ...n, children: sortTreeNodes(n.children) }));
+}
+
 function buildTree(paths: string[], stripPrefix = ""): TreeNode[] {
   const root: TreeNode[] = [];
   for (const fullPath of paths) {
-    const rel = stripPrefix ? fullPath.slice(stripPrefix.length) : fullPath;
-    const parts = rel.split("/").filter(Boolean);
-    let level = root;
-    let running = stripPrefix;
-    parts.forEach((part, idx) => {
-      const isLast = idx === parts.length - 1;
-      running = running ? `${running}${part}${isLast ? "" : "/"}` : `${part}${isLast ? "" : "/"}`;
-      let existing = level.find((n) => n.name === part && n.isDir === !isLast);
-      if (!existing) {
-        existing = { name: part, path: isLast ? fullPath : running, isDir: !isLast, children: [] };
-        level.push(existing);
-      }
-      level = existing.children;
-    });
+    insertTreePath(root, fullPath, stripPrefix);
   }
-  const sortNodes = (nodes: TreeNode[]): TreeNode[] =>
-    nodes
-      .sort((a, b) => (a.isDir !== b.isDir ? (a.isDir ? -1 : 1) : a.name.localeCompare(b.name)))
-      .map((n) => ({ ...n, children: sortNodes(n.children) }));
-  return sortNodes(root);
+  return sortTreeNodes(root);
+}
+
+function filterVisibleFiles(
+  allFiles: RepoFileEntry[],
+  showHidden: boolean,
+  contractsOnly: boolean,
+  filterQuery: string,
+): RepoFileEntry[] {
+  const q = filterQuery.trim().toLowerCase();
+  return allFiles.filter((f) => {
+    if (!showHidden && isHiddenKeepFile(f.path)) return false;
+    if (contractsOnly && !isCompanyContractPath(f.path)) return false;
+    return !q || f.path.toLowerCase().includes(q);
+  });
+}
+
+function buildEmployeeTrees(
+  visibleFiles: RepoFileEntry[],
+  agents: AgentItem[],
+): EmployeeTreeGroup[] {
+  const groups = new Map<string, string[]>();
+  for (const f of visibleFiles) {
+    if (!f.path.startsWith("agents/")) continue;
+    const aid = f.path.split("/")[1];
+    if (!aid) continue;
+    const list = groups.get(aid) ?? [];
+    list.push(f.path);
+    groups.set(aid, list);
+  }
+  return Array.from(groups.entries()).map(([agentId, paths]) => {
+    const ag = agents.find((a) => a.agent_id === agentId);
+    return {
+      agentId,
+      label: ag ? agentDisplayName(ag) : agentId,
+      count: paths.length,
+      tree: buildTree(paths, `agents/${agentId}/`),
+    };
+  });
+}
+
+function resolveInitialRepoState(route: Route, inspectedRepoPath: string | null) {
+  const isRepo = route.kind === "repo";
+  const tab: RepoTabMode = isRepo && route.mode ? route.mode : "files";
+  const rawFilter = isRepo ? (route.filter ?? "") : "";
+  const contractsOnly = rawFilter === "__contracts__";
+  const filterQuery = contractsOnly ? "" : rawFilter;
+  const selectedPath = (isRepo ? route.path : undefined) ?? inspectedRepoPath ?? null;
+  return { tab, contractsOnly, filterQuery, selectedPath };
+}
+
+interface RepoRouteUpdate {
+  tab?: RepoTabMode;
+  contractsOnly?: boolean;
+  filterQuery?: string;
+  path?: string;
+}
+
+function deriveRepoRouteUpdate(route: Route): RepoRouteUpdate | null {
+  if (route.kind !== "repo") return null;
+  if (route.filter !== undefined) {
+    const isContracts = route.filter === "__contracts__";
+    return {
+      contractsOnly: isContracts,
+      filterQuery: isContracts ? "" : route.filter,
+      tab: "files",
+    };
+  }
+  if (route.path) {
+    return { path: route.path, tab: route.mode ?? "files" };
+  }
+  return route.mode ? { tab: route.mode } : null;
+}
+
+function findMatchingContractPath(
+  filter: ContractQuickFilter,
+  allFiles: RepoFileEntry[],
+): string | null {
+  if (filter.id === "all") return null;
+  if (filter.id === "contracts") {
+    return allFiles.find((f) => isCompanyContractPath(f.path))?.path ?? null;
+  }
+  const needle = filter.query.toLowerCase();
+  return (
+    allFiles.find((f) => f.path === filter.query)?.path ??
+    allFiles.find((f) => f.path.toLowerCase().includes(needle))?.path ??
+    null
+  );
+}
+
+function useRepositorySelection(
+  activeRoute: Route,
+  inspectedRepoPath: string | null,
+  clearInspectedRepoPath: () => void,
+  allFiles: RepoFileEntry[],
+) {
+  const initial = resolveInitialRepoState(activeRoute, inspectedRepoPath);
+  const [tab, setTab] = useState<RepoTabMode>(initial.tab);
+  const [filterQuery, setFilterQuery] = useState(initial.filterQuery);
+  const [contractsOnly, setContractsOnly] = useState(initial.contractsOnly);
+  const [showHidden, setShowHidden] = useState(false);
+  const [selectedPath, setSelectedPath] = useState<string | null>(initial.selectedPath);
+  const [selectedBranch, setSelectedBranch] = useState<RepoBranchItem | null>(null);
+  const [selectedCommit, setSelectedCommit] = useState<RepoCommitItem | null>(null);
+
+  const [prevRoute, setPrevRoute] = useState<Route>(activeRoute);
+  const [prevInspectedPath, setPrevInspectedPath] = useState<string | null>(inspectedRepoPath);
+
+  if (inspectedRepoPath !== prevInspectedPath) {
+    setPrevInspectedPath(inspectedRepoPath);
+    if (inspectedRepoPath) {
+      setSelectedPath(inspectedRepoPath);
+      setTab(initial.tab);
+    }
+  }
+
+  if (activeRoute !== prevRoute) {
+    setPrevRoute(activeRoute);
+    const update = deriveRepoRouteUpdate(activeRoute);
+    if (update?.contractsOnly !== undefined) setContractsOnly(update.contractsOnly);
+    if (update?.filterQuery !== undefined) setFilterQuery(update.filterQuery);
+    if (update?.path !== undefined) setSelectedPath(update.path);
+    if (update?.tab !== undefined) setTab(update.tab);
+  }
+
+  const handleSelectPath = (path: string) => {
+    setSelectedPath(path);
+    if (inspectedRepoPath) clearInspectedRepoPath();
+  };
+
+  const handleSelectContractFilter = (filter: ContractQuickFilter) => {
+    if (inspectedRepoPath) clearInspectedRepoPath();
+    const isContracts = filter.id === "contracts";
+    setContractsOnly(isContracts);
+    setFilterQuery(filter.id === "all" || isContracts ? "" : filter.query);
+    const matchPath = findMatchingContractPath(filter, allFiles);
+    if (matchPath) setSelectedPath(matchPath);
+  };
+
+  const handleFilterQueryChange = (q: string) => {
+    setContractsOnly(false);
+    setFilterQuery(q);
+  };
+
+  return {
+    tab,
+    setTab,
+    filterQuery,
+    contractsOnly,
+    showHidden,
+    toggleHidden: () => setShowHidden((v) => !v),
+    selectedPath,
+    selectedBranch,
+    setSelectedBranch,
+    selectedCommit,
+    setSelectedCommit,
+    handleSelectPath,
+    handleSelectContractFilter,
+    handleFilterQueryChange,
+  };
+}
+
+interface RepoFileQueryResult {
+  content: RepoFileContent | null;
+  latestCommit: RepoCommitItem | null;
+}
+
+function useRepositoryQueries({
+  client,
+  baseUrl,
+  tab,
+  selectedPath,
+  selectedBranch,
+  selectedCommit,
+  repoCommits,
+}: {
+  client: SourdoughAdminClient | null;
+  baseUrl: string;
+  tab: RepoTabMode;
+  selectedPath: string | null;
+  selectedBranch: RepoBranchItem | null;
+  selectedCommit: RepoCommitItem | null;
+  repoCommits: RepoCommitItem[];
+}) {
+  const repoFileQuery = useQuery<RepoFileQueryResult>({
+    queryKey: ["sourdough", "repo", "file", baseUrl, selectedPath],
+    enabled: Boolean(client && selectedPath && tab === "files"),
+    queryFn: async () => {
+      if (!client || !selectedPath) {
+        return { content: null, latestCommit: null };
+      }
+      const [content, latestCommit] = await Promise.all([
+        client.readRepoFile(selectedPath, "main").catch(() => null),
+        client
+          .listRepoLog(1, selectedPath, "main")
+          .then((res) => res.commits?.[0] ?? null)
+          .catch(() => null),
+      ]);
+      return { content, latestCommit };
+    },
+  });
+
+  const branchDiffQuery = useQuery<string>({
+    queryKey: [
+      "sourdough",
+      "repo",
+      "branchDiff",
+      baseUrl,
+      selectedBranch?.name,
+      selectedBranch?.sha,
+    ],
+    enabled: Boolean(client && tab === "branches" && selectedBranch),
+    queryFn: async () => {
+      if (!client || !selectedBranch) return "";
+      return client
+        .diffRepo("main", selectedBranch.name)
+        .then((res) => res.diff)
+        .catch(() => "");
+    },
+  });
+
+  const commitParentSha = useMemo(() => {
+    if (!selectedCommit) return null;
+    const idx = repoCommits.findIndex((c) => c.sha === selectedCommit.sha);
+    return (idx >= 0 ? repoCommits[idx + 1]?.sha : undefined) ?? `${selectedCommit.sha}~1`;
+  }, [repoCommits, selectedCommit]);
+
+  const commitDiffQuery = useQuery<string>({
+    queryKey: ["sourdough", "repo", "commitDiff", baseUrl, selectedCommit?.sha, commitParentSha],
+    enabled: Boolean(client && tab === "history" && selectedCommit && commitParentSha),
+    queryFn: async () => {
+      if (!client || !selectedCommit || !commitParentSha) return "";
+      return client
+        .diffRepo(commitParentSha, selectedCommit.sha)
+        .then((res) => res.diff)
+        .catch(() => "");
+    },
+  });
+
+  return { repoFileQuery, branchDiffQuery, commitDiffQuery };
 }
 
 export function RepositoryWorkspace() {
   const {
+    baseUrl,
     client,
     data,
     activeRoute,
@@ -65,207 +334,71 @@ export function RepositoryWorkspace() {
     refreshAll,
     pushToast,
   } = useCompany();
+  const queryClient = useQueryClient();
 
-  const initialMode: RepoTabMode =
-    activeRoute.kind === "repo" && activeRoute.mode ? activeRoute.mode : "files";
-  const initialFilterRaw = activeRoute.kind === "repo" ? (activeRoute.filter ?? "") : "";
-  const initialContractsOnly = initialFilterRaw === "__contracts__";
-  const initialFilter = initialContractsOnly ? "" : initialFilterRaw;
-
-  const [tab, setTab] = useState<RepoTabMode>(initialMode);
-  const [filterQuery, setFilterQuery] = useState(initialFilter);
-  const [contractsOnly, setContractsOnly] = useState(initialContractsOnly);
-  const [showHidden, setShowHidden] = useState(false);
-  const [selectedPath, setSelectedPath] = useState<string | null>(
-    inspectedRepoPath ?? (activeRoute.kind === "repo" ? (activeRoute.path ?? null) : null),
+  const allFiles = useMemo(() => data.repoFiles.filter((f) => f.kind === "file"), [data.repoFiles]);
+  const selection = useRepositorySelection(
+    activeRoute,
+    inspectedRepoPath,
+    clearInspectedRepoPath,
+    allFiles,
   );
-  const [fileContent, setFileContent] = useState<RepoFileContent | null>(null);
-  const [fileLatestCommit, setFileLatestCommit] = useState<RepoCommitItem | null>(null);
-  const [loadingFile, setLoadingFile] = useState(false);
-
-  const [selectedBranch, setSelectedBranch] = useState<RepoBranchItem | null>(null);
-  const [branchDiff, setBranchDiff] = useState<string | null>(null);
-  const [selectedCommit, setSelectedCommit] = useState<RepoCommitItem | null>(null);
-  const [commitDiff, setCommitDiff] = useState<string | null>(null);
   const [rollbackTarget, setRollbackTarget] = useState<{ agentId: string; sha: string } | null>(
     null,
   );
 
-  useEffect(() => {
-    if (activeRoute.kind === "repo" && activeRoute.filter !== undefined) {
-      if (activeRoute.filter === "__contracts__") {
-        setContractsOnly(true);
-        setFilterQuery("");
-      } else {
-        setContractsOnly(false);
-        setFilterQuery(activeRoute.filter);
-      }
-      setTab("files");
-    }
-  }, [activeRoute]);
-
-  const allFiles = useMemo(() => data.repoFiles.filter((f) => f.kind === "file"), [data.repoFiles]);
   const hiddenCount = useMemo(
-    () => allFiles.filter((f) => f.path.endsWith("/.gitkeep") || f.path === ".gitkeep").length,
+    () => allFiles.filter((f) => isHiddenKeepFile(f.path)).length,
     [allFiles],
   );
+  const visibleFiles = useMemo(
+    () =>
+      filterVisibleFiles(
+        allFiles,
+        selection.showHidden,
+        selection.contractsOnly,
+        selection.filterQuery,
+      ),
+    [allFiles, selection.contractsOnly, selection.filterQuery, selection.showHidden],
+  );
 
-  const visibleFiles = useMemo(() => {
-    const q = filterQuery.trim().toLowerCase();
-    return allFiles.filter((f) => {
-      if (!showHidden && (f.path.endsWith("/.gitkeep") || f.path === ".gitkeep")) return false;
-      if (contractsOnly && !isCompanyContractPath(f.path)) return false;
-      if (q && !f.path.toLowerCase().includes(q)) return false;
-      return true;
-    });
-  }, [allFiles, contractsOnly, filterQuery, showHidden]);
+  const defaultFilePath = useMemo(() => {
+    const preferred = visibleFiles.find((f) => f.path === "CHARTER.md") ?? visibleFiles[0];
+    return preferred?.path ?? null;
+  }, [visibleFiles]);
+
+  const effectiveSelectedPath = selection.selectedPath ?? defaultFilePath;
+  const effectiveBranch = selection.selectedBranch ?? data.repoBranches[0] ?? null;
+  const effectiveCommit = selection.selectedCommit ?? data.repoCommits[0] ?? null;
 
   const activeContractFilterId = useMemo(() => {
-    if (contractsOnly) return "contracts";
-    const matched = COMPANY_CONTRACT_FILTERS.find(
-      (f) => f.id !== "contracts" && f.query.toLowerCase() === filterQuery.trim().toLowerCase(),
+    if (selection.contractsOnly) return "contracts";
+    const normalized = selection.filterQuery.trim().toLowerCase();
+    return (
+      COMPANY_CONTRACT_FILTERS.find(
+        (f) => f.id !== "contracts" && f.query.toLowerCase() === normalized,
+      )?.id ?? null
     );
-    return matched?.id ?? null;
-  }, [contractsOnly, filterQuery]);
-
-  const handleSelectContractFilter = (filter: ContractQuickFilter) => {
-    if (filter.id === "all") {
-      setContractsOnly(false);
-      setFilterQuery("");
-      return;
-    }
-    if (filter.id === "contracts") {
-      setContractsOnly(true);
-      setFilterQuery("");
-      const firstContract = allFiles.find((f) => isCompanyContractPath(f.path));
-      if (firstContract) setSelectedPath(firstContract.path);
-      return;
-    }
-    setContractsOnly(false);
-    setFilterQuery(filter.query);
-    const exactMatch =
-      allFiles.find((f) => f.path === filter.query) ??
-      allFiles.find((f) => f.path.toLowerCase().includes(filter.query.toLowerCase()));
-    if (exactMatch) {
-      setSelectedPath(exactMatch.path);
-    }
-  };
+  }, [selection.contractsOnly, selection.filterQuery]);
 
   const companyTree = useMemo(
     () => buildTree(visibleFiles.filter((f) => !f.path.startsWith("agents/")).map((f) => f.path)),
     [visibleFiles],
   );
+  const employeeTrees = useMemo(
+    () => buildEmployeeTrees(visibleFiles, data.agents),
+    [data.agents, visibleFiles],
+  );
 
-  const employeeTrees = useMemo(() => {
-    const groups = new Map<string, string[]>();
-    for (const f of visibleFiles) {
-      if (!f.path.startsWith("agents/")) continue;
-      const parts = f.path.split("/");
-      const aid = parts[1];
-      if (!aid) continue;
-      const list = groups.get(aid) ?? [];
-      list.push(f.path);
-      groups.set(aid, list);
-    }
-    return Array.from(groups.entries()).map(([agentId, paths]) => {
-      const ag = data.agents.find((a) => a.agent_id === agentId);
-      return {
-        agentId,
-        label: ag ? agentDisplayName(ag) : agentId,
-        count: paths.length,
-        tree: buildTree(paths, `agents/${agentId}/`),
-      };
-    });
-  }, [data.agents, visibleFiles]);
-
-  useEffect(() => {
-    if (inspectedRepoPath) {
-      setSelectedPath(inspectedRepoPath);
-      const requestedMode =
-        activeRoute.kind === "repo" && activeRoute.mode ? activeRoute.mode : "files";
-      setTab(requestedMode);
-      clearInspectedRepoPath();
-      return;
-    }
-    if (!selectedPath && visibleFiles.length > 0) {
-      const preferred = visibleFiles.find((f) => f.path === "CHARTER.md") ?? visibleFiles[0];
-      if (preferred) setSelectedPath(preferred.path);
-    }
-  }, [activeRoute, clearInspectedRepoPath, inspectedRepoPath, selectedPath, visibleFiles]);
-
-  useEffect(() => {
-    if (!client || !selectedPath || tab !== "files") return;
-    let cancelled = false;
-    setLoadingFile(true);
-    setFileLatestCommit(null);
-    void Promise.all([
-      client.readRepoFile(selectedPath, "main").catch(() => null),
-      client
-        .listRepoLog(1, selectedPath, "main")
-        .then((res) => res.commits?.[0] ?? null)
-        .catch(() => null),
-    ])
-      .then(([content, latest]) => {
-        if (!cancelled) {
-          setFileContent(content);
-          setFileLatestCommit(latest);
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingFile(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [client, selectedPath, tab]);
-
-  useEffect(() => {
-    if (tab === "branches" && !selectedBranch && data.repoBranches.length > 0) {
-      setSelectedBranch(data.repoBranches[0]);
-    }
-  }, [data.repoBranches, selectedBranch, tab]);
-
-  useEffect(() => {
-    if (!client || tab !== "branches" || !selectedBranch) return;
-    let cancelled = false;
-    setBranchDiff(null);
-    void client
-      .diffRepo("main", selectedBranch.name)
-      .then((res) => {
-        if (!cancelled) setBranchDiff(res.diff);
-      })
-      .catch(() => {
-        if (!cancelled) setBranchDiff("");
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [client, selectedBranch, tab]);
-
-  useEffect(() => {
-    if (tab === "history" && !selectedCommit && data.repoCommits.length > 0) {
-      setSelectedCommit(data.repoCommits[0]);
-    }
-  }, [data.repoCommits, selectedCommit, tab]);
-
-  useEffect(() => {
-    if (!client || tab !== "history" || !selectedCommit) return;
-    let cancelled = false;
-    setCommitDiff(null);
-    const idx = data.repoCommits.findIndex((c) => c.sha === selectedCommit.sha);
-    const parentSha = data.repoCommits[idx + 1]?.sha ?? `${selectedCommit.sha}~1`;
-    void client
-      .diffRepo(parentSha, selectedCommit.sha)
-      .then((res) => {
-        if (!cancelled) setCommitDiff(res.diff);
-      })
-      .catch(() => {
-        if (!cancelled) setCommitDiff("");
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [client, data.repoCommits, selectedCommit, tab]);
+  const { repoFileQuery, branchDiffQuery, commitDiffQuery } = useRepositoryQueries({
+    client,
+    baseUrl,
+    tab: selection.tab,
+    selectedPath: effectiveSelectedPath,
+    selectedBranch: effectiveBranch,
+    selectedCommit: effectiveCommit,
+    repoCommits: data.repoCommits,
+  });
 
   const handleConfirmRollback = async () => {
     if (!client || !rollbackTarget) return;
@@ -277,49 +410,47 @@ export function RepositoryWorkspace() {
     pushToast(
       `Restored /repo/agents/${rollbackTarget.agentId}/ to ${rollbackTarget.sha.slice(0, 8)}.`,
     );
+    await queryClient.invalidateQueries({ queryKey: ["sourdough", "repo"] });
     await refreshAll();
   };
 
   return (
     <div className="sd-repo-layout">
       <RepoSidebarRail
-        tab={tab}
-        onTabChange={setTab}
+        tab={selection.tab}
+        onTabChange={selection.setTab}
         visibleFileCount={visibleFiles.length}
         hiddenCount={hiddenCount}
-        showHidden={showHidden}
-        onToggleHidden={() => setShowHidden((v) => !v)}
-        filterQuery={filterQuery}
-        onFilterQueryChange={(q) => {
-          setContractsOnly(false);
-          setFilterQuery(q);
-        }}
+        showHidden={selection.showHidden}
+        onToggleHidden={selection.toggleHidden}
+        filterQuery={selection.filterQuery}
+        onFilterQueryChange={selection.handleFilterQueryChange}
         contractFilters={COMPANY_CONTRACT_FILTERS}
         activeContractFilterId={activeContractFilterId}
-        onSelectContractFilter={handleSelectContractFilter}
+        onSelectContractFilter={selection.handleSelectContractFilter}
         companyTree={companyTree}
         employeeTrees={employeeTrees}
-        selectedPath={selectedPath}
-        onSelectPath={setSelectedPath}
+        selectedPath={effectiveSelectedPath}
+        onSelectPath={selection.handleSelectPath}
         branches={data.repoBranches}
-        selectedBranch={selectedBranch}
-        onSelectBranch={setSelectedBranch}
+        selectedBranch={effectiveBranch}
+        onSelectBranch={selection.setSelectedBranch}
         commits={data.repoCommits}
-        selectedCommit={selectedCommit}
-        onSelectCommit={setSelectedCommit}
+        selectedCommit={effectiveCommit}
+        onSelectCommit={selection.setSelectedCommit}
       />
 
       <RepoReaderPane
-        tab={tab}
-        selectedPath={selectedPath}
-        loadingFile={loadingFile}
-        fileContent={fileContent}
-        fileLatestCommit={fileLatestCommit}
+        tab={selection.tab}
+        selectedPath={effectiveSelectedPath}
+        loadingFile={repoFileQuery.isLoading}
+        fileContent={repoFileQuery.data?.content ?? null}
+        fileLatestCommit={repoFileQuery.data?.latestCommit ?? null}
         latestRepoCommitSha={data.repoCommits[0]?.sha ?? null}
-        selectedBranch={selectedBranch}
-        branchDiff={branchDiff}
-        selectedCommit={selectedCommit}
-        commitDiff={commitDiff}
+        selectedBranch={effectiveBranch}
+        branchDiff={branchDiffQuery.data ?? null}
+        selectedCommit={effectiveCommit}
+        commitDiff={commitDiffQuery.data ?? null}
         onOpenShiftTrace={openShiftTrace}
         onRequestRollback={setRollbackTarget}
       />

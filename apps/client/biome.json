@@ -23,12 +23,17 @@
       "preset": "recommended",
       "a11y": {
         "noStaticElementInteractions": "error",
-        "useAriaPropsSupportedByRole": "off",
-        "useKeyWithClickEvents": "off",
-        "useSemanticElements": "off"
+        "useAriaPropsSupportedByRole": "error",
+        "useKeyWithClickEvents": "error",
+        "useSemanticElements": "error"
       },
       "complexity": {
-        "noExcessiveCognitiveComplexity": "off",
+        "noExcessiveCognitiveComplexity": {
+          "level": "error",
+          "options": {
+            "maxAllowedComplexity": 15
+          }
+        },
         "noUselessSwitchCase": "error",
         "useOptionalChain": "error"
       },
@@ -36,7 +41,7 @@
         "noComponentHookFactories": "error",
         "noUnusedImports": "error",
         "noUnusedVariables": "error",
-        "useExhaustiveDependencies": "off",
+        "useExhaustiveDependencies": "error",
         "useHookAtTopLevel": "error",
         "useJsxKeyInIterable": "error"
       },
@@ -46,15 +51,30 @@
       "style": {
         "noDefaultExport": "error",
         "noEnum": "error",
-        "noNonNullAssertion": "off",
+        "noNonNullAssertion": "error",
         "useImportType": "error",
         "useTemplate": "error"
       },
       "suspicious": {
-        "noArrayIndexKey": "off",
+        "noArrayIndexKey": "error",
         "noControlCharactersInRegex": "error",
         "noExplicitAny": "error"
       }
     }
-  }
+  },
+  "overrides": [
+    {
+      "includes": ["src/__tests__/**", "**/*.test.ts", "**/*.test.tsx", "**/*.spec.ts", "**/*.spec.tsx"],
+      "linter": {
+        "rules": {
+          "complexity": {
+            "noExcessiveCognitiveComplexity": "off"
+          },
+          "style": {
+            "noNonNullAssertion": "off"
+          }
+        }
+      }
+    }
+  ]
 }

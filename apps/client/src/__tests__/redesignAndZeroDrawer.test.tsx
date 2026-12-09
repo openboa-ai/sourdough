@@ -123,7 +123,7 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
     ];
 
     const nilo = deriveEmployeeSummary({
-      agent: SAMPLE_AGENTS[0],
+      agent: SAMPLE_AGENTS[0]!,
       allAgents: SAMPLE_AGENTS,
       workItems,
       shifts: [],
@@ -135,7 +135,7 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
     expect(nilo.artifactSummary).toBe("CHARTER.md, +1");
 
     const elin = deriveEmployeeSummary({
-      agent: SAMPLE_AGENTS[1],
+      agent: SAMPLE_AGENTS[1]!,
       allAgents: SAMPLE_AGENTS,
       workItems,
       shifts: [],
@@ -146,7 +146,7 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
     expect(elin.counterpartId).toBe("ceo");
 
     const gari = deriveEmployeeSummary({
-      agent: SAMPLE_AGENTS[2],
+      agent: SAMPLE_AGENTS[2]!,
       allAgents: SAMPLE_AGENTS,
       workItems,
       shifts: [],
@@ -190,12 +190,12 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
 
     const files = parseUnifiedDiff(raw);
     expect(files).toHaveLength(2);
-    expect(files[0].displayPath).toBe("CHARTER.md");
-    expect(files[0].status).toBe("modified");
-    expect(files[0].lines[1]).toMatchObject({ kind: "ctx", oldNum: 3, newNum: 3 });
-    expect(files[0].lines[2]).toMatchObject({ kind: "add", oldNum: null, newNum: 4 });
-    expect(files[1].displayPath).toBe("docs/plan.md");
-    expect(files[1].status).toBe("added");
+    expect(files[0]?.displayPath).toBe("CHARTER.md");
+    expect(files[0]?.status).toBe("modified");
+    expect(files[0]?.lines[1]).toMatchObject({ kind: "ctx", oldNum: 3, newNum: 3 });
+    expect(files[0]?.lines[2]).toMatchObject({ kind: "add", oldNum: null, newNum: 4 });
+    expect(files[1]?.displayPath).toBe("docs/plan.md");
+    expect(files[1]?.status).toBe("added");
     expect(summarizeDiff(files)).toEqual({ fileCount: 2, added: 4, removed: 0 });
   });
 
@@ -379,7 +379,7 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
     expect(childNode).toHaveAttribute("data-selected", "true");
     expect(unlinkedNode).toHaveAttribute("data-dimmed", "true");
 
-    fireEvent.click(screen.getAllByRole("button", { name: "Open →" })[0]);
+    fireEvent.click(screen.getAllByRole("button", { name: "Open →" })[0]!);
     expect(onOpenWork).toHaveBeenCalled();
   });
 
@@ -455,7 +455,7 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
       status: idx === 5 ? "in_progress" : "done",
       priority: 2,
       parent_id: idx > 0 ? `w-${idx - 1}` : null,
-      assignee_id: SAMPLE_AGENTS[idx % SAMPLE_AGENTS.length].agent_id,
+      assignee_id: SAMPLE_AGENTS[idx % SAMPLE_AGENTS.length]!.agent_id,
       reviewer_id: null,
       version: 1,
     }));
@@ -545,7 +545,7 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
       default: { provider: "openai_codex", model: "gpt-6.1-terra", billing_mode: "subscription" },
     };
     const ceoPreShift = resolveAgentModelProfile(
-      { ...SAMPLE_AGENTS[0], execution_profile_ref: "ceo" },
+      { ...SAMPLE_AGENTS[0]!, execution_profile_ref: "ceo" },
       [],
       configuredProfiles,
     );
@@ -553,7 +553,7 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
     expect(ceoPreShift.billingMode).toBe("subscription");
 
     const workerPreShift = resolveAgentModelProfile(
-      { ...SAMPLE_AGENTS[1], execution_profile_ref: "default" },
+      { ...SAMPLE_AGENTS[1]!, execution_profile_ref: "default" },
       [],
       configuredProfiles,
     );
@@ -670,7 +670,7 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
     const graph = deriveAgentConnections(data.agents, data.workItems, data.shifts);
 
     const ceoVp = buildAgentDeskViewport({
-      agent: SAMPLE_AGENTS[0],
+      agent: SAMPLE_AGENTS[0]!,
       data,
       connectionGraph: graph,
       nowMs,
@@ -678,18 +678,18 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
     expect(ceoVp.escalatedToBoard).toBe(true);
     expect(ceoVp.shiftRhythm).toHaveLength(20);
     expect(ceoVp.shiftRhythm[19]).toBe(2); // running shift lights up most recent bucket
-    expect(ceoVp.checklistItems[0].title).toBe("Ledger close");
+    expect(ceoVp.checklistItems[0]?.title).toBe("Ledger close");
     expect(ceoVp.peerIds).not.toContain("board");
     expect(ceoVp.relayPeers.some((p) => p.id === "finance")).toBe(true);
 
     const finVp = buildAgentDeskViewport({
-      agent: SAMPLE_AGENTS[1],
+      agent: SAMPLE_AGENTS[1]!,
       data,
       connectionGraph: graph,
       nowMs,
     });
     expect(finVp.mode).toBe("ledger");
-    expect(finVp.financeKpis[0].label).toBe("Operating cash");
+    expect(finVp.financeKpis[0]?.label).toBe("Operating cash");
     expect(finVp.ledgerRows.length).toBeGreaterThan(0);
   });
 

@@ -158,10 +158,12 @@ export function upsertSavedCompany(
   if (!checked.ok) return loadSavedCompanies();
   const normalized = checked.normalizedUrl;
   const existing = loadSavedCompanies().filter((c) => c.baseUrl !== normalized);
-  const next: SavedCompanyEntry[] = [
-    { baseUrl: normalized, label: label.trim() || normalized, instanceId },
-    ...existing,
-  ].slice(0, 12);
+  const entry: SavedCompanyEntry = {
+    baseUrl: normalized,
+    label: label.trim() || normalized,
+    ...(instanceId !== undefined ? { instanceId } : {}),
+  };
+  const next: SavedCompanyEntry[] = [entry, ...existing].slice(0, 12);
   if (typeof window !== "undefined") {
     window.localStorage.setItem(SAVED_COMPANIES_KEY, JSON.stringify(next));
   }

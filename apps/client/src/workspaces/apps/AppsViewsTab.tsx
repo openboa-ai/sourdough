@@ -1,5 +1,5 @@
 import { Badge, Button, Card, EmptyResult, Inline, Stack, Text } from "@openboa/yogurt";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { CompanyWidgetView } from "../../connectors/CompanyWidgetView";
 import { useCompany } from "../../state/companyStore";
 
@@ -19,22 +19,11 @@ export function AppsViewsTab() {
     })),
   );
 
-  const [selectedPath, setSelectedPath] = useState<string | null>(companyViews[0]?.path ?? null);
-
-  useEffect(() => {
-    if (companyViews.length === 0) {
-      setSelectedPath(null);
-      return;
-    }
-    if (!selectedPath || !companyViews.some((w) => w.path === selectedPath)) {
-      setSelectedPath(companyViews[0].path);
-    }
-  }, [companyViews, selectedPath]);
-
-  const activeWidget = companyViews.find((w) => w.path === selectedPath) ?? null;
+  const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const activeWidget = companyViews.find((w) => w.path === selectedPath) ?? companyViews[0] ?? null;
 
   return (
-    <div className="sd-system-wide" aria-label="Company app views">
+    <section className="sd-system-wide" aria-label="Company app views">
       <section>
         <div className="sd-section-head">
           <span className="sd-section-title">
@@ -177,6 +166,6 @@ export function AppsViewsTab() {
           </div>
         )}
       </section>
-    </div>
+    </section>
   );
 }

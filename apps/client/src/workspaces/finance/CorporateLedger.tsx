@@ -115,6 +115,7 @@ export function CorporateLedger({
               <tbody>
                 {transactions.slice(0, 25).map((tx) => {
                   const isOpen = expandedTxId === tx.tx_id;
+                  const shiftId = tx.shift_id;
                   return (
                     <Fragment key={tx.tx_id}>
                       <tr
@@ -129,13 +130,16 @@ export function CorporateLedger({
                           <span className="sd-acct-subcode">{tx.source_ref}</span>
                         </td>
                         <td>{humanActorName(tx.actor_id, agents)}</td>
-                        <td data-align="right" onClick={(e) => e.stopPropagation()}>
-                          {tx.shift_id ? (
+                        <td data-align="right">
+                          {shiftId ? (
                             <Button
                               type="button"
                               emphasis="quiet"
                               size="compact"
-                              onClick={() => onOpenShiftTrace(tx.shift_id!)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenShiftTrace(shiftId);
+                              }}
                             >
                               Trace
                             </Button>
@@ -146,7 +150,7 @@ export function CorporateLedger({
                       </tr>
                       {isOpen && (
                         <tr>
-                          <td colSpan={4} style={{ padding: "8px 13px 12px" }}>
+                          <td colSpan={4} className="sd-pad-card-compact">
                             <dl className="sd-impact-dl">
                               <dt>Transaction ID</dt>
                               <dd className="sd-mono">{tx.tx_id}</dd>

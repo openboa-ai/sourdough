@@ -551,7 +551,7 @@ describe("Sourdough Board Client v3 production workflows", () => {
       ).toBeInTheDocument();
     });
     const confirmBtns = screen.getAllByRole("button", { name: /Merge & Approve/i });
-    fireEvent.click(confirmBtns[confirmBtns.length - 1]);
+    fireEvent.click(confirmBtns[confirmBtns.length - 1]!);
 
     await waitFor(() => {
       const approveCalls = fetchMock.mock.calls.filter(
@@ -559,7 +559,7 @@ describe("Sourdough Board Client v3 production workflows", () => {
           String(url).endsWith("/v1/admin/work/w-1/approve") && init?.method === "POST",
       );
       expect(approveCalls.length).toBe(1);
-      const payload = JSON.parse(String(approveCalls[0][1]?.body ?? "{}")) as Record<
+      const payload = JSON.parse(String(approveCalls[0]?.[1]?.body ?? "{}")) as Record<
         string,
         unknown
       >;
@@ -590,7 +590,7 @@ describe("Sourdough Board Client v3 production workflows", () => {
       ).toBeInTheDocument();
     });
     const confirmBtns = screen.getAllByRole("button", { name: /Merge & Approve/i });
-    fireEvent.click(confirmBtns[confirmBtns.length - 1]);
+    fireEvent.click(confirmBtns[confirmBtns.length - 1]!);
 
     await waitFor(() => {
       expect(screen.getByText("Merge conflict on main")).toBeInTheDocument();
@@ -613,11 +613,11 @@ describe("Sourdough Board Client v3 production workflows", () => {
         )
         .filter((c) => c.action === "work.update");
       expect(updateCalls.length).toBe(1);
-      expect(updateCalls[0].args).toMatchObject({
+      expect(updateCalls[0]?.args).toMatchObject({
         work_id: "w-1",
         status: "open",
       });
-      expect(String(updateCalls[0].args?.review_feedback ?? "").toLowerCase()).toContain("rebase");
+      expect(String(updateCalls[0]?.args?.review_feedback ?? "").toLowerCase()).toContain("rebase");
     });
     vi.unstubAllGlobals();
   });
@@ -1107,7 +1107,7 @@ describe("Sourdough Board Client v3 production workflows", () => {
     });
 
     // 3. Click completed work -> opens Full-Screen WorkDetailPage (Zero-Drawer!) -> Record outcome
-    fireEvent.click(screen.getAllByText("Q1 outbound campaign")[0]);
+    fireEvent.click(screen.getAllByText("Q1 outbound campaign")[0]!);
     await waitFor(() => {
       expect(screen.getByText("4.5k")).toBeInTheDocument();
     });
@@ -1229,7 +1229,7 @@ describe("Sourdough Board Client v3 production workflows", () => {
     expect(document.querySelectorAll(".sd-floor-desk").length).toBe(2);
 
     // Click CEO Desk on Spatial Floor -> opens 1-click Semi-Detail Studio Deck
-    const ceoFloorDesk = Array.from(document.querySelectorAll(".sd-floor-desk"))[0];
+    const ceoFloorDesk = Array.from(document.querySelectorAll(".sd-floor-desk"))[0]!;
     fireEvent.click(ceoFloorDesk);
     await waitFor(() => {
       expect(

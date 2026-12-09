@@ -1,3 +1,4 @@
+import type { AgentItem, ConnectorItem, JsonObject } from "../../api/types";
 import { activeAgentsOnly } from "../../state/format";
 import type { CompanyDataState } from "../../state/snapshotStore";
 
@@ -36,6 +37,41 @@ export interface CompanyReadinessReport {
   failingChecks: ReadinessCheckItem[];
 }
 
+interface PillarDraft {
+  id: string;
+  name: string;
+  description: string;
+  checks: Array<Omit<ReadinessCheckItem, "pillarId" | "pillarName">>;
+}
+
+interface ReadinessSnapshotFacts {
+  filePaths: Set<string>;
+  activeAgents: AgentItem[];
+  missingDeskManuals: AgentItem[];
+  missingConnectorSecrets: ConnectorItem[];
+  deadLetterCount: number;
+  unknownOutboxCount: number;
+  conflictBranchCount: number;
+  failedWidgetCount: number;
+  activeAlertCount: number;
+  hasDangerAlerts: boolean;
+  isGloballyPaused: boolean;
+  budgetEnabled: boolean;
+}
+
+function isJsonObject(value: unknown): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hasConfigBudgetsEnabled(data: CompanyDataState): boolean {
+  const budgets = data.configSnapshot?.config?.budgets;
+  return isJsonObject(budgets) && budgets.enabled === true;
+}
+
+function normalizeDeskDir(agent: AgentItem): string {
+  return (agent.agent_dir || `agents/${agent.agent_id}`).replace(/^\/+|\/+$/g, "");
+}
+
 function levelFromScore(
   scorePct: number,
   hasDangerBlocker: boolean,
@@ -56,11 +92,7 @@ function pillarTone(checks: readonly ReadinessCheckItem[]): PillarTone {
   return failing.some((c) => c.severity === "danger") ? "danger" : "warning";
 }
 
-/**
- * Pure deterministic 8-pillar Company Readiness maturity projection (L1-L5)
- * computed from live Control Plane snapshot state (zero extra network calls).
- */
-export function computeCompanyReadiness(data: CompanyDataState): CompanyReadinessReport {
+function collectReadinessFacts(data: CompanyDataState): ReadinessSnapshotFacts {
   const filePaths = new Set(data.repoFiles.filter((f) => f.kind === "file").map((f) => f.path));
   const activeAgents = activeAgentsOnly(data.agents);
   const activePauses = data.status?.active_pauses ?? [];
@@ -70,104 +102,113 @@ export function computeCompanyReadiness(data: CompanyDataState): CompanyReadines
   const conflictBranches = data.repoBranches.filter(
     (b) => b.kind === "conflict" || b.kind === "consolidation",
   );
-  const deadLetterCount = Math.max(deadLetters.length, data.overview?.dead_letter_count ?? 0);
-  const unknownOutboxCount = Math.max(
-    unknownOutbox.length,
-    data.overview?.outcome_unknown_count ?? 0,
-  );
-  const conflictBranchCount = conflictBranches.length;
-  const failedWidgetCount = data.repoWidgets.filter((w) => Boolean(w.parseError)).length;
   const missingConnectorSecrets = data.connectors.filter(
     (c) => c.auth_kind !== "none" && c.secret_present === false,
   );
-  const missingDeskManuals = activeAgents.filter((a) => {
-    const dir = (a.agent_dir || `agents/${a.agent_id}`).replace(/^\/+|\/+$/g, "");
-    return !filePaths.has(`${dir}/AGENTS.md`);
-  });
+  const missingDeskManuals = activeAgents.filter(
+    (agent) => !filePaths.has(`${normalizeDeskDir(agent)}/AGENTS.md`),
+  );
 
-  const hasCharter = filePaths.has("CHARTER.md");
-  const hasChecksContract =
-    filePaths.has(".sourdough/checks.json") || filePaths.has(".sourdough/protected_paths.json");
-  const hasCompanyNamed = Boolean(
-    data.overview?.company_name && data.overview.company_name.trim().length > 0,
-  );
-  const budgetEnabled = Boolean(
-    data.overview?.budget_status?.enabled ||
-      (data.configSnapshot?.config?.budgets as { enabled?: boolean } | undefined)?.enabled,
-  );
+  return {
+    filePaths,
+    activeAgents,
+    missingDeskManuals,
+    missingConnectorSecrets,
+    deadLetterCount: Math.max(deadLetters.length, data.overview?.dead_letter_count ?? 0),
+    unknownOutboxCount: Math.max(unknownOutbox.length, data.overview?.outcome_unknown_count ?? 0),
+    conflictBranchCount: conflictBranches.length,
+    failedWidgetCount: data.repoWidgets.filter((w) => Boolean(w.parseError)).length,
+    activeAlertCount: activeAlerts.length,
+    hasDangerAlerts: activeAlerts.some((a) => a.severity === "danger"),
+    isGloballyPaused: activePauses.includes("company:all"),
+    budgetEnabled: Boolean(data.overview?.budget_status?.enabled || hasConfigBudgetsEnabled(data)),
+  };
+}
+
+function buildCharterPillar(data: CompanyDataState, facts: ReadinessSnapshotFacts): PillarDraft {
+  const hasCharter = facts.filePaths.has("CHARTER.md");
+  const companyName = data.overview?.company_name?.trim() ?? "";
+  const hasCompanyNamed = companyName.length > 0;
+  return {
+    id: "charter",
+    name: "Charter & Identity",
+    description: "Founding mandate and named executive ownership",
+    checks: [
+      {
+        id: "charter.file",
+        title: "Company CHARTER.md published on main",
+        passed: hasCharter,
+        severity: "danger",
+        detail: hasCharter
+          ? "CHARTER.md is present in /repo."
+          : "CHARTER.md is missing from /repo root.",
+        targetPath: "CHARTER.md",
+        remediationPrompt:
+          "Draft and publish CHARTER.md in the company repository defining mission, operating boundaries, and success criteria.",
+      },
+      {
+        id: "charter.identity",
+        title: "Company identity configured",
+        passed: hasCompanyNamed,
+        severity: "warning",
+        detail: hasCompanyNamed
+          ? `Operating as ${data.overview?.company_name}.`
+          : "Set company.name in RuntimeConfig so reports and alerts carry canonical identity.",
+        remediationPrompt:
+          "Confirm company identity and charter alignment in CHARTER.md and executive summary records.",
+      },
+    ],
+  };
+}
+
+function buildStaffingPillar(facts: ReadinessSnapshotFacts): PillarDraft {
+  const firstMissing = facts.missingDeskManuals[0];
+  const missingManualList = facts.missingDeskManuals
+    .map((agent) => `${normalizeDeskDir(agent)}/AGENTS.md`)
+    .join(", ");
+  return {
+    id: "staffing",
+    name: "Staffing & Desks",
+    description: "Active autonomous employees with desk instructions",
+    checks: [
+      {
+        id: "staffing.active",
+        title: "At least one active autonomous employee",
+        passed: facts.activeAgents.length > 0,
+        severity: "danger",
+        detail: `${facts.activeAgents.length} active employee desk(s) running.`,
+        remediationPrompt:
+          "Verify active staffing roster and ensure an Executive Lead desk is active.",
+      },
+      {
+        id: "staffing.manuals",
+        title: "Every active desk has AGENTS.md",
+        passed: facts.activeAgents.length > 0 && facts.missingDeskManuals.length === 0,
+        severity: "warning",
+        detail:
+          facts.missingDeskManuals.length === 0
+            ? "All active employees have desk AGENTS.md manuals."
+            : `Missing AGENTS.md for: ${facts.missingDeskManuals.map((a) => a.agent_id).join(", ")}.`,
+        targetPath: firstMissing
+          ? `${normalizeDeskDir(firstMissing)}/AGENTS.md`
+          : "agents/ceo/AGENTS.md",
+        remediationPrompt: `Publish missing desk instruction manuals (${missingManualList || "AGENTS.md"}) defining role scope and handoff rules.`,
+      },
+    ],
+  };
+}
+
+function buildGovernanceAndContractsPillars(
+  data: CompanyDataState,
+  facts: ReadinessSnapshotFacts,
+): PillarDraft[] {
   const hasPolicies = data.policies.length > 0 || data.policyBindings.length > 0;
-  const hasRoutinesOrShifts =
-    data.timers.length > 0 || data.shifts.some((s) => s.status === "succeeded");
-  const hasDangerAlerts = activeAlerts.some((a) => a.severity === "danger");
-  const isGloballyPaused = activePauses.includes("company:all");
   const repoHealthy = data.status?.repo_available !== false;
+  const hasChecksContract =
+    facts.filePaths.has(".sourdough/checks.json") ||
+    facts.filePaths.has(".sourdough/protected_paths.json");
 
-  const pillarsInput: Array<{
-    id: string;
-    name: string;
-    description: string;
-    checks: Omit<ReadinessCheckItem, "pillarId" | "pillarName">[];
-  }> = [
-    {
-      id: "charter",
-      name: "Charter & Identity",
-      description: "Founding mandate and named executive ownership",
-      checks: [
-        {
-          id: "charter.file",
-          title: "Company CHARTER.md published on main",
-          passed: hasCharter,
-          severity: "danger",
-          detail: hasCharter
-            ? "CHARTER.md is present in /repo."
-            : "CHARTER.md is missing from /repo root.",
-          targetPath: "CHARTER.md",
-          remediationPrompt:
-            "Draft and publish CHARTER.md in the company repository defining mission, operating boundaries, and success criteria.",
-        },
-        {
-          id: "charter.identity",
-          title: "Company identity configured",
-          passed: hasCompanyNamed,
-          severity: "warning",
-          detail: hasCompanyNamed
-            ? `Operating as ${data.overview?.company_name}.`
-            : "Set company.name in RuntimeConfig so reports and alerts carry canonical identity.",
-          remediationPrompt:
-            "Confirm company identity and charter alignment in CHARTER.md and executive summary records.",
-        },
-      ],
-    },
-    {
-      id: "staffing",
-      name: "Staffing & Desks",
-      description: "Active autonomous employees with desk instructions",
-      checks: [
-        {
-          id: "staffing.active",
-          title: "At least one active autonomous employee",
-          passed: activeAgents.length > 0,
-          severity: "danger",
-          detail: `${activeAgents.length} active employee desk(s) running.`,
-          remediationPrompt:
-            "Verify active staffing roster and ensure an Executive Lead desk is active.",
-        },
-        {
-          id: "staffing.manuals",
-          title: "Every active desk has AGENTS.md",
-          passed: activeAgents.length > 0 && missingDeskManuals.length === 0,
-          severity: "warning",
-          detail:
-            missingDeskManuals.length === 0
-              ? "All active employees have desk AGENTS.md manuals."
-              : `Missing AGENTS.md for: ${missingDeskManuals.map((a) => a.agent_id).join(", ")}.`,
-          targetPath: missingDeskManuals[0]
-            ? `${(missingDeskManuals[0].agent_dir || `agents/${missingDeskManuals[0].agent_id}`).replace(/^\/+|\/+$/g, "")}/AGENTS.md`
-            : "agents/ceo/AGENTS.md",
-          remediationPrompt: `Publish missing desk instruction manuals (${missingDeskManuals.map((a) => `${(a.agent_dir || `agents/${a.agent_id}`).replace(/^\/+|\/+$/g, "")}/AGENTS.md`).join(", ") || "AGENTS.md"}) defining role scope and handoff rules.`,
-        },
-      ],
-    },
+  return [
     {
       id: "governance",
       name: "Governance & Boundaries",
@@ -216,6 +257,61 @@ export function computeCompanyReadiness(data: CompanyDataState): CompanyReadines
         },
       ],
     },
+  ];
+}
+
+function buildConnectorsPillar(data: CompanyDataState, facts: ReadinessSnapshotFacts): PillarDraft {
+  const missingNames = facts.missingConnectorSecrets.map((c) => c.name).join(", ");
+  const secretDetail =
+    facts.missingConnectorSecrets.length === 0
+      ? data.connectors.length > 0
+        ? `All ${data.connectors.length} connector(s) have valid credential status.`
+        : "No missing connector credentials."
+      : `Missing credentials on: ${missingNames}.`;
+  const viewsHealthy = facts.failedWidgetCount === 0 && facts.unknownOutboxCount === 0;
+
+  return {
+    id: "connectors",
+    name: "Connectors & App Views",
+    description: "External connector credentials, outbox hygiene, and AppView manifests",
+    checks: [
+      {
+        id: "connectors.secrets",
+        title: "Connected apps have required credentials stored",
+        passed: facts.missingConnectorSecrets.length === 0,
+        severity: "danger",
+        detail: secretDetail,
+        remediationPrompt: `Prepare credential provisioning checklist for connectors missing secrets: ${missingNames}.`,
+      },
+      {
+        id: "connectors.views",
+        title: "Company App View manifests parse cleanly",
+        passed: viewsHealthy,
+        severity: facts.unknownOutboxCount > 0 ? "danger" : "warning",
+        detail: viewsHealthy
+          ? `${data.repoWidgets.length} Company App View(s) healthy, 0 unconfirmed outbox holds.`
+          : `${facts.failedWidgetCount} manifest parse error(s), ${facts.unknownOutboxCount} unconfirmed outbox hold(s).`,
+        targetPath: "company/widgets/",
+        remediationPrompt:
+          "Repair malformed manifests under company/widgets/ and document reconciliation steps for any outcome_unknown outbox holds.",
+      },
+    ],
+  };
+}
+
+function buildOperationsPillars(
+  data: CompanyDataState,
+  facts: ReadinessSnapshotFacts,
+): PillarDraft[] {
+  const hasRoutinesOrShifts =
+    data.timers.length > 0 || data.shifts.some((s) => s.status === "succeeded");
+  const hygieneClean =
+    facts.deadLetterCount === 0 &&
+    facts.conflictBranchCount === 0 &&
+    !facts.hasDangerAlerts &&
+    !facts.isGloballyPaused;
+
+  return [
     {
       id: "budgets",
       name: "Budget Guardrails",
@@ -224,9 +320,9 @@ export function computeCompanyReadiness(data: CompanyDataState): CompanyReadines
         {
           id: "budgets.enabled",
           title: "Daily budget guardrails enabled",
-          passed: budgetEnabled,
+          passed: facts.budgetEnabled,
           severity: "warning",
-          detail: budgetEnabled
+          detail: facts.budgetEnabled
             ? "Company and default employee daily ceilings active."
             : "Budget guardrails are currently disabled in runtime configuration.",
           remediationPrompt:
@@ -234,39 +330,7 @@ export function computeCompanyReadiness(data: CompanyDataState): CompanyReadines
         },
       ],
     },
-    {
-      id: "connectors",
-      name: "Connectors & App Views",
-      description: "External connector credentials, outbox hygiene, and AppView manifests",
-      checks: [
-        {
-          id: "connectors.secrets",
-          title: "Connected apps have required credentials stored",
-          passed: missingConnectorSecrets.length === 0,
-          severity: "danger",
-          detail:
-            missingConnectorSecrets.length === 0
-              ? data.connectors.length > 0
-                ? `All ${data.connectors.length} connector(s) have valid credential status.`
-                : "No missing connector credentials."
-              : `Missing credentials on: ${missingConnectorSecrets.map((c) => c.name).join(", ")}.`,
-          remediationPrompt: `Prepare credential provisioning checklist for connectors missing secrets: ${missingConnectorSecrets.map((c) => c.name).join(", ")}.`,
-        },
-        {
-          id: "connectors.views",
-          title: "Company App View manifests parse cleanly",
-          passed: failedWidgetCount === 0 && unknownOutboxCount === 0,
-          severity: unknownOutboxCount > 0 ? "danger" : "warning",
-          detail:
-            failedWidgetCount === 0 && unknownOutboxCount === 0
-              ? `${data.repoWidgets.length} Company App View(s) healthy, 0 unconfirmed outbox holds.`
-              : `${failedWidgetCount} manifest parse error(s), ${unknownOutboxCount} unconfirmed outbox hold(s).`,
-          targetPath: "company/widgets/",
-          remediationPrompt:
-            "Repair malformed manifests under company/widgets/ and document reconciliation steps for any outcome_unknown outbox holds.",
-        },
-      ],
-    },
+    buildConnectorsPillar(data, facts),
     {
       id: "cadence",
       name: "Autonomous Cadence",
@@ -293,24 +357,30 @@ export function computeCompanyReadiness(data: CompanyDataState): CompanyReadines
         {
           id: "hygiene.clean",
           title: "No unresolved dead-letters, branch conflicts, or danger alerts",
-          passed:
-            deadLetterCount === 0 &&
-            conflictBranchCount === 0 &&
-            !hasDangerAlerts &&
-            !isGloballyPaused,
+          passed: hygieneClean,
           severity: "danger",
-          detail:
-            deadLetterCount === 0 &&
-            conflictBranchCount === 0 &&
-            !hasDangerAlerts &&
-            !isGloballyPaused
-              ? "Operations clear: 0 dead-letters, 0 conflicts, 0 critical alerts."
-              : `${deadLetterCount} dead-letter(s), ${conflictBranchCount} conflict branch(es), ${activeAlerts.length} alert(s)${isGloballyPaused ? ", company paused" : ""}.`,
+          detail: hygieneClean
+            ? "Operations clear: 0 dead-letters, 0 conflicts, 0 critical alerts."
+            : `${facts.deadLetterCount} dead-letter(s), ${facts.conflictBranchCount} conflict branch(es), ${facts.activeAlertCount} alert(s)${facts.isGloballyPaused ? ", company paused" : ""}.`,
           remediationPrompt:
             "Triage and resolve outstanding dead-letter wake items, conflict branches, and operational alerts to restore clean steady-state operations.",
         },
       ],
     },
+  ];
+}
+
+/**
+ * Pure deterministic 8-pillar Company Readiness maturity projection (L1-L5)
+ * computed from live Control Plane snapshot state (zero extra network calls).
+ */
+export function computeCompanyReadiness(data: CompanyDataState): CompanyReadinessReport {
+  const facts = collectReadinessFacts(data);
+  const pillarsInput: PillarDraft[] = [
+    buildCharterPillar(data, facts),
+    buildStaffingPillar(facts),
+    ...buildGovernanceAndContractsPillars(data, facts),
+    ...buildOperationsPillars(data, facts),
   ];
 
   const pillars: ReadinessPillar[] = pillarsInput.map((p) => {

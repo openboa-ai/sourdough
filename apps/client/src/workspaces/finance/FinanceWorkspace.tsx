@@ -11,6 +11,33 @@ import { BudgetGuardrailsCard } from "./BudgetGuardrailsCard";
 import { CorporateLedger } from "./CorporateLedger";
 import { FinanceHeroRow } from "./FinanceHeroRow";
 
+interface ExecutionProfileSummary {
+  provider?: string;
+  model?: string;
+  billing_mode?: string;
+}
+
+function parseSingleProfile(val: unknown): ExecutionProfileSummary | null {
+  if (typeof val !== "object" || val === null || Array.isArray(val)) return null;
+  const entry: ExecutionProfileSummary = {};
+  if ("provider" in val && typeof val.provider === "string") entry.provider = val.provider;
+  if ("model" in val && typeof val.model === "string") entry.model = val.model;
+  if ("billing_mode" in val && typeof val.billing_mode === "string") {
+    entry.billing_mode = val.billing_mode;
+  }
+  return entry;
+}
+
+function parseExecutionProfiles(raw: unknown): Record<string, ExecutionProfileSummary> | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const out: Record<string, ExecutionProfileSummary> = {};
+  for (const [key, val] of Object.entries(raw)) {
+    const parsed = parseSingleProfile(val);
+    if (parsed) out[key] = parsed;
+  }
+  return out;
+}
+
 export function FinanceWorkspace() {
   const { data, openEmployeeDesk, openShiftTrace } = useCompany();
 
@@ -50,12 +77,15 @@ export function FinanceWorkspace() {
 
   const primaryPnl = useMemo(() => {
     const map = data.incomeStatement?.by_currency ?? {};
-    const vals = map[activeCurrency] ?? Object.values(map)[0];
-    if (!vals) return null;
+    const activeVals = map[activeCurrency];
+    const firstEntry = Object.entries(map)[0];
+    const currency = activeVals ? activeCurrency : firstEntry?.[0];
+    const vals = activeVals ?? firstEntry?.[1];
+    if (!vals || !currency) return null;
     if (vals.revenue_minor === 0 && vals.expense_minor === 0 && vals.net_income_minor === 0) {
       return null;
     }
-    return { currency: map[activeCurrency] ? activeCurrency : Object.keys(map)[0], ...vals };
+    return { currency, ...vals };
   }, [data.incomeStatement, activeCurrency]);
 
   const apiUsageRecords = data.usageRecords.filter((u) => u.billing_mode === "api_usage");
@@ -202,10 +232,9 @@ export function FinanceWorkspace() {
             }));
           })();
 
-    const configuredProfiles = (data.configSnapshot?.config?.execution_profiles ?? null) as Record<
-      string,
-      { provider?: string; model?: string; billing_mode?: string }
-    > | null;
+    const configuredProfiles = parseExecutionProfiles(
+      data.configSnapshot?.config?.execution_profiles,
+    );
     return baseRows
       .map((row) => {
         const agent = data.agents.find((a) => a.agent_id === row.agentId) ?? null;

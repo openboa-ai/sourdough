@@ -1,0 +1,15 @@
+@layer components.yg-patterns {
+  .spanGrid {
+    display: grid;
+    grid-template-columns: 312px minmax(0, 1fr);
+    gap: 8px;
+  }
+
+  .spanListRail {
+    border-radius: var(--yg-radius-panel);
+    background: var(--yg-z-recessed);
+    padding: 8px;
+    max-block-size: 380px;
+    overflow-y: auto;
+  }
+}

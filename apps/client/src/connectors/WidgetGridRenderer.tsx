@@ -33,6 +33,44 @@ function resolveSpan(
   return 6;
 }
 
+function WidgetGridCell({ item, span }: { item: WidgetGridItem; span: 4 | 6 | 8 | 12 }) {
+  const cardDescription = item.sourceLabel !== undefined ? { description: item.sourceLabel } : {};
+  if (item.view) {
+    return (
+      <div className="sd-widget-cell" data-span={String(span)}>
+        <ViewBlockRenderer
+          title={item.title}
+          {...(item.connectorName !== undefined ? { connectorName: item.connectorName } : {})}
+          {...(item.sourceLabel !== undefined ? { sourceLabel: item.sourceLabel } : {})}
+          view={item.view}
+          refreshing={Boolean(item.loading)}
+          onRefresh={item.onRefresh}
+        />
+      </div>
+    );
+  }
+  if (item.error) {
+    return (
+      <div className="sd-widget-cell" data-span={String(span)}>
+        <Card title={item.title} {...cardDescription}>
+          <Notice tone="warning" title="Could not load widget panel">
+            {item.error}
+          </Notice>
+        </Card>
+      </div>
+    );
+  }
+  return (
+    <div className="sd-widget-cell" data-span={String(span)}>
+      <Card title={item.title} {...cardDescription}>
+        <Stack gap={8}>
+          <Skeleton label={`Loading ${item.title}`} lines={4} />
+        </Stack>
+      </Card>
+    </div>
+  );
+}
+
 export function WidgetGridRenderer({ items }: { items: readonly WidgetGridItem[] }) {
   const autoHalfCount = items.filter(
     (it) => it.span === undefined && it.layout !== "table" && it.layout !== "series",
@@ -40,35 +78,13 @@ export function WidgetGridRenderer({ items }: { items: readonly WidgetGridItem[]
 
   return (
     <div className="sd-widget-grid">
-      {items.map((item) => {
-        const span = resolveSpan(item, items.length, autoHalfCount);
-        return (
-          <div key={item.id} className="sd-widget-cell" data-span={String(span)}>
-            {item.view ? (
-              <ViewBlockRenderer
-                title={item.title}
-                connectorName={item.connectorName}
-                sourceLabel={item.sourceLabel}
-                view={item.view}
-                refreshing={Boolean(item.loading)}
-                onRefresh={item.onRefresh}
-              />
-            ) : item.error ? (
-              <Card title={item.title} description={item.sourceLabel}>
-                <Notice tone="warning" title="Could not load widget panel">
-                  {item.error}
-                </Notice>
-              </Card>
-            ) : (
-              <Card title={item.title} description={item.sourceLabel}>
-                <Stack gap={8}>
-                  <Skeleton label={`Loading ${item.title}`} lines={4} />
-                </Stack>
-              </Card>
-            )}
-          </div>
-        );
-      })}
+      {items.map((item) => (
+        <WidgetGridCell
+          key={item.id}
+          item={item}
+          span={resolveSpan(item, items.length, autoHalfCount)}
+        />
+      ))}
     </div>
   );
 }

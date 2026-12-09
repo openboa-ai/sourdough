@@ -1,0 +1,18 @@
+@layer components.yg-patterns {
+  .scanRailCompact {
+    max-inline-size: 160px;
+  }
+
+  .loadMoreBar {
+    padding: 12px 6px;
+  }
+
+  .routineFormRow {
+    padding: 14px;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 10px;
+  }
+}

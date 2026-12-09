@@ -1,6 +1,8 @@
 import { Button } from "@openboa/yogurt";
 import { CommandBar, type CommandBarMode } from "@openboa/yogurt/agent-kit";
 import { useMemo, useState } from "react";
+import type { SourdoughAdminClient } from "../../api/client";
+import type { AgentItem } from "../../api/types";
 import { ConsequenceConfirmDialog } from "../../components/ConsequenceConfirmDialog";
 import { useCompany } from "../../state/companyStore";
 import { activeAgentsOnly, agentDisplayName } from "../../state/format";
@@ -14,6 +16,49 @@ const MODES: ReadonlyArray<CommandBarMode> = [
   { id: "initiative", label: "Initiative" },
   { id: "interrupt", label: "Interrupt", danger: true },
 ];
+
+function isCommandMode(value: string): value is CommandMode {
+  return value === "directive" || value === "initiative" || value === "interrupt";
+}
+
+async function sendExecutiveCommand(
+  client: SourdoughAdminClient,
+  ceo: AgentItem,
+  ceoName: string,
+  overrideMode: CommandMode,
+  trimmed: string,
+): Promise<{ receipt: string; toast: string }> {
+  if (overrideMode === "initiative") {
+    const titleLine = trimmed.split("\n")[0]?.slice(0, 120) ?? trimmed;
+    await client.callAction("work.create", {
+      title: titleLine,
+      description: trimmed,
+      kind: "initiative",
+      priority: 2,
+      assignee_id: ceo.agent_id,
+      reviewer_id: "board:owner",
+    });
+    return {
+      receipt: `Initiative assigned to ${ceoName}`,
+      toast: `Tracked initiative for ${ceoName}.`,
+    };
+  }
+  const isInterrupt = overrideMode === "interrupt";
+  await client.steerAgent(ceo.agent_id, isInterrupt ? "interrupt_redirect" : "follow_up", trimmed);
+  return {
+    receipt: isInterrupt ? `Redirected ${ceoName} immediately` : `Queued directive for ${ceoName}`,
+    toast: isInterrupt
+      ? `Redirected ${ceoName}'s active cycle.`
+      : `Queued directive for ${ceoName}.`,
+  };
+}
+
+function commandPlaceholder(isPaused: boolean, mode: CommandMode, ceoName: string): string {
+  if (isPaused) return "Company is paused — resume to dispatch directives…";
+  if (mode === "initiative") return `Track a new company initiative with ${ceoName}…`;
+  if (mode === "interrupt") return `Interrupt ${ceoName}'s active cycle and redirect…`;
+  return `Direct ${ceoName} or delegate an initiative…`;
+}
 
 export interface ExecutiveCommandBarProps {
   onOpenPalette?: () => void;
@@ -55,35 +100,9 @@ export function ExecutiveCommandBar({ onOpenPalette }: ExecutiveCommandBarProps)
     setSubmitting(true);
     setReceipt(null);
     try {
-      if (overrideMode === "initiative") {
-        const titleLine = trimmed.split("\n")[0]?.slice(0, 120) ?? trimmed;
-        await client.callAction("work.create", {
-          title: titleLine,
-          description: trimmed,
-          kind: "initiative",
-          priority: 2,
-          assignee_id: ceo.agent_id,
-          reviewer_id: "board:owner",
-        });
-        setReceipt(`Initiative assigned to ${ceoName}`);
-        pushToast(`Tracked initiative for ${ceoName}.`);
-      } else {
-        await client.steerAgent(
-          ceo.agent_id,
-          overrideMode === "interrupt" ? "interrupt_redirect" : "follow_up",
-          trimmed,
-        );
-        setReceipt(
-          overrideMode === "interrupt"
-            ? `Redirected ${ceoName} immediately`
-            : `Queued directive for ${ceoName}`,
-        );
-        pushToast(
-          overrideMode === "interrupt"
-            ? `Redirected ${ceoName}'s active cycle.`
-            : `Queued directive for ${ceoName}.`,
-        );
-      }
+      const outcome = await sendExecutiveCommand(client, ceo, ceoName, overrideMode, trimmed);
+      setReceipt(outcome.receipt);
+      pushToast(outcome.toast);
       setText("");
       await refreshAll();
     } catch (err) {
@@ -102,37 +121,33 @@ export function ExecutiveCommandBar({ onOpenPalette }: ExecutiveCommandBarProps)
     void dispatchNow(mode);
   };
 
-  const placeholder = isPaused
-    ? "Company is paused — resume to dispatch directives…"
-    : mode === "initiative"
-      ? `Track a new company initiative with ${ceoName}…`
-      : mode === "interrupt"
-        ? `Interrupt ${ceoName}'s active cycle and redirect…`
-        : `Direct ${ceoName} or delegate an initiative…`;
+  const placeholder = commandPlaceholder(isPaused, mode, ceoName);
 
   return (
     <>
       <CommandBar
-        leading={
-          ceo ? (
-            <Button
-              size="compact"
-              emphasis="quiet"
-              className="sd-dock-avatar-btn"
-              title={`Open ${ceoName}'s Desk`}
-              aria-label={`Open ${ceoName}'s Desk`}
-              onClick={() => openEmployeeDesk(ceo.agent_id)}
-            >
-              <AgentGlyph
-                agentId={ceo.agent_id}
-                agents={data.agents}
-                state={ceoState}
-                size={28}
-                showOrbit={false}
-              />
-            </Button>
-          ) : undefined
-        }
+        {...(ceo
+          ? {
+              leading: (
+                <Button
+                  size="compact"
+                  emphasis="quiet"
+                  className="sd-dock-avatar-btn"
+                  title={`Open ${ceoName}'s Desk`}
+                  aria-label={`Open ${ceoName}'s Desk`}
+                  onClick={() => openEmployeeDesk(ceo.agent_id)}
+                >
+                  <AgentGlyph
+                    agentId={ceo.agent_id}
+                    agents={data.agents}
+                    state={ceoState}
+                    size={28}
+                    showOrbit={false}
+                  />
+                </Button>
+              ),
+            }
+          : {})}
         value={text}
         onChange={(next) => {
           setText(next);
@@ -146,9 +161,10 @@ export function ExecutiveCommandBar({ onOpenPalette }: ExecutiveCommandBarProps)
         submitLabel={mode === "interrupt" ? "Interrupt & redirect" : "Send directive"}
         modes={MODES}
         activeMode={mode}
-        onModeChange={(id) => setMode(id as CommandMode)}
-        shortcutLabel={onOpenPalette ? "⌘K" : undefined}
-        onShortcutClick={onOpenPalette}
+        onModeChange={(id) => {
+          if (isCommandMode(id)) setMode(id);
+        }}
+        {...(onOpenPalette ? { shortcutLabel: "⌘K", onShortcutClick: onOpenPalette } : {})}
         receipt={receipt}
       />
 

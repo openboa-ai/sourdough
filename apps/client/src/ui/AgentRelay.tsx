@@ -12,6 +12,22 @@ export interface AgentRelayProps {
   className?: string;
 }
 
+function toYogurtRelayStep(step: RelayStep, agents: readonly AgentItem[]): AgentRelayStep {
+  const av = step.agentId ? avatarPropsForAgent(step.agentId, agents) : undefined;
+  return {
+    id: step.id,
+    name: step.name,
+    ...(step.caption !== undefined ? { caption: step.caption } : {}),
+    ...(av?.agent !== undefined ? { agent: av.agent } : {}),
+    ...(av?.color !== undefined ? { color: av.color } : {}),
+    state: step.avatarState,
+    ...(step.isBoard !== undefined ? { isBoard: step.isBoard } : {}),
+    tone: step.tone,
+    ...(step.edgeLabel !== undefined ? { edgeLabel: step.edgeLabel } : {}),
+    ...(step.edgeActive !== undefined ? { edgeActive: step.edgeActive } : {}),
+  };
+}
+
 /**
  * Sourdough domain adapter for @openboa/yogurt's SSOT <AgentRelay />.
  */
@@ -23,22 +39,7 @@ export function AgentRelay({
   className = "",
 }: AgentRelayProps) {
   const mapped = useMemo<AgentRelayStep[]>(
-    () =>
-      steps.map((step) => {
-        const av = step.agentId ? avatarPropsForAgent(step.agentId, agents) : undefined;
-        return {
-          id: step.id,
-          name: step.name,
-          caption: step.caption,
-          agent: av?.agent,
-          color: av?.color,
-          state: step.avatarState,
-          isBoard: step.isBoard,
-          tone: step.tone,
-          edgeLabel: step.edgeLabel,
-          edgeActive: step.edgeActive,
-        };
-      }),
+    () => steps.map((step) => toYogurtRelayStep(step, agents)),
     [agents, steps],
   );
 
@@ -48,14 +49,14 @@ export function AgentRelay({
       size={size}
       label="Agent collaboration chain"
       className={className}
-      onSelectStep={
-        onSelectAgent
-          ? (clicked) => {
+      {...(onSelectAgent !== undefined
+        ? {
+            onSelectStep: (clicked: AgentRelayStep) => {
               const matched = steps.find((s) => s.id === clicked.id);
               if (matched?.agentId) onSelectAgent(matched.agentId);
-            }
-          : undefined
-      }
+            },
+          }
+        : {})}
     />
   );
 }

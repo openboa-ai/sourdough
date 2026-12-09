@@ -46,17 +46,17 @@ export function AgentGlyph({
 }: AgentGlyphProps) {
   const resolved = agentId
     ? avatarPropsForAgent(agentId, agents)
-    : { agent: agent ?? "Kai", color };
+    : { agent: agent ?? "Kai", ...(color !== undefined ? { color } : {}) };
 
   return (
     <YogurtAgentGlyph
       agent={resolved.agent}
-      color={resolved.color}
+      {...(resolved.color !== undefined ? { color: resolved.color } : {})}
       state={state}
       size={size}
       animated={animated}
-      showOrbit={showOrbit}
-      statusTone={statusTone}
+      {...(showOrbit !== undefined ? { showOrbit } : {})}
+      {...(statusTone !== undefined ? { statusTone } : {})}
       isBoard={isBoard}
       label={label}
       className={className}

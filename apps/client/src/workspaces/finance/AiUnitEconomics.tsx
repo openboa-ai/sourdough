@@ -48,6 +48,110 @@ export interface AiUnitEconomicsProps {
   ) => void;
 }
 
+function SegmentedPercentCell({ label, value }: { label: string; value: number }) {
+  return (
+    <div className="sd-seg-inline sd-seg-compact">
+      <div className="sd-seg-inline-bar">
+        <Progress label={label} presentation="segmented" segments={10} value={value} max={100} />
+      </div>
+      <span className="sd-muted-small sd-mono sd-tabular">{value}%</span>
+    </div>
+  );
+}
+
+function EmployeeSpendTableRow({
+  row,
+  totalEmpApiMinor,
+  agents,
+  workItems,
+  shifts,
+  activePauses,
+  onOpenEmployeeDesk,
+}: {
+  row: EmployeeSpendRow;
+  totalEmpApiMinor: number;
+  agents: AgentItem[];
+  workItems: WorkItem[];
+  shifts: ShiftItem[];
+  activePauses: string[];
+  onOpenEmployeeDesk: AiUnitEconomicsProps["onOpenEmployeeDesk"];
+}) {
+  const agent = agents.find((a) => a.agent_id === row.agentId);
+  const isSubOnly = row.model.billingMode === "subscription" && row.apiMinor === 0;
+  const sharePct =
+    !isSubOnly && totalEmpApiMinor > 0 ? Math.round((row.apiMinor / totalEmpApiMinor) * 100) : 0;
+  const extraCountSuffix = row.model.extraModelCount > 0 ? ` +${row.model.extraModelCount}` : "";
+  const billingSuffix = row.model.billingMode === "subscription" ? " · sub" : " · api";
+
+  return (
+    <tr
+      data-clickable={agent ? "true" : undefined}
+      onClick={() => {
+        if (agent) onOpenEmployeeDesk(agent.agent_id, "authority");
+      }}
+    >
+      <td>
+        <div className="sd-agent-identity">
+          {agent && (
+            <AgentGlyph
+              agentId={agent.agent_id}
+              agents={agents}
+              state={deriveAvatarStateForAgent(
+                agent.agent_id,
+                workItems,
+                shifts,
+                activePauses,
+                agents,
+              )}
+              size={24}
+              showOrbit={false}
+            />
+          )}
+          <div className="sd-agent-title-block">
+            <span className="sd-label">{agent ? agentDisplayName(agent) : row.agentId}</span>
+            {agent && <span className="sd-muted-small">{agentRoleLabel(agent)}</span>}
+          </div>
+        </div>
+      </td>
+      <td>
+        <div className="sd-model-cell">
+          <span className="sd-mono sd-model-name">
+            {row.model.displayLabel}
+            {extraCountSuffix}
+          </span>
+          <span className="sd-muted-small sd-mono">
+            {row.model.provider}
+            {billingSuffix}
+          </span>
+        </div>
+      </td>
+      <td className="sd-tabular" data-align="right">
+        {row.requests}
+      </td>
+      <td className="sd-tabular" data-align="right">
+        {row.tokens.toLocaleString()}
+      </td>
+      <td>
+        <SegmentedPercentCell label={`Cache hit ${row.cacheHitPct}%`} value={row.cacheHitPct} />
+      </td>
+      <td className="sd-tabular" data-align="right">
+        {isSubOnly ? (
+          <span className="sd-runtime-chip">SUBSCRIPTION</span>
+        ) : (
+          formatMinorAmount(row.apiMinor, "USD", 6)
+        )}
+      </td>
+      <td>
+        {isSubOnly ? (
+          <span className="sd-muted-small sd-mono">—</span>
+        ) : (
+          <SegmentedPercentCell label={`Spend share ${sharePct}%`} value={sharePct} />
+        )}
+      </td>
+    </tr>
+  );
+}
+
 export function AiUnitEconomics({
   spendByEmployee,
   modelBreakdown,
@@ -95,108 +199,18 @@ export function AiUnitEconomics({
                 </tr>
               </thead>
               <tbody>
-                {spendByEmployee.map((row) => {
-                  const agent = agents.find((a) => a.agent_id === row.agentId);
-                  const isSubOnly = row.model.billingMode === "subscription" && row.apiMinor === 0;
-                  const sharePct =
-                    !isSubOnly && totalEmpApiMinor > 0
-                      ? Math.round((row.apiMinor / totalEmpApiMinor) * 100)
-                      : 0;
-                  return (
-                    <tr
-                      key={row.agentId}
-                      data-clickable={agent ? "true" : undefined}
-                      onClick={() => agent && onOpenEmployeeDesk(agent.agent_id, "authority")}
-                    >
-                      <td>
-                        <div className="sd-agent-identity">
-                          {agent && (
-                            <AgentGlyph
-                              agentId={agent.agent_id}
-                              agents={agents}
-                              state={deriveAvatarStateForAgent(
-                                agent.agent_id,
-                                workItems,
-                                shifts,
-                                activePauses,
-                                agents,
-                              )}
-                              size={24}
-                              showOrbit={false}
-                            />
-                          )}
-                          <div className="sd-agent-title-block">
-                            <span className="sd-label">
-                              {agent ? agentDisplayName(agent) : row.agentId}
-                            </span>
-                            {agent && (
-                              <span className="sd-muted-small">{agentRoleLabel(agent)}</span>
-                            )}
-                          </div>
-                        </div>
-                      </td>
-                      <td>
-                        <div className="sd-model-cell">
-                          <span className="sd-mono sd-model-name">
-                            {row.model.displayLabel}
-                            {row.model.extraModelCount > 0 ? ` +${row.model.extraModelCount}` : ""}
-                          </span>
-                          <span className="sd-muted-small sd-mono">
-                            {row.model.provider}
-                            {row.model.billingMode === "subscription" ? " · sub" : " · api"}
-                          </span>
-                        </div>
-                      </td>
-                      <td className="sd-tabular" data-align="right">
-                        {row.requests}
-                      </td>
-                      <td className="sd-tabular" data-align="right">
-                        {row.tokens.toLocaleString()}
-                      </td>
-                      <td>
-                        <div className="sd-seg-inline sd-seg-compact">
-                          <div className="sd-seg-inline-bar">
-                            <Progress
-                              label={`Cache hit ${row.cacheHitPct}%`}
-                              presentation="segmented"
-                              segments={10}
-                              value={row.cacheHitPct}
-                              max={100}
-                            />
-                          </div>
-                          <span className="sd-muted-small sd-mono sd-tabular">
-                            {row.cacheHitPct}%
-                          </span>
-                        </div>
-                      </td>
-                      <td className="sd-tabular" data-align="right">
-                        {isSubOnly ? (
-                          <span className="sd-runtime-chip">SUBSCRIPTION</span>
-                        ) : (
-                          formatMinorAmount(row.apiMinor, "USD", 6)
-                        )}
-                      </td>
-                      <td>
-                        {isSubOnly ? (
-                          <span className="sd-muted-small sd-mono">—</span>
-                        ) : (
-                          <div className="sd-seg-inline sd-seg-compact">
-                            <div className="sd-seg-inline-bar">
-                              <Progress
-                                label={`Spend share ${sharePct}%`}
-                                presentation="segmented"
-                                segments={10}
-                                value={sharePct}
-                                max={100}
-                              />
-                            </div>
-                            <span className="sd-muted-small sd-mono sd-tabular">{sharePct}%</span>
-                          </div>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
+                {spendByEmployee.map((row) => (
+                  <EmployeeSpendTableRow
+                    key={row.agentId}
+                    row={row}
+                    totalEmpApiMinor={totalEmpApiMinor}
+                    agents={agents}
+                    workItems={workItems}
+                    shifts={shifts}
+                    activePauses={activePauses}
+                    onOpenEmployeeDesk={onOpenEmployeeDesk}
+                  />
+                ))}
               </tbody>
             </table>
           </div>

@@ -1,5 +1,5 @@
 import { Badge, Button, Progress, Status, TextField } from "@openboa/yogurt";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { BudgetStatusSnapshot } from "../../api/types";
 import { useCompany } from "../../state/companyStore";
 import {
@@ -8,6 +8,14 @@ import {
   formatMinorAmount,
   humanActorName,
 } from "../../state/format";
+import styles from "./finance.module.css";
+
+interface GuardrailsDraft {
+  companyUsd: string;
+  companyTokensM: string;
+  agentUsd: string;
+  agentTokensM: string;
+}
 
 function formatMillionsDraft(raw: number): string {
   if (!Number.isFinite(raw) || raw <= 0) return "0";
@@ -21,29 +29,27 @@ function parseNonNegativeLimit(raw: string): number | null {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
 
+function draftFromBudgetStatus(budgetStatus: BudgetStatusSnapshot): GuardrailsDraft {
+  return {
+    companyUsd: formatMillionsDraft(budgetStatus.company.usd_limit_minor),
+    companyTokensM: formatMillionsDraft(budgetStatus.company.tokens_limit),
+    agentUsd: formatMillionsDraft(budgetStatus.defaults.agent_daily_usd_minor),
+    agentTokensM: formatMillionsDraft(budgetStatus.defaults.agent_daily_tokens),
+  };
+}
+
 export function BudgetGuardrailsCard({
   budgetStatus,
 }: {
   budgetStatus: BudgetStatusSnapshot | null | undefined;
 }) {
   const { client, connected, data, refreshAll, pushToast } = useCompany();
-  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState<GuardrailsDraft | null>(null);
   const [saving, setSaving] = useState(false);
-  const [companyUsd, setCompanyUsd] = useState("200");
-  const [companyTokensM, setCompanyTokensM] = useState("100");
-  const [agentUsd, setAgentUsd] = useState("50");
-  const [agentTokensM, setAgentTokensM] = useState("30");
-
-  useEffect(() => {
-    if (!budgetStatus || editing) return;
-    setCompanyUsd(formatMillionsDraft(budgetStatus.company.usd_limit_minor));
-    setCompanyTokensM(formatMillionsDraft(budgetStatus.company.tokens_limit));
-    setAgentUsd(formatMillionsDraft(budgetStatus.defaults.agent_daily_usd_minor));
-    setAgentTokensM(formatMillionsDraft(budgetStatus.defaults.agent_daily_tokens));
-  }, [budgetStatus, editing]);
 
   if (!budgetStatus) return null;
 
+  const editing = draft !== null;
   const usdPct =
     budgetStatus.company.usd_limit_minor > 0
       ? Math.min(
@@ -65,12 +71,16 @@ export function BudgetGuardrailsCard({
     (r) => r.has_override || r.paused_until_ns,
   );
 
+  const handleToggleEdit = () => {
+    setDraft((current) => (current ? null : draftFromBudgetStatus(budgetStatus)));
+  };
+
   const handleSave = async () => {
-    if (!client || !connected || !data.configSnapshot) return;
-    const cUsd = parseNonNegativeLimit(companyUsd);
-    const cTok = parseNonNegativeLimit(companyTokensM);
-    const aUsd = parseNonNegativeLimit(agentUsd);
-    const aTok = parseNonNegativeLimit(agentTokensM);
+    if (!client || !connected || !data.configSnapshot || !draft) return;
+    const cUsd = parseNonNegativeLimit(draft.companyUsd);
+    const cTok = parseNonNegativeLimit(draft.companyTokensM);
+    const aUsd = parseNonNegativeLimit(draft.agentUsd);
+    const aTok = parseNonNegativeLimit(draft.agentTokensM);
     if (cUsd === null || cTok === null || aUsd === null || aTok === null) {
       pushToast("Enter plain non-negative numbers (no $, commas, or text) for all budget limits.");
       return;
@@ -88,7 +98,7 @@ export function BudgetGuardrailsCard({
           },
         },
       });
-      setEditing(false);
+      setDraft(null);
       pushToast("Updated daily budget guardrails.");
       await refreshAll();
     } catch (err) {
@@ -102,14 +112,14 @@ export function BudgetGuardrailsCard({
     <section className="sd-settings-section" aria-label="Daily budget guardrails">
       <header className="sd-settings-section-head">
         <div className="sd-attention-top">
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <div className="sd-row-8">
             <span>Daily Budget Guardrails</span>
             <Status
               tone={budgetStatus.enabled ? "success" : "neutral"}
               label={budgetStatus.enabled ? "Active" : "Disabled"}
             />
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <div className="sd-row-8">
             <span className="sd-muted-small sd-tabular">
               UTC reset{resetRel ? ` ${resetRel}` : " at 00:00Z"}
             </span>
@@ -118,7 +128,7 @@ export function BudgetGuardrailsCard({
               size="compact"
               emphasis="soft"
               disabled={!connected}
-              onClick={() => setEditing((v) => !v)}
+              onClick={handleToggleEdit}
             >
               {editing ? "Close" : "Edit limits"}
             </Button>
@@ -126,7 +136,7 @@ export function BudgetGuardrailsCard({
         </div>
       </header>
 
-      <div style={{ padding: 14, display: "flex", flexDirection: "column", gap: 12 }}>
+      <div className="sd-p-14 sd-stack-12">
         <div className="sd-diag-grid">
           <div className="sd-diag-tile">
             <span className="sd-coord-cap">Company Daily USD</span>
@@ -146,31 +156,39 @@ export function BudgetGuardrailsCard({
           </div>
         </div>
 
-        {editing && (
-          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
+        {draft && (
+          <div className={styles.guardrailsFormRow}>
             <TextField
               label="Company USD/day"
               size="compact"
-              value={companyUsd}
-              onChange={(e) => setCompanyUsd(e.target.value)}
+              value={draft.companyUsd}
+              onChange={(e) =>
+                setDraft((prev) => (prev ? { ...prev, companyUsd: e.target.value } : prev))
+              }
             />
             <TextField
               label="Company M tokens/day"
               size="compact"
-              value={companyTokensM}
-              onChange={(e) => setCompanyTokensM(e.target.value)}
+              value={draft.companyTokensM}
+              onChange={(e) =>
+                setDraft((prev) => (prev ? { ...prev, companyTokensM: e.target.value } : prev))
+              }
             />
             <TextField
               label="Default employee USD/day"
               size="compact"
-              value={agentUsd}
-              onChange={(e) => setAgentUsd(e.target.value)}
+              value={draft.agentUsd}
+              onChange={(e) =>
+                setDraft((prev) => (prev ? { ...prev, agentUsd: e.target.value } : prev))
+              }
             />
             <TextField
               label="Default employee M tokens/day"
               size="compact"
-              value={agentTokensM}
-              onChange={(e) => setAgentTokensM(e.target.value)}
+              value={draft.agentTokensM}
+              onChange={(e) =>
+                setDraft((prev) => (prev ? { ...prev, agentTokensM: e.target.value } : prev))
+              }
             />
             <Button
               type="button"

@@ -476,7 +476,7 @@ describe("Wave 3 Minimal Board Client UI Upgrades & Bugfixes (REQ-CW3-05)", () =
     // Open Company -> Semi-Detail -> Open Desk -> 7-Day Scorecard renders 90% & 75%.
     fireEvent.click(screen.getByRole("button", { name: /^Company$/i, hidden: true }));
     await waitFor(() => expect(screen.getAllByText(/CEO Lead/i).length).toBeGreaterThan(0));
-    fireEvent.click(screen.getAllByText(/CEO Lead/i)[0]);
+    fireEvent.click(screen.getAllByText(/CEO Lead/i)[0]!);
     const openDeskBtn = await screen.findByRole("button", { name: /Open Desk/i });
     fireEvent.click(openDeskBtn);
     await waitFor(() => {

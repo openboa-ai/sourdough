@@ -287,7 +287,7 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
         granted_by: "board:owner",
         reason: "",
         expires_at_ns: null,
-        statements: policies[1].statements!,
+        statements: policies[1]!.statements!,
       },
       {
         binding_id: "b2",
@@ -318,7 +318,7 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
         granted_by: "board:owner",
         reason: "",
         expires_at_ns: null,
-        statements: policies[0].statements!,
+        statements: policies[0]!.statements!,
       },
       {
         binding_id: "b4",
@@ -403,6 +403,6 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
     };
     const resolved = resolvePermissionPresetsForConnector(connector, [backendPreset]);
     expect(resolved.map((p) => p.preset_id)).toEqual(["read_only", "standard"]);
-    expect(resolved[0].action_patterns).toEqual(["connector.demo_service.get_diagnostics"]);
+    expect(resolved[0]?.action_patterns).toEqual(["connector.demo_service.get_diagnostics"]);
   });
 });

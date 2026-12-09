@@ -1,7 +1,73 @@
 import { Badge, Button, EmptyResult, Status } from "@openboa/yogurt";
 import { useState } from "react";
+import type { AgentItem, InboxItem } from "../../api/types";
 import { useCompany } from "../../state/companyStore";
 import { formatNsDateTime, humanActorName } from "../../state/format";
+import styles from "./system.module.css";
+
+function inboxStateTone(state: string): "danger" | "brand" | "success" | "neutral" {
+  if (state === "dead_letter") return "danger";
+  if (state === "running") return "brand";
+  if (state === "done") return "success";
+  return "neutral";
+}
+
+function InboxRecoveryRow({
+  item,
+  agents,
+  busy,
+  onInboxOp,
+}: {
+  item: InboxItem;
+  agents: AgentItem[];
+  busy: boolean;
+  onInboxOp: (itemId: string, op: "retry" | "cancel") => void;
+}) {
+  const canRecover = item.state === "dead_letter" || item.state === "queued";
+  const errorSuffix = item.last_error ? ` · ${item.last_error}` : "";
+
+  return (
+    <tr>
+      <td>
+        <span className="sd-label">{humanActorName(item.agent_id, agents)}</span>
+        <span className="sd-acct-subcode">
+          {item.topic}
+          {errorSuffix}
+        </span>
+      </td>
+      <td className="sd-tabular">{item.attempt_count}</td>
+      <td className="sd-tabular">{formatNsDateTime(item.updated_at_ns)}</td>
+      <td>
+        <Status tone={inboxStateTone(item.state)} label={item.state.replace(/_/g, " ")} />
+      </td>
+      <td data-align="right">
+        {canRecover && (
+          <div className="sd-section-actions sd-justify-end">
+            <Button
+              type="button"
+              emphasis="quiet"
+              size="compact"
+              disabled={busy}
+              onClick={() => onInboxOp(item.item_id, "retry")}
+            >
+              Retry
+            </Button>
+            <Button
+              type="button"
+              emphasis="quiet"
+              tone="danger"
+              size="compact"
+              disabled={busy}
+              onClick={() => onInboxOp(item.item_id, "cancel")}
+            >
+              Cancel
+            </Button>
+          </div>
+        )}
+      </td>
+    </tr>
+  );
+}
 
 export function SystemPoliciesRecoveryTab() {
   const { client, data, refreshAll, pushToast } = useCompany();
@@ -37,14 +103,13 @@ export function SystemPoliciesRecoveryTab() {
               Active operational alerts ({activeAlerts.length})
             </span>
           </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            {activeAlerts.map((al, idx) => (
+          <div className="sd-stack-8">
+            {activeAlerts.map((al) => (
               <div
-                key={`${al.kind}-${al.resource_ref}-${idx}`}
-                className="sd-policy-rule-row"
-                style={{ justifyContent: "space-between", padding: "10px 14px" }}
+                key={`${al.kind}-${al.resource_ref}-${al.severity}-${al.summary}`}
+                className={`sd-policy-rule-row ${styles.policyRowSpaced}`}
               >
-                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                <div className="sd-row-10 sd-wrap">
                   <Badge tone={al.severity === "danger" ? "danger" : "warning"}>
                     {al.kind.replace(/_/g, " ")}
                   </Badge>
@@ -67,7 +132,7 @@ export function SystemPoliciesRecoveryTab() {
         {data.policies.length === 0 ? (
           <EmptyResult empty="No dynamic policies configured yet." />
         ) : (
-          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="sd-stack-12">
             {data.policies.map((p) => (
               <div key={p.policy_id} className="sd-settings-section">
                 <header className="sd-settings-section-head">
@@ -81,7 +146,7 @@ export function SystemPoliciesRecoveryTab() {
                   </div>
                 </header>
                 {(p.statements ?? []).length === 0 ? (
-                  <div style={{ padding: "12px 16px" }}>
+                  <div className="sd-pad-card">
                     <span className="sd-muted-small">{p.description || "No statements."}</span>
                   </div>
                 ) : (
@@ -125,56 +190,13 @@ export function SystemPoliciesRecoveryTab() {
               </thead>
               <tbody>
                 {data.inboxItems.slice(0, 30).map((it) => (
-                  <tr key={it.item_id}>
-                    <td>
-                      <span className="sd-label">{humanActorName(it.agent_id, data.agents)}</span>
-                      <span className="sd-acct-subcode">
-                        {it.topic}
-                        {it.last_error ? ` · ${it.last_error}` : ""}
-                      </span>
-                    </td>
-                    <td className="sd-tabular">{it.attempt_count}</td>
-                    <td className="sd-tabular">{formatNsDateTime(it.updated_at_ns)}</td>
-                    <td>
-                      <Status
-                        tone={
-                          it.state === "dead_letter"
-                            ? "danger"
-                            : it.state === "running"
-                              ? "brand"
-                              : it.state === "done"
-                                ? "success"
-                                : "neutral"
-                        }
-                        label={it.state.replace(/_/g, " ")}
-                      />
-                    </td>
-                    <td data-align="right">
-                      {(it.state === "dead_letter" || it.state === "queued") && (
-                        <div className="sd-section-actions" style={{ justifyContent: "flex-end" }}>
-                          <Button
-                            type="button"
-                            emphasis="quiet"
-                            size="compact"
-                            disabled={busyInboxId === it.item_id}
-                            onClick={() => void handleInboxOp(it.item_id, "retry")}
-                          >
-                            Retry
-                          </Button>
-                          <Button
-                            type="button"
-                            emphasis="quiet"
-                            tone="danger"
-                            size="compact"
-                            disabled={busyInboxId === it.item_id}
-                            onClick={() => void handleInboxOp(it.item_id, "cancel")}
-                          >
-                            Cancel
-                          </Button>
-                        </div>
-                      )}
-                    </td>
-                  </tr>
+                  <InboxRecoveryRow
+                    key={it.item_id}
+                    item={it}
+                    agents={data.agents}
+                    busy={busyInboxId === it.item_id}
+                    onInboxOp={(itemId, op) => void handleInboxOp(itemId, op)}
+                  />
                 ))}
               </tbody>
             </table>

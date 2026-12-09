@@ -4,6 +4,26 @@ import { validateControlPlaneUrl } from "../api/connection";
 import { useCompany } from "../state/companyStore";
 import { isDesktopWebView } from "../state/format";
 
+type UrlValidationResult = ReturnType<typeof validateControlPlaneUrl>;
+
+const URL_HELP_TEXT =
+  "Accepts only http://127.0.0.1:<port> or TLS https://<host>[:port]. Plaintext remote HTTP is blocked.";
+
+function urlBadgeLabel(validation: UrlValidationResult): string {
+  if (!validation.ok) return "Check URL";
+  return validation.isLoopback ? "Local loopback" : "Remote HTTPS";
+}
+
+function urlFieldHint(
+  validation: UrlValidationResult,
+  urlInput: string,
+): { error: string } | { help: string } {
+  if (!validation.ok && urlInput.trim()) {
+    return { error: validation.error };
+  }
+  return { help: URL_HELP_TEXT };
+}
+
 export function ConnectionScreen() {
   const { baseUrl, connecting, connectionError, appearance, toggleAppearance, connect } =
     useCompany();
@@ -12,6 +32,9 @@ export function ConnectionScreen() {
   const [localError, setLocalError] = useState<string | null>(null);
 
   const validation = validateControlPlaneUrl(urlInput);
+  const urlMessaging = urlFieldHint(validation, urlInput);
+  const displayError = localError ?? connectionError;
+  const isDark = appearance === "dark";
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -36,37 +59,30 @@ export function ConnectionScreen() {
             </div>
           </div>
           <IconButton
-            icon={appearance === "dark" ? "sun" : "moon"}
-            label={appearance === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+            icon={isDark ? "sun" : "moon"}
+            label={isDark ? "Switch to light mode" : "Switch to dark mode"}
             emphasis="soft"
             onClick={toggleAppearance}
           />
         </header>
 
-        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+        <div className="sd-stack-4">
           <div className="sd-attention-top">
             <span className="sd-label">Attach to Control Plane</span>
             <Badge tone={validation.ok ? "neutral" : "warning"} dot={false}>
-              {validation.ok
-                ? validation.isLoopback
-                  ? "Local loopback"
-                  : "Remote HTTPS"
-                : "Check URL"}
+              {urlBadgeLabel(validation)}
             </Badge>
           </div>
-          <p className="sd-muted-small" style={{ margin: 0 }}>
+          <p className="sd-muted-small sd-m-0">
             Your company runs independently 24/7. Closing this client never pauses or stops
             autonomous employees.
           </p>
         </div>
 
-        <form
-          onSubmit={(e) => void handleSubmit(e)}
-          style={{ display: "flex", flexDirection: "column", gap: 14 }}
-        >
-          {(localError || connectionError) && (
+        <form onSubmit={(e) => void handleSubmit(e)} className="sd-stack-14">
+          {displayError && (
             <Notice tone="danger" title="Connection failed">
-              {localError ?? connectionError}
+              {displayError}
             </Notice>
           )}
 
@@ -75,12 +91,7 @@ export function ConnectionScreen() {
             label="Control Plane URL"
             placeholder="http://127.0.0.1:8080"
             value={urlInput}
-            error={!validation.ok && urlInput.trim() ? validation.error : undefined}
-            help={
-              validation.ok || !urlInput.trim()
-                ? "Accepts only http://127.0.0.1:<port> or TLS https://<host>[:port]. Plaintext remote HTTP is blocked."
-                : undefined
-            }
+            {...urlMessaging}
             onChange={(e) => {
               setUrlInput(e.target.value);
               setLocalError(null);

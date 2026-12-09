@@ -1,19 +1,52 @@
 import { Button, EmptyResult, Status } from "@openboa/yogurt";
 import { useState } from "react";
+import type { ConnectorItem, OutboxItem } from "../../api/types";
 import { ConsequenceConfirmDialog } from "../../components/ConsequenceConfirmDialog";
 import { useCompany } from "../../state/companyStore";
 import { humanActorName } from "../../state/format";
+
+type PendingOutboxResolution = {
+  outboxId: string;
+  actionName: string;
+  idempotencyKey: string;
+  outcome: "succeeded" | "failed";
+};
+
+function outboxStatusTone(
+  state: OutboxItem["state"],
+): "success" | "warning" | "danger" | "neutral" {
+  if (state === "succeeded") return "success";
+  if (state === "outcome_unknown") return "warning";
+  if (state === "failed") return "danger";
+  return "neutral";
+}
+
+function inboundStatusProps(conn: ConnectorItem): {
+  tone: "success" | "warning" | "neutral";
+  label: string;
+} {
+  if (conn.inbound_mode === "stream") {
+    return {
+      tone: conn.stream_status === "connected" ? "success" : "warning",
+      label: conn.stream_status ?? "starting",
+    };
+  }
+  const label =
+    conn.webhook_secret_present === false && conn.inbound_mode === "webhook"
+      ? "webhook secret missing"
+      : "listening";
+  return {
+    tone: conn.status === "active" ? "success" : "neutral",
+    label,
+  };
+}
 
 export function AppsOutboxTab() {
   const { connected, client, data, sseState, refreshAll, pushToast } = useCompany();
 
   const [reconcilingKey, setReconcilingKey] = useState<string | null>(null);
-  const [pendingOutboxResolution, setPendingOutboxResolution] = useState<{
-    outboxId: string;
-    actionName: string;
-    idempotencyKey: string;
-    outcome: "succeeded" | "failed";
-  } | null>(null);
+  const [pendingOutboxResolution, setPendingOutboxResolution] =
+    useState<PendingOutboxResolution | null>(null);
   const offline = !connected || !client;
 
   const unknownCount = data.outbox.filter((o) => o.state === "outcome_unknown").length;
@@ -61,7 +94,7 @@ export function AppsOutboxTab() {
   };
 
   return (
-    <div className="sd-system-wide" aria-label="Outbox and inbound streams">
+    <section className="sd-system-wide" aria-label="Outbox and inbound streams">
       <div className="sd-kpi-strip">
         <div className="sd-kpi-cell">
           <span className="sd-kpi-label">Unknown holds</span>
@@ -114,22 +147,11 @@ export function AppsOutboxTab() {
                     </td>
                     <td>{humanActorName(o.actor_id, data.agents)}</td>
                     <td>
-                      <Status
-                        tone={
-                          o.state === "succeeded"
-                            ? "success"
-                            : o.state === "outcome_unknown"
-                              ? "warning"
-                              : o.state === "failed"
-                                ? "danger"
-                                : "neutral"
-                        }
-                        label={o.state.replace(/_/g, " ")}
-                      />
+                      <Status tone={outboxStatusTone(o.state)} label={o.state.replace(/_/g, " ")} />
                     </td>
                     <td data-align="right">
                       {o.state === "outcome_unknown" && (
-                        <div className="sd-section-actions" style={{ justifyContent: "flex-end" }}>
+                        <div className="sd-section-actions sd-justify-end">
                           <Button
                             type="button"
                             emphasis="filled"
@@ -203,33 +225,18 @@ export function AppsOutboxTab() {
                 </tr>
               </thead>
               <tbody>
-                {inboundConnectors.map((conn) => (
-                  <tr key={conn.connector_id}>
-                    <td className="sd-label">{conn.name}</td>
-                    <td className="sd-mono">{conn.inbound_mode}</td>
-                    <td>
-                      <Status
-                        tone={
-                          conn.inbound_mode === "stream"
-                            ? conn.stream_status === "connected"
-                              ? "success"
-                              : "warning"
-                            : conn.status === "active"
-                              ? "success"
-                              : "neutral"
-                        }
-                        label={
-                          conn.inbound_mode === "stream"
-                            ? (conn.stream_status ?? "starting")
-                            : conn.webhook_secret_present === false &&
-                                conn.inbound_mode === "webhook"
-                              ? "webhook secret missing"
-                              : "listening"
-                        }
-                      />
-                    </td>
-                  </tr>
-                ))}
+                {inboundConnectors.map((conn) => {
+                  const status = inboundStatusProps(conn);
+                  return (
+                    <tr key={conn.connector_id}>
+                      <td className="sd-label">{conn.name}</td>
+                      <td className="sd-mono">{conn.inbound_mode}</td>
+                      <td>
+                        <Status tone={status.tone} label={status.label} />
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -251,6 +258,6 @@ export function AppsOutboxTab() {
           onConfirm={handleResolveOutboxConfirmed}
         />
       )}
-    </div>
+    </section>
   );
 }

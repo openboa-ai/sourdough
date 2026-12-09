@@ -77,10 +77,10 @@ export class AdminApiError extends Error {
       this.hint = hintOrDetails;
     } else {
       this.detail = hintOrDetails?.detail ?? message;
-      this.hint = hintOrDetails?.hint;
-      this.retryable = hintOrDetails?.retryable;
-      this.retryClass = hintOrDetails?.retryClass;
-      this.traceId = hintOrDetails?.traceId;
+      if (hintOrDetails?.hint !== undefined) this.hint = hintOrDetails.hint;
+      if (hintOrDetails?.retryable !== undefined) this.retryable = hintOrDetails.retryable;
+      if (hintOrDetails?.retryClass !== undefined) this.retryClass = hintOrDetails.retryClass;
+      if (hintOrDetails?.traceId !== undefined) this.traceId = hintOrDetails.traceId;
     }
   }
 }
@@ -157,7 +157,7 @@ function normalizeConnectorView(
 ): ConnectorViewResponse {
   return {
     data: raw.data,
-    error_hint: raw.error_hint,
+    ...(raw.error_hint !== undefined ? { error_hint: raw.error_hint } : {}),
     stale: raw.stale,
     view_id: raw.view_id,
     connector: typeof raw.connector === "string" ? raw.connector : connectorName,
@@ -300,12 +300,15 @@ function parseProblemObject(response: Response, obj: JsonObject): AdminApiError 
     readNonEmptyString(obj, "detail") ??
     readNonEmptyString(obj, "title") ??
     `Request failed with HTTP ${response.status}`;
+  const hint = readNonEmptyString(obj, "hint");
+  const retryClass = readNonEmptyString(obj, "retry_class");
+  const traceId = readNonEmptyString(obj, "trace_id");
   return new AdminApiError(status, code, detail, {
     detail,
-    hint: readNonEmptyString(obj, "hint"),
-    retryable: typeof obj.retryable === "boolean" ? obj.retryable : undefined,
-    retryClass: readNonEmptyString(obj, "retry_class"),
-    traceId: readNonEmptyString(obj, "trace_id"),
+    ...(hint !== undefined ? { hint } : {}),
+    ...(typeof obj.retryable === "boolean" ? { retryable: obj.retryable } : {}),
+    ...(retryClass !== undefined ? { retryClass } : {}),
+    ...(traceId !== undefined ? { traceId } : {}),
   });
 }
 
@@ -518,7 +521,7 @@ export class SourdoughAdminClient {
       (ctx) =>
         this.raw.GET("/v1/admin/digest", {
           ...ctx,
-          params: sinceNs !== undefined ? { query: { since_ns: sinceNs } } : undefined,
+          ...(sinceNs !== undefined ? { params: { query: { since_ns: sinceNs } } } : {}),
         }),
       opts,
     );
@@ -563,6 +566,11 @@ export class SourdoughAdminClient {
       actorId?: string;
     },
   ): Promise<T> {
+    const requestOpts: RequestOptions = {
+      ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+      ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      ...(options?.actorId !== undefined ? { actorId: options.actorId } : {}),
+    };
     const res = await this.exec<Schemas["AdminActionCallResponse"]>(
       (ctx) =>
         this.raw.POST("/v1/admin/actions/call", {
@@ -570,11 +578,13 @@ export class SourdoughAdminClient {
           body: {
             action,
             args,
-            idempotency_key: options?.idempotencyKey,
+            ...(options?.idempotencyKey !== undefined
+              ? { idempotency_key: options.idempotencyKey }
+              : {}),
             dry_run: options?.dryRun ?? false,
           },
         }),
-      { signal: options?.signal, timeoutMs: options?.timeoutMs, actorId: options?.actorId },
+      requestOpts,
     );
     if (!isActionPayload<T>(res.data)) {
       throw new AdminApiError(
@@ -615,9 +625,13 @@ export class SourdoughAdminClient {
           ...ctx,
           body: {
             team: payload.team,
-            repo_files_b64: payload.repo_files_b64,
+            ...(payload.repo_files_b64 !== undefined
+              ? { repo_files_b64: payload.repo_files_b64 }
+              : {}),
             start: payload.start ?? false,
-            kickoff_message: payload.kickoff_message,
+            ...(payload.kickoff_message !== undefined
+              ? { kickoff_message: payload.kickoff_message }
+              : {}),
           },
         }),
       opts,
@@ -717,7 +731,9 @@ export class SourdoughAdminClient {
           body: {
             path: payload.path,
             content: payload.content,
-            expected_blob_sha: payload.expected_blob_sha,
+            ...(payload.expected_blob_sha !== undefined
+              ? { expected_blob_sha: payload.expected_blob_sha }
+              : {}),
             message: payload.message ?? "",
           },
         }),
@@ -759,7 +775,7 @@ export class SourdoughAdminClient {
       (ctx) =>
         this.raw.GET("/v1/admin/repos/branches", {
           ...ctx,
-          params: prefix ? { query: { prefix } } : undefined,
+          ...(prefix ? { params: { query: { prefix } } } : {}),
         }),
       opts,
     );

@@ -316,7 +316,7 @@ function buildBoardRelayStep(
     caption: hasElicit ? "Input required" : boardEscalated ? "Sign-off" : "Oversight",
     avatarState: "ready",
     tone: hasElicit || boardEscalated ? "warning" : "neutral",
-    edgeLabel: hasPriorStep ? boardEdge : undefined,
+    ...(hasPriorStep ? { edgeLabel: boardEdge } : {}),
     edgeActive: hasElicit || boardEscalated,
   };
 }
@@ -351,11 +351,11 @@ function appendAgentRelayStep(
     id: key,
     agentId: norm,
     name: humanActorName(norm, ctx.agents),
-    caption: opts.caption,
+    ...(opts.caption !== undefined ? { caption: opts.caption } : {}),
     avatarState: state,
     tone: opts.tone ?? toneForAvatarState(state),
-    edgeLabel: opts.edgeLabel,
-    edgeActive: opts.edgeActive,
+    ...(opts.edgeLabel !== undefined ? { edgeLabel: opts.edgeLabel } : {}),
+    ...(opts.edgeActive !== undefined ? { edgeActive: opts.edgeActive } : {}),
   });
 }
 
@@ -378,7 +378,7 @@ function appendPeerReviewerStep(
   const reviewEdgeBase = tokLabel ? `REVIEW · ${tokLabel}` : "PEER REVIEW";
   appendAgentRelayStep(ctx, peerReviewer, {
     caption: work.status === "in_review" ? "Reviewing" : "Reviewer",
-    edgeLabel: ctx.steps.length > 0 ? reviewEdgeBase : undefined,
+    ...(ctx.steps.length > 0 ? { edgeLabel: reviewEdgeBase } : {}),
     edgeActive: work.status === "in_review",
     tone: work.status === "in_review" ? "warning" : "neutral",
   });
@@ -411,7 +411,7 @@ export function deriveWorkRelaySteps(input: {
   if (assigneeNorm) {
     appendAgentRelayStep(ctx, assigneeNorm, {
       caption: assigneeCaptionForWork(work, tokLabel),
-      edgeLabel: ctx.steps.length > 0 ? (upstream?.edgeLabel ?? "HANDOFF") : undefined,
+      ...(ctx.steps.length > 0 ? { edgeLabel: upstream?.edgeLabel ?? "HANDOFF" } : {}),
       edgeActive: work.status === "in_progress" || work.status === "in_review",
       tone: assigneeToneForWork(work.status),
     });

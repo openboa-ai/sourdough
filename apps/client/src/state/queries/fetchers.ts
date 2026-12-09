@@ -5,6 +5,7 @@ import type {
   AppViewSummary,
   AuditEntryItem,
   CompanyWidgetBlockSpec,
+  CompanyWidgetManifest,
   IncomeStatementReport,
   LedgerAccountItem,
   LedgerTxItem,
@@ -95,32 +96,38 @@ function parseAppViewBlock(raw: RawAppViewBlock): CompanyWidgetBlockSpec | null 
   };
 }
 
+function buildWidgetManifest(
+  view: AppViewSummary,
+  blocks: CompanyWidgetBlockSpec[],
+  description: string | undefined,
+): CompanyWidgetManifest | null {
+  if (blocks.length === 0) return null;
+  const manifest: CompanyWidgetManifest = {
+    id: view.id,
+    title: view.title,
+    blocks,
+  };
+  if (description !== undefined) manifest.description = description;
+  if (view.refresh_seconds != null) manifest.refresh_seconds = view.refresh_seconds;
+  return manifest;
+}
+
 export function mapAppViewSummary(view: AppViewSummary): LoadedRepoWidget {
   const blocks: CompanyWidgetBlockSpec[] = [];
-  if (Array.isArray(view.blocks)) {
-    for (const rawBlock of view.blocks) {
-      const parsed = parseAppViewBlock(rawBlock);
-      if (parsed) blocks.push(parsed);
-    }
+  for (const rawBlock of view.blocks ?? []) {
+    const parsed = parseAppViewBlock(rawBlock);
+    if (parsed) blocks.push(parsed);
   }
-  const manifest =
-    blocks.length > 0
-      ? {
-          id: view.id,
-          title: view.title,
-          description: view.description || undefined,
-          refresh_seconds: view.refresh_seconds ?? undefined,
-          blocks,
-        }
-      : null;
-  return {
+  const description = view.description || undefined;
+  const widget: LoadedRepoWidget = {
     id: view.id,
     path: view.path,
     title: view.title,
-    description: view.description || undefined,
-    manifest,
-    parseError: view.parse_error ?? undefined,
+    manifest: buildWidgetManifest(view, blocks, description),
   };
+  if (description !== undefined) widget.description = description;
+  if (view.parse_error != null) widget.parseError = view.parse_error;
+  return widget;
 }
 
 type SliceFetcher<K extends SnapshotSliceId> = (

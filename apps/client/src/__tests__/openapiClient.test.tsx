@@ -67,7 +67,7 @@ describe("OpenAPI generated schema & openapi-fetch typed client", () => {
           url,
           method: init?.method ?? "GET",
           headers,
-          body: typeof init?.body === "string" ? init.body : undefined,
+          ...(typeof init?.body === "string" ? { body: init.body } : {}),
         });
 
         if (url.endsWith("/v1/admin/status")) {

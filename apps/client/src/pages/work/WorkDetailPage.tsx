@@ -12,8 +12,9 @@ import {
   TextField,
 } from "@openboa/yogurt";
 import { MarkdownView } from "@openboa/yogurt/agent-kit";
-import { type FormEvent, useEffect, useState } from "react";
-import type { WorkItem } from "../../api/types";
+import { useQuery } from "@tanstack/react-query";
+import { type FormEvent, useState } from "react";
+import type { AgentItem, JsonObject, WorkEntryItem, WorkItem } from "../../api/types";
 import { ConsequenceConfirmDialog } from "../../components/ConsequenceConfirmDialog";
 import { approveWorkProposal, useCompany } from "../../state/companyStore";
 import {
@@ -31,7 +32,10 @@ import {
 import { deriveWorkRelaySteps } from "../../state/graph";
 import { AgentRelay } from "../../ui/AgentRelay";
 import { WorkActivityThread } from "./WorkActivityThread";
+import styles from "./WorkDetail.module.css";
 import { WorkMetaRail } from "./WorkMetaRail";
+
+type OutcomeVerdict = "exceeded" | "met" | "missed" | "mixed";
 
 const VERDICT_OPTIONS = [
   { id: "exceeded", label: "Exceeded target" },
@@ -40,10 +44,14 @@ const VERDICT_OPTIONS = [
   { id: "missed", label: "Missed target" },
 ];
 
-export function deriveVerificationBadge(entry: {
-  author_id: string;
-  meta?: Record<string, unknown> | null;
-}): { tone: "success" | "danger" | "neutral"; label: string } {
+function isOutcomeVerdict(value: string): value is OutcomeVerdict {
+  return value === "exceeded" || value === "met" || value === "missed" || value === "mixed";
+}
+
+export function deriveVerificationBadge(entry: { author_id: string; meta?: JsonObject | null }): {
+  tone: "success" | "danger" | "neutral";
+  label: string;
+} {
   const isSystem = entry.author_id === "system";
   const passed = entry.meta?.passed;
   if (isSystem) {
@@ -61,8 +69,380 @@ export function deriveVerificationBadge(entry: {
   return { tone: "neutral", label: "Employee reported" };
 }
 
-export function WorkDetailPage({ workId }: { workId: string }) {
+function resolveChildWorkItems(details: WorkItem, allWork: readonly WorkItem[]) {
+  if (details.children && details.children.length > 0) {
+    return details.children;
+  }
+  return allWork
+    .filter((w) => w.parent_id === details.work_id)
+    .map((w) => ({
+      work_id: w.work_id,
+      kind: w.kind ?? ("work" as const),
+      title: w.title,
+      status: w.status,
+      assignee_id: w.assignee_id,
+      outcome_status: w.outcome_status ?? ("none" as const),
+    }));
+}
+
+function WorkOutcomeSection({
+  details,
+  canRecordOutcome,
+  outcomeOpen,
+  verdict,
+  summary,
+  followUpTitle,
+  recordingOutcome,
+  onToggleOpen,
+  onVerdictChange,
+  onSummaryChange,
+  onFollowUpTitleChange,
+  onSubmit,
+}: {
+  details: WorkItem;
+  canRecordOutcome: boolean;
+  outcomeOpen: boolean;
+  verdict: OutcomeVerdict;
+  summary: string;
+  followUpTitle: string;
+  recordingOutcome: boolean;
+  onToggleOpen: () => void;
+  onVerdictChange: (next: OutcomeVerdict) => void;
+  onSummaryChange: (next: string) => void;
+  onFollowUpTitleChange: (next: string) => void;
+  onSubmit: (e: FormEvent) => void;
+}) {
+  if (!details.expected_outcome && !details.outcome_summary && !canRecordOutcome) {
+    return null;
+  }
+  return (
+    <section className="sd-card-block">
+      <div className="sd-section-head sd-mb-0">
+        <span className="sd-section-title">Expected &amp; observed outcome</span>
+        {canRecordOutcome && (
+          <Button type="button" emphasis="quiet" size="compact" onClick={onToggleOpen}>
+            {outcomeOpen ? "Close" : "Record outcome"}
+          </Button>
+        )}
+      </div>
+      {details.expected_outcome && (
+        <div>
+          <span className="sd-coord-cap">Expected</span>
+          <p className="sd-md-para sd-mt-2">{details.expected_outcome}</p>
+        </div>
+      )}
+      {details.outcome_summary && (
+        <div>
+          <span className="sd-coord-cap">Observed</span>
+          <p className="sd-md-para sd-mt-2">{details.outcome_summary}</p>
+        </div>
+      )}
+      {outcomeOpen && (
+        <form onSubmit={onSubmit} className="sd-stack-8">
+          <Select
+            label="Observed verdict"
+            hiddenLabel
+            options={VERDICT_OPTIONS}
+            value={verdict}
+            onValueChange={(next) => {
+              if (isOutcomeVerdict(next)) onVerdictChange(next);
+            }}
+          />
+          <Textarea
+            label="Observed business outcome"
+            hiddenLabel
+            rows={3}
+            placeholder="Summarize the actual measured result…"
+            value={summary}
+            onChange={(e) => onSummaryChange(e.target.value)}
+            required
+          />
+          <TextField
+            label="Optional follow-up title"
+            hiddenLabel
+            placeholder="Optional follow-up work title…"
+            value={followUpTitle}
+            onChange={(e) => onFollowUpTitleChange(e.target.value)}
+          />
+          <div className="sd-section-actions">
+            <Button
+              type="submit"
+              emphasis="filled"
+              size="compact"
+              disabled={recordingOutcome || !summary.trim()}
+            >
+              Save outcome
+            </Button>
+          </div>
+        </form>
+      )}
+    </section>
+  );
+}
+
+function WorkVerificationSection({
+  verificationEntries,
+  agents,
+}: {
+  verificationEntries: readonly WorkEntryItem[];
+  agents: readonly AgentItem[];
+}) {
+  if (verificationEntries.length === 0) return null;
+  return (
+    <section className="sd-card-block" aria-label="Mission verification entries">
+      <div className="sd-section-head sd-mb-0">
+        <span className="sd-section-title">
+          Validation &amp; verification receipts ({verificationEntries.length})
+        </span>
+      </div>
+      <div className="sd-signal-list">
+        {verificationEntries.map((entry) => {
+          const badge = deriveVerificationBadge(entry);
+          return (
+            <div key={entry.entry_id} className="sd-policy-rule-row sd-signal-row">
+              <div className="sd-signal-row-copy">
+                <div className="sd-section-actions">
+                  <Status tone={badge.tone} label={badge.label} />
+                  <span className="sd-muted-small">
+                    {entry.author_id === "system"
+                      ? "Control Plane"
+                      : humanActorName(entry.author_id, agents)}
+                  </span>
+                </div>
+                <span className="sd-label">{entry.body}</span>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+function WorkSubItemsSection({
+  workId,
+  childrenItems,
+  allWork,
+  agents,
+  onOpenWorkNew,
+  onOpenWorkDetail,
+}: {
+  workId: string;
+  childrenItems: ReturnType<typeof resolveChildWorkItems>;
+  allWork: readonly WorkItem[];
+  agents: readonly AgentItem[];
+  onOpenWorkNew: (parentId: string) => void;
+  onOpenWorkDetail: (workId: string) => void;
+}) {
+  const doneChildren = childrenItems.filter((c) => c.status === "done").length;
+  const childPct =
+    childrenItems.length > 0 ? Math.round((doneChildren / childrenItems.length) * 100) : 0;
+
+  return (
+    <section className="sd-card-block">
+      <div className="sd-section-head sd-mb-0">
+        <span className="sd-section-title">Sub-items ({childrenItems.length})</span>
+        <div className="sd-section-actions">
+          {childrenItems.length > 0 && (
+            <div className={styles.subItemProgress}>
+              <Progress
+                label={`${doneChildren}/${childrenItems.length}`}
+                value={childPct}
+                max={100}
+              />
+            </div>
+          )}
+          <Button
+            type="button"
+            emphasis="quiet"
+            size="compact"
+            onClick={() => onOpenWorkNew(workId)}
+          >
+            <Icon name="plus" size={14} />
+            <span>Add sub-item</span>
+          </Button>
+        </div>
+      </div>
+
+      {childrenItems.length === 0 ? (
+        <span className="sd-muted-small">No child work items linked under this item.</span>
+      ) : (
+        <List label="Sub-items">
+          {childrenItems.map((child) => {
+            const fullChild = allWork.find((w) => w.work_id === child.work_id);
+            const cst =
+              fullChild && isInternalPeerReview(fullChild, agents)
+                ? { label: "Peer review", tone: "neutral" as const }
+                : humanWorkStatus(child.status);
+            return (
+              <ListRow
+                key={child.work_id}
+                title={child.title}
+                description={humanActorName(child.assignee_id, agents)}
+                onActivate={() => onOpenWorkDetail(child.work_id)}
+                trailing={<Status tone={cst.tone} label={cst.label} />}
+              />
+            );
+          })}
+        </List>
+      )}
+    </section>
+  );
+}
+
+function DependencyChipGroup({
+  heading,
+  ids,
+  lookupTitle,
+  onOpenWorkDetail,
+}: {
+  heading: string;
+  ids: readonly string[];
+  lookupTitle: (id: string) => string;
+  onOpenWorkDetail: (workId: string) => void;
+}) {
+  if (ids.length === 0) return null;
+  return (
+    <div>
+      <span className="sd-coord-cap">{heading}</span>
+      <div className="sd-file-chip-row sd-mt-4">
+        {ids.map((id) => (
+          <Button
+            key={id}
+            type="button"
+            emphasis="quiet"
+            size="compact"
+            className="sd-file-chip"
+            onClick={() => onOpenWorkDetail(id)}
+          >
+            {lookupTitle(id)}
+          </Button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function WorkDependenciesSection({
+  blockedBy,
+  dependents,
+  followsUp,
+  lookupTitle,
+  onOpenWorkDetail,
+}: {
+  blockedBy: readonly string[];
+  dependents: readonly string[];
+  followsUp: readonly string[];
+  lookupTitle: (id: string) => string;
+  onOpenWorkDetail: (workId: string) => void;
+}) {
+  if (blockedBy.length === 0 && dependents.length === 0 && followsUp.length === 0) {
+    return null;
+  }
+  return (
+    <section className="sd-card-block">
+      <span className="sd-section-title">Dependencies &amp; lineage</span>
+      <div className="sd-stack-8">
+        <DependencyChipGroup
+          heading="Blocked by"
+          ids={blockedBy}
+          lookupTitle={lookupTitle}
+          onOpenWorkDetail={onOpenWorkDetail}
+        />
+        <DependencyChipGroup
+          heading="Unblocks on completion"
+          ids={dependents}
+          lookupTitle={lookupTitle}
+          onOpenWorkDetail={onOpenWorkDetail}
+        />
+        <DependencyChipGroup
+          heading="Follows up"
+          ids={followsUp}
+          lookupTitle={lookupTitle}
+          onOpenWorkDetail={onOpenWorkDetail}
+        />
+      </div>
+    </section>
+  );
+}
+
+function WorkHeroHeader({
+  details,
+  statusLabel,
+  statusTone,
+  isBoardApproval,
+  hasOpenBoardElicit,
+  branch,
+  onOpenDiffReview,
+  onOpenConfirmApprove,
+}: {
+  details: WorkItem;
+  statusLabel: string;
+  statusTone: "neutral" | "brand" | "success" | "warning" | "danger";
+  isBoardApproval: boolean;
+  hasOpenBoardElicit: boolean;
+  branch: string | null;
+  onOpenDiffReview: () => void;
+  onOpenConfirmApprove: () => void;
+}) {
+  const health = humanWorkHealth(details.health);
+  const outcome = humanOutcomeStatus(details.outcome_status);
+
+  return (
+    <div className="sd-identity-hero">
+      <div className="sd-stack-6 sd-flex-1">
+        <div className="sd-section-actions">
+          {isBoardApproval || hasOpenBoardElicit ? (
+            <Badge tone="warning">{statusLabel}</Badge>
+          ) : (
+            <Status tone={statusTone} label={statusLabel} />
+          )}
+          <Badge tone={details.priority === 1 ? "danger" : "neutral"} dot={false}>
+            P{details.priority}
+          </Badge>
+          <span className="sd-muted-small">
+            {details.kind === "initiative" ? "Initiative" : "Work"} · v{details.version}
+          </span>
+          {health && <Status tone={health.tone} label={health.label} />}
+          {outcome && <Status tone={outcome.tone} label={outcome.label} />}
+        </div>
+        <h1 className="sd-dossier-title">{details.title}</h1>
+      </div>
+
+      <div className="sd-section-actions">
+        {branch && (
+          <Button type="button" emphasis="quiet" size="compact" onClick={onOpenDiffReview}>
+            Review diff
+          </Button>
+        )}
+        {isBoardApproval && (
+          <Button type="button" emphasis="filled" size="compact" onClick={onOpenConfirmApprove}>
+            {branch ? "Merge & Approve" : "Approve"}
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function buildApproveDialogCopy(title: string, branch: string | null) {
+  if (branch) {
+    return {
+      title: `Merge & approve "${title}"?`,
+      whatChanges: `Atomically merges ${branch} into main, marks work complete, and unblocks dependents.`,
+      confirmLabel: "Merge & Approve",
+    };
+  }
+  return {
+    title: `Approve "${title}"?`,
+    whatChanges: `Marks "${title}" complete and unblocks dependent items.`,
+    confirmLabel: "Approve",
+  };
+}
+
+function WorkDetailContent({ workId }: { workId: string }) {
   const {
+    baseUrl,
     client,
     data,
     refreshAll,
@@ -75,42 +455,36 @@ export function WorkDetailPage({ workId }: { workId: string }) {
     openRepoFile,
   } = useCompany();
 
-  const [details, setDetails] = useState<WorkItem | null>(
-    () => data.workItems.find((w) => w.work_id === workId) ?? null,
-  );
-  const [loading, setLoading] = useState(false);
   const [commentBody, setCommentBody] = useState("");
   const [posting, setPosting] = useState(false);
 
   const [outcomeOpen, setOutcomeOpen] = useState(false);
-  const [verdict, setVerdict] = useState<"exceeded" | "met" | "missed" | "mixed">("met");
+  const [verdict, setVerdict] = useState<OutcomeVerdict>("met");
   const [summary, setSummary] = useState("");
   const [followUpTitle, setFollowUpTitle] = useState("");
   const [recordingOutcome, setRecordingOutcome] = useState(false);
   const [confirmApproveOpen, setConfirmApproveOpen] = useState(false);
 
-  const loadDetails = async (id: string) => {
-    if (!client) return;
-    setLoading(true);
-    try {
-      const res = await client.callAction<WorkItem>("work.get", {
-        work_id: id,
-        entries_limit: 50,
-      });
-      setDetails(res);
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Could not load work details.");
-    } finally {
-      setLoading(false);
-    }
-  };
+  const fallbackFromSnapshot = data.workItems.find((w) => w.work_id === workId) ?? null;
 
-  useEffect(() => {
-    setOutcomeOpen(false);
-    setCommentBody("");
-    void loadDetails(workId);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [workId]);
+  const detailQuery = useQuery<WorkItem>({
+    queryKey: ["sourdough", "work-detail", baseUrl, workId],
+    queryFn: ({ signal }) => {
+      if (!client) return Promise.reject(new Error("Not connected."));
+      return client.callAction<WorkItem>(
+        "work.get",
+        {
+          work_id: workId,
+          entries_limit: 50,
+        },
+        { signal },
+      );
+    },
+    enabled: Boolean(client),
+    staleTime: 0,
+  });
+
+  const details = detailQuery.data ?? fallbackFromSnapshot;
 
   const handleComment = async (e: FormEvent) => {
     e.preventDefault();
@@ -128,7 +502,7 @@ export function WorkDetailPage({ workId }: { workId: string }) {
       });
       setCommentBody("");
       pushToast(openBoardEl ? "Answered open question and resumed work." : "Posted comment.");
-      await loadDetails(details.work_id);
+      await detailQuery.refetch();
       await refreshAll();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Could not post comment.");
@@ -155,7 +529,7 @@ export function WorkDetailPage({ workId }: { workId: string }) {
       setFollowUpTitle("");
       setOutcomeOpen(false);
       pushToast(`Recorded outcome (${verdict}) for "${details.title}".`);
-      await loadDetails(details.work_id);
+      await detailQuery.refetch();
       await refreshAll();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Could not record outcome.");
@@ -172,13 +546,13 @@ export function WorkDetailPage({ workId }: { workId: string }) {
         ? `Merged ${publishedBranch} and approved "${details.title}".`
         : `Approved "${details.title}".`,
     );
-    await loadDetails(details.work_id);
+    await detailQuery.refetch();
     await refreshAll();
   };
 
-  if (loading && !details) {
+  if (detailQuery.isFetching && !details) {
     return (
-      <div className="sd-stage-inner" style={{ padding: 28 }}>
+      <div className="sd-stage-inner sd-p-28">
         <EmptyResult empty="Loading work item details…" />
       </div>
     );
@@ -186,94 +560,45 @@ export function WorkDetailPage({ workId }: { workId: string }) {
 
   if (!details) {
     return (
-      <div className="sd-stage-inner" style={{ padding: 28 }}>
+      <div className="sd-stage-inner sd-p-28">
         <EmptyResult empty="Work item not found." />
       </div>
     );
   }
 
-  const st = hasBoardOpenElicitation(details)
+  const hasOpenBoardElicit = hasBoardOpenElicitation(details);
+  const st = hasOpenBoardElicit
     ? { label: "Needs your input", tone: "warning" as const }
     : humanWorkStatus(details.status);
-  const health = humanWorkHealth(details.health);
-  const outcome = humanOutcomeStatus(details.outcome_status);
   const branch = extractWorkBranch(details);
   const files = extractWorkFiles(details);
   const ownerId = normalizeAgentId(details.assignee_id);
   const isBoardApproval = isBoardEscalatedWork(details, data.agents);
   const canRecordOutcome = details.status === "done" || details.status === "cancelled";
 
-  const children =
-    details.children && details.children.length > 0
-      ? details.children
-      : data.workItems
-          .filter((w) => w.parent_id === details.work_id)
-          .map((w) => ({
-            work_id: w.work_id,
-            kind: w.kind ?? ("work" as const),
-            title: w.title,
-            status: w.status,
-            assignee_id: w.assignee_id,
-            outcome_status: w.outcome_status ?? ("none" as const),
-          }));
-  const doneChildren = children.filter((c) => c.status === "done").length;
-  const childPct = children.length > 0 ? Math.round((doneChildren / children.length) * 100) : 0;
-
+  const children = resolveChildWorkItems(details, data.workItems);
   const blockedBy = details.blocked_by ?? [];
   const dependents = details.dependents ?? details.blocks ?? [];
   const followsUp = details.follows_up ?? [];
   const entries = details.entries ?? details.open_elicitations ?? [];
   const verificationEntries = entries.filter((e) => e.kind === "verification");
-  const hasOpenBoardElicit = hasBoardOpenElicitation(details);
 
   const lookupTitle = (id: string) => data.workItems.find((w) => w.work_id === id)?.title ?? id;
+  const approveDialogCopy = buildApproveDialogCopy(details.title, branch);
 
   return (
     <div className="sd-record-layout">
       <div className="sd-record-main">
-        <div className="sd-identity-hero">
-          <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0, flex: 1 }}>
-            <div className="sd-section-actions">
-              {isBoardApproval || hasOpenBoardElicit ? (
-                <Badge tone="warning">{st.label}</Badge>
-              ) : (
-                <Status tone={st.tone} label={st.label} />
-              )}
-              <Badge tone={details.priority === 1 ? "danger" : "neutral"} dot={false}>
-                P{details.priority}
-              </Badge>
-              <span className="sd-muted-small">
-                {details.kind === "initiative" ? "Initiative" : "Work"} · v{details.version}
-              </span>
-              {health && <Status tone={health.tone} label={health.label} />}
-              {outcome && <Status tone={outcome.tone} label={outcome.label} />}
-            </div>
-            <h1 className="sd-dossier-title">{details.title}</h1>
-          </div>
-
-          <div className="sd-section-actions">
-            {branch && (
-              <Button
-                type="button"
-                emphasis="quiet"
-                size="compact"
-                onClick={() => openDiffReview(details.work_id)}
-              >
-                Review diff
-              </Button>
-            )}
-            {isBoardApproval && (
-              <Button
-                type="button"
-                emphasis="filled"
-                size="compact"
-                onClick={() => setConfirmApproveOpen(true)}
-              >
-                {branch ? "Merge & Approve" : "Approve"}
-              </Button>
-            )}
-          </div>
-        </div>
+        <WorkHeroHeader
+          details={details}
+          statusLabel={st.label}
+          statusTone={st.tone}
+          isBoardApproval={isBoardApproval}
+          hasOpenBoardElicit={hasOpenBoardElicit}
+          branch={branch}
+          onOpenDiffReview={() => openDiffReview(details.work_id)}
+          onOpenConfirmApprove={() => setConfirmApproveOpen(true)}
+        />
 
         {/* Flush Agent Relay + Description inside one clean +Z folio */}
         <section className="sd-card-block">
@@ -292,225 +617,39 @@ export function WorkDetailPage({ workId }: { workId: string }) {
           {details.description && <MarkdownView content={details.description} />}
         </section>
 
-        {(details.expected_outcome || details.outcome_summary || canRecordOutcome) && (
-          <section className="sd-card-block">
-            <div className="sd-section-head" style={{ marginBlockEnd: 0 }}>
-              <span className="sd-section-title">Expected &amp; observed outcome</span>
-              {canRecordOutcome && (
-                <Button
-                  type="button"
-                  emphasis="quiet"
-                  size="compact"
-                  onClick={() => setOutcomeOpen((v) => !v)}
-                >
-                  {outcomeOpen ? "Close" : "Record outcome"}
-                </Button>
-              )}
-            </div>
-            {details.expected_outcome && (
-              <div>
-                <span className="sd-coord-cap">Expected</span>
-                <p className="sd-md-para" style={{ marginTop: 2 }}>
-                  {details.expected_outcome}
-                </p>
-              </div>
-            )}
-            {details.outcome_summary && (
-              <div>
-                <span className="sd-coord-cap">Observed</span>
-                <p className="sd-md-para" style={{ marginTop: 2 }}>
-                  {details.outcome_summary}
-                </p>
-              </div>
-            )}
-            {outcomeOpen && (
-              <form
-                onSubmit={(e) => void handleRecordOutcome(e)}
-                style={{ display: "flex", flexDirection: "column", gap: 8 }}
-              >
-                <Select
-                  label="Observed verdict"
-                  hiddenLabel
-                  options={VERDICT_OPTIONS}
-                  value={verdict}
-                  onValueChange={(next) =>
-                    setVerdict(next as "exceeded" | "met" | "missed" | "mixed")
-                  }
-                />
-                <Textarea
-                  label="Observed business outcome"
-                  hiddenLabel
-                  rows={3}
-                  placeholder="Summarize the actual measured result…"
-                  value={summary}
-                  onChange={(e) => setSummary(e.target.value)}
-                  required
-                />
-                <TextField
-                  label="Optional follow-up title"
-                  hiddenLabel
-                  placeholder="Optional follow-up work title…"
-                  value={followUpTitle}
-                  onChange={(e) => setFollowUpTitle(e.target.value)}
-                />
-                <div className="sd-section-actions">
-                  <Button
-                    type="submit"
-                    emphasis="filled"
-                    size="compact"
-                    disabled={recordingOutcome || !summary.trim()}
-                  >
-                    Save outcome
-                  </Button>
-                </div>
-              </form>
-            )}
-          </section>
-        )}
+        <WorkOutcomeSection
+          details={details}
+          canRecordOutcome={canRecordOutcome}
+          outcomeOpen={outcomeOpen}
+          verdict={verdict}
+          summary={summary}
+          followUpTitle={followUpTitle}
+          recordingOutcome={recordingOutcome}
+          onToggleOpen={() => setOutcomeOpen((v) => !v)}
+          onVerdictChange={setVerdict}
+          onSummaryChange={setSummary}
+          onFollowUpTitleChange={setFollowUpTitle}
+          onSubmit={(e) => void handleRecordOutcome(e)}
+        />
 
-        {verificationEntries.length > 0 && (
-          <section className="sd-card-block" aria-label="Mission verification entries">
-            <div className="sd-section-head" style={{ marginBlockEnd: 0 }}>
-              <span className="sd-section-title">
-                Validation &amp; verification receipts ({verificationEntries.length})
-              </span>
-            </div>
-            <div className="sd-signal-list">
-              {verificationEntries.map((entry) => {
-                const badge = deriveVerificationBadge(entry);
-                return (
-                  <div key={entry.entry_id} className="sd-policy-rule-row sd-signal-row">
-                    <div className="sd-signal-row-copy">
-                      <div className="sd-section-actions">
-                        <Status tone={badge.tone} label={badge.label} />
-                        <span className="sd-muted-small">
-                          {entry.author_id === "system"
-                            ? "Control Plane"
-                            : humanActorName(entry.author_id, data.agents)}
-                        </span>
-                      </div>
-                      <span className="sd-label">{entry.body}</span>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </section>
-        )}
+        <WorkVerificationSection verificationEntries={verificationEntries} agents={data.agents} />
 
-        <section className="sd-card-block">
-          <div className="sd-section-head" style={{ marginBlockEnd: 0 }}>
-            <span className="sd-section-title">Sub-items ({children.length})</span>
-            <div className="sd-section-actions">
-              {children.length > 0 && (
-                <div style={{ minInlineSize: 120 }}>
-                  <Progress
-                    label={`${doneChildren}/${children.length}`}
-                    value={childPct}
-                    max={100}
-                  />
-                </div>
-              )}
-              <Button
-                type="button"
-                emphasis="quiet"
-                size="compact"
-                onClick={() => openWorkNew(details.work_id)}
-              >
-                <Icon name="plus" size={14} />
-                <span>Add sub-item</span>
-              </Button>
-            </div>
-          </div>
+        <WorkSubItemsSection
+          workId={details.work_id}
+          childrenItems={children}
+          allWork={data.workItems}
+          agents={data.agents}
+          onOpenWorkNew={openWorkNew}
+          onOpenWorkDetail={openWorkDetail}
+        />
 
-          {children.length === 0 ? (
-            <span className="sd-muted-small">No child work items linked under this item.</span>
-          ) : (
-            <List label="Sub-items">
-              {children.map((child) => {
-                const fullChild = data.workItems.find((w) => w.work_id === child.work_id);
-                const cst =
-                  fullChild && isInternalPeerReview(fullChild, data.agents)
-                    ? { label: "Peer review", tone: "neutral" as const }
-                    : humanWorkStatus(child.status);
-                return (
-                  <ListRow
-                    key={child.work_id}
-                    title={child.title}
-                    description={humanActorName(child.assignee_id, data.agents)}
-                    onActivate={() => openWorkDetail(child.work_id)}
-                    trailing={<Status tone={cst.tone} label={cst.label} />}
-                  />
-                );
-              })}
-            </List>
-          )}
-        </section>
-
-        {(blockedBy.length > 0 || dependents.length > 0 || followsUp.length > 0) && (
-          <section className="sd-card-block">
-            <span className="sd-section-title">Dependencies &amp; lineage</span>
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {blockedBy.length > 0 && (
-                <div>
-                  <span className="sd-coord-cap">Blocked by</span>
-                  <div className="sd-file-chip-row" style={{ marginBlockStart: 4 }}>
-                    {blockedBy.map((id) => (
-                      <Button
-                        key={id}
-                        type="button"
-                        emphasis="quiet"
-                        size="compact"
-                        className="sd-file-chip"
-                        onClick={() => openWorkDetail(id)}
-                      >
-                        {lookupTitle(id)}
-                      </Button>
-                    ))}
-                  </div>
-                </div>
-              )}
-              {dependents.length > 0 && (
-                <div>
-                  <span className="sd-coord-cap">Unblocks on completion</span>
-                  <div className="sd-file-chip-row" style={{ marginBlockStart: 4 }}>
-                    {dependents.map((id) => (
-                      <Button
-                        key={id}
-                        type="button"
-                        emphasis="quiet"
-                        size="compact"
-                        className="sd-file-chip"
-                        onClick={() => openWorkDetail(id)}
-                      >
-                        {lookupTitle(id)}
-                      </Button>
-                    ))}
-                  </div>
-                </div>
-              )}
-              {followsUp.length > 0 && (
-                <div>
-                  <span className="sd-coord-cap">Follows up</span>
-                  <div className="sd-file-chip-row" style={{ marginBlockStart: 4 }}>
-                    {followsUp.map((id) => (
-                      <Button
-                        key={id}
-                        type="button"
-                        emphasis="quiet"
-                        size="compact"
-                        className="sd-file-chip"
-                        onClick={() => openWorkDetail(id)}
-                      >
-                        {lookupTitle(id)}
-                      </Button>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          </section>
-        )}
+        <WorkDependenciesSection
+          blockedBy={blockedBy}
+          dependents={dependents}
+          followsUp={followsUp}
+          lookupTitle={lookupTitle}
+          onOpenWorkDetail={openWorkDetail}
+        />
 
         <WorkActivityThread
           entries={entries}
@@ -542,17 +681,17 @@ export function WorkDetailPage({ workId }: { workId: string }) {
       <ConsequenceConfirmDialog
         open={confirmApproveOpen}
         onOpenChange={setConfirmApproveOpen}
-        title={branch ? `Merge & approve "${details.title}"?` : `Approve "${details.title}"?`}
-        whatChanges={
-          branch
-            ? `Atomically merges ${branch} into main, marks work complete, and unblocks dependents.`
-            : `Marks "${details.title}" complete and unblocks dependent items.`
-        }
+        title={approveDialogCopy.title}
+        whatChanges={approveDialogCopy.whatChanges}
         whatStaysUntouched="Unrelated branches, financial books, and active employee cycles remain untouched."
-        confirmLabel={branch ? "Merge & Approve" : "Approve"}
+        confirmLabel={approveDialogCopy.confirmLabel}
         tone="brand"
         onConfirm={handleApproveConfirmed}
       />
     </div>
   );
+}
+
+export function WorkDetailPage({ workId }: { workId: string }) {
+  return <WorkDetailContent key={workId} workId={workId} />;
 }

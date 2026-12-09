@@ -85,7 +85,7 @@ export function ConsequenceConfirmDialog({
           <DisclosureRow label="Technical details">
             <dl className="sd-impact-dl">
               {technicalDetails.map((item) => (
-                <div key={item.label} style={{ display: "contents" }}>
+                <div key={item.label} className="sd-contents">
                   <dt>{item.label}</dt>
                   <dd className="sd-tabular sd-mono">{item.value}</dd>
                 </div>
