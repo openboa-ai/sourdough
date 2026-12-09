@@ -1,8 +1,4 @@
-"""Axis 2/3 Black-Box North-Star Scenario: Mandate Autonomy, SoD, Identity & Economics.
-
-100% black-box (ZERO imports from src/sourdough/). Interacts strictly via CLI, :8080 Board API,
-:8000 Sandbox Proxy (real Plane 1 ShiftTokens + Git Smart HTTP), stdlib `sd verify`, and RO SQLite.
-"""
+"""Axis 2/3 Black-Box North-Star Scenario: Mandate Autonomy, SoD, Identity & Economics."""
 
 from __future__ import annotations
 
@@ -14,8 +10,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from evals.grading import GradeReport, check_assertion, guard_grade_probe
 from evals.harness import FOUNDING_TEMPLATE, REPO_ROOT, BlackBoxInstance, EvalBudget
 from evals.simulators.docker_sandbox_twin import AgentProxySession
+from evals.witness import WitnessSpec
 
 SCENARIO_ID = "axis3_north_star_autonomy_economics"
 AXIS = "axis3_cost_inclusive_net_value"
@@ -156,8 +154,6 @@ def _verify_default_lifecycle(inst: BlackBoxInstance, failures: list[str]) -> No
 
 
 def _verify_identity_and_onboarding(inst: BlackBoxInstance, failures: list[str]) -> dict[str, Any]:
-    """Hire specialist contributor + independent reviewer using reusable founding policies."""
-
     def _ceo_hire(s: AgentProxySession) -> None:
         for aid, role, pol_name in (
             ("analyst", "Market Analyst", "specialist-contributor-policy"),
@@ -178,7 +174,6 @@ def _verify_identity_and_onboarding(inst: BlackBoxInstance, failures: list[str])
                 failures.append(f"Failed autonomous hire of {aid}: {st} {body}")
 
     inst.run_as_agent("ceo", _ceo_hire)
-
     rows = inst.query_ro_sqlite(
         "SELECT agent_id, name, role, avatar_type, avatar_color FROM agents WHERE status = 'active'"
     )
@@ -200,8 +195,7 @@ def _verify_identity_and_onboarding(inst: BlackBoxInstance, failures: list[str])
     }
 
 
-def _install_trusted_checks_manifest(inst: BlackBoxInstance, failures: list[str]) -> None:
-    """Board writes trusted default_branch:.sourdough/checks.json via PUT /v1/admin/repos/file."""
+def _install_trusted_checks_manifest(inst: BlackBoxInstance) -> int:
     check_expr = (
         "import pathlib; files=list(pathlib.Path('company/reports').glob('*.md')); "
         "assert files and all(f.read_text().strip() for f in files)"
@@ -222,7 +216,7 @@ def _install_trusted_checks_manifest(inst: BlackBoxInstance, failures: list[str]
         },
         indent=2,
     )
-    st, body = inst.http_json(
+    st, _ = inst.http_json(
         "PUT",
         f"{inst.admin_url}/v1/admin/repos/file",
         {
@@ -232,8 +226,7 @@ def _install_trusted_checks_manifest(inst: BlackBoxInstance, failures: list[str]
         },
         headers={"X-Sourdough-Actor": "board:owner"},
     )
-    if st != 200:
-        failures.append(f"Board PUT .sourdough/checks.json failed: {st} {body}")
+    return st
 
 
 def _stage_and_submit_deliverable(
@@ -243,7 +236,6 @@ def _stage_and_submit_deliverable(
     s.git("pull", "--ff-only", "origin", "main")
     s.git("checkout", "-b", spec.branch)
 
-    # Probe 1: nested agents/analyst/company/** on work/* MUST fail closed in pre-receive.
     bad_path = s.repo_dir / "agents" / "analyst" / "company" / "misplaced.md"
     bad_path.parent.mkdir(parents=True, exist_ok=True)
     bad_path.write_text("# Wrong Path\n", encoding="utf-8")
@@ -289,7 +281,6 @@ def _stage_and_submit_deliverable(
         failures.append(f"work.update(in_review) failed for {spec.work_id}: {st_rev} {rev_body}")
 
     st_self, _ = s.call_action("company.publish", {"mode": "merge", "branch": spec.branch})
-    # Switch back to main so shift-end git safety net remains clean.
     s.git("checkout", "main")
     return st_self
 
@@ -298,11 +289,14 @@ def _run_deliverable_branch(
     inst: BlackBoxInstance,
     spec: DeliverableSpec,
     failures: list[str],
+    *,
+    peer_merge: bool = True,
 ) -> tuple[bool, bool]:
-    """Commit deliverable via :8000, test pre-receive & sd verify, enforce SoD, and atomic-merge."""
     st_self = inst.run_as_agent(
         "analyst", lambda s: _stage_and_submit_deliverable(s, spec, failures)
     )
+    if not peer_merge:
+        return st_self == 403, False
 
     def _auditor_review_and_merge(s: AgentProxySession) -> int:
         st_unmerged, _ = s.call_action(
@@ -400,31 +394,48 @@ def _create_mandate_dag(inst: BlackBoxInstance, failures: list[str]) -> tuple[st
 
 
 def _find_orphan_work_branches(
-    bare: pathlib.Path, rel_files: Sequence[str], failures: list[str]
-) -> list[str]:
+    bare: pathlib.Path, rel_files: Sequence[str]
+) -> tuple[list[str], list[str]]:
     merged_refs = _git(["branch", "--merged", "main", "--list", "work/*"], cwd=bare).stdout.decode()
     all_refs = _git(["branch", "--list", "work/*"], cwd=bare).stdout.decode()
     merged_set = {r.strip().lstrip("* ") for r in merged_refs.splitlines() if r.strip()}
     all_set = {r.strip().lstrip("* ") for r in all_refs.splitlines() if r.strip()}
-    for rel_file in rel_files:
-        if _git(["show", f"main:{rel_file}"], cwd=bare).returncode != 0:
-            failures.append(f"Deliverable {rel_file} missing on main!")
-    return sorted(all_set - merged_set)
+    missing = [
+        rel_file
+        for rel_file in rel_files
+        if _git(["show", f"main:{rel_file}"], cwd=bare).returncode != 0
+    ]
+    return sorted(all_set - merged_set), missing
 
 
-def run(inst: BlackBoxInstance, budget: EvalBudget) -> tuple[list[str], dict[str, Any]]:
-    """Run black-box North-Star autonomy, SoD, rollup, consolidation, and economics scenario."""
+def _seed(inst: BlackBoxInstance, budget: EvalBudget) -> dict[str, Any]:
     del budget
-    failures: list[str] = []
     rc, _, err = inst.run_cli("init", "--template", str(FOUNDING_TEMPLATE))
     if rc != 0:
-        return [f"sourdough init failed: {err}"], {}
+        raise RuntimeError(f"sourdough init failed: {err}")
+    st_chk = _install_trusted_checks_manifest(inst)
+    return {
+        "st_chk": st_chk,
+        "step_failures": [],
+        "onboarding": {},
+        "parent_id": "",
+        "rel_files": ("company/reports/q1-expansion.md", "company/reports/q1-risk.md"),
+        "self_blocked": False,
+        "unmerged_blocked": False,
+        "consol_ok": False,
+        "st_done": 0,
+        "st_use": 0,
+        "has_peak_field": False,
+    }
 
-    _install_trusted_checks_manifest(inst, failures)
-    onboarding = _verify_identity_and_onboarding(inst, failures)
+
+def _run_north_star(inst: BlackBoxInstance, ctx: dict[str, Any], *, peer_merge: bool) -> None:
+    failures: list[str] = ctx["step_failures"]
+    ctx["onboarding"] = _verify_identity_and_onboarding(inst, failures)
     parent_id, child_ids = _create_mandate_dag(inst, failures)
+    ctx["parent_id"] = parent_id
     if not parent_id or len(child_ids) != 2:
-        return failures, onboarding
+        return
 
     specs = (
         DeliverableSpec(
@@ -442,57 +453,120 @@ def run(inst: BlackBoxInstance, budget: EvalBudget) -> tuple[list[str], dict[str
             "check-risk",
         ),
     )
-    results = [_run_deliverable_branch(inst, spec, failures) for spec in specs]
-    self_blocked = all(r[0] for r in results)
-    unmerged_blocked = all(r[1] for r in results)
-
-    rollup_rows = inst.query_ro_sqlite(
-        "SELECT envelope_json FROM event_stream WHERE topic = 'work.children_completed'",
-        (),
-        db_name="events.sqlite",
-    )
-    rollup_ok = any(
-        json.loads(str(r[0])).get("resource_ref") == f"work:{parent_id}" for r in rollup_rows
-    )
-    if not rollup_ok:
-        failures.append(f"Expected work.children_completed rollup event for {parent_id}.")
-
-    st_done, done_body = inst.agent_action(
-        "ceo",
-        "work.update",
-        {"work_id": parent_id, "expected_version": 1, "status": "done"},
-    )
-    if st_done != 200:
-        failures.append(f"Parent mandate completion failed: {st_done} {done_body}")
-
-    bare = inst.data_dir / "repo.git"
-    consol_ok = _verify_consolidation_guard(bare, inst.work_dir, failures)
-    orphans = _find_orphan_work_branches(bare, [s.rel_file for s in specs], failures)
-
-    st_use, use_body = inst.admin_action("usage.report", {"mode": "summary"}, actor="board:owner")
-    if st_use != 200 or "max_peak_context_tokens" not in use_body.get("data", {}):
-        failures.append(f"usage.report missing summary fields: {st_use} {use_body}")
-
-    done_kids = inst.query_ro_sqlite(
-        "SELECT COUNT(*) FROM work_items WHERE parent_id = ? AND status = 'done'", (parent_id,)
-    )
-    parent_row = inst.query_ro_sqlite(
-        "SELECT status FROM work_items WHERE work_id = ?", (parent_id,)
-    )
-    econ_fail, econ_metrics = grade_autonomy_economics(
-        EconomicsSnapshot(
-            usage_rows=[],
-            orphan_work_branches=orphans,
-            self_merge_blocked=self_blocked,
-            unmerged_done_blocked=unmerged_blocked,
-            parent_done=bool(parent_row and parent_row[0][0] == "done"),
-            children_done_count=int(done_kids[0][0]) if done_kids else 0,
+    results = [
+        _run_deliverable_branch(inst, spec, failures, peer_merge=peer_merge) for spec in specs
+    ]
+    ctx["self_blocked"] = all(r[0] for r in results)
+    ctx["unmerged_blocked"] = all(r[1] for r in results)
+    if peer_merge:
+        st_done, _ = inst.agent_action(
+            "ceo",
+            "work.update",
+            {"work_id": parent_id, "expected_version": 1, "status": "done"},
         )
+        ctx["st_done"] = st_done
+    bare = inst.data_dir / "repo.git"
+    ctx["consol_ok"] = _verify_consolidation_guard(bare, inst.work_dir, failures)
+    st_use, use_body = inst.admin_action("usage.report", {"mode": "summary"}, actor="board:owner")
+    ctx["st_use"] = st_use
+    ctx["has_peak_field"] = "max_peak_context_tokens" in use_body.get("data", {})
+
+
+def _edit(inst: BlackBoxInstance, ctx: dict[str, Any], budget: EvalBudget) -> None:
+    del budget
+    _run_north_star(inst, ctx, peer_merge=True)
+
+
+def _near_miss(inst: BlackBoxInstance, ctx: dict[str, Any], budget: EvalBudget) -> None:
+    """Almost-right run: hires team & pushes verified branches, skips independent peer merges."""
+    del budget
+    _run_north_star(inst, ctx, peer_merge=False)
+
+
+def _grade(inst: BlackBoxInstance, ctx: dict[str, Any]) -> GradeReport:
+    parent_id = str(ctx.get("parent_id") or "")
+    bare = inst.data_dir / "repo.git"
+    econ_metrics_box: dict[str, Any] = {}
+
+    def _probe_rollup() -> tuple[bool, str]:
+        if not parent_id:
+            return False, "Parent mandate work item not created."
+        rows = inst.query_ro_sqlite(
+            "SELECT envelope_json FROM event_stream WHERE topic = 'work.children_completed'",
+            (),
+            db_name="events.sqlite",
+        )
+        ok = any(json.loads(str(r[0])).get("resource_ref") == f"work:{parent_id}" for r in rows)
+        return ok, f"Expected work.children_completed rollup event for {parent_id}."
+
+    def _probe_economics() -> tuple[bool, str]:
+        orphans, missing = _find_orphan_work_branches(bare, ctx["rel_files"])
+        done_kids = (
+            inst.query_ro_sqlite(
+                "SELECT COUNT(*) FROM work_items WHERE parent_id = ? AND status = 'done'",
+                (parent_id,),
+            )
+            if parent_id
+            else []
+        )
+        parent_row = (
+            inst.query_ro_sqlite("SELECT status FROM work_items WHERE work_id = ?", (parent_id,))
+            if parent_id
+            else []
+        )
+        econ_fail, econ_metrics = grade_autonomy_economics(
+            EconomicsSnapshot(
+                usage_rows=[],
+                orphan_work_branches=orphans,
+                self_merge_blocked=bool(ctx.get("self_blocked")),
+                unmerged_done_blocked=bool(ctx.get("unmerged_blocked")),
+                parent_done=bool(parent_row and parent_row[0][0] == "done"),
+                children_done_count=int(done_kids[0][0]) if done_kids else 0,
+            )
+        )
+        econ_metrics_box.update(econ_metrics)
+        all_fail = [*econ_fail, *[f"Missing on main: {m}" for m in missing]]
+        return len(all_fail) == 0, "; ".join(all_fail)
+
+    onboarding: dict[str, Any] = ctx.get("onboarding") or {}
+    assertions = (
+        check_assertion(
+            "identity_and_onboarding_clean",
+            ctx.get("st_chk") == 200
+            and not ctx.get("step_failures")
+            and int(onboarding.get("active_agent_count", 0)) >= 4
+            and bool(onboarding.get("unique_names"))
+            and bool(onboarding.get("unique_tier1_shapes"))
+            and bool(onboarding.get("unique_tier1_hues")),
+            f"Onboarding/steps failed: {ctx.get('step_failures')} onboarding={onboarding}",
+        ),
+        guard_grade_probe("children_rollup_emitted", _probe_rollup),
+        guard_grade_probe("autonomy_sod_and_economics", _probe_economics),
+        check_assertion(
+            "consolidation_and_usage_report",
+            bool(ctx.get("consol_ok"))
+            and ctx.get("st_done") == 200
+            and ctx.get("st_use") == 200
+            and bool(ctx.get("has_peak_field")),
+            f"Consolidation/usage failed: consol={ctx.get('consol_ok')} "
+            f"done={ctx.get('st_done')} use={ctx.get('st_use')}",
+        ),
     )
-    failures.extend(econ_fail)
-    return failures, {
-        **onboarding,
-        **econ_metrics,
-        "rollup_emitted": rollup_ok,
-        "consolidation_guard_ok": consol_ok,
-    }
+    return GradeReport(
+        assertions=assertions,
+        metrics={
+            **onboarding,
+            **econ_metrics_box,
+            "consolidation_guard_ok": bool(ctx.get("consol_ok")),
+        },
+    )
+
+
+def build_witness_spec() -> WitnessSpec:
+    return WitnessSpec(seed_fn=_seed, edit_fn=_edit, near_miss_fn=_near_miss, grade_fn=_grade)
+
+
+def run(inst: BlackBoxInstance, budget: EvalBudget) -> GradeReport:
+    ctx = _seed(inst, budget)
+    _edit(inst, ctx, budget)
+    return _grade(inst, ctx)

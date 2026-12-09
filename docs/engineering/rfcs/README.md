@@ -11,8 +11,6 @@ This directory holds **ephemeral, pre-implementation architectural proposals** (
    - **Delete** the completed RFC file from `docs/engineering/rfcs/`.
 3. `.github/scripts/check_docs.py` enforces this lifecycle mechanically on every PR.
 
-## Active Target Company Factory RFCs
+## Active Proposed RFCs
 
-| RFC | Target Scope | Owning Wiki Pages to Update on Merge |
-|---|---|---|
-| **[RFC 05](05-witness-evals-and-loopback-harness.md)** | 4-Stage Witness Meta-Verification (`seed`/`after_edit`/`near_miss`/`after_reset`), 3-State `undecided` Grading, `$0` Loopback Real-Client (`acpx`/`sd`) CI Harness & Adaptive `3-or-5` Difficulty Banding | `engineering/testing-and-evals`, `decisions/D-11` |
+*None currently open.* All Company Factory architectural contracts have been implemented, verified, and folded into their owning evergreen wiki pages across [`docs/`](../../README.md). Add a new `Status: Proposed` RFC here before starting any future architectural or schema evolution.

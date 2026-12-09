@@ -125,6 +125,49 @@ class AgentProxySession:
             check=False,
         )
 
+    def run_sd(
+        self,
+        *args: str,
+        stdin_text: str | None = None,
+        token_override: str | None = None,
+        timeout: float = 20.0,
+    ) -> tuple[int, dict[str, Any], str]:
+        """Execute real `sd` CLI subprocess (`python -m sourdough.sdk.cli`) via Plane 1 token."""
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"),
+            "HOME": str(self.agent_dir.parent),
+            "SOURDOUGH_GATEWAY_URL": self.gateway_url,
+            "SOURDOUGH_SHIFT_TOKEN": (
+                token_override if token_override is not None else self.shift_token
+            ),
+            "SOURDOUGH_REPO_ROOT": str(self.repo_dir),
+        }
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        proc = subprocess.run(
+            [sys.executable, "-m", "sourdough.sdk.cli", *args],
+            cwd=self.repo_dir,
+            env=env,
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        raw_out = proc.stdout.strip()
+        raw_err = proc.stderr.strip()
+        parsed: dict[str, Any] = {}
+        for candidate in (raw_out, raw_err):
+            if candidate:
+                try:
+                    loaded = json.loads(candidate)
+                    if isinstance(loaded, dict):
+                        parsed = loaded
+                        break
+                except json.JSONDecodeError:
+                    continue
+        return proc.returncode, parsed, raw_err
+
 
 @dataclass
 class _ContainerState:
@@ -343,6 +386,11 @@ class DockerSandboxTwin:
         self._thread.start()
         return self.url
 
+    @property
+    def active_container_count(self) -> int:
+        with self._lock:
+            return len(self._containers)
+
     def stop(self) -> None:
         if self._server is not None:
             self._server.shutdown()
@@ -351,6 +399,14 @@ class DockerSandboxTwin:
         if self._thread is not None:
             self._thread.join(timeout=3.0)
             self._thread = None
+        with self._lock:
+            roots = [c.root for c in self._containers.values()]
+            self._containers.clear()
+            self._execs.clear()
+            self._callbacks.clear()
+            self._ambient_handlers.clear()
+        for root in roots:
+            shutil.rmtree(root, ignore_errors=True)
 
     def register_shift_callback(
         self, callback: Callable[[AgentProxySession], Any]
