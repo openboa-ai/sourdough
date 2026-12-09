@@ -406,6 +406,15 @@ def sanitize_classified_signal(sig: ClassifiedShiftSignal) -> ClassifiedShiftSig
     )
 
 
+def _is_grounded_shift_signal(clean: ClassifiedShiftSignal, anomaly: ShiftAnomalyCheck) -> bool:
+    """Gate delight & recovery signals on authoritative shift outcome and distress evidence."""
+    if clean.category != "delight":
+        return True
+    if anomaly.shift.status != "succeeded" or anomaly.shift.no_op:
+        return False
+    return not (clean.kind == "error_recovery" and not anomaly.is_error_recovery)
+
+
 def classify_shift_signals(
     anomaly: ShiftAnomalyCheck,
     *,
@@ -425,7 +434,7 @@ def classify_shift_signals(
     deduped: list[ClassifiedShiftSignal] = []
     for raw in candidates:
         clean = sanitize_classified_signal(raw)
-        if clean is None:
+        if clean is None or not _is_grounded_shift_signal(clean, anomaly):
             continue
         key = (clean.category, clean.kind, clean.root_cause, clean.resource_ref)
         if key not in seen:

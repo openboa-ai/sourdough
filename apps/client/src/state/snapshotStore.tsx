@@ -649,14 +649,17 @@ function SnapshotProviderInner({ children }: { children: ReactNode }) {
         topicList.some(
           (t) =>
             t.startsWith("readiness.") ||
+            t.startsWith("signal.") ||
+            t.startsWith("shift.") ||
+            t.startsWith("work.") ||
+            t.startsWith("outbox.") ||
+            t.startsWith("ledger.") ||
             t.startsWith("company.") ||
             t.startsWith("config.") ||
             t.startsWith("policy.") ||
             t.startsWith("connector.") ||
             t.startsWith("agent.") ||
-            t.startsWith("timer.") ||
-            t === "work.completed" ||
-            t === "work.outcome_recorded",
+            t.startsWith("timer."),
         )
       ) {
         void queryClient.invalidateQueries({ queryKey: READINESS_QUERY_ROOT });

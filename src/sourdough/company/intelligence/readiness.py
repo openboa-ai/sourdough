@@ -27,6 +27,7 @@ from sourdough.company.intelligence.readiness_checks import (
     evaluate_custom_criteria,
     evaluate_deterministic_checks,
 )
+from sourdough.company.intelligence.readiness_probes import extract_custom_semantic_prompts
 from sourdough.company.work import CreateWorkInput, WorkBoardService
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.repos import RepoStore
@@ -234,6 +235,7 @@ def _build_grader_context(ctx: ReadinessProbeContext) -> dict[str, Any]:
         ],
         "charter_excerpt": scrub_text((ctx.repo_texts.get("CHARTER.md") or "")[:2000]),
         "file_count": len(ctx.repo_files),
+        "custom_semantic_prompts": extract_custom_semantic_prompts(ctx),
     }
 
 

@@ -35,6 +35,7 @@ from sourdough.company import (
     ReadinessServiceHooks,
     ShiftProgressUpdate,
     SignalService,
+    SignalServiceHooks,
     TimerScheduler,
     WorkBoardService,
     WorkValidationService,
@@ -360,6 +361,7 @@ class IntelligenceBuildInput:
     audit: AuditService
     pause: OperationalPauseService
     sandbox: SandboxRuntime
+    transport: EventTransport | None = None
 
 
 def build_intelligence_services(
@@ -380,9 +382,12 @@ def build_intelligence_services(
     )
     signals = SignalService(
         state=inp.state,
-        work_board=inp.work_board,
-        config_provider=inp.config_provider,
-        audit=inp.audit,
+        hooks=SignalServiceHooks(
+            work_board=inp.work_board,
+            config_provider=inp.config_provider,
+            audit=inp.audit,
+            transport=inp.transport,
+        ),
     )
     return readiness, signals
 

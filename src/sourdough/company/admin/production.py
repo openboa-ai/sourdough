@@ -21,6 +21,7 @@ from sourdough.company.intelligence import (
     ReadinessService,
     ReadinessServiceHooks,
     SignalService,
+    SignalServiceHooks,
     serialize_signal_record,
 )
 from sourdough.company.work import PublishCoordinator, WorkBoardService, WorkValidationService
@@ -196,11 +197,14 @@ class CompanyAdminProductionOps:
         )
         self._signals: SignalService = deps.signals or SignalService(
             state=deps.state,
-            work_board=deps.work_board,
-            config_provider=deps.config_mgr.current_config,
-            audit=deps.audit,
-            clock=deps.clock,
-            ids=deps.ids,
+            hooks=SignalServiceHooks(
+                work_board=deps.work_board,
+                config_provider=deps.config_mgr.current_config,
+                audit=deps.audit,
+                transport=deps.transport,
+                clock=deps.clock,
+                ids=deps.ids,
+            ),
         )
         self._overview = BoardOverviewReadModel(
             BoardOverviewDeps(

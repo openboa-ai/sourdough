@@ -178,6 +178,14 @@ class SqlSignalStore:
             stmt = stmt.where(t.c.severity == severity)
         return int(self._conn.execute(stmt).scalar() or 0)
 
+    def latest_resolved_at_ns(self, dedupe_key: str) -> int | None:
+        t = operational_signals_table
+        stmt = sa.select(sa.func.max(t.c.resolved_at_ns)).where(
+            t.c.dedupe_key == dedupe_key, t.c.status == "resolved"
+        )
+        val = self._conn.execute(stmt).scalar()
+        return int(val) if val is not None else None
+
     def ack(self, signal_id: str, *, acked_by: str, now_ns: int) -> OperationalSignalRecord:
         t = operational_signals_table
         res = self._conn.execute(

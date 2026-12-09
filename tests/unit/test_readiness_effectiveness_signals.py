@@ -27,6 +27,7 @@ from sourdough.company import (
     ReadinessServiceHooks,
     RegisterConnectorInput,
     SignalService,
+    SignalServiceHooks,
     WatchdogConfig,
     load_template_bundle,
     run_bootstrap,
@@ -2125,5 +2126,162 @@ async def test_effectiveness_verdict_shelf_life_word_boundary_intents_and_recent
         assert check is not None
         assert check.anomalous is True
         assert "repeated_review_feedback" in check.reasons
+    finally:
+        rt.state.close()
+
+
+@pytest.mark.asyncio
+async def test_cluster_resolution_cutoff_by_key_semantic_prompt_and_grounded_recovery(
+    tmp_path: pathlib.Path,
+) -> None:
+    rt = await _bootstrap_runtime(tmp_path)
+    try:
+        # 1. Custom semantic_prompt preserves its prompt in both check detail and grader context.
+        _commit_repo_file(
+            rt,
+            ".sourdough/readiness_criteria.json",
+            json.dumps(
+                {
+                    "criteria": [
+                        {
+                            "id": "custom_sem_prompt",
+                            "kind": "semantic_prompt",
+                            "title": "Board Risk Review",
+                            "prompt": "Confirm incident escalation contacts are listed in CHARTER.",
+                        }
+                    ]
+                }
+            ),
+        )
+        spy_grader = _SpyReadinessGrader()
+        r_svc = ReadinessService(
+            state=rt.state,
+            config_provider=lambda: rt.config_manager.get().config,
+            repo=rt.repo,
+            hooks=ReadinessServiceHooks(semantic_grader=spy_grader),
+        )
+        r_svc.evaluate(include_custom=True, persist_report=False)
+        assert len(spy_grader.calls) == 2
+        custom_call = spy_grader.calls[1]
+        assert custom_call["context"]["custom_semantic_prompts"]["custom_sem_prompt"] == (
+            "Confirm incident escalation contacts are listed in CHARTER."
+        )
+        _commit_repo_file(
+            rt,
+            ".sourdough/readiness_criteria.json",
+            json.dumps(
+                {
+                    "criteria": [
+                        {
+                            "id": "custom_sem_prompt",
+                            "kind": "semantic_prompt",
+                            "title": "Board Risk Review",
+                            "prompt": "Confirm quarterly disaster-recovery drills are documented.",
+                        }
+                    ]
+                }
+            ),
+        )
+        r_svc.evaluate(include_custom=True, persist_report=False)
+        assert spy_grader.calls[3]["context"]["custom_semantic_prompts"]["custom_sem_prompt"] == (
+            "Confirm quarterly disaster-recovery drills are documented."
+        )
+
+        # 2. Semantic classifier returning delight/error_recovery on a FAILED shift is rejected.
+        class _UngroundedDelightClassifier:
+            def classify(
+                self, scrubbed_bundle: Mapping[str, Any]
+            ) -> Sequence[ClassifiedShiftSignal]:
+                del scrubbed_bundle
+                return (
+                    ClassifiedShiftSignal(
+                        category="delight",
+                        kind="error_recovery",
+                        root_cause="hallucinated_recovery",
+                        resource_ref="work:w-fail",
+                        summary="Model claimed clean recovery on failed shift",
+                        crystallize_skill_candidate=True,
+                    ),
+                )
+
+        t0 = 1_700_000_000_000_000_000
+        clock = _FixedClock(t0 + 10_000)
+        events = FakeEventTransport()
+
+        sig_svc = SignalService(
+            state=rt.state,
+            hooks=SignalServiceHooks(
+                work_board=rt.work_board,
+                config_provider=lambda: rt.config_manager.get().config,
+                audit=rt.audit,
+                transport=events,
+                semantic_classifier=_UngroundedDelightClassifier(),
+                clock=clock,
+            ),
+        )
+        _seed_shift(
+            rt.state,
+            shift_id="sh-failed-ungrounded",
+            status="failed",
+            started_at_ns=t0,
+            finished_at_ns=t0 + 100,
+        )
+        fail_res = await sig_svc.record_shift_signals_and_cluster("sh-failed-ungrounded")
+        assert fail_res.delight_signals == ()
+        with rt.state.begin_read() as ro:
+            assert ro.signals.list(category="delight", limit=20) == []
+
+        # 3. Cluster resolution cutoff uses exact dedupe_key even behind >100 resolved clusters,
+        #    and cluster persistence publishes a signal.friction_cluster SSE event!
+        cluster_key = "friction:cluster:tool_retry:connector:billing"
+        sig_payload = ClassifiedShiftSignal(
+            category="friction",
+            kind="connector_friction",
+            root_cause="tool_retry",
+            resource_ref="connector:billing",
+            summary="Billing retry friction",
+        )
+        for idx in range(3):
+            sid = f"sh-cl-pre-{idx}"
+            ts = t0 + (idx + 1) * 1_000_000
+            _seed_shift(rt.state, shift_id=sid, started_at_ns=ts - 100, finished_at_ns=ts)
+            clock.current_ns = ts
+            await sig_svc.record_shift_signals_and_cluster(sid, explicit_signals=(sig_payload,))
+        assert any(ev.topic == "signal.friction_cluster" for ev in events.events)
+        with rt.state.begin_read() as ro:
+            cl = ro.signals.get_active_by_dedupe_key(cluster_key)
+        assert cl is not None
+        clock.current_ns = t0 + 5_000_000
+        sig_svc.resolve_signal(cl.signal_id, actor_id="board:owner", note="Fixed billing retries")
+        # Bury the resolved cluster behind 105 newer resolved friction signals.
+        with rt.state.begin_write() as uow:
+            for idx in range(105):
+                ts = t0 + 6_000_000 + idx * 1_000
+                rec = OperationalSignalRecord(
+                    signal_id=f"sig-other-res-{idx}",
+                    category="friction",
+                    severity="warning",
+                    dedupe_key=f"friction:cluster:other:{idx}",
+                    resource_ref=f"res:{idx}",
+                    status="resolved",
+                    summary=f"Other resolved {idx}",
+                    detected_at_ns=ts,
+                    updated_at_ns=ts,
+                    resolved_at_ns=ts,
+                )
+                uow.signals.upsert_active(rec)
+            uow.commit()
+        # One single new sample after resolution MUST NOT reopen the resolved cluster!
+        post_ts = t0 + 9_000_000
+        _seed_shift(
+            rt.state, shift_id="sh-cl-post-1", started_at_ns=post_ts - 100, finished_at_ns=post_ts
+        )
+        clock.current_ns = post_ts
+        after_one = await sig_svc.record_shift_signals_and_cluster(
+            "sh-cl-post-1", explicit_signals=(sig_payload,)
+        )
+        assert after_one.clusters_triggered == ()
+        with rt.state.begin_read() as ro:
+            assert ro.signals.get_active_by_dedupe_key(cluster_key) is None
     finally:
         rt.state.close()

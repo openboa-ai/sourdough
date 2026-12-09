@@ -99,6 +99,7 @@ from sourdough.company.intelligence import (
     ReadinessServiceHooks,
     SignalService,
     SignalServiceConfig,
+    SignalServiceHooks,
     serialize_signal_record,
 )
 from sourdough.company.ledger import (
@@ -221,6 +222,7 @@ __all__ = [
     "ShiftProgressUpdate",
     "SignalService",
     "SignalServiceConfig",
+    "SignalServiceHooks",
     "SourceRateLimit",
     "SsrfPolicy",
     "TimerScheduler",

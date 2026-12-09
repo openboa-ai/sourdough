@@ -1384,6 +1384,26 @@ describe("Live Readiness, Effectiveness v2, Durable Operational Signals & Dual-C
     await waitFor(() => {
       expect(readinessMock.getReadinessFetches()).toBeGreaterThan(readinessBefore);
     });
+    const readinessAfterCharter = readinessMock.getReadinessFetches();
+    await act(async () => {
+      readinessMock.pushSseEvent(11, "signal.friction_cluster", {
+        event_id: "ev_sig_cl_1",
+        topic: "signal.friction_cluster",
+      });
+    });
+    await waitFor(() => {
+      expect(readinessMock.getReadinessFetches()).toBeGreaterThan(readinessAfterCharter);
+    });
+    const readinessAfterSignal = readinessMock.getReadinessFetches();
+    await act(async () => {
+      readinessMock.pushSseEvent(12, "shift.finished", {
+        event_id: "ev_sh_readiness_1",
+        topic: "shift.finished",
+      });
+    });
+    await waitFor(() => {
+      expect(readinessMock.getReadinessFetches()).toBeGreaterThan(readinessAfterSignal);
+    });
 
     cleanup();
     const signalsMock = createIntelligenceFetchMock();

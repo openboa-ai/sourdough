@@ -339,6 +339,7 @@ def build_control_plane(
             audit=audit,
             pause=pause,
             sandbox=sandbox,
+            transport=events,
         )
     )
     connectors, plugin_health = _build_connectors_service(

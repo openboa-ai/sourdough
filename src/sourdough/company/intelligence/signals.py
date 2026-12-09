@@ -28,6 +28,7 @@ from sourdough.company.intelligence.signal_classifier import (
 )
 from sourdough.company.work import CreateWorkInput, WorkBoardService
 from sourdough.foundation.config import RuntimeConfig
+from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import (
     AuditLogRecord,
@@ -46,12 +47,13 @@ from sourdough.foundation.contracts.types import (
 from sourdough.foundation.coverage import CoverageAccumulator
 from sourdough.foundation.errors import PolicyDeniedError, ValidationFailedError
 from sourdough.foundation.scrubbing import scrub_text, scrub_value
+from sourdough.foundation.telemetry import get_logger
 
+_log = get_logger("sourdough.intelligence.signals")
 _DAY_NS = 24 * 60 * 60 * 1_000_000_000
 FRICTION_SAMPLE_ACTION = "signal.friction_sample"
 _SHIFT_AUDIT_LIMIT = 200
 _CLUSTER_SAMPLES_LIMIT = 2000
-_RESOLVED_CLUSTERS_LIMIT = 100
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +91,20 @@ def serialize_signal_record(rec: OperationalSignalRecord) -> dict[str, Any]:
     }
 
 
+@dataclass(frozen=True, slots=True)
+class SignalServiceHooks:
+    """Optional collaborators for SignalService (work board, config, audit, transport, grader)."""
+
+    work_board: WorkBoardService | None = None
+    config_provider: Callable[[], RuntimeConfig] | None = None
+    audit: AuditService | None = None
+    transport: EventTransport | None = None
+    semantic_classifier: SemanticShiftClassifier | None = None
+    config: SignalServiceConfig | None = None
+    clock: Clock | None = None
+    ids: IdGenerator | None = None
+
+
 class SignalService:
     """Plane 1 operational_signals manager and 7-day rolling friction-to-remediation RSI loop."""
 
@@ -96,22 +112,56 @@ class SignalService:
         self,
         *,
         state: StateStore,
+        hooks: SignalServiceHooks | None = None,
         work_board: WorkBoardService | None = None,
         config_provider: Callable[[], RuntimeConfig] | None = None,
         audit: AuditService | None = None,
         semantic_classifier: SemanticShiftClassifier | None = None,
         config: SignalServiceConfig | None = None,
         clock: Clock | None = None,
-        ids: IdGenerator | None = None,
     ) -> None:
+        h = hooks or SignalServiceHooks()
         self._state = state
-        self._work_board = work_board
-        self._config_provider = config_provider
-        self._audit = audit
-        self._semantic_classifier = semantic_classifier
-        self._cfg = config or SignalServiceConfig()
-        self._clock: Clock = clock or SystemClock()
-        self._ids: IdGenerator = ids or UuidIdGenerator()
+        self._work_board = work_board if work_board is not None else h.work_board
+        self._config_provider = (
+            config_provider if config_provider is not None else h.config_provider
+        )
+        self._audit = audit if audit is not None else h.audit
+        self._transport = h.transport
+        self._semantic_classifier = (
+            semantic_classifier if semantic_classifier is not None else h.semantic_classifier
+        )
+        self._cfg = config or h.config or SignalServiceConfig()
+        self._clock: Clock = clock or h.clock or SystemClock()
+        self._ids: IdGenerator = h.ids or UuidIdGenerator()
+
+    async def _publish_signal_event(
+        self, *, topic: str, record: OperationalSignalRecord, now_ns: int
+    ) -> None:
+        if self._transport is None:
+            return
+        try:
+            await self._transport.publish(
+                EventEnvelope(
+                    event_id=self._ids.new_id("ev"),
+                    topic=topic,
+                    source="sourdough.intelligence.signals",
+                    actor_id="system",
+                    resource_ref=f"signal:{record.signal_id}",
+                    dedupe_key=f"{topic}:{record.signal_id}:{now_ns}",
+                    occurred_at_ns=now_ns,
+                    payload={
+                        "signal_id": record.signal_id,
+                        "category": record.category,
+                        "severity": record.severity,
+                        "status": record.status,
+                        "dedupe_key": record.dedupe_key,
+                        "resource_ref": record.resource_ref,
+                    },
+                )
+            )
+        except Exception as exc:
+            _log.warning("signal_event_publish_failed", topic=topic, error=str(exc))
 
     def _assert_operator_actor(self, actor_id: str, action: str) -> str:
         clean = actor_id.strip()
@@ -319,20 +369,7 @@ class SignalService:
             cov.observe_bounded_query(
                 "friction_samples", returned=len(samples), limit=_CLUSTER_SAMPLES_LIMIT
             )
-            resolved_rows = list(
-                ro.signals.list(
-                    status="resolved", category="friction", limit=_RESOLVED_CLUSTERS_LIMIT
-                )
-            )
-            cov.observe_bounded_query(
-                "resolved_friction_clusters",
-                returned=len(resolved_rows),
-                limit=_RESOLVED_CLUSTERS_LIMIT,
-            )
-        last_resolved = max(
-            (r.resolved_at_ns or 0 for r in resolved_rows if r.dedupe_key == dedupe_key),
-            default=0,
-        )
+            last_resolved = ro.signals.latest_resolved_at_ns(dedupe_key) or 0
         matched_shifts: list[str] = []
         seen: set[str] = set()
         for row in samples:
@@ -442,6 +479,9 @@ class SignalService:
                 summary=summary,
                 details=details,
             )
+        await self._publish_signal_event(
+            topic="signal.friction_cluster", record=cluster_rec, now_ns=now_ns
+        )
         return cluster_rec, work_id
 
     async def record_shift_signals_and_cluster(
@@ -489,6 +529,9 @@ class SignalService:
                         **dict(sig.details),
                     },
                 )
+                await self._publish_signal_event(
+                    topic="signal.delight_recorded", record=delight_rec, now_ns=now_ns
+                )
                 delights.append(delight_rec)
                 recorded.append(delight_rec)
                 continue
@@ -521,6 +564,7 @@ __all__ = [
     "ShiftSignalAnalysisResult",
     "SignalService",
     "SignalServiceConfig",
+    "SignalServiceHooks",
     "classify_shift_signals",
     "is_anomalous_shift",
     "serialize_signal_record",

@@ -25,6 +25,7 @@ from sourdough.foundation.contracts.state_models import (
 from sourdough.foundation.coverage import CoverageAccumulator
 from sourdough.foundation.errors import NotFoundError, SourdoughError
 from sourdough.foundation.protected_paths import PROTECTED_PATHS_CONFIG_FILE
+from sourdough.foundation.scrubbing import scrub_text
 
 ReadinessLevel = Literal["L1", "L2", "L3", "L4", "L5"]
 CheckScope = Literal["company", "entity"]
@@ -478,6 +479,12 @@ def _eval_one_custom_criterion(
     if kind == "state_metric":
         return _eval_custom_state_metric(cid, title, rem, entry, ctx)
     if kind == "semantic_prompt":
+        prompt_text = scrub_text(str(entry.get("prompt") or "").strip())[:500]
+        detail = (
+            f"Custom semantic criterion awaits semantic grader. Prompt: {prompt_text}"
+            if prompt_text
+            else "Custom semantic criterion awaits semantic grader."
+        )
         return ReadinessCheckResult(
             check_id=cid,
             pillar_id="custom",
@@ -487,7 +494,7 @@ def _eval_one_custom_criterion(
             status="skipped",
             severity="warning",
             title=title,
-            detail="Custom semantic criterion awaits semantic grader.",
+            detail=detail,
             target_path=path,
             remediation_prompt=rem,
         )
@@ -500,6 +507,32 @@ def _eval_one_custom_criterion(
             "Use kind 'repo_file_exists', 'config_equals', 'state_metric', or 'semantic_prompt'."
         ),
     )
+
+
+def extract_custom_semantic_prompts(ctx: ReadinessProbeContext) -> dict[str, str]:
+    """Return scrubbed prompt text keyed by check_id for custom semantic_prompt criteria."""
+    raw = ctx.repo_texts.get(CUSTOM_CRITERIA_FILE)
+    if raw is None:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    items = parsed.get("criteria") if isinstance(parsed, dict) else None
+    if not isinstance(items, list):
+        return {}
+    prompts: dict[str, str] = {}
+    for idx, item in enumerate(items):
+        if (
+            not isinstance(item, Mapping)
+            or str(item.get("kind") or "").strip() != "semantic_prompt"
+        ):
+            continue
+        cid = str(item.get("id") or f"custom_{idx}").strip()
+        prompt_text = scrub_text(str(item.get("prompt") or "").strip())[:2000]
+        if cid and prompt_text:
+            prompts[cid] = prompt_text
+    return prompts
 
 
 def evaluate_custom_criteria(
