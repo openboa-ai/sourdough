@@ -8,28 +8,41 @@ import pathlib
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
-from typing import Literal, Protocol
+from typing import Protocol
 
+from sourdough.company.budgets import CompanyBudgetGuard
 from sourdough.company.dispatch.consolidation import (
+    MAX_BACKOFF_SECONDS,
+    PERMANENT_SHIFT_ERROR_CODES,
+    TRANSIENT_BACKOFF_SCHEDULE_SECONDS,
     ClaimedShift,
     LifecycleEventSpec,
     PostShiftConsolidationInput,
+    SettlementDisposition,
     ShiftBuildParams,
     build_shift_finished_spec,
     build_shift_input,
     build_shift_started_spec,
     build_sync_conflict_spec,
     build_wake_context_options,
+    classify_shift_exception,
     collect_post_shift_consolidation_specs,
+    compute_settlement_disposition,
+    is_permanent_shift_error,
     plan_agent_consolidation,
-    resolve_execution_profile,
-    resolve_execution_profile_ref,
     resolve_shift_max_turns,
+    retry_backoff_seconds,
 )
 from sourdough.company.dispatch.context_vm import (
     SessionLifecycleTracker,
     extract_primary_work_id,
     resolve_session_scope,
+)
+from sourdough.company.dispatch.routing import (
+    ShiftRoutingInput,
+    check_mission_budget_before_shift,
+    count_work_escalations,
+    select_shift_execution_profile,
 )
 from sourdough.company.dispatch.wake_context import (
     build_cold_start_hydration_md,
@@ -52,32 +65,13 @@ from sourdough.foundation.contracts.proxy import PauseGuard, ShiftPrincipal
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.sandbox import ReconcileReport
 from sourdough.foundation.contracts.state import StateStore
-from sourdough.foundation.contracts.state_models import (
-    InboxItemRecord,
-    ShiftRecord,
-    ShiftStatus,
-)
+from sourdough.foundation.contracts.state_models import ShiftRecord
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
-from sourdough.foundation.errors import (
-    PolicyDeniedError,
-    UnauthorizedError,
-    ValidationFailedError,
-)
 from sourdough.foundation.telemetry import get_logger
 
 MAX_INBOX_BATCH_SIZE = 16
 MAX_INBOX_ATTEMPTS = 5
 LEASE_FINALIZE_GRACE_SECONDS = 60
-TRANSIENT_BACKOFF_SCHEDULE_SECONDS: tuple[int, ...] = (15, 60, 300, 900, 1800)
-MAX_BACKOFF_SECONDS = TRANSIENT_BACKOFF_SCHEDULE_SECONDS[-1]
-PERMANENT_SHIFT_ERROR_CODES = frozenset(
-    {
-        "thrashing_detected",
-        "policy_denied",
-        "validation_failed",
-        "llm_auth_permanent",
-    }
-)
 
 
 class ShiftTokenMinter(Protocol):
@@ -102,6 +96,7 @@ class DispatcherHooks:
     """Optional lifecycle hooks & clocks for CompanyDispatcher."""
 
     pause_guard: PauseGuard | None = None
+    budget_guard: CompanyBudgetGuard | None = None
     transport: EventTransport | None = None
     sessions: SessionStore | None = None
     repo: RepoStore | None = None
@@ -115,68 +110,6 @@ class DispatcherHooks:
     data_dir: pathlib.Path | None = None
     clock: Clock | None = None
     ids: IdGenerator | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class SettlementDisposition:
-    """Pure inbox settlement decision computed from shift status and attempt counts."""
-
-    final_inbox_state: Literal["done", "queued", "dead_letter"]
-    next_attempt_at_ns: int
-    max_attempts: int | None
-
-
-def is_permanent_shift_error(error_code: str | None) -> bool:
-    """Return True when retrying cannot succeed without operator or policy intervention."""
-    return bool(error_code and error_code in PERMANENT_SHIFT_ERROR_CODES)
-
-
-def retry_backoff_seconds(attempt: int) -> int:
-    """Return multi-minute backoff for transient failures (15s, 60s, 300s, 900s, 1800s)."""
-    idx = max(0, attempt - 1)
-    if idx < len(TRANSIENT_BACKOFF_SCHEDULE_SECONDS):
-        return TRANSIENT_BACKOFF_SCHEDULE_SECONDS[idx]
-    return MAX_BACKOFF_SECONDS
-
-
-def classify_shift_exception(exc: Exception) -> str:
-    """Map unexpected provisioning/sync/runner exceptions to stable error codes."""
-    if isinstance(exc, PolicyDeniedError):
-        return "policy_denied"
-    if isinstance(exc, ValidationFailedError):
-        return "validation_failed"
-    if isinstance(exc, UnauthorizedError):
-        msg_lower = str(exc).lower()
-        if any(tok in msg_lower for tok in ("relogin", "permanent", "invalid_grant", "reused")):
-            return "llm_auth_permanent"
-        return "llm_auth_transient"
-    msg = str(exc).lower()
-    if any(tok in msg for tok in ("git", "clone", "fetch", "reconcile", "conflict")):
-        return "git_sync_error"
-    if any(tok in msg for tok in ("sandbox", "acquire", "provision", "container", "layer1")):
-        return "provisioning_error"
-    return "runner_error"
-
-
-def compute_settlement_disposition(
-    batch: Sequence[InboxItemRecord],
-    *,
-    shift_status: ShiftStatus,
-    finished_ns: int,
-    max_inbox_attempts: int,
-    error_code: str | None = None,
-) -> SettlementDisposition:
-    """Pure disposition mapping shift outcome, error class & attempt counts to inbox state."""
-    if shift_status == "succeeded":
-        return SettlementDisposition("done", finished_ns, None)
-    if is_permanent_shift_error(error_code):
-        return SettlementDisposition("dead_letter", finished_ns, None)
-    max_attempt = max((it.attempt_count for it in batch), default=1)
-    all_exhausted = bool(batch) and all(it.attempt_count >= max_inbox_attempts for it in batch)
-    if all_exhausted:
-        return SettlementDisposition("dead_letter", finished_ns, None)
-    next_ns = finished_ns + retry_backoff_seconds(max_attempt) * 1_000_000_000
-    return SettlementDisposition("queued", next_ns, max_inbox_attempts)
 
 
 class CompanyDispatcher:
@@ -198,6 +131,7 @@ class CompanyDispatcher:
         self._runner = runner
         self._tokens = tokens
         self._pause_guard = h.pause_guard
+        self._budget_guard = h.budget_guard
         self._transport = h.transport
         self._sessions = h.sessions
         self._repo = h.repo
@@ -337,13 +271,13 @@ class CompanyDispatcher:
 
     def _claim_shift(
         self, *, agent_id: str, cfg: RuntimeConfig, shift_id: str, now_ns: int
-    ) -> tuple[ClaimedShift | None, str]:
+    ) -> tuple[ClaimedShift | None, str, LifecycleEventSpec | None]:
         lease_s = cfg.sandbox.policy.shift_timeout_seconds + LEASE_FINALIZE_GRACE_SECONDS
         lease_ns = int(lease_s * 1_000_000_000)
         with self._state.begin_write() as uow:
             agent = uow.agents.get(agent_id)
             if agent is None or agent.status != "active":
-                return None, "agent_inactive"
+                return None, "agent_inactive", None
             fencing, batch = uow.scheduler.claim_next_batch(
                 agent_id,
                 shift_id=shift_id,
@@ -352,14 +286,37 @@ class CompanyDispatcher:
                 max_batch_size=MAX_INBOX_BATCH_SIZE,
             )
             if not batch:
-                return None, "inbox_empty"
+                return None, "inbox_empty", None
             is_cons = any(it.topic == "memory.consolidation_due" for it in batch)
-            profile_ref = resolve_execution_profile_ref(agent, cfg, is_consolidation=is_cons)
-            profile = resolve_execution_profile(agent, cfg, is_consolidation=is_cons)
             primary_work_id = extract_primary_work_id(batch, is_consolidation=is_cons)
             primary_work = uow.collab.get_work_item(primary_work_id) if primary_work_id else None
             if primary_work is None:
                 primary_work_id = None
+            budget_alert = check_mission_budget_before_shift(
+                uow,
+                work_id=primary_work_id,
+                shift_id=shift_id,
+                fencing=fencing,
+                now_ns=now_ns,
+                executive_agent_id=resolve_executive_id(cfg),
+            )
+            if budget_alert is not None:
+                uow.commit()
+                return (
+                    None,
+                    f"mission_budget_exceeded:{budget_alert.payload['work_id']}",
+                    budget_alert,
+                )
+            routed = select_shift_execution_profile(
+                ShiftRoutingInput(
+                    agent=agent,
+                    config=cfg,
+                    is_consolidation=is_cons,
+                    work_kind=primary_work.kind if primary_work else None,
+                    escalation_count=count_work_escalations(uow, primary_work_id),
+                )
+            )
+            profile_ref, profile = routed.profile_ref, routed.profile
             work_completed_at_ns = primary_work.completed_at_ns if primary_work else None
             scope = resolve_session_scope(batch, is_consolidation=is_cons)
             snapshot = json.dumps(profile.model_dump(mode="json"), sort_keys=True)
@@ -396,8 +353,10 @@ class CompanyDispatcher:
                 decision,
                 primary_work_id,
                 profile_ref,
+                routed.router_reason,
             ),
             "",
+            None,
         )
 
     def _plan_consolidation(self, claimed: ClaimedShift) -> ConsolidationPlan | None:
@@ -422,13 +381,13 @@ class CompanyDispatcher:
     ) -> ShiftExecutionInput:
         trigger_depth, corr_id, caus_id = extract_batch_causal_context(claimed.batch)
         max_turns = resolve_shift_max_turns(claimed.batch, cfg)
-        wake_ctx = build_wake_context_md(
-            self._state,
-            claimed.batch,
-            repo=self._repo,
-            default_branch=cfg.repo.default_branch,
-            rollover_handoff_md=claimed.decision.rollover_handoff_md,
-            options=build_wake_context_options(
+        daily_notice = (
+            self._budget_guard.evaluate_daily_pressure(claimed.agent.agent_id)
+            if self._budget_guard is not None
+            else None
+        )
+        wake_opts = replace(
+            build_wake_context_options(
                 claimed.agent,
                 claimed.decision,
                 is_cons=claimed.is_cons,
@@ -436,6 +395,15 @@ class CompanyDispatcher:
                 executive_agent_id=resolve_executive_id(cfg),
                 clock=self._clock,
             ),
+            budget_notices=(daily_notice,) if daily_notice else (),
+        )
+        wake_ctx = build_wake_context_md(
+            self._state,
+            claimed.batch,
+            repo=self._repo,
+            default_branch=cfg.repo.default_branch,
+            rollover_handoff_md=claimed.decision.rollover_handoff_md,
+            options=wake_opts,
         )
         cold_hydration = (
             ""
@@ -462,6 +430,7 @@ class CompanyDispatcher:
                 causation_id=caus_id,
                 max_llm_requests=max_turns,
                 profile_ref=claimed.profile_ref,
+                router_reason=claimed.router_reason,
             )
         )
         return build_shift_input(
@@ -513,13 +482,15 @@ class CompanyDispatcher:
                 return DispatchOutcome(dispatched=False, reason=f"paused:{paused.scope}")
 
         cfg = self._config_provider()
-        claimed, skip_reason = self._claim_shift(
+        claimed, skip_reason, budget_alert = self._claim_shift(
             agent_id=agent_id,
             cfg=cfg,
             shift_id=self._ids.new_id("sh"),
             now_ns=self._clock.now_ns(),
         )
         if claimed is None:
+            if budget_alert is not None:
+                await self._publish_lifecycle(budget_alert)
             return DispatchOutcome(dispatched=False, reason=skip_reason)
 
         cons_plan: ConsolidationPlan | None = None

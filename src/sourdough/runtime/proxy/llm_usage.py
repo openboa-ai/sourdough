@@ -67,6 +67,7 @@ class _UsageTotals:
     cached_tokens: int = 0
     peak_context_tokens: int = 0
     reasoning_tokens: int = 0
+    router_reason: str | None = None
     recorded_at_ns: int = 0
 
     def to_input(self) -> UsageRecordInput:
@@ -82,6 +83,7 @@ class _UsageTotals:
             cached_tokens=self.cached_tokens,
             peak_context_tokens=self.peak_context_tokens,
             reasoning_tokens=self.reasoning_tokens,
+            router_reason=self.router_reason,
             recorded_at_ns=self.recorded_at_ns,
         )
 
@@ -199,6 +201,7 @@ class ShiftUsageTracker:
         shift_id: str,
         endpoint: ProviderEndpoint,
         body: bytes,
+        router_reason: str | None = None,
     ) -> None:
         """Parse provider response tokens and update shift totals + peak single-request context."""
         extracted = extract_tokens_from_body(body)
@@ -217,6 +220,7 @@ class ShiftUsageTracker:
                     provider=endpoint.provider,
                     model=model,
                     billing_mode=endpoint.billing_mode,
+                    router_reason=router_reason,
                 )
                 self._totals[key] = totals
             dtot = self._daily_totals.get(dkey)
@@ -227,6 +231,7 @@ class ShiftUsageTracker:
                     provider=endpoint.provider,
                     model=model,
                     billing_mode=endpoint.billing_mode,
+                    router_reason=router_reason,
                     recorded_at_ns=day_start_ns,
                 )
                 self._daily_totals[dkey] = dtot

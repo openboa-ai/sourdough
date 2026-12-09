@@ -447,3 +447,66 @@ class AppViewRenderDto:
     refresh_seconds: int | None = None
     parse_error: str | None = None
     blocks: tuple[AppViewRenderedBlockDto, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalItemDto:
+    """Serialized approval_requests item surfaced by :8080 Admin API."""
+
+    approval_id: str
+    requester_id: str
+    action: str
+    resource: str
+    args_redacted: Mapping[str, Any]
+    args_hash: str
+    preview: Mapping[str, Any]
+    work_id: str | None
+    required_approver: str
+    status: str
+    decided_by: str | None
+    decision_note: str
+    expires_at_ns: int | None
+    consumed_at_ns: int | None
+    executed_at_ns: int | None
+    created_at_ns: int
+    has_local_payload: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalListDto:
+    """List of approval_requests rows returned by GET /v1/admin/approvals."""
+
+    items: tuple[ApprovalItemDto, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalDecideDto:
+    """Outcome of POST /v1/admin/approvals/{approval_id}/decide."""
+
+    approval: ApprovalItemDto
+    execution_result: Mapping[str, Any] | None = None
+    execution_error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkValidationAssertionDto:
+    """Result of one Plane 1 AssertionVerifier check."""
+
+    kind: str
+    passed: bool
+    summary: str
+    details: Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class WorkValidationDto:
+    """Result of POST /v1/admin/work/{work_id}/validate."""
+
+    work_id: str
+    passed: bool
+    validation_status: str
+    spec_sha256: str
+    commit_sha: str | None = None
+    entry_id: int | None = None
+    dry_run: bool = False
+    results: tuple[WorkValidationAssertionDto, ...] = ()

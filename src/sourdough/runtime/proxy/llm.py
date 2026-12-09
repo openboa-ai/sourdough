@@ -187,6 +187,7 @@ class LlmProxyService:
                             shift_id=req_spec.shift_id,
                             endpoint=req_spec.endpoint,
                             body=capture.snapshot(),
+                            router_reason=req_spec.router_reason,
                         )
                 finally:
                     try:
@@ -217,6 +218,7 @@ class LlmProxyService:
                 shift_id=req_spec.shift_id,
                 endpoint=req_spec.endpoint,
                 body=resp.content,
+                router_reason=req_spec.router_reason,
             )
         out_headers = {k: v for k, v in resp.headers.items() if k.lower() not in _HOP_BY_HOP}
         return Response(content=resp.content, status_code=resp.status_code, headers=out_headers)
@@ -260,6 +262,7 @@ class LlmProxyService:
                 endpoint=endpoint,
                 base_headers=base_headers,
                 initial_cred=cred,
+                router_reason=principal.router_reason,
             )
             if "text/event-stream" in request.headers.get("accept", "").lower():
                 return await self._stream_live_response(spec)

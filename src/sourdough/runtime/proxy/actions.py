@@ -169,6 +169,10 @@ async def handle_call_action(
         dry_run = body.get("dry_run", False)
         if not isinstance(dry_run, bool):
             raise teaching_refusal("dry_run", "type constraint", "a boolean (true or false)")
+        raw_approval = body.get("approval_id")
+        if raw_approval is not None and not isinstance(raw_approval, str):
+            raise teaching_refusal("approval_id", "type constraint", "a string approval ID")
+        approval_id = raw_approval.strip() if isinstance(raw_approval, str) else None
 
         result = await dispatcher.call_action(
             ActionCallRequest(
@@ -185,6 +189,7 @@ async def handle_call_action(
                 trigger_loop_depth=principal.trigger_loop_depth,
                 correlation_id=principal.correlation_id,
                 causation_id=principal.causation_id,
+                approval_id=approval_id or None,
             )
         )
         meta: dict[str, Any] = {
@@ -193,6 +198,8 @@ async def handle_call_action(
         }
         if result.provenance is not None:
             meta["provenance"] = dict(result.provenance)
+        for k, v in result.meta.items():
+            meta.setdefault(k, v)
         envelope: dict[str, Any] = {
             "ok": True,
             "action": result.action,

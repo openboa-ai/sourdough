@@ -19,7 +19,9 @@ from sourdough.foundation.contracts.state_models import (
     WorkRelationKind,
     WorkRelationRecord,
     WorkStatus,
+    WorkSubtreeUsage,
 )
+from sourdough.foundation.contracts.types import normalize_usd_micro
 from sourdough.foundation.errors import NotFoundError, VersionConflictError
 from sourdough.foundation.storage.dialect import MAX_STORAGE_ROWS
 from sourdough.foundation.storage.schema import shifts_table, usage_records_table, work_items_table
@@ -82,6 +84,11 @@ class SqlCollabStore:
                 version=item.version,
                 due_at_ns=item.due_at_ns,
                 completed_at_ns=item.completed_at_ns,
+                validation_spec_json=getattr(item, "validation_spec_json", None),
+                validation_status=getattr(item, "validation_status", None),
+                budget_usd_minor=getattr(item, "budget_usd_minor", None),
+                budget_tokens=getattr(item, "budget_tokens", None),
+                budget_max_shifts=getattr(item, "budget_max_shifts", None),
                 created_at_ns=item.created_at_ns,
                 updated_at_ns=item.updated_at_ns,
             )
@@ -197,6 +204,11 @@ class SqlCollabStore:
                 outcome_review_at_ns=item.outcome_review_at_ns,
                 due_at_ns=item.due_at_ns,
                 completed_at_ns=item.completed_at_ns,
+                validation_spec_json=getattr(item, "validation_spec_json", None),
+                validation_status=getattr(item, "validation_status", None),
+                budget_usd_minor=getattr(item, "budget_usd_minor", None),
+                budget_tokens=getattr(item, "budget_tokens", None),
+                budget_max_shifts=getattr(item, "budget_max_shifts", None),
                 version=new_version,
                 updated_at_ns=item.updated_at_ns,
             )
@@ -342,4 +354,57 @@ class SqlCollabStore:
             total_api_cost_minor=int(agg[3]),
             last_shift_id=str(latest["shift_id"]),
             last_shift_at_ns=int(latest["finished_at_ns"] or latest["started_at_ns"]),
+        )
+
+    def get_work_subtree_usage(self, work_ids: Sequence[str]) -> WorkSubtreeUsage:
+        clean_ids = list(dict.fromkeys(w for w in work_ids if w))
+        if not clean_ids:
+            return WorkSubtreeUsage()
+        shift_stmt = (
+            sa.select(shifts_table.c.shift_id)
+            .distinct()
+            .where(shifts_table.c.work_id.in_(clean_ids))
+            .limit(MAX_STORAGE_ROWS)
+        )
+        shift_ids = tuple(str(r) for r in self._conn.execute(shift_stmt).scalars())
+        if not shift_ids:
+            return WorkSubtreeUsage()
+        u = usage_records_table
+        api_cost_expr = sa.func.coalesce(
+            sa.func.sum(
+                sa.case(
+                    (u.c.billing_mode == "api_usage", sa.func.coalesce(u.c.cost_minor, 0)),
+                    else_=0,
+                )
+            ),
+            0,
+        )
+        tok_expr = sa.func.coalesce(sa.func.sum(u.c.input_tokens + u.c.output_tokens), 0)
+        usage_stmt = (
+            sa.select(
+                u.c.currency,
+                u.c.minor_exponent,
+                api_cost_expr.label("api_cost_minor"),
+                tok_expr.label("total_tokens"),
+            )
+            .where(u.c.shift_id.in_(list(shift_ids)))
+            .group_by(u.c.currency, u.c.minor_exponent)
+            .limit(MAX_STORAGE_ROWS)
+        )
+        usd_used = 0
+        tokens_used = 0
+        for row in self._conn.execute(usage_stmt).mappings():
+            raw_cost = int(row["api_cost_minor"] or 0)
+            if raw_cost > 0:
+                usd_used += normalize_usd_micro(
+                    raw_cost,
+                    str(row["currency"]) if row["currency"] is not None else None,
+                    int(row["minor_exponent"]) if row["minor_exponent"] is not None else None,
+                )
+            tokens_used += int(row["total_tokens"] or 0)
+        return WorkSubtreeUsage(
+            shifts_used=len(shift_ids),
+            usd_used_minor=usd_used,
+            tokens_used=tokens_used,
+            shift_ids=shift_ids,
         )

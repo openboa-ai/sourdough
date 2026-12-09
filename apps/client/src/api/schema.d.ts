@@ -55,6 +55,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/admin/approvals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Approvals */
+        get: operations["list_approvals"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/approvals/{approval_id}/decide": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Decide Approval */
+        post: operations["decide_approval"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/board/ack": {
         parameters: {
             query?: never;
@@ -674,6 +708,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/admin/work/{work_id}/validate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Validate Work */
+        post: operations["validate_work"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/connectors/{name}/views/{view_id}": {
         parameters: {
             query?: never;
@@ -905,6 +956,93 @@ export interface components {
             refresh_seconds?: number | null;
             /** Title */
             title: string;
+        };
+        /**
+         * ApprovalDecideRequest
+         * @description Request body for POST /v1/admin/approvals/{approval_id}/decide.
+         */
+        ApprovalDecideRequest: {
+            /**
+             * Decision
+             * @enum {string}
+             */
+            decision: "approve" | "reject";
+            /**
+             * Note
+             * @default
+             */
+            note: string;
+        };
+        /**
+         * ApprovalDecideResponse
+         * @description Decision outcome for POST /v1/admin/approvals/{approval_id}/decide.
+         */
+        ApprovalDecideResponse: {
+            approval: components["schemas"]["ApprovalItemResponse"];
+            /** Execution Error */
+            execution_error?: string | null;
+            /** Execution Result */
+            execution_result?: {
+                [key: string]: unknown;
+            } | null;
+        };
+        /**
+         * ApprovalItemResponse
+         * @description Serialized approval_requests record.
+         */
+        ApprovalItemResponse: {
+            /** Action */
+            action: string;
+            /** Approval Id */
+            approval_id: string;
+            /** Args Hash */
+            args_hash: string;
+            /** Args Redacted */
+            args_redacted?: {
+                [key: string]: unknown;
+            };
+            /** Consumed At Ns */
+            consumed_at_ns?: number | null;
+            /** Created At Ns */
+            created_at_ns: number;
+            /** Decided By */
+            decided_by?: string | null;
+            /**
+             * Decision Note
+             * @default
+             */
+            decision_note: string;
+            /** Executed At Ns */
+            executed_at_ns?: number | null;
+            /** Expires At Ns */
+            expires_at_ns?: number | null;
+            /**
+             * Has Local Payload
+             * @default false
+             */
+            has_local_payload: boolean;
+            /** Preview */
+            preview?: {
+                [key: string]: unknown;
+            };
+            /** Requester Id */
+            requester_id: string;
+            /** Required Approver */
+            required_approver: string;
+            /** Resource */
+            resource: string;
+            /** Status */
+            status: string;
+            /** Work Id */
+            work_id?: string | null;
+        };
+        /**
+         * ApprovalListResponse
+         * @description List of approval requests (GET /v1/admin/approvals).
+         */
+        ApprovalListResponse: {
+            /** Items */
+            items: components["schemas"]["ApprovalItemResponse"][];
         };
         /**
          * AuditEntryResponse
@@ -2534,6 +2672,8 @@ export interface components {
              * @default 0
              */
             request_count: number;
+            /** Router Reason */
+            router_reason?: string | null;
             /** Usage Id */
             usage_id: string;
         } & {
@@ -2581,6 +2721,58 @@ export interface components {
              * @default
              */
             title: string | null;
+        };
+        /**
+         * WorkValidateRequest
+         * @description Optional request body for POST /v1/admin/work/{work_id}/validate.
+         */
+        WorkValidateRequest: {
+            /**
+             * Dry Run
+             * @default false
+             */
+            dry_run: boolean;
+        };
+        /**
+         * WorkValidationAssertionResponse
+         * @description Result of one Plane 1 AssertionVerifier check.
+         */
+        WorkValidationAssertionResponse: {
+            /** Details */
+            details?: {
+                [key: string]: unknown;
+            };
+            /** Kind */
+            kind: string;
+            /** Passed */
+            passed: boolean;
+            /** Summary */
+            summary: string;
+        };
+        /**
+         * WorkValidationResponse
+         * @description Result of POST /v1/admin/work/{work_id}/validate.
+         */
+        WorkValidationResponse: {
+            /** Commit Sha */
+            commit_sha?: string | null;
+            /**
+             * Dry Run
+             * @default false
+             */
+            dry_run: boolean;
+            /** Entry Id */
+            entry_id?: number | null;
+            /** Passed */
+            passed: boolean;
+            /** Results */
+            results?: components["schemas"]["WorkValidationAssertionResponse"][];
+            /** Spec Sha256 */
+            spec_sha256: string;
+            /** Validation Status */
+            validation_status: string;
+            /** Work Id */
+            work_id: string;
         };
     };
     responses: never;
@@ -2675,6 +2867,75 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AgentSteerResponse"];
+                };
+            };
+            /** @description RFC 9457 Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
+                };
+            };
+        };
+    };
+    list_approvals: {
+        parameters: {
+            query?: {
+                status?: string | null;
+                requester_id?: string | null;
+                work_id?: string | null;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovalListResponse"];
+                };
+            };
+            /** @description RFC 9457 Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
+                };
+            };
+        };
+    };
+    decide_approval: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                approval_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApprovalDecideRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovalDecideResponse"];
                 };
             };
             /** @description RFC 9457 Validation Error */
@@ -4074,6 +4335,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["WorkApprovalResponse"];
+                };
+            };
+            /** @description RFC 9457 Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
+                };
+            };
+        };
+    };
+    validate_work: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                work_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["WorkValidateRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkValidationResponse"];
                 };
             };
             /** @description RFC 9457 Validation Error */

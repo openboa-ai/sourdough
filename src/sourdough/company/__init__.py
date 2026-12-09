@@ -71,6 +71,8 @@ from sourdough.company.governance import (
     AgentService,
     AgentServiceHooks,
     AllocatedIdentity,
+    ApprovalService,
+    ApprovalServiceHooks,
     AuditEventInput,
     AuditService,
     BindPolicyInput,
@@ -96,6 +98,11 @@ from sourdough.company.ledger import (
     deterministic_external_idempotency_key,
 )
 from sourdough.company.loop import ControlPlaneOrchestrator, OrchestratorDeps
+from sourdough.company.mission_budgets import (
+    MissionBudgetSnapshot,
+    build_shift_budget_notice,
+    evaluate_effective_mission_budget,
+)
 from sourdough.company.scheduler import (
     ClaimedShiftBatch,
     InboxCoordinator,
@@ -117,6 +124,9 @@ from sourdough.company.work import (
     WorkBoardService,
     WorkEntryResult,
     WorkItemDetails,
+    WorkValidationDeps,
+    WorkValidationResult,
+    WorkValidationService,
 )
 
 __all__ = [
@@ -139,6 +149,8 @@ __all__ = [
     "AgentService",
     "AgentServiceHooks",
     "AllocatedIdentity",
+    "ApprovalService",
+    "ApprovalServiceHooks",
     "ArtifactService",
     "AuditEventInput",
     "AuditService",
@@ -173,6 +185,7 @@ __all__ = [
     "IdentityCatalogEntry",
     "InboxCoordinator",
     "LedgerService",
+    "MissionBudgetSnapshot",
     "OperationalPauseService",
     "OrchestratorDeps",
     "OutcomeRecordResult",
@@ -200,16 +213,21 @@ __all__ = [
     "WorkBoardService",
     "WorkEntryResult",
     "WorkItemDetails",
+    "WorkValidationDeps",
+    "WorkValidationResult",
+    "WorkValidationService",
     "allocate_avatar",
     "apply_delivery_budget",
     "build_core_action_catalog",
     "build_portable_export",
+    "build_shift_budget_notice",
     "can_action_possibly_be_allowed",
     "compute_api_cost_minor",
     "compute_request_hash",
     "compute_scorecard",
     "deterministic_external_idempotency_key",
     "evaluate_access",
+    "evaluate_effective_mission_budget",
     "format_scorecard_pulse",
     "import_legacy_board_ack",
     "is_board_escalated_work",

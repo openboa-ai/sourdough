@@ -67,8 +67,9 @@ def _seed_agent(store: SqlStateStore, agent_id: str = "ceo") -> None:
 def test_schema_has_exact_19_core_tables_and_enforces_writer_lease(
     tmp_path: pathlib.Path,
 ) -> None:
-    assert len(CORE_METADATA.tables) == 20
+    assert len(CORE_METADATA.tables) == 21
     assert "artifacts" in CORE_METADATA.tables
+    assert "approval_requests" in CORE_METADATA.tables
     data_a = tmp_path / "inst-a"
     data_b = tmp_path / "inst-b"
     store_a = SqlStateStore.from_data_dir(data_a)

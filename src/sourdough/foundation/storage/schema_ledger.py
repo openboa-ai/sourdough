@@ -1,4 +1,4 @@
-"""Corporate General Ledger & Shift AI Usage SQLAlchemy Core tables (4 of 20 Core OS tables)."""
+"""Corporate General Ledger & Shift AI Usage SQLAlchemy Core tables (4 of 21 Core OS tables)."""
 
 from __future__ import annotations
 
@@ -104,6 +104,7 @@ def build_ledger_tables(
         sa.Column("cost_minor", int64_type, nullable=True),
         sa.Column("currency", sa.Text, nullable=True),
         sa.Column("minor_exponent", sa.Integer, nullable=True),
+        sa.Column("router_reason", sa.Text, nullable=True),
         sa.UniqueConstraint(
             "shift_id", "provider", "model", "billing_mode", name="uq_usage_shift_model"
         ),

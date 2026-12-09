@@ -1,0 +1,889 @@
+"""Hardening & adversarial edge-case tests for validation, oracle walls, approvals & budgets."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+import pytest
+import uvicorn
+from tests.fakes.sandbox import FakeSandboxRuntime
+from tests.unit.test_validation_and_governance import (
+    _build_harness,
+    _CapturingRunner,
+    _grant_actions,
+    _push_branch_commit,
+)
+
+from sourdough.company.budgets import BudgetGuardDeps, CompanyBudgetGuard
+from sourdough.company.connectors import RegisterConnectorInput
+from sourdough.company.dispatch import CompanyDispatcher, DispatcherHooks
+from sourdough.company.gateway import ActionGateway, ActionGatewayHooks
+from sourdough.company.governance import (
+    ApprovalRequestInput,
+    HireAgentInput,
+    ResolvedBinding,
+    verify_non_escalating_delegation,
+)
+from sourdough.company.mission_budgets import build_shift_budget_notice
+from sourdough.company.work import (
+    CreateWorkInput,
+    PublishCoordinator,
+    PublishFlowInput,
+    UpdateWorkInput,
+    WorkValidationDeps,
+    WorkValidationService,
+)
+from sourdough.company.work.validation_spec import (
+    ConnectorProbePredicate,
+    evaluate_dot_path_predicate,
+)
+from sourdough.foundation.contracts.proxy import ActionCallRequest, ShiftPrincipal
+from sourdough.foundation.contracts.repos import RepoWriteRequest
+from sourdough.foundation.contracts.sandbox import RepoMountSpec, SandboxPolicy, SandboxSpec
+from sourdough.foundation.contracts.state_models import (
+    ConnectorOutboxRecord,
+    InboxItemRecord,
+    PolicyBindingRecord,
+    PolicyStatementRecord,
+    ShiftRecord,
+)
+from sourdough.foundation.errors import PolicyDeniedError, PreconditionFailedError
+from sourdough.runtime.proxy import (
+    ProviderEndpoint,
+    SandboxProxyDeps,
+    ShiftTokenRegistry,
+    ShiftUsageTracker,
+    create_sandbox_proxy_app,
+)
+from sourdough.runtime.repos import (
+    BranchVerifierDeps,
+    LocalGitRepoStore,
+    SandboxBranchVerifier,
+    build_git_auth_env,
+    sync_repo_in_sandbox,
+)
+
+
+def _git(
+    cwd: pathlib.Path, *args: str, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30.0,
+    )
+
+
+def _init_wt(repo_path: pathlib.Path, wt: pathlib.Path, branch: str) -> None:
+    subprocess.run(["git", "clone", str(repo_path), str(wt)], check=True, capture_output=True)
+    _git(wt, "config", "user.email", "dev@example.com")
+    _git(wt, "config", "user.name", "Dev")
+    _git(wt, "checkout", "-b", branch)
+
+
+def _agent_push_env(agent_id: str) -> dict[str, str]:
+    env = dict(os.environ)
+    env.pop("SOURDOUGH_BYPASS_HOOK", None)
+    env["SOURDOUGH_PUSH_AGENT_ID"] = agent_id
+    env["SOURDOUGH_PUSH_AGENT_DIR"] = f"agents/{agent_id}"
+    env["SOURDOUGH_PUSH_ACCESS"] = "rw"
+    env["SOURDOUGH_DEFAULT_BRANCH"] = "main"
+    return env
+
+
+# ---------------------------------------------------------------------------
+# 1. Real SandboxBranchVerifier, Git Partial-Clone & Proxy Oracle Wall
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_git_partial_clone_and_proxy_oracle_wall(tmp_path: pathlib.Path) -> None:
+    h = _build_harness(tmp_path)
+    try:
+        repo_path = tmp_path / "data" / "repo.git"
+        rt = FakeSandboxRuntime(tmp_path / "sbx")
+        emp_handle = rt.acquire(SandboxSpec("inst", "worker", "img", SandboxPolicy(), "sha-emp"))
+        emp_mount = RepoMountSpec("/repo", "agents/worker", repo_path.as_uri(), "main")
+        sync_repo_in_sandbox(rt, emp_handle, emp_mount, shift_token="t-emp")
+        sbx_repo = tmp_path / "sbx" / emp_handle.sandbox_id / "repo"
+        assert not (sbx_repo / ".sourdough" / "oracles").exists()
+        oracle_oid = _git(repo_path, "rev-parse", "main:.sourdough/oracles/check.py").stdout.strip()
+        charter_oid = _git(repo_path, "rev-parse", "main:CHARTER.md").stdout.strip()
+        assert len(oracle_oid) == 40 and len(charter_oid) == 40
+        no_lazy_env = {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
+        assert _git(sbx_repo, "cat-file", "-e", oracle_oid, env=no_lazy_env).returncode != 0
+        assert _git(sbx_repo, "cat-file", "-e", charter_oid, env=no_lazy_env).returncode == 0
+
+        emp_tok = h.tokens.mint(
+            ShiftPrincipal(
+                instance_id=h.cfg_mgr.current_config().instance_id,
+                agent_id="worker",
+                shift_id="sh-git",
+                fencing_token=1,
+                expires_at_ns=10**19,
+                repo_access="rw",
+                agent_dir="agents/worker",
+            )
+        )
+        ver_tok = h.tokens.mint(
+            ShiftPrincipal(
+                instance_id=h.cfg_mgr.current_config().instance_id,
+                agent_id="system-verifier",
+                shift_id="ver-git",
+                fencing_token=1,
+                expires_at_ns=10**19,
+                repo_access="ro",
+                agent_dir="",
+            )
+        )
+        head_sha = _git(repo_path, "rev-parse", "refs/heads/main").stdout.strip()
+        hdrs_emp = {
+            "Authorization": f"Bearer {emp_tok}",
+            "Content-Type": "application/x-git-upload-pack-request",
+        }
+        assert (
+            h.proxy_client.post(
+                "/v1/git/repo.git/git-upload-pack",
+                headers=hdrs_emp,
+                content=f"0032want {oracle_oid}\n00000009done\n".encode("ascii"),
+            ).status_code
+            == 403
+        )
+        assert (
+            h.proxy_client.post(
+                "/v1/git/repo.git/git-upload-pack",
+                headers=hdrs_emp,
+                content=f"0032want {head_sha}\n00000009done\n".encode("ascii"),
+            ).status_code
+            == 403
+        )
+        assert (
+            h.proxy_client.post(
+                "/v1/git/repo.git/git-upload-pack",
+                headers={
+                    "Authorization": f"Bearer {ver_tok}",
+                    "Content-Type": "application/x-git-upload-pack-request",
+                },
+                content=f"0032want {head_sha}\n00000009done\n".encode("ascii"),
+            ).status_code
+            == 200
+        )
+    finally:
+        h.close()
+
+
+@pytest.mark.asyncio
+async def test_real_sandbox_branch_verifier_oracle_overlay_and_subset_anti_bypass(
+    tmp_path: pathlib.Path,
+) -> None:
+    h = _build_harness(tmp_path)
+    try:
+        h.agents.hire(HireAgentInput("worker", "Code", "default", "board:owner", name="Worker"))
+        repo_path = tmp_path / "data" / "repo.git"
+        rt = FakeSandboxRuntime(tmp_path / "sbx")
+        branch = "work/worker/real-oracle"
+        rc_b, sha_b, _ = _push_branch_commit(
+            repo_path, branch, {"company/ans.txt": "wrong\n"}, bypass_hook=True
+        )
+        assert rc_b == 0
+        oracle_script = (
+            "import pathlib, sys\n"
+            "ans = pathlib.Path('company/ans.txt').read_text().strip()\n"
+            "if ans != 'golden_answer_99':\n"
+            "    print('SECRET_ORACLE_EXPECTATION=golden_answer_99', file=sys.stderr)\n"
+            "    raise AssertionError('SECRET_ORACLE_EXPECTATION mismatch')\n"
+        )
+        h.repo.write_file(
+            RepoWriteRequest(
+                path=".sourdough/oracles/post_branch_oracle.py",
+                content=oracle_script.encode("utf-8"),
+                message="board adds held-out oracle after branch",
+            )
+        )
+        checks_json = json.dumps(
+            {
+                "schema_version": 1,
+                "require_verification_for_merge": True,
+                "checks": [
+                    {
+                        "name": "public_lint",
+                        "argv": [sys.executable, "-c", "print('lint ok')"],
+                        "paths_glob": ["**"],
+                    },
+                    {
+                        "name": "post_branch_oracle",
+                        "argv": [sys.executable, ".sourdough/oracles/post_branch_oracle.py"],
+                        "paths_glob": ["**"],
+                        "oracle": True,
+                    },
+                ],
+            }
+        ).encode("utf-8")
+        h.repo.write_file(
+            RepoWriteRequest(
+                path=".sourdough/checks.json",
+                content=checks_json,
+                message="configure lint + held-out oracle",
+            )
+        )
+        real_verifier = SandboxBranchVerifier(
+            BranchVerifierDeps(
+                sandbox=rt,
+                tokens=h.tokens,
+                config_provider=h.cfg_mgr.current_config,
+                repo_proxy_url=repo_path.as_uri(),
+                clock=h.clock,
+            )
+        )
+        real_val = WorkValidationService(
+            WorkValidationDeps(
+                state=h.state,
+                config_provider=h.cfg_mgr.current_config,
+                repo=h.repo,
+                branch_verifier=real_verifier,
+                connectors=h.connectors,
+                audit=h.audit,
+                clock=h.clock,
+            )
+        )
+        work, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Real Oracle Task",
+                created_by="board:owner",
+                assignee_id="worker",
+                links=(branch,),
+                validation_spec_json=json.dumps(
+                    {
+                        "assertions": [
+                            {
+                                "kind": "repo_check",
+                                "branch": branch,
+                                "check_names": ["public_lint"],
+                            }
+                        ]
+                    }
+                ),
+            )
+        )
+        lint_only = await real_val.validate_work(work.work_id, actor_id="board:owner")
+        assert lint_only.passed is True and lint_only.commit_sha == sha_b
+
+        real_publish = PublishCoordinator(
+            state=h.state,
+            config_provider=h.cfg_mgr.current_config,
+            repo=h.repo,
+            work_board=h.work_board,
+            transport=h.transport,
+            branch_verifier=real_verifier,
+            clock=h.clock,
+        )
+        with pytest.raises(PreconditionFailedError, match="verification failed"):
+            await real_publish.publish(
+                PublishFlowInput(
+                    mode="merge",
+                    branch=branch,
+                    actor_id="board:owner",
+                    work_id=work.work_id,
+                    complete_work=True,
+                )
+            )
+        entries = h.work_board.get_details(work.work_id).entries
+        dump = json.dumps([e.meta_json for e in entries])
+        assert "golden_answer_99" not in dump and "SECRET_ORACLE_EXPECTATION" not in dump
+        assert "assertion_failure" in dump
+
+        rc_fix, sha_fix, _ = _push_branch_commit(
+            repo_path, branch, {"company/ans.txt": "golden_answer_99\n"}, bypass_hook=True
+        )
+        assert rc_fix == 0 and sha_fix != sha_b
+        res_ok = await real_val.validate_work(work.work_id, actor_id="board:owner")
+        assert res_ok.passed is True and res_ok.commit_sha == sha_fix
+        merged = await real_publish.publish(
+            PublishFlowInput(
+                mode="merge",
+                branch=branch,
+                actor_id="board:owner",
+                work_id=work.work_id,
+                complete_work=True,
+            )
+        )
+        assert merged.status == "merged" and merged.work_status == "done"
+    finally:
+        h.close()
+
+
+# ---------------------------------------------------------------------------
+# 2. Pre-Receive Multi-Commit Bypass, Deletion & Omitted Hard Controls
+# ---------------------------------------------------------------------------
+
+
+def test_pre_receive_blocks_multi_commit_oracle_tamper_and_hard_control_deletions(
+    tmp_path: pathlib.Path,
+) -> None:
+    repo_path = tmp_path / "repo.git"
+    repo = LocalGitRepoStore(repo_path)
+    repo.ensure_repo(
+        initial_files={
+            "CHARTER.md": b"# Charter\n",
+            ".sourdough/oracles/check.py": b"SECRET = 1\n",
+            ".sourdough/checks.json": json.dumps(
+                {
+                    "schema_version": 1,
+                    "require_verification_for_merge": True,
+                    "checks": [],
+                }
+            ).encode("utf-8"),
+            ".sourdough/policies/base.json": json.dumps(
+                {
+                    "statements": [{"effect": "allow", "action_pattern": "work.*"}],
+                    "hard_controls": {
+                        "allow_live_connectors": False,
+                        "denied_actions": ["agent.hire"],
+                    },
+                }
+            ).encode("utf-8"),
+        }
+    )
+    env = _agent_push_env("eng")
+
+    # Attack A: 2-commit new branch where commit 1 edits oracle and commit 2 edits benign file.
+    wt1 = tmp_path / "wt1"
+    _init_wt(repo_path, wt1, "work/eng/two-commit-oracle")
+    (wt1 / ".sourdough" / "oracles" / "check.py").write_text("HACKED = 1\n", encoding="utf-8")
+    _git(wt1, "add", "-A")
+    _git(wt1, "commit", "-m", "commit 1 tamper")
+    (wt1 / "company_ok.txt").write_text("benign\n", encoding="utf-8")
+    _git(wt1, "add", "-A")
+    _git(wt1, "commit", "-m", "commit 2 cover")
+    p1 = _git(wt1, "push", "origin", "work/eng/two-commit-oracle", env=env)
+    assert p1.returncode != 0 and "403" in p1.stderr
+
+    # Attack B: Deleting .sourdough/checks.json with require_verification_for_merge=true.
+    wt2 = tmp_path / "wt2"
+    _init_wt(repo_path, wt2, "work/eng/delete-checks")
+    (wt2 / ".sourdough" / "checks.json").unlink()
+    _git(wt2, "add", "-A")
+    _git(wt2, "commit", "-m", "delete checks")
+    p2 = _git(wt2, "push", "origin", "work/eng/delete-checks", env=env)
+    assert p2.returncode != 0 and "require_verification_for_merge" in p2.stderr
+
+    # Attack C: Dropping hard_controls section or key from .sourdough/policies/base.json.
+    wt3 = tmp_path / "wt3"
+    _init_wt(repo_path, wt3, "work/eng/drop-hc")
+    (wt3 / ".sourdough" / "policies" / "base.json").write_text(
+        json.dumps({"statements": [{"effect": "allow", "action_pattern": "work.*"}]}),
+        encoding="utf-8",
+    )
+    _git(wt3, "add", "-A")
+    _git(wt3, "commit", "-m", "drop hard_controls")
+    p3 = _git(wt3, "push", "origin", "work/eng/drop-hc", env=env)
+    assert p3.returncode != 0 and "Hard control" in p3.stderr
+
+
+# ---------------------------------------------------------------------------
+# 3. Delegation Subset/Conditional Non-Escalation, Concurrency & Expiry
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_delegation_subset_conditional_approval_concurrency_expiry_and_stage_patch(
+    tmp_path: pathlib.Path,
+) -> None:
+    # A. Delegation cannot strip narrower or conditional require_approval / deny.
+    b_allow = ResolvedBinding(
+        PolicyBindingRecord("b1", "agent:mgr", "p1", "grant", "*", "board:owner", 1),
+        (PolicyStatementRecord("s1", "p1", "allow", "connector.demo.*"),),
+    )
+    b_req_sub = ResolvedBinding(
+        PolicyBindingRecord("b2", "agent:mgr", "p2", "grant", "*", "board:owner", 1),
+        (PolicyStatementRecord("s2", "p2", "require_approval", "connector.demo.send"),),
+    )
+    with pytest.raises(PolicyDeniedError, match="requires approval"):
+        verify_non_escalating_delegation(
+            delegator_bindings=(b_allow, b_req_sub),
+            candidate_statements=(PolicyStatementRecord("d1", "pd", "allow", "connector.demo.*"),),
+            candidate_resource_scope="*",
+            now_ns=10,
+        )
+    b_req_cond = ResolvedBinding(
+        PolicyBindingRecord("b3", "agent:mgr", "p3", "grant", "*", "board:owner", 1),
+        (
+            PolicyStatementRecord(
+                "s3",
+                "p3",
+                "require_approval",
+                "connector.demo.send",
+                "*",
+                json.dumps({"amount": {"gt": 100}}),
+            ),
+        ),
+    )
+    with pytest.raises(PolicyDeniedError, match="requires approval"):
+        verify_non_escalating_delegation(
+            delegator_bindings=(b_allow, b_req_cond),
+            candidate_statements=(
+                PolicyStatementRecord("d2", "pd", "allow", "connector.demo.send"),
+            ),
+            candidate_resource_scope="*",
+            now_ns=10,
+        )
+    # Disjoint condition (amount <= 100) IS allowed to delegate as unconditional allow!
+    verify_non_escalating_delegation(
+        delegator_bindings=(b_allow, b_req_cond),
+        candidate_statements=(
+            PolicyStatementRecord(
+                "d3",
+                "pd",
+                "allow",
+                "connector.demo.send",
+                "*",
+                json.dumps({"amount": {"lte": 100}}),
+            ),
+        ),
+        candidate_resource_scope="*",
+        now_ns=10,
+    )
+
+    h = _build_harness(tmp_path)
+    try:
+        h.agents.hire(HireAgentInput("emp", "Work", "default", "board:owner", name="Emp"))
+        h.agents.hire(HireAgentInput("mgr", "Mgr", "default", "board:owner", name="Mgr"))
+        h.connectors.register_connector(
+            RegisterConnectorInput(
+                name="demo", adapter_type="demo", environment="sandbox", config={}
+            )
+        )
+        await h.connectors.sync_actions_with_pins("demo", approve=True, actor_id="board:owner")
+
+        # B. config.stage_patch under require_approval stages valid CAS payload & executes cleanly!
+        _grant_actions(
+            h,
+            subject_id="agent:emp",
+            name="emp-all-req",
+            statements=(
+                PolicyStatementRecord("r1", "p", "require_approval", "config.stage_patch"),
+                PolicyStatementRecord("r2", "p", "require_approval", "connector.demo.*"),
+            ),
+        )
+        staged = await h.gateway.call_action(
+            ActionCallRequest(
+                "agent:emp",
+                "config.stage_patch",
+                {"patch": {"company": {"max_review_rounds": 4}}, "reason": "Stage via req"},
+            )
+        )
+        assert staged.data["status"] == "pending" and staged.data["preview"]["changed_count"] == 1
+        dec_cfg = await h.approvals.decide_approval(
+            staged.data["approval_id"], decision="approve", actor_id="board:owner"
+        )
+        assert dec_cfg.record.status == "executed"
+        assert h.cfg_mgr.current_config().company.max_review_rounds == 4
+
+        # C. Concurrent consumption of the same approved approval_id executes EXACTLY ONCE!
+        pending = await h.gateway.call_action(
+            ActionCallRequest("agent:emp", "connector.demo.send", {"target": "bob", "amount": 50})
+        )
+        apr_id = pending.data["approval_id"]
+        await h.approvals.decide_approval(apr_id, decision="approve", actor_id="board:owner")
+        req_call = ActionCallRequest(
+            "agent:emp",
+            "connector.demo.send",
+            {"target": "bob", "amount": 50},
+            approval_id=apr_id,
+        )
+        results = await asyncio.gather(
+            h.gateway.call_action(req_call),
+            h.gateway.call_action(req_call),
+            return_exceptions=True,
+        )
+        ok_cnt = sum(1 for r in results if not isinstance(r, BaseException))
+        denied_cnt = sum(1 for r in results if isinstance(r, PolicyDeniedError))
+        assert ok_cnt == 1 and denied_cnt == 1 and len(h.adapter.calls) == 1
+
+        # D. Expired pending & expired approved approvals fail closed and surface status='expired'.
+        exp_rec, _ = await h.approvals.request_approval(
+            ApprovalRequestInput(
+                requester_id="agent:emp",
+                action="connector.demo.send",
+                resource="connector:demo",
+                args={"target": "late", "amount": 10},
+                ttl_ns=100,
+            )
+        )
+        h.clock.now += 200
+        listed_exp = h.approvals.list_approvals(actor_id="board:owner", status="expired")
+        assert any(r.approval_id == exp_rec.approval_id for r in listed_exp)
+        with pytest.raises(PreconditionFailedError, match="expired"):
+            await h.approvals.decide_approval(
+                exp_rec.approval_id, decision="approve", actor_id="board:owner"
+            )
+
+        # E. Non-Board approver authority evaluates ABAC conditions on args_redacted_json.
+        _grant_actions(
+            h,
+            subject_id="agent:mgr",
+            name="mgr-capped",
+            statements=(
+                PolicyStatementRecord("m1", "p", "allow", "connector.demo.send"),
+                PolicyStatementRecord(
+                    "m2",
+                    "p",
+                    "deny",
+                    "connector.demo.send",
+                    "*",
+                    json.dumps({"amount": {"gt": 100}}),
+                ),
+            ),
+        )
+        hi_req, _ = await h.approvals.request_approval(
+            ApprovalRequestInput(
+                requester_id="agent:emp",
+                action="connector.demo.send",
+                resource="connector:demo",
+                args={"target": "whale", "amount": 500},
+                required_approver="agent:mgr",
+            )
+        )
+        with pytest.raises(PolicyDeniedError, match="explicit_deny"):
+            await h.approvals.decide_approval(
+                hi_req.approval_id, decision="approve", actor_id="agent:mgr"
+            )
+        lo_req, _ = await h.approvals.request_approval(
+            ApprovalRequestInput(
+                requester_id="agent:emp",
+                action="connector.demo.send",
+                resource="connector:demo",
+                args={"target": "small", "amount": 50},
+                required_approver="agent:mgr",
+            )
+        )
+        lo_dec = await h.approvals.decide_approval(
+            lo_req.approval_id, decision="approve", actor_id="agent:mgr"
+        )
+        assert lo_dec.record.status == "approved"
+    finally:
+        h.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. ConnectorProbe view_id, Cross-Connector Outbox, Explicit Branch SHA & In-Flight Budgets
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_connector_probe_view_outbox_isolation_explicit_branch_and_inflight_budgets(
+    tmp_path: pathlib.Path,
+) -> None:
+    h = _build_harness(tmp_path)
+    try:
+        h.agents.hire(HireAgentInput("worker", "Deliver", "default", "board:owner", name="Worker"))
+        demo = h.connectors.register_connector(
+            RegisterConnectorInput(
+                name="demo", adapter_type="demo", environment="sandbox", config={}
+            )
+        )
+        h.connectors.register_connector(
+            RegisterConnectorInput(
+                name="stripe", adapter_type="demo", environment="sandbox", config={}
+            )
+        )
+        with h.state.begin_write() as uow:
+            uow.connectors.prepare_outbox(
+                ConnectorOutboxRecord(
+                    outbox_id="obx-demo-1",
+                    idempotency_key="ik-d1",
+                    request_hash="h-d1",
+                    connector_id=demo.connector_id,
+                    action_name="send",
+                    actor_id="agent:worker",
+                    state="succeeded",
+                    attempt_count=1,
+                    request_redacted_json="{}",
+                    created_at_ns=1,
+                    updated_at_ns=1,
+                )
+            )
+            uow.commit()
+
+        # A. outbox_confirmed MUST NOT match demo.send when spec asks for connector.stripe.send!
+        w_iso, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Outbox Isolation",
+                created_by="board:owner",
+                validation_spec_json=json.dumps(
+                    {
+                        "assertions": [
+                            {
+                                "kind": "state_query",
+                                "query": "outbox_confirmed",
+                                "action": "connector.stripe.send",
+                            }
+                        ]
+                    }
+                ),
+            )
+        )
+        v_iso = await h.validation.validate_work(w_iso.work_id, actor_id="board:owner")
+        assert v_iso.passed is False
+
+        # B. ConnectorProbeVerifier via real fetch_view + nested dot-path edge cases.
+        w_view, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="View Probe",
+                created_by="board:owner",
+                validation_spec_json=json.dumps(
+                    {
+                        "assertions": [
+                            {
+                                "kind": "connector_probe",
+                                "connector_name": "demo",
+                                "view_id": "summary_view",
+                                "predicates": [
+                                    {"path": "status", "op": "eq", "expected": "ready"},
+                                    {"path": "items.0.score", "op": "gte", "expected": 90},
+                                    {
+                                        "path": "items.0.tag",
+                                        "op": "in",
+                                        "expected": ["alpha", "beta"],
+                                    },
+                                ],
+                            }
+                        ]
+                    }
+                ),
+            )
+        )
+        v_view = await h.validation.validate_work(w_view.work_id, actor_id="board:owner")
+        assert v_view.passed is True
+        # Edge-case dot-path predicates fail closed cleanly without crashing.
+        assert evaluate_dot_path_predicate(
+            {"a": {"b": 1}}, ConnectorProbePredicate(path="a.missing.c", op="eq", expected=1)
+        ) == (False, None)
+        assert evaluate_dot_path_predicate(
+            {"label": "abc"}, ConnectorProbePredicate(path="label", op="gte", expected=5)
+        ) == (False, "abc")
+        assert evaluate_dot_path_predicate(
+            {"x": "a"}, ConnectorProbePredicate(path="x", op="in", expected="abc")
+        ) == (False, "a")
+
+        # C. work.update(status='done') enforces stale commit_sha on explicit repo_check.branch!
+        branch = "work/worker/explicit-br"
+        rc1, sha1, _ = _push_branch_commit(
+            tmp_path / "data" / "repo.git", branch, {"company/f.txt": "v1\n"}, bypass_hook=True
+        )
+        assert rc1 == 0
+        w_br, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Explicit Branch",
+                created_by="board:owner",
+                assignee_id="worker",
+                # Note: links intentionally empty; branch is declared in repo_check assertion!
+                validation_spec_json=json.dumps(
+                    {
+                        "assertions": [
+                            {
+                                "kind": "repo_check",
+                                "branch": branch,
+                                "check_names": ["held_out_oracle"],
+                            }
+                        ]
+                    }
+                ),
+            )
+        )
+        v1 = await h.validation.validate_work(w_br.work_id, actor_id="board:owner")
+        assert v1.passed is True and v1.commit_sha == sha1
+        rc2, sha2, _ = _push_branch_commit(
+            tmp_path / "data" / "repo.git", branch, {"company/f.txt": "v2\n"}, bypass_hook=True
+        )
+        assert rc2 == 0 and sha2 != sha1
+        cur_br = h.work_board.get_details(w_br.work_id).item
+        with pytest.raises(PreconditionFailedError, match="validation_spec_json"):
+            await h.work_board.update_item(
+                UpdateWorkInput(
+                    work_id=w_br.work_id,
+                    expected_version=cur_br.version,
+                    actor_id="board:owner",
+                    status="done",
+                )
+            )
+    finally:
+        h.close()
+
+
+@pytest.mark.asyncio
+async def test_live_inflight_mission_budget_notice_and_final_shift_pressure(
+    tmp_path: pathlib.Path,
+) -> None:
+    h = _build_harness(tmp_path)
+    try:
+        h.agents.hire(HireAgentInput("worker", "Deliver", "default", "board:owner", name="Worker"))
+        tracker = ShiftUsageTracker()
+        live_guard = CompanyBudgetGuard(
+            BudgetGuardDeps(
+                state=h.state,
+                config_mgr=h.cfg_mgr,
+                pause=h.pause,
+                inflight_provider=tracker.snapshot_all,
+                clock=h.clock,
+            )
+        )
+        mission, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Live Inflight Budget",
+                kind="initiative",
+                created_by="board:owner",
+                assignee_id="worker",
+                budget_tokens=1000,
+                budget_max_shifts=2,
+            )
+        )
+        # Dispatch shift 1 (1/2) -> live in-flight tokens hit 850/1000 BEFORE flush!
+        with h.state.begin_write() as uow:
+            uow.scheduler.insert_shift(
+                ShiftRecord("sh-live-1", "worker", 1, "{}", "running", 10, work_id=mission.work_id)
+            )
+            uow.commit()
+        tracker.record_turn(
+            agent_id="worker",
+            shift_id="sh-live-1",
+            endpoint=ProviderEndpoint(
+                provider="openai_codex",
+                upstream_base_url="https://mock",
+                secret_ref="file:k",
+                auth_header="Authorization",
+                auth_prefix="Bearer ",
+                billing_mode="api_usage",
+            ),
+            body=json.dumps(
+                {"model": "gpt-6-luna", "usage": {"prompt_tokens": 600, "completion_tokens": 250}}
+            ).encode("utf-8"),
+        )
+        _grant_actions(
+            h,
+            subject_id="agent:worker",
+            name="worker-list",
+            statements=(PolicyStatementRecord("wl1", "p", "allow", "work.list"),),
+        )
+        live_gw = ActionGateway(
+            catalog=h.gateway._catalog,
+            policies=h.policies,
+            pause=h.pause,
+            hooks=ActionGatewayHooks(
+                budget_notice_provider=lambda aid, sid: build_shift_budget_notice(
+                    h.state, live_guard, actor_id=aid, shift_id=sid
+                )
+            ),
+        )
+        gw_res = await live_gw.call_action(
+            ActionCallRequest("agent:worker", "work.list", {}, shift_id="sh-live-1")
+        )
+        notice: dict[str, Any] = gw_res.meta["budget_notice"]
+        assert notice["work_id"] == mission.work_id
+        assert notice["tokens_used"] == 850 and notice["tokens_remaining"] == 150
+        assert "150 remaining" in notice["message"]
+
+        # Shift 2 of 2 (final allowed shift!) MUST still inject ## Budget Pressure at shift start!
+        with h.state.begin_write() as uow:
+            uow.scheduler.enqueue_inbox_idempotent(
+                InboxItemRecord(
+                    item_id="in-final-shift",
+                    agent_id="worker",
+                    event_id="ev-final-shift",
+                    topic="work.assigned",
+                    event_payload_json=json.dumps({"payload": {"work_id": mission.work_id}}),
+                    priority=1,
+                    state="queued",
+                    attempt_count=0,
+                    next_attempt_at_ns=1,
+                    created_at_ns=1,
+                    updated_at_ns=1,
+                )
+            )
+            uow.commit()
+        runner = _CapturingRunner()
+        dispatcher = CompanyDispatcher(
+            state=h.state,
+            config_provider=h.cfg_mgr.current_config,
+            runner=runner,
+            tokens=h.tokens,
+            hooks=DispatcherHooks(
+                pause_guard=h.pause,
+                budget_guard=live_guard,
+                transport=h.transport,
+                repo=h.repo,
+                clock=h.clock,
+            ),
+        )
+        out2 = await dispatcher.dispatch_agent("worker", authorized_actions=("work.list",))
+        assert out2.dispatched is True and len(runner.inputs) == 1
+        assert "## Budget Pressure" in runner.inputs[0].wake_context_md
+        assert "0 remaining" in runner.inputs[0].wake_context_md
+    finally:
+        h.close()
+
+
+def test_live_http_gzip_partial_clone_and_oracle_attacks_blocked(tmp_path: pathlib.Path) -> None:
+    """Exercise live Git Smart HTTP gzip upload-pack, Protocol v2 & Two-Way Oracle Wall."""
+    h = _build_harness(tmp_path)
+    try:
+        rp = tmp_path / "repo.git"
+        files = {f"company/f{i}.txt": f"content {i}\n".encode() for i in range(30)}
+        files[".sourdough/oracles/check.py"] = b"TOP_SECRET_ORACLE=999\n"
+        LocalGitRepoStore(rp).ensure_repo(initial_files=files)
+        tokens = ShiftTokenRegistry()
+        tok = tokens.mint(
+            ShiftPrincipal(
+                "inst", "eng", "sh-1", 1, 10**19, repo_access="rw", agent_dir="agents/eng"
+            )
+        )
+        app = create_sandbox_proxy_app(
+            SandboxProxyDeps(
+                tokens=tokens,
+                dispatcher=h.gateway,
+                bare_repo_path=rp,
+                repo_write_lock=threading.Lock(),
+            )
+        )
+        srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning"))
+        thread = threading.Thread(target=srv.run, daemon=True)
+        thread.start()
+        try:
+            while not srv.started:
+                time.sleep(0.05)
+            port = srv.servers[0].sockets[0].getsockname()[1]
+            url = f"http://127.0.0.1:{port}/v1/git/repo.git"
+            rt = FakeSandboxRuntime(tmp_path / "sbx")
+            handle = rt.acquire(SandboxSpec("inst", "eng", "img", SandboxPolicy(), "sha-http"))
+            sha = sync_repo_in_sandbox(
+                rt, handle, RepoMountSpec("/repo", "agents/eng", url, "main"), shift_token=tok
+            )
+            assert len(sha) == 40
+            sbx_repo = tmp_path / "sbx" / handle.sandbox_id / "repo"
+            assert (sbx_repo / "company" / "f29.txt").exists()
+            assert not (sbx_repo / ".sourdough" / "oracles" / "check.py").exists()
+
+            env = {**os.environ, **build_git_auth_env(url, tok)}
+            show_res = _git(sbx_repo, "show", "HEAD:.sourdough/oracles/check.py", env=env)
+            assert show_res.returncode != 0 and "TOP_SECRET_ORACLE" not in show_res.stdout
+            leak_dir = tmp_path / "leak"
+            clone_res = _git(tmp_path, "clone", url, str(leak_dir), env=env)
+            assert clone_res.returncode != 0
+            assert not (leak_dir / ".sourdough" / "oracles" / "check.py").exists()
+        finally:
+            srv.should_exit = True
+            thread.join(timeout=3.0)
+    finally:
+        h.close()

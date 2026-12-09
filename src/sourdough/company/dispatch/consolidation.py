@@ -29,9 +29,18 @@ from sourdough.foundation.contracts.sandbox import (
     SandboxResourceLimits,
 )
 from sourdough.foundation.contracts.state import StateStore
-from sourdough.foundation.contracts.state_models import AgentRecord, InboxItemRecord
+from sourdough.foundation.contracts.state_models import (
+    AgentRecord,
+    InboxItemRecord,
+    ShiftStatus,
+)
 from sourdough.foundation.contracts.types import Clock, normalize_agent_id
-from sourdough.foundation.errors import DomainRefused
+from sourdough.foundation.errors import (
+    DomainRefused,
+    PolicyDeniedError,
+    UnauthorizedError,
+    ValidationFailedError,
+)
 from sourdough.foundation.inbox_payload import decode_inbox_payload, unwrap_inbox_data
 
 ADAPTIVE_OUTCOME_THRESHOLD = 3
@@ -67,6 +76,7 @@ class ClaimedShift:
     decision: SessionDecision
     work_id: str | None = None
     profile_ref: str = ""
+    router_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -597,3 +607,77 @@ def finalize_consolidation_outcome(
             audit_denied_ns=cons_plan.newest_audit_denied_ns,
         )
     return None
+
+
+TRANSIENT_BACKOFF_SCHEDULE_SECONDS: tuple[int, ...] = (15, 60, 300, 900, 1800)
+MAX_BACKOFF_SECONDS = TRANSIENT_BACKOFF_SCHEDULE_SECONDS[-1]
+PERMANENT_SHIFT_ERROR_CODES = frozenset(
+    {
+        "thrashing_detected",
+        "policy_denied",
+        "validation_failed",
+        "llm_auth_permanent",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class SettlementDisposition:
+    """Pure inbox settlement decision computed from shift status and attempt counts."""
+
+    final_inbox_state: Literal["done", "queued", "dead_letter"]
+    next_attempt_at_ns: int
+    max_attempts: int | None
+
+
+def is_permanent_shift_error(error_code: str | None) -> bool:
+    """Return True when retrying cannot succeed without operator or policy intervention."""
+    return bool(error_code and error_code in PERMANENT_SHIFT_ERROR_CODES)
+
+
+def retry_backoff_seconds(attempt: int) -> int:
+    """Return multi-minute backoff for transient failures (15s, 60s, 300s, 900s, 1800s)."""
+    idx = max(0, attempt - 1)
+    if idx < len(TRANSIENT_BACKOFF_SCHEDULE_SECONDS):
+        return TRANSIENT_BACKOFF_SCHEDULE_SECONDS[idx]
+    return MAX_BACKOFF_SECONDS
+
+
+def classify_shift_exception(exc: Exception) -> str:
+    """Map unexpected provisioning/sync/runner exceptions to stable error codes."""
+    if isinstance(exc, PolicyDeniedError):
+        return "policy_denied"
+    if isinstance(exc, ValidationFailedError):
+        return "validation_failed"
+    if isinstance(exc, UnauthorizedError):
+        msg_lower = str(exc).lower()
+        if any(tok in msg_lower for tok in ("relogin", "permanent", "invalid_grant", "reused")):
+            return "llm_auth_permanent"
+        return "llm_auth_transient"
+    msg = str(exc).lower()
+    if any(tok in msg for tok in ("git", "clone", "fetch", "reconcile", "conflict")):
+        return "git_sync_error"
+    if any(tok in msg for tok in ("sandbox", "acquire", "provision", "container", "layer1")):
+        return "provisioning_error"
+    return "runner_error"
+
+
+def compute_settlement_disposition(
+    batch: Sequence[InboxItemRecord],
+    *,
+    shift_status: ShiftStatus,
+    finished_ns: int,
+    max_inbox_attempts: int,
+    error_code: str | None = None,
+) -> SettlementDisposition:
+    """Pure disposition mapping shift outcome, error class & attempt counts to inbox state."""
+    if shift_status == "succeeded":
+        return SettlementDisposition("done", finished_ns, None)
+    if is_permanent_shift_error(error_code):
+        return SettlementDisposition("dead_letter", finished_ns, None)
+    max_attempt = max((it.attempt_count for it in batch), default=1)
+    all_exhausted = bool(batch) and all(it.attempt_count >= max_inbox_attempts for it in batch)
+    if all_exhausted:
+        return SettlementDisposition("dead_letter", finished_ns, None)
+    next_ns = finished_ns + retry_backoff_seconds(max_attempt) * 1_000_000_000
+    return SettlementDisposition("queued", next_ns, max_inbox_attempts)

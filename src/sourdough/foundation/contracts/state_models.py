@@ -1,4 +1,4 @@
-"""Immutable Port 3 StateStore record DTOs covering all 20 normalized Core OS tables."""
+"""Immutable Port 3 StateStore record DTOs covering all 21 normalized Core OS tables."""
 
 from __future__ import annotations
 
@@ -6,8 +6,10 @@ from dataclasses import dataclass
 from typing import Literal
 
 AgentStatus = Literal["active", "retired"]
-PolicyEffect = Literal["allow", "deny"]
+PolicyEffect = Literal["allow", "deny", "require_approval"]
 BindingKind = Literal["grant", "boundary"]
+ValidationStatus = Literal["pending", "passed", "failed"]
+ApprovalStatus = Literal["pending", "approved", "rejected", "expired", "executed", "failed"]
 TimerKind = Literal["once", "recurring"]
 TimerStatus = Literal["active", "done", "cancelled"]
 InboxState = Literal["queued", "running", "batched", "done", "cancelled", "dead_letter"]
@@ -192,6 +194,11 @@ class WorkItemRecord:
     outcome_summary: str = ""
     outcome_review_at_ns: int | None = None
     completed_at_ns: int | None = None
+    validation_spec_json: str | None = None
+    validation_status: ValidationStatus | None = None
+    budget_usd_minor: int | None = None
+    budget_tokens: int | None = None
+    budget_max_shifts: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -343,6 +350,16 @@ class WorkQueryFilter:
 
 
 @dataclass(frozen=True, slots=True)
+class WorkSubtreeUsage:
+    """Deduplicated shift and LLM usage rollup across a WorkItem subtree."""
+
+    shifts_used: int = 0
+    usd_used_minor: int = 0
+    tokens_used: int = 0
+    shift_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class UsageRecord:
     usage_id: str
     recorded_at_ns: int
@@ -360,6 +377,7 @@ class UsageRecord:
     cost_minor: int | None = None
     currency: str | None = None
     minor_exponent: int | None = None
+    router_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -388,3 +406,26 @@ class ArtifactRecord:
     work_id: str | None = None
     shift_id: str | None = None
     metadata_json: str = "{}"
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalRequestRecord:
+    """Durable dual-control approval request persisted in approval_requests."""
+
+    approval_id: str
+    requester_id: str
+    action: str
+    resource: str
+    args_hash: str
+    created_at_ns: int
+    args_redacted_json: str = "{}"
+    payload_json: str | None = None
+    preview_json: str = "{}"
+    work_id: str | None = None
+    required_approver: str = "board"
+    status: ApprovalStatus = "pending"
+    decided_by: str | None = None
+    decision_note: str = ""
+    expires_at_ns: int | None = None
+    consumed_at_ns: int | None = None
+    executed_at_ns: int | None = None

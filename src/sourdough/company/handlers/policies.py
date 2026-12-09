@@ -20,7 +20,11 @@ from sourdough.company.handlers.common import (
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor
 from sourdough.foundation.contracts.state import StateStore
-from sourdough.foundation.contracts.state_models import BindingKind, PolicyStatementRecord
+from sourdough.foundation.contracts.state_models import (
+    BindingKind,
+    PolicyEffect,
+    PolicyStatementRecord,
+)
 from sourdough.foundation.contracts.types import Clock, IdGenerator
 from sourdough.foundation.errors import NotFoundError
 from sourdough.foundation.telemetry import get_logger
@@ -40,7 +44,7 @@ class PolicyListArgs(ActionArgsModel):
 
 
 class PolicyStatementArg(ActionArgsModel):
-    effect: Literal["allow", "deny"]
+    effect: PolicyEffect
     action_pattern: NonEmptyStr
     resource_pattern: str = "*"
     condition: dict[str, Any] = Field(default_factory=dict)

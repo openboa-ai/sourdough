@@ -39,6 +39,14 @@ Core owns three immutable accounting tables (`foundation/storage/schema_ledger.p
 
 ---
 
+## 3. Per-Mission Delivery Budgets, 80% Soft Wrap-Up & Shift-Sticky Routing
+
+- **Per-Mission Delivery Budgets (`company/mission_budgets.py`):** Any `WorkItem` or `initiative` may specify optional `budget_usd_minor`, `budget_tokens`, and `budget_max_shifts` caps (assignees cannot raise or clear their own caps; `403 PolicyDeniedError`). Spend rolls up across the full descendant subtree via deduplicated `shifts.work_id -> usage_records` (`COUNT(DISTINCT shift_id)` prevents double-counting). Reaching 100% of any mission or ancestor cap halts new shift dispatch cleanly (dead-lettering the inbox batch, stamping a deduplicated `system` escalation entry, and emitting `company.health_alert` without looping).
+- **Provider-Agnostic 80% Soft Wrap-Up (Zero KV-Cache Break):** Plane 1 NEVER mutates LLM proxy request bodies mid-shift. When mission (settled + live in-flight shift usage) or daily utilization reaches `>= 80%` (including the final allowed shift of `budget_max_shifts`), soft wrap-up guidance with exact remaining budget is delivered through **(a)** shift-start `wake_context.py` (`## Budget Pressure`) and **(b)** mid-shift `ActionGateway` responses (`meta.budget_notice` on `ActionCallResult`). The 100% company daily hard cap in `:8000 /v1/llm/*` remains strictly non-bypassable.
+- **Shift-Sticky Cache-Aware Model Routing (`company/dispatch/routing.py`):** `CompanyDispatcher` evaluates `select_shift_execution_profile(...)` **once** at shift start from `(agent profile, is_consolidation, work_kind, escalation_count)` while enforcing immutable `(adapter, provider)` compatibility—never switching models mid-shift inside `llm.py`—and logs the decision tag durably in `usage_records.router_reason`.
+
+---
+
 ## Target Evolution (Proposed RFCs)
 
-- **Per-Mission Delivery Budgets & Provider-Agnostic 80% Soft Wrap-Up:** Adding per-work/initiative USD/token/shift budgets and non-cache-breaking soft wrap-up notices via `wake_context` + `ActionGateway` is specified in **[RFC 04](../engineering/rfcs/04-validation-governance-readiness-and-signals.md)**.
+- **Double-Count-Free Effectiveness v2 ROI Attribution & Router/Cache Efficiency Reporting:** Tracked in **[RFC 04](../engineering/rfcs/04-validation-governance-readiness-and-signals.md)**.

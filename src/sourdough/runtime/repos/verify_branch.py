@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 
 from sourdough.foundation.checks_config import (
     RepoCheckSpec,
+    cluster_oracle_diagnostics,
     matches_check_paths,
     parse_checks_manifest,
 )
@@ -29,7 +30,7 @@ from sourdough.foundation.contracts.sandbox import (
 )
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
 from sourdough.runtime.proxy.tokens import ShiftTokenRegistry
-from sourdough.runtime.repos.git_sync import sync_repo_in_sandbox
+from sourdough.runtime.repos.git_sync import build_git_auth_env, sync_repo_in_sandbox
 
 _MAX_OUTPUT_TAIL_CHARS = 1500
 _VERIFY_TOKEN_TTL_NS = 300 * 1_000_000_000
@@ -96,6 +97,69 @@ class SandboxBranchVerifier:
         self._clock: Clock = deps.clock or SystemClock()
         self._ids: IdGenerator = deps.ids or UuidIdGenerator()
 
+    def _overlay_trusted_oracles(
+        self,
+        handle: SandboxHandle,
+        *,
+        default_branch: str,
+        proxy_url: str,
+        token: str,
+    ) -> None:
+        """Overlay trusted default_branch:.sourdough/oracles/** into the ro-sandbox."""
+        env = build_git_auth_env(proxy_url, token)
+        self._deps.sandbox.start_exec(
+            handle,
+            ExecRequest(
+                argv=("git", "-C", "/repo", "fetch", "origin", default_branch),
+                cwd="/repo",
+                env=env,
+                timeout_seconds=30.0,
+            ),
+        ).wait(timeout_seconds=35.0)
+        self._deps.sandbox.start_exec(
+            handle,
+            ExecRequest(
+                argv=("rm", "-rf", "/repo/.sourdough/oracles"),
+                cwd="/repo",
+                timeout_seconds=10.0,
+            ),
+        ).wait(timeout_seconds=15.0)
+        ls_res = self._deps.sandbox.start_exec(
+            handle,
+            ExecRequest(
+                argv=(
+                    "git",
+                    "-C",
+                    "/repo",
+                    "ls-tree",
+                    "-d",
+                    f"origin/{default_branch}",
+                    ".sourdough/oracles",
+                ),
+                cwd="/repo",
+                env=env,
+                timeout_seconds=15.0,
+            ),
+        ).wait(timeout_seconds=20.0)
+        if ls_res.exit_code == 0 and ls_res.stdout.strip():
+            self._deps.sandbox.start_exec(
+                handle,
+                ExecRequest(
+                    argv=(
+                        "git",
+                        "-C",
+                        "/repo",
+                        "checkout",
+                        f"origin/{default_branch}",
+                        "--",
+                        ".sourdough/oracles",
+                    ),
+                    cwd="/repo",
+                    env=env,
+                    timeout_seconds=20.0,
+                ),
+            ).wait(timeout_seconds=25.0)
+
     def _run_spec(self, handle: SandboxHandle, spec: RepoCheckSpec) -> BranchCheckOutcome:
         cwd = "/repo" if spec.cwd_rel in {"", "."} else f"/repo/{spec.cwd_rel.strip('/')}"
         res = self._deps.sandbox.start_exec(
@@ -107,8 +171,17 @@ class SandboxBranchVerifier:
             + ("\n" if res.stdout and res.stderr else "")
             + res.stderr.decode("utf-8", errors="replace")
         ).strip()
-        tail = combined[-_MAX_OUTPUT_TAIL_CHARS:] if combined else ""
         passed = (res.exit_code == 0) and not res.timed_out and not res.transport_error
+        if spec.oracle:
+            clustered = cluster_oracle_diagnostics(
+                combined,
+                passed=passed,
+                exit_code=res.exit_code,
+                timed_out=res.timed_out,
+            )
+            tail = json.dumps(clustered, sort_keys=True)
+        else:
+            tail = combined[-_MAX_OUTPUT_TAIL_CHARS:] if combined else ""
         return BranchCheckOutcome(
             name=spec.name,
             passed=passed,
@@ -200,6 +273,13 @@ class SandboxBranchVerifier:
                     passed=False,
                     checks=(),
                     summary=f"Failed to check out commit {commit_sha[:12]} in ro sandbox: {detail}",
+                )
+            if any(spec.oracle for spec in selected):
+                self._overlay_trusted_oracles(
+                    handle,
+                    default_branch=cfg.repo.default_branch,
+                    proxy_url=proxy_url,
+                    token=token,
                 )
             outcomes = tuple(self._run_spec(handle, spec) for spec in selected)
             all_ok = all(o.passed for o in outcomes)

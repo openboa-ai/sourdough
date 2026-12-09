@@ -388,6 +388,9 @@ class BoardRecoveryOps:
                     )
                 )
             except PreconditionFailedError as exc:
+                msg_low = exc.message.lower()
+                if "validation_spec_json" in msg_low or "plane 1" in msg_low:
+                    raise
                 owner = item.assignee_id or resolve_executive_id(
                     self._deps.config_mgr.current_config()
                 )

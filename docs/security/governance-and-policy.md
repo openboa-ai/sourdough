@@ -4,40 +4,49 @@
 
 ---
 
-## 1. Pure Five-Step Policy Evaluator (`company/governance/policy.py`)
+## 1. Pure Six-Step Monotonic Policy Evaluator (`company/governance/policy.py`)
 
-Authorization is evaluated in a pure, side-effect-free function (zero I/O, zero wall-clock reads) over three core tables (`policies`, `policy_statements`, `policy_bindings`):
+Authorization is evaluated in a pure, side-effect-free function (zero I/O, zero wall-clock reads) over `policies`, `policy_statements` (`effect IN ('allow', 'deny', 'require_approval')`), and `policy_bindings` with strict monotonic precedence **`deny > require_approval > allow > default_deny`**:
 
 1. **Company Guardrail Deny:** If `action` matches `config.company.denied_actions`, **DENY**.
 2. **Company Live-Connector Guardrail:** If `action` targets a connector with `environment == "live"` and `config.company.allow_live_connectors` is `false` (and actor is not Board), **DENY**.
 3. **Explicit Statement Deny:** If any active (`revoked_at_ns IS NULL`, unexpired) binding has a matching `effect = 'deny'` statement (matching action, resource, and ABAC `condition_json`), **DENY**.
-4. **Permissions Boundary Intersection:** If the actor holds one or more active `binding_kind = 'boundary'` bindings, **every** active boundary MUST explicitly allow the `(action, resource, context)` tuple—otherwise **DENY**.
-5. **Standing / Time-Bounded Grant:** At least one active `binding_kind = 'grant'` binding MUST match `(action, resource, context)`—otherwise **default DENY**.
+4. **Permissions Boundary Intersection:** If the actor holds one or more active `binding_kind = 'boundary'` bindings, **every** active boundary MUST match with `allow` or `require_approval` for `(action, resource, context)`—otherwise **DENY**.
+5. **Standing / Time-Bounded Grant:** At least one active `binding_kind = 'grant'` binding MUST match `(action, resource, context)` with `allow` or `require_approval`—otherwise **default DENY** (zero-grant actors can never initiate approval requests).
+6. **Approval Gate (`require_approval`):** If any matching active boundary or grant has `effect = 'require_approval'` and no valid single-use approved `approval_requests` row matches `(actor_id, action, resource, args_hash)`, return **`REQUIRE_APPROVAL`**; otherwise **ALLOW**.
 
 ### ABAC Conditions (`condition_json`) & Partial-Eval Discovery
 - Supports structured equality/membership predicates including `env` (`sandbox`, `test`, `live`) and `is_self` (e.g., allowing an employee to manage only their own timers or inspect their own scorecard).
-- `can_action_possibly_be_allowed()` evaluates `ActionCandidate(action, resource, context)` with `allow_live_connectors`, `company_denied_actions`, `binding.resource_scope`, `stmt.resource_pattern`, and known `condition_json` keys uniformly across `/v1/actions`, `sd describe`, `connector.list`, and Layer 1 prompt rendering.
+- `can_action_possibly_be_allowed()` evaluates `ActionCandidate(action, resource, context)` with `allow_live_connectors`, `company_denied_actions`, `binding.resource_scope`, `stmt.resource_pattern`, and known `condition_json` keys uniformly across `/v1/actions`, `sd describe`, `connector.list`, and Layer 1 prompt rendering. Actions granted via `require_approval` remain discoverable so employees can initiate approvals, while ungranted or denied actions remain hidden.
 - Every boundary denial is appended synchronously to `audit_log` with the active W3C `trace_id`.
 
 ---
 
-## 2. Mathematical Non-Escalating Delegation (`company/governance/policy.py`)
+## 2. Mathematical Non-Escalating Delegation & Dual-Control Approvals
 
 When an executive employee creates policies (`policy.upsert`) or attaches bindings (`policy.binding`) to a subordinate:
 
 - Every granted statement's `(action_pattern, resource_pattern, condition_json)` MUST be a proven subset of the delegator's own effective allowed authority (intersected with the delegator's `Permissions Boundary` and company `denied_actions`).
+- A delegator holding only `require_approval` CANNOT delegate unconditional `allow` (delegating `allow` requires delegator `allow`; delegating `require_approval` is permitted when delegator holds `allow` or `require_approval`).
 - Non-Board actors can NEVER delegate company-denied actions, NEVER overwrite Board-owned policies, and NEVER grant `live` access they do not hold.
 - Founding CEO policies separate `founding-ceo-policy` (granting `connector.list` and sandbox/test `connector.*`) from `founding-ceo-boundary` (`connector.*` ceiling) so CEO can delegate sandbox connectors autonomously while keeping `live` connectors strictly Board-gated.
 
+### `approval_requests` & Non-Blocking Secret-Safe Execution Split (`company/governance/approvals.py`)
+- Requests persist in Core table `approval_requests` with deterministic `args_hash = sha256(canonical_json({action, resource, args}))` and scrubbed `args_redacted_json`. Self-approval is always denied (`403`), and non-Board approvers must hold unconditional effective `allow` authority for `(action, resource)` without exceeding their own boundary.
+- **Local Secret-Free Core Actions (`config.stage_patch`, `agent.hire`, `agent.update`, `policy.upsert`, `policy.binding`):** Persist canonical secret-free `payload_json` and execute atomically under CAS inside `POST /v1/admin/approvals/{approval_id}/decide` -> `status='executed'` (or `status='failed'` on stale `base_hash`/error). `config.stage_patch` validates patches against `RuntimeConfig`, rejects `__SOURDOUGH_REDACTED__` and raw secrets, and produces a structured diff `preview_json`.
+- **External Connector Actions (`connector.<name>.*`):** Always store `payload_json=NULL` (never persisting raw secrets or blocking Board HTTP). Approval sets `status='approved'` and wakes the requester via `approval.decided`; on re-invocation, `ActionGateway` validates `(actor_id, action, resource, args_hash)` and atomically stamps single-use `consumed_at_ns` (`WHERE consumed_at_ns IS NULL AND status='approved'`) to prevent replay.
+
 ---
 
-## 3. Protected Paths & Board Approvals
+## 3. Two-Direction Managed Controls, Testable Policy Rules & Protected Paths
 
-- **Protected Repository Paths:** `.sourdough/protected_paths.json` plus mandatory built-in defaults (`CHARTER.md`, `.sourdough/checks.json`, `.sourdough/protected_paths.json`) require explicit Board merge authority (`company.publish` + `LocalGitRepoStore` `repo_write_lock`).
-- **Config Mutations:** `PATCH /v1/admin/config` uses SHA-256 `base_hash` CAS + RFC 7396 Merge Patch with explicit `replace_paths` and is restricted strictly to `:8080` Board actors.
+- **Two-Direction Managed Controls (`foundation/managed_controls.py`, `company/governance/managed_controls.py`):** Explicitly separates **Top-Down Hard Controls** (`denied_actions`, `allow_live_connectors`, `boundary`, `protected_paths`, `budgets.company_*`, `sandbox`, `pace_caps`, `require_verification_for_merge` — strictly non-weakening) from **Bottom-Up Operating Defaults** (`execution_profile`, `reasoning_effort`, `max_turns`, `dreaming_cadence` — clamped by active Hard Controls).
+- **Testable Policy Rules in `pre-receive`:** Repository files under `/repo/.sourdough/policies/*.json` declare policy statements plus inline `expect_allow` / `expect_deny` / `expect_require_approval` assertions. Plane 1's `pre-receive` gate evaluates all inline assertions and rejects pushes that fail any assertion or attempt to weaken Hard Controls.
+- **Protected Repository Paths:** `.sourdough/protected_paths.json` plus mandatory built-in defaults (`CHARTER.md`, `.sourdough/checks.json`, `.sourdough/protected_paths.json`, `.sourdough/oracles/**`) require explicit Board merge authority (`pre-receive` + `company.publish` + `LocalGitRepoStore` `repo_write_lock`).
+- **Config Mutations:** `PATCH /v1/admin/config` uses SHA-256 `base_hash` CAS + RFC 7396 Merge Patch with explicit `replace_paths` and is restricted strictly to `:8080` Board actors; employees propose changes safely via `config.stage_patch`.
 
 ---
 
 ## Target Evolution (Proposed RFCs)
 
-- **Two-Direction Managed Controls** (Top-Down Hard Controls vs. Bottom-Up clamped Operating Defaults), **Testable Policy Rules** verified by `pre-receive`, **6-Step Monotonic `require_approval` Lattice** (`deny > require_approval > allow > default_deny`) with `approval_requests` table, and **`StageConfigChanges`** Board approval cards: **[RFC 04](../engineering/rfcs/04-validation-governance-readiness-and-signals.md)**.
+- **Company Readiness L5 Live-Connector Gate, Effectiveness v2 & Qualitative Signals:** Tracked in **[RFC 04](../engineering/rfcs/04-validation-governance-readiness-and-signals.md)**.

@@ -346,6 +346,7 @@ class LedgerService:
             cost_minor=cost_minor,
             currency=currency,
             minor_exponent=minor_exp,
+            router_reason=usage.router_reason,
         )
         with self._state.begin_write() as uow:
             inserted = uow.ledger.record_usage(rec)

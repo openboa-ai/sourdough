@@ -24,7 +24,7 @@ from sourdough.company.connectors.app_view_manifest import (
     parse_company_widget_manifest,
     validate_repo_relative_path,
 )
-from sourdough.company.governance import PolicyService
+from sourdough.company.governance import PolicyService, is_board_actor
 from sourdough.company.scorecard import compute_scorecard
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.admin import (
@@ -46,6 +46,7 @@ from sourdough.foundation.errors import (
     SourdoughError,
     ValidationFailedError,
 )
+from sourdough.foundation.protected_paths import enforce_oracle_read_wall
 from sourdough.foundation.scrubbing import scrub_value
 
 _WORK_SUMMARY_QUERY_LIMIT = 5000
@@ -210,7 +211,9 @@ class AppViewRegistry:
                 blk, actor_id=actor_id, refresh=refresh, now_ns=now_ns
             )
         if src.kind == "repo_file":
-            return self._render_repo_file_block(blk, branch=branch, now_ns=now_ns)
+            return self._render_repo_file_block(
+                blk, branch=branch, actor_id=actor_id, now_ns=now_ns
+            )
         return self._render_core_metric_block(blk, now_ns=now_ns)
 
     async def _authorize_and_fetch_connector_view(
@@ -222,7 +225,7 @@ class AppViewRegistry:
         actor_id: str,
         refresh: bool,
     ) -> Mapping[str, Any]:
-        is_board = self._deps.policies is None or self._deps.policies.is_board_actor(actor_id)
+        is_board = is_board_actor(actor_id, self._deps.config_provider())
         rec: ConnectorRecord | None = None
         try:
             rec = self._deps.get_connector(conn_name)
@@ -314,12 +317,14 @@ class AppViewRegistry:
             )
 
     def _render_repo_file_block(
-        self, blk: ParsedWidgetBlock, *, branch: str, now_ns: int
+        self, blk: ParsedWidgetBlock, *, branch: str, actor_id: str, now_ns: int
     ) -> AppViewRenderedBlockDto:
         path = blk.source.path or ""
         label = f"/repo/{path}"
+        is_board = is_board_actor(actor_id, self._deps.config_provider())
         try:
             clean = validate_repo_relative_path(path)
+            enforce_oracle_read_wall(clean, is_board=is_board)
             raw = self._deps.repo.read_file(clean, ref=branch)
             if len(raw) > MAX_WIDGET_FILE_BYTES:
                 raise ValidationFailedError(

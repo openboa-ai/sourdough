@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 
+from sourdough.company.mission_budgets import (
+    evaluate_effective_mission_budget_in_uow,
+    format_budget_pressure_md,
+)
 from sourdough.company.scorecard import compute_scorecard, format_scorecard_pulse
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore, UnitOfWork
@@ -19,6 +24,7 @@ from sourdough.foundation.contracts.types import Clock
 from sourdough.foundation.coverage import BoundedList
 from sourdough.foundation.errors import NotFoundError
 from sourdough.foundation.inbox_payload import extract_inbox_work_id
+from sourdough.foundation.protected_paths import is_oracle_path
 from sourdough.foundation.scrubbing import scrub_text
 from sourdough.foundation.work_branches import extract_work_branches
 
@@ -41,6 +47,7 @@ class WakeContextOptions:
     include_org_radar: bool = False
     include_institutional_pulse: bool = False
     clock: Clock | None = None
+    budget_notices: tuple[Mapping[str, Any], ...] = ()
 
 
 def _fmt_ns_utc(ts_ns: int | None) -> str:
@@ -57,7 +64,7 @@ def _summarize_diffstat(diff_text: str) -> str:
     removed = 0
     for line in diff_text.splitlines():
         if line.startswith("diff --git "):
-            if cur_file is not None:
+            if cur_file is not None and not is_oracle_path(cur_file):
                 stats.append(f"  - `{cur_file}` (+{added} / -{removed})")
             parts = line.split(" b/", 1)
             cur_file = parts[1].strip() if len(parts) == 2 else line
@@ -66,7 +73,7 @@ def _summarize_diffstat(diff_text: str) -> str:
             added += 1
         elif line.startswith("-") and not line.startswith("---"):
             removed += 1
-    if cur_file is not None:
+    if cur_file is not None and not is_oracle_path(cur_file):
         stats.append(f"  - `{cur_file}` (+{added} / -{removed})")
     bounded = BoundedList.from_sequence(stats, limit=20)
     lines = list(bounded.items)
@@ -420,21 +427,49 @@ def _render_institutional_pulse(
 
 def _collect_work_and_radar(
     state: StateStore, work_ids: Sequence[str], opts: WakeContextOptions
-) -> tuple[list[tuple[list[str], str]], int, str]:
+) -> tuple[list[tuple[list[str], str]], int, str, list[dict[str, Any]]]:
     bounded = BoundedList.from_sequence(work_ids, limit=5)
     work_snapshots: list[tuple[list[str], str]] = []
+    mission_notices: list[dict[str, Any]] = []
+    seen_cap_ids: set[str] = set()
     with state.begin_read() as ro:
         for wid in bounded.items:
             snap = _render_work_section_db(ro, wid)
             if snap is not None:
                 work_snapshots.append(snap)
+            bsnap = evaluate_effective_mission_budget_in_uow(ro, wid)
+            if (
+                bsnap is not None
+                and (bsnap.soft_wrap_up or bsnap.exhausted)
+                and bsnap.work_id not in seen_cap_ids
+            ):
+                seen_cap_ids.add(bsnap.work_id)
+                mission_notices.append(bsnap.to_notice())
         radar = _render_actionable_radar(
             ro,
             agent_id=opts.agent_id,
             exclude_ids=set(bounded.items),
             include_org_radar=opts.include_org_radar,
         )
-    return work_snapshots, bounded.omitted_count, radar
+    return work_snapshots, bounded.omitted_count, radar, mission_notices
+
+
+def _render_work_snapshots_section(
+    work_snapshots: Sequence[tuple[list[str], str]],
+    omitted_works: int,
+    repo: RepoStore | None,
+    *,
+    default_branch: str,
+) -> str:
+    if not work_snapshots:
+        return ""
+    snapshot_parts: list[str] = ["## Wake Context Snapshot"]
+    for lines, links_json in work_snapshots:
+        lines.extend(_render_branch_diffs(repo, links_json, default_branch=default_branch))
+        snapshot_parts.append("\n".join(lines))
+    if omitted_works > 0:
+        snapshot_parts.append(f"- additional work items: (+{omitted_works} omitted)")
+    return "\n\n".join(snapshot_parts)
 
 
 def build_wake_context_md(
@@ -452,17 +487,17 @@ def build_wake_context_md(
     if rollover_handoff_md.strip():
         sections.append(rollover_handoff_md.strip())
 
-    work_snapshots, omitted_works, radar = _collect_work_and_radar(
+    work_snapshots, omitted_works, radar, mission_notices = _collect_work_and_radar(
         state, _extract_batch_work_ids(batch), opts
     )
-    if work_snapshots:
-        snapshot_parts: list[str] = ["## Wake Context Snapshot"]
-        for lines, links_json in work_snapshots:
-            lines.extend(_render_branch_diffs(repo, links_json, default_branch=default_branch))
-            snapshot_parts.append("\n".join(lines))
-        if omitted_works > 0:
-            snapshot_parts.append(f"- additional work items: (+{omitted_works} omitted)")
-        sections.append("\n\n".join(snapshot_parts))
+    pressure_md = format_budget_pressure_md([*mission_notices, *opts.budget_notices])
+    if pressure_md:
+        sections.append(pressure_md)
+    snap_sec = _render_work_snapshots_section(
+        work_snapshots, omitted_works, repo, default_branch=default_branch
+    )
+    if snap_sec:
+        sections.append(snap_sec)
     if radar:
         sections.append(radar)
     if opts.include_institutional_pulse and opts.agent_id:

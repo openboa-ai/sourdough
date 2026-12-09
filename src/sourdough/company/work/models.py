@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from sourdough.company.governance.audit import AuditService
+from sourdough.company.governance.policy_service import PolicyService
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state_models import (
@@ -39,6 +40,10 @@ class CreateWorkInput:
     relates_to: tuple[str, ...] = ()
     idempotency_key: str | None = None
     due_at_ns: int | None = None
+    validation_spec_json: str | None = None
+    budget_usd_minor: int | None = None
+    budget_tokens: int | None = None
+    budget_max_shifts: int | None = None
     trigger_loop_depth: int = 0
     correlation_id: str = ""
     causation_id: str | None = None
@@ -64,6 +69,15 @@ class UpdateWorkInput:
     outcome_review_at_ns: int | None = None
     outcome_review_after_seconds: int | None = None
     due_at_ns: int | None = None
+    validation_spec_set: bool = False
+    validation_spec_json: str | None = None
+    budget_usd_minor_set: bool = False
+    budget_usd_minor: int | None = None
+    budget_tokens_set: bool = False
+    budget_tokens: int | None = None
+    budget_max_shifts_set: bool = False
+    budget_max_shifts: int | None = None
+    candidate_commit_sha: str | None = None
     links: tuple[str, ...] | None = None
     add_blocked_by: tuple[str, ...] = ()
     remove_blocked_by: tuple[str, ...] = ()
@@ -100,4 +114,5 @@ class WorkBoardHooks:
     config_provider: Callable[[], RuntimeConfig] | None = None
     repo: RepoStore | None = None
     audit: AuditService | None = None
+    policies: PolicyService | None = None
     on_work_closed: Callable[[str], None] | None = None

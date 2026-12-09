@@ -799,7 +799,7 @@ def test_alembic_0003_to_0004_migration_preserves_dag_and_drops_legacy_chat(
         assert "work_relations" in tables
         assert "board_state" in tables
         assert tables - {"alembic_version"} == set(CORE_METADATA.tables.keys())
-        assert len(CORE_METADATA.tables) == 20
+        assert len(CORE_METADATA.tables) == 21
 
         work_cols = {c["name"] for c in insp.get_columns("work_items")}
         assert "thread_root_id" not in work_cols

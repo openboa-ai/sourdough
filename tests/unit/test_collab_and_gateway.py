@@ -65,6 +65,9 @@ EXPECTED_26_CORE_ACTIONS = {
     "company.publish",
     "company.scorecard",
     "artifact.read",
+    "work.validate",
+    "approval.list",
+    "config.stage_patch",
 }
 
 
@@ -114,10 +117,10 @@ async def test_gateway_exact_26_actions_partial_eval_fuzzy_steering_and_repeat_g
 ) -> None:
     env = _TestEnv(tmp_path)
     try:
-        # 1. Exact 27 Core actions registered (including read-only artifact.read).
+        # 1. Exact 30 Core actions registered.
         board_actions = await env.gateway.list_actions("board:owner")
         assert {a.name for a in board_actions} == EXPECTED_26_CORE_ACTIONS
-        assert len(board_actions) == 27
+        assert len(board_actions) == 30
 
         # Calling retired collab.* gives a self-correcting work.comment hint.
         with pytest.raises(NotFoundError) as retired_exc:
@@ -154,6 +157,7 @@ async def test_gateway_exact_26_actions_partial_eval_fuzzy_steering_and_repeat_g
             "work.update",
             "work.comment",
             "work.record_outcome",
+            "work.validate",
         }
 
         # Unauthorized describe_action raises PolicyDeniedError.
@@ -391,7 +395,7 @@ async def test_gateway_ledger_governance_scheduling_and_company_actions(
 
         # Every Core action descriptor MUST expose properties covering all required args.
         listed = await env.gateway.list_actions("board:owner")
-        assert len(listed) == 27
+        assert len(listed) == 30
         for desc in listed:
             schema = desc.input_schema
             assert "properties" in schema, f"{desc.name} missing input_schema.properties"
@@ -465,7 +469,7 @@ async def test_wave2_pydantic_action_models_strict_booleans_and_drift_fixes(
         assert not schemas_file.exists()
 
         listed = {d.name: d for d in await env.gateway.list_actions("board:owner")}
-        assert len(listed) == 27
+        assert len(listed) == 30
         for name, desc in listed.items():
             assert desc.input_schema.get("additionalProperties") is False, name
 

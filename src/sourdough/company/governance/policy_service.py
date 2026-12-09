@@ -104,8 +104,9 @@ class PolicyService:
         context: Mapping[str, Any] | None = None,
         shift_id: str | None = None,
         record_audit: bool = False,
+        approval_granted: bool = False,
     ) -> AccessDecision:
-        """Evaluate authorization for actor_id; Board admins pass, employees run 5-step engine."""
+        """Evaluate authorization for actor_id; Board admins pass, employees run 6-step lattice."""
         cfg = self._config_provider()
         if is_board_actor(actor_id, cfg):
             decision = AccessDecision(allowed=True, reason_code="board_admin")
@@ -124,8 +125,9 @@ class PolicyService:
                 company_denied_actions=cfg.company.denied_actions,
                 allow_live_connectors=cfg.company.allow_live_connectors,
                 now_ns=now_ns,
+                approval_granted=approval_granted,
             )
-        if record_audit and self._audit is not None:
+        if record_audit and self._audit is not None and not decision.requires_approval:
             self._audit.record(
                 AuditEventInput(
                     actor_id=actor_id,
@@ -157,6 +159,17 @@ class PolicyService:
             record_audit=True,
         )
         if not decision.allowed:
+            if decision.requires_approval and self._audit is not None:
+                self._audit.record(
+                    AuditEventInput(
+                        actor_id=actor_id,
+                        action=action,
+                        resource=resource,
+                        outcome="denied",
+                        reason_code=decision.reason_code,
+                        shift_id=shift_id,
+                    )
+                )
             raise PolicyDeniedError(
                 f"Actor '{actor_id}' denied '{action}' on '{resource}' ({decision.reason_code}).",
                 hint="Inspect active policy bindings or request scoped delegation from Board.",

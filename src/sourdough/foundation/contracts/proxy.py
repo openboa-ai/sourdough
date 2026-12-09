@@ -8,6 +8,8 @@ from typing import Any, Literal, Protocol
 
 from sourdough.foundation.contracts.admin import (
     AgentSteerDto,
+    ApprovalDecideDto,
+    ApprovalListDto,
     AppViewListDto,
     AppViewRenderDto,
     BoardAckDto,
@@ -45,6 +47,7 @@ from sourdough.foundation.contracts.admin import (
     ShiftTranscriptDto,
     SystemStatusDto,
     WorkApprovalDto,
+    WorkValidationDto,
 )
 from sourdough.foundation.contracts.state_models import BillingMode
 
@@ -66,6 +69,7 @@ class ShiftPrincipal:
     causation_id: str | None = None
     max_llm_requests: int = 0
     profile_ref: str = ""
+    router_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +118,7 @@ class ActionCallRequest:
     trigger_loop_depth: int = 0
     correlation_id: str = ""
     causation_id: str | None = None
+    approval_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +131,7 @@ class ActionCallResult:
     truncated: bool = False
     mutating: bool = False
     provenance: Mapping[str, Any] | None = None
+    meta: Mapping[str, Any] = field(default_factory=dict)
 
 
 class DeliveryBudgetEnforcer(Protocol):
@@ -218,6 +224,7 @@ class UsageRecordInput:
     cached_tokens: int = 0
     reasoning_tokens: int = 0
     peak_context_tokens: int = 0
+    router_reason: str | None = None
     recorded_at_ns: int = 0
 
 
@@ -490,3 +497,30 @@ class AdminProductionHandler(Protocol):
         actor_id: str = "board:owner",
         refresh: bool = False,
     ) -> AppViewRenderDto: ...
+
+    async def list_approvals(
+        self,
+        *,
+        status: str | None = None,
+        requester_id: str | None = None,
+        work_id: str | None = None,
+        limit: int = 100,
+        actor_id: str = "board:owner",
+    ) -> ApprovalListDto: ...
+
+    async def decide_approval(
+        self,
+        approval_id: str,
+        *,
+        decision: str,
+        note: str = "",
+        actor_id: str = "board:owner",
+    ) -> ApprovalDecideDto: ...
+
+    async def validate_work(
+        self,
+        work_id: str,
+        *,
+        dry_run: bool = False,
+        actor_id: str = "board:owner",
+    ) -> WorkValidationDto: ...

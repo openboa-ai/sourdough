@@ -94,6 +94,7 @@ def _row_to_usage(row: RowMapping) -> UsageRecord:
         cost_minor=int(row["cost_minor"]) if row["cost_minor"] is not None else None,
         currency=row["currency"],
         minor_exponent=int(row["minor_exponent"]) if row["minor_exponent"] is not None else None,
+        router_reason=str(row["router_reason"]) if row.get("router_reason") is not None else None,
     )
 
 
@@ -420,6 +421,7 @@ class SqlLedgerStore:
                 cost_minor=usage.cost_minor,
                 currency=usage.currency,
                 minor_exponent=usage.minor_exponent,
+                router_reason=usage.router_reason,
             )
         )
         return True
