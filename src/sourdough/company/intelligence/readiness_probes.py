@@ -1,0 +1,586 @@
+"""Authoritative $0 Readiness probe collection, semantic templates & Board custom criteria."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from sourdough.foundation.checks_config import CHECKS_MANIFEST_FILE
+from sourdough.foundation.config import RuntimeConfig
+from sourdough.foundation.contracts.repos import RepoFileEntry, RepoStore
+from sourdough.foundation.contracts.state import DerivedAccountBalance, StateStore
+from sourdough.foundation.contracts.state_models import (
+    AgentRecord,
+    ConnectorOutboxRecord,
+    ConnectorRecord,
+    InboxItemRecord,
+    OperationalSignalRecord,
+    PolicyBindingRecord,
+    PolicyRecord,
+    ShiftRecord,
+    WorkItemRecord,
+)
+from sourdough.foundation.coverage import CoverageAccumulator
+from sourdough.foundation.errors import NotFoundError, SourdoughError
+from sourdough.foundation.protected_paths import PROTECTED_PATHS_CONFIG_FILE
+from sourdough.foundation.scrubbing import scrub_text
+
+ReadinessLevel = Literal["L1", "L2", "L3", "L4", "L5"]
+CheckScope = Literal["company", "entity"]
+CheckMode = Literal["deterministic", "semantic"]
+CheckStatus = Literal["passed", "failed", "skipped"]
+CheckSeverity = Literal["warning", "danger"]
+
+CUSTOM_CRITERIA_FILE = ".sourdough/readiness_criteria.json"
+LEVEL_ORDER: tuple[ReadinessLevel, ...] = ("L1", "L2", "L3", "L4", "L5")
+LEVEL_LABELS: Mapping[ReadinessLevel, str] = {
+    "L1": "Bootstrapped",
+    "L2": "Sandboxed",
+    "L3": "Standardized",
+    "L4": "Optimized",
+    "L5": "Live-Ready",
+}
+PILLAR_SPECS: tuple[tuple[str, str], ...] = (
+    ("charter_authority", "Charter, Authority & Protected Boundaries"),
+    ("verification_review", "Verification & Independent Review Gates"),
+    ("connector_egress", "Connector & Egress Hygiene"),
+    ("observability_health", "Observability, Health & Alerting"),
+    ("economics_budgets", "Economics, Budgets & External Pace Controls"),
+    ("memory_skills", "Institutional Memory & Skill Hygiene"),
+    ("work_discipline", "Work Discovery, Decomposition & Validation Discipline"),
+    ("runtime_portability", "Runtime & Portability Sovereignty"),
+)
+_WORKS_LIMIT = 500
+_SHIFTS_LIMIT = 200
+_SIGNALS_LIMIT = 200
+_DEAD_LETTER_LIMIT = 50
+_OUTBOX_LIMIT = 50
+
+
+@dataclass(frozen=True, slots=True)
+class ReadinessCheckResult:
+    """Result of one deterministic, semantic, or custom Readiness evaluation check."""
+
+    check_id: str
+    pillar_id: str
+    level: ReadinessLevel
+    scope: CheckScope
+    mode: CheckMode
+    status: CheckStatus
+    severity: CheckSeverity
+    title: str
+    detail: str
+    target_path: str = ""
+    remediation_prompt: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ReadinessProbeContext:
+    """Authoritative read-only snapshot collected at $0 from SQLite, Git, Config & Sandbox."""
+
+    config: RuntimeConfig
+    repo_available: bool
+    repo_error: str | None
+    default_branch: str
+    has_commits: bool
+    repo_files: tuple[RepoFileEntry, ...]
+    repo_texts: Mapping[str, str | None]
+    sandbox_available: bool
+    sandbox_error: str | None
+    active_agents: tuple[AgentRecord, ...]
+    policies: tuple[PolicyRecord, ...]
+    bindings_by_agent: Mapping[str, tuple[PolicyBindingRecord, ...]]
+    connectors: tuple[ConnectorRecord, ...]
+    unknown_outbox: tuple[ConnectorOutboxRecord, ...]
+    dead_letters: tuple[InboxItemRecord, ...]
+    open_signals: tuple[OperationalSignalRecord, ...]
+    recent_works: tuple[WorkItemRecord, ...]
+    recent_shifts: tuple[ShiftRecord, ...]
+    ledger_balances: tuple[DerivedAccountBalance, ...]
+    active_pauses: tuple[str, ...]
+    coverage: Mapping[str, Any]
+    open_danger_signal_count: int = 0
+    open_blocking_signal_count: int = 0
+
+
+def safe_read_repo_text(repo: RepoStore, path: str, *, ref: str) -> str | None:
+    """Read UTF-8 file text from RepoStore safely, returning None when absent or unreadable."""
+    try:
+        raw = repo.read_file(path, ref=ref)
+    except NotFoundError, FileNotFoundError, SourdoughError, OSError:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _collect_repo_snapshot(
+    repo: RepoStore, default_branch: str, cov: CoverageAccumulator
+) -> tuple[bool, str | None, bool, tuple[RepoFileEntry, ...], dict[str, str | None]]:
+    repo_ok, repo_err = repo.is_available()
+    has_commits = False
+    files: tuple[RepoFileEntry, ...] = ()
+    texts: dict[str, str | None] = {}
+    if not repo_ok:
+        cov.observe_complete()
+        return False, repo_err, False, files, texts
+    try:
+        files = tuple(repo.list_files(ref=default_branch))
+    except NotFoundError, SourdoughError, OSError:
+        files = ()
+    has_commits = bool(files)
+    if not has_commits:
+        try:
+            has_commits = bool(repo.log(ref=default_branch))
+        except NotFoundError, SourdoughError, OSError:
+            has_commits = False
+    cov.observe_complete()
+    if has_commits:
+        for rel in (
+            "CHARTER.md",
+            CHECKS_MANIFEST_FILE,
+            PROTECTED_PATHS_CONFIG_FILE,
+            CUSTOM_CRITERIA_FILE,
+        ):
+            texts[rel] = safe_read_repo_text(repo, rel, ref=default_branch)
+    return repo_ok, repo_err, has_commits, files, texts
+
+
+def _overlay_proposed_connectors(
+    connectors: Sequence[ConnectorRecord],
+    proposed_connectors: Sequence[ConnectorRecord],
+) -> tuple[ConnectorRecord, ...]:
+    if not proposed_connectors:
+        return tuple(connectors)
+    by_name = {c.name: c for c in connectors}
+    for prop in proposed_connectors:
+        by_name[prop.name] = prop
+    return tuple(by_name.values())
+
+
+def collect_probe_context(
+    *,
+    state: StateStore,
+    config: RuntimeConfig,
+    repo: RepoStore,
+    now_ns: int,
+    sandbox_health_fn: Callable[[], tuple[bool, str | None]] | None = None,
+    active_pauses_fn: Callable[[], Sequence[str]] | None = None,
+    proposed_connectors: Sequence[ConnectorRecord] = (),
+) -> ReadinessProbeContext:
+    """Gather all authoritative SQLite, Git, Config & Sandbox data in one bounded read pass."""
+    cov = CoverageAccumulator()
+    default_branch = config.repo.default_branch
+    repo_ok, repo_err, has_commits, repo_files, repo_texts = _collect_repo_snapshot(
+        repo, default_branch, cov
+    )
+    sbx_ok, sbx_err = sandbox_health_fn() if sandbox_health_fn is not None else (True, None)
+    pauses = tuple(sorted(active_pauses_fn())) if active_pauses_fn is not None else ()
+
+    with state.begin_read() as ro:
+        active_agents = tuple(ro.agents.list(status="active"))
+        policies = tuple(ro.policies.list_policies())
+        bindings_by_agent = {
+            ag.agent_id: tuple(
+                ro.policies.list_active_bindings(f"agent:{ag.agent_id}", now_ns=now_ns)
+            )
+            for ag in active_agents
+        }
+        connectors = _overlay_proposed_connectors(
+            ro.connectors.list_connectors(), proposed_connectors
+        )
+        unknown_outbox = tuple(
+            ro.connectors.list_outbox(states=("outcome_unknown",), limit=_OUTBOX_LIMIT)
+        )
+        cov.observe_bounded_query(
+            "outcome_unknown_outbox", returned=len(unknown_outbox), limit=_OUTBOX_LIMIT
+        )
+        dead_letters = tuple(
+            ro.scheduler.list_inbox_items(state="dead_letter", limit=_DEAD_LETTER_LIMIT)
+        )
+        cov.observe_bounded_query(
+            "dead_letter_inbox", returned=len(dead_letters), limit=_DEAD_LETTER_LIMIT
+        )
+        open_signals = tuple(ro.signals.list(status="open", limit=_SIGNALS_LIMIT))
+        cov.observe_bounded_query("open_signals", returned=len(open_signals), limit=_SIGNALS_LIMIT)
+        open_danger_signal_count = ro.signals.count(status="open", severity="danger")
+        open_blocking_signal_count = ro.signals.count(
+            status="open", categories=("alert", "friction")
+        )
+        recent_works = tuple(ro.collab.list_work_items(limit=_WORKS_LIMIT))
+        cov.observe_bounded_query("recent_works", returned=len(recent_works), limit=_WORKS_LIMIT)
+        recent_shifts = tuple(ro.scheduler.list_shifts(limit=_SHIFTS_LIMIT))
+        cov.observe_bounded_query("recent_shifts", returned=len(recent_shifts), limit=_SHIFTS_LIMIT)
+        ledger_balances = tuple(ro.ledger.compute_balances())
+
+    return ReadinessProbeContext(
+        config=config,
+        repo_available=repo_ok,
+        repo_error=repo_err,
+        default_branch=default_branch,
+        has_commits=has_commits,
+        repo_files=repo_files,
+        repo_texts=repo_texts,
+        sandbox_available=sbx_ok,
+        sandbox_error=sbx_err,
+        active_agents=active_agents,
+        policies=policies,
+        bindings_by_agent=bindings_by_agent,
+        connectors=connectors,
+        unknown_outbox=unknown_outbox,
+        dead_letters=dead_letters,
+        open_signals=open_signals,
+        recent_works=recent_works,
+        recent_shifts=recent_shifts,
+        ledger_balances=ledger_balances,
+        active_pauses=pauses,
+        coverage=cov.to_dict(),
+        open_danger_signal_count=open_danger_signal_count,
+        open_blocking_signal_count=open_blocking_signal_count,
+    )
+
+
+def build_semantic_check_templates() -> list[ReadinessCheckResult]:
+    """Return the 8 semantic readiness checks (skipped at $0 unless a grader is wired)."""
+    specs: tuple[tuple[str, str, ReadinessLevel, CheckScope, str, str, str], ...] = (
+        (
+            "semantic_charter_clarity",
+            "charter_authority",
+            "L3",
+            "company",
+            "CHARTER.md mission and boundaries clarity",
+            "CHARTER.md",
+            "Clarify concrete mission boundaries and escalation criteria in CHARTER.md.",
+        ),
+        (
+            "semantic_desk_manuals_quality",
+            "memory_skills",
+            "L3",
+            "entity",
+            "Employee desk manuals (AGENTS.md) clarity",
+            "agents/",
+            "Tighten role ownership and guardrails in employee AGENTS.md files.",
+        ),
+        (
+            "semantic_skill_hygiene",
+            "memory_skills",
+            "L4",
+            "company",
+            "Shared skill catalog hygiene and non-duplication",
+            ".agents/skills/",
+            "Consolidate and clarify reusable SKILL.md playbooks.",
+        ),
+        (
+            "semantic_work_decomposition",
+            "work_discipline",
+            "L4",
+            "company",
+            "Work item decomposition and acceptance clarity",
+            "",
+            "Ensure initiatives decompose into atomic verifiable work items.",
+        ),
+        (
+            "semantic_connector_guide_hygiene",
+            "connector_egress",
+            "L4",
+            "company",
+            "Connector agent guides and call-policy clarity",
+            "",
+            "Review connector agent guides for safe usage instructions.",
+        ),
+        (
+            "semantic_observability_posture",
+            "observability_health",
+            "L5",
+            "company",
+            "Signal triage and incident runbook readiness",
+            "",
+            "Document operational triage procedures for recurring signals.",
+        ),
+        (
+            "semantic_verification_depth",
+            "verification_review",
+            "L5",
+            "company",
+            "Verification checks and oracle coverage depth",
+            CHECKS_MANIFEST_FILE,
+            "Expand verification coverage and held-out oracle depth.",
+        ),
+        (
+            "semantic_portability_review",
+            "runtime_portability",
+            "L5",
+            "company",
+            "Runtime portability and export recovery posture",
+            "",
+            "Verify portable export and disaster-recovery procedures.",
+        ),
+    )
+    return [
+        ReadinessCheckResult(
+            check_id=cid,
+            pillar_id=pid,
+            level=lvl,
+            scope=scope,
+            mode="semantic",
+            status="skipped",
+            severity="warning",
+            title=title,
+            detail="Semantic grader not configured ($0 deterministic pass).",
+            target_path=tpath,
+            remediation_prompt=rem,
+        )
+        for cid, pid, lvl, scope, title, tpath, rem in specs
+    ]
+
+
+def _resolve_config_dot_path(cfg_dict: Mapping[str, Any], dot_path: str) -> tuple[bool, Any]:
+    cur: Any = cfg_dict
+    for part in dot_path.split("."):
+        if isinstance(cur, Mapping) and part in cur:
+            cur = cur[part]
+        else:
+            return False, None
+    return True, cur
+
+
+def _custom_result(
+    cid: str,
+    *,
+    passed: bool,
+    title: str,
+    detail: str,
+    target_path: str = "",
+    remediation_prompt: str = "",
+) -> ReadinessCheckResult:
+    return ReadinessCheckResult(
+        check_id=cid,
+        pillar_id="custom",
+        level="L1",
+        scope="company",
+        mode="deterministic",
+        status="passed" if passed else "failed",
+        severity="warning",
+        title=title,
+        detail=detail,
+        target_path=target_path,
+        remediation_prompt=remediation_prompt,
+    )
+
+
+def _parse_non_negative_int(raw: Any, *, default: int) -> int | None:
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        return None
+    return raw
+
+
+def _eval_custom_state_metric(
+    cid: str, title: str, rem: str, entry: Mapping[str, Any], ctx: ReadinessProbeContext
+) -> ReadinessCheckResult:
+    metric = str(entry.get("metric") or "").strip()
+    expected = _parse_non_negative_int(entry.get("expected"), default=-1)
+    if expected is None or expected < 0:
+        return _custom_result(
+            cid,
+            passed=False,
+            title=title,
+            detail="Field 'expected' must be a non-negative integer for state_metric.",
+            remediation_prompt=rem,
+        )
+    if metric == "active_agents_gte":
+        actual = len(ctx.active_agents)
+        return _custom_result(
+            cid,
+            passed=actual >= expected,
+            title=title,
+            detail=f"active_agents={actual} (expected >= {expected}).",
+            remediation_prompt=rem,
+        )
+    if metric == "policies_gte":
+        actual = len(ctx.policies)
+        return _custom_result(
+            cid,
+            passed=actual >= expected,
+            title=title,
+            detail=f"policies={actual} (expected >= {expected}).",
+            remediation_prompt=rem,
+        )
+    if metric == "open_danger_signals_eq":
+        actual = ctx.open_danger_signal_count
+        return _custom_result(
+            cid,
+            passed=actual == expected,
+            title=title,
+            detail=f"open_danger_signals={actual} (expected == {expected}).",
+            remediation_prompt=rem,
+        )
+    return _custom_result(
+        cid,
+        passed=False,
+        title=title,
+        detail=f"Unsupported state_metric '{metric}'.",
+        remediation_prompt="Use active_agents_gte, policies_gte, or open_danger_signals_eq.",
+    )
+
+
+def _eval_one_custom_criterion(
+    entry: Mapping[str, Any],
+    *,
+    ctx: ReadinessProbeContext,
+    repo: RepoStore,
+    cfg_dict: Mapping[str, Any],
+) -> ReadinessCheckResult:
+    cid = str(entry.get("criterion_id") or "").strip() or "custom_invalid"
+    title = str(entry.get("title") or cid).strip()
+    kind = str(entry.get("kind") or "").strip()
+    rem = str(entry.get("remediation_prompt") or f"Satisfy custom criterion '{cid}'.").strip()
+    path = str(entry.get("path") or "").strip().lstrip("/")
+    if kind == "repo_file_exists":
+        min_bytes = _parse_non_negative_int(entry.get("min_bytes"), default=1)
+        if min_bytes is None:
+            return _custom_result(
+                cid,
+                passed=False,
+                title=title,
+                detail="Field 'min_bytes' must be a non-negative integer.",
+                target_path=path,
+                remediation_prompt=rem,
+            )
+        text = safe_read_repo_text(repo, path, ref=ctx.default_branch) if path else None
+        ok = text is not None and len(text.encode()) >= min_bytes
+        return _custom_result(
+            cid,
+            passed=ok,
+            title=title,
+            detail=(
+                f"File '{path}' present ({len(text.encode())} bytes)."
+                if ok and text is not None
+                else f"File '{path}' missing or below {min_bytes} bytes."
+            ),
+            target_path=path,
+            remediation_prompt=rem,
+        )
+    if kind == "config_equals":
+        found, actual = _resolve_config_dot_path(cfg_dict, path)
+        expected = entry.get("expected")
+        return _custom_result(
+            cid,
+            passed=found and actual == expected,
+            title=title,
+            detail=f"config.{path}={actual!r} (expected {expected!r}).",
+            target_path=path,
+            remediation_prompt=rem,
+        )
+    if kind == "state_metric":
+        return _eval_custom_state_metric(cid, title, rem, entry, ctx)
+    if kind == "semantic_prompt":
+        prompt_text = scrub_text(str(entry.get("prompt") or "").strip())[:500]
+        detail = (
+            f"Custom semantic criterion awaits semantic grader. Prompt: {prompt_text}"
+            if prompt_text
+            else "Custom semantic criterion awaits semantic grader."
+        )
+        return ReadinessCheckResult(
+            check_id=cid,
+            pillar_id="custom",
+            level="L1",
+            scope="company",
+            mode="semantic",
+            status="skipped",
+            severity="warning",
+            title=title,
+            detail=detail,
+            target_path=path,
+            remediation_prompt=rem,
+        )
+    return _custom_result(
+        cid,
+        passed=False,
+        title=title,
+        detail=f"Unsupported custom criterion kind '{kind}'.",
+        remediation_prompt=(
+            "Use kind 'repo_file_exists', 'config_equals', 'state_metric', or 'semantic_prompt'."
+        ),
+    )
+
+
+def extract_custom_semantic_prompts(ctx: ReadinessProbeContext) -> dict[str, str]:
+    """Return scrubbed prompt text keyed by check_id for custom semantic_prompt criteria."""
+    raw = ctx.repo_texts.get(CUSTOM_CRITERIA_FILE)
+    if raw is None:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    items = parsed.get("criteria") if isinstance(parsed, dict) else None
+    if not isinstance(items, list):
+        return {}
+    prompts: dict[str, str] = {}
+    for idx, item in enumerate(items):
+        if (
+            not isinstance(item, Mapping)
+            or str(item.get("kind") or "").strip() != "semantic_prompt"
+        ):
+            continue
+        cid = str(item.get("id") or f"custom_{idx}").strip()
+        prompt_text = scrub_text(str(item.get("prompt") or "").strip())[:2000]
+        if cid and prompt_text:
+            prompts[cid] = prompt_text
+    return prompts
+
+
+def evaluate_custom_criteria(
+    ctx: ReadinessProbeContext, *, repo: RepoStore
+) -> list[ReadinessCheckResult]:
+    """Parse optional .sourdough/readiness_criteria.json separately from L1..L5."""
+    raw = ctx.repo_texts.get(CUSTOM_CRITERIA_FILE)
+    if raw is None:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return [
+            _custom_result(
+                "custom_criteria_parse_error",
+                passed=False,
+                title="Parse .sourdough/readiness_criteria.json",
+                detail=f"Invalid JSON in {CUSTOM_CRITERIA_FILE}: {exc}",
+                target_path=CUSTOM_CRITERIA_FILE,
+                remediation_prompt=f"Fix JSON syntax in {CUSTOM_CRITERIA_FILE}.",
+            )
+        ]
+    items = parsed.get("criteria") if isinstance(parsed, dict) else None
+    if not isinstance(items, list):
+        return [
+            _custom_result(
+                "custom_criteria_schema_error",
+                passed=False,
+                title="Validate .sourdough/readiness_criteria.json schema",
+                detail=f"{CUSTOM_CRITERIA_FILE} must contain a JSON object with a 'criteria' list.",
+                target_path=CUSTOM_CRITERIA_FILE,
+                remediation_prompt=f"Provide a 'criteria' array in {CUSTOM_CRITERIA_FILE}.",
+            )
+        ]
+    cfg_dict = ctx.config.model_dump(mode="json")
+    results: list[ReadinessCheckResult] = []
+    for idx, item in enumerate(items):
+        if not isinstance(item, Mapping):
+            results.append(
+                _custom_result(
+                    f"custom_criteria_item_{idx}",
+                    passed=False,
+                    title=f"Validate custom criterion #{idx}",
+                    detail=f"Entry #{idx} in {CUSTOM_CRITERIA_FILE} must be a JSON object.",
+                    target_path=CUSTOM_CRITERIA_FILE,
+                    remediation_prompt=f"Fix entry #{idx} in {CUSTOM_CRITERIA_FILE}.",
+                )
+            )
+            continue
+        results.append(_eval_one_custom_criterion(item, ctx=ctx, repo=repo, cfg_dict=cfg_dict))
+    return results

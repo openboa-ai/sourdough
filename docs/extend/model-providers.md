@@ -28,12 +28,7 @@ Profiles live in `config.json` (`execution_profiles.<name>`, live-reloadable):
 
 ---
 
-## 3. BYOK & External LLM Gateways
+## 3. BYOK, External LLM Gateways & Shift-Sticky Model Routing
 
-Because `llm.providers` supports configurable base URLs and OpenAI/Anthropic wire codecs, operators can either point directly at first-party provider APIs (BYOK) or point a `ProviderEndpoint` at an external self-hosted/managed LLM gateway (such as LiteLLM, OpenRouter, or cloud enterprise gateways) while keeping Plane 1's `ShiftToken`, `Operational Pause`, `BudgetGuard`, and `usage_records` custody shell unchanged.
-
----
-
-## Target Evolution (Proposed RFCs)
-
-- **Shift-Sticky Cache-Aware Model Routing** in `dispatcher.py` (selecting model tier at shift start rather than mid-shift inside `llm.py` to preserve >95% prompt KV-cache hit rate and avoid `2x+` cache-busting penalties, logging `router_reason` on `usage_records`): **[RFC 04](../engineering/rfcs/04-validation-governance-readiness-and-signals.md)**.
+- **BYOK & External Gateways:** Because `llm.providers` supports configurable base URLs and OpenAI/Anthropic wire codecs, operators can point directly at first-party provider APIs (BYOK) or point a `ProviderEndpoint` at an external self-hosted or managed LLM gateway while keeping Plane 1's `ShiftToken`, `Operational Pause`, `BudgetGuard`, and `usage_records` custody shell unchanged.
+- **Shift-Sticky Cache-Aware Model Routing (`company/dispatch/routing.py`):** `CompanyDispatcher` evaluates `select_shift_execution_profile(...)` **once** at shift start from `(agent profile, is_consolidation, work_kind, escalation_count)` while enforcing immutable `(adapter, provider)` compatibility—never switching models mid-shift inside `llm.py` so upstream prompt KV-cache hit rates stay high and avoid cache-busting penalties. Every settled shift logs its routing decision in `usage_records.router_reason`, surfaced in `company.scorecard`'s `router_and_cache` view.

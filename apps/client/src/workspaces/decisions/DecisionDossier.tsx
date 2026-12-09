@@ -1,11 +1,20 @@
 import type { FormEvent } from "react";
 import { Badge, Button, Icon, Notice, Status, TextField, Textarea } from "@openboa/yogurt";
 import { MarkdownView } from "@openboa/yogurt/agent-kit";
-import type { AgentItem, OutboxItem, RepoTabMode, ShiftItem, WorkItem } from "../../api/types";
+import type {
+  AgentItem,
+  ApprovalItem,
+  OutboxItem,
+  RepoTabMode,
+  ShiftItem,
+  WorkItem,
+} from "../../api/types";
 import {
   cleanBriefingCopy,
   extractWorkBranch,
   extractWorkFiles,
+  formatFutureRelativeNs,
+  formatRelativeNs,
   humanActorName,
   normalizeAgentId,
 } from "../../state/format";
@@ -23,15 +32,20 @@ export interface DecisionDossierProps {
   shifts: ShiftItem[];
   activePauses: string[];
   busy: boolean;
+  pendingApprovalDecision?: "approve" | "reject" | null;
   conflictHint: string | null;
   feedbackOpen: boolean;
   feedbackDraft: string;
   replyDraft: string;
+  approvalNote: string;
   onFeedbackOpenChange: (open: boolean) => void;
   onFeedbackDraftChange: (v: string) => void;
   onReplyDraftChange: (v: string) => void;
+  onApprovalNoteChange: (v: string) => void;
   onRequestApprove: (work: WorkItem) => void;
   onRequestChanges: (work: WorkItem, explicit?: string) => void;
+  onDecideApproval: (approval: ApprovalItem, decision: "approve" | "reject", note: string) => void;
+  onRefreshApprovals?: () => void;
   onSubmitReply: (
     e: FormEvent,
     workId: string,
@@ -59,15 +73,20 @@ export function DecisionDossier({
   shifts,
   activePauses,
   busy,
+  pendingApprovalDecision = null,
   conflictHint,
   feedbackOpen,
   feedbackDraft,
   replyDraft,
+  approvalNote,
   onFeedbackOpenChange,
   onFeedbackDraftChange,
   onReplyDraftChange,
+  onApprovalNoteChange,
   onRequestApprove,
   onRequestChanges,
+  onDecideApproval,
+  onRefreshApprovals,
   onSubmitReply,
   onReconcileOutbox,
   onResolveOutbox,
@@ -307,6 +326,191 @@ export function DecisionDossier({
                 onClick={() => onRequestApprove(work)}
               >
                 {branch ? "Merge & Approve (a)" : "Approve (a)"}
+              </Button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (entry.kind === "approval_request") {
+    const req = entry.approval;
+    const requester = humanActorName(req.requester_id, agents);
+    const requesterId = normalizeAgentId(req.requester_id);
+    const hasPreview = Boolean(req.preview && Object.keys(req.preview).length > 0);
+    const hasRedactedArgs = Boolean(req.args_redacted && Object.keys(req.args_redacted).length > 0);
+    const isExpired = Boolean(req.expires_at_ns && req.expires_at_ns / 1_000_000 <= Date.now());
+
+    return (
+      <div className="sd-split-detail-scroll">
+        <div className="sd-dossier-stack">
+          <header className="sd-dossier-head">
+            <div className="sd-dossier-kicker">
+              <Badge tone="warning" dot={false}>
+                Dual-control approval · Requested by {requester}
+              </Badge>
+              {req.work_id && (
+                <Button
+                  type="button"
+                  emphasis="quiet"
+                  size="compact"
+                  onClick={() => onOpenWorkDetail(req.work_id!)}
+                >
+                  Open linked work
+                </Button>
+              )}
+            </div>
+            <h1 className="sd-dossier-title sd-mono">{req.action}</h1>
+          </header>
+
+          {isExpired && (
+            <Notice
+              tone="warning"
+              title="Approval request expired"
+              action={
+                onRefreshApprovals ? (
+                  <Button
+                    type="button"
+                    size="compact"
+                    emphasis="quiet"
+                    onClick={onRefreshApprovals}
+                  >
+                    Refresh queue
+                  </Button>
+                ) : undefined
+              }
+            >
+              This approval request passed its expiration window and can no longer be approved.
+            </Notice>
+          )}
+
+          <div className="sd-dossier-telemetry" aria-label="Approval request telemetry">
+            <div className="sd-dossier-telemetry-cell">
+              <span className="sd-coord-cap">Requester</span>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 6, marginTop: 2 }}>
+                {requesterId && agents.some((a) => a.agent_id === requesterId) && (
+                  <AgentGlyph
+                    agentId={requesterId}
+                    agents={agents}
+                    state="waiting"
+                    size={22}
+                    showOrbit={false}
+                  />
+                )}
+                <span className="sd-telemetry-val">{requester}</span>
+              </div>
+            </div>
+            <div className="sd-dossier-telemetry-cell">
+              <span className="sd-coord-cap">Resource</span>
+              <span className="sd-telemetry-val sd-mono" style={{ marginTop: 2 }}>
+                {req.resource}
+              </span>
+            </div>
+            <div className="sd-dossier-telemetry-cell">
+              <span className="sd-coord-cap">Approver</span>
+              <span className="sd-telemetry-val" style={{ marginTop: 2 }}>
+                {req.required_approver}
+              </span>
+            </div>
+            <div className="sd-dossier-telemetry-cell">
+              <span className="sd-coord-cap">Requested</span>
+              <span className="sd-telemetry-val sd-tabular" style={{ marginTop: 2 }}>
+                {formatRelativeNs(req.created_at_ns)}
+              </span>
+            </div>
+          </div>
+
+          <dl className="sd-dossier-impact">
+            <dt>Approval ID</dt>
+            <dd className="sd-mono">{req.approval_id}</dd>
+            <dt>Arguments hash</dt>
+            <dd className="sd-mono">{req.args_hash}</dd>
+            {req.expires_at_ns ? (
+              <>
+                <dt>Expires</dt>
+                <dd className="sd-tabular">
+                  {isExpired ? "Expired" : (formatFutureRelativeNs(req.expires_at_ns) ?? "—")}
+                </dd>
+              </>
+            ) : null}
+            {hasPreview && (
+              <>
+                <dt>Redacted preview</dt>
+                <dd>
+                  <pre className="sd-approval-preview">{JSON.stringify(req.preview, null, 2)}</pre>
+                </dd>
+              </>
+            )}
+            {hasRedactedArgs && (
+              <>
+                <dt>Redacted args</dt>
+                <dd>
+                  <pre className="sd-approval-preview">
+                    {JSON.stringify(req.args_redacted, null, 2)}
+                  </pre>
+                </dd>
+              </>
+            )}
+            {!hasPreview && !hasRedactedArgs && (
+              <>
+                <dt>Redacted preview</dt>
+                <dd>No redacted preview payload attached.</dd>
+              </>
+            )}
+          </dl>
+
+          <div className="sd-dossier-reply-box">
+            <Textarea
+              id="approval-decision-note"
+              label="Decision note (optional)"
+              rows={2}
+              placeholder="Record rationale for the audit log…"
+              value={approvalNote}
+              onChange={(e) => onApprovalNoteChange(e.target.value)}
+            />
+          </div>
+
+          <div className="sd-dossier-actions">
+            <div className="sd-section-actions">
+              <Button
+                type="button"
+                emphasis="quiet"
+                size="compact"
+                onClick={() =>
+                  onOpenDirectCeo({
+                    contextLabel: req.action,
+                    initialText: `Regarding approval request ${req.approval_id} (${req.action} on ${req.resource}): `,
+                  })
+                }
+              >
+                Discuss with CEO
+              </Button>
+            </div>
+            <div className="sd-section-actions">
+              <Button
+                type="button"
+                emphasis="quiet"
+                tone="danger"
+                size="compact"
+                pending={pendingApprovalDecision === "reject"}
+                pendingLabel="Rejecting"
+                disabled={busy}
+                onClick={() => onDecideApproval(req, "reject", approvalNote)}
+              >
+                Reject
+              </Button>
+              <Button
+                type="button"
+                emphasis="filled"
+                tone="brand"
+                size="compact"
+                pending={pendingApprovalDecision === "approve"}
+                pendingLabel="Approving"
+                disabled={busy || isExpired}
+                onClick={() => onDecideApproval(req, "approve", approvalNote)}
+              >
+                Approve
               </Button>
             </div>
           </div>

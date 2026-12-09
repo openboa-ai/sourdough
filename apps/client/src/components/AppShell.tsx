@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useQuery } from "@tanstack/react-query";
 import {
   Button,
   Icon,
@@ -13,6 +14,7 @@ import {
 } from "@openboa/yogurt";
 import type { Route, WorkspaceId } from "../api/types";
 import { useCompany } from "../state/companyStore";
+import { approvalsQueryKey } from "../state/queryKeys";
 import {
   agentDisplayName,
   countActiveWork,
@@ -224,6 +226,18 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     [baseUrl],
   );
 
+  const pendingApprovalsQuery = useQuery({
+    queryKey: approvalsQueryKey("pending"),
+    queryFn: ({ signal }) => client!.listApprovals({ status: "pending" }, { signal }),
+    enabled: Boolean(client),
+  });
+
+  const pendingApprovalsCount = useMemo(() => {
+    const items = pendingApprovalsQuery.data?.items;
+    if (!Array.isArray(items)) return 0;
+    return items.filter((item) => item.status === "pending").length;
+  }, [pendingApprovalsQuery.data]);
+
   const decisionCount = useMemo(
     () =>
       countBoardDecisions({
@@ -231,8 +245,8 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
         agents: data.agents,
         outbox: data.outbox,
         repoBranches: data.repoBranches,
-      }),
-    [data.workItems, data.agents, data.outbox, data.repoBranches],
+      }) + pendingApprovalsCount,
+    [data.workItems, data.agents, data.outbox, data.repoBranches, pendingApprovalsCount],
   );
 
   const unknownOutboxCount = useMemo(

@@ -437,6 +437,8 @@ class SqlSchedulerStore:
         agent_id: str | None = None,
         status: ShiftStatus | None = None,
         work_id: str | None = None,
+        since_ns: int | None = None,
+        until_ns: int | None = None,
         limit: int = 30,
         offset: int = 0,
     ) -> Sequence[ShiftRecord]:
@@ -445,6 +447,8 @@ class SqlSchedulerStore:
             agent_id=agent_id,
             status=status,
             work_id=work_id,
+            since_ns=since_ns,
+            until_ns=until_ns,
             limit=limit,
             offset=offset,
         )

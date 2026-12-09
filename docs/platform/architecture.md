@@ -68,7 +68,7 @@ Sourdough organizes its Control Plane capabilities into five stacked layers—ea
 2. **Layer 2 — Agent Harness & Scale-Safe Tooling:** Transactional Shift FSM, ACP harness (`acpx`), Context VM, `ActionGateway`, `sd` CLI & `sourdough_client`.
 3. **Layer 3 — Organizational Coordination & Economics:** Unified Work Graph, Plane 1 verification & merge gates, Event Router & Timers, Double-Entry General Ledger & Budget Thermostat.
 4. **Layer 4 — External World & App Surface:** Zero-secret `external/` connector drivers, SSRF transport, Transactional Outbox, Read-Through views.
-5. **Layer 5 — Readiness, Effectiveness & Qualitative Signals:** Proactive environment readiness, outcome attribution, and closed-loop recursive self-improvement (baseline in [Company Readiness](../capabilities/company-readiness.md) & [Effectiveness & Signals](../capabilities/effectiveness-and-signals.md); full expansion in [RFC 04](../engineering/rfcs/04-validation-governance-readiness-and-signals.md)).
+5. **Layer 5 — Readiness, Effectiveness & Qualitative Signals (`company/intelligence/`):** Proactive 8-pillar `L1`–`L5` Company Readiness with `L5` live-connector gating, pure-SQL Effectiveness v2 with double-count-free `shift_id`-union attribution, and closed-loop 7-day qualitative friction/delight RSI over `operational_signals` ([Company Readiness](../capabilities/company-readiness.md), [Effectiveness & Signals](../capabilities/effectiveness-and-signals.md), [D-14](../engineering/decisions/D-14-readiness-effectiveness-rsi.md)).
 
 ## Related Pages
 

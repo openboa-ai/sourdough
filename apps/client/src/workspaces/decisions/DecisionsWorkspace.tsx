@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { EmptyResult } from "@openboa/yogurt";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { EmptyResult, Notice, Button } from "@openboa/yogurt";
 import { AdminApiError } from "../../api/client";
-import type { DecisionsMode, OutboxItem, WorkItem } from "../../api/types";
+import type { ApprovalItem, DecisionsMode, OutboxItem, WorkItem } from "../../api/types";
 import { ConsequenceConfirmDialog } from "../../components/ConsequenceConfirmDialog";
 import { approveWorkProposal, useCompany } from "../../state/companyStore";
 import {
@@ -11,6 +12,7 @@ import {
   humanActorName,
   isBoardEscalatedWork,
 } from "../../state/format";
+import { APPROVALS_QUERY_ROOT, approvalsQueryKey } from "../../state/queryKeys";
 import { BriefingDossier } from "./BriefingDossier";
 import { DecisionDossier } from "./DecisionDossier";
 import { DecisionQueue } from "./DecisionQueue";
@@ -37,6 +39,20 @@ export function DecisionsWorkspace() {
     pushToast,
   } = useCompany();
 
+  const queryClient = useQueryClient();
+
+  const approvalsQuery = useQuery({
+    queryKey: approvalsQueryKey("pending"),
+    queryFn: ({ signal }) => client!.listApprovals({ status: "pending" }, { signal }),
+    enabled: Boolean(client),
+  });
+
+  const pendingApprovals = useMemo<ApprovalItem[]>(() => {
+    const items = approvalsQuery.data?.items;
+    if (!Array.isArray(items)) return [];
+    return items.filter((item) => item.status === "pending");
+  }, [approvalsQuery.data]);
+
   const totalDecisionsCount = useMemo(
     () =>
       countBoardDecisions({
@@ -44,14 +60,16 @@ export function DecisionsWorkspace() {
         agents: data.agents,
         outbox: data.outbox,
         repoBranches: data.repoBranches,
-      }),
-    [data.workItems, data.agents, data.outbox, data.repoBranches],
+      }) + pendingApprovals.length,
+    [data.workItems, data.agents, data.outbox, data.repoBranches, pendingApprovals.length],
   );
 
   const routeSelectedId =
     activeRoute.kind === "decisions" ? activeRoute.selectedId ?? null : null;
   const routeMode = activeRoute.kind === "decisions" ? activeRoute.mode : undefined;
 
+  const userSwitchedModeRef = useRef(false);
+  const initialApprovalsSettledRef = useRef(false);
   const [mode, setMode] = useState<DecisionsMode>(() => {
     if (routeMode) return routeMode;
     if (routeSelectedId?.startsWith("briefing:")) return "updates";
@@ -62,9 +80,15 @@ export function DecisionsWorkspace() {
   const [replyDraft, setReplyDraft] = useState("");
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [feedbackDraft, setFeedbackDraft] = useState("");
+  const [approvalNote, setApprovalNote] = useState("");
   const [conflictHint, setConflictHint] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirmApproveWork, setConfirmApproveWork] = useState<WorkItem | null>(null);
+
+  const handleModeChange = (next: DecisionsMode) => {
+    userSwitchedModeRef.current = true;
+    setMode(next);
+  };
 
   useEffect(() => {
     if (routeMode) {
@@ -75,8 +99,39 @@ export function DecisionsWorkspace() {
     setMode(routeSelectedId.startsWith("briefing:") ? "updates" : "action");
   }, [routeMode, routeSelectedId]);
 
+  useEffect(() => {
+    if (initialApprovalsSettledRef.current) return;
+    if (!approvalsQuery.isFetched) return;
+    initialApprovalsSettledRef.current = true;
+    if (
+      !userSwitchedModeRef.current &&
+      !routeMode &&
+      !routeSelectedId &&
+      mode === "updates" &&
+      !replyDraft.trim() &&
+      pendingApprovals.length > 0
+    ) {
+      setMode("action");
+    }
+  }, [
+    approvalsQuery.isFetched,
+    mode,
+    pendingApprovals.length,
+    replyDraft,
+    routeMode,
+    routeSelectedId,
+  ]);
+
   const { actionEntries, updateEntries } = useMemo(() => {
     const actions: InboxEntry[] = [];
+    for (const req of pendingApprovals) {
+      actions.push({
+        kind: "approval_request",
+        id: `approval_req:${req.approval_id}`,
+        approval: req,
+        atNs: req.created_at_ns,
+      });
+    }
     for (const w of data.workItems) {
       if (isBoardEscalatedWork(w, data.agents)) {
         actions.push({
@@ -125,7 +180,7 @@ export function DecisionsWorkspace() {
     }));
 
     return { actionEntries: actions, updateEntries: updates };
-  }, [data.agents, data.briefings, data.outbox, data.repoBranches, data.workItems]);
+  }, [data.agents, data.briefings, data.outbox, data.repoBranches, data.workItems, pendingApprovals]);
 
   const visibleEntries = mode === "action" ? actionEntries : updateEntries;
 
@@ -141,6 +196,7 @@ export function DecisionsWorkspace() {
   useEffect(() => {
     setFeedbackOpen(false);
     setFeedbackDraft("");
+    setApprovalNote("");
     setConflictHint(null);
     setReplyDraft("");
   }, [activeEntry?.id]);
@@ -300,6 +356,55 @@ export function DecisionsWorkspace() {
     }
   };
 
+  const decideApprovalMutation = useMutation({
+    mutationFn: ({
+      approvalId,
+      decision,
+      note,
+    }: {
+      approvalId: string;
+      decision: "approve" | "reject";
+      note: string;
+    }) => client!.decideApproval(approvalId, decision, note),
+    onSuccess: async (res, vars) => {
+      setApprovalNote("");
+      if (res.execution_error) {
+        pushToast(
+          `Approved "${res.approval.action}" (${vars.approvalId}), but execution failed: ${res.execution_error}`,
+        );
+      } else {
+        pushToast(
+          vars.decision === "approve"
+            ? `Approved "${res.approval.action}" (${res.approval.approval_id}).`
+            : `Rejected "${res.approval.action}" (${res.approval.approval_id}).`,
+        );
+      }
+      await queryClient.invalidateQueries({ queryKey: APPROVALS_QUERY_ROOT });
+      await refreshAll();
+    },
+    onError: (err) => {
+      pushToast(err instanceof Error ? err.message : "Could not record approval decision.");
+      if (err instanceof AdminApiError && (err.status === 409 || err.status === 404)) {
+        void queryClient.invalidateQueries({ queryKey: APPROVALS_QUERY_ROOT });
+      }
+    },
+  });
+
+  const handleDecideApproval = (
+    approval: ApprovalItem,
+    decision: "approve" | "reject",
+    note: string,
+  ) => {
+    if (!client) return;
+    decideApprovalMutation.mutate({
+      approvalId: approval.approval_id,
+      decision,
+      note: note.trim(),
+    });
+  };
+
+  const anyBusy = busy || decideApprovalMutation.isPending;
+
   return (
     <div
       className="sd-split-pane"
@@ -307,7 +412,7 @@ export function DecisionsWorkspace() {
     >
       <DecisionQueue
         mode={mode}
-        onModeChange={setMode}
+        onModeChange={handleModeChange}
         actionCount={totalDecisionsCount}
         updatesCount={updateEntries.length}
         entries={visibleEntries}
@@ -319,6 +424,28 @@ export function DecisionsWorkspace() {
       />
 
       <section className="sd-split-detail-col" aria-label="Selected briefing or decision">
+        {approvalsQuery.isError && mode === "action" && (
+          <div style={{ padding: "12px 24px 0" }}>
+            <Notice
+              tone="warning"
+              title="Could not load pending approval requests"
+              action={
+                <Button
+                  type="button"
+                  size="compact"
+                  emphasis="quiet"
+                  onClick={() => void approvalsQuery.refetch()}
+                >
+                  Retry
+                </Button>
+              }
+            >
+              {approvalsQuery.error instanceof Error
+                ? approvalsQuery.error.message
+                : "Dual-control approvals query failed."}
+            </Notice>
+          </div>
+        )}
         {!activeEntry ? (
           <div className="sd-split-detail-scroll">
             <EmptyResult
@@ -336,7 +463,7 @@ export function DecisionsWorkspace() {
             workItems={data.workItems}
             shifts={data.shifts}
             activePauses={data.status?.active_pauses ?? []}
-            busy={busy}
+            busy={anyBusy}
             replyDraft={replyDraft}
             onReplyDraftChange={setReplyDraft}
             onSubmitReply={(e, wid, eid, msg) => void handleSubmitReply(e, wid, eid, msg)}
@@ -350,16 +477,25 @@ export function DecisionsWorkspace() {
             workItems={data.workItems}
             shifts={data.shifts}
             activePauses={data.status?.active_pauses ?? []}
-            busy={busy}
+            busy={anyBusy}
+            pendingApprovalDecision={
+              decideApprovalMutation.isPending
+                ? (decideApprovalMutation.variables?.decision ?? null)
+                : null
+            }
             conflictHint={conflictHint}
             feedbackOpen={feedbackOpen}
             feedbackDraft={feedbackDraft}
             replyDraft={replyDraft}
+            approvalNote={approvalNote}
             onFeedbackOpenChange={setFeedbackOpen}
             onFeedbackDraftChange={setFeedbackDraft}
             onReplyDraftChange={setReplyDraft}
+            onApprovalNoteChange={setApprovalNote}
             onRequestApprove={setConfirmApproveWork}
             onRequestChanges={(w, exp) => void handleRequestChanges(w, exp)}
+            onDecideApproval={handleDecideApproval}
+            onRefreshApprovals={() => void approvalsQuery.refetch()}
             onSubmitReply={(e, wid, eid, msg) => void handleSubmitReply(e, wid, eid, msg)}
             onReconcileOutbox={(o) => void handleReconcileOutbox(o)}
             onResolveOutbox={(o, res) => void handleResolveOutbox(o, res)}
@@ -377,7 +513,7 @@ export function DecisionsWorkspace() {
             <span className="sd-kbd-key">K</span>
             Navigate
           </span>
-          {mode === "action" && (
+          {activeEntry?.kind === "approval" && (
             <>
               <span className="sd-kbd-legend-item">
                 <span className="sd-kbd-key">A</span>

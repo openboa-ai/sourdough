@@ -367,7 +367,12 @@ class AppViewRegistry:
             agent_raw = params.get("agent_id")
             agent_id = agent_raw if isinstance(agent_raw, str) and agent_raw.strip() else None
             sc = compute_scorecard(
-                self._deps.state, agent_id=agent_id, window_days=days, clock=self._clock
+                self._deps.state,
+                agent_id=agent_id,
+                window_days=days,
+                clock=self._clock,
+                repo=self._deps.repo,
+                default_branch=self.default_branch(),
             )
             totals = sc.get("company_totals") or {}
             return {

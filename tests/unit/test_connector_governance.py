@@ -75,6 +75,8 @@ async def test_three_layer_sandbox_to_finance_ledger_isolation(tmp_path: pathlib
                     "name": "stripe_live",
                     "adapter_type": "http_webhook",
                     "environment": "live",
+                    "override_readiness_gate": True,
+                    "override_reason": "Test fixture verifying live-connector guardrails",
                     "auth_kind": "none",
                     "inbound_mode": "none",
                     "config": {"health_url": "https://api.stripe.com/health"},

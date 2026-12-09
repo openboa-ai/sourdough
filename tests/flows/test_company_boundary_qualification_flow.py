@@ -54,6 +54,12 @@ def _register_order_connector(
             "name": name,
             "adapter_type": "http_webhook",
             "environment": env_name,
+            "override_readiness_gate": env_name == "live",
+            "override_reason": (
+                "Test fixture verifying downstream live-connector guardrails"
+                if env_name == "live"
+                else None
+            ),
             "auth_kind": "bearer",
             "secret_ref": "file:sandbox_orders_token",
             "inbound_mode": "webhook",

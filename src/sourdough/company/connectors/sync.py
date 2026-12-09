@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 import httpx
 from pydantic import BaseModel
@@ -50,6 +50,22 @@ from sourdough.foundation.contracts.types import CONNECTOR_NAME_RE, Clock, IdGen
 from sourdough.foundation.errors import NotFoundError, SchemaDriftError, ValidationFailedError
 
 
+class LiveReadinessGate(Protocol):
+    """Hard Readiness L5 gate invoked before promoting a connector to environment='live'."""
+
+    def __call__(
+        self,
+        *,
+        connector_name: str,
+        target_environment: str,
+        previous_environment: str | None = None,
+        proposed_connector: ConnectorRecord | None = None,
+        override_readiness_gate: bool = False,
+        override_reason: str | None = None,
+        actor_id: str | None = None,
+    ) -> None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class RegisterConnectorInput:
     """Configuration for registering or updating a named external connector."""
@@ -64,6 +80,9 @@ class RegisterConnectorInput:
     webhook_secret_ref: str | None = None
     call_policy: Mapping[str, Any] | None = None
     preset_id: str | None = None
+    override_readiness_gate: bool = False
+    override_reason: str | None = None
+    actor_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +120,15 @@ class DriftAuditDeps:
     audit: AuditService | None
 
 
+def pin_verify_ttl_seconds(adapter: ConnectorAdapter, cfg: BaseModel) -> int:
+    """Resolve optional pin-verification TTL (seconds) for v1 or composite connectors."""
+    if isinstance(adapter, CompositeConnectorAdapter):
+        ttl = adapter.pin_verify_ttl_for_config(cfg)
+        return 0 if ttl is None else ttl
+    val = getattr(cfg, "pin_verify_ttl_seconds", None)
+    return int(val) if isinstance(val, int) and not isinstance(val, bool) else 0
+
+
 def validate_connector_name(name: str) -> str:
     """Validate connector slug strictly against CONNECTOR_NAME_RE (^[a-z][a-z0-9_-]{0,63}$)."""
     if not isinstance(name, str) or not CONNECTOR_NAME_RE.fullmatch(name):
@@ -111,6 +139,19 @@ def validate_connector_name(name: str) -> str:
     return name
 
 
+_FORBIDDEN_CONFIG_OVERRIDE_KEYS = frozenset({"override_readiness_gate", "override_reason"})
+
+
+def _reject_override_keys_in_config(raw_cfg: Mapping[str, Any] | None) -> None:
+    if not raw_cfg:
+        return
+    leaked = sorted(k for k in raw_cfg if k in _FORBIDDEN_CONFIG_OVERRIDE_KEYS)
+    if leaked:
+        raise ValidationFailedError(
+            f"Override field(s) {leaked} must be top-level request fields, not inside 'config'."
+        )
+
+
 def persist_registered_connector(
     state: StateStore,
     req: RegisterConnectorInput,
@@ -118,11 +159,45 @@ def persist_registered_connector(
     adapter: ConnectorAdapter,
     ids: IdGenerator,
     now_ns: int,
+    live_readiness_gate: LiveReadinessGate | None = None,
 ) -> ConnectorRecord:
-    """Validate and upsert a connector record inside a single write UoW."""
+    """Validate, enforce L5 live gate when promoting to live, and upsert a connector record."""
     clean_name = validate_connector_name(req.name)
+    _reject_override_keys_in_config(req.config)
     cfg_json = validate_adapter_config(adapter, req.config)
     pol_json = parse_call_policy(req.call_policy).model_dump_json()
+    if live_readiness_gate is not None and req.environment == "live":
+        with state.begin_read() as ro:
+            prev = ro.connectors.get_connector(clean_name)
+        preview_preset = (
+            req.preset_id if req.preset_id is not None else (prev.preset_id if prev else None)
+        )
+        preview_rec = ConnectorRecord(
+            connector_id=prev.connector_id if prev else "conn_preview",
+            name=clean_name,
+            adapter_type=req.adapter_type,
+            environment=req.environment,
+            config_json=cfg_json,
+            auth_kind=req.auth_kind,
+            inbound_mode=req.inbound_mode,
+            call_policy_json=pol_json,
+            status="active",
+            created_at_ns=prev.created_at_ns if prev else now_ns,
+            updated_at_ns=now_ns,
+            secret_ref=req.secret_ref,
+            webhook_secret_ref=req.webhook_secret_ref,
+            cached_actions_json=prev.cached_actions_json if prev else "[]",
+            preset_id=preview_preset,
+        )
+        live_readiness_gate(
+            connector_name=clean_name,
+            target_environment=req.environment,
+            previous_environment=prev.environment if prev is not None else None,
+            proposed_connector=preview_rec,
+            override_readiness_gate=req.override_readiness_gate,
+            override_reason=req.override_reason,
+            actor_id=req.actor_id,
+        )
     with state.begin_write() as uow:
         existing = uow.connectors.get_connector(clean_name)
         preset_id = (
@@ -157,6 +232,19 @@ def persist_registered_connector(
     return rec
 
 
+def _extract_override_fields(payload: Mapping[str, Any]) -> tuple[dict[str, Any], bool, str | None]:
+    clean = dict(payload)
+    raw_flag = clean.pop("override_readiness_gate", False)
+    if raw_flag is None:
+        raw_flag = False
+    if not isinstance(raw_flag, bool):
+        raise ValidationFailedError("Field 'override_readiness_gate' must be a boolean.")
+    raw_reason = clean.pop("override_reason", None)
+    if raw_reason is not None and not isinstance(raw_reason, str):
+        raise ValidationFailedError("Field 'override_reason' must be a string or null.")
+    return clean, raw_flag, raw_reason
+
+
 def persist_patched_connector(
     state: StateStore,
     name: str,
@@ -165,14 +253,45 @@ def persist_patched_connector(
     adapter_lookup: Callable[[str, Mapping[str, Any] | None], ConnectorAdapter],
     now_ns: int,
     audit_actor: tuple[AuditService | None, str | None],
+    live_readiness_gate: LiveReadinessGate | None = None,
 ) -> ConnectorRecord:
-    """Atomically validate, patch, and audit a connector record inside one UoW."""
+    """Atomically validate, enforce L5 live gate, patch, and audit a connector record."""
     audit, actor_id = audit_actor
+    clean_payload, override_gate, override_reason = _extract_override_fields(payload)
+    if isinstance(clean_payload.get("config"), Mapping):
+        _reject_override_keys_in_config(clean_payload["config"])
+    with state.begin_read() as ro:
+        preview_existing = ro.connectors.get_connector(name)
+    if preview_existing is None:
+        raise NotFoundError(f"Connector '{name}' not found.")
+    raw_cfg_preview = clean_payload.get("config")
+    eff_cfg_preview = (
+        raw_cfg_preview
+        if isinstance(raw_cfg_preview, Mapping) and "channels" in raw_cfg_preview
+        else json.loads(preview_existing.config_json or "{}")
+    )
+    preview_adapter = adapter_lookup(
+        preview_existing.adapter_type,
+        eff_cfg_preview if isinstance(eff_cfg_preview, Mapping) else None,
+    )
+    preview_updated = build_patched_connector_record(
+        preview_existing, clean_payload, adapter=preview_adapter, now_ns=now_ns
+    )
+    if live_readiness_gate is not None and preview_updated.environment == "live":
+        live_readiness_gate(
+            connector_name=name,
+            target_environment=preview_updated.environment,
+            previous_environment=preview_existing.environment,
+            proposed_connector=preview_updated,
+            override_readiness_gate=override_gate,
+            override_reason=override_reason,
+            actor_id=actor_id,
+        )
     with state.begin_write() as uow:
         existing = uow.connectors.get_connector(name)
         if existing is None:
             raise NotFoundError(f"Connector '{name}' not found.")
-        raw_cfg = payload.get("config")
+        raw_cfg = clean_payload.get("config")
         effective_cfg = (
             raw_cfg
             if isinstance(raw_cfg, Mapping) and "channels" in raw_cfg
@@ -182,7 +301,9 @@ def persist_patched_connector(
             existing.adapter_type,
             effective_cfg if isinstance(effective_cfg, Mapping) else None,
         )
-        updated = build_patched_connector_record(existing, payload, adapter=adapter, now_ns=now_ns)
+        updated = build_patched_connector_record(
+            existing, clean_payload, adapter=adapter, now_ns=now_ns
+        )
         uow.connectors.upsert_connector(updated)
         if audit is not None and actor_id is not None:
             audit.record_in_uow(
@@ -193,7 +314,7 @@ def persist_patched_connector(
                     resource=f"connector:{name}",
                     outcome="allowed",
                     reason_code="connector_updated",
-                    metadata={"fields": sorted(str(k) for k in payload)},
+                    metadata={"fields": sorted(str(k) for k in clean_payload)},
                 ),
                 now_ns=now_ns,
             )
@@ -385,6 +506,7 @@ class ConnectorServiceHooks:
     repo: RepoStore | None = None
     config_provider: Callable[[], RuntimeConfig] | None = None
     budget_status_provider: Callable[[], Any] | None = None
+    live_readiness_gate: LiveReadinessGate | None = None
 
 
 def call_policy_from_record(rec: ConnectorRecord) -> ConnectorCallPolicyConfig:
@@ -434,6 +556,7 @@ def parse_register_connector_payload(
             raise ValidationFailedError("Field 'auto_sync' must be a boolean.")
     else:
         auto_sync = not supports_pinning(adapter_type, cfg_dict)
+    _, override_gate, override_reason = _extract_override_fields(payload)
     env: ConnectorEnv = env_raw  # type: ignore[assignment]
     auth_kind: ConnectorAuthKind = auth_raw  # type: ignore[assignment]
     inbound_mode: ConnectorInboundMode = in_raw  # type: ignore[assignment]
@@ -450,6 +573,8 @@ def parse_register_connector_payload(
         ),
         call_policy=dict(raw_pol) if raw_pol is not None else {},
         preset_id=raw_preset.strip() or None if isinstance(raw_preset, str) else None,
+        override_readiness_gate=override_gate,
+        override_reason=override_reason,
     )
     return req, auto_sync
 
@@ -458,12 +583,14 @@ __all__ = [
     "ConnectorServiceHooks",
     "ConnectorSyncContext",
     "DriftAuditDeps",
+    "LiveReadinessGate",
     "RegisterConnectorInput",
     "SyncResult",
     "call_policy_from_record",
     "parse_register_connector_payload",
     "persist_patched_connector",
     "persist_registered_connector",
+    "pin_verify_ttl_seconds",
     "record_schema_drift_event",
     "run_connector_sync",
     "validate_connector_name",

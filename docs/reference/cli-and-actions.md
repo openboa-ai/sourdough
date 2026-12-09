@@ -1,6 +1,6 @@
 # CLI, Built-In Actions & Error Reference
 
-This page is the single authoritative inventory for both CLIs, all **34 built-in actions** (`30` static Core actions + `2` connector discovery/view actions + `2` Plane 1 Company App View read actions), and all **11 canonical error codes**.
+This page is the single authoritative inventory for both CLIs, all **35 built-in actions** (`31` static Core actions + `2` connector discovery/view actions + `2` Plane 1 Company App View read actions), and all **11 canonical error codes**.
 
 ---
 
@@ -33,13 +33,14 @@ Stdlib-only Plane 2 CLI talking exclusively to `:8000 /v1/actions*`:
 
 ---
 
-## 3. Built-In Action Catalog (34 Total)
+## 3. Built-In Action Catalog (35 Total)
 
 | Domain | Action | Mutating | Handler Owner |
 |---|---|---|---|
 | **Company** | `company.status` | No | `company/handlers/company.py` |
 | | `company.publish` | Yes | `company/handlers/company.py` |
 | | `company.scorecard` | No | `company/handlers/company.py` |
+| | `company.readiness` | No | `company/handlers/company.py` |
 | **Work** | `work.list` | No | `company/handlers/work.py` |
 | | `work.get` | No | `company/handlers/work.py` |
 | | `work.create` | Yes | `company/handlers/work.py` |

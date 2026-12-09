@@ -3,17 +3,25 @@ import type { components, paths } from "./schema";
 import type {
   AdminOverview,
   AdminStatus,
+  ApprovalDecideResponse,
+  ApprovalListResponse,
   AppViewListResponse,
   AppViewRenderResponse,
+  AssignReadinessFixResponseDto,
   BoardDigest,
   BriefingItem,
+  CompanyReadinessReportDto,
   CompanyScorecardResponse,
   ConfigSnapshot,
   ConnectorCatalogEntry,
   ConnectorItem,
+  ConnectorPatchPayload,
   ConnectorPresetManifest,
   ConnectorViewResponse,
   InboxItem,
+  OperationalSignalItem,
+  OperationalSignalListResponse,
+  RegisterConnectorPayload,
   RepoBranchItem,
   RepoCommitItem,
   RepoFileContent,
@@ -767,7 +775,7 @@ export class SourdoughAdminClient {
   }
 
   registerConnector(
-    payload: Schemas["RegisterConnectorRequest"] | Record<string, unknown>,
+    payload: RegisterConnectorPayload | Record<string, unknown>,
     opts?: RequestOptions,
   ): Promise<Schemas["ConnectorRegistrationResponse"]> {
     return this.exec(
@@ -782,7 +790,7 @@ export class SourdoughAdminClient {
 
   patchConnector(
     name: string,
-    payload: Schemas["ConnectorPatchRequest"] | Record<string, unknown>,
+    payload: ConnectorPatchPayload | Record<string, unknown>,
     opts?: RequestOptions,
   ): Promise<Schemas["ConnectorPatchResponse"]> {
     return this.exec(
@@ -970,6 +978,144 @@ export class SourdoughAdminClient {
             path: { view_id: viewId },
             ...(refresh ? { query: { refresh: true } } : {}),
           },
+        }),
+      opts,
+    );
+  }
+
+  getReadiness(
+    opts?: { persistReport?: boolean; includeCustom?: boolean } & RequestOptions,
+  ): Promise<CompanyReadinessReportDto> {
+    const query: { persist_report?: boolean; include_custom?: boolean } = {};
+    if (opts?.persistReport !== undefined) query.persist_report = opts.persistReport;
+    if (opts?.includeCustom !== undefined) query.include_custom = opts.includeCustom;
+    const hasQuery = Object.keys(query).length > 0;
+    return this.exec(
+      (ctx) =>
+        this.raw.GET("/v1/admin/readiness", {
+          ...ctx,
+          ...(hasQuery ? { params: { query } } : {}),
+        }),
+      opts,
+    );
+  }
+
+  assignReadinessFix(
+    checkId: string,
+    opts?: { assigneeId?: string } & RequestOptions,
+  ): Promise<AssignReadinessFixResponseDto> {
+    return this.exec(
+      (ctx) =>
+        this.raw.POST("/v1/admin/readiness/assign-fix", {
+          ...ctx,
+          body: {
+            check_id: checkId,
+            ...(opts?.assigneeId !== undefined ? { assignee_id: opts.assigneeId } : {}),
+          },
+        }),
+      opts,
+    );
+  }
+
+  listSignals(
+    params?: {
+      status?: string;
+      category?: string;
+      severity?: string;
+      limit?: number;
+    },
+    opts?: RequestOptions,
+  ): Promise<OperationalSignalListResponse> {
+    const query: {
+      status?: string;
+      category?: string;
+      severity?: string;
+      limit?: number;
+    } = {};
+    if (params?.status) query.status = params.status;
+    if (params?.category) query.category = params.category;
+    if (params?.severity) query.severity = params.severity;
+    if (params?.limit !== undefined) query.limit = params.limit;
+    const hasQuery = Object.keys(query).length > 0;
+    return this.exec(
+      (ctx) =>
+        this.raw.GET("/v1/admin/signals", {
+          ...ctx,
+          ...(hasQuery ? { params: { query } } : {}),
+        }),
+      opts,
+    );
+  }
+
+  ackSignal(signalId: string, opts?: RequestOptions): Promise<OperationalSignalItem> {
+    return this.exec(
+      (ctx) =>
+        this.raw.POST("/v1/admin/signals/{signal_id}/ack", {
+          ...ctx,
+          params: { path: { signal_id: signalId } },
+        }),
+      opts,
+    );
+  }
+
+  resolveSignal(
+    signalId: string,
+    note = "",
+    opts?: RequestOptions,
+  ): Promise<OperationalSignalItem> {
+    return this.exec(
+      (ctx) =>
+        this.raw.POST("/v1/admin/signals/{signal_id}/resolve", {
+          ...ctx,
+          params: { path: { signal_id: signalId } },
+          body: { note },
+        }),
+      opts,
+    );
+  }
+
+  listApprovals(
+    params?: {
+      status?: string;
+      requesterId?: string;
+      workId?: string;
+      limit?: number;
+    },
+    opts?: RequestOptions,
+  ): Promise<ApprovalListResponse> {
+    const query: {
+      status?: string;
+      requester_id?: string;
+      work_id?: string;
+      limit?: number;
+    } = {};
+    if (params?.status) query.status = params.status;
+    if (params?.requesterId) query.requester_id = params.requesterId;
+    if (params?.workId) query.work_id = params.workId;
+    if (params?.limit !== undefined) query.limit = params.limit;
+    const hasQuery = Object.keys(query).length > 0;
+    return this.exec(
+      (ctx) =>
+        this.raw.GET("/v1/admin/approvals", {
+          ...ctx,
+          ...(hasQuery ? { params: { query } } : {}),
+        }),
+      opts,
+    );
+  }
+
+  decideApproval(
+    approvalId: string,
+    decision: "approve" | "reject",
+    note = "",
+    opts?: RequestOptions,
+  ): Promise<ApprovalDecideResponse> {
+    return this.exec(
+      (ctx) =>
+        this.raw.POST("/v1/admin/approvals/{approval_id}/decide", {
+          ...ctx,
+          params: { path: { approval_id: approvalId } },
+          body: { decision, note },
         }),
       opts,
     );

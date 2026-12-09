@@ -593,7 +593,9 @@ class BoardRecoveryOps:
             "adapter_type": rec.adapter_type,
             "environment": rec.environment,
             "status": rec.status,
-            "patched_fields": sorted(str(k) for k in payload),
+            "patched_fields": sorted(
+                str(k) for k in payload if k not in {"override_readiness_gate", "override_reason"}
+            ),
         }
         await self._emit(
             topic="connector.updated",

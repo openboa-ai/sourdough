@@ -17,6 +17,7 @@ from sourdough.company import (
     AdminProductionDeps,
     AgentService,
     ApprovalService,
+    ArtifactService,
     AuditService,
     BootstrapDeps,
     BudgetGuardDeps,
@@ -30,7 +31,11 @@ from sourdough.company import (
     OperationalPauseService,
     PolicyService,
     PublishCoordinator,
+    ReadinessService,
+    ReadinessServiceHooks,
     ShiftProgressUpdate,
+    SignalService,
+    SignalServiceHooks,
     TimerScheduler,
     WorkBoardService,
     WorkValidationService,
@@ -345,6 +350,49 @@ def build_runtime_guards(
 
 
 @dataclass(frozen=True, slots=True)
+class IntelligenceBuildInput:
+    """Composition-Root inputs for constructing Layer 5 ReadinessService & SignalService."""
+
+    state: SqlStateStore
+    config_provider: Callable[[], RuntimeConfig]
+    repo: RepoStore
+    work_board: WorkBoardService
+    artifacts: ArtifactService
+    audit: AuditService
+    pause: OperationalPauseService
+    sandbox: SandboxRuntime
+    transport: EventTransport | None = None
+
+
+def build_intelligence_services(
+    inp: IntelligenceBuildInput,
+) -> tuple[ReadinessService, SignalService]:
+    """Construct ReadinessService (8 pillars, L1-L5) and SignalService (7d RSI clustering)."""
+    readiness = ReadinessService(
+        state=inp.state,
+        config_provider=inp.config_provider,
+        repo=inp.repo,
+        hooks=ReadinessServiceHooks(
+            work_board=inp.work_board,
+            artifacts=inp.artifacts,
+            audit=inp.audit,
+            sandbox_health_fn=inp.sandbox.is_available,
+            active_pauses_fn=lambda: tuple(sorted(inp.pause.list_active().keys())),
+        ),
+    )
+    signals = SignalService(
+        state=inp.state,
+        hooks=SignalServiceHooks(
+            work_board=inp.work_board,
+            config_provider=inp.config_provider,
+            audit=inp.audit,
+            transport=inp.transport,
+        ),
+    )
+    return readiness, signals
+
+
+@dataclass(frozen=True, slots=True)
 class AdminStackInput:
     """Bounded Composition-Root inputs for assembling :8080 admin handlers."""
 
@@ -373,6 +421,8 @@ class AdminStackInput:
     budget_status_provider: Callable[[], Mapping[str, Any] | None] | None = None
     approvals: ApprovalService | None = None
     validation: WorkValidationService | None = None
+    readiness: ReadinessService | None = None
+    signals: SignalService | None = None
 
 
 def build_active_alerts_provider(
@@ -484,6 +534,8 @@ def build_admin_stack(
             budget_status_provider=inp.budget_status_provider,
             approvals=inp.approvals,
             validation=inp.validation,
+            readiness=inp.readiness,
+            signals=inp.signals,
         )
     )
     return admin_handler, admin_audit, admin_prod

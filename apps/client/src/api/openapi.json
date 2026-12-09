@@ -667,6 +667,77 @@
         "title": "ApprovalListResponse",
         "type": "object"
       },
+      "AssignReadinessFixRequest": {
+        "additionalProperties": false,
+        "description": "Request body for POST /v1/admin/readiness/assign-fix.",
+        "properties": {
+          "assignee_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assignee Id"
+          },
+          "check_id": {
+            "title": "Check Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "check_id"
+        ],
+        "title": "AssignReadinessFixRequest",
+        "type": "object"
+      },
+      "AssignReadinessFixResponse": {
+        "description": "Created or deduplicated remediation WorkItem for a failing readiness check.",
+        "properties": {
+          "assignee_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assignee Id"
+          },
+          "check_id": {
+            "title": "Check Id",
+            "type": "string"
+          },
+          "deduplicated": {
+            "default": false,
+            "title": "Deduplicated",
+            "type": "boolean"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "work_id": {
+            "title": "Work Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "check_id",
+          "work_id",
+          "title",
+          "status"
+        ],
+        "title": "AssignReadinessFixResponse",
+        "type": "object"
+      },
       "AuditEntryResponse": {
         "description": "Append-only audit log entry associated with a shift.",
         "properties": {
@@ -1432,6 +1503,99 @@
         "title": "BudgetTotalsResponse",
         "type": "object"
       },
+      "CompanyReadinessResponse": {
+        "description": "Company Readiness report returned by GET /v1/admin/readiness.",
+        "properties": {
+          "checks": {
+            "items": {
+              "$ref": "#/components/schemas/ReadinessCheckResponse"
+            },
+            "title": "Checks",
+            "type": "array"
+          },
+          "coverage": {
+            "additionalProperties": true,
+            "title": "Coverage",
+            "type": "object"
+          },
+          "custom_criteria": {
+            "items": {
+              "$ref": "#/components/schemas/ReadinessCheckResponse"
+            },
+            "title": "Custom Criteria",
+            "type": "array"
+          },
+          "custom_summary": {
+            "$ref": "#/components/schemas/ReadinessCustomSummaryResponse"
+          },
+          "evaluated_at_ns": {
+            "title": "Evaluated At Ns",
+            "type": "integer"
+          },
+          "level": {
+            "title": "Level",
+            "type": "string"
+          },
+          "level_label": {
+            "title": "Level Label",
+            "type": "string"
+          },
+          "levels": {
+            "items": {
+              "$ref": "#/components/schemas/ReadinessLevelSummaryResponse"
+            },
+            "title": "Levels",
+            "type": "array"
+          },
+          "live_gate_ready": {
+            "title": "Live Gate Ready",
+            "type": "boolean"
+          },
+          "overall_score": {
+            "title": "Overall Score",
+            "type": "number"
+          },
+          "pillars": {
+            "items": {
+              "$ref": "#/components/schemas/ReadinessPillarResponse"
+            },
+            "title": "Pillars",
+            "type": "array"
+          },
+          "prior_report_artifact_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prior Report Artifact Id"
+          },
+          "report_artifact_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Report Artifact Id"
+          }
+        },
+        "required": [
+          "level",
+          "level_label",
+          "overall_score",
+          "live_gate_ready",
+          "evaluated_at_ns",
+          "custom_summary"
+        ],
+        "title": "CompanyReadinessResponse",
+        "type": "object"
+      },
       "ConfigPatchRequest": {
         "description": "CAS-guarded RFC 7396 Merge Patch request for PATCH /v1/admin/config.",
         "properties": {
@@ -1849,6 +2013,22 @@
               }
             ],
             "title": "Inbound Mode"
+          },
+          "override_readiness_gate": {
+            "default": false,
+            "title": "Override Readiness Gate",
+            "type": "boolean"
+          },
+          "override_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Override Reason"
           },
           "preset_id": {
             "anyOf": [
@@ -2824,6 +3004,106 @@
         "title": "OAuthStartResponse",
         "type": "object"
       },
+      "OperationalSignalListResponse": {
+        "description": "Filtered list of operational signals (GET /v1/admin/signals).",
+        "properties": {
+          "coverage": {
+            "additionalProperties": true,
+            "title": "Coverage",
+            "type": "object"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/OperationalSignalResponse"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "title": "OperationalSignalListResponse",
+        "type": "object"
+      },
+      "OperationalSignalResponse": {
+        "description": "Serialized operational_signals row.",
+        "properties": {
+          "acked_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Acked By"
+          },
+          "category": {
+            "title": "Category",
+            "type": "string"
+          },
+          "dedupe_key": {
+            "title": "Dedupe Key",
+            "type": "string"
+          },
+          "details": {
+            "additionalProperties": true,
+            "title": "Details",
+            "type": "object"
+          },
+          "detected_at_ns": {
+            "title": "Detected At Ns",
+            "type": "integer"
+          },
+          "resolved_at_ns": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved At Ns"
+          },
+          "resource_ref": {
+            "title": "Resource Ref",
+            "type": "string"
+          },
+          "severity": {
+            "title": "Severity",
+            "type": "string"
+          },
+          "signal_id": {
+            "title": "Signal Id",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          },
+          "updated_at_ns": {
+            "title": "Updated At Ns",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "signal_id",
+          "category",
+          "severity",
+          "dedupe_key",
+          "resource_ref",
+          "status",
+          "summary",
+          "detected_at_ns",
+          "updated_at_ns"
+        ],
+        "title": "OperationalSignalResponse",
+        "type": "object"
+      },
       "OutboxResolveRequest": {
         "description": "Manual resolution body for POST /v1/admin/outbox/{outbox_id}/resolve.",
         "properties": {
@@ -3132,6 +3412,192 @@
         "title": "ProblemDetailsResponse",
         "type": "object"
       },
+      "ReadinessCheckResponse": {
+        "description": "Single deterministic, semantic, or custom Company Readiness check result.",
+        "properties": {
+          "check_id": {
+            "title": "Check Id",
+            "type": "string"
+          },
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "level": {
+            "title": "Level",
+            "type": "string"
+          },
+          "mode": {
+            "title": "Mode",
+            "type": "string"
+          },
+          "pillar_id": {
+            "title": "Pillar Id",
+            "type": "string"
+          },
+          "remediation_prompt": {
+            "default": "",
+            "title": "Remediation Prompt",
+            "type": "string"
+          },
+          "scope": {
+            "title": "Scope",
+            "type": "string"
+          },
+          "severity": {
+            "title": "Severity",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "target_path": {
+            "default": "",
+            "title": "Target Path",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "check_id",
+          "pillar_id",
+          "level",
+          "scope",
+          "mode",
+          "status",
+          "severity",
+          "title",
+          "detail"
+        ],
+        "title": "ReadinessCheckResponse",
+        "type": "object"
+      },
+      "ReadinessCustomSummaryResponse": {
+        "description": "Separate Board custom-criteria summary (never alters L1-L5).",
+        "properties": {
+          "failed": {
+            "title": "Failed",
+            "type": "integer"
+          },
+          "passed": {
+            "title": "Passed",
+            "type": "integer"
+          },
+          "score": {
+            "title": "Score",
+            "type": "number"
+          },
+          "skipped": {
+            "title": "Skipped",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "passed",
+          "failed",
+          "skipped",
+          "score"
+        ],
+        "title": "ReadinessCustomSummaryResponse",
+        "type": "object"
+      },
+      "ReadinessLevelSummaryResponse": {
+        "description": "Per-level maturity gate score and unlock state.",
+        "properties": {
+          "danger_failures": {
+            "title": "Danger Failures",
+            "type": "integer"
+          },
+          "failed": {
+            "title": "Failed",
+            "type": "integer"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "level": {
+            "title": "Level",
+            "type": "string"
+          },
+          "passed": {
+            "title": "Passed",
+            "type": "integer"
+          },
+          "score": {
+            "title": "Score",
+            "type": "number"
+          },
+          "skipped": {
+            "title": "Skipped",
+            "type": "integer"
+          },
+          "unlocked": {
+            "title": "Unlocked",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "level",
+          "label",
+          "passed",
+          "failed",
+          "skipped",
+          "danger_failures",
+          "score",
+          "unlocked"
+        ],
+        "title": "ReadinessLevelSummaryResponse",
+        "type": "object"
+      },
+      "ReadinessPillarResponse": {
+        "description": "Aggregated score for one of the 8 domain-neutral readiness pillars.",
+        "properties": {
+          "failed": {
+            "title": "Failed",
+            "type": "integer"
+          },
+          "passed": {
+            "title": "Passed",
+            "type": "integer"
+          },
+          "pillar_id": {
+            "title": "Pillar Id",
+            "type": "string"
+          },
+          "score": {
+            "title": "Score",
+            "type": "number"
+          },
+          "skipped": {
+            "title": "Skipped",
+            "type": "integer"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pillar_id",
+          "title",
+          "passed",
+          "failed",
+          "skipped",
+          "score"
+        ],
+        "title": "ReadinessPillarResponse",
+        "type": "object"
+      },
       "RegisterConnectorRequest": {
         "description": "Request body for registering a connector instance (POST /v1/admin/connectors).",
         "properties": {
@@ -3208,6 +3674,22 @@
           "name": {
             "title": "Name",
             "type": "string"
+          },
+          "override_readiness_gate": {
+            "default": false,
+            "title": "Override Readiness Gate",
+            "type": "boolean"
+          },
+          "override_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Override Reason"
           },
           "preset_id": {
             "anyOf": [
@@ -4112,6 +4594,19 @@
           "usage"
         ],
         "title": "ShiftTranscriptResponse",
+        "type": "object"
+      },
+      "SignalResolveRequest": {
+        "additionalProperties": false,
+        "description": "Optional request body for POST /v1/admin/signals/{signal_id}/resolve.",
+        "properties": {
+          "note": {
+            "default": "",
+            "title": "Note",
+            "type": "string"
+          }
+        },
+        "title": "SignalResolveRequest",
         "type": "object"
       },
       "SystemStatusResponse": {
@@ -6172,6 +6667,100 @@
         ]
       }
     },
+    "/v1/admin/readiness": {
+      "get": {
+        "operationId": "get_company_readiness",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "include_custom",
+            "required": false,
+            "schema": {
+              "default": true,
+              "title": "Include Custom",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "persist_report",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Persist Report",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CompanyReadinessResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Get Company Readiness",
+        "tags": [
+          "company"
+        ]
+      }
+    },
+    "/v1/admin/readiness/assign-fix": {
+      "post": {
+        "operationId": "assign_readiness_fix",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssignReadinessFixRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssignReadinessFixResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Assign Readiness Fix",
+        "tags": [
+          "company"
+        ]
+      }
+    },
     "/v1/admin/repos/agents/{agent_id}/rollback": {
       "post": {
         "operationId": "rollback_agent_repo",
@@ -6760,6 +7349,198 @@
         "summary": "Get Shift Transcript",
         "tags": [
           "operations"
+        ]
+      }
+    },
+    "/v1/admin/signals": {
+      "get": {
+        "operationId": "list_operational_signals",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "in": "query",
+            "name": "category",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Category"
+            }
+          },
+          {
+            "in": "query",
+            "name": "severity",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Severity"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationalSignalListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "List Operational Signals",
+        "tags": [
+          "company"
+        ]
+      }
+    },
+    "/v1/admin/signals/{signal_id}/ack": {
+      "post": {
+        "operationId": "ack_operational_signal",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "signal_id",
+            "required": true,
+            "schema": {
+              "title": "Signal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationalSignalResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Ack Operational Signal",
+        "tags": [
+          "company"
+        ]
+      }
+    },
+    "/v1/admin/signals/{signal_id}/resolve": {
+      "post": {
+        "operationId": "resolve_operational_signal",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "signal_id",
+            "required": true,
+            "schema": {
+              "title": "Signal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SignalResolveRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationalSignalResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Resolve Operational Signal",
+        "tags": [
+          "company"
         ]
       }
     },

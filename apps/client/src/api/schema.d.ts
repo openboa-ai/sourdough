@@ -485,6 +485,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/admin/readiness": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Company Readiness */
+        get: operations["get_company_readiness"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/readiness/assign-fix": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Assign Readiness Fix */
+        post: operations["assign_readiness_fix"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/repos/agents/{agent_id}/rollback": {
         parameters: {
             query?: never;
@@ -634,6 +668,57 @@ export interface paths {
         get: operations["get_shift_transcript"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/signals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Operational Signals */
+        get: operations["list_operational_signals"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/signals/{signal_id}/ack": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Ack Operational Signal */
+        post: operations["ack_operational_signal"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/signals/{signal_id}/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Resolve Operational Signal */
+        post: operations["resolve_operational_signal"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1045,6 +1130,37 @@ export interface components {
             items: components["schemas"]["ApprovalItemResponse"][];
         };
         /**
+         * AssignReadinessFixRequest
+         * @description Request body for POST /v1/admin/readiness/assign-fix.
+         */
+        AssignReadinessFixRequest: {
+            /** Assignee Id */
+            assignee_id?: string | null;
+            /** Check Id */
+            check_id: string;
+        };
+        /**
+         * AssignReadinessFixResponse
+         * @description Created or deduplicated remediation WorkItem for a failing readiness check.
+         */
+        AssignReadinessFixResponse: {
+            /** Assignee Id */
+            assignee_id?: string | null;
+            /** Check Id */
+            check_id: string;
+            /**
+             * Deduplicated
+             * @default false
+             */
+            deduplicated: boolean;
+            /** Status */
+            status: string;
+            /** Title */
+            title: string;
+            /** Work Id */
+            work_id: string;
+        };
+        /**
          * AuditEntryResponse
          * @description Append-only audit log entry associated with a shift.
          */
@@ -1370,6 +1486,39 @@ export interface components {
             usd_used_minor: number;
         };
         /**
+         * CompanyReadinessResponse
+         * @description Company Readiness report returned by GET /v1/admin/readiness.
+         */
+        CompanyReadinessResponse: {
+            /** Checks */
+            checks?: components["schemas"]["ReadinessCheckResponse"][];
+            /** Coverage */
+            coverage?: {
+                [key: string]: unknown;
+            };
+            /** Custom Criteria */
+            custom_criteria?: components["schemas"]["ReadinessCheckResponse"][];
+            custom_summary: components["schemas"]["ReadinessCustomSummaryResponse"];
+            /** Evaluated At Ns */
+            evaluated_at_ns: number;
+            /** Level */
+            level: string;
+            /** Level Label */
+            level_label: string;
+            /** Levels */
+            levels?: components["schemas"]["ReadinessLevelSummaryResponse"][];
+            /** Live Gate Ready */
+            live_gate_ready: boolean;
+            /** Overall Score */
+            overall_score: number;
+            /** Pillars */
+            pillars?: components["schemas"]["ReadinessPillarResponse"][];
+            /** Prior Report Artifact Id */
+            prior_report_artifact_id?: string | null;
+            /** Report Artifact Id */
+            report_artifact_id?: string | null;
+        };
+        /**
          * ConfigPatchRequest
          * @description CAS-guarded RFC 7396 Merge Patch request for PATCH /v1/admin/config.
          */
@@ -1573,6 +1722,13 @@ export interface components {
             environment?: ("sandbox" | "test" | "live") | null;
             /** Inbound Mode */
             inbound_mode?: ("none" | "webhook" | "transport" | "stream") | null;
+            /**
+             * Override Readiness Gate
+             * @default false
+             */
+            override_readiness_gate: boolean;
+            /** Override Reason */
+            override_reason?: string | null;
             /** Preset Id */
             preset_id?: string | null;
             /** Secret Ref */
@@ -2022,6 +2178,50 @@ export interface components {
             token_url: string;
         };
         /**
+         * OperationalSignalListResponse
+         * @description Filtered list of operational signals (GET /v1/admin/signals).
+         */
+        OperationalSignalListResponse: {
+            /** Coverage */
+            coverage?: {
+                [key: string]: unknown;
+            };
+            /** Items */
+            items?: components["schemas"]["OperationalSignalResponse"][];
+        };
+        /**
+         * OperationalSignalResponse
+         * @description Serialized operational_signals row.
+         */
+        OperationalSignalResponse: {
+            /** Acked By */
+            acked_by?: string | null;
+            /** Category */
+            category: string;
+            /** Dedupe Key */
+            dedupe_key: string;
+            /** Details */
+            details?: {
+                [key: string]: unknown;
+            };
+            /** Detected At Ns */
+            detected_at_ns: number;
+            /** Resolved At Ns */
+            resolved_at_ns?: number | null;
+            /** Resource Ref */
+            resource_ref: string;
+            /** Severity */
+            severity: string;
+            /** Signal Id */
+            signal_id: string;
+            /** Status */
+            status: string;
+            /** Summary */
+            summary: string;
+            /** Updated At Ns */
+            updated_at_ns: number;
+        };
+        /**
          * OutboxResolveRequest
          * @description Manual resolution body for POST /v1/admin/outbox/{outbox_id}/resolve.
          */
@@ -2158,6 +2358,96 @@ export interface components {
             type: string;
         };
         /**
+         * ReadinessCheckResponse
+         * @description Single deterministic, semantic, or custom Company Readiness check result.
+         */
+        ReadinessCheckResponse: {
+            /** Check Id */
+            check_id: string;
+            /** Detail */
+            detail: string;
+            /** Level */
+            level: string;
+            /** Mode */
+            mode: string;
+            /** Pillar Id */
+            pillar_id: string;
+            /**
+             * Remediation Prompt
+             * @default
+             */
+            remediation_prompt: string;
+            /** Scope */
+            scope: string;
+            /** Severity */
+            severity: string;
+            /** Status */
+            status: string;
+            /**
+             * Target Path
+             * @default
+             */
+            target_path: string;
+            /** Title */
+            title: string;
+        };
+        /**
+         * ReadinessCustomSummaryResponse
+         * @description Separate Board custom-criteria summary (never alters L1-L5).
+         */
+        ReadinessCustomSummaryResponse: {
+            /** Failed */
+            failed: number;
+            /** Passed */
+            passed: number;
+            /** Score */
+            score: number;
+            /** Skipped */
+            skipped: number;
+            /** Total */
+            total: number;
+        };
+        /**
+         * ReadinessLevelSummaryResponse
+         * @description Per-level maturity gate score and unlock state.
+         */
+        ReadinessLevelSummaryResponse: {
+            /** Danger Failures */
+            danger_failures: number;
+            /** Failed */
+            failed: number;
+            /** Label */
+            label: string;
+            /** Level */
+            level: string;
+            /** Passed */
+            passed: number;
+            /** Score */
+            score: number;
+            /** Skipped */
+            skipped: number;
+            /** Unlocked */
+            unlocked: boolean;
+        };
+        /**
+         * ReadinessPillarResponse
+         * @description Aggregated score for one of the 8 domain-neutral readiness pillars.
+         */
+        ReadinessPillarResponse: {
+            /** Failed */
+            failed: number;
+            /** Passed */
+            passed: number;
+            /** Pillar Id */
+            pillar_id: string;
+            /** Score */
+            score: number;
+            /** Skipped */
+            skipped: number;
+            /** Title */
+            title: string;
+        };
+        /**
          * RegisterConnectorRequest
          * @description Request body for registering a connector instance (POST /v1/admin/connectors).
          */
@@ -2194,6 +2484,13 @@ export interface components {
             inbound_mode: "none" | "webhook" | "transport" | "stream";
             /** Name */
             name: string;
+            /**
+             * Override Readiness Gate
+             * @default false
+             */
+            override_readiness_gate: boolean;
+            /** Override Reason */
+            override_reason?: string | null;
             /** Preset Id */
             preset_id?: string | null;
             /** Secret Ref */
@@ -2612,6 +2909,17 @@ export interface components {
             shift: components["schemas"]["ShiftItemResponse"];
             /** Usage */
             usage: components["schemas"]["UsageRecordResponse"][];
+        };
+        /**
+         * SignalResolveRequest
+         * @description Optional request body for POST /v1/admin/signals/{signal_id}/resolve.
+         */
+        SignalResolveRequest: {
+            /**
+             * Note
+             * @default
+             */
+            note: string;
         };
         /**
          * SystemStatusResponse
@@ -3862,6 +4170,71 @@ export interface operations {
             };
         };
     };
+    get_company_readiness: {
+        parameters: {
+            query?: {
+                include_custom?: boolean;
+                persist_report?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CompanyReadinessResponse"];
+                };
+            };
+            /** @description RFC 9457 Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
+                };
+            };
+        };
+    };
+    assign_readiness_fix: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AssignReadinessFixRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssignReadinessFixResponse"];
+                };
+            };
+            /** @description RFC 9457 Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
+                };
+            };
+        };
+    };
     rollback_agent_repo: {
         parameters: {
             query?: never;
@@ -4209,6 +4582,106 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ShiftTranscriptResponse"];
+                };
+            };
+            /** @description RFC 9457 Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
+                };
+            };
+        };
+    };
+    list_operational_signals: {
+        parameters: {
+            query?: {
+                status?: string | null;
+                category?: string | null;
+                severity?: string | null;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperationalSignalListResponse"];
+                };
+            };
+            /** @description RFC 9457 Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
+                };
+            };
+        };
+    };
+    ack_operational_signal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                signal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperationalSignalResponse"];
+                };
+            };
+            /** @description RFC 9457 Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
+                };
+            };
+        };
+    };
+    resolve_operational_signal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                signal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["SignalResolveRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperationalSignalResponse"];
                 };
             };
             /** @description RFC 9457 Validation Error */

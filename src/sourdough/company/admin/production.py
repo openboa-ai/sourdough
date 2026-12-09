@@ -16,6 +16,14 @@ from sourdough.company.governance import (
     OperationalPauseService,
     serialize_approval_record,
 )
+from sourdough.company.intelligence import (
+    CompanyReadinessReport,
+    ReadinessService,
+    ReadinessServiceHooks,
+    SignalService,
+    SignalServiceHooks,
+    serialize_signal_record,
+)
 from sourdough.company.work import PublishCoordinator, WorkBoardService, WorkValidationService
 from sourdough.foundation.config import ConfigManager
 from sourdough.foundation.contracts.admin import (
@@ -24,16 +32,24 @@ from sourdough.foundation.contracts.admin import (
     ApprovalListDto,
     AppViewListDto,
     AppViewRenderDto,
+    AssignReadinessFixDto,
     BoardAckDto,
     BoardDigestDto,
     BoardOverviewDto,
     BriefingListDto,
+    CompanyReadinessDto,
     ConnectorPatchDto,
     InboxActionDto,
     InboxListDto,
     OAuthCallbackDto,
     OAuthStartDto,
+    OperationalSignalDto,
+    OperationalSignalListDto,
     OutboxResolveDto,
+    ReadinessCheckDto,
+    ReadinessCustomSummaryDto,
+    ReadinessLevelSummaryDto,
+    ReadinessPillarDto,
     RepoBranchesDto,
     WorkApprovalDto,
     WorkValidationAssertionDto,
@@ -42,7 +58,14 @@ from sourdough.foundation.contracts.admin import (
 from sourdough.foundation.contracts.events import EventTransport
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore
-from sourdough.foundation.contracts.state_models import ApprovalRequestRecord, ApprovalStatus
+from sourdough.foundation.contracts.state_models import (
+    ApprovalRequestRecord,
+    ApprovalStatus,
+    OperationalSignalRecord,
+    SignalCategory,
+    SignalSeverity,
+    SignalStatus,
+)
 from sourdough.foundation.contracts.types import Clock, IdGenerator
 from sourdough.foundation.errors import PreconditionFailedError, ValidationFailedError
 
@@ -64,6 +87,8 @@ class AdminProductionDeps:
     budget_status_provider: Callable[[], Mapping[str, Any] | None] | None = None
     approvals: ApprovalService | None = None
     validation: WorkValidationService | None = None
+    readiness: ReadinessService | None = None
+    signals: SignalService | None = None
     clock: Clock | None = None
     ids: IdGenerator | None = None
 
@@ -72,12 +97,115 @@ def _approval_to_dto(rec: ApprovalRequestRecord) -> ApprovalItemDto:
     return ApprovalItemDto(**serialize_approval_record(rec))
 
 
+def _signal_to_dto(rec: OperationalSignalRecord) -> OperationalSignalDto:
+    return OperationalSignalDto(**serialize_signal_record(rec))
+
+
+def _readiness_to_dto(report: CompanyReadinessReport) -> CompanyReadinessDto:
+    return CompanyReadinessDto(
+        level=report.level,
+        level_label=report.level_label,
+        overall_score=report.overall_score,
+        live_gate_ready=report.live_gate_ready,
+        evaluated_at_ns=report.evaluated_at_ns,
+        pillars=tuple(
+            ReadinessPillarDto(
+                pillar_id=p.pillar_id,
+                title=p.title,
+                passed=p.passed,
+                failed=p.failed,
+                skipped=p.skipped,
+                score=p.score,
+            )
+            for p in report.pillars
+        ),
+        levels=tuple(
+            ReadinessLevelSummaryDto(
+                level=lv.level,
+                label=lv.label,
+                passed=lv.passed,
+                failed=lv.failed,
+                skipped=lv.skipped,
+                danger_failures=lv.danger_failures,
+                score=lv.score,
+                unlocked=lv.unlocked,
+            )
+            for lv in report.levels
+        ),
+        checks=tuple(
+            ReadinessCheckDto(
+                check_id=c.check_id,
+                pillar_id=c.pillar_id,
+                level=c.level,
+                scope=c.scope,
+                mode=c.mode,
+                status=c.status,
+                severity=c.severity,
+                title=c.title,
+                detail=c.detail,
+                target_path=c.target_path,
+                remediation_prompt=c.remediation_prompt,
+            )
+            for c in report.checks
+        ),
+        custom_criteria=tuple(
+            ReadinessCheckDto(
+                check_id=c.check_id,
+                pillar_id=c.pillar_id,
+                level=c.level,
+                scope=c.scope,
+                mode=c.mode,
+                status=c.status,
+                severity=c.severity,
+                title=c.title,
+                detail=c.detail,
+                target_path=c.target_path,
+                remediation_prompt=c.remediation_prompt,
+            )
+            for c in report.custom_criteria
+        ),
+        custom_summary=ReadinessCustomSummaryDto(
+            total=report.custom_summary.total,
+            passed=report.custom_summary.passed,
+            failed=report.custom_summary.failed,
+            skipped=report.custom_summary.skipped,
+            score=report.custom_summary.score,
+        ),
+        coverage=dict(report.coverage),
+        report_artifact_id=report.report_artifact_id,
+        prior_report_artifact_id=report.prior_report_artifact_id,
+    )
+
+
 class CompanyAdminProductionOps:
     """Implements AdminProductionHandler by composing overview, recovery, approvals & validation."""
 
     def __init__(self, deps: AdminProductionDeps) -> None:
         self._approvals = deps.approvals
         self._validation = deps.validation
+        self._readiness: ReadinessService = deps.readiness or ReadinessService(
+            state=deps.state,
+            config_provider=deps.config_mgr.current_config,
+            repo=deps.repo,
+            hooks=ReadinessServiceHooks(
+                work_board=deps.work_board,
+                audit=deps.audit,
+                active_pauses_fn=lambda: tuple(sorted(deps.pause.list_active().keys())),
+                clock=deps.clock,
+                ids=deps.ids,
+            ),
+        )
+        self._signals: SignalService = deps.signals or SignalService(
+            state=deps.state,
+            hooks=SignalServiceHooks(
+                work_board=deps.work_board,
+                config_provider=deps.config_mgr.current_config,
+                audit=deps.audit,
+                transport=deps.transport,
+                clock=deps.clock,
+                ids=deps.ids,
+            ),
+        )
         self._overview = BoardOverviewReadModel(
             BoardOverviewDeps(
                 state=deps.state,
@@ -284,6 +412,80 @@ class CompanyAdminProductionOps:
                 for r in res.results
             ),
         )
+
+    async def get_readiness(
+        self,
+        *,
+        include_custom: bool = True,
+        persist_report: bool = False,
+        actor_id: str = "board:owner",
+    ) -> CompanyReadinessDto:
+        report = self._readiness.evaluate(
+            include_custom=include_custom,
+            persist_report=persist_report,
+            actor_id=actor_id,
+        )
+        return _readiness_to_dto(report)
+
+    async def assign_readiness_fix(
+        self,
+        *,
+        check_id: str,
+        assignee_id: str | None = None,
+        actor_id: str = "board:owner",
+    ) -> AssignReadinessFixDto:
+        res = await self._readiness.assign_readiness_fix(
+            check_id, actor_id=actor_id, assignee_id=assignee_id
+        )
+        return AssignReadinessFixDto(
+            check_id=str(res["check_id"]),
+            work_id=str(res["work_id"]),
+            title=str(res["title"]),
+            status=str(res["status"]),
+            assignee_id=res.get("assignee_id"),
+            deduplicated=bool(res.get("deduplicated", False)),
+        )
+
+    async def list_signals(
+        self,
+        *,
+        status: str | None = None,
+        category: str | None = None,
+        severity: str | None = None,
+        limit: int = 100,
+    ) -> OperationalSignalListDto:
+        eff_status: SignalStatus | None = None
+        if status:
+            if status not in {"open", "acked", "resolved"}:
+                raise ValidationFailedError(f"Invalid signal status '{status}'.")
+            eff_status = status  # type: ignore[assignment]
+        eff_cat: SignalCategory | None = None
+        if category:
+            if category not in {"alert", "readiness", "budget", "connector", "friction", "delight"}:
+                raise ValidationFailedError(f"Invalid signal category '{category}'.")
+            eff_cat = category  # type: ignore[assignment]
+        eff_sev: SignalSeverity | None = None
+        if severity:
+            if severity not in {"info", "warning", "danger"}:
+                raise ValidationFailedError(f"Invalid signal severity '{severity}'.")
+            eff_sev = severity  # type: ignore[assignment]
+        rows, coverage = self._signals.list_signals(
+            status=eff_status, category=eff_cat, severity=eff_sev, limit=limit
+        )
+        return OperationalSignalListDto(
+            items=tuple(_signal_to_dto(r) for r in rows),
+            coverage=coverage,
+        )
+
+    async def ack_signal(
+        self, signal_id: str, *, actor_id: str = "board:owner"
+    ) -> OperationalSignalDto:
+        return _signal_to_dto(self._signals.ack_signal(signal_id, actor_id=actor_id))
+
+    async def resolve_signal(
+        self, signal_id: str, *, note: str = "", actor_id: str = "board:owner"
+    ) -> OperationalSignalDto:
+        return _signal_to_dto(self._signals.resolve_signal(signal_id, actor_id=actor_id, note=note))
 
 
 __all__ = ["AdminProductionDeps", "CompanyAdminProductionOps"]

@@ -1,4 +1,4 @@
-"""Authoritative 21-table Core Company OS schema (SQLAlchemy 2.0 Core, SQLite STRICT & PG)."""
+"""Authoritative 22-table Core Company OS schema (SQLAlchemy 2.0 Core, SQLite STRICT & PG)."""
 
 from __future__ import annotations
 
@@ -458,7 +458,7 @@ sa.Index("idx_artifacts_work", artifacts_table.c.work_id)
 sa.Index("idx_artifacts_shift", artifacts_table.c.shift_id)
 sa.Index("idx_artifacts_sha256", artifacts_table.c.sha256)
 
-# 10. Dual-Control Approval Requests (1 table -> 21 Core tables total)
+# 10. Dual-Control Approval Requests (1 table)
 approval_requests_table = sa.Table(
     "approval_requests",
     CORE_METADATA,
@@ -501,3 +501,55 @@ sa.Index(
     approval_requests_table.c.status,
 )
 sa.Index("idx_approval_requests_work", approval_requests_table.c.work_id)
+
+# 11. Operational Signals & Qualitative Intelligence (1 table -> 22 Core tables total)
+operational_signals_table = sa.Table(
+    "operational_signals",
+    CORE_METADATA,
+    sa.Column("signal_id", sa.Text, primary_key=True),
+    sa.Column("category", sa.Text, nullable=False),
+    sa.Column("severity", sa.Text, nullable=False),
+    sa.Column("dedupe_key", sa.Text, nullable=False),
+    sa.Column("resource_ref", sa.Text, nullable=False, server_default=""),
+    sa.Column("status", sa.Text, nullable=False, server_default="open"),
+    sa.Column("summary", sa.Text, nullable=False),
+    sa.Column("details_json", sa.Text, nullable=False, server_default="{}"),
+    sa.Column("detected_at_ns", INT64, nullable=False),
+    sa.Column("updated_at_ns", INT64, nullable=False),
+    sa.Column("acked_by", sa.Text, nullable=True),
+    sa.Column("resolved_at_ns", INT64, nullable=True),
+    sa.CheckConstraint(
+        "category IN ('alert', 'readiness', 'budget', 'connector', 'friction', 'delight')",
+        name="ck_operational_signals_category",
+    ),
+    sa.CheckConstraint(
+        "severity IN ('info', 'warning', 'danger')",
+        name="ck_operational_signals_severity",
+    ),
+    sa.CheckConstraint(
+        "status IN ('open', 'acked', 'resolved')",
+        name="ck_operational_signals_status",
+    ),
+    sqlite_strict=True,
+)
+sa.Index(
+    "uq_operational_signals_active_dedupe",
+    operational_signals_table.c.dedupe_key,
+    unique=True,
+    sqlite_where=sa.text("status != 'resolved'"),
+    postgresql_where=sa.text("status != 'resolved'"),
+)
+sa.Index(
+    "idx_operational_signals_status_detected",
+    operational_signals_table.c.status,
+    operational_signals_table.c.detected_at_ns,
+)
+sa.Index(
+    "idx_operational_signals_cat_status",
+    operational_signals_table.c.category,
+    operational_signals_table.c.status,
+)
+sa.Index(
+    "idx_operational_signals_resource",
+    operational_signals_table.c.resource_ref,
+)

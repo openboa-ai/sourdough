@@ -100,6 +100,8 @@ def query_shifts(
     agent_id: str | None = None,
     status: ShiftStatus | None = None,
     work_id: str | None = None,
+    since_ns: int | None = None,
+    until_ns: int | None = None,
     limit: int = 30,
     offset: int = 0,
 ) -> Sequence[ShiftRecord]:
@@ -110,6 +112,10 @@ def query_shifts(
         stmt = stmt.where(shifts_table.c.status == status)
     if work_id is not None:
         stmt = stmt.where(shifts_table.c.work_id == work_id)
+    if since_ns is not None:
+        stmt = stmt.where(shifts_table.c.started_at_ns >= since_ns)
+    if until_ns is not None:
+        stmt = stmt.where(shifts_table.c.started_at_ns <= until_ns)
     if offset > 0:
         stmt = stmt.offset(offset)
     stmt = stmt.limit(max(1, min(limit, 5000)))

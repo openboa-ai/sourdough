@@ -98,6 +98,30 @@ export function DecisionQueue({
                 </Button>
               );
             }
+            if (entry.kind === "approval_request") {
+              const req = entry.approval;
+              const requester = humanActorName(req.requester_id, agents);
+              return (
+                <Button
+                  key={entry.id}
+                  type="button"
+                  emphasis="quiet"
+                  className="sd-inbox-item"
+                  data-selected={selected ? "true" : "false"}
+                  aria-current={selected ? "true" : undefined}
+                  onClick={() => onSelect(entry.id)}
+                >
+                  <div className="sd-inbox-item-top">
+                    <Badge tone="warning" dot={false}>
+                      Approval
+                    </Badge>
+                    <span className="sd-muted-small">{requester}</span>
+                  </div>
+                  <span className="sd-inbox-item-title sd-mono">{req.action}</span>
+                  <span className="sd-inbox-item-sub">{req.resource}</span>
+                </Button>
+              );
+            }
             if (entry.kind === "elicitation") {
               const author = humanActorName(entry.entry.author_id, agents);
               return (

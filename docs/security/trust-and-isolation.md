@@ -17,6 +17,7 @@
 | **Indirect Prompt Injection** | External connector calls, connector **error** envelopes, `connector.view`, `view.render` (`connector_view` blocks), and `artifact.read` reads of connector-origin spills stamp top-level `meta.provenance = {"trust": "untrusted_external", "source": "connector:<name>"}`, backed by the non-refusing `32 KiB` Delivery Budget, hard server IAM walls, `allow_live_connectors=false` default, and Separation of Duties. |
 | **Secret Leakage to Logs, Git, or Audit** | `foundation/scrubbing.py` scrubs all logs, OTLP telemetry, JSONL transcripts, `audit_log` rows, `delivery_spill` blobs before persisting (`0o600`, `O_NOFOLLOW`, owner-isolated, excluded from portable export), and Git `pre-receive` pushes. `config.json` rejects `__SOURDOUGH_REDACTED__` sentinels on write. Pending OAuth 2.1 PKCE flows persist in `0o600` `O_NOFOLLOW` files under `<data_dir>/state/oauth_pkce/` (atomic unlink consume, 600s TTL, excluded from SQLite, `SecretStore`, and portable export in `company/admin/bootstrap.py`). |
 | **Unauthorized Tool & View Discovery** | Resource-, environment-, and ABAC-aware IAM partial evaluation (`ActionCandidate`) filters `/v1/actions`, `sd describe`, `connector.list`, and Layer 1 prompts fail-closed before tool names reach employees. Plane 1 `AppViewRegistry` enforces per-block `connector.view` IAM checks for non-Board actors and restricts `core_metric` blocks to an explicit allowlist. |
+| **Premature Live External Authority** | Registering or promoting any connector to `environment="live"` enforces the Plane 1 Readiness **`L5`** hard gate (`409 precondition_failed` below L5; overridable only by an audited Board request with `override_readiness_gate=true` + `override_reason` logged to `audit_log` and `operational_signals`). |
 
 ---
 
@@ -27,9 +28,3 @@
 - **Scopes:** `company:all`, `agent:<id>`, `connector:<name>`.
 - **Immediate Effect (`0ms`):** Engaging pause via `POST /v1/admin/pause` (`sourdough pause`) synchronously revokes matching in-memory `ShiftToken`s, fails closed (`503 paused`) across `:8000` actions/LLM/Git proxy and `:8080` webhook/stream ingress, halts dispatch, and kills active sandboxes on emergency steer.
 - **Resume:** `DELETE /v1/admin/pause/{scope}` (`sourdough resume`) lifts the scope; recurring timers coalesce missed runs rather than firing a backlog storm.
-
----
-
-## Target Security Hardening (Proposed RFCs)
-
-- Enforcing the `L5` Company Readiness hard gate (with audited Board override) before `environment="live"` connector promotion: **[RFC 04](../engineering/rfcs/04-validation-governance-readiness-and-signals.md)**.

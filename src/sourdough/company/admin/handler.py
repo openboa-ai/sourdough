@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import json
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from sourdough.company.admin.bootstrap import (
@@ -319,7 +319,7 @@ class CompanyAdminHandler:
         req, auto_sync = parse_register_connector_payload(
             payload, supports_pinning=self._deps.connectors.adapter_supports_pinning
         )
-        rec = self._deps.connectors.register_connector(req)
+        rec = self._deps.connectors.register_connector(replace(req, actor_id=actor_id))
         synced: list[str] = []
         if auto_sync:
             specs = await self._deps.connectors.sync_actions(rec.name, actor_id=actor_id)

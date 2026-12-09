@@ -7,6 +7,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from sourdough.company.intelligence.effectiveness import (
+    EffectivenessInput,
+    build_effectiveness_views,
+    load_shelf_life_followups,
+    read_charter_text_safe,
+)
+from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore, UnitOfWork
 from sourdough.foundation.contracts.state_models import (
     AgentRecord,
@@ -43,6 +50,7 @@ class _ScorecardData:
     since_ns: int
     until_ns: int
     coverage: dict[str, Any]
+    followup_hotfix_ns_by_work: Mapping[str, int]
 
 
 def _ratio(num: int | float, den: int | float) -> float | None:
@@ -63,17 +71,34 @@ def _load_window_data(
         if target_agent_id is not None
         else all_agents
     )
-    raw_shifts = list(ro.scheduler.list_shifts(agent_id=target_agent_id, limit=_SHIFTS_QUERY_LIMIT))
+    raw_shifts = list(
+        ro.scheduler.list_shifts(
+            agent_id=target_agent_id,
+            since_ns=since_ns,
+            limit=_SHIFTS_QUERY_LIMIT,
+        )
+    )
     cov.observe_bounded_query("shifts", returned=len(raw_shifts), limit=_SHIFTS_QUERY_LIMIT)
     shifts = [s for s in raw_shifts if since_ns <= s.started_at_ns <= until_ns]
 
-    raw_usage = list(ro.ledger.list_usage(agent_id=target_agent_id, limit=_USAGE_QUERY_LIMIT))
+    raw_usage = list(
+        ro.ledger.list_usage(
+            agent_id=target_agent_id,
+            since_ns=since_ns,
+            limit=_USAGE_QUERY_LIMIT,
+        )
+    )
     cov.observe_bounded_query("usage", returned=len(raw_usage), limit=_USAGE_QUERY_LIMIT)
     usage = [u for u in raw_usage if since_ns <= u.recorded_at_ns <= until_ns]
 
     actor_filter = f"agent:{target_agent_id}" if target_agent_id is not None else None
     raw_audits = list(
-        ro.audit.list_entries(actor_id=actor_filter, outcome="denied", limit=_AUDITS_QUERY_LIMIT)
+        ro.audit.list_entries(
+            actor_id=actor_filter,
+            outcome="denied",
+            since_ns=since_ns,
+            limit=_AUDITS_QUERY_LIMIT,
+        )
     )
     cov.observe_bounded_query("denied_audits", returned=len(raw_audits), limit=_AUDITS_QUERY_LIMIT)
     denied_audits = [a for a in raw_audits if since_ns <= a.occurred_at_ns <= until_ns]
@@ -83,7 +108,16 @@ def _load_window_data(
 
     entries = list(
         ro.collab.list_entries_by_kinds(
-            ("review_feedback", "escalation", "elicitation"), limit=_ENTRIES_QUERY_LIMIT
+            (
+                "review_feedback",
+                "escalation",
+                "elicitation",
+                "outcome",
+                "comment",
+                "verification",
+                "status_update",
+            ),
+            limit=_ENTRIES_QUERY_LIMIT,
         )
     )
     cov.observe_bounded_query("work_entries", returned=len(entries), limit=_ENTRIES_QUERY_LIMIT)
@@ -102,6 +136,7 @@ def _load_window_data(
         for rep in replies:
             if rep.reply_to_entry_id is not None:
                 replies_by_root.setdefault(rep.reply_to_entry_id, []).append(rep)
+    followups = load_shelf_life_followups(ro, works, since_ns=since_ns, until_ns=until_ns, cov=cov)
     return _ScorecardData(
         agents=agents,
         shifts=shifts,
@@ -113,6 +148,7 @@ def _load_window_data(
         since_ns=since_ns,
         until_ns=until_ns,
         coverage=cov.to_dict(),
+        followup_hotfix_ns_by_work=followups,
     )
 
 
@@ -315,8 +351,10 @@ def compute_scorecard(
     agent_id: str | None = None,
     window_days: int = 7,
     clock: Clock | None = None,
+    repo: RepoStore | None = None,
+    default_branch: str = "main",
 ) -> dict[str, Any]:
-    """Compute bounded quantitative scorecard strictly from authoritative Core SQL tables."""
+    """Compute bounded quantitative scorecard + Effectiveness v2 views strictly from SQL tables."""
     days = max(1, min(int(window_days), MAX_SCORECARD_WINDOW_DAYS))
     until_ns = (clock or SystemClock()).now_ns()
     since_ns = max(0, until_ns - days * _DAY_NS)
@@ -327,6 +365,21 @@ def compute_scorecard(
     company_totals = (
         by_agent[0] if (target is not None and by_agent) else _build_metrics_row(data, agent=None)
     )
+    eff_views = build_effectiveness_views(
+        EffectivenessInput(
+            shifts=data.shifts,
+            usage=data.usage,
+            denied_audits=data.denied_audits,
+            works=data.works,
+            entries=data.entries,
+            since_ns=since_ns,
+            until_ns=until_ns,
+            coverage=data.coverage,
+            followup_hotfix_ns_by_work=data.followup_hotfix_ns_by_work,
+            charter_text=read_charter_text_safe(repo, default_branch=default_branch),
+            target_agent_id=target,
+        )
+    )
     return {
         "window_days": days,
         "since_ns": since_ns,
@@ -335,6 +388,7 @@ def compute_scorecard(
         "coverage": data.coverage,
         "company_totals": company_totals,
         "by_agent": by_agent,
+        **eff_views,
     }
 
 

@@ -337,9 +337,10 @@ def _sample_shift_input(
 
 
 def test_alembic_0009_artifacts_upgrade_downgrade(tmp_path: pathlib.Path) -> None:
-    assert len(CORE_METADATA.tables) == 21
+    assert len(CORE_METADATA.tables) == 22
     assert "artifacts" in CORE_METADATA.tables
     assert "approval_requests" in CORE_METADATA.tables
+    assert "operational_signals" in CORE_METADATA.tables
 
     db_path = tmp_path / "mig0009.sqlite"
     alembic_dir = (

@@ -17,7 +17,7 @@ Employee context is split across two physically separated layers so Plane 1 syst
 
 Every employee activation runs as a bounded **Shift** with at most one active shift per employee:
 
-1. **Claim & Fence:** `ShiftDispatcher` atomically claims due `inbox` items for one `session_scope`, inserts a `shifts` row with monotonic `fencing_token++` and an immutable `ExecutionProfile` snapshot, and issues an in-memory 256-bit `ShiftToken`.
+1. **Claim, Fence & Shift-Sticky Routing (`company/dispatch/routing.py`):** `ShiftDispatcher` atomically claims due `inbox` items for one `session_scope`, selects the shift's `ExecutionProfile` once at shift start (never mid-shift inside `llm.py`, preserving prompt KV caches and recording `usage_records.router_reason`), inserts a `shifts` row with monotonic `fencing_token++` and immutable profile snapshot, and issues an in-memory 256-bit `ShiftToken`.
 2. **Context VM Decision & 4-Section Anchored Compression (`company/dispatch/context_vm.py`):** Decides whether to resume a warm sandbox session (`resume -> load -> fresh`) or trigger a clean session rollover (when peak context ratio crosses `session_rollover_ratio`, scope changes, work closes into `done` or `cancelled` with `completed_at_ns > entry.last_reset_at_ns`, or a prior shift tainted the session). Scope state persists atomically in `<data_dir>/state/agents/<agent_id>/scope_state.json` so restarts, cancellations, reopens, and independent assignee/reviewer resets remain durable. Rollover handoffs emit and iteratively merge 4 fixed anchored headings (`### Intent`, `### Artifact & File Trail`, `### Decisions & Constraints`, `### Next Steps`) within a bounded byte budget.
 3. **Wake Context Hydration (`company/dispatch/wake_context.py`):** Builds a bounded (`<= 32 KiB`) self-contained `shift_prompt.md` with charter excerpt, claimed events, active work/review context, explicit `(+N omitted)` counts via `BoundedList`, optional 4-section handoff summary, untrusted-data framing for external payloads, and tail-appended `deferred_context_md`.
 4. **Provision, Sync & Orphan Reconciliation:** Acquires a warm or fresh Plane 2 sandbox via `SandboxRuntime` stamped with `sourdough.instance_id`, `sourdough.run_token`, and `sourdough.agent_id`, injects strictly non-secret `SOURDOUGH_PROXY_URL` (`:8000`) + `SOURDOUGH_SHIFT_TOKEN`, syncs `/repo` via `/v1/git/repo.git`, and runs the ACP adapter. On Control Plane startup, `CompanyDispatcher.startup_reconcile()` invokes `sandbox.reconcile_orphans(instance_id, active_run_token)` to clean stale containers matching the same `instance_id` with a prior `run_token` without touching sibling instances or active shifts.
@@ -35,9 +35,3 @@ Every employee activation runs as a bounded **Shift** with at most one active sh
 - Employees maintain curated procedural memory in `/repo/agents/<id>/MEMORY.md` and detailed episodic logs in `/repo/agents/<id>/memory/`.
 - Scheduled `memory.consolidation_due` shifts execute on the employee's own immutable `(adapter, provider)` strictly when new activity exists (`$0` skip when idle).
 - **Guardrails:** `pre-receive` and consolidation gates enforce a `200 lines / 16 KiB` cap on `MEMORY.md`, run `foundation/scrubbing.py` (Redaction Gate), and divert any edit deleting `> 50%` of `MEMORY.md` into a `consolidation-review/<id>/<shift>` branch for review instead of pushing directly to `main`.
-
----
-
-## Target Evolution (Proposed RFCs)
-
-- Shift-Sticky Cache-Aware Model Routing (`dispatcher.py`, never mid-shift in `llm.py`): **[RFC 04](../engineering/rfcs/04-validation-governance-readiness-and-signals.md)**.

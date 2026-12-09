@@ -153,6 +153,8 @@ class RegisterConnectorRequest(BaseModel):
     webhook_secret_ref: StrictStr | None = None
     preset_id: StrictStr | None = None
     auto_sync: StrictBool | None = None
+    override_readiness_gate: StrictBool = False
+    override_reason: StrictStr | None = None
 
 
 class ConnectorRegistrationResponse(BaseModel):
@@ -181,6 +183,8 @@ class ConnectorPatchRequest(BaseModel):
     secret_ref: StrictStr | None = None
     webhook_secret_ref: StrictStr | None = None
     preset_id: StrictStr | None = None
+    override_readiness_gate: StrictBool = False
+    override_reason: StrictStr | None = None
 
 
 class ConnectorPatchResponse(BaseModel):

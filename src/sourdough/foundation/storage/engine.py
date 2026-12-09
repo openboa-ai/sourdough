@@ -23,6 +23,7 @@ from sourdough.foundation.storage.stores_org import (
     SqlPolicyStore,
 )
 from sourdough.foundation.storage.stores_scheduler import SqlSchedulerStore
+from sourdough.foundation.storage.stores_signals import SqlSignalStore
 from sourdough.foundation.storage.writer_lease import WriterLease
 
 
@@ -60,6 +61,7 @@ class SqlUnitOfWork:
         self.board: SqlBoardStateStore
         self.artifacts: SqlArtifactStore
         self.approvals: SqlApprovalStore
+        self.signals: SqlSignalStore
 
     def __enter__(self) -> SqlUnitOfWork:
         conn = self._engine.connect()
@@ -88,6 +90,7 @@ class SqlUnitOfWork:
         self.board = SqlBoardStateStore(conn)
         self.artifacts = SqlArtifactStore(conn)
         self.approvals = SqlApprovalStore(conn)
+        self.signals = SqlSignalStore(conn)
         return self
 
     def commit(self) -> None:

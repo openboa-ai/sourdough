@@ -355,7 +355,7 @@ def query_entries_by_kinds(
         stmt = stmt.where(work_entries_table.c.created_at_ns > since_ns)
     if after_entry_id is not None:
         stmt = stmt.where(work_entries_table.c.entry_id > after_entry_id)
-    stmt = stmt.limit(max(1, min(limit, 1000)))
+    stmt = stmt.limit(max(1, min(limit, MAX_STORAGE_ROWS)))
     return [row_to_work_entry(r) for r in conn.execute(stmt).mappings()]
 
 

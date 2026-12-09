@@ -106,6 +106,40 @@ export type PermissionPresetSpec = Schemas["PermissionPresetSpecResponse"];
 export type ConnectorCatalogEntry = Schemas["ConnectorCatalogEntryResponse"];
 export type AppViewSummary = Schemas["AppViewSummaryResponse"];
 export type AppViewListResponse = Schemas["AppViewListResponse"];
+export type ReadinessCheckDto = Schemas["ReadinessCheckResponse"];
+export type ReadinessPillarDto = Schemas["ReadinessPillarResponse"];
+export type ReadinessLevelSummaryDto = Schemas["ReadinessLevelSummaryResponse"];
+export type ReadinessCustomSummaryDto = Schemas["ReadinessCustomSummaryResponse"];
+export type CompanyReadinessReportDto = Schemas["CompanyReadinessResponse"];
+export type AssignReadinessFixResponseDto = Schemas["AssignReadinessFixResponse"];
+export type OperationalSignalItem = Schemas["OperationalSignalResponse"];
+export type OperationalSignalListResponse = Schemas["OperationalSignalListResponse"];
+export type ApprovalItem = Schemas["ApprovalItemResponse"];
+export type ApprovalListResponse = Schemas["ApprovalListResponse"];
+export type ApprovalDecideResponse = Schemas["ApprovalDecideResponse"];
+
+export type RegisterConnectorPayload = Omit<
+  Schemas["RegisterConnectorRequest"],
+  | "environment"
+  | "auth_kind"
+  | "inbound_mode"
+  | "override_readiness_gate"
+  | "override_reason"
+> & {
+  environment?: Schemas["RegisterConnectorRequest"]["environment"];
+  auth_kind?: Schemas["RegisterConnectorRequest"]["auth_kind"];
+  inbound_mode?: Schemas["RegisterConnectorRequest"]["inbound_mode"];
+  override_readiness_gate?: boolean;
+  override_reason?: string | null;
+};
+
+export type ConnectorPatchPayload = Omit<
+  Schemas["ConnectorPatchRequest"],
+  "override_readiness_gate" | "override_reason"
+> & {
+  override_readiness_gate?: boolean;
+  override_reason?: string | null;
+};
 
 export type ShiftItem = SchemaOmit<Schemas["ShiftItemResponse"], "no_op" | "session_scope"> & {
   no_op?: boolean;
@@ -233,6 +267,84 @@ export interface ScorecardMetricsRow {
   elicitation_turnaround_s: number | null;
 }
 
+export interface ScorecardCoverage {
+  status: "complete" | "partial" | "unknown";
+  reasons?: string[];
+  omitted_counts?: Record<string, number>;
+}
+
+export interface ScorecardThroughput {
+  cycle_time_p50_s: number | null;
+  cycle_time_p90_s: number | null;
+  autonomy_ratio: number | null;
+  board_elicitations: number;
+  verified_outcomes: number;
+  cost_per_verified_outcome_minor: number | null;
+  deliverable_shelf_life_days: number | null;
+}
+
+export interface ScorecardIntentBucket {
+  count: number;
+  share: number;
+  tokens: number;
+  api_cost_minor: number;
+}
+
+export interface ScorecardStrategicOutput {
+  by_intent: Record<string, ScorecardIntentBucket>;
+  noise_ratio: number;
+  charter_alignment_note: string;
+}
+
+export interface ScorecardInitiativeAttribution {
+  work_id: string;
+  title: string;
+  unique_shift_count: number;
+  tokens_total: number;
+  api_cost_minor: number;
+  outcome_status: string;
+  children_done: number;
+  children_total: number;
+}
+
+export interface ScorecardDailySpend {
+  day: string;
+  api_cost_minor: number;
+  tokens_total: number;
+}
+
+export interface ScorecardOutcomeAttributionBucket {
+  work_count: number;
+  unique_shift_count: number;
+  tokens_total: number;
+  api_cost_minor: number;
+}
+
+export interface ScorecardAttribution {
+  daily_cash_spend_minor: number;
+  daily_spend_by_day: ScorecardDailySpend[];
+  initiatives: ScorecardInitiativeAttribution[];
+  outcome_attribution: Record<string, ScorecardOutcomeAttributionBucket>;
+  coverage?: ScorecardCoverage;
+}
+
+export interface ScorecardRouterReasonRow {
+  records: number;
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  api_cost_minor: number;
+  cache_hit_ratio: number | null;
+}
+
+export interface ScorecardRouterAndCache {
+  cache_hit_ratio: number | null;
+  total_cached_tokens: number;
+  total_input_tokens: number;
+  by_router_reason: Record<string, ScorecardRouterReasonRow>;
+}
+
 export interface CompanyScorecardResponse {
   window_days: number;
   since_ns: number;
@@ -240,6 +352,11 @@ export interface CompanyScorecardResponse {
   scope: string;
   company_totals: ScorecardMetricsRow;
   by_agent: ScorecardMetricsRow[];
+  coverage?: ScorecardCoverage;
+  throughput?: ScorecardThroughput;
+  strategic_output?: ScorecardStrategicOutput;
+  attribution?: ScorecardAttribution;
+  router_and_cache?: ScorecardRouterAndCache;
 }
 
 interface AgentAvatarSpec {
