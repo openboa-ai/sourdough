@@ -1,4 +1,3 @@
-import { useState, type FormEvent } from "react";
 import {
   Button,
   IconButton,
@@ -9,6 +8,7 @@ import {
   TextField,
 } from "@openboa/yogurt";
 import { AgentAvatar } from "@openboa/yogurt/agent-kit";
+import { type FormEvent, useState } from "react";
 import { useCompany } from "../state/companyStore";
 import { encodeUtf8Base64, isDesktopWebView } from "../state/format";
 
@@ -16,13 +16,55 @@ const FOUNDING_TEAM_SPEC = {
   schema_version: 1,
   description: "Day-0 Founding Pair (Executive + Finance Separation of Duties).",
   ledger_accounts: [
-    { code: "asset:cash:operating", name: "Operating Cash", account_type: "asset", currency: "USD", minor_exponent: 6 },
-    { code: "liability:accounts_payable", name: "Accounts Payable", account_type: "liability", currency: "USD", minor_exponent: 6 },
-    { code: "equity:capital", name: "Paid-in Capital", account_type: "equity", currency: "USD", minor_exponent: 6 },
-    { code: "revenue:operations", name: "Operating Revenue", account_type: "revenue", currency: "USD", minor_exponent: 6 },
-    { code: "expense:ai:api_usage", name: "AI API Usage Expense", account_type: "expense", currency: "USD", minor_exponent: 6 },
-    { code: "expense:ai:subscription", name: "AI Subscription Expense", account_type: "expense", currency: "USD", minor_exponent: 6 },
-    { code: "expense:external:fees", name: "External Service Fees", account_type: "expense", currency: "USD", minor_exponent: 6 },
+    {
+      code: "asset:cash:operating",
+      name: "Operating Cash",
+      account_type: "asset",
+      currency: "USD",
+      minor_exponent: 6,
+    },
+    {
+      code: "liability:accounts_payable",
+      name: "Accounts Payable",
+      account_type: "liability",
+      currency: "USD",
+      minor_exponent: 6,
+    },
+    {
+      code: "equity:capital",
+      name: "Paid-in Capital",
+      account_type: "equity",
+      currency: "USD",
+      minor_exponent: 6,
+    },
+    {
+      code: "revenue:operations",
+      name: "Operating Revenue",
+      account_type: "revenue",
+      currency: "USD",
+      minor_exponent: 6,
+    },
+    {
+      code: "expense:ai:api_usage",
+      name: "AI API Usage Expense",
+      account_type: "expense",
+      currency: "USD",
+      minor_exponent: 6,
+    },
+    {
+      code: "expense:ai:subscription",
+      name: "AI Subscription Expense",
+      account_type: "expense",
+      currency: "USD",
+      minor_exponent: 6,
+    },
+    {
+      code: "expense:external:fees",
+      name: "External Service Fees",
+      account_type: "expense",
+      currency: "USD",
+      minor_exponent: 6,
+    },
   ],
   policies: [
     {
@@ -71,7 +113,8 @@ const FOUNDING_TEAM_SPEC = {
     },
     {
       name: "founding-finance-boundary",
-      description: "Finance/Accounting SoD ceiling (zero agent/policy mutations, zero mutating external ops, ADR-21).",
+      description:
+        "Finance/Accounting SoD ceiling (zero agent/policy mutations, zero mutating external ops, ADR-21).",
       statements: [
         { effect: "allow", action_pattern: "ledger.*" },
         { effect: "allow", action_pattern: "usage.report" },
@@ -89,7 +132,8 @@ const FOUNDING_TEAM_SPEC = {
     },
     {
       name: "specialist-contributor-policy",
-      description: "Reusable least-privilege default grant for specialist individual contributors (zero hiring/policy/ledger mutations, ADR-40).",
+      description:
+        "Reusable least-privilege default grant for specialist individual contributors (zero hiring/policy/ledger mutations, ADR-40).",
       statements: [
         { effect: "allow", action_pattern: "work.*" },
         { effect: "allow", action_pattern: "artifact.read" },
@@ -104,7 +148,8 @@ const FOUNDING_TEAM_SPEC = {
     },
     {
       name: "specialist-contributor-boundary",
-      description: "Reusable authority ceiling for specialist contributors permitting Board-granted connector actions (REQ-CONN-05).",
+      description:
+        "Reusable authority ceiling for specialist contributors permitting Board-granted connector actions (REQ-CONN-05).",
       statements: [
         { effect: "allow", action_pattern: "work.*" },
         { effect: "allow", action_pattern: "artifact.read" },
@@ -119,7 +164,8 @@ const FOUNDING_TEAM_SPEC = {
     },
     {
       name: "independent-reviewer-policy",
-      description: "Reusable least-privilege default grant for independent reviewers and QA auditors (read telemetry + atomic publish review, ADR-40).",
+      description:
+        "Reusable least-privilege default grant for independent reviewers and QA auditors (read telemetry + atomic publish review, ADR-40).",
       statements: [
         { effect: "allow", action_pattern: "work.*" },
         { effect: "allow", action_pattern: "artifact.read" },
@@ -137,7 +183,8 @@ const FOUNDING_TEAM_SPEC = {
     },
     {
       name: "independent-reviewer-boundary",
-      description: "Reusable authority ceiling for independent reviewers permitting Board-granted connector inspection (REQ-CONN-05).",
+      description:
+        "Reusable authority ceiling for independent reviewers permitting Board-granted connector inspection (REQ-CONN-05).",
       statements: [
         { effect: "allow", action_pattern: "work.*" },
         { effect: "allow", action_pattern: "artifact.read" },
@@ -164,7 +211,11 @@ const FOUNDING_TEAM_SPEC = {
       grant_policies: ["founding-ceo-policy"],
       boundary_policies: ["founding-ceo-boundary"],
       subscriptions: [
-        { label: "sync-conflicts", topic_pattern: "agent.sync_conflict", resource_filter: "agent:ceo" },
+        {
+          label: "sync-conflicts",
+          topic_pattern: "agent.sync_conflict",
+          resource_filter: "agent:ceo",
+        },
         { label: "outbox-unknown", topic_pattern: "connector.*.outcome_unknown" },
         { label: "consolidation-flags", topic_pattern: "agent.consolidation_flagged" },
         { label: "health-alerts", topic_pattern: "company.health_alert" },

@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Badge, Button, EmptyResult, Notice, Progress, Status } from "@openboa/yogurt";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useState } from "react";
 import { AdminApiError } from "../../api/client";
 import type {
   CompanyReadinessReportDto,
@@ -66,9 +66,7 @@ export function isValidLiveReadiness(value: unknown): value is CompanyReadinessR
   );
 }
 
-function checkStatusTone(
-  check: ReadinessCheckDto,
-): "success" | "warning" | "danger" | "neutral" {
+function checkStatusTone(check: ReadinessCheckDto): "success" | "warning" | "danger" | "neutral" {
   if (check.status === "passed") return "success";
   if (check.status === "skipped") return "neutral";
   return check.severity === "danger" ? "danger" : "warning";
@@ -185,7 +183,9 @@ export function CompanyReadinessView() {
               level: lvl,
               label: FALLBACK_LEVEL_LABELS[lvl],
               scorePct: 0,
-              unlocked: LEVEL_SEQUENCE.indexOf(lvl) <= LEVEL_SEQUENCE.indexOf(liveReport.level as ReadinessLevel),
+              unlocked:
+                LEVEL_SEQUENCE.indexOf(lvl) <=
+                LEVEL_SEQUENCE.indexOf(liveReport.level as ReadinessLevel),
               passed: 0,
               failed: 0,
               dangerFailures: 0,
@@ -395,9 +395,7 @@ export function CompanyReadinessView() {
                 <span className="sd-muted-small sd-tabular">
                   {pillar.passed} passed · {pillar.failed} failed · {pillar.skipped} skipped
                 </span>
-                {pillar.description && (
-                  <span className="sd-muted-small">{pillar.description}</span>
-                )}
+                {pillar.description && <span className="sd-muted-small">{pillar.description}</span>}
               </div>
             ))}
           </div>
@@ -431,9 +429,7 @@ export function CompanyReadinessView() {
                         <Status
                           tone={check.severity}
                           label={
-                            check.level
-                              ? `${check.level} · ${check.pillarName}`
-                              : check.pillarName
+                            check.level ? `${check.level} · ${check.pillarName}` : check.pillarName
                           }
                         />
                         <span className="sd-label">{check.title}</span>
@@ -441,7 +437,7 @@ export function CompanyReadinessView() {
                       <span className="sd-muted-small">{check.detail}</span>
                     </div>
                     <div className="sd-section-actions">
-                      {check.targetPath && check.targetPath.endsWith("/") && (
+                      {check.targetPath?.endsWith("/") && (
                         <Button
                           type="button"
                           size="compact"
@@ -525,7 +521,7 @@ export function CompanyReadinessView() {
                       <span className="sd-muted-small">{criterion.detail}</span>
                     </div>
                     <div className="sd-section-actions">
-                      {criterion.target_path && criterion.target_path.endsWith("/") && (
+                      {criterion.target_path?.endsWith("/") && (
                         <Button
                           type="button"
                           size="compact"

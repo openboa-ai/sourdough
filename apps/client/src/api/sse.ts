@@ -37,8 +37,7 @@ export function parseSseFrame(rawFrame: string): SsePulseEvent | null {
     return {
       event_id: id || String(parsed.event_id ?? ""),
       event_type: eventType,
-      occurred_at_ns:
-        typeof parsed.occurred_at_ns === "number" ? parsed.occurred_at_ns : undefined,
+      occurred_at_ns: typeof parsed.occurred_at_ns === "number" ? parsed.occurred_at_ns : undefined,
       actor_id: typeof parsed.actor_id === "string" ? parsed.actor_id : undefined,
       resource_ref: typeof parsed.resource_ref === "string" ? parsed.resource_ref : undefined,
       source: typeof parsed.source === "string" ? parsed.source : undefined,

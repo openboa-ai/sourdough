@@ -1,5 +1,5 @@
-import { useState, type FormEvent } from "react";
 import { Badge, Button, IconButton, Notice, ProjectMark, TextField } from "@openboa/yogurt";
+import { type FormEvent, useState } from "react";
 import { validateControlPlaneUrl } from "../api/connection";
 import { useCompany } from "../state/companyStore";
 import { isDesktopWebView } from "../state/format";
@@ -47,7 +47,11 @@ export function ConnectionScreen() {
           <div className="sd-attention-top">
             <span className="sd-label">Attach to Control Plane</span>
             <Badge tone={validation.ok ? "neutral" : "warning"} dot={false}>
-              {validation.ok ? (validation.isLoopback ? "Local loopback" : "Remote HTTPS") : "Check URL"}
+              {validation.ok
+                ? validation.isLoopback
+                  ? "Local loopback"
+                  : "Remote HTTPS"
+                : "Check URL"}
             </Badge>
           </div>
           <p className="sd-muted-small" style={{ margin: 0 }}>

@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
 import { Button, EmptyResult, Select, Status, TextField } from "@openboa/yogurt";
+import { useMemo, useState } from "react";
 import type { AgentItem, ShiftItem, TimerItem, WorkItem } from "../../api/types";
 import { useCompany } from "../../state/companyStore";
 import {
@@ -102,7 +102,13 @@ export function WorkRoutinesView({
       {adding && (
         <div
           className="sd-settings-section"
-          style={{ padding: 14, display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}
+          style={{
+            padding: 14,
+            display: "flex",
+            gap: 10,
+            flexWrap: "wrap",
+            alignItems: "flex-end",
+          }}
         >
           <Select
             label="Owner"
@@ -155,7 +161,9 @@ export function WorkRoutinesView({
                 <th scope="col">Cadence</th>
                 <th scope="col">Next Wake</th>
                 <th scope="col">Status</th>
-                <th scope="col" data-align="right">Action</th>
+                <th scope="col" data-align="right">
+                  Action
+                </th>
               </tr>
             </thead>
             <tbody>

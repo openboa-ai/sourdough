@@ -1,12 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from "react";
 import { Badge, Button, Card, EmptyResult, Inline, Notice, Stack, Text } from "@openboa/yogurt";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
-  AppViewRenderResponse,
   AppViewRenderedBlock,
+  AppViewRenderResponse,
   ConnectorViewResponse,
 } from "../api/types";
-import { WidgetGridRenderer, type WidgetGridItem } from "./WidgetGridRenderer";
 import { useCompany } from "../state/companyStore";
+import { type WidgetGridItem, WidgetGridRenderer } from "./WidgetGridRenderer";
 
 const MIN_REFRESH_SECONDS = 5;
 const MAX_REFRESH_SECONDS = 3600;
@@ -37,8 +37,7 @@ export function CompanyWidgetView({
   embedded?: boolean;
 }) {
   const { client, data, openRepoFile } = useCompany();
-  const widget =
-    data.repoWidgets.find((w) => w.path === widgetPath || w.id === widgetPath) ?? null;
+  const widget = data.repoWidgets.find((w) => w.path === widgetPath || w.id === widgetPath) ?? null;
   const [rendered, setRendered] = useState<AppViewRenderResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [renderError, setRenderError] = useState<string | null>(null);
@@ -176,18 +175,10 @@ export function CompanyWidgetView({
         </Stack>
 
         <Inline gap={8}>
-          <Button
-            size="compact"
-            emphasis="quiet"
-            onClick={() => openRepoFile(widget.path)}
-          >
+          <Button size="compact" emphasis="quiet" onClick={() => openRepoFile(widget.path)}>
             View source
           </Button>
-          <Button
-            size="compact"
-            emphasis="soft"
-            onClick={() => void fetchRendered(true)}
-          >
+          <Button size="compact" emphasis="soft" onClick={() => void fetchRendered(true)}>
             Refresh all
           </Button>
         </Inline>

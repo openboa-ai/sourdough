@@ -1,4 +1,3 @@
-import { useEffect, useMemo, useState } from "react";
 import {
   Badge,
   Button,
@@ -12,6 +11,7 @@ import {
   Textarea,
 } from "@openboa/yogurt";
 import { DiffViewer, MarkdownView, parseUnifiedDiff } from "@openboa/yogurt/agent-kit";
+import { useEffect, useMemo, useState } from "react";
 import { AdminApiError } from "../../api/client";
 import type { WorkItem } from "../../api/types";
 import { approveWorkProposal, useCompany } from "../../state/companyStore";
@@ -270,7 +270,15 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
 
       <section className="sd-diff-stage" aria-label="Proposal diff review">
         <div style={{ display: "flex", flexDirection: "column", gap: 10, paddingBottom: 16 }}>
-          <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 16, flexWrap: "wrap" }}>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "flex-start",
+              justifyContent: "space-between",
+              gap: 16,
+              flexWrap: "wrap",
+            }}
+          >
             <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0, flex: 1 }}>
               <div className="sd-section-actions">
                 <Status tone="warning">Board approval review</Status>
@@ -398,7 +406,8 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
         {dependents.length > 0 && (
           <div className="sd-card-block" style={{ padding: "12px 16px" }}>
             <span className="sd-section-title">
-              Downstream impact ({dependents.length} dependent item{dependents.length === 1 ? "" : "s"})
+              Downstream impact ({dependents.length} dependent item
+              {dependents.length === 1 ? "" : "s"})
             </span>
             <div className="sd-file-chip-row">
               {dependents.map((d) => (
@@ -491,7 +500,9 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
 
         {item && !loading && (
           <div className="sd-armed-rail" role="region" aria-label="Review decision bar">
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+            <div
+              style={{ display: "inline-flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}
+            >
               <span className="sd-coord-cap">VERIFICATION BENCH</span>
               <span className="sd-mono sd-muted-small">
                 {parsedFiles.length > 0

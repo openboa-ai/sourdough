@@ -38,10 +38,7 @@ export function EmployeeAuthorityTab({
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             {agentBindings.map((b) => (
-              <div
-                key={b.binding_id}
-                style={{ display: "flex", flexDirection: "column", gap: 4 }}
-              >
+              <div key={b.binding_id} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                 <div className="sd-attention-top">
                   <span className="sd-label">{b.policy_name || b.policy_id}</span>
                   <span className="sd-muted-small">

@@ -38,7 +38,7 @@ from sourdough.runtime.proxy.admin_schemas_intelligence import (
     OperationalSignalResponse,
     SignalResolveRequest,
 )
-from sourdough.runtime.proxy.admin_schemas_ops import (
+from sourdough.runtime.proxy.admin_schemas_operations import (
     BriefingListResponse,
     InboxActionResponse,
     InboxListResponse,

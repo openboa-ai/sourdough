@@ -119,9 +119,7 @@ describe("REQ-SYS-17 server-pinned employee identity (name, role, avatar)", () =
         ],
       },
     ];
-    expect(
-      countBoardDecisions({ workItems, agents, outbox: [], repoBranches: [] }),
-    ).toBe(2);
+    expect(countBoardDecisions({ workItems, agents, outbox: [], repoBranches: [] })).toBe(2);
     expect(formatDeliverableChip("branch:work/ceo/brief")).toBe("work/ceo/brief");
     expect(
       formatDeliverableChip("path:company/reports/2026-q1-revenue-reconciliation.md").length,

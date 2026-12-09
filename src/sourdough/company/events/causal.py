@@ -56,7 +56,7 @@ def extract_batch_causal_context(
             or is_exogenous_actor(actor)
         )
         depth = 0 if is_exogenous else env.loop_depth
-        max_depth = max(max_depth, max(0, depth))
+        max_depth = max(max_depth, 0, depth)
         if not corr_id and env.correlation_id and env.correlation_id.strip():
             corr_id = env.correlation_id.strip()
     if not corr_id:

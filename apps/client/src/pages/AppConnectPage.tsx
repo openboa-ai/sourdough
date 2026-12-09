@@ -1,4 +1,3 @@
-import { useEffect, useState, type FormEvent } from "react";
 import {
   Badge,
   Button,
@@ -12,6 +11,7 @@ import {
   TextField,
   TokenInput,
 } from "@openboa/yogurt";
+import { type FormEvent, useEffect, useState } from "react";
 import { openExternalUrl } from "../api/desktopBridge";
 import type { ConnectorPresetManifest, LedgerAuthority } from "../api/types";
 import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
@@ -75,8 +75,7 @@ export function AppConnectPage() {
     }
   }, [adapterType, data.catalog]);
 
-  const selectedPreset =
-    data.catalogPresets.find((p) => p.preset_id === selectedPresetId) ?? null;
+  const selectedPreset = data.catalogPresets.find((p) => p.preset_id === selectedPresetId) ?? null;
   const selectedAdapter =
     data.catalog.find((c) => c.adapter_type === adapterType) ?? data.catalog[0] ?? null;
   const offline = !connected || !client;
@@ -91,9 +90,7 @@ export function AppConnectPage() {
     setInboundMode(preset.default_inbound_mode);
     setConfigValues({ ...(preset.default_config ?? {}) });
     const cp = preset.default_call_policy ?? {};
-    setAllowedHosts(
-      Array.isArray(cp.allowed_hosts) ? cp.allowed_hosts.map((h) => String(h)) : [],
-    );
+    setAllowedHosts(Array.isArray(cp.allowed_hosts) ? cp.allowed_hosts.map((h) => String(h)) : []);
     setAllowHttp(cp.allow_http === true);
     setAllowPrivateIps(cp.allow_private_ips === true);
     setActionPolicies(
@@ -173,9 +170,7 @@ export function AppConnectPage() {
         adapter_type: selectedAdapter.adapter_type,
         preset_id: selectedPresetId ?? undefined,
         ledger_authority: ledgerAuthority,
-        target_binding: accountLabel.trim()
-          ? { account_label: accountLabel.trim() }
-          : undefined,
+        target_binding: accountLabel.trim() ? { account_label: accountLabel.trim() } : undefined,
         auth_kind: authKind,
         secret_ref: resolvedSecretRef || undefined,
         inbound_mode: inboundMode,
@@ -187,7 +182,8 @@ export function AppConnectPage() {
       });
 
       if (authKind === "oauth2") {
-        const origin = isDesktopWebView() && baseUrl ? baseUrl.replace(/\/+$/, "") : window.location.origin;
+        const origin =
+          isDesktopWebView() && baseUrl ? baseUrl.replace(/\/+$/, "") : window.location.origin;
         const redirectUri = `${origin}/oauth/callback`;
         const started = await client.startConnectorOauth(targetName, redirectUri);
         await openExternalUrl(started.authorize_url);
@@ -444,8 +440,8 @@ export function AppConnectPage() {
               id="app-conn-secret"
               label="Secret key name"
               placeholder={
-                selectedPreset?.auth_fields.find((f) => f.target === "secret_ref")
-                  ?.suggested_key || "e.g. github_pat or service_api_token"
+                selectedPreset?.auth_fields.find((f) => f.target === "secret_ref")?.suggested_key ||
+                "e.g. github_pat or service_api_token"
               }
               value={secretRef}
               onChange={(e) => setSecretRef(e.target.value)}

@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
 import { SegmentedControl } from "@openboa/yogurt";
+import { useMemo, useState } from "react";
 import { useCompany } from "../../state/companyStore";
 import {
   findOperatingCashAccount,
@@ -35,7 +35,7 @@ export function FinanceWorkspace() {
   const activeCurrency =
     currencies.length > 1 && selectedCurrency !== "ALL"
       ? selectedCurrency
-      : currencies[0] ?? "USD";
+      : (currencies[0] ?? "USD");
 
   const operatingCash = useMemo(() => {
     const cashAcct = findOperatingCashAccount(data.accounts, activeCurrency);
@@ -77,8 +77,8 @@ export function FinanceWorkspace() {
     data.usageSummary?.total_cached_tokens ??
     data.usageRecords.reduce((acc, r) => acc + (r.cached_tokens ?? 0), 0);
   const cacheHitPct = Math.round(
-    (data.usageSummary?.cache_hit_ratio ??
-      (totalInput > 0 ? totalCachedTokens / totalInput : 0)) * 100,
+    (data.usageSummary?.cache_hit_ratio ?? (totalInput > 0 ? totalCachedTokens / totalInput : 0)) *
+      100,
   );
   const maxPeakContext =
     data.usageSummary?.max_peak_context_tokens ??
@@ -202,9 +202,10 @@ export function FinanceWorkspace() {
             }));
           })();
 
-    const configuredProfiles = (data.configSnapshot?.config?.execution_profiles ?? null) as
-      | Record<string, { provider?: string; model?: string; billing_mode?: string }>
-      | null;
+    const configuredProfiles = (data.configSnapshot?.config?.execution_profiles ?? null) as Record<
+      string,
+      { provider?: string; model?: string; billing_mode?: string }
+    > | null;
     return baseRows
       .map((row) => {
         const agent = data.agents.find((a) => a.agent_id === row.agentId) ?? null;

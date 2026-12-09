@@ -99,7 +99,7 @@ def _parse_anchored_sections(prior_md: str) -> dict[str, list[str]]:
         if line in sections:
             current = line
             continue
-        if line.startswith("## ") or line.startswith("### "):
+        if line.startswith(("## ", "### ")):
             current = None
             continue
         if current is not None and line.startswith("- "):
@@ -263,7 +263,7 @@ def _write_scope_state_file(path: pathlib.Path, scopes: dict[str, dict[str, Any]
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
+        tmp_path.replace(path)
     except Exception:
         if fd_owned:
             os.close(fd)

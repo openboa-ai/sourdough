@@ -1,5 +1,5 @@
-import { useState } from "react";
 import { Badge, Button, CodeBlock, Notice } from "@openboa/yogurt";
+import { useState } from "react";
 import { useCompany } from "../../state/companyStore";
 
 export function SystemBackupTab() {
@@ -53,12 +53,7 @@ export function SystemBackupTab() {
           </div>
           <div className="sd-section-actions">
             {exportPreview && (
-              <Button
-                type="button"
-                emphasis="quiet"
-                size="compact"
-                onClick={handleDownloadExport}
-              >
+              <Button type="button" emphasis="quiet" size="compact" onClick={handleDownloadExport}>
                 Download .json
               </Button>
             )}
@@ -96,8 +91,8 @@ export function SystemBackupTab() {
               </Badge>
             </div>
             <p className="sd-muted-small" style={{ marginTop: 4 }}>
-              Full disaster-recovery snapshots include authoritative SQLite ledger/audit state,
-              the bare Git repository, and encrypted SecretStore files on the Control Plane host.
+              Full disaster-recovery snapshots include authoritative SQLite ledger/audit state, the
+              bare Git repository, and encrypted SecretStore files on the Control Plane host.
             </p>
           </div>
         </div>

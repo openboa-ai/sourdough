@@ -321,7 +321,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if ns.markdown_summary:
         md_path = pathlib.Path(ns.markdown_summary)
         md_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(md_path, "a", encoding="utf-8") as handle:
+        with md_path.open("a", encoding="utf-8") as handle:
             handle.write(render_markdown_summary(report))
 
     passed_count = sum(

@@ -248,7 +248,7 @@ def _compute_work_and_review_metrics(
     first_pass = sum(1 for w in authored if fb_by_work.get(w.work_id, 0) == 0)
     total_rounds = sum(fb_by_work.get(w.work_id, 0) for w in authored)
     escalated = sum(1 for w in authored if w.work_id in esc_works)
-    verdicts = {k: 0 for k in _OUTCOME_KEYS}
+    verdicts = dict.fromkeys(_OUTCOME_KEYS, 0)
     for w in authored:
         key = w.outcome_status if w.outcome_status in verdicts else "none"
         verdicts[key] += 1

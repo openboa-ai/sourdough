@@ -106,7 +106,12 @@ function actionAppliesToConnector(
   connectorName: string,
   candidateActions: readonly string[],
 ): boolean {
-  if (pattern === "*" || pattern === ">" || pattern === "connector.*" || pattern === "connector.>") {
+  if (
+    pattern === "*" ||
+    pattern === ">" ||
+    pattern === "connector.*" ||
+    pattern === "connector.>"
+  ) {
     return true;
   }
   if (pattern === `connector.${connectorName}.*` || pattern === `connector.${connectorName}.>`) {
@@ -118,7 +123,10 @@ function actionAppliesToConnector(
   return candidateActions.some((act) => actionMatches(pattern, act));
 }
 
-function isConnectorDedicatedGrantBinding(binding: PolicyBindingItem, connectorName: string): boolean {
+function isConnectorDedicatedGrantBinding(
+  binding: PolicyBindingItem,
+  connectorName: string,
+): boolean {
   const resource = `connector:${connectorName}`;
   return (
     binding.resource_scope === resource ||

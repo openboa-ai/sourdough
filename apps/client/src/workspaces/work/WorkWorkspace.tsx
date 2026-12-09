@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
 import { EmptyResult, SearchField, Select, Tabs } from "@openboa/yogurt";
+import { useMemo, useState } from "react";
 import type { WorkItem, WorkViewMode } from "../../api/types";
 import { ConsequenceConfirmDialog } from "../../components/ConsequenceConfirmDialog";
 import { approveWorkProposal, useCompany } from "../../state/companyStore";
@@ -93,10 +93,7 @@ export function WorkWorkspace() {
     });
   }, [data.workItems, healthFilter, ownerFilter, query]);
 
-  const filteredIds = useMemo(
-    () => new Set(filteredItems.map((i) => i.work_id)),
-    [filteredItems],
-  );
+  const filteredIds = useMemo(() => new Set(filteredItems.map((i) => i.work_id)), [filteredItems]);
 
   const groups = useMemo(() => {
     const needsDecision: WorkItem[] = [];
@@ -119,7 +116,12 @@ export function WorkWorkspace() {
       }
     }
     return [
-      { id: "decision", label: "Needs Board decision", tone: "warning" as const, items: needsDecision },
+      {
+        id: "decision",
+        label: "Needs Board decision",
+        tone: "warning" as const,
+        items: needsDecision,
+      },
       { id: "triage", label: "Triage", tone: "warning" as const, items: triage },
       { id: "blocked", label: "Blocked", tone: "danger" as const, items: blocked },
       { id: "active", label: "Active & peer review", tone: "brand" as const, items: active },

@@ -4,10 +4,10 @@ import { App } from "../App";
 import {
   AdminApiError,
   DEFAULT_REQUEST_TIMEOUT_MS,
-  SourdoughAdminClient,
   isAbortError,
+  SourdoughAdminClient,
 } from "../api/client";
-import { subscribeAdminEvents, type SseConnectionState } from "../api/sse";
+import { type SseConnectionState, subscribeAdminEvents } from "../api/sse";
 import { SnapshotProvider, useCompanySnapshot } from "../state/snapshotStore";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -15,6 +15,54 @@ function jsonResponse(body: unknown, status = 200): Response {
     status,
     headers: { "Content-Type": "application/json" },
   });
+}
+
+interface SnapshotHarnessHandles {
+  fetchSnapshot: () => Promise<void>;
+  refreshTopics: (topics: Set<string>) => Promise<void>;
+  loadMoreAudit: () => Promise<void>;
+}
+
+interface SnapshotHarnessProps {
+  api: SourdoughAdminClient;
+  callbacks: {
+    onInstanceChanged: () => void;
+    onCompanyMetadata: () => void;
+  };
+  handles: Partial<SnapshotHarnessHandles>;
+  variant: "workTitle" | "workAndAccounts" | "auditCount" | "syncAndLastSynced" | "syncOnly";
+}
+
+function SnapshotTestHarness({ api, callbacks, handles, variant }: SnapshotHarnessProps) {
+  const { data, syncError, lastSyncedAt, fetchSnapshot, refreshTopics, loadMoreAudit } =
+    useCompanySnapshot();
+  handles.fetchSnapshot = () => fetchSnapshot(api, callbacks);
+  handles.refreshTopics = (topics) => refreshTopics(api, topics, callbacks);
+  handles.loadMoreAudit = () => loadMoreAudit(api);
+
+  if (variant === "workTitle") {
+    return <div data-testid="work-title">{data.workItems[0]?.title ?? "none"}</div>;
+  }
+  if (variant === "workAndAccounts") {
+    return (
+      <div>
+        <span data-testid="work-title">{data.workItems[0]?.title ?? "none"}</span>
+        <span data-testid="acct-count">{data.accounts.length}</span>
+      </div>
+    );
+  }
+  if (variant === "auditCount") {
+    return <div data-testid="audit-count">{data.auditEntries.length}</div>;
+  }
+  if (variant === "syncAndLastSynced") {
+    return (
+      <div>
+        <span data-testid="sync-err">{syncError ?? "clean"}</span>
+        <span data-testid="last-synced">{lastSyncedAt === null ? "never" : "synced"}</span>
+      </div>
+    );
+  }
+  return <div data-testid="sync-err">{syncError ?? "clean"}</div>;
 }
 
 afterEach(() => {
@@ -414,7 +462,11 @@ function makeResilientSeedFetch(state: {
         });
       }
       if (parsed.action === "policy.list") {
-        return jsonResponse({ ok: true, action: "policy.list", data: { policies: [], bindings: [] } });
+        return jsonResponse({
+          ok: true,
+          action: "policy.list",
+          data: { policies: [], bindings: [] },
+        });
       }
       if (parsed.action === "timer.list") {
         return jsonResponse({ ok: true, action: "timer.list", data: { timers: [] } });
@@ -544,30 +596,30 @@ describe("REQ-REF-18 Error-preserving snapshot state & sequence fencing", () => 
       onCompanyMetadata: () => undefined,
     };
 
-    let triggerFetch!: () => Promise<void>;
-    function Harness() {
-      const { data, fetchSnapshot } = useCompanySnapshot();
-      triggerFetch = () => fetchSnapshot(api, callbacks);
-      return <div data-testid="work-title">{data.workItems[0]?.title ?? "none"}</div>;
-    }
+    const handles: Partial<SnapshotHarnessHandles> = {};
 
     render(
       <SnapshotProvider>
-        <Harness />
+        <SnapshotTestHarness
+          api={api}
+          callbacks={callbacks}
+          handles={handles}
+          variant="workTitle"
+        />
       </SnapshotProvider>,
     );
 
     // Start slow refresh #1, then supersede immediately with fast refresh #2
-    let p1!: Promise<void>;
+    let p1: Promise<void> = Promise.resolve();
     act(() => {
-      p1 = triggerFetch();
+      p1 = handles.fetchSnapshot?.() ?? Promise.resolve();
     });
     await waitFor(() => {
       expect(firstWorkResolve).not.toBeNull();
     });
 
     await act(async () => {
-      await triggerFetch();
+      await handles.fetchSnapshot?.();
     });
     expect(firstSignalAborted).toBe(true);
     expect(screen.getByTestId("work-title").textContent).toBe("Fresh Title v2");
@@ -655,36 +707,31 @@ describe("REQ-REF-18 Error-preserving snapshot state & sequence fencing", () => 
       onCompanyMetadata: () => undefined,
     };
 
-    let triggerTopics!: (topics: Set<string>) => Promise<void>;
-    function Harness() {
-      const { data, refreshTopics } = useCompanySnapshot();
-      triggerTopics = (topics) => refreshTopics(api, topics, callbacks);
-      return (
-        <div>
-          <span data-testid="work-title">{data.workItems[0]?.title ?? "none"}</span>
-          <span data-testid="acct-count">{data.accounts.length}</span>
-        </div>
-      );
-    }
+    const handles: Partial<SnapshotHarnessHandles> = {};
 
     render(
       <SnapshotProvider>
-        <Harness />
+        <SnapshotTestHarness
+          api={api}
+          callbacks={callbacks}
+          handles={handles}
+          variant="workAndAccounts"
+        />
       </SnapshotProvider>,
     );
 
     // Kick off slow work.updated, then enqueue ledger.posted while it is active.
-    let p1!: Promise<void>;
-    let p2!: Promise<void>;
+    let p1: Promise<void> = Promise.resolve();
+    let p2: Promise<void> = Promise.resolve();
     act(() => {
-      p1 = triggerTopics(new Set(["work.updated"]));
+      p1 = handles.refreshTopics?.(new Set(["work.updated"])) ?? Promise.resolve();
     });
     await waitFor(() => {
       expect(firstWorkResolve).not.toBeNull();
     });
 
     act(() => {
-      p2 = triggerTopics(new Set(["ledger.posted"]));
+      p2 = handles.refreshTopics?.(new Set(["ledger.posted"])) ?? Promise.resolve();
     });
     expect(firstWorkAborted).toBe(false);
 
@@ -772,38 +819,34 @@ describe("REQ-REF-18 Error-preserving snapshot state & sequence fencing", () => 
       onCompanyMetadata: () => undefined,
     };
 
-    let runFull!: () => Promise<void>;
-    let runTopic!: (topics: Set<string>) => Promise<void>;
-    let runLoadMoreAudit!: () => Promise<void>;
-    function Harness() {
-      const { data, fetchSnapshot, refreshTopics, loadMoreAudit } = useCompanySnapshot();
-      runFull = () => fetchSnapshot(api, callbacks);
-      runTopic = (t) => refreshTopics(api, t, callbacks);
-      runLoadMoreAudit = () => loadMoreAudit(api);
-      return <div data-testid="audit-count">{data.auditEntries.length}</div>;
-    }
+    const handles: Partial<SnapshotHarnessHandles> = {};
 
     render(
       <SnapshotProvider>
-        <Harness />
+        <SnapshotTestHarness
+          api={api}
+          callbacks={callbacks}
+          handles={handles}
+          variant="auditCount"
+        />
       </SnapshotProvider>,
     );
 
     await act(async () => {
-      await runFull();
+      await handles.fetchSnapshot?.();
     });
     expect(screen.getByTestId("audit-count").textContent).toBe("1");
 
     // Start audit pagination, then run an unrelated work.updated SSE refresh while page 2 is in flight.
-    let pAudit!: Promise<void>;
+    let pAudit: Promise<void> = Promise.resolve();
     act(() => {
-      pAudit = runLoadMoreAudit();
+      pAudit = handles.loadMoreAudit?.() ?? Promise.resolve();
     });
     await waitFor(() => {
       expect(auditPage2Resolve).not.toBeNull();
     });
     await act(async () => {
-      await runTopic(new Set(["work.updated"]));
+      await handles.refreshTopics?.(new Set(["work.updated"]));
     });
 
     // Resolving audit page 2 MUST NOT be discarded by unrelated work.updated refresh.
@@ -857,35 +900,28 @@ describe("REQ-REF-18 Error-preserving snapshot state & sequence fencing", () => 
       onCompanyMetadata: () => undefined,
     };
 
-    let runFull!: () => Promise<void>;
-    let runTopic!: (topics: Set<string>) => Promise<void>;
-    function Harness() {
-      const { syncError, lastSyncedAt, fetchSnapshot, refreshTopics } = useCompanySnapshot();
-      runFull = () => fetchSnapshot(api, callbacks);
-      runTopic = (t) => refreshTopics(api, t, callbacks);
-      return (
-        <div>
-          <span data-testid="sync-err">{syncError ?? "clean"}</span>
-          <span data-testid="last-synced">{lastSyncedAt === null ? "never" : "synced"}</span>
-        </div>
-      );
-    }
+    const handles: Partial<SnapshotHarnessHandles> = {};
 
     render(
       <SnapshotProvider>
-        <Harness />
+        <SnapshotTestHarness
+          api={api}
+          callbacks={callbacks}
+          handles={handles}
+          variant="syncAndLastSynced"
+        />
       </SnapshotProvider>,
     );
 
     await act(async () => {
-      await runFull().catch(() => undefined);
+      await handles.fetchSnapshot?.().catch(() => undefined);
     });
     expect(screen.getByTestId("sync-err").textContent).toContain("Control Plane overloaded");
     expect(screen.getByTestId("last-synced").textContent).toBe("never");
 
     // Ordinary narrow work.updated refresh MUST NOT clear the top-level snapshot failure.
     await act(async () => {
-      await runTopic(new Set(["work.updated"]));
+      await handles.refreshTopics?.(new Set(["work.updated"]));
     });
     expect(screen.getByTestId("sync-err").textContent).toContain("company snapshot");
     expect(screen.getByTestId("last-synced").textContent).toBe("never");
@@ -893,7 +929,7 @@ describe("REQ-REF-18 Error-preserving snapshot state & sequence fencing", () => 
     // Recovering full sync clears syncError and marks lastSyncedAt.
     failStatus = false;
     await act(async () => {
-      await runFull();
+      await handles.fetchSnapshot?.();
     });
     expect(screen.getByTestId("sync-err").textContent).toBe("clean");
     expect(screen.getByTestId("last-synced").textContent).toBe("synced");
@@ -996,36 +1032,29 @@ describe("REQ-REF-18 Error-preserving snapshot state & sequence fencing", () => 
       onCompanyMetadata: () => undefined,
     };
 
-    let runFull!: () => Promise<void>;
-    let runTopic!: (topics: Set<string>) => Promise<void>;
-    function Harness() {
-      const { syncError, fetchSnapshot, refreshTopics } = useCompanySnapshot();
-      runFull = () => fetchSnapshot(api, callbacks);
-      runTopic = (t) => refreshTopics(api, t, callbacks);
-      return <div data-testid="sync-err">{syncError ?? "clean"}</div>;
-    }
+    const handles: Partial<SnapshotHarnessHandles> = {};
 
     render(
       <SnapshotProvider>
-        <Harness />
+        <SnapshotTestHarness api={api} callbacks={callbacks} handles={handles} variant="syncOnly" />
       </SnapshotProvider>,
     );
 
     await act(async () => {
-      await runFull();
+      await handles.fetchSnapshot?.();
     });
     expect(screen.getByTestId("sync-err").textContent).toContain("audit log");
 
     // Narrow work.updated refresh succeeds, but MUST NOT clear the unresolved audit log failure.
     await act(async () => {
-      await runTopic(new Set(["work.updated"]));
+      await handles.refreshTopics?.(new Set(["work.updated"]));
     });
     expect(screen.getByTestId("sync-err").textContent).toContain("audit log");
 
     // Once audit log recovers and full sync runs, syncError clears cleanly.
     failAudit = false;
     await act(async () => {
-      await runFull();
+      await handles.fetchSnapshot?.();
     });
     expect(screen.getByTestId("sync-err").textContent).toBe("clean");
   });

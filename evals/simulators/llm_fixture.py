@@ -74,15 +74,15 @@ def _format_anthropic_response(turn: ScriptedTurn, *, model: str, turn_idx: int)
     blocks: list[dict[str, Any]] = []
     if turn.assistant_text:
         blocks.append({"type": "text", "text": turn.assistant_text})
-    for tc in turn.tool_calls:
-        blocks.append(
-            {
-                "type": "tool_use",
-                "id": tc.call_id,
-                "name": tc.name,
-                "input": dict(tc.arguments),
-            }
-        )
+    blocks.extend(
+        {
+            "type": "tool_use",
+            "id": tc.call_id,
+            "name": tc.name,
+            "input": dict(tc.arguments),
+        }
+        for tc in turn.tool_calls
+    )
     if not blocks:
         blocks.append({"type": "text", "text": "Done."})
     return {

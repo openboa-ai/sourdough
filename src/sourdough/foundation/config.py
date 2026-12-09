@@ -506,7 +506,7 @@ class ConfigManager:
                 handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(tmp, self._path)
+            tmp.replace(self._path)
         except Exception:
             if fd_owned:
                 os.close(fd)

@@ -249,22 +249,37 @@ def _build_connectors_service(
     return svc, health
 
 
-def build_control_plane(
+@dataclass(frozen=True, slots=True)
+class _CorePlatformStage:
+    """Stage 1 platform primitives wired before domain and proxy assembly."""
+
+    config_mgr: ConfigManager
+    state: SqlStateStore
+    secrets: SecretStore
+    repo: RepoStore
+    sandbox: SandboxRuntime
+    events: EventTransport
+    tokens: ShiftTokenRegistry
+    audit: AuditService
+    event_hub: AdminEventHub
+    sessions: JsonlSessionStore
+    context_vm: SessionLifecycleTracker
+    pause: OperationalPauseService
+    policies: PolicyService
+
+
+def _init_core_platform(
     data_dir: pathlib.Path,
     *,
-    sandbox_override: SandboxRuntime | None = None,
-    require_sandbox_available: bool = True,
-) -> ControlPlaneRuntime:
-    """Assemble the complete Sourdough Control Plane via staged constructor injection."""
-    # Stage 1: Ports, telemetry, event hub, sessions, context VM, pause, audit & policies.
+    sandbox_override: SandboxRuntime | None,
+    require_sandbox_available: bool,
+) -> _CorePlatformStage:
     config_mgr, state, secrets, repo, sandbox, events = init_ports(
         data_dir,
         sandbox_override=sandbox_override,
         require_sandbox_available=require_sandbox_available,
     )
     import_legacy_board_ack(state, data_dir)
-    cfg = config_mgr.current_config()
-    _cfg_provider = config_mgr.current_config
     tokens = ShiftTokenRegistry()
     audit = AuditService(state)
     event_hub = AdminEventHub(events)
@@ -279,7 +294,70 @@ def build_control_plane(
         ),
     )
     policies = PolicyService(
-        state=state, config_provider=_cfg_provider, hooks=PolicyServiceHooks(audit=audit)
+        state=state,
+        config_provider=config_mgr.current_config,
+        hooks=PolicyServiceHooks(audit=audit),
+    )
+    return _CorePlatformStage(
+        config_mgr=config_mgr,
+        state=state,
+        secrets=secrets,
+        repo=repo,
+        sandbox=sandbox,
+        events=events,
+        tokens=tokens,
+        audit=audit,
+        event_hub=event_hub,
+        sessions=sessions,
+        context_vm=context_vm,
+        pause=pause,
+        policies=policies,
+    )
+
+
+def build_control_plane(
+    data_dir: pathlib.Path,
+    *,
+    sandbox_override: SandboxRuntime | None = None,
+    require_sandbox_available: bool = True,
+) -> ControlPlaneRuntime:
+    """Assemble the complete Sourdough Control Plane via staged constructor injection."""
+    # Stage 1: Ports, telemetry, event hub, sessions, context VM, pause, audit & policies.
+    core = _init_core_platform(
+        data_dir,
+        sandbox_override=sandbox_override,
+        require_sandbox_available=require_sandbox_available,
+    )
+    cfg = core.config_mgr.current_config()
+    _cfg_provider = core.config_mgr.current_config
+    (
+        config_mgr,
+        state,
+        secrets,
+        repo,
+        sandbox,
+        events,
+        tokens,
+        audit,
+        event_hub,
+        sessions,
+        context_vm,
+        pause,
+        policies,
+    ) = (
+        core.config_mgr,
+        core.state,
+        core.secrets,
+        core.repo,
+        core.sandbox,
+        core.events,
+        core.tokens,
+        core.audit,
+        core.event_hub,
+        core.sessions,
+        core.context_vm,
+        core.pause,
+        core.policies,
     )
 
     # Stage 2: Usage tracker, runtime guards (budget + branch verifier), ledger & LLM proxy.

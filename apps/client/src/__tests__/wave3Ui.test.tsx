@@ -197,7 +197,8 @@ function makeWave3Fetch(options?: {
     if (url.includes("/v1/admin/repos/branches")) return jsonResponse({ prefix: "", branches: [] });
     if (url.includes("/v1/admin/views")) return jsonResponse({ branch: "main", views: [] });
     if (url.includes("/v1/admin/repos/log")) return jsonResponse({ commits: [] });
-    if (url.includes("/v1/admin/briefings")) return jsonResponse({ briefings: [], next_cursor: null });
+    if (url.includes("/v1/admin/briefings"))
+      return jsonResponse({ briefings: [], next_cursor: null });
     if (url.includes("/v1/admin/inbox")) return jsonResponse({ items: [] });
     if (url.includes("/v1/admin/shifts")) return jsonResponse({ shifts: [], next_cursor: null });
     if (url.includes("/v1/admin/connectors/catalog")) return jsonResponse({ adapters: [] });
@@ -352,16 +353,19 @@ function makeWave3Fetch(options?: {
         return jsonResponse({ ok: true, action, data: { ok: true } });
       }
       if (action === "work.list") return jsonResponse({ ok: true, action, data: { items: [] } });
-      if (action === "policy.list") return jsonResponse({ ok: true, action, data: { policies: [] } });
+      if (action === "policy.list")
+        return jsonResponse({ ok: true, action, data: { policies: [] } });
       if (action === "ledger.accounts") {
         return jsonResponse({ ok: true, action, data: { accounts: [], balances: [] } });
       }
       if (action === "ledger.transactions") {
         return jsonResponse({ ok: true, action, data: { transactions: [] } });
       }
-      if (action === "usage.report") return jsonResponse({ ok: true, action, data: { records: [] } });
+      if (action === "usage.report")
+        return jsonResponse({ ok: true, action, data: { records: [] } });
       if (action === "audit.list") return jsonResponse({ ok: true, action, data: { entries: [] } });
-      if (action === "outbox.list") return jsonResponse({ ok: true, action, data: { entries: [] } });
+      if (action === "outbox.list")
+        return jsonResponse({ ok: true, action, data: { entries: [] } });
       if (action === "subscription.list") {
         return jsonResponse({ ok: true, action, data: { subscriptions: [] } });
       }
@@ -398,7 +402,7 @@ describe("Wave 3 Minimal Board Client UI Upgrades & Bugfixes (REQ-CW3-05)", () =
     });
 
     const input = screen.getByPlaceholderText(/Paste new token or JSON/i);
-    const syntheticToken = "sk-" + "r".repeat(24);
+    const syntheticToken = `sk-${"r".repeat(24)}`;
     fireEvent.change(input, { target: { value: syntheticToken } });
     fireEvent.click(screen.getByRole("button", { name: /^Rotate$/i }));
 
@@ -419,7 +423,9 @@ describe("Wave 3 Minimal Board Client UI Upgrades & Bugfixes (REQ-CW3-05)", () =
     vi.stubGlobal("fetch", fetchMock);
     render(<App />);
 
-    await waitFor(() => expect(screen.getByRole("button", { name: /^Company$/i, hidden: true })).toBeTruthy());
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /^Company$/i, hidden: true })).toBeTruthy(),
+    );
     fireEvent.click(screen.getByRole("button", { name: /^Company$/i, hidden: true }));
     await waitFor(() => expect(screen.getByRole("button", { name: /Charter/i })).toBeTruthy());
     fireEvent.click(screen.getByRole("button", { name: /Charter/i }));
@@ -513,9 +519,7 @@ describe("Wave 3 Minimal Board Client UI Upgrades & Bugfixes (REQ-CW3-05)", () =
 
     // Open promoted Apps -> Connectors -> Configure ops_api -> verify connector.config hydrates!
     fireEvent.click(screen.getByRole("button", { name: /^Apps/i, hidden: true }));
-    await waitFor(() =>
-      expect(screen.getByRole("tab", { name: /Connectors/i })).toBeTruthy(),
-    );
+    await waitFor(() => expect(screen.getByRole("tab", { name: /Connectors/i })).toBeTruthy());
     fireEvent.click(screen.getByRole("tab", { name: /Connectors/i }));
     const configureBtn = await screen.findByRole("button", { name: /Configure|Settings/i });
     fireEvent.click(configureBtn);

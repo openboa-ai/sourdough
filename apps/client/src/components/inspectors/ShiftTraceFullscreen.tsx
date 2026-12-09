@@ -1,4 +1,3 @@
-import { useEffect, useMemo, useState } from "react";
 import {
   Badge,
   Button,
@@ -12,6 +11,7 @@ import {
   Tabs,
 } from "@openboa/yogurt";
 import { DiffViewer } from "@openboa/yogurt/agent-kit";
+import { useEffect, useMemo, useState } from "react";
 import type { ShiftTranscript } from "../../api/types";
 import { useCompany } from "../../state/companyStore";
 import {
@@ -90,7 +90,7 @@ export function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
     const requests =
       receipt?.llm_requests ?? rows.reduce((sum, u) => sum + (u.request_count ?? 1), 0);
     const apiCost = rows.reduce(
-      (sum, u) => sum + (u.billing_mode === "api_usage" ? u.cost_minor ?? 0 : 0),
+      (sum, u) => sum + (u.billing_mode === "api_usage" ? (u.cost_minor ?? 0) : 0),
       0,
     );
     return { requests, input, output, cached, peakContext, apiCost };
@@ -152,8 +152,7 @@ export function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
     [spanFilter, spans],
   );
 
-  const activeSpan =
-    filteredSpans.find((s) => s.id === selectedSpanId) ?? filteredSpans[0] ?? null;
+  const activeSpan = filteredSpans.find((s) => s.id === selectedSpanId) ?? filteredSpans[0] ?? null;
 
   if (loading) {
     return (
@@ -344,10 +343,7 @@ export function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
                     <dt>Mutating</dt>
                     <dd>{activeSpan.mutating ? "Yes" : "Read-only"}</dd>
                   </dl>
-                  <CodeBlock
-                    language="json"
-                    code={JSON.stringify(activeSpan.payload, null, 2)}
-                  />
+                  <CodeBlock language="json" code={JSON.stringify(activeSpan.payload, null, 2)} />
                 </div>
               ) : null}
             </div>

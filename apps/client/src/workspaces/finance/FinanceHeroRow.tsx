@@ -179,7 +179,8 @@ export function FinanceHeroRow({
           />
         </div>
         <span className="sd-muted-small sd-tabular">
-          {formatCompactTokens(totalCachedTokens)} cached · peak {formatCompactTokens(maxPeakContext)}
+          {formatCompactTokens(totalCachedTokens)} cached · peak{" "}
+          {formatCompactTokens(maxPeakContext)}
         </span>
       </div>
     </section>

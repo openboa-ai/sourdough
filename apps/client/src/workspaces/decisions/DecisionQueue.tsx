@@ -139,9 +139,7 @@ export function DecisionQueue({
                     <span className="sd-muted-small">{author}</span>
                   </div>
                   <span className="sd-inbox-item-title">{entry.work.title}</span>
-                  <span className="sd-inbox-item-sub">
-                    {cleanBriefingCopy(entry.entry.body)}
-                  </span>
+                  <span className="sd-inbox-item-sub">{cleanBriefingCopy(entry.entry.body)}</span>
                 </Button>
               );
             }

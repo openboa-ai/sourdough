@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
 import { Badge, Button, Card, EmptyResult, Inline, Stack, Text } from "@openboa/yogurt";
+import { useEffect, useState } from "react";
 import { CompanyWidgetView } from "../../connectors/CompanyWidgetView";
 import { useCompany } from "../../state/companyStore";
 
@@ -19,9 +19,7 @@ export function AppsViewsTab() {
     })),
   );
 
-  const [selectedPath, setSelectedPath] = useState<string | null>(
-    companyViews[0]?.path ?? null,
-  );
+  const [selectedPath, setSelectedPath] = useState<string | null>(companyViews[0]?.path ?? null);
 
   useEffect(() => {
     if (companyViews.length === 0) {
@@ -51,12 +49,7 @@ export function AppsViewsTab() {
             >
               Browse manifests
             </Button>
-            <Button
-              type="button"
-              size="compact"
-              emphasis="filled"
-              onClick={openConnectApp}
-            >
+            <Button type="button" size="compact" emphasis="filled" onClick={openConnectApp}>
               Connect app
             </Button>
           </div>
@@ -69,8 +62,8 @@ export function AppsViewsTab() {
           >
             <Stack gap={10}>
               <Text variant="help">
-                Commit declarative JSON view manifests under company/widgets/*.json combining
-                core metrics, repository files, and connected read-through connector views.
+                Commit declarative JSON view manifests under company/widgets/*.json combining core
+                metrics, repository files, and connected read-through connector views.
               </Text>
               <Inline gap={8}>
                 <Button
@@ -81,12 +74,7 @@ export function AppsViewsTab() {
                 >
                   Open company/widgets/ in Repo
                 </Button>
-                <Button
-                  type="button"
-                  size="compact"
-                  emphasis="quiet"
-                  onClick={openConnectApp}
-                >
+                <Button type="button" size="compact" emphasis="quiet" onClick={openConnectApp}>
                   Attach a connector
                 </Button>
               </Inline>

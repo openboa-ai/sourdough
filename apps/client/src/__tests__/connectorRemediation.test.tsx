@@ -1,6 +1,6 @@
+import { Yogurt } from "@openboa/yogurt/yogurt";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Yogurt } from "@openboa/yogurt/yogurt";
 import type {
   AgentItem,
   ConfigSnapshot,
@@ -10,17 +10,17 @@ import type {
   PolicyBindingItem,
   PolicyItem,
 } from "../api/types";
+import { CompanyWidgetView } from "../connectors/CompanyWidgetView";
+import { ConnectorAccessPanel } from "../connectors/ConnectorAccessPanel";
 import {
   actionMatches,
   computeEffectiveConnectorAccess,
   getExternalEffectPolicy,
   resolvePermissionPresetsForConnector,
 } from "../connectors/connectorAccess";
-import { ConnectorAccessPanel } from "../connectors/ConnectorAccessPanel";
-import { CompanyWidgetView } from "../connectors/CompanyWidgetView";
 import { ViewBlockRenderer } from "../connectors/ViewBlockRenderer";
-import { ExternalAppWorkspace } from "../workspaces/ExternalAppWorkspace";
 import { AppsConnectorsTab } from "../workspaces/apps/AppsConnectorsTab";
+import { ExternalAppWorkspace } from "../workspaces/ExternalAppWorkspace";
 
 const mockUseCompany = vi.fn();
 
@@ -29,7 +29,12 @@ vi.mock("../state/companyStore", () => ({
 }));
 
 function makeConfigSnapshot(
-  effectOverrides: Partial<Record<"read" | "internal_write" | "external_commit" | "financial_commit", "allow" | "require_approval" | "deny">> = {},
+  effectOverrides: Partial<
+    Record<
+      "read" | "internal_write" | "external_commit" | "financial_commit",
+      "allow" | "require_approval" | "deny"
+    >
+  > = {},
 ): ConfigSnapshot {
   return {
     config: {
@@ -57,7 +62,11 @@ function makeBaseConnector(overrides: Partial<ConnectorItem> = {}): ConnectorIte
     adapter_type: "http_webhook",
     preset_id: "demo_service",
     ledger_authority: "none",
-    target_binding: { account_label: "demo-workspace", resource_scopes: [], allowed_auth_hosts: [] },
+    target_binding: {
+      account_label: "demo-workspace",
+      resource_scopes: [],
+      allowed_auth_hosts: [],
+    },
     auth_kind: "bearer",
     secret_ref: "file:nt_token",
     secret_present: true,
@@ -289,9 +298,7 @@ describe("P0-3: ConnectorAccess logic & zero shared-boundary mutation", () => {
       configSnapshot: makeConfigSnapshot({ financial_commit: "allow" }),
     });
     expect(allowedRows.find((r) => r.agent.agent_id === "bob")?.status).toBe("allowed");
-    expect(allowedRows.find((r) => r.agent.agent_id === "carol")?.status).toBe(
-      "requires_approval",
-    );
+    expect(allowedRows.find((r) => r.agent.agent_id === "carol")?.status).toBe("requires_approval");
 
     // Server-resolved action_effect_classes classifies HTTP GET read actions as "read"
     // without requiring an explicit call_policy.action_policies override.
@@ -486,7 +493,9 @@ describe("P0-3: ConnectorAccess logic & zero shared-boundary mutation", () => {
         expect.objectContaining({ name: "agent-boundary-analyst" }),
       );
     });
-    const order = callAction.mock.calls.map(([a, args]) => `${a}:${String(args.mode ?? args.name)}`);
+    const order = callAction.mock.calls.map(
+      ([a, args]) => `${a}:${String(args.mode ?? args.name)}`,
+    );
     const bindIdx = order.indexOf("policy.binding:bind");
     const revokeIdx = order.indexOf("policy.binding:revoke");
     expect(bindIdx).toBeGreaterThan(-1);
@@ -690,7 +699,11 @@ describe("P1-6 & P2: Widget refresh clamp/TTL, instance cache reset, 2-step sync
       client: { ...makeCompanyCtx().client, fetchConnectorView, resolveOutbox },
       data: {
         ...baseData,
-        status: { ...baseData.status, instance_id: "inst-A", active_pauses: ["connector:nt_paper"] },
+        status: {
+          ...baseData.status,
+          instance_id: "inst-A",
+          active_pauses: ["connector:nt_paper"],
+        },
         connectors: [conn],
         outbox: [
           {
@@ -725,9 +738,7 @@ describe("P1-6 & P2: Widget refresh clamp/TTL, instance cache reset, 2-step sync
 
     // Clicking Mark failed opens ConsequenceConfirmDialog and does NOT call resolveOutbox directly.
     fireEvent.click(screen.getByRole("button", { name: "Mark failed" }));
-    expect(
-      screen.getByText(/Manually mark "deploy_paper" as failed/i),
-    ).toBeInTheDocument();
+    expect(screen.getByText(/Manually mark "deploy_paper" as failed/i)).toBeInTheDocument();
     expect(resolveOutbox).not.toHaveBeenCalled();
 
     // Switching instance_id resets cached view payload and fetches fresh data.
@@ -953,10 +964,20 @@ describe("P1-6 & P2: Widget refresh clamp/TTL, instance cache reset, 2-step sync
     const conn = makeBaseConnector({ name: "gh", preset_id: "github" });
     const agent = makeAgent("analyst", "Analyst");
     const b1Stmts = [
-      { statement_id: "s-b1", effect: "allow" as const, action_pattern: "work.*", resource_pattern: "*" },
+      {
+        statement_id: "s-b1",
+        effect: "allow" as const,
+        action_pattern: "work.*",
+        resource_pattern: "*",
+      },
     ];
     const b2Stmts = [
-      { statement_id: "s-b2", effect: "allow" as const, action_pattern: "ledger.report", resource_pattern: "*" },
+      {
+        statement_id: "s-b2",
+        effect: "allow" as const,
+        action_pattern: "ledger.report",
+        resource_pattern: "*",
+      },
     ];
     const b1: PolicyItem = {
       policy_id: "pol-b1",

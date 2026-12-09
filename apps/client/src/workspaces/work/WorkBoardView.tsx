@@ -69,9 +69,7 @@ export function WorkBoardView({
                 </div>
                 <span className="sd-label">{item.title}</span>
                 <div className="sd-attention-top">
-                  <span className="sd-muted-small">
-                    {humanActorName(item.assignee_id, agents)}
-                  </span>
+                  <span className="sd-muted-small">{humanActorName(item.assignee_id, agents)}</span>
                   {ownerId && (
                     <AgentGlyph
                       agentId={ownerId}

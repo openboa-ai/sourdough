@@ -1,23 +1,7 @@
+import { Badge, Button, CodeBlock, EmptyResult, Icon, SegmentedControl } from "@openboa/yogurt";
+import { DiffViewer, extractMarkdownToc, MarkdownView } from "@openboa/yogurt/agent-kit";
 import { useMemo, useState } from "react";
-import {
-  Badge,
-  Button,
-  CodeBlock,
-  EmptyResult,
-  Icon,
-  SegmentedControl,
-} from "@openboa/yogurt";
-import {
-  DiffViewer,
-  extractMarkdownToc,
-  MarkdownView,
-} from "@openboa/yogurt/agent-kit";
-import type {
-  RepoBranchItem,
-  RepoCommitItem,
-  RepoFileContent,
-  RepoTabMode,
-} from "../../api/types";
+import type { RepoBranchItem, RepoCommitItem, RepoFileContent, RepoTabMode } from "../../api/types";
 import { formatNsDateTime, formatRelativeNs } from "../../state/format";
 
 const DOC_MODE_OPTIONS = [
@@ -64,7 +48,7 @@ export function RepoReaderPane({
   );
 
   const selectedPathAgentId = useMemo(() => {
-    if (!selectedPath || !selectedPath.startsWith("agents/")) return null;
+    if (!selectedPath?.startsWith("agents/")) return null;
     return selectedPath.split("/")[1] ?? null;
   }, [selectedPath]);
 
@@ -84,7 +68,9 @@ export function RepoReaderPane({
           <>
             <header className="sd-repo-doc-head">
               <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <div
+                  style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}
+                >
                   <span className="sd-label sd-mono">{fileContent.path}</span>
                   {fileLatestCommit && (
                     <Badge dot={false}>

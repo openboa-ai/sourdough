@@ -1,5 +1,5 @@
-import type { CompanyDataState } from "../../state/snapshotStore";
 import { activeAgentsOnly } from "../../state/format";
+import type { CompanyDataState } from "../../state/snapshotStore";
 
 export type ReadinessLevel = "L1" | "L2" | "L3" | "L4" | "L5";
 export type PillarTone = "success" | "warning" | "danger";
@@ -36,7 +36,10 @@ export interface CompanyReadinessReport {
   failingChecks: ReadinessCheckItem[];
 }
 
-function levelFromScore(scorePct: number, hasDangerBlocker: boolean): {
+function levelFromScore(
+  scorePct: number,
+  hasDangerBlocker: boolean,
+): {
   level: ReadinessLevel;
   label: string;
 } {
@@ -330,8 +333,7 @@ export function computeCompanyReadiness(data: CompanyDataState): CompanyReadines
   const allChecks = pillars.flatMap((p) => p.checks);
   const failingChecks = allChecks.filter((c) => !c.passed);
   const passedChecks = allChecks.length - failingChecks.length;
-  const scorePct =
-    allChecks.length > 0 ? Math.round((passedChecks / allChecks.length) * 100) : 0;
+  const scorePct = allChecks.length > 0 ? Math.round((passedChecks / allChecks.length) * 100) : 0;
   const hasDangerBlocker = failingChecks.some((c) => c.severity === "danger");
   const { level, label } = levelFromScore(scorePct, hasDangerBlocker);
 

@@ -239,10 +239,9 @@ def run_verify(
     commit_sha = _git_output(root, ["rev-parse", branch or "HEAD"])
     changed = _changed_files(root, base=base, branch=branch)
     specs = load_checks_manifest(root)
-    results: list[dict[str, Any]] = []
-    for spec in specs:
-        if _matches_paths(spec.paths_glob, changed):
-            results.append(_run_one_check(root, spec))
+    results = [
+        _run_one_check(root, spec) for spec in specs if _matches_paths(spec.paths_glob, changed)
+    ]
     passed = all(r["passed"] for r in results)
     receipt: dict[str, Any] = {
         "schema_version": 1,

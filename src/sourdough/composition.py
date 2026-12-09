@@ -450,20 +450,20 @@ def build_active_alerts_provider(
             }
             for a in watchdog.active_alerts()
         ]
-        for auth_a in llm_credentials.active_alerts():
-            out.append(
-                {
-                    "kind": "llm_auth_relogin_required",
-                    "severity": "danger",
-                    "resource_ref": f"secret:{auth_a.secret_key}",
-                    "summary": auth_a.message,
-                    "details": {
-                        "secret_key": auth_a.secret_key,
-                        "provider": auth_a.provider,
-                        "reason_code": auth_a.reason_code,
-                    },
-                }
-            )
+        out.extend(
+            {
+                "kind": "llm_auth_relogin_required",
+                "severity": "danger",
+                "resource_ref": f"secret:{auth_a.secret_key}",
+                "summary": auth_a.message,
+                "details": {
+                    "secret_key": auth_a.secret_key,
+                    "provider": auth_a.provider,
+                    "reason_code": auth_a.reason_code,
+                },
+            }
+            for auth_a in llm_credentials.active_alerts()
+        )
         if plugin_health is not None and not plugin_health.ok:
             out.append(
                 {

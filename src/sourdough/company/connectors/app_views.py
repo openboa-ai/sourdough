@@ -174,17 +174,16 @@ class AppViewRegistry:
             )
         summary, blocks = match
         now_ns = self._clock.now_ns()
-        rendered: list[AppViewRenderedBlockDto] = []
-        for blk in blocks:
-            rendered.append(
-                await self._render_block(
-                    blk,
-                    branch=branch,
-                    actor_id=actor_id,
-                    refresh=refresh,
-                    now_ns=now_ns,
-                )
+        rendered = [
+            await self._render_block(
+                blk,
+                branch=branch,
+                actor_id=actor_id,
+                refresh=refresh,
+                now_ns=now_ns,
             )
+            for blk in blocks
+        ]
         return AppViewRenderDto(
             id=summary.id,
             path=summary.path,
@@ -366,129 +365,137 @@ class AppViewRegistry:
             )
             return self._block_dto(blk, label=label, now_ns=now_ns, error=(msg, code, None))
 
-    def _compute_core_metric(self, metric: str, params: Mapping[str, Any]) -> dict[str, Any]:
-        if metric == "scorecard":
-            days_raw = params.get("window_days", 7)
-            days = (
-                int(days_raw) if isinstance(days_raw, int) and not isinstance(days_raw, bool) else 7
-            )
-            agent_raw = params.get("agent_id")
-            agent_id = agent_raw if isinstance(agent_raw, str) and agent_raw.strip() else None
-            sc = compute_scorecard(
-                self._deps.state,
-                agent_id=agent_id,
-                window_days=days,
-                clock=self._clock,
-                repo=self._deps.repo,
-                default_branch=self.default_branch(),
-            )
-            totals = sc.get("company_totals") or {}
-            return {
-                **sc,
-                "items": [
-                    {"label": "Window Days", "value": sc["window_days"]},
-                    {"label": "Total Shifts", "value": totals.get("shifts_total", 0)},
-                    {"label": "Success Rate", "value": totals.get("shift_success_rate")},
-                    {"label": "Work Completed", "value": totals.get("works_completed", 0)},
-                ],
-            }
-        if metric == "budget_status":
-            if self._deps.budget_status_provider is None:
-                return {"available": False, "items": [{"label": "Budget Guard", "value": "n/a"}]}
-            snap = _normalize_arbitrary_mapping(self._deps.budget_status_provider())
-            comp = snap.get("company")
-            if isinstance(comp, Mapping):
-                items: list[dict[str, Any]] = [
-                    {"label": "Enabled", "value": snap.get("enabled", True)},
-                    {"label": "USD Used (Minor)", "value": comp.get("usd_used_minor", 0)},
-                    {"label": "USD Limit (Minor)", "value": comp.get("usd_limit_minor")},
-                    {"label": "Tokens Used", "value": comp.get("tokens_used", 0)},
-                    {"label": "Tokens Limit", "value": comp.get("tokens_limit")},
-                ]
-                by_agent = snap.get("by_agent")
-                if isinstance(by_agent, list):
-                    items.append({"label": "Active Agents", "value": len(by_agent)})
-            else:
-                items = [
-                    {"label": k.replace("_", " ").title(), "value": v}
-                    for k, v in snap.items()
-                    if isinstance(v, (str, int, float, bool))
-                ]
-            return {**snap, "items": items}
-        if metric == "work_summary":
-            with self._deps.state.begin_read() as ro:
-                rows = list(ro.collab.list_work_items(limit=_WORK_SUMMARY_QUERY_LIMIT))
-            cov = CoverageAccumulator()
-            cov.observe_bounded_query(
-                "work_items", returned=len(rows), limit=_WORK_SUMMARY_QUERY_LIMIT
-            )
-            by_status: dict[str, int] = {}
-            by_kind: dict[str, int] = {}
-            for w in rows:
-                by_status[w.status] = by_status.get(w.status, 0) + 1
-                by_kind[w.kind] = by_kind.get(w.kind, 0) + 1
-            total_label = "Total Work (Sampled)" if cov.status == "partial" else "Total Work"
-            summary_items: list[dict[str, Any]] = [
-                {"label": total_label, "value": len(rows)},
-                {"label": "Open", "value": by_status.get("open", 0)},
-                {"label": "In Progress", "value": by_status.get("in_progress", 0)},
-                {"label": "Done", "value": by_status.get("done", 0)},
+    def _compute_scorecard_metric(self, params: Mapping[str, object]) -> dict[str, object]:
+        days_raw = params.get("window_days", 7)
+        days = int(days_raw) if isinstance(days_raw, int) and not isinstance(days_raw, bool) else 7
+        agent_raw = params.get("agent_id")
+        agent_id = agent_raw if isinstance(agent_raw, str) and agent_raw.strip() else None
+        sc = compute_scorecard(
+            self._deps.state,
+            agent_id=agent_id,
+            window_days=days,
+            clock=self._clock,
+            repo=self._deps.repo,
+            default_branch=self.default_branch(),
+        )
+        totals = sc.get("company_totals") or {}
+        return {
+            **sc,
+            "items": [
+                {"label": "Window Days", "value": sc["window_days"]},
+                {"label": "Total Shifts", "value": totals.get("shifts_total", 0)},
+                {"label": "Success Rate", "value": totals.get("shift_success_rate")},
+                {"label": "Work Completed", "value": totals.get("works_completed", 0)},
+            ],
+        }
+
+    def _compute_budget_status_metric(self) -> dict[str, object]:
+        if self._deps.budget_status_provider is None:
+            return {"available": False, "items": [{"label": "Budget Guard", "value": "n/a"}]}
+        snap = _normalize_arbitrary_mapping(self._deps.budget_status_provider())
+        comp = snap.get("company")
+        if isinstance(comp, Mapping):
+            items: list[dict[str, object]] = [
+                {"label": "Enabled", "value": snap.get("enabled", True)},
+                {"label": "USD Used (Minor)", "value": comp.get("usd_used_minor", 0)},
+                {"label": "USD Limit (Minor)", "value": comp.get("usd_limit_minor")},
+                {"label": "Tokens Used", "value": comp.get("tokens_used", 0)},
+                {"label": "Tokens Limit", "value": comp.get("tokens_limit")},
             ]
-            if cov.status != "complete":
-                summary_items.append({"label": "Coverage", "value": cov.status})
-            return {
-                "total": len(rows),
-                "by_status": by_status,
-                "by_kind": by_kind,
-                "coverage": cov.to_dict(),
-                "items": summary_items,
-            }
+            by_agent = snap.get("by_agent")
+            if isinstance(by_agent, list):
+                items.append({"label": "Active Agents", "value": len(by_agent)})
+        else:
+            items = [
+                {"label": k.replace("_", " ").title(), "value": v}
+                for k, v in snap.items()
+                if isinstance(v, (str, int, float, bool))
+            ]
+        return {**snap, "items": items}
+
+    def _compute_work_summary_metric(self) -> dict[str, object]:
+        with self._deps.state.begin_read() as ro:
+            rows = list(ro.collab.list_work_items(limit=_WORK_SUMMARY_QUERY_LIMIT))
+        cov = CoverageAccumulator()
+        cov.observe_bounded_query("work_items", returned=len(rows), limit=_WORK_SUMMARY_QUERY_LIMIT)
+        by_status: dict[str, int] = {}
+        by_kind: dict[str, int] = {}
+        for w in rows:
+            by_status[w.status] = by_status.get(w.status, 0) + 1
+            by_kind[w.kind] = by_kind.get(w.kind, 0) + 1
+        total_label = "Total Work (Sampled)" if cov.status == "partial" else "Total Work"
+        summary_items: list[dict[str, object]] = [
+            {"label": total_label, "value": len(rows)},
+            {"label": "Open", "value": by_status.get("open", 0)},
+            {"label": "In Progress", "value": by_status.get("in_progress", 0)},
+            {"label": "Done", "value": by_status.get("done", 0)},
+        ]
+        if cov.status != "complete":
+            summary_items.append({"label": "Coverage", "value": cov.status})
+        return {
+            "total": len(rows),
+            "by_status": by_status,
+            "by_kind": by_kind,
+            "coverage": cov.to_dict(),
+            "items": summary_items,
+        }
+
+    def _compute_readiness_summary_metric(self) -> dict[str, object]:
+        repo_ok, repo_err = self._deps.repo.is_available()
+        with self._deps.state.begin_read() as ro:
+            active_agents = len(ro.agents.list(status="active"))
+            connectors = ro.connectors.list_connectors()
+            active_conns = sum(1 for c in connectors if c.status == "active")
+            unknown_rows = list(
+                ro.connectors.list_outbox(
+                    states=("outcome_unknown",), limit=_READINESS_QUEUE_QUERY_LIMIT
+                )
+            )
+            dead_rows = list(
+                ro.scheduler.list_inbox_items(
+                    state="dead_letter", limit=_READINESS_QUEUE_QUERY_LIMIT
+                )
+            )
+        rcov = CoverageAccumulator()
+        rcov.observe_bounded_query(
+            "outcome_unknown_outbox",
+            returned=len(unknown_rows),
+            limit=_READINESS_QUEUE_QUERY_LIMIT,
+        )
+        rcov.observe_bounded_query(
+            "dead_letter_inbox", returned=len(dead_rows), limit=_READINESS_QUEUE_QUERY_LIMIT
+        )
+        unknown_outbox = len(unknown_rows)
+        dead_letters = len(dead_rows)
+        paused = bool(self._deps.pause_guard is not None and self._deps.pause_guard.is_paused())
+        return {
+            "mode": "baseline",
+            "repo_available": repo_ok,
+            "repo_error": repo_err,
+            "active_agents": active_agents,
+            "active_connectors": active_conns,
+            "outcome_unknown_count": unknown_outbox,
+            "dead_letter_count": dead_letters,
+            "company_paused": paused,
+            "coverage": rcov.to_dict(),
+            "items": [
+                {"label": "Repo Available", "value": repo_ok},
+                {"label": "Active Agents", "value": active_agents},
+                {"label": "Active Connectors", "value": active_conns},
+                {"label": "Outcome Unknown", "value": unknown_outbox},
+                {"label": "Dead Letters", "value": dead_letters},
+            ],
+        }
+
+    def _compute_core_metric(self, metric: str, params: Mapping[str, object]) -> dict[str, object]:
+        if metric == "scorecard":
+            return self._compute_scorecard_metric(params)
+        if metric == "budget_status":
+            return self._compute_budget_status_metric()
+        if metric == "work_summary":
+            return self._compute_work_summary_metric()
         if metric == "readiness_summary":
-            repo_ok, repo_err = self._deps.repo.is_available()
-            with self._deps.state.begin_read() as ro:
-                active_agents = len(ro.agents.list(status="active"))
-                connectors = ro.connectors.list_connectors()
-                active_conns = sum(1 for c in connectors if c.status == "active")
-                unknown_rows = list(
-                    ro.connectors.list_outbox(
-                        states=("outcome_unknown",), limit=_READINESS_QUEUE_QUERY_LIMIT
-                    )
-                )
-                dead_rows = list(
-                    ro.scheduler.list_inbox_items(
-                        state="dead_letter", limit=_READINESS_QUEUE_QUERY_LIMIT
-                    )
-                )
-            rcov = CoverageAccumulator()
-            rcov.observe_bounded_query(
-                "outcome_unknown_outbox",
-                returned=len(unknown_rows),
-                limit=_READINESS_QUEUE_QUERY_LIMIT,
-            )
-            rcov.observe_bounded_query(
-                "dead_letter_inbox", returned=len(dead_rows), limit=_READINESS_QUEUE_QUERY_LIMIT
-            )
-            unknown_outbox = len(unknown_rows)
-            dead_letters = len(dead_rows)
-            paused = bool(self._deps.pause_guard is not None and self._deps.pause_guard.is_paused())
-            return {
-                "mode": "baseline",
-                "repo_available": repo_ok,
-                "repo_error": repo_err,
-                "active_agents": active_agents,
-                "active_connectors": active_conns,
-                "outcome_unknown_count": unknown_outbox,
-                "dead_letter_count": dead_letters,
-                "company_paused": paused,
-                "coverage": rcov.to_dict(),
-                "items": [
-                    {"label": "Repo Available", "value": repo_ok},
-                    {"label": "Active Agents", "value": active_agents},
-                    {"label": "Active Connectors", "value": active_conns},
-                    {"label": "Outcome Unknown", "value": unknown_outbox},
-                    {"label": "Dead Letters", "value": dead_letters},
-                ],
-            }
+            return self._compute_readiness_summary_metric()
         raise ValidationFailedError(f"Core metric '{metric}' is not allowlisted.")
 
     def _render_core_metric_block(

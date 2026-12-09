@@ -254,9 +254,11 @@ def format_budget_pressure_md(notices: Sequence[Mapping[str, Any]]) -> str:
         return ""
     lines = [
         "## Budget Pressure",
-        "You are approaching an active budget ceiling (>= 80% utilized). "
-        "Prioritize wrapping up the current milestone cleanly, persisting progress, "
-        "and exiting without speculative extra turns:",
+        (
+            "You are approaching an active budget ceiling (>= 80% utilized). "
+            "Prioritize wrapping up the current milestone cleanly, persisting progress, "
+            "and exiting without speculative extra turns:"
+        ),
     ]
     for notice in notices:
         msg = str(notice.get("message") or "").strip()

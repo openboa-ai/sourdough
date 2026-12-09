@@ -1,6 +1,6 @@
-import { useMemo, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Badge, Button, EmptyResult, Notice, Progress, Status, Tabs } from "@openboa/yogurt";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMemo, useState } from "react";
 import { AdminApiError } from "../../api/client";
 import type {
   OperationalSignalItem,
@@ -49,12 +49,7 @@ function fmtDays(days: number | null | undefined): string {
 }
 
 function humanIntentLabel(key: string): string {
-  return (
-    INTENT_LABELS[key] ??
-    key
-      .replace(/_/g, " ")
-      .replace(/\b\w/g, (ch) => ch.toUpperCase())
-  );
+  return INTENT_LABELS[key] ?? key.replace(/_/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase());
 }
 
 const COVERAGE_RANK: Record<"complete" | "partial" | "unknown", number> = {
@@ -120,9 +115,7 @@ function formatSignalToast(verb: "Acknowledged" | "Resolved", sig: OperationalSi
   return ref ? `${verb} ${sig.category} signal (${ref}).` : `${verb} ${sig.category} signal.`;
 }
 
-function durableSignalTone(
-  sig: OperationalSignalItem,
-): "danger" | "warning" | "success" | "brand" {
+function durableSignalTone(sig: OperationalSignalItem): "danger" | "warning" | "success" | "brand" {
   if (sig.severity === "danger") return "danger";
   if (sig.severity === "warning") return "warning";
   if (sig.category === "delight") return "success";
@@ -395,11 +388,7 @@ export function CompanyEffectivenessView() {
             tone="warning"
             title="Could not load company scorecard"
             action={
-              <Button
-                size="compact"
-                emphasis="quiet"
-                onClick={() => void scorecardQuery.refetch()}
-              >
+              <Button size="compact" emphasis="quiet" onClick={() => void scorecardQuery.refetch()}>
                 Retry
               </Button>
             }
@@ -490,9 +479,7 @@ export function CompanyEffectivenessView() {
 
               <div className="sd-kpi-cell">
                 <span className="sd-kpi-label">Autonomy ratio</span>
-                <span className="sd-kpi-val sd-tabular">
-                  {fmtRatio(throughput.autonomy_ratio)}
-                </span>
+                <span className="sd-kpi-val sd-tabular">{fmtRatio(throughput.autonomy_ratio)}</span>
                 <span className="sd-muted-small sd-tabular">
                   {throughput.board_elicitations} Board elicitation
                   {throughput.board_elicitations === 1 ? "" : "s"}
@@ -583,10 +570,18 @@ export function CompanyEffectivenessView() {
                   <thead>
                     <tr>
                       <th scope="col">Initiative</th>
-                      <th scope="col" data-align="right">Subtasks</th>
-                      <th scope="col" data-align="right">Unique shifts</th>
-                      <th scope="col" data-align="right">Tokens</th>
-                      <th scope="col" data-align="right">API spend</th>
+                      <th scope="col" data-align="right">
+                        Subtasks
+                      </th>
+                      <th scope="col" data-align="right">
+                        Unique shifts
+                      </th>
+                      <th scope="col" data-align="right">
+                        Tokens
+                      </th>
+                      <th scope="col" data-align="right">
+                        API spend
+                      </th>
                       <th scope="col">Outcome</th>
                     </tr>
                   </thead>
@@ -651,10 +646,18 @@ export function CompanyEffectivenessView() {
                   <thead>
                     <tr>
                       <th scope="col">Router reason</th>
-                      <th scope="col" data-align="right">Requests</th>
-                      <th scope="col" data-align="right">Cache hit</th>
-                      <th scope="col" data-align="right">Input tok</th>
-                      <th scope="col" data-align="right">API spend</th>
+                      <th scope="col" data-align="right">
+                        Requests
+                      </th>
+                      <th scope="col" data-align="right">
+                        Cache hit
+                      </th>
+                      <th scope="col" data-align="right">
+                        Input tok
+                      </th>
+                      <th scope="col" data-align="right">
+                        API spend
+                      </th>
                     </tr>
                   </thead>
                   <tbody>
@@ -692,11 +695,21 @@ export function CompanyEffectivenessView() {
                 <thead>
                   <tr>
                     <th scope="col">Employee</th>
-                    <th scope="col" data-align="right">Shifts</th>
-                    <th scope="col" data-align="right">Success</th>
-                    <th scope="col" data-align="right">First-pass</th>
-                    <th scope="col" data-align="right">Cache hit</th>
-                    <th scope="col" data-align="right">Denials</th>
+                    <th scope="col" data-align="right">
+                      Shifts
+                    </th>
+                    <th scope="col" data-align="right">
+                      Success
+                    </th>
+                    <th scope="col" data-align="right">
+                      First-pass
+                    </th>
+                    <th scope="col" data-align="right">
+                      Cache hit
+                    </th>
+                    <th scope="col" data-align="right">
+                      Denials
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
@@ -812,8 +825,7 @@ export function CompanyEffectivenessView() {
                 const resolvingThis =
                   resolveSignalMutation.isPending &&
                   resolveSignalMutation.variables?.signalId === sig.signal_id;
-                const anyMutating =
-                  ackSignalMutation.isPending || resolveSignalMutation.isPending;
+                const anyMutating = ackSignalMutation.isPending || resolveSignalMutation.isPending;
                 const remediationWorkId = extractRemediationWorkId(sig);
 
                 return (
@@ -866,9 +878,7 @@ export function CompanyEffectivenessView() {
                         pending={resolvingThis}
                         pendingLabel="Resolving"
                         disabled={anyMutating}
-                        onClick={() =>
-                          resolveSignalMutation.mutate({ signalId: sig.signal_id })
-                        }
+                        onClick={() => resolveSignalMutation.mutate({ signalId: sig.signal_id })}
                       >
                         Resolve
                       </Button>
@@ -886,12 +896,7 @@ export function CompanyEffectivenessView() {
                     </div>
                     <span className="sd-label">{sig.summary}</span>
                   </div>
-                  <Button
-                    type="button"
-                    size="compact"
-                    emphasis="quiet"
-                    onClick={sig.onAction}
-                  >
+                  <Button type="button" size="compact" emphasis="quiet" onClick={sig.onAction}>
                     {sig.actionLabel}
                   </Button>
                 </div>

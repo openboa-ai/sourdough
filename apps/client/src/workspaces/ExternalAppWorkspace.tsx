@@ -1,19 +1,10 @@
+import { Badge, Button, Card, EmptyResult, Inline, Notice, Stack, Text } from "@openboa/yogurt";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  Badge,
-  Button,
-  Card,
-  EmptyResult,
-  Inline,
-  Notice,
-  Stack,
-  Text,
-} from "@openboa/yogurt";
 import type { ConnectorViewResponse } from "../api/types";
 import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
 import { CompanyWidgetView } from "../connectors/CompanyWidgetView";
 import { ConnectorAccessPanel } from "../connectors/ConnectorAccessPanel";
-import { WidgetGridRenderer, type WidgetGridItem } from "../connectors/WidgetGridRenderer";
+import { type WidgetGridItem, WidgetGridRenderer } from "../connectors/WidgetGridRenderer";
 import { useCompany } from "../state/companyStore";
 import { formatRelativeNs } from "../state/format";
 
@@ -258,11 +249,7 @@ export function ExternalAppWorkspace() {
           </Inline>
 
           <Inline gap={8}>
-            <Button
-              size="compact"
-              emphasis="quiet"
-              onClick={() => openAppSettings(connector.name)}
-            >
+            <Button size="compact" emphasis="quiet" onClick={() => openAppSettings(connector.name)}>
               Settings
             </Button>
             <Button

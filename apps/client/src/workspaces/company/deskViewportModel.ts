@@ -11,11 +11,12 @@ import type {
   UsageRecordItem,
   WorkItem,
 } from "../../api/types";
-import type { CompanyDataState } from "../../state/snapshotStore";
 import {
+  type AgentModelProfile,
   agentDisplayName,
   agentRoleLabel,
   avatarPropsForAgent,
+  type DerivedEmployeeSummary,
   deriveEmployeeSummary,
   findOperatingCashAccount,
   formatCompactTokens,
@@ -24,10 +25,9 @@ import {
   isBoardEscalatedWork,
   normalizeAgentId,
   resolveAgentModelProfile,
-  type AgentModelProfile,
-  type DerivedEmployeeSummary,
 } from "../../state/format";
 import type { AgentConnectionEdge, AgentConnectionGraph } from "../../state/graph";
+import type { CompanyDataState } from "../../state/snapshotStore";
 
 export type DeskViewportMode =
   | "boot"
@@ -203,8 +203,7 @@ function extractLedgerRows(
   usageRecords: readonly UsageRecordItem[],
   escalatedWork: WorkItem | null,
 ): DeskLedgerRow[] {
-  const apiExponent =
-    usageRecords.find((u) => u.minor_exponent != null)?.minor_exponent ?? 6;
+  const apiExponent = usageRecords.find((u) => u.minor_exponent != null)?.minor_exponent ?? 6;
   const rows: DeskLedgerRow[] = [];
   for (const acc of accounts.slice(0, 3)) {
     const exp = acc.minor_exponent ?? 6;
@@ -253,7 +252,10 @@ function extractLedgerRows(
         code: prov.slice(0, 4).toUpperCase(),
         label: `${prov} compute`,
         col1: formatCompactTokens(v.tokens),
-        col2: v.mode === "subscription" && v.cost === 0 ? "SUB" : shortMoney(v.cost, "USD", apiExponent),
+        col2:
+          v.mode === "subscription" && v.cost === 0
+            ? "SUB"
+            : shortMoney(v.cost, "USD", apiExponent),
         col3: v.mode === "subscription" ? "flat" : "API",
       });
     }
@@ -286,7 +288,8 @@ function buildTraceLines(
   for (const ev of recentPulses) {
     const payload = ev.payload ?? {};
     const action = typeof payload.action === "string" ? payload.action : ev.event_type;
-    const resource = typeof payload.resource === "string" ? payload.resource : ev.resource_ref ?? "";
+    const resource =
+      typeof payload.resource === "string" ? payload.resource : (ev.resource_ref ?? "");
     lines.push({
       tone: ev.event_type.includes("failed") ? "danger" : "live",
       glyph: ev.event_type.includes("failed") ? "!" : "→",
@@ -368,9 +371,10 @@ export function buildAgentDeskViewport({
     timers: data.timers,
     activePauses,
   });
-  const configuredProfiles = (data.configSnapshot?.config?.execution_profiles ?? null) as
-    | Record<string, { provider?: string; model?: string; billing_mode?: string }>
-    | null;
+  const configuredProfiles = (data.configSnapshot?.config?.execution_profiles ?? null) as Record<
+    string,
+    { provider?: string; model?: string; billing_mode?: string }
+  > | null;
   const model = resolveAgentModelProfile(agent, data.usageRecords, configuredProfiles);
   const av = avatarPropsForAgent(agentId, data.agents);
   const name = agentDisplayName(agent);
@@ -382,10 +386,12 @@ export function buildAgentDeskViewport({
   const latestShift = runningShift ?? agentShifts[0] ?? null;
 
   const ownedOpen = data.workItems.filter(
-    (w) => normalizeAgentId(w.assignee_id) === agentId && w.status !== "done" && w.status !== "cancelled",
+    (w) =>
+      normalizeAgentId(w.assignee_id) === agentId &&
+      w.status !== "done" &&
+      w.status !== "cancelled",
   );
-  const escalatedWork =
-    ownedOpen.find((w) => isBoardEscalatedWork(w, data.agents)) ?? null;
+  const escalatedWork = ownedOpen.find((w) => isBoardEscalatedWork(w, data.agents)) ?? null;
   const blockedWork = ownedOpen.find((w) => w.status === "blocked") ?? null;
   const activeWork =
     escalatedWork ??
@@ -417,7 +423,8 @@ export function buildAgentDeskViewport({
   const cachePct = totalInput > 0 ? Math.round((totalCached / totalInput) * 100) : 0;
 
   const queuedInbox = data.inboxItems.filter(
-    (i) => normalizeAgentId(i.agent_id) === agentId && (i.state === "queued" || i.state === "running"),
+    (i) =>
+      normalizeAgentId(i.agent_id) === agentId && (i.state === "queued" || i.state === "running"),
   );
   const deadLetters = data.inboxItems.filter(
     (i) => normalizeAgentId(i.agent_id) === agentId && i.state === "dead_letter",
@@ -435,7 +442,10 @@ export function buildAgentDeskViewport({
       if (u.input_tokens > 0 && u.cached_tokens !== undefined) {
         return Math.max(8, Math.min(100, Math.round((u.cached_tokens / u.input_tokens) * 100)));
       }
-      return Math.max(12, Math.min(100, Math.round(((u.input_tokens + u.output_tokens) / 20_000) * 100)));
+      return Math.max(
+        12,
+        Math.min(100, Math.round(((u.input_tokens + u.output_tokens) / 20_000) * 100)),
+      );
     });
 
   // Real code / git lines
@@ -448,13 +458,17 @@ export function buildAgentDeskViewport({
   if (latestShift?.receipt?.branches_pushed?.[0]) {
     codeLines.push(`git ${latestShift.receipt.branches_pushed[0]}`);
   } else if (agentCommits[0]) {
-    codeLines.push(`commit ${agentCommits[0].sha.slice(0, 7)} · ${agentCommits[0].subject.slice(0, 26)}`);
+    codeLines.push(
+      `commit ${agentCommits[0].sha.slice(0, 7)} · ${agentCommits[0].subject.slice(0, 26)}`,
+    );
   }
   for (const fp of changedFiles.slice(0, 2)) {
     codeLines.push(`M ${fp.replace(/^agents\/[^/]+\//, "")}`);
   }
   if (codeLines.length < 3) {
-    for (const f of deskFiles.filter((x) => CODE_EXT_RE.test(x.path)).slice(0, 3 - codeLines.length)) {
+    for (const f of deskFiles
+      .filter((x) => CODE_EXT_RE.test(x.path))
+      .slice(0, 3 - codeLines.length)) {
       codeLines.push(`  ${f.path.replace(prefix, "")}`);
     }
   }
@@ -499,7 +513,9 @@ export function buildAgentDeskViewport({
   let mode: DeskViewportMode = "brief";
   const justBooted =
     (agentShifts.length === 0 && queuedInbox.length > 0) ||
-    (runningShift !== null && nowMs - runningShift.started_at_ns / 1e6 < 8_000 && agentShifts.length <= 1);
+    (runningShift !== null &&
+      nowMs - runningShift.started_at_ns / 1e6 < 8_000 &&
+      agentShifts.length <= 1);
 
   if (blockedWork || deadLetters.length > 0 || latestFailed) {
     mode = "blocked";
@@ -507,7 +523,12 @@ export function buildAgentDeskViewport({
     mode = "boot";
   } else if (hasLedgerActivity && ledgerRows.length > 0) {
     mode = "ledger";
-  } else if (hasCodeFiles && (changedFiles.length > 0 || agentCommits.length > 0 || /eng|dev|code/i.test(`${agentId} ${role}`))) {
+  } else if (
+    hasCodeFiles &&
+    (changedFiles.length > 0 ||
+      agentCommits.length > 0 ||
+      /eng|dev|code/i.test(`${agentId} ${role}`))
+  ) {
     mode = "code";
   } else if (usageSeries.length >= 3 && !isCeo) {
     mode = "usage_series";
@@ -551,7 +572,9 @@ export function buildAgentDeskViewport({
     Boolean(escalatedWork) ||
     mode === "blocked" ||
     mode === "boot" ||
-    ownedOpen.some((w) => w.status === "in_progress" || w.status === "needs_input" || w.status === "in_review");
+    ownedOpen.some(
+      (w) => w.status === "in_progress" || w.status === "needs_input" || w.status === "in_review",
+    );
 
   const billingTag = model.billingMode === "subscription" ? "SUB" : "API";
   const modelShortName = model.model || model.displayLabel || agent.provider;
@@ -563,9 +586,9 @@ export function buildAgentDeskViewport({
       ? "Mounting isolated Desk…"
       : mode === "blocked"
         ? blockedTitle || "Needs Board intervention"
-        : activeWork?.title ??
+        : (activeWork?.title ??
           latestShift?.receipt?.outcome_summary ??
-          (nextTimer ? `Next: ${nextTimer.label}` : `${deskFiles.length} Desk files ready`);
+          (nextTimer ? `Next: ${nextTimer.label}` : `${deskFiles.length} Desk files ready`));
 
   const peerIds = [...(connectionGraph.peersByAgent.get(agentId) ?? [])];
   const edges = connectionGraph.edges.filter((e) => e.from === agentId || e.to === agentId);
@@ -658,7 +681,8 @@ export function buildAgentDeskViewport({
     if (!otherAgent) continue;
     const existing = relayPeerMap.get(otherId);
     if (existing) {
-      existing.direction = existing.direction !== (isOut ? "out" : "in") ? "both" : existing.direction;
+      existing.direction =
+        existing.direction !== (isOut ? "out" : "in") ? "both" : existing.direction;
       existing.active = existing.active || e.active;
     } else {
       relayPeerMap.set(otherId, {
@@ -673,16 +697,13 @@ export function buildAgentDeskViewport({
   const relayPeers = [...relayPeerMap.values()].slice(0, 3);
 
   // Real Finance KPI strip (strictly from real ledger accounts & usage summary)
-  const apiExponent =
-    data.usageRecords.find((u) => u.minor_exponent != null)?.minor_exponent ?? 6;
+  const apiExponent = data.usageRecords.find((u) => u.minor_exponent != null)?.minor_exponent ?? 6;
   const financeKpis: DeskKpiMetric[] = [];
   const cashAcc = findOperatingCashAccount(data.accounts);
   const cashExponent = cashAcc?.minor_exponent ?? 6;
   if (cashAcc) {
     const netCash = cashAcc.posted_debit_minor - cashAcc.posted_credit_minor;
-    const parts = splitCurrencyParts(
-      formatMinorAmount(netCash, cashAcc.currency, cashExponent),
-    );
+    const parts = splitCurrencyParts(formatMinorAmount(netCash, cashAcc.currency, cashExponent));
     financeKpis.push({ label: "Operating cash", value: parts.main, frac: parts.frac });
   }
   const mtdApiMinor =
@@ -702,19 +723,26 @@ export function buildAgentDeskViewport({
     cashMajor > 0
       ? Math.max(6, Math.min(100, Math.round((spendMajor / cashMajor) * 100)))
       : data.transactions.length > 0
-        ? Math.min(100, Math.round(((data.transactions.length - pendingTxCount) / data.transactions.length) * 100))
+        ? Math.min(
+            100,
+            Math.round(
+              ((data.transactions.length - pendingTxCount) / data.transactions.length) * 100,
+            ),
+          )
         : 0;
 
   // Real usage excerpt & recent runs (for Research / Analyst mode & Semi-Detail)
   const usageExcerpt =
-    (activeWork?.description ?? "").replace(/[#*`>_]/g, "").trim().slice(0, 140) ||
+    (activeWork?.description ?? "")
+      .replace(/[#*`>_]/g, "")
+      .trim()
+      .slice(0, 140) ||
     latestShift?.receipt?.outcome_summary ||
     agent.mission ||
     "";
 
   const recentRuns: DeskRunEntry[] = agentShifts.slice(0, 3).map((sh) => {
-    const tok =
-      (sh.receipt?.input_tokens ?? 0) + (sh.receipt?.output_tokens ?? 0);
+    const tok = (sh.receipt?.input_tokens ?? 0) + (sh.receipt?.output_tokens ?? 0);
     return {
       id: sh.shift_id,
       label:
@@ -729,8 +757,16 @@ export function buildAgentDeskViewport({
   const hasAgentsMd = deskFiles.some((f) => f.path.endsWith("/AGENTS.md"));
   const mountSteps: DeskMountStep[] = [
     { label: `Mount ${prefix}AGENTS.md`, done: hasAgentsMd, active: !hasAgentsMd },
-    { label: "Bind scoped tools & policy", done: hasAgentsMd && Boolean(runningShift), active: hasAgentsMd && !runningShift },
-    { label: "Start first isolated shift", done: agentShifts.length > 0 && !runningShift, active: Boolean(runningShift) },
+    {
+      label: "Bind scoped tools & policy",
+      done: hasAgentsMd && Boolean(runningShift),
+      active: hasAgentsMd && !runningShift,
+    },
+    {
+      label: "Start first isolated shift",
+      done: agentShifts.length > 0 && !runningShift,
+      active: Boolean(runningShift),
+    },
   ];
 
   const shiftRhythm = buildShiftRhythm24h(agentShifts, nowMs);
@@ -778,7 +814,9 @@ export function buildAgentDeskViewport({
     briefDone: !runningShift && ownedOpen.length === 0 && agentShifts.length > 0,
     blockedTitle: blockedTitle || "Action blocked",
     blockedDetail: blockedDetail || "Inspect trace in Semi-Detail",
-    standbyLabel: nextTimer ? `NEXT ${formatWakeShort(nextTimer.due_at_ns, nowMs).toUpperCase()}` : "STANDBY",
+    standbyLabel: nextTimer
+      ? `NEXT ${formatWakeShort(nextTimer.due_at_ns, nowMs).toUpperCase()}`
+      : "STANDBY",
     standbySub: `AGENTS.md · ${deskFiles.length} files`,
     shiftRhythm,
     recentTrace,

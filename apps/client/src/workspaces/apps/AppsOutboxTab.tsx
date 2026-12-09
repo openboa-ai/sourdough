@@ -1,5 +1,5 @@
-import { useState } from "react";
 import { Button, EmptyResult, Status } from "@openboa/yogurt";
+import { useState } from "react";
 import { ConsequenceConfirmDialog } from "../../components/ConsequenceConfirmDialog";
 import { useCompany } from "../../state/companyStore";
 import { humanActorName } from "../../state/format";
@@ -87,9 +87,7 @@ export function AppsOutboxTab() {
 
       <section>
         <div className="sd-section-head">
-          <span className="sd-section-title">
-            External action outbox ({data.outbox.length})
-          </span>
+          <span className="sd-section-title">External action outbox ({data.outbox.length})</span>
         </div>
 
         {data.outbox.length === 0 ? (
@@ -102,7 +100,9 @@ export function AppsOutboxTab() {
                   <th scope="col">Action</th>
                   <th scope="col">Actor</th>
                   <th scope="col">State</th>
-                  <th scope="col" data-align="right">Resolution</th>
+                  <th scope="col" data-align="right">
+                    Resolution
+                  </th>
                 </tr>
               </thead>
               <tbody>
@@ -220,8 +220,9 @@ export function AppsOutboxTab() {
                         }
                         label={
                           conn.inbound_mode === "stream"
-                            ? conn.stream_status ?? "starting"
-                            : conn.webhook_secret_present === false && conn.inbound_mode === "webhook"
+                            ? (conn.stream_status ?? "starting")
+                            : conn.webhook_secret_present === false &&
+                                conn.inbound_mode === "webhook"
                               ? "webhook secret missing"
                               : "listening"
                         }

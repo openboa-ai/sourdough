@@ -1,4 +1,3 @@
-import { useEffect, useMemo, useState } from "react";
 import {
   Badge,
   Button,
@@ -11,6 +10,7 @@ import {
   Tabs,
   Textarea,
 } from "@openboa/yogurt";
+import { useEffect, useMemo, useState } from "react";
 import type { EmployeeDeskTab, RepoFileContent } from "../../api/types";
 import { ConsequenceConfirmDialog } from "../../components/ConsequenceConfirmDialog";
 import { useCompany } from "../../state/companyStore";
@@ -41,14 +41,19 @@ const OVERRIDE_MODE_OPTIONS = [
   { id: "interrupt_redirect", label: "Interrupt active work" },
 ];
 
-function build24hBuckets(shifts: ReadonlyArray<{ started_at_ns: number; status: string }>): number[] {
+function build24hBuckets(
+  shifts: ReadonlyArray<{ started_at_ns: number; status: string }>,
+): number[] {
   const buckets = new Array<number>(20).fill(0);
   const nowNs = Date.now() * 1_000_000;
   const windowNs = 24 * 60 * 60 * 1000 * 1_000_000;
   const startNs = nowNs - windowNs;
   for (const s of shifts) {
     if (s.started_at_ns < startNs) continue;
-    const idx = Math.min(19, Math.max(0, Math.floor(((s.started_at_ns - startNs) / windowNs) * 20)));
+    const idx = Math.min(
+      19,
+      Math.max(0, Math.floor(((s.started_at_ns - startNs) / windowNs) * 20)),
+    );
     buckets[idx] = s.status === "running" ? 2 : Math.max(buckets[idx], 1);
   }
   return buckets;
@@ -98,9 +103,7 @@ export function EmployeeDeskPage({
 
   const agentWork = useMemo(
     () =>
-      agent
-        ? data.workItems.filter((w) => normalizeAgentId(w.assignee_id) === agent.agent_id)
-        : [],
+      agent ? data.workItems.filter((w) => normalizeAgentId(w.assignee_id) === agent.agent_id) : [],
     [data.workItems, agent],
   );
   const agentTimers = useMemo(
@@ -134,7 +137,7 @@ export function EmployeeDeskPage({
     );
     const mine = data.usageRecords.filter((u) => normalizeAgentId(u.agent_id) === agent.agent_id);
     const minor = mine.reduce(
-      (s, u) => s + (u.billing_mode === "api_usage" ? u.cost_minor ?? 0 : 0),
+      (s, u) => s + (u.billing_mode === "api_usage" ? (u.cost_minor ?? 0) : 0),
       0,
     );
     const input = mine.reduce((s, u) => s + u.input_tokens, 0);
@@ -252,9 +255,10 @@ export function EmployeeDeskPage({
   const displayName = agentDisplayName(agent);
   const roleLabel = agentRoleLabel(agent);
   const runtimeLabel = humanRuntimeLabel(agent.provider, agent.adapter);
-  const configuredProfiles = (data.configSnapshot?.config?.execution_profiles ?? null) as
-    | Record<string, { provider?: string; model?: string; billing_mode?: string }>
-    | null;
+  const configuredProfiles = (data.configSnapshot?.config?.execution_profiles ?? null) as Record<
+    string,
+    { provider?: string; model?: string; billing_mode?: string }
+  > | null;
   const modelProfile = resolveAgentModelProfile(agent, data.usageRecords, configuredProfiles);
   const badgeLabel = modelProfile.model ? modelProfile.fullLabel : runtimeLabel;
 
@@ -433,7 +437,9 @@ export function EmployeeDeskPage({
                   priorities stay aligned.
                 </Notice>
                 <DisclosureRow label={`Emergency Board override: steer ${displayName} directly`}>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 10, paddingTop: 10 }}>
+                  <div
+                    style={{ display: "flex", flexDirection: "column", gap: 10, paddingTop: 10 }}
+                  >
                     <Textarea
                       label={`Direct override instruction for ${displayName}`}
                       hiddenLabel

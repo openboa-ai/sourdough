@@ -33,10 +33,11 @@ def _extract_tool_calls(
 ) -> list[tuple[str, dict[str, Any]]]:
     calls: list[tuple[str, dict[str, Any]]] = []
     if protocol == "anthropic":
-        for block in response.get("content") or []:
-            if isinstance(block, dict) and block.get("type") == "tool_use":
-                calls.append((str(block["name"]), dict(block.get("input") or {})))
-        return calls
+        return [
+            (str(block["name"]), dict(block.get("input") or {}))
+            for block in response.get("content") or []
+            if isinstance(block, dict) and block.get("type") == "tool_use"
+        ]
     msg = (response.get("choices") or [{}])[0].get("message") or {}
     for tc in msg.get("tool_calls") or []:
         fn = tc.get("function") or {}

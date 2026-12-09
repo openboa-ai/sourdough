@@ -120,7 +120,7 @@ def clamp_operating_defaults(
 
 def _check_set_hard_control(key: str, base_val: Any, prop_val: Any, violations: list[str]) -> None:
     if isinstance(base_val, list) and isinstance(prop_val, list):
-        removed = sorted(set(str(x) for x in base_val) - set(str(x) for x in prop_val))
+        removed = sorted({str(x) for x in base_val} - {str(x) for x in prop_val})
         if removed:
             violations.append(
                 f"Hard control '{key}' cannot drop existing entries: {', '.join(removed[:5])}."
@@ -503,8 +503,10 @@ def _validate_checks_file_change(
             return [f"{clean}: Hard control file cannot be deleted."]
         if old_m.require_verification_for_merge:
             return [
-                f"{clean}: Hard control 'require_verification_for_merge' cannot be "
-                "weakened by deleting checks manifest."
+                (
+                    f"{clean}: Hard control 'require_verification_for_merge' cannot be "
+                    "weakened by deleting checks manifest."
+                )
             ]
         return []
     try:
@@ -519,8 +521,10 @@ def _validate_checks_file_change(
         return []
     if old_m.require_verification_for_merge and not new_m.require_verification_for_merge:
         return [
-            f"{clean}: Hard control 'require_verification_for_merge' cannot be "
-            "weakened from true to false."
+            (
+                f"{clean}: Hard control 'require_verification_for_merge' cannot be "
+                "weakened from true to false."
+            )
         ]
     return []
 

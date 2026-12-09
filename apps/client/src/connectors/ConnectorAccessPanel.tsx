@@ -1,16 +1,16 @@
-import { useEffect, useMemo, useState } from "react";
 import { Badge, Button, Card, Inline, Notice, Select, Stack, Text } from "@openboa/yogurt";
+import { useEffect, useMemo, useState } from "react";
 import type { ConnectorItem } from "../api/types";
 import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
+import { useCompany } from "../state/companyStore";
+import { agentDisplayName } from "../state/format";
 import {
   arePatternsBlockedByBoundaries,
   computeEffectiveConnectorAccess,
+  type EffectiveEmployeeAccess,
   resolvePermissionPresetsForConnector,
   resourceMatches,
-  type EffectiveEmployeeAccess,
 } from "./connectorAccess";
-import { useCompany } from "../state/companyStore";
-import { agentDisplayName } from "../state/format";
 
 export function ConnectorAccessPanel({ connector }: { connector: ConnectorItem }) {
   const { connected, client, data, refreshAll, pushToast } = useCompany();
@@ -42,8 +42,7 @@ export function ConnectorAccessPanel({ connector }: { connector: ConnectorItem }
     [connector, data.agents, data.policies, data.policyBindings, data.configSnapshot],
   );
 
-  const activePreset =
-    presets.find((p) => p.preset_id === selectedPresetId) ?? presets[0] ?? null;
+  const activePreset = presets.find((p) => p.preset_id === selectedPresetId) ?? presets[0] ?? null;
   const offline = !connected || !client;
 
   const handleGrant = async (row: EffectiveEmployeeAccess) => {

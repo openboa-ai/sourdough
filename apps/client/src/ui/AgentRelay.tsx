@@ -1,5 +1,5 @@
+import { type AgentRelayStep, AgentRelay as YogurtAgentRelay } from "@openboa/yogurt";
 import { useMemo } from "react";
-import { AgentRelay as YogurtAgentRelay, type AgentRelayStep } from "@openboa/yogurt";
 import type { AgentItem } from "../api/types";
 import { avatarPropsForAgent } from "../state/format";
 import type { RelayStep } from "../state/graph";

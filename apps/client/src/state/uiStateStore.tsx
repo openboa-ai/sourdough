@@ -1,16 +1,16 @@
+import { createToaster } from "@openboa/yogurt";
 import {
   createContext,
+  type ReactNode,
   useCallback,
   useContext,
   useEffect,
   useMemo,
   useRef,
   useState,
-  type ReactNode,
 } from "react";
-import { createToaster } from "@openboa/yogurt";
-import { syncDesktopAppearance } from "../api/desktopBridge";
 import { loadAppearance, saveAppearance } from "../api/connection";
+import { syncDesktopAppearance } from "../api/desktopBridge";
 import type {
   ActiveAppView,
   AppearanceMode,
@@ -24,8 +24,8 @@ import type {
   RepoTabMode,
   Route,
   SystemSectionId,
-  WorkViewMode,
   WorkspaceId,
+  WorkViewMode,
 } from "../api/types";
 
 export type { DirectCeoPrefill };
@@ -235,13 +235,20 @@ export function resolveInitialRouteStack(search: string): Route[] {
   if (params.get("route") === "charter") return [root, { kind: "charter" }];
   const widgetPath = params.get("widget");
   if (widgetPath) {
-    return [{ kind: "apps", tab: "views" }, { kind: "company_widget", widgetPath }];
+    return [
+      { kind: "apps", tab: "views" },
+      { kind: "company_widget", widgetPath },
+    ];
   }
   const appConnector = params.get("app");
   if (appConnector) {
     return [
       { kind: "apps", tab: "connectors" },
-      { kind: "app_view", connectorName: appConnector, viewId: params.get("view") ?? "__summary__" },
+      {
+        kind: "app_view",
+        connectorName: appConnector,
+        viewId: params.get("view") ?? "__summary__",
+      },
     ];
   }
   return [root];
@@ -364,7 +371,7 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
     return null;
   }, [activeRoute]);
 
-  const directCeoPrefill = activeRoute.kind === "direct_ceo" ? activeRoute.prefill ?? null : null;
+  const directCeoPrefill = activeRoute.kind === "direct_ceo" ? (activeRoute.prefill ?? null) : null;
   const inspectedAgentId = activeRoute.kind === "employee" ? activeRoute.agentId : null;
 
   const pushRoute = useCallback((route: Route) => {
@@ -404,7 +411,7 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
         forward: [popped, ...prev.forward],
       };
     });
-    if (trigger && trigger.isConnected) {
+    if (trigger?.isConnected) {
       window.requestAnimationFrame(() => {
         trigger.focus();
       });
@@ -458,7 +465,10 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
   const openAppView = useCallback((connectorName: string, viewId: string) => {
     triggerStackRef.current = [];
     setNavHistory({
-      stack: [{ kind: "apps", tab: "connectors" }, { kind: "app_view", connectorName, viewId }],
+      stack: [
+        { kind: "apps", tab: "connectors" },
+        { kind: "app_view", connectorName, viewId },
+      ],
       forward: [],
     });
   }, []);
@@ -466,7 +476,10 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
   const openCompanyWidget = useCallback((widgetPath: string) => {
     triggerStackRef.current = [];
     setNavHistory({
-      stack: [{ kind: "apps", tab: "views" }, { kind: "company_widget", widgetPath }],
+      stack: [
+        { kind: "apps", tab: "views" },
+        { kind: "company_widget", widgetPath },
+      ],
       forward: [],
     });
   }, []);

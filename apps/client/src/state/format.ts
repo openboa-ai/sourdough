@@ -1,8 +1,8 @@
 import {
-  formatCurrencyParts,
-  formatNumber,
   type AgentColor,
   type AgentVariant,
+  formatCurrencyParts,
+  formatNumber,
   type ParsedDiffFile,
 } from "@openboa/yogurt";
 import { getAgentFamily } from "@openboa/yogurt/agent-avatar";
@@ -95,7 +95,10 @@ export function isDesktopWebView(): boolean {
   return new URLSearchParams(window.location.search).get("desktop") === "1";
 }
 
-export function humanActorName(actorId: string | null | undefined, agents: readonly AgentItem[]): string {
+export function humanActorName(
+  actorId: string | null | undefined,
+  agents: readonly AgentItem[],
+): string {
   if (!actorId) return "Unassigned";
   if (actorId === "board:owner" || actorId === "board" || actorId.startsWith("board:")) {
     return "Board Chairman";
@@ -103,9 +106,7 @@ export function humanActorName(actorId: string | null | undefined, agents: reado
   const normalized = normalizeAgentId(actorId) ?? actorId;
   const matched = agents.find((a) => a.agent_id === normalized);
   if (matched) return agentDisplayName(matched);
-  return normalized
-    .replace(/[_-]+/g, " ")
-    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+  return normalized.replace(/[_-]+/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase());
 }
 
 export function isBoardActor(actorId?: string | null): boolean {
@@ -179,8 +180,7 @@ export function findOperatingCashAccount(
   return (
     byPreferred((a) => typeof a.code === "string" && a.code.startsWith("asset:cash")) ??
     byPreferred(
-      (a) =>
-        a.account_type === "asset" && /\bcash\b|\btreasury\b|\bchecking\b/i.test(a.name),
+      (a) => a.account_type === "asset" && /\bcash\b|\btreasury\b|\bchecking\b/i.test(a.name),
     ) ??
     null
   );
@@ -355,7 +355,15 @@ export function humanCron(cronExpr?: string | null): string {
     return `Weekdays at ${pad(hour)}:${pad(min)}`;
   }
   // Weekly on specific day
-  const days = ["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays"];
+  const days = [
+    "Sundays",
+    "Mondays",
+    "Tuesdays",
+    "Wednesdays",
+    "Thursdays",
+    "Fridays",
+    "Saturdays",
+  ];
   if (dom === "*" && mon === "*" && /^\d+$/.test(dow) && /^\d+$/.test(hour) && /^\d+$/.test(min)) {
     const dayLabel = days[Number(dow) % 7] ?? `Day ${dow}`;
     return `${dayLabel} at ${pad(hour)}:${pad(min)}`;
@@ -403,7 +411,10 @@ export function deriveEmployeeSummary(input: {
     activePauses.includes("company:all") || activePauses.includes(`agent:${agent.agent_id}`);
 
   const ownedWork = workItems.filter(
-    (w) => normalizeAgentId(w.assignee_id) === agent.agent_id && w.status !== "done" && w.status !== "cancelled",
+    (w) =>
+      normalizeAgentId(w.assignee_id) === agent.agent_id &&
+      w.status !== "done" &&
+      w.status !== "cancelled",
   );
   const boardElicitWork = ownedWork.find(
     (w) => hasBoardOpenElicitation(w) || w.status === "needs_input",
@@ -420,7 +431,8 @@ export function deriveEmployeeSummary(input: {
   const agentShifts = shifts.filter((s) => normalizeAgentId(s.agent_id) === agent.agent_id);
   const runningShift = agentShifts.find((s) => s.status === "running") ?? null;
   const latestShift = agentShifts[0] ?? null;
-  const latestFailed = latestShift && (latestShift.status === "failed" || latestShift.status === "timed_out");
+  const latestFailed =
+    latestShift && (latestShift.status === "failed" || latestShift.status === "timed_out");
 
   const nextTimer =
     timers.find((t) => normalizeAgentId(t.agent_id) === agent.agent_id && t.status === "active") ??
@@ -519,9 +531,8 @@ export function deriveEmployeeSummary(input: {
   // 5. Actively Working
   if (runningShift) {
     const runningWork =
-      (runningShift.work_id
-        ? workItems.find((w) => w.work_id === runningShift.work_id)
-        : null) ?? activeWork;
+      (runningShift.work_id ? workItems.find((w) => w.work_id === runningShift.work_id) : null) ??
+      activeWork;
     return {
       statusLabel: "Working",
       statusTone: "brand",
@@ -563,7 +574,9 @@ export function deriveEmployeeSummary(input: {
     focusWork: activeWork,
     focusTitle:
       activeWork?.title ??
-      (cadence ? `Standing routine (${cadence})` : agent.mission || "Standing by for next directive"),
+      (cadence
+        ? `Standing routine (${cadence})`
+        : agent.mission || "Standing by for next directive"),
     directionLabel: dueRel ? `Next wake ${dueRel}` : nextTimer ? cadence : null,
     artifactSummary: summarizeArtifacts(activeWork),
     counterpartId: null,
@@ -670,7 +683,8 @@ export function formatCompactTokens(count: number): string {
 }
 
 export function extractRepoPaths(text: string): string[] {
-  const matches = text.match(/(?:\/repo\/)?[A-Za-z0-9._/-]+\.(?:md|yaml|yml|json|py|ts|tsx|csv)/g) ?? [];
+  const matches =
+    text.match(/(?:\/repo\/)?[A-Za-z0-9._/-]+\.(?:md|yaml|yml|json|py|ts|tsx|csv)/g) ?? [];
   const cleaned = matches.map((m) => (m.startsWith("/repo/") ? m.slice("/repo/".length) : m));
   return Array.from(new Set(cleaned)).slice(0, 4);
 }
@@ -749,9 +763,12 @@ export function resolveAgentModelProfile(
 
   const provider = agent?.provider || "unconfigured";
   const configuredRef = agent?.execution_profile_ref?.trim();
-  const configured = configuredRef && executionProfiles ? executionProfiles[configuredRef] : undefined;
+  const configured =
+    configuredRef && executionProfiles ? executionProfiles[configuredRef] : undefined;
   const configuredModel =
-    typeof configured?.model === "string" && configured.model.trim() ? configured.model.trim() : null;
+    typeof configured?.model === "string" && configured.model.trim()
+      ? configured.model.trim()
+      : null;
   if (configuredModel) {
     const cfgProvider =
       typeof configured?.provider === "string" && configured.provider.trim()

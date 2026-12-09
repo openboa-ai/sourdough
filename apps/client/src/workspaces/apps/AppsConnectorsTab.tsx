@@ -1,5 +1,5 @@
-import { useState } from "react";
 import { Badge, Button, Card, EmptyResult, Inline, Stack, Status, Text } from "@openboa/yogurt";
+import { useState } from "react";
 import { openExternalUrl } from "../../api/desktopBridge";
 import { ConsequenceConfirmDialog } from "../../components/ConsequenceConfirmDialog";
 import { useCompany } from "../../state/companyStore";
@@ -155,7 +155,9 @@ export function AppsConnectorsTab() {
                   <th scope="col">3-Channel Status</th>
                   <th scope="col">Target / Ledger</th>
                   <th scope="col">Status</th>
-                  <th scope="col" data-align="right">Actions</th>
+                  <th scope="col" data-align="right">
+                    Actions
+                  </th>
                 </tr>
               </thead>
               <tbody>

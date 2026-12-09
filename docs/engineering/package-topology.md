@@ -36,7 +36,7 @@ flowchart TB
 
 ## 2. Cohesive Bounded-Context Package Layout
 
-Every module is organized by bounded context under cohesion-preserving size ceilings (`<= 700` LOC standard / `<= 450` LOC thin adapter, zero `*_ops.py` or `*_inputs.py` shard files, zero post-construction `set_*` wiring hooks):
+Every module is organized by bounded context under function-level complexity ceilings (`C901 <= 10`, `PLR0912 <= 12`, `PLR0915 <= 40`), a mechanical ban on shallow `*_ops.py` / `*_inputs.py` shard files, and zero post-construction `set_*` wiring hooks:
 
 | Cohesive Package | Modules | Owned Bounded Context |
 |---|---|---|
@@ -49,4 +49,4 @@ Every module is organized by bounded context under cohesion-preserving size ceil
 | **`server.py` + `composition.py`** | `server.py`, `composition.py` | Staged immutable Composition Root builders (zero post-construction setters) |
 | **`runtime/sandbox/`** | `docker.py`, `docker_exec.py`, `docker_http.py`, `openshell.py`, `registry.py` | `HttpDockerClient` over restricted `socket_proxy_url` and OpenShell driver |
 | **`runtime/repos/`** | `local_git.py`, `github.py`, `pre_receive.py`, `protected_paths.py`, `skill_gate.py`, `verify_branch.py`, `git_sync.py`, `git_reconcile.py`, `direct_write.py`, `branches.py`, `registry.py` | Local bare Git store, `httpx`-backed `GitHubRepoStore`, and native `pre-receive` gate |
-| **`runtime/proxy/`** | `server.py`, `actions.py`, `llm.py`, `llm_usage.py`, `llm_auth.py`, `llm_codec.py`, `llm_refreshers.py`, `admin.py`, `admin_audit.py`, `admin_connectors.py`, `admin_production.py`, `admin_schemas.py`, `admin_schemas_connectors.py`, `admin_schemas_intelligence.py`, `admin_schemas_ops.py`, `admin_security.py`, `body.py`, `git.py`, `tokens.py` | Thin Starlette `:8000` `sandbox_proxy` + FastAPI `:8080` `admin_ingress` with typed Pydantic v2 schemas and deterministic OpenAPI 3.1 export |
+| **`runtime/proxy/`** | `server.py`, `actions.py`, `llm.py`, `llm_usage.py`, `llm_auth.py`, `llm_codec.py`, `llm_refreshers.py`, `admin.py`, `admin_audit.py`, `admin_connectors.py`, `admin_production.py`, `admin_schemas.py`, `admin_schemas_connectors.py`, `admin_schemas_governance.py`, `admin_schemas_intelligence.py`, `admin_schemas_operations.py`, `admin_security.py`, `body.py`, `git.py`, `tokens.py` | Thin Starlette `:8000` `sandbox_proxy` + FastAPI `:8080` `admin_ingress` with typed Pydantic v2 schemas and deterministic OpenAPI 3.1 export |

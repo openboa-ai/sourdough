@@ -195,7 +195,7 @@ class SourdoughError(Exception):
         return payload
 
 
-class DomainRefused(SourdoughError):
+class DomainRefused(SourdoughError):  # noqa: N818  # stable public domain refusal exception name
     """Fail-closed domain or infrastructure refusal (default precondition_failed)."""
 
     def __init__(

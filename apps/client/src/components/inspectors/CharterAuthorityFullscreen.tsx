@@ -1,4 +1,3 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import {
   Button,
   EmptyResult,
@@ -7,10 +6,11 @@ import {
   Stack,
   Status,
   Tabs,
-  TextField,
   Textarea,
+  TextField,
 } from "@openboa/yogurt";
 import { AgentAvatar, extractMarkdownToc, MarkdownView } from "@openboa/yogurt/agent-kit";
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { AdminApiError } from "../../api/client";
 import type { RepoFileContent } from "../../api/types";
 import { useCompany } from "../../state/companyStore";
@@ -236,7 +236,9 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
                 <th scope="col">Bindings</th>
                 <th scope="col">Observed Tokens</th>
                 <th scope="col">Token Share</th>
-                <th scope="col" data-align="right">Observed Spend</th>
+                <th scope="col" data-align="right">
+                  Observed Spend
+                </th>
               </tr>
             </thead>
             <tbody>
@@ -249,7 +251,7 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
                 );
                 const tokens = mine.reduce((s, u) => s + u.input_tokens + u.output_tokens, 0);
                 const spendMinor = mine.reduce(
-                  (s, u) => s + (u.billing_mode === "api_usage" ? u.cost_minor ?? 0 : 0),
+                  (s, u) => s + (u.billing_mode === "api_usage" ? (u.cost_minor ?? 0) : 0),
                   0,
                 );
                 const pct = totalTokensAll > 0 ? Math.round((tokens / totalTokensAll) * 100) : 0;
@@ -260,9 +262,7 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
                   <Fragment key={ag.agent_id}>
                     <tr
                       data-clickable="true"
-                      onClick={() =>
-                        setExpandedAgentId(isExpanded ? null : ag.agent_id)
-                      }
+                      onClick={() => setExpandedAgentId(isExpanded ? null : ag.agent_id)}
                     >
                       <td>
                         <div className="sd-agent-identity">
@@ -285,7 +285,11 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
                       <td className="sd-tabular">{bindings.length} policy binding(s)</td>
                       <td className="sd-tabular">{formatCompactTokens(tokens)}</td>
                       <td>
-                        <Progress label={`${agentDisplayName(ag)} token share`} value={pct} max={100} />
+                        <Progress
+                          label={`${agentDisplayName(ag)} token share`}
+                          value={pct}
+                          max={100}
+                        />
                       </td>
                       <td className="sd-tabular" data-align="right">
                         {formatMinorAmount(spendMinor, "USD", 6)}
@@ -313,7 +317,10 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
                           ) : (
                             bindings.flatMap((b) =>
                               b.statements.map((st) => (
-                                <div key={`${b.binding_id}-${st.statement_id}`} className="sd-policy-rule-row">
+                                <div
+                                  key={`${b.binding_id}-${st.statement_id}`}
+                                  className="sd-policy-rule-row"
+                                >
                                   <span className="sd-effect-pill" data-effect={st.effect}>
                                     {st.effect}
                                   </span>

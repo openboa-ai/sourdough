@@ -1,3 +1,5 @@
+"""Smoke test verifying package version metadata."""
+
 import unittest
 
 import sourdough

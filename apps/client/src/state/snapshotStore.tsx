@@ -1,20 +1,20 @@
 import {
+  type QueryClient,
+  QueryClientContext,
+  QueryClientProvider,
+  useQueries,
+  useQueryClient,
+} from "@tanstack/react-query";
+import {
   createContext,
+  type ReactNode,
   useCallback,
   useContext,
   useEffect,
   useMemo,
   useRef,
   useState,
-  type ReactNode,
 } from "react";
-import {
-  QueryClientContext,
-  QueryClientProvider,
-  useQueries,
-  useQueryClient,
-  type QueryClient,
-} from "@tanstack/react-query";
 import { AdminApiError, isAbortError, type SourdoughAdminClient } from "../api/client";
 import { notifyDesktopWatchTarget, reportDesktopOverview } from "../api/desktopBridge";
 import type {
@@ -52,15 +52,15 @@ import type {
 import {
   ALL_SNAPSHOT_SLICES,
   APPROVALS_QUERY_ROOT,
+  createSourdoughQueryClient,
   READINESS_QUERY_ROOT,
   SCORECARD_QUERY_ROOT,
   SIGNALS_QUERY_ROOT,
   SLICE_LABELS,
   SNAPSHOT_QUERY_ROOT,
-  createSourdoughQueryClient,
+  type SnapshotSliceId,
   sliceQueryKey,
   slicesForSseTopics,
-  type SnapshotSliceId,
 } from "./queryKeys";
 
 function mapAppViewSummary(view: AppViewSummary): LoadedRepoWidget {
@@ -463,9 +463,7 @@ function SnapshotProviderInner({ children }: { children: ReactNode }) {
   }, [queryClient]);
 
   const appendPulseEvent = useCallback((ev: SsePulseEvent) => {
-    setPulseEvents((prev) =>
-      [ev, ...prev.filter((p) => p.event_id !== ev.event_id)].slice(0, 60),
-    );
+    setPulseEvents((prev) => [ev, ...prev.filter((p) => p.event_id !== ev.event_id)].slice(0, 60));
   }, []);
 
   const fetchSingleSlice = useCallback(
@@ -623,11 +621,7 @@ function SnapshotProviderInner({ children }: { children: ReactNode }) {
   );
 
   const refreshTopics = useCallback(
-    async (
-      api: SourdoughAdminClient,
-      topics: Set<string>,
-      callbacks: SnapshotSyncCallbacks,
-    ) => {
+    async (api: SourdoughAdminClient, topics: Set<string>, callbacks: SnapshotSyncCallbacks) => {
       if (topics.has("sse.replay_gap")) {
         await fetchSnapshot(api, callbacks);
         return;
@@ -640,7 +634,8 @@ function SnapshotProviderInner({ children }: { children: ReactNode }) {
       const topicList = Array.from(topics);
       if (
         topicList.some(
-          (t) => t.startsWith("shift.") || t.startsWith("work.") || t.startsWith("company.published"),
+          (t) =>
+            t.startsWith("shift.") || t.startsWith("work.") || t.startsWith("company.published"),
         )
       ) {
         void queryClient.invalidateQueries({ queryKey: SCORECARD_QUERY_ROOT });

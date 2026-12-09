@@ -1,15 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
-import type {
-  RepoBranchItem,
-  RepoCommitItem,
-  RepoFileContent,
-  RepoTabMode,
-} from "../../api/types";
+import type { RepoBranchItem, RepoCommitItem, RepoFileContent, RepoTabMode } from "../../api/types";
 import { ConsequenceConfirmDialog } from "../../components/ConsequenceConfirmDialog";
 import { useCompany } from "../../state/companyStore";
 import { agentDisplayName } from "../../state/format";
 import { RepoReaderPane } from "./RepoReaderPane";
-import { RepoSidebarRail, type ContractQuickFilter, type TreeNode } from "./RepoSidebarRail";
+import { type ContractQuickFilter, RepoSidebarRail, type TreeNode } from "./RepoSidebarRail";
 
 const COMPANY_CONTRACT_FILTERS: readonly ContractQuickFilter[] = [
   { id: "all", label: "All", query: "" },
@@ -73,7 +68,7 @@ export function RepositoryWorkspace() {
 
   const initialMode: RepoTabMode =
     activeRoute.kind === "repo" && activeRoute.mode ? activeRoute.mode : "files";
-  const initialFilterRaw = activeRoute.kind === "repo" ? activeRoute.filter ?? "" : "";
+  const initialFilterRaw = activeRoute.kind === "repo" ? (activeRoute.filter ?? "") : "";
   const initialContractsOnly = initialFilterRaw === "__contracts__";
   const initialFilter = initialContractsOnly ? "" : initialFilterRaw;
 
@@ -82,7 +77,7 @@ export function RepositoryWorkspace() {
   const [contractsOnly, setContractsOnly] = useState(initialContractsOnly);
   const [showHidden, setShowHidden] = useState(false);
   const [selectedPath, setSelectedPath] = useState<string | null>(
-    inspectedRepoPath ?? (activeRoute.kind === "repo" ? activeRoute.path ?? null : null),
+    inspectedRepoPath ?? (activeRoute.kind === "repo" ? (activeRoute.path ?? null) : null),
   );
   const [fileContent, setFileContent] = useState<RepoFileContent | null>(null);
   const [fileLatestCommit, setFileLatestCommit] = useState<RepoCommitItem | null>(null);
@@ -109,10 +104,7 @@ export function RepositoryWorkspace() {
     }
   }, [activeRoute]);
 
-  const allFiles = useMemo(
-    () => data.repoFiles.filter((f) => f.kind === "file"),
-    [data.repoFiles],
-  );
+  const allFiles = useMemo(() => data.repoFiles.filter((f) => f.kind === "file"), [data.repoFiles]);
   const hiddenCount = useMemo(
     () => allFiles.filter((f) => f.path.endsWith("/.gitkeep") || f.path === ".gitkeep").length,
     [allFiles],

@@ -523,10 +523,10 @@ async def test_req_ref_13_publish_result_and_config_hardening(tmp_path: pathlib.
             adapter="acp",
             provider="openai_codex",
             model="gpt-test",
-            **{"resource_limits": {"memory_mb": 512}},  # type: ignore[arg-type]
+            **{"resource_limits": {"memory_mb": 512}},  # noqa: PIE804
         )
     with pytest.raises(ValidationError):
-        SandboxPolicyConfig(**{"allowed_endpoints": ["example.com"]})  # type: ignore[arg-type]
+        SandboxPolicyConfig(**{"allowed_endpoints": ["example.com"]})  # noqa: PIE804
     state.close()
 
 
