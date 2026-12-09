@@ -342,18 +342,17 @@ def has_current_validation_receipt(
         except json.JSONDecodeError:
             continue
         if (
-            isinstance(meta, Mapping)
-            and meta.get("verified_by") == "plane1"
-            and meta.get("passed") is True
-            and meta.get("spec_sha256") == spec_sha
-            and _receipt_matches_commits(
-                meta,
-                needs_repo_sha=needs_repo,
-                candidate_commit_sha=candidate_commit_sha,
-                candidate_commit_shas=candidate_commit_shas,
-            )
+            not isinstance(meta, Mapping)
+            or meta.get("verified_by") != "plane1"
+            or meta.get("spec_sha256") != spec_sha
         ):
-            return True
+            continue
+        return meta.get("passed") is True and _receipt_matches_commits(
+            meta,
+            needs_repo_sha=needs_repo,
+            candidate_commit_sha=candidate_commit_sha,
+            candidate_commit_shas=candidate_commit_shas,
+        )
     return False
 
 

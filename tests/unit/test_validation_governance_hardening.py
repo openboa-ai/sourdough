@@ -988,6 +988,49 @@ async def test_dry_run_preserves_approval_and_receipt_pagination_beyond_100(
             )
         )
         assert done.status == "done"
+
+        # A newer failed Plane 1 receipt for the same spec supersedes an earlier pass!
+        w_reg, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Revalidation Regression",
+                created_by="board:owner",
+                validation_spec_json=json.dumps(
+                    {"assertions": [{"kind": "state_query", "query": "children_all_done"}]}
+                ),
+            )
+        )
+        child, _ = await h.work_board.create_item(
+            CreateWorkInput(title="Child", created_by="board:owner", parent_id=w_reg.work_id)
+        )
+        child, _ = await h.work_board.update_item(
+            UpdateWorkInput(
+                work_id=child.work_id,
+                expected_version=child.version,
+                actor_id="board:owner",
+                status="done",
+            )
+        )
+        assert (await h.validation.validate_work(w_reg.work_id, actor_id="board:owner")).passed
+        # Reopen child so revalidation FAILS with the exact same spec_sha256.
+        await h.work_board.update_item(
+            UpdateWorkInput(
+                work_id=child.work_id,
+                expected_version=child.version,
+                actor_id="board:owner",
+                status="in_progress",
+            )
+        )
+        assert not (await h.validation.validate_work(w_reg.work_id, actor_id="board:owner")).passed
+        cur_reg = h.work_board.get_details(w_reg.work_id).item
+        with pytest.raises(PreconditionFailedError, match="validation_spec_json"):
+            await h.work_board.update_item(
+                UpdateWorkInput(
+                    work_id=w_reg.work_id,
+                    expected_version=cur_reg.version,
+                    actor_id="board:owner",
+                    status="done",
+                )
+            )
     finally:
         h.close()
 
