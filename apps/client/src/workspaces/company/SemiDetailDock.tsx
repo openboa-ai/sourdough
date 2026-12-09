@@ -571,9 +571,15 @@ export function SemiDetailDock({
 
   const activeShiftId = selected?.latestShift?.shift_id ?? null;
   const isShiftRunning = selected?.runningShift !== null;
+  const instanceId = data.status?.instance_id ?? "";
 
   const transcriptQuery = useQuery({
-    queryKey: [...SHIFT_TRANSCRIPT_QUERY_ROOT, client?.baseUrl ?? "", activeShiftId ?? ""],
+    queryKey: [
+      ...SHIFT_TRANSCRIPT_QUERY_ROOT,
+      client?.baseUrl ?? "",
+      instanceId,
+      activeShiftId ?? "",
+    ],
     queryFn: async ({ signal }) => {
       if (!client || !activeShiftId) {
         throw new Error("Missing shift transcript query context.");
@@ -590,6 +596,7 @@ export function SemiDetailDock({
       ...REPO_DETAIL_QUERY_ROOT,
       "preview",
       client?.baseUrl ?? "",
+      instanceId,
       activeDraft.selectedFilePath ?? "",
     ],
     queryFn: async ({ signal }) => {

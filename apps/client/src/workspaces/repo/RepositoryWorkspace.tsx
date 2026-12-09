@@ -251,6 +251,7 @@ interface RepoFileQueryResult {
 function useRepositoryQueries({
   client,
   baseUrl,
+  instanceId,
   tab,
   selectedPath,
   selectedBranch,
@@ -259,6 +260,7 @@ function useRepositoryQueries({
 }: {
   client: SourdoughAdminClient | null;
   baseUrl: string;
+  instanceId: string;
   tab: RepoTabMode;
   selectedPath: string | null;
   selectedBranch: RepoBranchItem | null;
@@ -266,7 +268,7 @@ function useRepositoryQueries({
   repoCommits: RepoCommitItem[];
 }) {
   const repoFileQuery = useQuery<RepoFileQueryResult>({
-    queryKey: [...REPO_DETAIL_QUERY_ROOT, "file", baseUrl, selectedPath],
+    queryKey: [...REPO_DETAIL_QUERY_ROOT, "file", baseUrl, instanceId, selectedPath],
     enabled: Boolean(client && selectedPath && tab === "files"),
     staleTime: 0,
     queryFn: async () => {
@@ -289,6 +291,7 @@ function useRepositoryQueries({
       ...REPO_DETAIL_QUERY_ROOT,
       "branchDiff",
       baseUrl,
+      instanceId,
       selectedBranch?.name,
       selectedBranch?.sha,
     ],
@@ -314,6 +317,7 @@ function useRepositoryQueries({
       ...REPO_DETAIL_QUERY_ROOT,
       "commitDiff",
       baseUrl,
+      instanceId,
       selectedCommit?.sha,
       commitParentSha,
     ],
@@ -402,6 +406,7 @@ export function RepositoryWorkspace() {
   const { repoFileQuery, branchDiffQuery, commitDiffQuery } = useRepositoryQueries({
     client,
     baseUrl,
+    instanceId: data.status?.instance_id ?? "",
     tab: selection.tab,
     selectedPath: effectiveSelectedPath,
     selectedBranch: effectiveBranch,

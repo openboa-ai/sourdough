@@ -4,13 +4,17 @@ import {
   APPROVALS_QUERY_ROOT,
   COMPANY_WIDGET_QUERY_ROOT,
   CONNECTOR_VIEW_QUERY_ROOT,
+  DESK_FILE_QUERY_ROOT,
+  DIFF_REVIEW_QUERY_ROOT,
   READINESS_QUERY_ROOT,
   REPO_DETAIL_QUERY_ROOT,
   SCORECARD_QUERY_ROOT,
+  SHIFT_TRACE_QUERY_ROOT,
   SHIFT_TRANSCRIPT_QUERY_ROOT,
   SIGNALS_QUERY_ROOT,
-  SNAPSHOT_QUERY_ROOT,
+  SOURDOUGH_QUERY_ROOT,
   sliceQueryKey,
+  WORK_DETAIL_QUERY_ROOT,
 } from "../queryKeys";
 
 const SECONDARY_QUERY_ROOTS = [
@@ -22,9 +26,11 @@ const SECONDARY_QUERY_ROOTS = [
   CONNECTOR_VIEW_QUERY_ROOT,
   COMPANY_WIDGET_QUERY_ROOT,
   SHIFT_TRANSCRIPT_QUERY_ROOT,
+  SHIFT_TRACE_QUERY_ROOT,
+  DIFF_REVIEW_QUERY_ROOT,
+  WORK_DETAIL_QUERY_ROOT,
+  DESK_FILE_QUERY_ROOT,
 ] as const;
-
-const ALL_MANAGED_QUERY_ROOTS = [SNAPSHOT_QUERY_ROOT, ...SECONDARY_QUERY_ROOTS] as const;
 
 const SCORECARD_TOPIC_PREFIXES = ["shift.", "work.", "company.published"] as const;
 
@@ -70,6 +76,12 @@ const COMPANY_WIDGET_TOPIC_PREFIXES = [
 
 const SHIFT_TRANSCRIPT_TOPIC_PREFIXES = ["shift."] as const;
 
+const DIFF_REVIEW_TOPIC_PREFIXES = ["work.", "company.published", "agent.sync_conflict"] as const;
+
+const WORK_DETAIL_TOPIC_PREFIXES = ["work.", "board.", "company.published"] as const;
+
+const DESK_FILE_TOPIC_PREFIXES = ["company.published", "agent.sync_conflict"] as const;
+
 const TOPIC_INVALIDATION_RULES = [
   { root: SCORECARD_QUERY_ROOT, prefixes: SCORECARD_TOPIC_PREFIXES },
   { root: READINESS_QUERY_ROOT, prefixes: READINESS_TOPIC_PREFIXES },
@@ -79,6 +91,10 @@ const TOPIC_INVALIDATION_RULES = [
   { root: CONNECTOR_VIEW_QUERY_ROOT, prefixes: CONNECTOR_VIEW_TOPIC_PREFIXES },
   { root: COMPANY_WIDGET_QUERY_ROOT, prefixes: COMPANY_WIDGET_TOPIC_PREFIXES },
   { root: SHIFT_TRANSCRIPT_QUERY_ROOT, prefixes: SHIFT_TRANSCRIPT_TOPIC_PREFIXES },
+  { root: SHIFT_TRACE_QUERY_ROOT, prefixes: SHIFT_TRANSCRIPT_TOPIC_PREFIXES },
+  { root: DIFF_REVIEW_QUERY_ROOT, prefixes: DIFF_REVIEW_TOPIC_PREFIXES },
+  { root: WORK_DETAIL_QUERY_ROOT, prefixes: WORK_DETAIL_TOPIC_PREFIXES },
+  { root: DESK_FILE_QUERY_ROOT, prefixes: DESK_FILE_TOPIC_PREFIXES },
 ] as const;
 
 function matchesAnyPrefix(topics: readonly string[], prefixes: readonly string[]): boolean {
@@ -108,21 +124,18 @@ export function invalidateAllSecondaryQueries(queryClient: QueryClient): void {
 }
 
 export function cancelAllManagedQueries(queryClient: QueryClient): void {
-  for (const root of ALL_MANAGED_QUERY_ROOTS) {
-    void queryClient.cancelQueries({ queryKey: root });
-  }
+  void queryClient.cancelQueries({ queryKey: SOURDOUGH_QUERY_ROOT });
 }
 
 export function removeAllManagedQueries(queryClient: QueryClient): void {
-  for (const root of ALL_MANAGED_QUERY_ROOTS) {
-    queryClient.removeQueries({ queryKey: root });
-  }
+  queryClient.removeQueries({ queryKey: SOURDOUGH_QUERY_ROOT });
 }
 
 export function removeSecondaryQueries(queryClient: QueryClient): void {
-  for (const root of SECONDARY_QUERY_ROOTS) {
-    queryClient.removeQueries({ queryKey: root });
-  }
+  queryClient.removeQueries({
+    queryKey: SOURDOUGH_QUERY_ROOT,
+    predicate: (query) => query.queryKey[1] !== "snapshot",
+  });
 }
 
 export function removeNonStatusSnapshotQueries(queryClient: QueryClient): void {

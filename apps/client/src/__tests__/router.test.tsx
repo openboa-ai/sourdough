@@ -21,6 +21,13 @@ import {
   validateRootSearch,
 } from "../router/routes";
 import { useWindowEvent } from "../state/browserSync";
+import { removeAllManagedQueries, removeSecondaryQueries } from "../state/queries/sseInvalidation";
+import {
+  createSourdoughQueryClient,
+  DIFF_REVIEW_QUERY_ROOT,
+  SHIFT_TRACE_QUERY_ROOT,
+  sliceQueryKey,
+} from "../state/queryKeys";
 import { UiStateProvider, useUiState } from "../state/uiStateStore";
 
 function DockShortcutHarness({
@@ -224,5 +231,31 @@ describe("TanStack Router spine (src/router/)", () => {
     rerender(<DockShortcutHarness dockOpen={false} goBack={goBack} onCloseDock={onCloseDock} />);
     fireEvent.keyDown(window, { key: "Escape" });
     expect(goBack).toHaveBeenCalledTimes(1);
+  });
+
+  it("purges all inspector and secondary caches under the sourdough namespace on instance switch and disconnect", () => {
+    const qc = createSourdoughQueryClient();
+    const statusKey = sliceQueryKey("status");
+    const traceKey = [...SHIFT_TRACE_QUERY_ROOT, "http://company-a:8080", "inst-a", "sh-1"];
+    const diffKey = [...DIFF_REVIEW_QUERY_ROOT, "http://company-a:8080", "inst-a", "w-1", "main"];
+    const futureSecondaryKey = ["sourdough", "custom-inspector", "http://company-a:8080", "inst-a"];
+
+    qc.setQueryData(statusKey, { instance_id: "inst-a" });
+    qc.setQueryData(traceKey, { secret: "company-a-trace" });
+    qc.setQueryData(diffKey, { secret: "company-a-diff" });
+    qc.setQueryData(futureSecondaryKey, { secret: "company-a-custom" });
+
+    // Instance switch purges every non-snapshot query while retaining status snapshot.
+    removeSecondaryQueries(qc);
+    expect(qc.getQueryData(statusKey)).toEqual({ instance_id: "inst-a" });
+    expect(qc.getQueryData(traceKey)).toBeUndefined();
+    expect(qc.getQueryData(diffKey)).toBeUndefined();
+    expect(qc.getQueryData(futureSecondaryKey)).toBeUndefined();
+
+    // Disconnect purges the entire sourdough cache including status snapshot.
+    qc.setQueryData(traceKey, { secret: "company-a-trace-2" });
+    removeAllManagedQueries(qc);
+    expect(qc.getQueryData(statusKey)).toBeUndefined();
+    expect(qc.getQueryData(traceKey)).toBeUndefined();
   });
 });

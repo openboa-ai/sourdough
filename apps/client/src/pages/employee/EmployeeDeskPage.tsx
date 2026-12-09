@@ -39,6 +39,7 @@ import {
   normalizeAgentId,
   resolveAgentModelProfile,
 } from "../../state/format";
+import { DESK_FILE_QUERY_ROOT } from "../../state/queryKeys";
 import { AgentGlyph } from "../../ui/AgentGlyph";
 import { ShiftRhythmStrip } from "../../workspaces/company/DeskMiniVisual";
 import { EmployeeAuthorityTab } from "./EmployeeAuthorityTab";
@@ -676,9 +677,16 @@ function EmployeeDeskContent({
   }, [visibleAgentFiles]);
 
   const effectiveFilePath = tab === "files" ? (selectedFilePath ?? preferredFilePath) : null;
+  const instanceId = data.status?.instance_id ?? "";
 
   const fileQuery = useQuery<RepoFileContent>({
-    queryKey: ["sourdough", "desk-file", baseUrl, agent?.agent_id ?? agentId, effectiveFilePath],
+    queryKey: [
+      ...DESK_FILE_QUERY_ROOT,
+      baseUrl,
+      instanceId,
+      agent?.agent_id ?? agentId,
+      effectiveFilePath,
+    ],
     queryFn: ({ signal }) => {
       if (!client || !effectiveFilePath) {
         return Promise.reject(new Error("File unavailable."));

@@ -25,6 +25,7 @@ import {
   humanShiftStatus,
   normalizeAgentId,
 } from "../../state/format";
+import { SHIFT_TRACE_QUERY_ROOT } from "../../state/queryKeys";
 import { AgentGlyph } from "../../ui/AgentGlyph";
 import styles from "./ShiftTraceFullscreen.module.css";
 
@@ -283,12 +284,13 @@ function ShiftTraceHero({
 }
 
 export function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
-  const { client, data, openEmployeeDesk, pushToast } = useCompany();
+  const { baseUrl, client, data, openEmployeeDesk, pushToast } = useCompany();
   const [spanFilter, setSpanFilter] = useState<SpanFilter>("all");
   const [selectedSpanId, setSelectedSpanId] = useState<string | null>(null);
+  const instanceId = data.status?.instance_id ?? "";
 
   const traceQuery = useQuery({
-    queryKey: ["sourdough", "shiftTrace", shiftId] as const,
+    queryKey: [...SHIFT_TRACE_QUERY_ROOT, baseUrl, instanceId, shiftId] as const,
     queryFn: async ({ signal }) => {
       if (!client) throw new Error("Client unavailable");
       try {

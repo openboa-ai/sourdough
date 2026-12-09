@@ -9,6 +9,7 @@ import { useCallback, useSyncExternalStore } from "react";
 
 let schedulerConfigured = false;
 
+export const SOURDOUGH_QUERY_ROOT = ["sourdough"] as const;
 export const SNAPSHOT_QUERY_ROOT = ["sourdough", "snapshot"] as const;
 export const SCORECARD_QUERY_ROOT = ["sourdough", "scorecard"] as const;
 export const READINESS_QUERY_ROOT = ["sourdough", "readiness"] as const;
@@ -18,6 +19,10 @@ export const REPO_DETAIL_QUERY_ROOT = ["sourdough", "repo"] as const;
 export const CONNECTOR_VIEW_QUERY_ROOT = ["sourdough", "connector_view"] as const;
 export const COMPANY_WIDGET_QUERY_ROOT = ["sourdough", "company_widget"] as const;
 export const SHIFT_TRANSCRIPT_QUERY_ROOT = ["sourdough", "shift-transcript"] as const;
+export const SHIFT_TRACE_QUERY_ROOT = ["sourdough", "shiftTrace"] as const;
+export const DIFF_REVIEW_QUERY_ROOT = ["sourdough", "diffReview"] as const;
+export const WORK_DETAIL_QUERY_ROOT = ["sourdough", "work-detail"] as const;
+export const DESK_FILE_QUERY_ROOT = ["sourdough", "desk-file"] as const;
 
 export type SnapshotSliceId =
   | "status"

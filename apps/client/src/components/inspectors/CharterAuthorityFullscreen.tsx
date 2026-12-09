@@ -32,12 +32,9 @@ import {
 } from "../../state/format";
 import { REPO_DETAIL_QUERY_ROOT } from "../../state/queryKeys";
 
-const CHARTER_FILE_QUERY_KEY = [
-  ...REPO_DETAIL_QUERY_ROOT,
-  "charter",
-  "main",
-  "CHARTER.md",
-] as const;
+function charterFileQueryKey(baseUrl: string, instanceId: string) {
+  return [...REPO_DETAIL_QUERY_ROOT, "charter", baseUrl, instanceId, "main", "CHARTER.md"] as const;
+}
 
 type CharterTab = "charter" | "matrix";
 
@@ -258,8 +255,14 @@ function classifyCharterSaveError(err: unknown): { conflict?: string; toast?: st
 }
 
 export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?: string }) {
-  const { client, data, openDirectCeo, openEmployeeDesk, refreshAll, pushToast } = useCompany();
+  const { baseUrl, client, data, openDirectCeo, openEmployeeDesk, refreshAll, pushToast } =
+    useCompany();
   const queryClient = useQueryClient();
+  const instanceId = data.status?.instance_id ?? "";
+  const charterQueryKey = useMemo(
+    () => charterFileQueryKey(baseUrl, instanceId),
+    [baseUrl, instanceId],
+  );
   const [tab, setTab] = useState<CharterTab>(initialAgentId ? "matrix" : "charter");
   const [charterRaw, setCharterRaw] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -270,7 +273,7 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
   const [expandedAgentId, setExpandedAgentId] = useState<string | null>(initialAgentId ?? null);
 
   const charterQuery = useQuery({
-    queryKey: CHARTER_FILE_QUERY_KEY,
+    queryKey: charterQueryKey,
     queryFn: async ({ signal }): Promise<RepoFileContent | null> => {
       if (!client) return null;
       try {
@@ -305,7 +308,7 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
         expected_blob_sha: charter.blob_sha,
         message: commitMsg.trim() || "chore(board): update CHARTER.md",
       });
-      queryClient.setQueryData<RepoFileContent>(CHARTER_FILE_QUERY_KEY, {
+      queryClient.setQueryData<RepoFileContent>(charterQueryKey, {
         ...charter,
         content: draftContent,
         size_bytes: res.size_bytes,

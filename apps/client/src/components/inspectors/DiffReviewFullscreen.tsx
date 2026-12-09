@@ -17,6 +17,7 @@ import { AdminApiError, isAbortError, type SourdoughAdminClient } from "../../ap
 import type { RepoBranchItem, WorkItem } from "../../api/types";
 import { approveWorkProposal, useCompany } from "../../state/companyStore";
 import { extractWorkBranch, humanActorName, summarizeDiff } from "../../state/format";
+import { DIFF_REVIEW_QUERY_ROOT } from "../../state/queryKeys";
 import { ConsequenceConfirmDialog } from "../ConsequenceConfirmDialog";
 
 type DiffDisplayMode = "unified" | "split" | "rendered";
@@ -521,6 +522,7 @@ function DiffDecisionBar({
 
 export function DiffReviewFullscreen({ workId }: { workId: string }) {
   const {
+    baseUrl,
     client,
     data,
     goBack,
@@ -539,6 +541,7 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
   const [busy, setBusy] = useState(false);
   const [conflictHint, setConflictHint] = useState<string | null>(null);
   const [confirmApproveOpen, setConfirmApproveOpen] = useState(false);
+  const instanceId = data.status?.instance_id ?? "";
 
   const branchSignature = useMemo(
     () => data.repoBranches.map((b) => b.name).join("\n"),
@@ -546,7 +549,7 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
   );
 
   const diffQuery = useQuery({
-    queryKey: ["sourdough", "diffReview", workId, branchSignature] as const,
+    queryKey: [...DIFF_REVIEW_QUERY_ROOT, baseUrl, instanceId, workId, branchSignature] as const,
     queryFn: async ({ signal }) => {
       if (!client) throw new Error("Client unavailable");
       try {

@@ -30,6 +30,7 @@ import {
   normalizeAgentId,
 } from "../../state/format";
 import { deriveWorkRelaySteps } from "../../state/graph";
+import { WORK_DETAIL_QUERY_ROOT } from "../../state/queryKeys";
 import { AgentRelay } from "../../ui/AgentRelay";
 import { WorkActivityThread } from "./WorkActivityThread";
 import styles from "./WorkDetail.module.css";
@@ -466,9 +467,10 @@ function WorkDetailContent({ workId }: { workId: string }) {
   const [confirmApproveOpen, setConfirmApproveOpen] = useState(false);
 
   const fallbackFromSnapshot = data.workItems.find((w) => w.work_id === workId) ?? null;
+  const instanceId = data.status?.instance_id ?? "";
 
   const detailQuery = useQuery<WorkItem>({
-    queryKey: ["sourdough", "work-detail", baseUrl, workId],
+    queryKey: [...WORK_DETAIL_QUERY_ROOT, baseUrl, instanceId, workId],
     queryFn: ({ signal }) => {
       if (!client) return Promise.reject(new Error("Not connected."));
       return client.callAction<WorkItem>(
