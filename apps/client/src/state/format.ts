@@ -20,8 +20,19 @@ import type {
   WorkOutcomeStatus,
 } from "../api/types";
 
-const FAMILY_VARIANTS = Object.keys(getAgentFamily().variants) as AgentVariant[];
-const FAMILY_VARIANT_SET = new Set<string>(FAMILY_VARIANTS);
+const AGENT_FAMILY = getAgentFamily();
+
+function isAgentVariant(value: string): value is AgentVariant {
+  return Object.hasOwn(AGENT_FAMILY.variants, value);
+}
+
+function isAgentColor(value: string): value is AgentColor {
+  return Object.hasOwn(AGENT_FAMILY.colors, value);
+}
+
+const FAMILY_VARIANTS: readonly AgentVariant[] = Object.keys(AGENT_FAMILY.variants).filter(
+  isAgentVariant,
+);
 
 function avatarForAgent(agentId: string): "Kai" | "Sol" | AgentVariant {
   if (agentId === "ceo") return "Kai";
@@ -49,11 +60,9 @@ export function avatarPropsForAgent(
   const matched = agents?.find((a) => a.agent_id === normalized);
   const pinnedType = matched?.avatar?.type?.trim();
   const pinnedColor = matched?.avatar?.color?.trim();
-  if (pinnedType && FAMILY_VARIANT_SET.has(pinnedType)) {
-    return {
-      agent: pinnedType as AgentVariant,
-      ...(pinnedColor ? { color: pinnedColor as AgentColor } : {}),
-    };
+  if (pinnedType && isAgentVariant(pinnedType)) {
+    const validColor = pinnedColor && isAgentColor(pinnedColor) ? pinnedColor : undefined;
+    return validColor ? { agent: pinnedType, color: validColor } : { agent: pinnedType };
   }
   return { agent: avatarForAgent(normalized) };
 }
@@ -81,14 +90,17 @@ export function humanRuntimeLabel(provider?: string | null, adapter?: string | n
   return raw.replace(/_/g, " ").toUpperCase();
 }
 
+function hasDesktopBridgeGlobal(win: Window): boolean {
+  if ("__SOURDOUGH_DESKTOP__" in win && win.__SOURDOUGH_DESKTOP__) {
+    return true;
+  }
+  return "zero" in win && Boolean(win.zero);
+}
+
 export function isDesktopWebView(): boolean {
   if (typeof window === "undefined") return false;
   if (window.location.origin.startsWith("zero://")) return true;
-  const win = window as unknown as {
-    zero?: unknown;
-    __SOURDOUGH_DESKTOP__?: boolean;
-  };
-  if (win.__SOURDOUGH_DESKTOP__ || win.zero) return true;
+  if (hasDesktopBridgeGlobal(window)) return true;
   if (typeof document !== "undefined" && document.documentElement.dataset.sdDesktop === "true") {
     return true;
   }
@@ -316,59 +328,68 @@ export function humanShiftStatus(status: string): {
   }
 }
 
+const CRON_WEEKDAYS = [
+  "Sundays",
+  "Mondays",
+  "Tuesdays",
+  "Wednesdays",
+  "Thursdays",
+  "Fridays",
+  "Saturdays",
+] as const;
+
+function isNumericCronPart(value: string): boolean {
+  return /^\d+$/.test(value);
+}
+
+function padCronPart(value: string): string {
+  return value.padStart(2, "0");
+}
+
+function formatEveryMinutesCron(min: string, hour: string): string | null {
+  if (!min.startsWith("*/") || hour !== "*") return null;
+  const mins = Number(min.slice(2));
+  if (!Number.isFinite(mins) || mins <= 0) return null;
+  return mins === 1 ? "Every minute" : `Every ${mins}m`;
+}
+
+function formatEveryHoursCron(min: string, hour: string): string | null {
+  if (hour === "*" && isNumericCronPart(min)) {
+    return min === "0" || min === "00" ? "Hourly" : `Hourly at :${padCronPart(min)}`;
+  }
+  if (!hour.startsWith("*/")) return null;
+  const hrs = Number(hour.slice(2));
+  if (!Number.isFinite(hrs) || hrs <= 0) return null;
+  if (min === "0" || min === "00" || min === "*") {
+    return hrs === 1 ? "Hourly" : `Every ${hrs}h`;
+  }
+  return isNumericCronPart(min) ? `Every ${hrs}h at :${padCronPart(min)}` : null;
+}
+
+function formatCronFixedTime(min: string, hour: string, dow: string): string | null {
+  if (!isNumericCronPart(hour) || !isNumericCronPart(min)) return null;
+  const hhmm = `${padCronPart(hour)}:${padCronPart(min)}`;
+  if (dow === "*") return `Daily at ${hhmm}`;
+  if (dow === "1-5" || dow.toLowerCase() === "mon-fri") return `Weekdays at ${hhmm}`;
+  if (isNumericCronPart(dow)) {
+    const dayLabel = CRON_WEEKDAYS[Number(dow) % 7] ?? `Day ${dow}`;
+    return `${dayLabel} at ${hhmm}`;
+  }
+  return null;
+}
+
 export function humanCron(cronExpr?: string | null): string {
   if (!cronExpr) return "One-time schedule";
   const parts = cronExpr.trim().split(/\s+/);
   if (parts.length !== 5) return cronExpr;
   const [min, hour, dom, mon, dow] = parts;
-  const pad = (v: string) => v.padStart(2, "0");
+  if (dom !== "*" || mon !== "*") return cronExpr;
 
-  // Every N minutes
-  if (min.startsWith("*/") && hour === "*" && dom === "*" && mon === "*" && dow === "*") {
-    const n = Number(min.slice(2));
-    if (Number.isFinite(n) && n > 0) return n === 1 ? "Every minute" : `Every ${n}m`;
+  if (dow === "*") {
+    const interval = formatEveryMinutesCron(min, hour) ?? formatEveryHoursCron(min, hour);
+    if (interval) return interval;
   }
-  // Every N hours (optionally at specific minute, e.g. "22 */4 * * *")
-  if (hour.startsWith("*/") && dom === "*" && mon === "*" && dow === "*") {
-    const h = Number(hour.slice(2));
-    if (Number.isFinite(h) && h > 0) {
-      if (min === "0" || min === "00" || min === "*") return h === 1 ? "Hourly" : `Every ${h}h`;
-      if (/^\d+$/.test(min)) return `Every ${h}h at :${pad(min)}`;
-    }
-  }
-  // Hourly at fixed minute
-  if (hour === "*" && dom === "*" && mon === "*" && dow === "*" && /^\d+$/.test(min)) {
-    return min === "0" || min === "00" ? "Hourly" : `Hourly at :${pad(min)}`;
-  }
-  // Daily at HH:MM
-  if (dom === "*" && mon === "*" && dow === "*" && /^\d+$/.test(hour) && /^\d+$/.test(min)) {
-    return `Daily at ${pad(hour)}:${pad(min)}`;
-  }
-  // Weekdays at HH:MM
-  if (
-    dom === "*" &&
-    mon === "*" &&
-    (dow === "1-5" || dow.toLowerCase() === "mon-fri") &&
-    /^\d+$/.test(hour) &&
-    /^\d+$/.test(min)
-  ) {
-    return `Weekdays at ${pad(hour)}:${pad(min)}`;
-  }
-  // Weekly on specific day
-  const days = [
-    "Sundays",
-    "Mondays",
-    "Tuesdays",
-    "Wednesdays",
-    "Thursdays",
-    "Fridays",
-    "Saturdays",
-  ];
-  if (dom === "*" && mon === "*" && /^\d+$/.test(dow) && /^\d+$/.test(hour) && /^\d+$/.test(min)) {
-    const dayLabel = days[Number(dow) % 7] ?? `Day ${dow}`;
-    return `${dayLabel} at ${pad(hour)}:${pad(min)}`;
-  }
-  return cronExpr;
+  return formatCronFixedTime(min, hour, dow) ?? cronExpr;
 }
 
 export function formatFutureRelativeNs(ns?: number | null): string | null {
@@ -398,6 +419,134 @@ export interface DerivedEmployeeSummary {
   counterpartId: string | null;
 }
 
+function summarizeWorkArtifacts(work: WorkItem | null): string | null {
+  if (!work) return null;
+  const files = extractWorkFiles(work);
+  if (files.length === 1) return formatDeliverableChip(files[0]);
+  if (files.length > 1) return `${formatDeliverableChip(files[0])}, +${files.length - 1}`;
+  return null;
+}
+
+function resolvePeerCounterpartId(
+  candidateId: string | null | undefined,
+  selfAgentId: string,
+  allAgents: readonly AgentItem[],
+): string | null {
+  const norm = normalizeAgentId(candidateId);
+  if (!norm || norm === selfAgentId || isBoardActor(candidateId)) return null;
+  return allAgents.some((a) => a.agent_id === norm) ? norm : null;
+}
+
+function findActivePeerCounterpart(
+  agentId: string,
+  allAgents: readonly AgentItem[],
+  peerReviewWork: WorkItem | undefined,
+  workItems: readonly WorkItem[],
+): string | null {
+  const outgoing = resolvePeerCounterpartId(peerReviewWork?.reviewer_id, agentId, allAgents);
+  if (outgoing) return outgoing;
+  const reviewingForPeer = workItems.find(
+    (w) =>
+      w.status === "in_review" &&
+      normalizeAgentId(w.reviewer_id) === agentId &&
+      normalizeAgentId(w.assignee_id) !== agentId,
+  );
+  return resolvePeerCounterpartId(reviewingForPeer?.assignee_id, agentId, allAgents);
+}
+
+function classifyAgentWorkload(
+  agentId: string,
+  allAgents: readonly AgentItem[],
+  workItems: readonly WorkItem[],
+) {
+  const ownedWork = workItems.filter(
+    (w) =>
+      normalizeAgentId(w.assignee_id) === agentId &&
+      w.status !== "done" &&
+      w.status !== "cancelled",
+  );
+  return {
+    boardElicitWork: ownedWork.find(
+      (w) => hasBoardOpenElicitation(w) || w.status === "needs_input",
+    ),
+    boardApprovalWork: ownedWork.find((w) => isBoardEscalatedWork(w, allAgents)),
+    peerReviewWork: ownedWork.find((w) => isInternalPeerReview(w, allAgents)),
+    blockedWork: ownedWork.find((w) => w.status === "blocked"),
+    activeWork:
+      ownedWork.find((w) => w.status === "in_progress") ??
+      ownedWork.find((w) => w.status === "open") ??
+      ownedWork[0] ??
+      null,
+  };
+}
+
+function buildBlockedEmployeeSummary(
+  blockedWork: WorkItem | undefined,
+  activeWork: WorkItem | null,
+  latestShift: ShiftItem | null,
+): DerivedEmployeeSummary {
+  const focusWork = blockedWork ?? activeWork;
+  return {
+    statusLabel: blockedWork ? "Blocked" : "Cycle failed",
+    statusTone: "danger",
+    avatarState: "blocked",
+    priorityRank: 0,
+    focusWork,
+    focusTitle:
+      blockedWork?.title ??
+      latestShift?.receipt?.outcome_summary ??
+      `Last cycle failed (${latestShift?.error_code ?? "error"})`,
+    directionLabel: blockedWork ? "Requires unblock" : "Inspect failed cycle",
+    artifactSummary: summarizeWorkArtifacts(focusWork),
+    counterpartId: null,
+  };
+}
+
+function buildWorkingEmployeeSummary(
+  runningShift: ShiftItem,
+  activeWork: WorkItem | null,
+  workItems: readonly WorkItem[],
+  counterpartId: string | null,
+): DerivedEmployeeSummary {
+  const runningWork =
+    (runningShift.work_id ? workItems.find((w) => w.work_id === runningShift.work_id) : null) ??
+    activeWork;
+  return {
+    statusLabel: "Working",
+    statusTone: "brand",
+    avatarState: "working",
+    priorityRank: 3,
+    focusWork: runningWork,
+    focusTitle: runningWork?.title ?? runningShift.session_scope ?? "Running autonomous cycle",
+    directionLabel: "Active cycle",
+    artifactSummary: summarizeWorkArtifacts(runningWork),
+    counterpartId,
+  };
+}
+
+function buildReadyEmployeeSummary(
+  agent: AgentItem,
+  activeWork: WorkItem | null,
+  nextTimer: TimerItem | null,
+): DerivedEmployeeSummary {
+  const cadence = nextTimer ? humanCron(nextTimer.cron_expr) : null;
+  const dueRel = nextTimer?.due_at_ns ? formatFutureRelativeNs(nextTimer.due_at_ns) : null;
+  const idleTitle = cadence
+    ? `Standing routine (${cadence})`
+    : agent.mission || "Standing by for next directive";
+  return {
+    statusLabel: cadence ? `Scheduled · ${cadence}` : "Ready",
+    statusTone: "success",
+    avatarState: "ready",
+    priorityRank: 5,
+    focusWork: activeWork,
+    focusTitle: activeWork?.title ?? idleTitle,
+    directionLabel: dueRel ? `Next wake ${dueRel}` : cadence,
+    artifactSummary: summarizeWorkArtifacts(activeWork),
+    counterpartId: null,
+  };
+}
+
 export function deriveEmployeeSummary(input: {
   agent: AgentItem;
   allAgents: readonly AgentItem[];
@@ -409,63 +558,9 @@ export function deriveEmployeeSummary(input: {
   const { agent, allAgents, workItems, shifts, timers, activePauses } = input;
   const isPaused =
     activePauses.includes("company:all") || activePauses.includes(`agent:${agent.agent_id}`);
+  const { boardElicitWork, boardApprovalWork, peerReviewWork, blockedWork, activeWork } =
+    classifyAgentWorkload(agent.agent_id, allAgents, workItems);
 
-  const ownedWork = workItems.filter(
-    (w) =>
-      normalizeAgentId(w.assignee_id) === agent.agent_id &&
-      w.status !== "done" &&
-      w.status !== "cancelled",
-  );
-  const boardElicitWork = ownedWork.find(
-    (w) => hasBoardOpenElicitation(w) || w.status === "needs_input",
-  );
-  const boardApprovalWork = ownedWork.find((w) => isBoardEscalatedWork(w, allAgents));
-  const peerReviewWork = ownedWork.find((w) => isInternalPeerReview(w, allAgents));
-  const blockedWork = ownedWork.find((w) => w.status === "blocked");
-  const activeWork =
-    ownedWork.find((w) => w.status === "in_progress") ??
-    ownedWork.find((w) => w.status === "open") ??
-    ownedWork[0] ??
-    null;
-
-  const agentShifts = shifts.filter((s) => normalizeAgentId(s.agent_id) === agent.agent_id);
-  const runningShift = agentShifts.find((s) => s.status === "running") ?? null;
-  const latestShift = agentShifts[0] ?? null;
-  const latestFailed =
-    latestShift && (latestShift.status === "failed" || latestShift.status === "timed_out");
-
-  const nextTimer =
-    timers.find((t) => normalizeAgentId(t.agent_id) === agent.agent_id && t.status === "active") ??
-    timers.find((t) => normalizeAgentId(t.agent_id) === agent.agent_id) ??
-    null;
-
-  const summarizeArtifacts = (w: WorkItem | null): string | null => {
-    if (!w) return null;
-    const files = extractWorkFiles(w);
-    if (files.length === 1) return formatDeliverableChip(files[0]);
-    if (files.length > 1) return `${formatDeliverableChip(files[0])}, +${files.length - 1}`;
-    return null;
-  };
-
-  // Counterpart normalization (handles both "agent:ceo" and bare "ceo")
-  const resolveCounterpart = (reviewerId?: string | null): string | null => {
-    const norm = normalizeAgentId(reviewerId);
-    if (!norm || norm === agent.agent_id || isBoardActor(reviewerId)) return null;
-    return allAgents.some((a) => a.agent_id === norm) ? norm : null;
-  };
-  const anyPeerCounterpart =
-    resolveCounterpart(peerReviewWork?.reviewer_id) ??
-    (() => {
-      const reviewingForPeer = workItems.find(
-        (w) =>
-          w.status === "in_review" &&
-          normalizeAgentId(w.reviewer_id) === agent.agent_id &&
-          normalizeAgentId(w.assignee_id) !== agent.agent_id,
-      );
-      return resolveCounterpart(reviewingForPeer?.assignee_id);
-    })();
-
-  // 1. Paused
   if (isPaused) {
     return {
       statusLabel: "Paused",
@@ -475,30 +570,19 @@ export function deriveEmployeeSummary(input: {
       focusWork: activeWork,
       focusTitle: activeWork?.title ?? "Autonomous execution paused",
       directionLabel: null,
-      artifactSummary: summarizeArtifacts(activeWork),
+      artifactSummary: summarizeWorkArtifacts(activeWork),
       counterpartId: null,
     };
   }
 
-  // 2. Blocked / Failed
+  const agentShifts = shifts.filter((s) => normalizeAgentId(s.agent_id) === agent.agent_id);
+  const runningShift = agentShifts.find((s) => s.status === "running") ?? null;
+  const latestShift = agentShifts[0] ?? null;
+  const latestFailed = latestShift?.status === "failed" || latestShift?.status === "timed_out";
+
   if (blockedWork || latestFailed) {
-    return {
-      statusLabel: blockedWork ? "Blocked" : "Cycle failed",
-      statusTone: "danger",
-      avatarState: "blocked",
-      priorityRank: 0,
-      focusWork: blockedWork ?? activeWork,
-      focusTitle:
-        blockedWork?.title ??
-        latestShift?.receipt?.outcome_summary ??
-        `Last cycle failed (${latestShift?.error_code ?? "error"})`,
-      directionLabel: blockedWork ? "Requires unblock" : "Inspect failed cycle",
-      artifactSummary: summarizeArtifacts(blockedWork ?? activeWork),
-      counterpartId: null,
-    };
+    return buildBlockedEmployeeSummary(blockedWork, activeWork, latestShift);
   }
-
-  // 3. Needs Board Input / Elicitation (Fixes Gari missing needs_input!)
   if (boardElicitWork) {
     return {
       statusLabel: "Needs your input",
@@ -508,12 +592,10 @@ export function deriveEmployeeSummary(input: {
       focusWork: boardElicitWork,
       focusTitle: boardElicitWork.title,
       directionLabel: "Asked Board Chairman",
-      artifactSummary: summarizeArtifacts(boardElicitWork),
+      artifactSummary: summarizeWorkArtifacts(boardElicitWork),
       counterpartId: null,
     };
   }
-
-  // 4. Awaiting Board Approval (Single-truth status — no conflicting Ready badge!)
   if (boardApprovalWork) {
     return {
       statusLabel: "Awaiting approval",
@@ -523,33 +605,20 @@ export function deriveEmployeeSummary(input: {
       focusWork: boardApprovalWork,
       focusTitle: boardApprovalWork.title,
       directionLabel: "Handed off → Board",
-      artifactSummary: summarizeArtifacts(boardApprovalWork),
+      artifactSummary: summarizeWorkArtifacts(boardApprovalWork),
       counterpartId: null,
     };
   }
-
-  // 5. Actively Working
   if (runningShift) {
-    const runningWork =
-      (runningShift.work_id ? workItems.find((w) => w.work_id === runningShift.work_id) : null) ??
-      activeWork;
-    return {
-      statusLabel: "Working",
-      statusTone: "brand",
-      avatarState: "working",
-      priorityRank: 3,
-      focusWork: runningWork,
-      focusTitle: runningWork?.title ?? runningShift.session_scope ?? "Running autonomous cycle",
-      directionLabel: "Active cycle",
-      artifactSummary: summarizeArtifacts(runningWork),
-      counterpartId: anyPeerCounterpart,
-    };
+    const peerCounterpart = findActivePeerCounterpart(
+      agent.agent_id,
+      allAgents,
+      peerReviewWork,
+      workItems,
+    );
+    return buildWorkingEmployeeSummary(runningShift, activeWork, workItems, peerCounterpart);
   }
-
-  // 6. Internal Peer Review
   if (peerReviewWork) {
-    const counterpartId = resolveCounterpart(peerReviewWork.reviewer_id);
-    const reviewerName = humanActorName(peerReviewWork.reviewer_id, allAgents);
     return {
       statusLabel: "In peer review",
       statusTone: "neutral",
@@ -557,30 +626,21 @@ export function deriveEmployeeSummary(input: {
       priorityRank: 4,
       focusWork: peerReviewWork,
       focusTitle: peerReviewWork.title,
-      directionLabel: `Review → ${reviewerName}`,
-      artifactSummary: summarizeArtifacts(peerReviewWork),
-      counterpartId,
+      directionLabel: `Review → ${humanActorName(peerReviewWork.reviewer_id, allAgents)}`,
+      artifactSummary: summarizeWorkArtifacts(peerReviewWork),
+      counterpartId: resolvePeerCounterpartId(
+        peerReviewWork.reviewer_id,
+        agent.agent_id,
+        allAgents,
+      ),
     };
   }
 
-  // 7. Scheduled / Ready
-  const cadence = nextTimer ? humanCron(nextTimer.cron_expr) : null;
-  const dueRel = nextTimer?.due_at_ns ? formatFutureRelativeNs(nextTimer.due_at_ns) : null;
-  return {
-    statusLabel: cadence ? `Scheduled · ${cadence}` : "Ready",
-    statusTone: "success",
-    avatarState: "ready",
-    priorityRank: 5,
-    focusWork: activeWork,
-    focusTitle:
-      activeWork?.title ??
-      (cadence
-        ? `Standing routine (${cadence})`
-        : agent.mission || "Standing by for next directive"),
-    directionLabel: dueRel ? `Next wake ${dueRel}` : nextTimer ? cadence : null,
-    artifactSummary: summarizeArtifacts(activeWork),
-    counterpartId: null,
-  };
+  const nextTimer =
+    timers.find((t) => normalizeAgentId(t.agent_id) === agent.agent_id && t.status === "active") ??
+    timers.find((t) => normalizeAgentId(t.agent_id) === agent.agent_id) ??
+    null;
+  return buildReadyEmployeeSummary(agent, activeWork, nextTimer);
 }
 
 export function formatNsTime(ns?: number | null): string {
@@ -704,6 +764,77 @@ export interface ConfiguredExecutionProfileLike {
   billing_mode?: string;
 }
 
+function resolveObservedModelProfile(
+  matching: readonly UsageRecordItem[],
+): AgentModelProfile | null {
+  if (matching.length === 0) return null;
+  const byModel = new Map<
+    string,
+    {
+      provider: string;
+      model: string;
+      tokens: number;
+      latestNs: number;
+      modes: Set<"api_usage" | "subscription">;
+    }
+  >();
+  const allModes = new Set<"api_usage" | "subscription">();
+  for (const r of matching) {
+    const key = `${r.provider}/${r.model}`;
+    allModes.add(r.billing_mode);
+    const cur = byModel.get(key) ?? {
+      provider: r.provider,
+      model: r.model,
+      tokens: 0,
+      latestNs: 0,
+      modes: new Set(),
+    };
+    cur.tokens += r.input_tokens + r.output_tokens;
+    cur.latestNs = Math.max(cur.latestNs, r.recorded_at_ns ?? 0);
+    cur.modes.add(r.billing_mode);
+    byModel.set(key, cur);
+  }
+  const ranked = Array.from(byModel.values()).sort(
+    (a, b) => b.latestNs - a.latestNs || b.tokens - a.tokens,
+  );
+  const primary = ranked[0];
+  if (!primary) return null;
+  const billingMode: AgentModelProfile["billingMode"] =
+    allModes.size > 1 ? "mixed" : allModes.has("subscription") ? "subscription" : "api_usage";
+  return {
+    provider: primary.provider,
+    model: primary.model,
+    displayLabel: primary.model,
+    fullLabel: `${primary.provider}/${primary.model}`,
+    billingMode,
+    extraModelCount: Math.max(0, ranked.length - 1),
+  };
+}
+
+function resolveConfiguredModelProfile(
+  agent: AgentItem | null | undefined,
+  executionProfiles?: Record<string, ConfiguredExecutionProfileLike> | null,
+): AgentModelProfile | null {
+  const configuredRef = agent?.execution_profile_ref?.trim();
+  const configured =
+    configuredRef && executionProfiles ? executionProfiles[configuredRef] : undefined;
+  const configuredModel = configured?.model?.trim();
+  if (!configuredModel) return null;
+
+  const cfgProvider = configured?.provider?.trim() || agent?.provider || "unconfigured";
+  const rawBilling = configured?.billing_mode;
+  const billingMode: AgentModelProfile["billingMode"] =
+    rawBilling === "subscription" || rawBilling === "api_usage" ? rawBilling : "unknown";
+  return {
+    provider: cfgProvider,
+    model: configuredModel,
+    displayLabel: configuredModel,
+    fullLabel: `${cfgProvider}/${configuredModel}`,
+    billingMode,
+    extraModelCount: 0,
+  };
+}
+
 /**
  * Derive an employee's distinct active LLM model & billing posture from observed
  * usage_records (falling back cleanly to configured execution_profile or provider).
@@ -717,79 +848,13 @@ export function resolveAgentModelProfile(
   const matching = normId
     ? usageRecords.filter((r) => normalizeAgentId(r.agent_id) === normId)
     : [];
+  const observed = resolveObservedModelProfile(matching);
+  if (observed) return observed;
 
-  if (matching.length > 0) {
-    const byModel = new Map<
-      string,
-      {
-        provider: string;
-        model: string;
-        tokens: number;
-        latestNs: number;
-        modes: Set<"api_usage" | "subscription">;
-      }
-    >();
-    const allModes = new Set<"api_usage" | "subscription">();
-    for (const r of matching) {
-      const key = `${r.provider}/${r.model}`;
-      allModes.add(r.billing_mode);
-      const cur = byModel.get(key) ?? {
-        provider: r.provider,
-        model: r.model,
-        tokens: 0,
-        latestNs: 0,
-        modes: new Set(),
-      };
-      cur.tokens += r.input_tokens + r.output_tokens;
-      cur.latestNs = Math.max(cur.latestNs, r.recorded_at_ns ?? 0);
-      cur.modes.add(r.billing_mode);
-      byModel.set(key, cur);
-    }
-    const ranked = Array.from(byModel.values()).sort(
-      (a, b) => b.latestNs - a.latestNs || b.tokens - a.tokens,
-    );
-    const primary = ranked[0];
-    const billingMode: AgentModelProfile["billingMode"] =
-      allModes.size > 1 ? "mixed" : allModes.has("subscription") ? "subscription" : "api_usage";
-    return {
-      provider: primary.provider,
-      model: primary.model,
-      displayLabel: primary.model,
-      fullLabel: `${primary.provider}/${primary.model}`,
-      billingMode,
-      extraModelCount: Math.max(0, ranked.length - 1),
-    };
-  }
+  const configured = resolveConfiguredModelProfile(agent, executionProfiles);
+  if (configured) return configured;
 
   const provider = agent?.provider || "unconfigured";
-  const configuredRef = agent?.execution_profile_ref?.trim();
-  const configured =
-    configuredRef && executionProfiles ? executionProfiles[configuredRef] : undefined;
-  const configuredModel =
-    typeof configured?.model === "string" && configured.model.trim()
-      ? configured.model.trim()
-      : null;
-  if (configuredModel) {
-    const cfgProvider =
-      typeof configured?.provider === "string" && configured.provider.trim()
-        ? configured.provider.trim()
-        : provider;
-    const cfgBilling: AgentModelProfile["billingMode"] =
-      configured?.billing_mode === "subscription"
-        ? "subscription"
-        : configured?.billing_mode === "api_usage"
-          ? "api_usage"
-          : "unknown";
-    return {
-      provider: cfgProvider,
-      model: configuredModel,
-      displayLabel: configuredModel,
-      fullLabel: `${cfgProvider}/${configuredModel}`,
-      billingMode: cfgBilling,
-      extraModelCount: 0,
-    };
-  }
-
   const runtime = humanRuntimeLabel(agent?.provider, agent?.adapter);
   return {
     provider,

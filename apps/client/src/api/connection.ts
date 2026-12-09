@@ -25,6 +25,52 @@ function hasWhitespaceOrControlChar(value: string): boolean {
   return false;
 }
 
+function normalizePathname(pathname: string): string {
+  return pathname === "/" ? "" : pathname.replace(/\/+$/, "");
+}
+
+function parseControlPlaneUrl(trimmed: string): URL | null {
+  try {
+    return new URL(trimmed);
+  } catch {
+    return null;
+  }
+}
+
+function validateLoopbackHttpUrl(parsed: URL): ValidationResult | ValidationFailure {
+  if (parsed.hostname !== "127.0.0.1") {
+    return {
+      ok: false,
+      error:
+        "Plaintext http:// is allowed ONLY for http://127.0.0.1:<port>. Use https:// for remote servers.",
+    };
+  }
+  const portNum = Number(parsed.port);
+  if (!parsed.port || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    return {
+      ok: false,
+      error: "Loopback http://127.0.0.1 requires an explicit port (1-65535).",
+    };
+  }
+  return {
+    ok: true,
+    normalizedUrl: `http://127.0.0.1:${portNum}${normalizePathname(parsed.pathname)}`,
+    isLoopback: true,
+  };
+}
+
+function validateHttpsUrl(parsed: URL): ValidationResult | ValidationFailure {
+  if (!parsed.hostname) {
+    return { ok: false, error: "HTTPS URL must include a valid hostname." };
+  }
+  const portSuffix = parsed.port ? `:${parsed.port}` : "";
+  return {
+    ok: true,
+    normalizedUrl: `https://${parsed.hostname}${portSuffix}${normalizePathname(parsed.pathname)}`,
+    isLoopback: parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost",
+  };
+}
+
 export function validateControlPlaneUrl(raw: string): ValidationResult | ValidationFailure {
   const trimmed = raw.trim();
   if (!trimmed) {
@@ -36,10 +82,8 @@ export function validateControlPlaneUrl(raw: string): ValidationResult | Validat
   if (hasWhitespaceOrControlChar(trimmed)) {
     return { ok: false, error: "URL must not contain whitespace or control characters." };
   }
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
+  const parsed = parseControlPlaneUrl(trimmed);
+  if (!parsed) {
     return {
       ok: false,
       error: "Enter a valid URL such as http://127.0.0.1:8080 or https://host.",
@@ -54,39 +98,8 @@ export function validateControlPlaneUrl(raw: string): ValidationResult | Validat
   if (parsed.search || parsed.hash) {
     return { ok: false, error: "Base URL must not include query strings or URL fragments." };
   }
-  if (parsed.protocol === "http:") {
-    if (parsed.hostname !== "127.0.0.1") {
-      return {
-        ok: false,
-        error:
-          "Plaintext http:// is allowed ONLY for http://127.0.0.1:<port>. Use https:// for remote servers.",
-      };
-    }
-    const portNum = Number(parsed.port);
-    if (!parsed.port || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-      return {
-        ok: false,
-        error: "Loopback http://127.0.0.1 requires an explicit port (1-65535).",
-      };
-    }
-    return {
-      ok: true,
-      normalizedUrl: `http://127.0.0.1:${portNum}${parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "")}`,
-      isLoopback: true,
-    };
-  }
-  if (parsed.protocol === "https:") {
-    if (!parsed.hostname) {
-      return { ok: false, error: "HTTPS URL must include a valid hostname." };
-    }
-    const portSuffix = parsed.port ? `:${parsed.port}` : "";
-    const pathPart = parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "");
-    return {
-      ok: true,
-      normalizedUrl: `https://${parsed.hostname}${portSuffix}${pathPart}`,
-      isLoopback: parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost",
-    };
-  }
+  if (parsed.protocol === "http:") return validateLoopbackHttpUrl(parsed);
+  if (parsed.protocol === "https:") return validateHttpsUrl(parsed);
   return {
     ok: false,
     error: `Unsupported protocol '${parsed.protocol}'. Use http://127.0.0.1:<port> or https://<host>.`,

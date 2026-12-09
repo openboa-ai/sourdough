@@ -36,6 +36,15 @@ export interface AgentConnectionGraph {
 
 export type AvatarMotionState = DerivedEmployeeSummary["avatarState"];
 
+function addToSetMap(map: Map<string, Set<string>>, key: string, value: string): void {
+  let bucket = map.get(key);
+  if (!bucket) {
+    bucket = new Set();
+    map.set(key, bucket);
+  }
+  bucket.add(value);
+}
+
 export function deriveAvatarStateForAgent(
   agentId: string | null | undefined,
   workItems: readonly WorkItem[],
@@ -56,8 +65,7 @@ export function deriveAvatarStateForAgent(
   const agentShifts = shifts.filter((s) => normalizeAgentId(s.agent_id) === norm);
   const runningShift = agentShifts.find((s) => s.status === "running");
   const latestShift = agentShifts[0];
-  const latestFailed =
-    latestShift && (latestShift.status === "failed" || latestShift.status === "timed_out");
+  const latestFailed = latestShift?.status === "failed" || latestShift?.status === "timed_out";
 
   if (owned.some((w) => w.status === "blocked") || latestFailed) return "blocked";
   if (owned.some((w) => hasBoardOpenElicitation(w) || w.status === "needs_input")) return "waiting";
@@ -65,6 +73,123 @@ export function deriveAvatarStateForAgent(
   if (runningShift || owned.some((w) => w.status === "in_progress")) return "working";
   if (owned.some((w) => isInternalPeerReview(w, allAgents))) return "thinking";
   return "ready";
+}
+
+type PushConnectionEdge = (edge: Omit<AgentConnectionEdge, "id">) => void;
+
+interface ConnectionBuildContext {
+  active: readonly AgentItem[];
+  activeIds: ReadonlySet<string>;
+  workById: ReadonlyMap<string, WorkItem>;
+  runningByAgent: ReadonlySet<string>;
+  pushEdge: PushConnectionEdge;
+}
+
+function addAuthorityEdges(ctx: ConnectionBuildContext): void {
+  const ceo = ctx.active.find((a) => a.agent_id === "ceo") ?? ctx.active[0];
+  if (!ceo) return;
+  for (const member of ctx.active) {
+    if (member.agent_id === ceo.agent_id) continue;
+    ctx.pushEdge({
+      from: ceo.agent_id,
+      to: member.agent_id,
+      kind: "authority",
+      active: ctx.runningByAgent.has(member.agent_id) && ctx.runningByAgent.has(ceo.agent_id),
+      label: "MANDATE",
+    });
+  }
+}
+
+function addBlockerConnectionEdge(
+  ctx: ConnectionBuildContext,
+  upstreamId: string,
+  downstreamId: string,
+  blockerDone: boolean,
+): void {
+  const upOwner = normalizeAgentId(ctx.workById.get(upstreamId)?.assignee_id);
+  const downOwner = normalizeAgentId(ctx.workById.get(downstreamId)?.assignee_id);
+  if (!upOwner || !downOwner || upOwner === downOwner) return;
+  if (!ctx.activeIds.has(upOwner) || !ctx.activeIds.has(downOwner)) return;
+  ctx.pushEdge({
+    from: upOwner,
+    to: downOwner,
+    kind: "blocker",
+    active: !blockerDone,
+    label: blockerDone ? "UNBLOCKED" : "BLOCKS",
+    workId: downstreamId,
+  });
+}
+
+function addDelegationEdge(
+  ctx: ConnectionBuildContext,
+  work: WorkItem,
+  assignee: string,
+  isOpen: boolean,
+): void {
+  if (!work.parent_id) return;
+  const parent = ctx.workById.get(work.parent_id);
+  const parentOwner = normalizeAgentId(parent?.assignee_id);
+  if (!parentOwner || parentOwner === assignee) return;
+  if (!ctx.activeIds.has(parentOwner) || !ctx.activeIds.has(assignee)) return;
+  ctx.pushEdge({
+    from: parentOwner,
+    to: assignee,
+    kind: "delegation",
+    active: isOpen && (work.status === "in_progress" || ctx.runningByAgent.has(assignee)),
+    label: "DELEGATED",
+    workId: work.work_id,
+  });
+}
+
+function addWorkBlockerEdges(ctx: ConnectionBuildContext, work: WorkItem): void {
+  for (const blockerId of work.blocked_by ?? []) {
+    const blocker = ctx.workById.get(blockerId);
+    if (blocker) addBlockerConnectionEdge(ctx, blockerId, work.work_id, blocker.status === "done");
+  }
+  for (const targetId of [...(work.blocks ?? []), ...(work.dependents ?? [])]) {
+    if (ctx.workById.has(targetId)) {
+      addBlockerConnectionEdge(ctx, work.work_id, targetId, work.status === "done");
+    }
+  }
+}
+
+function addWorkConnectionEdges(ctx: ConnectionBuildContext, work: WorkItem): void {
+  const assignee = normalizeAgentId(work.assignee_id);
+  const reviewer = normalizeAgentId(work.reviewer_id);
+  const isOpen = work.status !== "done" && work.status !== "cancelled";
+
+  if (
+    assignee &&
+    reviewer &&
+    assignee !== reviewer &&
+    !isBoardActor(work.reviewer_id) &&
+    work.status === "in_review"
+  ) {
+    ctx.pushEdge({
+      from: assignee,
+      to: reviewer,
+      kind: "peer_review",
+      active: true,
+      label: "PEER REVIEW",
+      workId: work.work_id,
+    });
+  }
+
+  if (assignee && (isBoardEscalatedWork(work, ctx.active) || hasBoardOpenElicitation(work))) {
+    ctx.pushEdge({
+      from: assignee,
+      to: "board",
+      kind: "escalation",
+      active: true,
+      label: hasBoardOpenElicitation(work) ? "BOARD INPUT" : "SIGN-OFF",
+      workId: work.work_id,
+    });
+  }
+
+  if (assignee) {
+    addDelegationEdge(ctx, work, assignee, isOpen);
+  }
+  addWorkBlockerEdges(ctx, work);
 }
 
 export function deriveAgentConnections(
@@ -86,127 +211,23 @@ export function deriveAgentConnections(
   const seen = new Set<string>();
   const peersByAgent = new Map<string, Set<string>>();
 
-  const linkPeers = (a: string, b: string) => {
-    if (!peersByAgent.has(a)) peersByAgent.set(a, new Set());
-    if (!peersByAgent.has(b)) peersByAgent.set(b, new Set());
-    peersByAgent.get(a)!.add(b);
-    peersByAgent.get(b)!.add(a);
-  };
-
-  const pushEdge = (edge: Omit<AgentConnectionEdge, "id">) => {
-    if (edge.from === edge.to) return;
-    if (!activeIds.has(edge.from)) return;
+  const pushEdge: PushConnectionEdge = (edge) => {
+    if (edge.from === edge.to || !activeIds.has(edge.from)) return;
     if (edge.to !== "board" && !activeIds.has(edge.to)) return;
     const id = `${edge.from}->${edge.to}:${edge.kind}:${edge.workId ?? "org"}`;
     if (seen.has(id)) return;
     seen.add(id);
     edges.push({ id, ...edge });
     if (edge.to !== "board") {
-      linkPeers(edge.from, edge.to);
+      addToSetMap(peersByAgent, edge.from, edge.to);
+      addToSetMap(peersByAgent, edge.to, edge.from);
     }
   };
 
-  // 1. Authority reporting lines (Executive Lead -> active specialists)
-  const ceo = active.find((a) => a.agent_id === "ceo") ?? active[0];
-  if (ceo) {
-    for (const member of active) {
-      if (member.agent_id === ceo.agent_id) continue;
-      pushEdge({
-        from: ceo.agent_id,
-        to: member.agent_id,
-        kind: "authority",
-        active: runningByAgent.has(member.agent_id) && runningByAgent.has(ceo.agent_id),
-        label: "MANDATE",
-      });
-    }
-  }
-
-  // 2. Operational edges derived from Work DAG + Reviews + Elicitations
-  for (const w of workItems) {
-    const assignee = normalizeAgentId(w.assignee_id);
-    const reviewer = normalizeAgentId(w.reviewer_id);
-    const isOpen = w.status !== "done" && w.status !== "cancelled";
-
-    // Internal peer review (preserved even if assignee is concurrently working/blocked/waiting)
-    if (
-      assignee &&
-      reviewer &&
-      assignee !== reviewer &&
-      !isBoardActor(w.reviewer_id) &&
-      activeIds.has(assignee) &&
-      activeIds.has(reviewer) &&
-      w.status === "in_review"
-    ) {
-      pushEdge({
-        from: assignee,
-        to: reviewer,
-        kind: "peer_review",
-        active: true,
-        label: "PEER REVIEW",
-        workId: w.work_id,
-      });
-    }
-
-    // Board escalation or open Board elicitation
-    if (
-      assignee &&
-      activeIds.has(assignee) &&
-      (isBoardEscalatedWork(w, active) || hasBoardOpenElicitation(w))
-    ) {
-      pushEdge({
-        from: assignee,
-        to: "board",
-        kind: "escalation",
-        active: true,
-        label: hasBoardOpenElicitation(w) ? "BOARD INPUT" : "SIGN-OFF",
-        workId: w.work_id,
-      });
-    }
-
-    // Delegation across parent -> child ownership
-    if (w.parent_id && assignee) {
-      const parent = workById.get(w.parent_id);
-      const parentOwner = normalizeAgentId(parent?.assignee_id);
-      if (
-        parentOwner &&
-        parentOwner !== assignee &&
-        activeIds.has(parentOwner) &&
-        activeIds.has(assignee)
-      ) {
-        pushEdge({
-          from: parentOwner,
-          to: assignee,
-          kind: "delegation",
-          active: isOpen && (w.status === "in_progress" || runningByAgent.has(assignee)),
-          label: "DELEGATED",
-          workId: w.work_id,
-        });
-      }
-    }
-
-    // Cross-agent blockers (blocked_by / blocks / dependents)
-    const addBlockerLink = (upstreamId: string, downstreamId: string, blockerDone: boolean) => {
-      const upOwner = normalizeAgentId(workById.get(upstreamId)?.assignee_id);
-      const downOwner = normalizeAgentId(workById.get(downstreamId)?.assignee_id);
-      if (!upOwner || !downOwner || upOwner === downOwner) return;
-      if (!activeIds.has(upOwner) || !activeIds.has(downOwner)) return;
-      pushEdge({
-        from: upOwner,
-        to: downOwner,
-        kind: "blocker",
-        active: !blockerDone,
-        label: blockerDone ? "UNBLOCKED" : "BLOCKS",
-        workId: downstreamId,
-      });
-    };
-
-    for (const blockerId of w.blocked_by ?? []) {
-      const blocker = workById.get(blockerId);
-      if (blocker) addBlockerLink(blockerId, w.work_id, blocker.status === "done");
-    }
-    for (const targetId of [...(w.blocks ?? []), ...(w.dependents ?? [])]) {
-      if (workById.has(targetId)) addBlockerLink(w.work_id, targetId, w.status === "done");
-    }
+  const ctx: ConnectionBuildContext = { active, activeIds, workById, runningByAgent, pushEdge };
+  addAuthorityEdges(ctx);
+  for (const work of workItems) {
+    addWorkConnectionEdges(ctx, work);
   }
 
   return { edges, peersByAgent };
@@ -225,6 +246,144 @@ export interface RelayStep {
   edgeActive?: boolean;
 }
 
+function toneForAvatarState(state: AvatarMotionState): EmployeeStatusTone {
+  if (state === "working") return "brand";
+  if (state === "blocked") return "danger";
+  if (state === "waiting") return "warning";
+  return "neutral";
+}
+
+function assigneeCaptionForWork(work: WorkItem, tokLabel: string | null): string {
+  if (work.status === "in_progress") return "Executing";
+  if (work.status === "blocked") return "Blocked";
+  if (work.status === "done") return "Shipped";
+  return tokLabel ?? "Owner";
+}
+
+function assigneeToneForWork(status: WorkItem["status"]): EmployeeStatusTone {
+  if (status === "blocked") return "danger";
+  if (status === "in_progress") return "brand";
+  if (status === "done") return "success";
+  return "warning";
+}
+
+function resolveUpstreamRelay(
+  work: WorkItem,
+  assigneeNorm: string | null,
+  workById: ReadonlyMap<string, WorkItem>,
+): { actor: string; edgeLabel: string } | null {
+  for (const blockerId of work.blocked_by ?? []) {
+    const owner = normalizeAgentId(workById.get(blockerId)?.assignee_id);
+    if (owner && owner !== assigneeNorm && !isBoardActor(owner)) {
+      return { actor: owner, edgeLabel: "UNBLOCKED" };
+    }
+  }
+  if (work.parent_id) {
+    const parentOwner = normalizeAgentId(workById.get(work.parent_id)?.assignee_id);
+    if (parentOwner && parentOwner !== assigneeNorm && !isBoardActor(parentOwner)) {
+      return { actor: parentOwner, edgeLabel: "DELEGATED" };
+    }
+  }
+  if (work.created_by) {
+    const creator = normalizeAgentId(work.created_by);
+    if (creator && creator !== assigneeNorm && !isBoardActor(work.created_by)) {
+      return { actor: creator, edgeLabel: "PROPOSED" };
+    }
+  }
+  return null;
+}
+
+function buildBoardRelayStep(
+  work: WorkItem,
+  agents: readonly AgentItem[],
+  tokLabel: string | null,
+  hasPriorStep: boolean,
+): RelayStep | null {
+  const hasElicit = hasBoardOpenElicitation(work);
+  const boardEscalated = isBoardEscalatedWork(work, agents);
+  if (!boardEscalated && !hasElicit && !isBoardActor(work.reviewer_id)) {
+    return null;
+  }
+  const boardEdge = hasElicit
+    ? "NEEDS INPUT"
+    : tokLabel
+      ? `SIGN-OFF · ${tokLabel}`
+      : "AWAITING BOARD";
+  return {
+    id: "board",
+    isBoard: true,
+    name: "Board",
+    caption: hasElicit ? "Input required" : boardEscalated ? "Sign-off" : "Oversight",
+    avatarState: "ready",
+    tone: hasElicit || boardEscalated ? "warning" : "neutral",
+    edgeLabel: hasPriorStep ? boardEdge : undefined,
+    edgeActive: hasElicit || boardEscalated,
+  };
+}
+
+interface RelayStepContext {
+  steps: RelayStep[];
+  addedKeys: Set<string>;
+  agents: readonly AgentItem[];
+  workScope: readonly WorkItem[];
+  shifts: readonly ShiftItem[];
+  activePauses: readonly string[];
+}
+
+function appendAgentRelayStep(
+  ctx: RelayStepContext,
+  rawActorId: string | null | undefined,
+  opts: { caption?: string; edgeLabel?: string; edgeActive?: boolean; tone?: EmployeeStatusTone },
+): void {
+  const norm = normalizeAgentId(rawActorId);
+  if (!norm || isBoardActor(rawActorId)) return;
+  const key = `agent:${norm}`;
+  if (ctx.addedKeys.has(key)) return;
+  ctx.addedKeys.add(key);
+  const state = deriveAvatarStateForAgent(
+    norm,
+    ctx.workScope,
+    ctx.shifts,
+    ctx.activePauses,
+    ctx.agents,
+  );
+  ctx.steps.push({
+    id: key,
+    agentId: norm,
+    name: humanActorName(norm, ctx.agents),
+    caption: opts.caption,
+    avatarState: state,
+    tone: opts.tone ?? toneForAvatarState(state),
+    edgeLabel: opts.edgeLabel,
+    edgeActive: opts.edgeActive,
+  });
+}
+
+function formatWorkTokenLabel(work: WorkItem): string | null {
+  if (!work.execution_stats) return null;
+  const total = work.execution_stats.total_input_tokens + work.execution_stats.total_output_tokens;
+  return total > 0 ? `${formatCompactTokens(total).toUpperCase()} TOK` : null;
+}
+
+function appendPeerReviewerStep(
+  ctx: RelayStepContext,
+  work: WorkItem,
+  assigneeNorm: string | null,
+  tokLabel: string | null,
+): void {
+  const peerReviewer = normalizeAgentId(work.reviewer_id);
+  if (!peerReviewer || isBoardActor(work.reviewer_id) || peerReviewer === assigneeNorm) {
+    return;
+  }
+  const reviewEdgeBase = tokLabel ? `REVIEW · ${tokLabel}` : "PEER REVIEW";
+  appendAgentRelayStep(ctx, peerReviewer, {
+    caption: work.status === "in_review" ? "Reviewing" : "Reviewer",
+    edgeLabel: ctx.steps.length > 0 ? reviewEdgeBase : undefined,
+    edgeActive: work.status === "in_review",
+    tone: work.status === "in_review" ? "warning" : "neutral",
+  });
+}
+
 export function deriveWorkRelaySteps(input: {
   work: WorkItem;
   agents: readonly AgentItem[];
@@ -233,142 +392,39 @@ export function deriveWorkRelaySteps(input: {
   activePauses?: readonly string[];
 }): RelayStep[] {
   const { work, agents, allWork = [], shifts = [], activePauses = [] } = input;
-  const steps: RelayStep[] = [];
-  const addedKeys = new Set<string>();
-  const workById = new Map(allWork.map((w) => [w.work_id, w]));
-
-  const pushAgentStep = (
-    rawActorId: string | null | undefined,
-    opts: { caption?: string; edgeLabel?: string; edgeActive?: boolean; tone?: EmployeeStatusTone },
-  ) => {
-    const norm = normalizeAgentId(rawActorId);
-    if (!norm || isBoardActor(rawActorId)) return;
-    const key = `agent:${norm}`;
-    if (addedKeys.has(key)) return;
-    addedKeys.add(key);
-    const state = deriveAvatarStateForAgent(
-      norm,
-      allWork.length > 0 ? allWork : [work],
-      shifts,
-      activePauses,
-      agents,
-    );
-    steps.push({
-      id: key,
-      agentId: norm,
-      name: humanActorName(norm, agents),
-      caption: opts.caption,
-      avatarState: state,
-      tone:
-        opts.tone ??
-        (state === "working"
-          ? "brand"
-          : state === "blocked"
-            ? "danger"
-            : state === "waiting"
-              ? "warning"
-              : "neutral"),
-      edgeLabel: opts.edgeLabel,
-      edgeActive: opts.edgeActive,
-    });
+  const ctx: RelayStepContext = {
+    steps: [],
+    addedKeys: new Set<string>(),
+    agents,
+    workScope: allWork.length > 0 ? allWork : [work],
+    shifts,
+    activePauses,
   };
-
-  // 1. Upstream collaborator (blocker owner, parent owner, or creator when distinct from assignee)
+  const workById = new Map(allWork.map((w) => [w.work_id, w]));
   const assigneeNorm = normalizeAgentId(work.assignee_id);
-  let upstreamActor: string | null = null;
-  let upstreamEdge = "HANDOFF";
-
-  for (const bId of work.blocked_by ?? []) {
-    const bOwner = normalizeAgentId(workById.get(bId)?.assignee_id);
-    if (bOwner && bOwner !== assigneeNorm && !isBoardActor(bOwner)) {
-      upstreamActor = bOwner;
-      upstreamEdge = "UNBLOCKED";
-      break;
-    }
-  }
-  if (!upstreamActor && work.parent_id) {
-    const pOwner = normalizeAgentId(workById.get(work.parent_id)?.assignee_id);
-    if (pOwner && pOwner !== assigneeNorm && !isBoardActor(pOwner)) {
-      upstreamActor = pOwner;
-      upstreamEdge = "DELEGATED";
-    }
-  }
-  if (!upstreamActor && work.created_by) {
-    const creator = normalizeAgentId(work.created_by);
-    if (creator && creator !== assigneeNorm && !isBoardActor(work.created_by)) {
-      upstreamActor = creator;
-      upstreamEdge = "PROPOSED";
-    }
+  const upstream = resolveUpstreamRelay(work, assigneeNorm, workById);
+  if (upstream) {
+    appendAgentRelayStep(ctx, upstream.actor, { caption: "Origin" });
   }
 
-  if (upstreamActor) {
-    pushAgentStep(upstreamActor, { caption: "Origin" });
-  }
-
-  // 2. Primary Assignee
-  const totalTok = work.execution_stats
-    ? work.execution_stats.total_input_tokens + work.execution_stats.total_output_tokens
-    : 0;
-  const tokLabel = totalTok > 0 ? `${formatCompactTokens(totalTok).toUpperCase()} TOK` : null;
-  const assigneeCaption =
-    work.status === "in_progress"
-      ? "Executing"
-      : work.status === "blocked"
-        ? "Blocked"
-        : work.status === "done"
-          ? "Shipped"
-          : (tokLabel ?? "Owner");
-
+  const tokLabel = formatWorkTokenLabel(work);
   if (assigneeNorm) {
-    pushAgentStep(assigneeNorm, {
-      caption: assigneeCaption,
-      edgeLabel: steps.length > 0 ? upstreamEdge : undefined,
+    appendAgentRelayStep(ctx, assigneeNorm, {
+      caption: assigneeCaptionForWork(work, tokLabel),
+      edgeLabel: ctx.steps.length > 0 ? (upstream?.edgeLabel ?? "HANDOFF") : undefined,
       edgeActive: work.status === "in_progress" || work.status === "in_review",
-      tone:
-        work.status === "blocked"
-          ? "danger"
-          : work.status === "in_progress"
-            ? "brand"
-            : work.status === "done"
-              ? "success"
-              : "warning",
+      tone: assigneeToneForWork(work.status),
     });
   }
 
-  // 3. Reviewer / Escalation Target
-  const hasElicit = hasBoardOpenElicitation(work);
-  const boardEscalated = isBoardEscalatedWork(work, agents);
-  const peerReviewer = normalizeAgentId(work.reviewer_id);
-  const reviewEdgeBase = tokLabel ? `REVIEW · ${tokLabel}` : "PEER REVIEW";
+  appendPeerReviewerStep(ctx, work, assigneeNorm, tokLabel);
 
-  if (peerReviewer && !isBoardActor(work.reviewer_id) && peerReviewer !== assigneeNorm) {
-    pushAgentStep(peerReviewer, {
-      caption: work.status === "in_review" ? "Reviewing" : "Reviewer",
-      edgeLabel: steps.length > 0 ? reviewEdgeBase : undefined,
-      edgeActive: work.status === "in_review",
-      tone: work.status === "in_review" ? "warning" : "neutral",
-    });
+  const boardStep = buildBoardRelayStep(work, agents, tokLabel, ctx.steps.length > 0);
+  if (boardStep) {
+    ctx.steps.push(boardStep);
   }
 
-  if (boardEscalated || hasElicit || isBoardActor(work.reviewer_id)) {
-    const boardEdge = hasElicit
-      ? "NEEDS INPUT"
-      : tokLabel
-        ? `SIGN-OFF · ${tokLabel}`
-        : "AWAITING BOARD";
-    steps.push({
-      id: "board",
-      isBoard: true,
-      name: "Board",
-      caption: hasElicit ? "Input required" : boardEscalated ? "Sign-off" : "Oversight",
-      avatarState: "ready",
-      tone: hasElicit || boardEscalated ? "warning" : "neutral",
-      edgeLabel: steps.length > 0 ? boardEdge : undefined,
-      edgeActive: hasElicit || boardEscalated,
-    });
-  }
-
-  return steps;
+  return ctx.steps;
 }
 
 export type CausalEdgeKind = "child" | "blocks" | "follows_up" | "relates_to";
@@ -412,19 +468,79 @@ export interface CausalLayoutMetrics {
   padY?: number;
 }
 
-export function buildCausalTrajectoryLayout(
-  items: readonly WorkItem[],
-  metrics: CausalLayoutMetrics = {},
-): CausalTrajectoryLayout {
-  const nodeW = metrics.nodeW ?? 298;
-  const nodeH = metrics.nodeH ?? 94;
-  const colGap = metrics.colGap ?? 84;
-  const rowGap = metrics.rowGap ?? 26;
-  const padX = metrics.padX ?? 28;
-  const padY = metrics.padY ?? 28;
+interface RawCausalEdge {
+  id: string;
+  from: string;
+  to: string;
+  kind: CausalEdgeKind;
+}
 
+function compareCausalWorkItems(a: WorkItem, b: WorkItem): number {
+  const doneA = a.status === "done" || a.status === "cancelled" ? 1 : 0;
+  const doneB = b.status === "done" || b.status === "cancelled" ? 1 : 0;
+  if (doneA !== doneB) return doneA - doneB;
+  if (a.kind !== b.kind) return a.kind === "initiative" ? -1 : 1;
+  return a.priority - b.priority;
+}
+
+type AddCausalEdgeFn = (
+  from: string,
+  to: string,
+  kind: CausalEdgeKind,
+  directedForRank?: boolean,
+) => void;
+
+function addIncomingCausalEdges(
+  sources: readonly string[] | undefined,
+  targetId: string,
+  kind: CausalEdgeKind,
+  byId: ReadonlyMap<string, WorkItem>,
+  addEdge: AddCausalEdgeFn,
+): void {
+  for (const sourceId of sources ?? []) {
+    if (byId.has(sourceId)) addEdge(sourceId, targetId, kind);
+  }
+}
+
+function addOutgoingCausalEdges(
+  sourceId: string,
+  targets: readonly string[] | undefined,
+  kind: CausalEdgeKind,
+  byId: ReadonlyMap<string, WorkItem>,
+  addEdge: AddCausalEdgeFn,
+): void {
+  for (const targetId of targets ?? []) {
+    if (byId.has(targetId)) addEdge(sourceId, targetId, kind);
+  }
+}
+
+function addWorkCausalEdges(
+  work: WorkItem,
+  byId: ReadonlyMap<string, WorkItem>,
+  addEdge: AddCausalEdgeFn,
+): void {
+  if (work.parent_id && byId.has(work.parent_id)) {
+    addEdge(work.parent_id, work.work_id, "child");
+  }
+  addIncomingCausalEdges(work.blocked_by, work.work_id, "blocks", byId, addEdge);
+  addOutgoingCausalEdges(work.work_id, work.blocks, "blocks", byId, addEdge);
+  addOutgoingCausalEdges(work.work_id, work.dependents, "blocks", byId, addEdge);
+  addIncomingCausalEdges(work.follows_up, work.work_id, "follows_up", byId, addEdge);
+  addOutgoingCausalEdges(work.work_id, work.followed_by, "follows_up", byId, addEdge);
+  for (const rel of work.relates_to ?? []) {
+    if (byId.has(rel) && work.work_id < rel) {
+      addEdge(work.work_id, rel, "relates_to", false);
+    }
+  }
+}
+
+function collectCausalEdges(items: readonly WorkItem[]): {
+  rawEdges: RawCausalEdge[];
+  parentsOf: Map<string, Set<string>>;
+  childrenOf: Map<string, Set<string>>;
+} {
   const byId = new Map(items.map((w) => [w.work_id, w]));
-  const rawEdges: Array<{ id: string; from: string; to: string; kind: CausalEdgeKind }> = [];
+  const rawEdges: RawCausalEdge[] = [];
   const seenEdge = new Set<string>();
   const parentsOf = new Map<string, Set<string>>();
   const childrenOf = new Map<string, Set<string>>();
@@ -436,37 +552,22 @@ export function buildCausalTrajectoryLayout(
     seenEdge.add(key);
     rawEdges.push({ id: key, from, to, kind });
     if (directedForRank) {
-      if (!parentsOf.has(to)) parentsOf.set(to, new Set());
-      parentsOf.get(to)!.add(from);
-      if (!childrenOf.has(from)) childrenOf.set(from, new Set());
-      childrenOf.get(from)!.add(to);
+      addToSetMap(parentsOf, to, from);
+      addToSetMap(childrenOf, from, to);
     }
   };
 
-  for (const w of items) {
-    if (w.parent_id && byId.has(w.parent_id)) {
-      addEdge(w.parent_id, w.work_id, "child");
-    }
-    for (const b of w.blocked_by ?? []) {
-      if (byId.has(b)) addEdge(b, w.work_id, "blocks");
-    }
-    for (const d of [...(w.blocks ?? []), ...(w.dependents ?? [])]) {
-      if (byId.has(d)) addEdge(w.work_id, d, "blocks");
-    }
-    for (const fu of w.follows_up ?? []) {
-      if (byId.has(fu)) addEdge(fu, w.work_id, "follows_up");
-    }
-    for (const fb of w.followed_by ?? []) {
-      if (byId.has(fb)) addEdge(w.work_id, fb, "follows_up");
-    }
-    for (const rel of w.relates_to ?? []) {
-      if (byId.has(rel) && w.work_id < rel) {
-        addEdge(w.work_id, rel, "relates_to", false);
-      }
-    }
+  for (const work of items) {
+    addWorkCausalEdges(work, byId, addEdge);
   }
+  return { rawEdges, parentsOf, childrenOf };
+}
 
-  // Unbounded topological depth rank with cycle protection (no depth-4 ceiling!)
+function computeTopologicalRanks(
+  items: readonly WorkItem[],
+  parentsOf: ReadonlyMap<string, Set<string>>,
+): Map<string, number> {
+  // Unbounded topological depth rank with cycle protection (no depth-4 ceiling).
   const rankMap = new Map<string, number>();
   const computeRank = (id: string, visiting: Set<string>): number => {
     const cached = rankMap.get(id);
@@ -485,30 +586,62 @@ export function buildCausalTrajectoryLayout(
     return rank;
   };
 
-  for (const w of items) {
-    computeRank(w.work_id, new Set());
+  for (const work of items) {
+    computeRank(work.work_id, new Set());
   }
+  return rankMap;
+}
+
+function buildPositionedCausalEdges(
+  rawEdges: readonly RawCausalEdge[],
+  nodes: readonly CausalNodeLayout[],
+  nodeW: number,
+  nodeH: number,
+): CausalEdge[] {
+  const posMap = new Map(nodes.map((p) => [p.item.work_id, p]));
+  const edges: CausalEdge[] = [];
+  for (const edge of rawEdges) {
+    const a = posMap.get(edge.from);
+    const b = posMap.get(edge.to);
+    if (!a || !b) continue;
+    edges.push({
+      ...edge,
+      ax: a.x + nodeW,
+      ay: a.y + nodeH / 2,
+      bx: b.x,
+      by: b.y + nodeH / 2,
+    });
+  }
+  return edges;
+}
+
+export function buildCausalTrajectoryLayout(
+  items: readonly WorkItem[],
+  metrics: CausalLayoutMetrics = {},
+): CausalTrajectoryLayout {
+  const nodeW = metrics.nodeW ?? 298;
+  const nodeH = metrics.nodeH ?? 94;
+  const colGap = metrics.colGap ?? 84;
+  const rowGap = metrics.rowGap ?? 26;
+  const padX = metrics.padX ?? 28;
+  const padY = metrics.padY ?? 28;
+
+  const { rawEdges, parentsOf, childrenOf } = collectCausalEdges(items);
+  const rankMap = computeTopologicalRanks(items, parentsOf);
 
   const columns = new Map<number, WorkItem[]>();
-  for (const w of items) {
-    const col = rankMap.get(w.work_id) ?? 0;
+  for (const work of items) {
+    const col = rankMap.get(work.work_id) ?? 0;
     const list = columns.get(col) ?? [];
-    list.push(w);
+    list.push(work);
     columns.set(col, list);
   }
-
   for (const list of columns.values()) {
-    list.sort((a, b) => {
-      const doneA = a.status === "done" || a.status === "cancelled" ? 1 : 0;
-      const doneB = b.status === "done" || b.status === "cancelled" ? 1 : 0;
-      if (doneA !== doneB) return doneA - doneB;
-      if (a.kind !== b.kind) return a.kind === "initiative" ? -1 : 1;
-      return a.priority - b.priority;
-    });
+    list.sort(compareCausalWorkItems);
   }
 
   const colKeys = [...columns.keys()].sort((a, b) => a - b);
-  const positioned: CausalNodeLayout[] = [];
+  const nodes: CausalNodeLayout[] = [];
   let maxRows = 1;
 
   colKeys.forEach((col, colIdx) => {
@@ -516,7 +649,7 @@ export function buildCausalTrajectoryLayout(
     maxRows = Math.max(maxRows, list.length);
     list.forEach((item, rowIdx) => {
       const downstream = childrenOf.get(item.work_id)?.size ?? 0;
-      positioned.push({
+      nodes.push({
         item,
         col: colIdx,
         row: rowIdx,
@@ -527,24 +660,10 @@ export function buildCausalTrajectoryLayout(
     });
   });
 
-  const posMap = new Map(positioned.map((p) => [p.item.work_id, p]));
-  const edges: CausalEdge[] = rawEdges
-    .map((e) => {
-      const a = posMap.get(e.from);
-      const b = posMap.get(e.to);
-      if (!a || !b) return null;
-      return {
-        ...e,
-        ax: a.x + nodeW,
-        ay: a.y + nodeH / 2,
-        bx: b.x,
-        by: b.y + nodeH / 2,
-      };
-    })
-    .filter((x): x is CausalEdge => x !== null);
+  const edges = buildPositionedCausalEdges(rawEdges, nodes, nodeW, nodeH);
 
   return {
-    nodes: positioned,
+    nodes,
     edges,
     width: Math.max(
       680,
@@ -557,6 +676,24 @@ export function buildCausalTrajectoryLayout(
   };
 }
 
+function traverseLineage(
+  startId: string,
+  adjacency: ReadonlyMap<string, Set<string>>,
+  visited: Set<string>,
+): void {
+  const queue = [startId];
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    if (!cur) continue;
+    for (const next of adjacency.get(cur) ?? []) {
+      if (!visited.has(next)) {
+        visited.add(next);
+        queue.push(next);
+      }
+    }
+  }
+}
+
 export function computeCausalLineage(
   selectedId: string | null,
   parentsOf: Map<string, Set<string>>,
@@ -565,28 +702,7 @@ export function computeCausalLineage(
   const lineage = new Set<string>();
   if (!selectedId) return lineage;
   lineage.add(selectedId);
-
-  const upQ = [selectedId];
-  while (upQ.length > 0) {
-    const cur = upQ.shift()!;
-    for (const p of parentsOf.get(cur) ?? []) {
-      if (!lineage.has(p)) {
-        lineage.add(p);
-        upQ.push(p);
-      }
-    }
-  }
-
-  const downQ = [selectedId];
-  while (downQ.length > 0) {
-    const cur = downQ.shift()!;
-    for (const c of childrenOf.get(cur) ?? []) {
-      if (!lineage.has(c)) {
-        lineage.add(c);
-        downQ.push(c);
-      }
-    }
-  }
-
+  traverseLineage(selectedId, parentsOf, lineage);
+  traverseLineage(selectedId, childrenOf, lineage);
   return lineage;
 }

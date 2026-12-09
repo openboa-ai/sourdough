@@ -14,10 +14,13 @@ interface NativeZeroBridge {
   };
 }
 
+function isNativeZeroBridge(value: unknown): value is NativeZeroBridge {
+  return typeof value === "object" && value !== null;
+}
+
 function getZero(): NativeZeroBridge | null {
-  if (typeof window === "undefined") return null;
-  const candidate = (window as unknown as { zero?: NativeZeroBridge }).zero;
-  return candidate && typeof candidate === "object" ? candidate : null;
+  if (typeof window === "undefined" || !("zero" in window)) return null;
+  return isNativeZeroBridge(window.zero) ? window.zero : null;
 }
 
 export async function readDesktopToken(instanceId: string): Promise<string | null> {

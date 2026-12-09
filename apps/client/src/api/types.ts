@@ -8,6 +8,9 @@ type KnownKeys<T> = {
 };
 type SchemaOmit<T, K extends keyof KnownKeys<T>> = Omit<KnownKeys<T>, K>;
 
+/** Open JSON object payload for schema-polymorphic wire fields and ActionGateway arguments. */
+export type JsonObject = { [key: string]: unknown };
+
 export type WorkspaceId =
   | "company"
   | "decisions"
@@ -112,7 +115,7 @@ export type ApprovalItem = Schemas["ApprovalItemResponse"];
 export type ApprovalListResponse = Schemas["ApprovalListResponse"];
 export type ApprovalDecideResponse = Schemas["ApprovalDecideResponse"];
 
-export type LedgerAuthority = "none" | "simulated" | "authoritative";
+export type LedgerAuthority = Schemas["ConnectorSummaryResponse"]["ledger_authority"];
 export type ConnectorTargetBinding = Schemas["ConnectorTargetBindingSchema"];
 
 export type ConfigPatchPayload = Omit<
@@ -194,7 +197,6 @@ export type ConnectorPresetManifest = SchemaOmit<
 
 export type ConnectorItem = SchemaOmit<
   Schemas["ConnectorSummaryResponse"],
-  | "ledger_authority"
   | "target_binding"
   | "call_policy"
   | "config"
@@ -202,10 +204,9 @@ export type ConnectorItem = SchemaOmit<
   | "webhook_secret_present"
   | "views"
 > & {
-  ledger_authority: LedgerAuthority;
   target_binding?: Partial<ConnectorTargetBinding>;
-  call_policy?: Record<string, unknown>;
-  config?: Record<string, unknown>;
+  call_policy?: Schemas["ConnectorSummaryResponse"]["call_policy"];
+  config?: Schemas["ConnectorSummaryResponse"]["config"];
   secret_present?: boolean;
   webhook_secret_present?: boolean;
   views: ConnectorViewSpec[];
@@ -413,7 +414,7 @@ export interface WorkEntryItem {
   body: string;
   mentions: string[];
   links: string[];
-  meta: Record<string, unknown>;
+  meta: JsonObject;
   shift_id?: string | null;
   created_at_ns: number;
 }
@@ -554,7 +555,7 @@ interface PolicyStatementItem {
   effect: "allow" | "deny" | "require_approval";
   action_pattern: string;
   resource_pattern: string;
-  condition?: Record<string, unknown>;
+  condition?: JsonObject;
 }
 
 export interface PolicyItem {
@@ -598,10 +599,10 @@ export interface CompanyWidgetBlockSpec {
         kind: "connector_view";
         connector: string;
         view_id: string;
-        params?: Record<string, unknown>;
+        params?: JsonObject;
       }
     | { kind: "repo_file"; path: string; format?: "json" | "markdown" }
-    | { kind: "core_metric"; metric: string; params?: Record<string, unknown> };
+    | { kind: "core_metric"; metric: string; params?: JsonObject };
 }
 
 export interface CompanyWidgetManifest {
@@ -640,5 +641,5 @@ export interface SsePulseEvent {
   actor_id?: string;
   resource_ref?: string;
   source?: string;
-  payload?: Record<string, unknown>;
+  payload?: JsonObject;
 }

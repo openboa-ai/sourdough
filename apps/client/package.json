@@ -16,6 +16,7 @@
   "dependencies": {
     "@openboa/yogurt": "https://codeload.github.com/openboa-ai/yogurt/tar.gz/da1b837d2aa8a9c29fa8c64536bb6f839b938a90",
     "@tanstack/react-query": "^5.108.7",
+    "@tanstack/react-router": "^1.171.0",
     "openapi-fetch": "^0.17.0",
     "react": "19.2.0",
     "react-dom": "19.2.0"

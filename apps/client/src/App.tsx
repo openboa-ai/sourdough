@@ -12,7 +12,9 @@ import { DirectCeoPage } from "./pages/DirectCeoPage";
 import { EmployeeDeskPage } from "./pages/EmployeeDeskPage";
 import { WorkDetailPage } from "./pages/WorkDetailPage";
 import { WorkNewPage } from "./pages/WorkNewPage";
+import { readOAuthCallbackLocation } from "./router/router";
 import { CompanyProvider, useCompany } from "./state/companyStore";
+import { useSourdoughRouter } from "./state/uiStateStore";
 import { AppsWorkspace } from "./workspaces/AppsWorkspace";
 import { BriefingsWorkspace } from "./workspaces/BriefingsWorkspace";
 import { CompanyWorkspace } from "./workspaces/CompanyWorkspace";
@@ -30,6 +32,7 @@ function RoutedClient() {
     activeRoute,
     data,
     toaster,
+    replaceRoute,
     openDirectCeo,
     openWorkNew,
     openConnectApp,
@@ -37,22 +40,19 @@ function RoutedClient() {
     refreshAll,
     pushToast,
   } = useCompany();
+  const router = useSourdoughRouter();
 
   const oauthHandledRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!connected || !client || typeof window === "undefined") return;
-    const url = new URL(window.location.href);
-    const isCallbackPath = url.pathname.replace(/\/+$/, "").endsWith("/oauth/callback");
-    const connector = url.searchParams.get("connector") || url.searchParams.get("oauth_connector");
-    const code = url.searchParams.get("code");
-    const state = url.searchParams.get("state");
-    if (!code || !state || (!isCallbackPath && !connector)) {
-      return;
-    }
+    if (!connected || !client) return;
+    const oauth = readOAuthCallbackLocation(router);
+    if (!oauth) return;
+    const { pathname, connector, code, state } = oauth;
     const fingerprint = `${connector ?? "__state__"}:${state}`;
     if (oauthHandledRef.current === fingerprint) return;
     oauthHandledRef.current = fingerprint;
-    const fixedRedirectUri = `${url.origin}${url.pathname}`;
+    const origin = typeof window !== "undefined" ? window.location.origin : router.origin;
+    const fixedRedirectUri = `${origin}${pathname}`;
     const call = connector
       ? client.callbackConnectorOauth(connector, {
           code,
@@ -68,7 +68,7 @@ function RoutedClient() {
       .then(async (res) => {
         const resolvedName = res.name || connector || "";
         pushToast(`Authorized OAuth connection for '${resolvedName}'.`);
-        window.history.replaceState({}, "", "/");
+        replaceRoute({ kind: "company" });
         await refreshAll();
         if (resolvedName) {
           openAppView(resolvedName, "__summary__");
@@ -76,9 +76,9 @@ function RoutedClient() {
       })
       .catch((err: unknown) => {
         pushToast(err instanceof Error ? err.message : "OAuth callback failed.");
-        window.history.replaceState({}, "", "/");
+        replaceRoute({ kind: "company" });
       });
-  }, [connected, client, pushToast, refreshAll, openAppView]);
+  }, [connected, client, router, replaceRoute, pushToast, refreshAll, openAppView]);
 
   const needsFounding = connected && data.status !== null && data.status.agent_count === 0;
 

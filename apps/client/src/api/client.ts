@@ -6,6 +6,7 @@ import type {
   ApprovalDecideResponse,
   ApprovalListResponse,
   AppViewListResponse,
+  AppViewRenderedBlock,
   AppViewRenderResponse,
   AssignReadinessFixResponseDto,
   BoardDigest,
@@ -20,6 +21,7 @@ import type {
   ConnectorPresetManifest,
   ConnectorViewResponse,
   InboxItem,
+  JsonObject,
   OperationalSignalItem,
   OperationalSignalListResponse,
   RegisterConnectorPayload,
@@ -30,6 +32,7 @@ import type {
   RepoFileWriteResponse,
   ShiftItem,
   ShiftTranscript,
+  ViewLayout,
 } from "./types";
 
 type Schemas = components["schemas"];
@@ -97,31 +100,132 @@ const CANONICAL_HEADER_NAMES: Record<string, string> = {
   "x-sourdough-actor": "X-Sourdough-Actor",
 };
 
+const VIEW_LAYOUT_MAP: Record<string, ViewLayout> = {
+  metrics: "metrics",
+  table: "table",
+  series: "series",
+  json: "json",
+  markdown: "markdown",
+  progress: "progress",
+};
+
+const APP_VIEW_SOURCE_KIND_MAP: Record<string, AppViewRenderedBlock["source_kind"]> = {
+  connector_view: "connector_view",
+  repo_file: "repo_file",
+  core_metric: "core_metric",
+};
+
+function isJsonObject(value: unknown): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isActionPayload<T>(value: unknown): value is T {
+  return isJsonObject(value);
+}
+
+function normalizeViewLayout(raw: string): ViewLayout {
+  return VIEW_LAYOUT_MAP[raw] ?? "json";
+}
+
+function normalizeSourceKind(raw: string): AppViewRenderedBlock["source_kind"] {
+  return APP_VIEW_SOURCE_KIND_MAP[raw] ?? "core_metric";
+}
+
+function normalizePresetManifest(
+  raw: Schemas["ConnectorPresetManifestResponse"],
+): ConnectorPresetManifest {
+  return {
+    ...raw,
+    auth_fields: raw.auth_fields ?? [],
+    permission_presets: raw.permission_presets ?? [],
+  };
+}
+
+function normalizeConnector(raw: Schemas["ConnectorSummaryResponse"]): ConnectorItem {
+  return {
+    ...raw,
+    views: (raw.views ?? []).map((v) => ({
+      ...v,
+      layout: normalizeViewLayout(v.layout),
+    })),
+  };
+}
+
+function normalizeConnectorView(
+  raw: Schemas["ConnectorViewResponse"],
+  connectorName: string,
+): ConnectorViewResponse {
+  return {
+    data: raw.data,
+    error_hint: raw.error_hint,
+    stale: raw.stale,
+    view_id: raw.view_id,
+    connector: typeof raw.connector === "string" ? raw.connector : connectorName,
+    layout: normalizeViewLayout(raw.layout),
+    cached_at_ns: raw.cached_at_ns ?? 0,
+  };
+}
+
+function normalizeAppViewRender(raw: Schemas["AppViewRenderResponse"]): AppViewRenderResponse {
+  return {
+    ...raw,
+    blocks: (raw.blocks ?? []).map((block) => ({
+      ...block,
+      layout: normalizeViewLayout(block.layout),
+      source_kind: normalizeSourceKind(block.source_kind),
+    })),
+  };
+}
+
+function toRegisterConnectorBody(
+  payload: RegisterConnectorPayload,
+): Schemas["RegisterConnectorRequest"] {
+  const { target_binding, ...rest } = payload;
+  return {
+    ...rest,
+    auth_kind: payload.auth_kind ?? "none",
+    inbound_mode: payload.inbound_mode ?? "none",
+    ledger_authority: payload.ledger_authority ?? "none",
+    override_readiness_gate: payload.override_readiness_gate ?? false,
+    ...(target_binding !== undefined
+      ? {
+          target_binding:
+            target_binding === null
+              ? null
+              : {
+                  ...target_binding,
+                  account_label: target_binding.account_label ?? "",
+                },
+        }
+      : {}),
+  };
+}
+
 function isRequestLike(input: RequestInfo | URL): input is Request {
+  if (typeof input === "string" || input instanceof URL) return false;
   return (
     typeof input === "object" &&
     input !== null &&
-    !(input instanceof URL) &&
     "url" in input &&
     "headers" in input &&
-    typeof (input as Request).text === "function"
+    typeof input.text === "function"
   );
+}
+
+function isHeadersLike(headers: HeadersInit): headers is Headers {
+  if (headers instanceof Headers) return true;
+  if (Array.isArray(headers)) return false;
+  return typeof headers.entries === "function" && typeof headers.get === "function";
 }
 
 function headersToRecord(headers?: HeadersInit): Record<string, string> {
   const out: Record<string, string> = {};
   if (!headers) return out;
-  let entries: Iterable<[string, string]>;
-  if (
-    typeof (headers as Headers).entries === "function" &&
-    typeof (headers as Headers).get === "function"
-  ) {
-    entries = (headers as Headers).entries();
-  } else if (Array.isArray(headers)) {
-    entries = headers;
-  } else {
-    entries = Object.entries(headers);
-  }
+  const entries: Iterable<[string, string]> = isHeadersLike(headers)
+    ? headers.entries()
+    : Array.isArray(headers)
+      ? headers
+      : Object.entries(headers);
   for (const [key, value] of entries) {
     const canonical = CANONICAL_HEADER_NAMES[key.toLowerCase()] ?? key;
     out[canonical] = value;
@@ -184,36 +288,145 @@ function createTimedSignal(
   };
 }
 
+function readNonEmptyString(obj: JsonObject, key: string): string | undefined {
+  const val = obj[key];
+  return typeof val === "string" && val.length > 0 ? val : undefined;
+}
+
+function parseProblemObject(response: Response, obj: JsonObject): AdminApiError {
+  const status = typeof obj.status === "number" ? obj.status : response.status;
+  const code = readNonEmptyString(obj, "code") ?? `http_${response.status}`;
+  const detail =
+    readNonEmptyString(obj, "detail") ??
+    readNonEmptyString(obj, "title") ??
+    `Request failed with HTTP ${response.status}`;
+  return new AdminApiError(status, code, detail, {
+    detail,
+    hint: readNonEmptyString(obj, "hint"),
+    retryable: typeof obj.retryable === "boolean" ? obj.retryable : undefined,
+    retryClass: readNonEmptyString(obj, "retry_class"),
+    traceId: readNonEmptyString(obj, "trace_id"),
+  });
+}
+
 function parseProblemError(response: Response, rawError: unknown): AdminApiError {
-  if (rawError && typeof rawError === "object") {
-    const obj = rawError as Record<string, unknown>;
-    const status = typeof obj.status === "number" ? obj.status : response.status;
-    const code = typeof obj.code === "string" && obj.code ? obj.code : `http_${response.status}`;
-    const detail =
-      typeof obj.detail === "string" && obj.detail
-        ? obj.detail
-        : typeof obj.title === "string" && obj.title
-          ? obj.title
-          : `Request failed with HTTP ${response.status}`;
-    return new AdminApiError(status, code, detail, {
-      detail,
-      hint: typeof obj.hint === "string" && obj.hint ? obj.hint : undefined,
-      retryable: typeof obj.retryable === "boolean" ? obj.retryable : undefined,
-      retryClass:
-        typeof obj.retry_class === "string" && obj.retry_class ? obj.retry_class : undefined,
-      traceId: typeof obj.trace_id === "string" && obj.trace_id ? obj.trace_id : undefined,
+  if (isJsonObject(rawError)) {
+    return parseProblemObject(response, rawError);
+  }
+  const trimmed = typeof rawError === "string" ? rawError.trim() : "";
+  const detail = trimmed || `Request failed with HTTP ${response.status}`;
+  return new AdminApiError(response.status, `http_${response.status}`, detail, { detail });
+}
+
+function isTextLikeContentType(contentType: string): boolean {
+  const lower = contentType.toLowerCase();
+  return (
+    !lower ||
+    lower.includes("json") ||
+    lower.startsWith("text/") ||
+    lower.includes("xml") ||
+    lower.includes("x-www-form-urlencoded")
+  );
+}
+
+function hasRequestBody(input: Request, method: string): boolean {
+  return method !== "GET" && method !== "HEAD" && input.body !== null;
+}
+
+function readRequestBody(input: Request, headers: Record<string, string>): Promise<BodyInit> {
+  const contentType = headers["Content-Type"] ?? "";
+  return isTextLikeContentType(contentType) ? input.text() : input.arrayBuffer();
+}
+
+function normalizeEmptySuccessResponse(res: Response): Response {
+  if (res.status === 204) {
+    return new Response("{}", {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
     });
   }
-  const detail =
-    typeof rawError === "string" && rawError.trim()
-      ? rawError.trim()
-      : `Request failed with HTTP ${response.status}`;
-  return new AdminApiError(response.status, `http_${response.status}`, detail, { detail });
+  return res;
+}
+
+// Unwrap openapi-fetch's Request into standard (url, init) for dynamic globalThis.fetch
+// so both real browsers/Node and standard Vitest fetch stubs receive url, method, body, headers, and signal.
+function createRequestFetch(
+  signal: AbortSignal,
+  tracker: { response: Response | null },
+): typeof globalThis.fetch {
+  return async (input, init) => {
+    if (signal.aborted) {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    }
+    if (isRequestLike(input)) {
+      const method = input.method || "GET";
+      const mergedHeaders = {
+        ...headersToRecord(input.headers),
+        ...headersToRecord(init?.headers),
+      };
+      const body = hasRequestBody(input, method)
+        ? await readRequestBody(input, mergedHeaders)
+        : undefined;
+      if (signal.aborted) {
+        throw new DOMException("The operation was aborted.", "AbortError");
+      }
+      const res = await globalThis.fetch(input.url, {
+        method,
+        headers: mergedHeaders,
+        ...(body !== undefined ? { body } : {}),
+        signal,
+      });
+      tracker.response = res;
+      return normalizeEmptySuccessResponse(res);
+    }
+    const res = await globalThis.fetch(input, { ...init, signal });
+    tracker.response = res;
+    return normalizeEmptySuccessResponse(res);
+  };
+}
+
+function mapTransportError(
+  err: unknown,
+  context: {
+    didTimeout: boolean;
+    timeoutMs: number;
+    callerAborted: boolean;
+    seenResponse: Response | null;
+  },
+): AdminApiError {
+  if (err instanceof AdminApiError) return err;
+  if (context.didTimeout) {
+    return new AdminApiError(
+      408,
+      "request_timeout",
+      `Request timed out after ${context.timeoutMs}ms.`,
+      "Check Control Plane responsiveness and retry.",
+    );
+  }
+  if (context.callerAborted || isAbortError(err)) {
+    return new AdminApiError(0, "aborted", "Request aborted.");
+  }
+  if (err instanceof SyntaxError && context.seenResponse !== null) {
+    return new AdminApiError(
+      context.seenResponse.status,
+      "invalid_json",
+      "Control Plane returned malformed JSON response.",
+      "Verify proxy/server integrity before retrying mutating actions.",
+    );
+  }
+  const message = err instanceof Error ? err.message : "Network request failed.";
+  return new AdminApiError(0, "network_error", message);
 }
 
 type CallContext = {
   headers: Record<string, string>;
   fetch: typeof globalThis.fetch;
+};
+
+type OpenApiResult<T> = {
+  data?: T;
+  error?: unknown;
+  response: Response;
 };
 
 export class SourdoughAdminClient {
@@ -253,90 +466,38 @@ export class SourdoughAdminClient {
   }
 
   private async exec<T>(
-    invoke: (ctx: CallContext) => Promise<{
-      data?: unknown;
-      error?: unknown;
-      response: Response;
-    }>,
+    invoke: (ctx: CallContext) => Promise<OpenApiResult<T>>,
     opts?: RequestOptions,
   ): Promise<T> {
     const callerSignal = opts?.signal;
     const timeoutMs = opts?.timeoutMs ?? this.defaultTimeoutMs;
     const { signal, didTimeout, cleanup } = createTimedSignal(timeoutMs, callerSignal);
     const headers = this.buildHeaders(opts);
-    let seenResponse: Response | null = null;
-
-    // Unwrap openapi-fetch's Request into standard (url, init) for dynamic globalThis.fetch
-    // so both real browsers/Node and standard Vitest fetch stubs receive url, method, body, headers, and signal.
-    const requestFetch: typeof globalThis.fetch = async (input, init) => {
-      if (signal.aborted) {
-        throw new DOMException("The operation was aborted.", "AbortError");
-      }
-      if (isRequestLike(input)) {
-        const method = input.method || "GET";
-        const mergedHeaders = {
-          ...headersToRecord(input.headers),
-          ...headersToRecord(init?.headers),
-        };
-        let body: BodyInit | undefined;
-        if (method !== "GET" && method !== "HEAD" && input.body !== null) {
-          const contentType = (mergedHeaders["Content-Type"] ?? "").toLowerCase();
-          const isTextLike =
-            !contentType ||
-            contentType.includes("json") ||
-            contentType.startsWith("text/") ||
-            contentType.includes("xml") ||
-            contentType.includes("x-www-form-urlencoded");
-          body = isTextLike ? await input.text() : await input.arrayBuffer();
-        }
-        const res = await globalThis.fetch(input.url, {
-          method,
-          headers: mergedHeaders,
-          ...(body !== undefined ? { body } : {}),
-          signal,
-        });
-        seenResponse = res;
-        return res;
-      }
-      const res = await globalThis.fetch(input, { ...init, signal });
-      seenResponse = res;
-      return res;
-    };
+    const tracker: { response: Response | null } = { response: null };
+    const requestFetch = createRequestFetch(signal, tracker);
 
     try {
       const result = await invoke({ headers, fetch: requestFetch });
       cleanup();
-      if (!result.response.ok) {
+      if (!result.response.ok || result.error !== undefined) {
         throw parseProblemError(result.response, result.error);
       }
       if (result.data === undefined) {
-        return {} as T;
+        throw new AdminApiError(
+          result.response.status,
+          "empty_response",
+          `Control Plane returned an empty HTTP ${result.response.status} response.`,
+        );
       }
-      return result.data as T;
+      return result.data;
     } catch (err) {
       cleanup();
-      if (err instanceof AdminApiError) throw err;
-      if (didTimeout()) {
-        throw new AdminApiError(
-          408,
-          "request_timeout",
-          `Request timed out after ${timeoutMs}ms.`,
-          "Check Control Plane responsiveness and retry.",
-        );
-      }
-      if (callerSignal?.aborted || isAbortError(err)) {
-        throw new AdminApiError(0, "aborted", "Request aborted.");
-      }
-      if (err instanceof SyntaxError && seenResponse !== null) {
-        throw new AdminApiError(
-          (seenResponse as Response).status,
-          "invalid_json",
-          "Control Plane returned malformed JSON response.",
-          "Verify proxy/server integrity before retrying mutating actions.",
-        );
-      }
-      const message = err instanceof Error ? err.message : "Network request failed.";
-      throw new AdminApiError(0, "network_error", message);
+      throw mapTransportError(err, {
+        didTimeout: didTimeout(),
+        timeoutMs,
+        callerAborted: Boolean(callerSignal?.aborted),
+        seenResponse: tracker.response,
+      });
     }
   }
 
@@ -391,9 +552,9 @@ export class SourdoughAdminClient {
     );
   }
 
-  async callAction<T = Record<string, unknown>>(
+  async callAction<T = JsonObject>(
     action: string,
-    args: Record<string, unknown> = {},
+    args: JsonObject = {},
     options?: {
       idempotencyKey?: string;
       dryRun?: boolean;
@@ -415,12 +576,19 @@ export class SourdoughAdminClient {
         }),
       { signal: options?.signal, timeoutMs: options?.timeoutMs, actorId: options?.actorId },
     );
-    return res.data as T;
+    if (!isActionPayload<T>(res.data)) {
+      throw new AdminApiError(
+        502,
+        "invalid_action_response",
+        `Action '${action}' returned an invalid response payload.`,
+      );
+    }
+    return res.data;
   }
 
-  actionCall<T = Record<string, unknown>>(
+  actionCall<T = JsonObject>(
     action: string,
-    args: Record<string, unknown> = {},
+    args: JsonObject = {},
     options?: {
       idempotencyKey?: string;
       dryRun?: boolean;
@@ -434,7 +602,7 @@ export class SourdoughAdminClient {
 
   bootstrap(
     payload: {
-      team: Record<string, unknown>;
+      team: NonNullable<Schemas["BootstrapRequestBody"]["team"]>;
       repo_files_b64?: Record<string, string>;
       start?: boolean;
       kickoff_message?: string;
@@ -494,7 +662,10 @@ export class SourdoughAdminClient {
       (ctx) =>
         this.raw.PATCH("/v1/admin/config", {
           ...ctx,
-          body: payload as Schemas["ConfigPatchRequest"],
+          body: {
+            ...payload,
+            override_readiness_gate: payload.override_readiness_gate ?? false,
+          },
         }),
       opts,
     );
@@ -559,7 +730,7 @@ export class SourdoughAdminClient {
     windowDays = 7,
     opts?: RequestOptions,
   ): Promise<CompanyScorecardResponse> {
-    const args: Record<string, unknown> = { window_days: windowDays };
+    const args: { window_days: number; agent_id?: string } = { window_days: windowDays };
     if (agentId) args.agent_id = agentId;
     return this.callAction<CompanyScorecardResponse>("company.scorecard", args, opts);
   }
@@ -762,25 +933,32 @@ export class SourdoughAdminClient {
     );
   }
 
-  listConnectorCatalog(
+  async listConnectorCatalog(
     opts?: RequestOptions,
   ): Promise<{ adapters: ConnectorCatalogEntry[]; presets?: ConnectorPresetManifest[] }> {
-    return this.exec((ctx) => this.raw.GET("/v1/admin/connectors/catalog", ctx), opts);
+    const res = await this.exec((ctx) => this.raw.GET("/v1/admin/connectors/catalog", ctx), opts);
+    return {
+      adapters: res.adapters ?? [],
+      ...(res.presets !== undefined ? { presets: res.presets.map(normalizePresetManifest) } : {}),
+    };
   }
 
-  listConnectors(opts?: RequestOptions): Promise<{ connectors: ConnectorItem[] }> {
-    return this.exec((ctx) => this.raw.GET("/v1/admin/connectors", ctx), opts);
+  async listConnectors(opts?: RequestOptions): Promise<{ connectors: ConnectorItem[] }> {
+    const res = await this.exec((ctx) => this.raw.GET("/v1/admin/connectors", ctx), opts);
+    return {
+      connectors: (res.connectors ?? []).map(normalizeConnector),
+    };
   }
 
   registerConnector(
-    payload: RegisterConnectorPayload | Record<string, unknown>,
+    payload: RegisterConnectorPayload,
     opts?: RequestOptions,
   ): Promise<Schemas["ConnectorRegistrationResponse"]> {
     return this.exec(
       (ctx) =>
         this.raw.POST("/v1/admin/connectors", {
           ...ctx,
-          body: payload as Schemas["RegisterConnectorRequest"],
+          body: toRegisterConnectorBody(payload),
         }),
       opts,
     );
@@ -788,7 +966,7 @@ export class SourdoughAdminClient {
 
   patchConnector(
     name: string,
-    payload: ConnectorPatchPayload | Record<string, unknown>,
+    payload: ConnectorPatchPayload,
     opts?: RequestOptions,
   ): Promise<Schemas["ConnectorPatchResponse"]> {
     return this.exec(
@@ -796,7 +974,10 @@ export class SourdoughAdminClient {
         this.raw.PATCH("/v1/admin/connectors/{name}", {
           ...ctx,
           params: { path: { name } },
-          body: payload as Schemas["ConnectorPatchRequest"],
+          body: {
+            ...payload,
+            override_readiness_gate: payload.override_readiness_gate ?? false,
+          },
         }),
       opts,
     );
@@ -940,13 +1121,13 @@ export class SourdoughAdminClient {
     );
   }
 
-  fetchConnectorView(
+  async fetchConnectorView(
     name: string,
     viewId: string,
     refresh = false,
     opts?: RequestOptions,
   ): Promise<ConnectorViewResponse> {
-    return this.exec(
+    const res = await this.exec(
       (ctx) =>
         this.raw.GET("/v1/connectors/{name}/views/{view_id}", {
           ...ctx,
@@ -957,18 +1138,19 @@ export class SourdoughAdminClient {
         }),
       opts,
     );
+    return normalizeConnectorView(res, name);
   }
 
   listAppViews(opts?: RequestOptions): Promise<AppViewListResponse> {
     return this.exec((ctx) => this.raw.GET("/v1/admin/views", ctx), opts);
   }
 
-  renderAppView(
+  async renderAppView(
     viewId: string,
     refresh = false,
     opts?: RequestOptions,
   ): Promise<AppViewRenderResponse> {
-    return this.exec(
+    const res = await this.exec(
       (ctx) =>
         this.raw.GET("/v1/admin/views/{view_id}/render", {
           ...ctx,
@@ -979,6 +1161,7 @@ export class SourdoughAdminClient {
         }),
       opts,
     );
+    return normalizeAppViewRender(res);
   }
 
   getReadiness(

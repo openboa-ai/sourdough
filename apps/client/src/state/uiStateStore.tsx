@@ -1,13 +1,19 @@
 import { createToaster } from "@openboa/yogurt";
 import {
+  createBrowserHistory,
+  createMemoryHistory,
+  RouterContextProvider,
+  type RouterHistory,
+} from "@tanstack/react-router";
+import {
   createContext,
   type ReactNode,
   useCallback,
   useContext,
-  useEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { loadAppearance, saveAppearance } from "../api/connection";
 import { syncDesktopAppearance } from "../api/desktopBridge";
@@ -18,256 +24,303 @@ import type {
   CompanyTabId,
   DirectCeoPrefill,
   EmployeeDeskTab,
-  FleetLayoutMode,
   FullscreenInspector,
   LegacyWorkspaceId,
   RepoTabMode,
   Route,
   SystemSectionId,
   WorkspaceId,
-  WorkViewMode,
 } from "../api/types";
+import {
+  createSourdoughRouter,
+  navigateSourdoughRouter,
+  readCurrentWindowHref,
+  readRouterRouteStack,
+  readRouterSearch,
+  type SourdoughRouter,
+} from "../router/router";
+import {
+  isFullscreenRoute,
+  normalizeWorkspaceRoute,
+  resolveInitialRouteStack,
+  routeFrameKey,
+  routesEqual,
+  routeToParentWorkspace,
+} from "../router/routes";
 
 export type { DirectCeoPrefill };
+export {
+  isFullscreenRoute,
+  normalizeWorkspaceRoute,
+  resolveInitialRouteStack,
+  routeFrameKey,
+  routeToParentWorkspace,
+};
 
 export interface ToastNotice {
   id: string;
   message: string;
 }
 
-export function routeToParentWorkspace(route: Route, stack: readonly Route[]): WorkspaceId {
-  switch (route.kind) {
-    case "company":
-    case "employee":
-    case "direct_ceo":
-    case "charter":
-      return "company";
-    case "decisions":
-      return "decisions";
-    case "missions":
-    case "work_detail":
-    case "work_new":
-      return "missions";
-    case "apps":
-    case "app_view":
-    case "company_widget":
-    case "app_connect":
-    case "app_settings":
-      return "apps";
-    case "finance":
-      return "finance";
-    case "repo":
-      return "repo";
-    case "system":
-      return "system";
-    case "diff_review":
-    case "shift_trace": {
-      for (let i = stack.length - 2; i >= 0; i -= 1) {
-        const ancestor = stack[i];
-        if (ancestor.kind !== "diff_review" && ancestor.kind !== "shift_trace") {
-          return routeToParentWorkspace(ancestor, stack.slice(0, i + 1));
-        }
-      }
-      return "company";
+interface NavSnapshot {
+  stack: Route[];
+  forward: Route[];
+}
+
+function isJsdomEnvironment(): boolean {
+  return typeof navigator !== "undefined" && /jsdom/i.test(navigator.userAgent);
+}
+
+function captureActiveTrigger(): HTMLElement | null {
+  if (typeof document === "undefined") return null;
+  return document.activeElement instanceof HTMLElement ? document.activeElement : null;
+}
+
+function restoreTriggerFocus(trigger: HTMLElement | null | undefined): void {
+  if (!trigger?.isConnected || typeof window === "undefined") return;
+  window.requestAnimationFrame(() => {
+    trigger.focus();
+  });
+}
+
+function reconcileExternalHistoryEvent(
+  prev: NavSnapshot,
+  nextStack: Route[],
+  actionType: string,
+): NavSnapshot | null {
+  const nextTop = nextStack[nextStack.length - 1];
+  const currentTop = prev.stack[prev.stack.length - 1];
+  if (routesEqual(currentTop, nextTop)) {
+    return null;
+  }
+  if (actionType === "BACK" && prev.stack.length > 1) {
+    const parent = prev.stack[prev.stack.length - 2];
+    if (currentTop && routesEqual(parent, nextTop)) {
+      return {
+        stack: prev.stack.slice(0, -1),
+        forward: [currentTop, ...prev.forward],
+      };
     }
   }
-}
-
-export function isFullscreenRoute(route: Route): boolean {
-  return (
-    route.kind === "work_detail" ||
-    route.kind === "work_new" ||
-    route.kind === "employee" ||
-    route.kind === "direct_ceo" ||
-    route.kind === "diff_review" ||
-    route.kind === "shift_trace" ||
-    route.kind === "charter" ||
-    route.kind === "app_connect" ||
-    route.kind === "app_settings"
-  );
-}
-
-/**
- * Stable React key for route-frame transitions: changes across distinct pages/entities,
- * but stays stable across intra-workspace tab/view/filter switches so focus and state stay intact.
- */
-export function routeFrameKey(route: Route): string {
-  switch (route.kind) {
-    case "work_detail":
-    case "diff_review":
-      return `${route.kind}:${route.workId}`;
-    case "work_new":
-      return `work_new:${route.parentId ?? ""}`;
-    case "employee":
-      return `employee:${route.agentId}`;
-    case "shift_trace":
-      return `shift_trace:${route.shiftId}`;
-    case "charter":
-      return `charter:${route.agentId ?? ""}`;
-    case "app_view":
-      return `app_view:${route.connectorName}:${route.viewId}`;
-    case "company_widget":
-      return `company_widget:${route.widgetPath}`;
-    case "app_settings":
-      return `app_settings:${route.connectorName}`;
-    default:
-      return route.kind;
+  if (actionType === "FORWARD" && prev.forward.length > 0) {
+    const [nextForward, ...restForward] = prev.forward;
+    if (nextForward && routesEqual(nextForward, nextTop)) {
+      return {
+        stack: [...prev.stack, nextForward],
+        forward: restForward,
+      };
+    }
   }
+  return { stack: nextStack, forward: [] };
 }
 
-function parseWorkView(raw: string | null): WorkViewMode | undefined {
-  if (raw === "list" || raw === "board" || raw === "dag" || raw === "routines") return raw;
-  if (raw === "flow") return "dag";
-  if (raw === "tree") return "list";
-  return undefined;
-}
+class UiNavigationStore {
+  readonly router: SourdoughRouter;
+  private readonly ownsHistory: boolean;
+  private readonly listeners = new Set<() => void>();
+  private readonly onMountCallback: () => void;
+  private readonly onUnmountCallback: () => void;
+  private snapshot: NavSnapshot;
+  private triggerStack: Array<HTMLElement | null> = [];
+  private liveBrowserHistory: RouterHistory | null = null;
+  private unsubscribeHistory: (() => void) | null = null;
+  private syncingRouter = false;
+  private didNavigate = false;
 
-function parseCompanyTab(raw: string | null): CompanyTabId | undefined {
-  if (raw === "desks" || raw === "effectiveness" || raw === "readiness") return raw;
-  return undefined;
-}
-
-function parseAppsTab(raw: string | null): AppsTabId | undefined {
-  if (raw === "views" || raw === "connectors" || raw === "outbox") return raw;
-  return undefined;
-}
-
-function parseRepoMode(raw: string | null): RepoTabMode | undefined {
-  if (raw === "files" || raw === "branches" || raw === "history") return raw;
-  return undefined;
-}
-
-function parseSystemSection(raw: string | null): SystemSectionId | undefined {
-  if (raw === "settings" || raw === "policies" || raw === "audit" || raw === "backup") return raw;
-  return undefined;
-}
-
-export function normalizeWorkspaceRoute(ws: LegacyWorkspaceId): Route {
-  switch (ws) {
-    case "briefings":
-    case "decisions":
-      return { kind: "decisions" };
-    case "work":
-    case "missions":
-      return { kind: "missions" };
-    case "flow":
-      return { kind: "missions", view: "dag" };
-    case "app":
-    case "apps":
-      return { kind: "apps" };
-    case "repository":
-    case "repo":
-      return { kind: "repo" };
-    case "finance":
-      return { kind: "finance" };
-    case "system":
-      return { kind: "system" };
-    case "company":
-      return { kind: "company" };
-  }
-}
-
-export function resolveInitialRouteStack(search: string): Route[] {
-  const params = new URLSearchParams(search);
-  const ws = params.get("ws");
-  const modeParam = params.get("mode") as FleetLayoutMode | null;
-  const rawSection = params.get("section");
-
-  let root: Route;
-  if (ws === "flow") {
-    // Legacy ?ws=flow redirects deterministically to Missions DAG view.
-    root = { kind: "missions", view: "dag" };
-  } else if (ws === "work" || ws === "missions") {
-    root = { kind: "missions", view: parseWorkView(params.get("view")) };
-  } else if (ws === "briefings" || ws === "decisions") {
-    root = {
-      kind: "decisions",
-      mode: params.get("mode") === "updates" ? "updates" : undefined,
-    };
-  } else if (ws === "app" || ws === "apps") {
-    root = { kind: "apps", tab: parseAppsTab(params.get("tab")) };
-  } else if (ws === "system" && rawSection === "apps") {
-    // Legacy ?ws=system&section=apps redirects deterministically to promoted Apps workspace.
-    root = {
-      kind: "apps",
-      tab: params.get("tab") === "outbox" ? "outbox" : "connectors",
-    };
-  } else if (ws === "system") {
-    root = {
-      kind: "system",
-      section: parseSystemSection(rawSection),
-    };
-  } else if (ws === "finance") {
-    root = { kind: "finance" };
-  } else if (ws === "repo" || ws === "repository") {
-    root = {
-      kind: "repo",
-      path: params.get("path") ?? undefined,
-      mode: parseRepoMode(params.get("mode")),
-      filter: params.get("filter") ?? undefined,
-    };
-  } else {
-    root = {
-      kind: "company",
-      tab: parseCompanyTab(params.get("tab")),
-      mode: modeParam === "floor" || modeParam === "grid" ? modeParam : undefined,
+  constructor(options: {
+    externalRouter?: SourdoughRouter;
+    onMount: () => void;
+    onUnmount: () => void;
+  }) {
+    this.onMountCallback = options.onMount;
+    this.onUnmountCallback = options.onUnmount;
+    if (options.externalRouter) {
+      this.router = options.externalRouter;
+      this.ownsHistory = false;
+    } else {
+      this.router = createSourdoughRouter(
+        createMemoryHistory({ initialEntries: [readCurrentWindowHref()] }),
+      );
+      this.ownsHistory = true;
+    }
+    this.snapshot = {
+      stack: readRouterRouteStack(this.router),
+      forward: [],
     };
   }
 
-  const diffWorkId = params.get("diff");
-  if (diffWorkId) return [root, { kind: "diff_review", workId: diffWorkId }];
-  const workId = params.get("work");
-  if (workId) return [{ kind: "missions" }, { kind: "work_detail", workId }];
-  const empId = params.get("employee");
-  if (empId) {
-    return [
-      { kind: "company" },
-      {
-        kind: "employee",
-        agentId: empId,
-        tab: (params.get("tab") as EmployeeDeskTab | null) ?? undefined,
-      },
-    ];
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    if (this.listeners.size === 1) {
+      this.attachHistory();
+      this.onMountCallback();
+    }
+    return () => {
+      this.listeners.delete(listener);
+      if (this.listeners.size === 0) {
+        this.detachHistory();
+        this.onUnmountCallback();
+      }
+    };
+  };
+
+  getSnapshot = (): NavSnapshot => this.snapshot;
+
+  pushRoute(route: Route): void {
+    const currentTop = this.snapshot.stack[this.snapshot.stack.length - 1];
+    if (routesEqual(currentTop, route)) {
+      if (this.snapshot.forward.length > 0) {
+        this.snapshot = { stack: this.snapshot.stack, forward: [] };
+        this.emit();
+      }
+      return;
+    }
+    this.triggerStack.push(captureActiveTrigger());
+    this.snapshot = { stack: [...this.snapshot.stack, route], forward: [] };
+    this.syncRouterTo(route, { replace: false });
+    this.emit();
   }
-  if (params.get("route") === "direct_ceo") return [root, { kind: "direct_ceo" }];
-  if (params.get("route") === "work_new") return [{ kind: "missions" }, { kind: "work_new" }];
-  if (params.get("route") === "app_connect") return [{ kind: "apps" }, { kind: "app_connect" }];
-  if (params.get("route") === "charter") return [root, { kind: "charter" }];
-  const widgetPath = params.get("widget");
-  if (widgetPath) {
-    return [
-      { kind: "apps", tab: "views" },
-      { kind: "company_widget", widgetPath },
-    ];
+
+  replaceRoute(route: Route): void {
+    const nextStack =
+      this.snapshot.stack.length <= 1 ? [route] : [...this.snapshot.stack.slice(0, -1), route];
+    this.snapshot = { stack: nextStack, forward: [] };
+    this.syncRouterTo(route, { replace: true });
+    this.emit();
   }
-  const appConnector = params.get("app");
-  if (appConnector) {
-    return [
-      { kind: "apps", tab: "connectors" },
-      {
-        kind: "app_view",
-        connectorName: appConnector,
-        viewId: params.get("view") ?? "__summary__",
-      },
-    ];
+
+  resetToStack(stack: Route[], options?: { replace?: boolean }): void {
+    this.triggerStack = [];
+    const safeStack = stack.length > 0 ? stack : [{ kind: "company" } as const];
+    this.snapshot = { stack: safeStack, forward: [] };
+    const top = safeStack[safeStack.length - 1];
+    if (top) {
+      this.syncRouterTo(top, { replace: options?.replace ?? false });
+    }
+    this.emit();
   }
-  return [root];
+
+  resetTransient(resetWorkspace: boolean): void {
+    this.triggerStack = [];
+    const prevTop = this.snapshot.stack[this.snapshot.stack.length - 1];
+    const nextRoot: Route = resetWorkspace
+      ? { kind: "company" }
+      : (this.snapshot.stack[0] ?? { kind: "company" });
+    this.snapshot = { stack: [nextRoot], forward: [] };
+    if (resetWorkspace || !routesEqual(prevTop, nextRoot)) {
+      this.syncRouterTo(nextRoot, { replace: true });
+    }
+    this.emit();
+  }
+
+  goBack(): void {
+    if (this.snapshot.stack.length <= 1) return;
+    const trigger = this.triggerStack.pop();
+    const popped = this.snapshot.stack[this.snapshot.stack.length - 1];
+    const nextStack = this.snapshot.stack.slice(0, -1);
+    const target = nextStack[nextStack.length - 1];
+    if (!popped || !target) return;
+    this.snapshot = {
+      stack: nextStack,
+      forward: [popped, ...this.snapshot.forward],
+    };
+    this.syncRouterTo(target, { replace: true });
+    this.emit();
+    restoreTriggerFocus(trigger);
+  }
+
+  goForward(): void {
+    const [next, ...rest] = this.snapshot.forward;
+    if (!next) return;
+    this.snapshot = {
+      stack: [...this.snapshot.stack, next],
+      forward: rest,
+    };
+    this.syncRouterTo(next, { replace: true });
+    this.emit();
+  }
+
+  private emit(): void {
+    for (const listener of this.listeners) {
+      listener();
+    }
+  }
+
+  private syncRouterTo(route: Route, options: { replace: boolean }): void {
+    this.didNavigate = true;
+    this.syncingRouter = true;
+    try {
+      navigateSourdoughRouter(this.router, route, options);
+    } finally {
+      this.syncingRouter = false;
+    }
+  }
+
+  private attachHistory(): void {
+    if (this.ownsHistory && typeof window !== "undefined") {
+      const browserHistory = createBrowserHistory();
+      this.liveBrowserHistory = browserHistory;
+      this.router.update({ history: browserHistory });
+      this.router.updateLatestLocation();
+      const nextStack = readRouterRouteStack(this.router);
+      const nextTop = nextStack[nextStack.length - 1];
+      const currentTop = this.snapshot.stack[this.snapshot.stack.length - 1];
+      if (!routesEqual(currentTop, nextTop)) {
+        this.snapshot = { stack: nextStack, forward: [] };
+      }
+    }
+    this.unsubscribeHistory = this.router.history.subscribe((event) => {
+      if (this.syncingRouter) return;
+      this.didNavigate = true;
+      const nextStack = readRouterRouteStack(this.router);
+      const reconciled = reconcileExternalHistoryEvent(this.snapshot, nextStack, event.action.type);
+      if (!reconciled) return;
+      this.snapshot = reconciled;
+      this.emit();
+    });
+  }
+
+  private detachHistory(): void {
+    this.unsubscribeHistory?.();
+    this.unsubscribeHistory = null;
+    const browserHistory = this.liveBrowserHistory;
+    if (!browserHistory) return;
+    this.liveBrowserHistory = null;
+    browserHistory.flush();
+    const lastHref = browserHistory.location.href;
+    if (this.didNavigate && isJsdomEnvironment()) {
+      browserHistory.replace("/");
+      browserHistory.flush();
+    }
+    browserHistory.destroy();
+    this.router.update({ history: createMemoryHistory({ initialEntries: [lastHref] }) });
+    this.router.updateLatestLocation();
+  }
 }
 
-function initialRouteStack(): Route[] {
-  if (typeof window === "undefined") return [{ kind: "company" }];
-  return resolveInitialRouteStack(window.location.search);
-}
-
-function initialAppearance(): AppearanceMode {
-  if (typeof window !== "undefined") {
-    const param = new URLSearchParams(window.location.search).get("theme");
-    if (param === "light" || param === "dark") return param;
+function resolveInitialAppearance(router: SourdoughRouter): AppearanceMode {
+  const themeParam = readRouterSearch(router).theme;
+  if (themeParam === "light" || themeParam === "dark") {
+    return themeParam;
   }
   return loadAppearance();
 }
 
+function deriveFullscreenInspector(activeRoute: Route): FullscreenInspector | null {
+  if (activeRoute.kind === "diff_review") {
+    return { kind: "diff", workId: activeRoute.workId };
+  }
+  if (activeRoute.kind === "shift_trace") {
+    return { kind: "trace", shiftId: activeRoute.shiftId, agentId: activeRoute.agentId };
+  }
+  if (activeRoute.kind === "charter") {
+    return { kind: "authority", agentId: activeRoute.agentId };
+  }
+  return null;
+}
+
 interface UiStateContextValue {
+  router: SourdoughRouter;
   appearance: AppearanceMode;
   routeStack: Route[];
   activeRoute: Route;
@@ -312,37 +365,51 @@ interface UiStateContextValue {
 
 const UiStateContext = createContext<UiStateContextValue | null>(null);
 
-export function UiStateProvider({ children }: { children: ReactNode }) {
-  const [appearance, setAppearance] = useState<AppearanceMode>(() => initialAppearance());
-  const [navHistory, setNavHistory] = useState<{ stack: Route[]; forward: Route[] }>(() => ({
-    stack: initialRouteStack(),
-    forward: [],
-  }));
-  const routeStack = navHistory.stack;
-  const forwardStack = navHistory.forward;
+export function UiStateProvider({
+  children,
+  router: externalRouter,
+}: {
+  children: ReactNode;
+  router?: SourdoughRouter;
+}) {
   const [toaster] = useState(() => createToaster<unknown>());
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
   const [inspectedRepoPath, setInspectedRepoPath] = useState<string | null>(null);
 
   const toastTimersRef = useRef<Map<string, number>>(new Map());
-  const triggerStackRef = useRef<Array<HTMLElement | null>>([]);
-  const navStackRef = useRef(routeStack);
-  navStackRef.current = routeStack;
+  const appearanceRef = useRef<AppearanceMode>("light");
 
-  useEffect(() => {
-    void syncDesktopAppearance(appearance);
-  }, [appearance]);
+  const [navStore] = useState(
+    () =>
+      new UiNavigationStore({
+        externalRouter,
+        onMount: () => {
+          void syncDesktopAppearance(appearanceRef.current);
+        },
+        onUnmount: () => {
+          toaster.dismiss();
+          for (const timerId of toastTimersRef.current.values()) {
+            window.clearTimeout(timerId);
+          }
+          toastTimersRef.current.clear();
+        },
+      }),
+  );
 
-  useEffect(() => {
-    const timers = toastTimersRef.current;
-    return () => {
-      toaster.dismiss();
-      for (const timerId of timers.values()) {
-        window.clearTimeout(timerId);
-      }
-      timers.clear();
-    };
-  }, [toaster]);
+  const [appearance, setAppearance] = useState<AppearanceMode>(() => {
+    const initial = resolveInitialAppearance(navStore.router);
+    appearanceRef.current = initial;
+    return initial;
+  });
+  appearanceRef.current = appearance;
+
+  const navSnapshot = useSyncExternalStore(
+    navStore.subscribe,
+    navStore.getSnapshot,
+    navStore.getSnapshot,
+  );
+  const routeStack = navSnapshot.stack;
+  const forwardStack = navSnapshot.forward;
 
   const activeRoute = routeStack[routeStack.length - 1] ?? { kind: "company" };
   const workspace = useMemo(
@@ -358,131 +425,84 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
     [activeRoute],
   );
 
-  const fullscreenInspector = useMemo<FullscreenInspector | null>(() => {
-    if (activeRoute.kind === "diff_review") {
-      return { kind: "diff", workId: activeRoute.workId };
-    }
-    if (activeRoute.kind === "shift_trace") {
-      return { kind: "trace", shiftId: activeRoute.shiftId, agentId: activeRoute.agentId };
-    }
-    if (activeRoute.kind === "charter") {
-      return { kind: "authority", agentId: activeRoute.agentId };
-    }
-    return null;
-  }, [activeRoute]);
+  const fullscreenInspector = useMemo<FullscreenInspector | null>(
+    () => deriveFullscreenInspector(activeRoute),
+    [activeRoute],
+  );
 
   const directCeoPrefill = activeRoute.kind === "direct_ceo" ? (activeRoute.prefill ?? null) : null;
   const inspectedAgentId = activeRoute.kind === "employee" ? activeRoute.agentId : null;
 
-  const pushRoute = useCallback((route: Route) => {
-    const currentTop = navStackRef.current[navStackRef.current.length - 1];
-    const isSameTop = currentTop != null && JSON.stringify(currentTop) === JSON.stringify(route);
-    if (!isSameTop) {
-      const activeEl =
-        typeof document !== "undefined" && document.activeElement instanceof HTMLElement
-          ? document.activeElement
-          : null;
-      triggerStackRef.current.push(activeEl);
-    }
-    setNavHistory((prev) => {
-      const top = prev.stack[prev.stack.length - 1];
-      if (top && JSON.stringify(top) === JSON.stringify(route)) {
-        return prev.forward.length === 0 ? prev : { stack: prev.stack, forward: [] };
-      }
-      return { stack: [...prev.stack, route], forward: [] };
-    });
-  }, []);
+  const pushRoute = useCallback(
+    (route: Route) => {
+      navStore.pushRoute(route);
+    },
+    [navStore],
+  );
 
-  const replaceRoute = useCallback((route: Route) => {
-    setNavHistory((prev) => ({
-      stack: prev.stack.length <= 1 ? [route] : [...prev.stack.slice(0, -1), route],
-      forward: [],
-    }));
-  }, []);
+  const replaceRoute = useCallback(
+    (route: Route) => {
+      navStore.replaceRoute(route);
+    },
+    [navStore],
+  );
 
   const goBack = useCallback(() => {
-    if (navStackRef.current.length <= 1) return;
-    const trigger = triggerStackRef.current.pop();
-    setNavHistory((prev) => {
-      if (prev.stack.length <= 1) return prev;
-      const popped = prev.stack[prev.stack.length - 1];
-      return {
-        stack: prev.stack.slice(0, -1),
-        forward: [popped, ...prev.forward],
-      };
-    });
-    if (trigger?.isConnected) {
-      window.requestAnimationFrame(() => {
-        trigger.focus();
-      });
-    }
-  }, []);
+    navStore.goBack();
+  }, [navStore]);
 
   const goForward = useCallback(() => {
-    setNavHistory((prev) => {
-      if (prev.forward.length === 0) return prev;
-      const [next, ...rest] = prev.forward;
-      return {
-        stack: [...prev.stack, next],
-        forward: rest,
-      };
-    });
-  }, []);
+    navStore.goForward();
+  }, [navStore]);
 
-  const resetTransientUi = useCallback((resetWorkspace = false) => {
-    triggerStackRef.current = [];
-    setInspectedRepoPath(null);
-    setNavHistory((prev) => ({
-      stack: resetWorkspace ? [{ kind: "company" }] : [prev.stack[0] ?? { kind: "company" }],
-      forward: [],
-    }));
-  }, []);
+  const resetTransientUi = useCallback(
+    (resetWorkspace = false) => {
+      setInspectedRepoPath(null);
+      navStore.resetTransient(resetWorkspace);
+    },
+    [navStore],
+  );
 
-  const setWorkspace = useCallback((ws: LegacyWorkspaceId) => {
-    triggerStackRef.current = [];
-    setNavHistory({
-      stack: [normalizeWorkspaceRoute(ws)],
-      forward: [],
-    });
-  }, []);
+  const setWorkspace = useCallback(
+    (ws: LegacyWorkspaceId) => {
+      navStore.resetToStack([normalizeWorkspaceRoute(ws)]);
+    },
+    [navStore],
+  );
 
-  const openCompanyTab = useCallback((tab: CompanyTabId) => {
-    triggerStackRef.current = [];
-    setNavHistory({
-      stack: [{ kind: "company", tab }],
-      forward: [],
-    });
-  }, []);
+  const openCompanyTab = useCallback(
+    (tab: CompanyTabId) => {
+      navStore.resetToStack([{ kind: "company", tab }]);
+    },
+    [navStore],
+  );
 
-  const openAppsTab = useCallback((tab: AppsTabId) => {
-    triggerStackRef.current = [];
-    setNavHistory({
-      stack: [{ kind: "apps", tab }],
-      forward: [],
-    });
-  }, []);
+  const openAppsTab = useCallback(
+    (tab: AppsTabId) => {
+      navStore.resetToStack([{ kind: "apps", tab }]);
+    },
+    [navStore],
+  );
 
-  const openAppView = useCallback((connectorName: string, viewId: string) => {
-    triggerStackRef.current = [];
-    setNavHistory({
-      stack: [
+  const openAppView = useCallback(
+    (connectorName: string, viewId: string) => {
+      navStore.resetToStack([
         { kind: "apps", tab: "connectors" },
         { kind: "app_view", connectorName, viewId },
-      ],
-      forward: [],
-    });
-  }, []);
+      ]);
+    },
+    [navStore],
+  );
 
-  const openCompanyWidget = useCallback((widgetPath: string) => {
-    triggerStackRef.current = [];
-    setNavHistory({
-      stack: [
+  const openCompanyWidget = useCallback(
+    (widgetPath: string) => {
+      navStore.resetToStack([
         { kind: "apps", tab: "views" },
         { kind: "company_widget", widgetPath },
-      ],
-      forward: [],
-    });
-  }, []);
+      ]);
+    },
+    [navStore],
+  );
 
   const openDirectCeo = useCallback(
     (prefill?: DirectCeoPrefill) => {
@@ -548,37 +568,31 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
     goBack();
   }, [goBack]);
 
-  const openRepoFile = useCallback((path: string, mode?: RepoTabMode) => {
-    triggerStackRef.current = [];
-    setInspectedRepoPath(path);
-    setNavHistory({
-      stack: [{ kind: "repo", path, mode: mode ?? "files" }],
-      forward: [],
-    });
-  }, []);
+  const openRepoFile = useCallback(
+    (path: string, mode?: RepoTabMode) => {
+      setInspectedRepoPath(path);
+      navStore.resetToStack([{ kind: "repo", path, mode: mode ?? "files" }]);
+    },
+    [navStore],
+  );
 
-  const openRepoFilter = useCallback((filter: string) => {
-    triggerStackRef.current = [];
-    setNavHistory({
-      stack: [{ kind: "repo", mode: "files", filter }],
-      forward: [],
-    });
-  }, []);
+  const openRepoFilter = useCallback(
+    (filter: string) => {
+      navStore.resetToStack([{ kind: "repo", mode: "files", filter }]);
+    },
+    [navStore],
+  );
 
-  const openSystemSection = useCallback((section: SystemSectionId | "apps") => {
-    triggerStackRef.current = [];
-    if (section === "apps") {
-      setNavHistory({
-        stack: [{ kind: "apps", tab: "connectors" }],
-        forward: [],
-      });
-      return;
-    }
-    setNavHistory({
-      stack: [{ kind: "system", section }],
-      forward: [],
-    });
-  }, []);
+  const openSystemSection = useCallback(
+    (section: SystemSectionId | "apps") => {
+      if (section === "apps") {
+        navStore.resetToStack([{ kind: "apps", tab: "connectors" }]);
+        return;
+      }
+      navStore.resetToStack([{ kind: "system", section }]);
+    },
+    [navStore],
+  );
 
   const clearInspectedRepoPath = useCallback(() => {
     setInspectedRepoPath(null);
@@ -611,15 +625,16 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
   );
 
   const toggleAppearance = useCallback(() => {
-    setAppearance((prev) => {
-      const next: AppearanceMode = prev === "light" ? "dark" : "light";
-      saveAppearance(next);
-      return next;
-    });
+    const next: AppearanceMode = appearanceRef.current === "light" ? "dark" : "light";
+    appearanceRef.current = next;
+    setAppearance(next);
+    saveAppearance(next);
+    void syncDesktopAppearance(next);
   }, []);
 
   const value = useMemo<UiStateContextValue>(
     () => ({
+      router: navStore.router,
       appearance,
       routeStack,
       activeRoute,
@@ -662,6 +677,7 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
       resetTransientUi,
     }),
     [
+      navStore.router,
       appearance,
       routeStack,
       activeRoute,
@@ -704,11 +720,19 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
     ],
   );
 
-  return <UiStateContext.Provider value={value}>{children}</UiStateContext.Provider>;
+  return (
+    <RouterContextProvider router={navStore.router}>
+      <UiStateContext.Provider value={value}>{children}</UiStateContext.Provider>
+    </RouterContextProvider>
+  );
 }
 
 export function useUiState(): UiStateContextValue {
   const ctx = useContext(UiStateContext);
   if (!ctx) throw new Error("useUiState must be used inside UiStateProvider.");
   return ctx;
+}
+
+export function useSourdoughRouter(): SourdoughRouter {
+  return useUiState().router;
 }
