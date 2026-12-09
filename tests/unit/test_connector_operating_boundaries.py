@@ -1008,6 +1008,57 @@ def test_alembic_revision_ids_fit_postgresql_varchar32() -> None:
             assert len(rev_val) <= 32, f"{path.name}: revision '{rev_val}' exceeds 32 chars"
 
 
+def _seed_legacy_0011_connectors_and_policies(eng: sa.Engine) -> None:
+    with eng.begin() as conn:
+        for cid, name, env_val, cfg_json in [
+            ("c-gh", "github", "live", "{}"),
+            ("c-st", "staging_gh", "test", "{}"),
+            ("c-pay", "stripe", "live", '{"event_types":["financial.settled"]}'),
+            ("c-demo", "demo", "sandbox", "{}"),
+        ]:
+            conn.execute(
+                text(
+                    "INSERT INTO connectors (connector_id, name, adapter_type, environment, "
+                    "config_json, auth_kind, inbound_mode, call_policy_json, status, "
+                    "created_at_ns, updated_at_ns) VALUES "
+                    "(:cid, :name, 'http_webhook', :env, :cfg, 'none', 'webhook', '{}', "
+                    "'active', 1, 1)"
+                ),
+                {"cid": cid, "name": name, "env": env_val, "cfg": cfg_json},
+            )
+        for pid, pname in [
+            ("p-ceo", "ceo"),
+            ("p-deny", "no-live"),
+            ("p-deny-pfx", "no-live-prefix"),
+            ("p-gh", "gh-explicit"),
+        ]:
+            conn.execute(
+                text(
+                    "INSERT INTO policies (policy_id, name, description, version, "
+                    "created_by, created_at_ns, updated_at_ns) VALUES "
+                    "(:pid, :pname, 'd', 1, 'board:owner', 1, 1)"
+                ),
+                {"pid": pid, "pname": pname},
+            )
+        conn.execute(
+            text(
+                "INSERT INTO policy_statements (statement_id, policy_id, effect, "
+                "action_pattern, resource_pattern, condition_json) VALUES "
+                "('s-nonlive', 'p-ceo', 'allow', 'connector.*', '*', :c_nonlive), "
+                "('s-sbx', 'p-ceo', 'allow', 'connector.view', '*', :c_sbx), "
+                "('s-denylive', 'p-deny', 'deny', 'connector.*', '*', :c_live), "
+                "('s-denypfx', 'p-deny-pfx', 'deny', 'connector.*', '*', :c_live_pfx), "
+                "('s-gh-allow', 'p-gh', 'allow', 'connector.*', '*', '{}')"
+            ),
+            {
+                "c_nonlive": json.dumps({"env": {"in": ["sandbox", "test"]}}),
+                "c_sbx": json.dumps({"env": "sandbox"}),
+                "c_live": json.dumps({"env": "live"}),
+                "c_live_pfx": json.dumps({"env": {"prefix": "live"}}),
+            },
+        )
+
+
 def test_alembic_0012_preserves_legacy_denial_for_non_financial_live_connectors(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -1028,48 +1079,7 @@ def test_alembic_0012_preserves_legacy_denial_for_non_financial_live_connectors(
     alembic_cmd.downgrade(cfg, "0011_operational_signals")
     eng = create_engine(f"sqlite:///{db_path}")
     try:
-        with eng.begin() as conn:
-            for cid, name, env_val, cfg_json in [
-                ("c-gh", "github", "live", "{}"),
-                ("c-st", "staging_gh", "test", "{}"),
-                ("c-pay", "stripe", "live", '{"event_types":["financial.settled"]}'),
-                ("c-demo", "demo", "sandbox", "{}"),
-            ]:
-                conn.execute(
-                    text(
-                        "INSERT INTO connectors (connector_id, name, adapter_type, environment, "
-                        "config_json, auth_kind, inbound_mode, call_policy_json, status, "
-                        "created_at_ns, updated_at_ns) VALUES "
-                        "(:cid, :name, 'http_webhook', :env, :cfg, 'none', 'webhook', '{}', "
-                        "'active', 1, 1)"
-                    ),
-                    {"cid": cid, "name": name, "env": env_val, "cfg": cfg_json},
-                )
-            for pid, pname in [("p-ceo", "ceo"), ("p-deny", "no-live"), ("p-gh", "gh-explicit")]:
-                conn.execute(
-                    text(
-                        "INSERT INTO policies (policy_id, name, description, version, "
-                        "created_by, created_at_ns, updated_at_ns) VALUES "
-                        "(:pid, :pname, 'd', 1, 'board:owner', 1, 1)"
-                    ),
-                    {"pid": pid, "pname": pname},
-                )
-            conn.execute(
-                text(
-                    "INSERT INTO policy_statements (statement_id, policy_id, effect, "
-                    "action_pattern, resource_pattern, condition_json) VALUES "
-                    "('s-nonlive', 'p-ceo', 'allow', 'connector.*', '*', :c_nonlive), "
-                    "('s-sbx', 'p-ceo', 'allow', 'connector.view', '*', :c_sbx), "
-                    "('s-denylive', 'p-deny', 'deny', 'connector.*', '*', :c_live), "
-                    "('s-gh-allow', 'p-gh', 'allow', 'connector.github.get_repo', "
-                    "'connector:github', '{}')"
-                ),
-                {
-                    "c_nonlive": json.dumps({"env": {"in": ["sandbox", "test"]}}),
-                    "c_sbx": json.dumps({"env": "sandbox"}),
-                    "c_live": json.dumps({"env": "live"}),
-                },
-            )
+        _seed_legacy_0011_connectors_and_policies(eng)
 
         alembic_cmd.upgrade(cfg, "0012_connector_boundaries")
         # Idempotent re-run must not duplicate companion deny statements.
@@ -1165,7 +1175,16 @@ def test_alembic_0012_preserves_legacy_denial_for_non_financial_live_connectors(
         # Legacy deny env == live MUST still deny non-financial live github & financial stripe.
         deny_and_allow = [_binding("p-gh"), _binding("p-deny")]
         assert _eval(deny_and_allow, "connector.github.get_repo", "github") is False
+        assert _eval(deny_and_allow, "connector.stripe.get_balance", "stripe") is False
+        assert _eval(deny_and_allow, "connector.demo.ping", "demo") is True
         assert len(stmts_by_policy["p-deny"]) == 2
+
+        # Legacy prefix-based deny env: {"prefix": "live"} MUST preserve denial on BOTH
+        # financial live stripe (ledger_authority=authoritative) and non-financial live github.
+        deny_pfx_and_allow = [_binding("p-gh"), _binding("p-deny-pfx")]
+        assert _eval(deny_pfx_and_allow, "connector.stripe.get_balance", "stripe") is False
+        assert _eval(deny_pfx_and_allow, "connector.github.get_repo", "github") is False
+        assert _eval(deny_pfx_and_allow, "connector.demo.ping", "demo") is True
 
         # Downgrade removes synthetic companion deny statements and restores env predicates cleanly.
         alembic_cmd.downgrade(cfg, "0011_operational_signals")

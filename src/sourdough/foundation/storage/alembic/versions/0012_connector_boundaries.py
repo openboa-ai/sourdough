@@ -143,6 +143,9 @@ def _translate_condition_value(val: Any, mapping: Mapping[str, str]) -> Any:
         return mapping.get(val, val)
     if not isinstance(val, dict):
         return val
+    if "prefix" in val:
+        matched = list(dict.fromkeys(mapping[k] for k in mapping if _rule_matches(val, k)))
+        return {"in": matched}
     out: dict[str, Any] = {}
     for op_key, op_val in val.items():
         if op_key in {"eq", "neq"} and isinstance(op_val, str):
@@ -278,10 +281,8 @@ def _migrate_policy_statement_conditions(
         )
     src_key, dst_key = ("ledger_authority", "env") if downgrade else ("env", "ledger_authority")
     mapping = _AUTHORITY_TO_ENV if downgrade else _ENV_TO_AUTHORITY
-    remapped = [
-        (name, old_env, new_auth)
-        for _cid, name, old_env, new_auth in planned_connectors
-        if _ENV_TO_AUTHORITY.get(old_env) != new_auth
+    all_connectors = [
+        (name, old_env, new_auth) for _cid, name, old_env, new_auth in planned_connectors
     ]
     rows = bind.execute(
         sa.text(
@@ -302,7 +303,7 @@ def _migrate_policy_statement_conditions(
             conn_rule = parsed.get("connector_name")
             if isinstance(conn_rule, dict) and set(conn_rule.keys()) == {"not_in"}:
                 parsed.pop("connector_name", None)
-        elif remapped:
+        elif all_connectors:
             _preserve_remapped_connector_boundary(
                 bind,
                 row_meta=(
@@ -315,7 +316,7 @@ def _migrate_policy_statement_conditions(
                 old_rule=old_rule,
                 new_rule=new_rule,
                 parsed=parsed,
-                remapped=remapped,
+                remapped=all_connectors,
                 existing_ids=existing_ids,
             )
 
