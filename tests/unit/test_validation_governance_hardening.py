@@ -2281,5 +2281,53 @@ async def test_oracle_revision_binding_and_pending_approvals_behind_210_executed
             actor_id="board:owner", status="pending", limit=20
         )
         assert [r.approval_id for r in pending_rows] == ["apr_old_pending"]
+
+        # Expired 'approved' row fails human_gate, while 'executed' remains historical evidence!
+        w_hg, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Human Gate Expiry",
+                created_by="board:owner",
+                assignee_id="emp",
+                validation_spec_json=json.dumps(
+                    {"assertions": [{"kind": "human_gate", "required_approver": "board"}]}
+                ),
+            )
+        )
+        with h.state.begin_write() as uow:
+            uow.approvals.create(
+                ApprovalRequestRecord(
+                    approval_id="apr_exp_approved",
+                    requester_id="agent:emp",
+                    action="connector.demo.send",
+                    resource="connector:demo",
+                    args_redacted_json="{}",
+                    args_hash="h-exp",
+                    work_id=w_hg.work_id,
+                    status="approved",
+                    decided_by="board:owner",
+                    expires_at_ns=h.clock.now_ns() - 1,
+                    created_at_ns=1,
+                )
+            )
+            uow.commit()
+        assert not (await h.validation.validate_work(w_hg.work_id, actor_id="board:owner")).passed
+        with h.state.begin_write() as uow:
+            uow.approvals.create(
+                ApprovalRequestRecord(
+                    approval_id="apr_exec_hist",
+                    requester_id="agent:emp",
+                    action="config.stage_patch",
+                    resource="config:runtime",
+                    args_redacted_json="{}",
+                    args_hash="h-hist",
+                    work_id=w_hg.work_id,
+                    status="executed",
+                    decided_by="board:owner",
+                    expires_at_ns=h.clock.now_ns() - 1,
+                    created_at_ns=2,
+                )
+            )
+            uow.commit()
+        assert (await h.validation.validate_work(w_hg.work_id, actor_id="board:owner")).passed
     finally:
         h.close()

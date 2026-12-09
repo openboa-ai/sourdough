@@ -1,6 +1,6 @@
 """Add approval_requests table, work validation/budget columns, router_reason & require_approval.
 
-Revision ID: 0010_approval_requests_and_validation
+Revision ID: 0010_approvals_and_validation
 Revises: 0009_artifacts_table
 Create Date: 2026-12-09
 """
@@ -12,7 +12,7 @@ from alembic import op
 
 from sourdough.foundation.storage.schema import approval_requests_table
 
-revision = "0010_approval_requests_and_validation"
+revision = "0010_approvals_and_validation"
 down_revision = "0009_artifacts_table"
 branch_labels = None
 depends_on = None

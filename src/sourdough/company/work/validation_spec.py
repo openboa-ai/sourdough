@@ -537,6 +537,7 @@ class ValidationEvalContext:
     state: StateStore
     config_provider: Callable[[], RuntimeConfig]
     actor_id: str = "system"
+    now_ns: int = 0
     repo: RepoStore | None = None
     branch_verifier: BranchVerifier | None = None
     connectors: ConnectorProbePort | None = None

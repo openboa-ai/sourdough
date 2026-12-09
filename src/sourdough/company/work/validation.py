@@ -421,6 +421,12 @@ class HumanGateVerifier:
         for row in rows:
             if row.status not in {"approved", "executed"} or not row.decided_by:
                 continue
+            if (
+                row.status == "approved"
+                and row.expires_at_ns is not None
+                and ctx.now_ns >= row.expires_at_ns
+            ):
+                continue
             if assertion.action and row.action != assertion.action:
                 continue
             decider = row.decided_by.strip()
@@ -545,10 +551,12 @@ class WorkValidationService:
             return WorkValidationResult(work_id, True, None, "", None, (), dry_run=dry_run)
         spec = parse_validation_spec(work.validation_spec_json)
         spec_sha = compute_validation_spec_sha256(work.validation_spec_json)
+        now_ns = self._clock.now_ns()
         ctx = ValidationEvalContext(
             state=self._deps.state,
             config_provider=self._deps.config_provider,
             actor_id=actor_id,
+            now_ns=now_ns,
             repo=self._deps.repo,
             branch_verifier=self._deps.branch_verifier,
             connectors=self._deps.connectors,
@@ -574,34 +582,28 @@ class WorkValidationService:
                     manifest_sha = raw_msha
         passed = all(r.passed for r in results)
         val_status: Literal["passed", "failed"] = "passed" if passed else "failed"
-        now_ns = self._clock.now_ns()
-        entry_id = (
-            None
-            if dry_run
-            else self._persist_receipt(
-                _ReceiptWrite(
-                    work_id=work_id,
-                    actor_id=actor_id,
-                    val_status=val_status,
-                    spec_sha=spec_sha,
-                    commit_sha=commit_sha,
-                    branch_commits=branch_commits,
-                    manifest_sha=manifest_sha,
-                    results=results,
-                    now_ns=now_ns,
-                )
-            )
+        rec_write = _ReceiptWrite(
+            work_id,
+            actor_id,
+            val_status,
+            spec_sha,
+            commit_sha,
+            branch_commits,
+            manifest_sha,
+            results,
+            self._clock.now_ns(),
         )
+        entry_id = None if dry_run else self._persist_receipt(rec_write)
         return WorkValidationResult(
-            work_id=work_id,
-            passed=passed,
-            validation_status=val_status,
-            spec_sha256=spec_sha,
-            entry_id=entry_id,
-            results=tuple(results),
-            commit_sha=commit_sha,
-            checks_manifest_sha256=manifest_sha,
-            dry_run=dry_run,
+            work_id,
+            passed,
+            val_status,
+            spec_sha,
+            entry_id,
+            tuple(results),
+            commit_sha,
+            manifest_sha,
+            dry_run,
         )
 
     def _persist_receipt(self, rec: _ReceiptWrite) -> int:
