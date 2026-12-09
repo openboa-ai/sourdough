@@ -233,7 +233,11 @@ class AppViewRegistry:
             rec = None
         if not is_board and self._deps.policies is not None:
             ctx: Mapping[str, Any] = (
-                {"effect_class": "read", "ledger_authority": rec.ledger_authority}
+                {
+                    "effect_class": "read",
+                    "ledger_authority": rec.ledger_authority,
+                    "connector_name": rec.name,
+                }
                 if rec is not None
                 else {"effect_class": "read"}
             )

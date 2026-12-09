@@ -561,7 +561,11 @@ def resolve_connector_action_spec(
             cname = raw_name.strip()
             rec = next((c for c in connectors if c.name == cname), None)
             ctx: Mapping[str, Any] = (
-                {"effect_class": "read", "ledger_authority": rec.ledger_authority}
+                {
+                    "effect_class": "read",
+                    "ledger_authority": rec.ledger_authority,
+                    "connector_name": rec.name,
+                }
                 if rec is not None
                 else {"effect_class": "read"}
             )
@@ -592,7 +596,11 @@ def resolve_connector_action_spec(
             call_policy=pol,
         ),
         f"connector:{rec.name}",
-        {"effect_class": eff_class, "ledger_authority": rec.ledger_authority},
+        {
+            "effect_class": eff_class,
+            "ledger_authority": rec.ledger_authority,
+            "connector_name": rec.name,
+        },
     )
 
 

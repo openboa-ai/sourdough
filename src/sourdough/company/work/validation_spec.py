@@ -603,10 +603,9 @@ def authorize_connector_probe(
     except NotFoundError:
         rec = None
     full_action: str | None = None
-    base_ctx: dict[str, Any] = {
-        "effect_class": "read",
-        **({"ledger_authority": rec.ledger_authority} if rec is not None else {}),
-    }
+    base_ctx: dict[str, Any] = {"effect_class": "read"}
+    if rec is not None:
+        base_ctx.update({"ledger_authority": rec.ledger_authority, "connector_name": rec.name})
     if assertion.view_id is not None:
         iam_action = "connector.view"
         iam_ctx = base_ctx

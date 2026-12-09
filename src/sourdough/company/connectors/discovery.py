@@ -162,7 +162,11 @@ def build_connector_action_candidates(
                         call_policy=pol,
                     ),
                     res,
-                    {"effect_class": eff_class, "ledger_authority": rec.ledger_authority},
+                    {
+                        "effect_class": eff_class,
+                        "ledger_authority": rec.ledger_authority,
+                        "connector_name": rec.name,
+                    },
                 )
             )
     return items
@@ -183,7 +187,11 @@ def filter_connectors_for_actor(
     action_names_by_conn: dict[str, list[str]] = {}
     for rec in connectors:
         res = f"connector:{rec.name}"
-        view_ctx = {"effect_class": "read", "ledger_authority": rec.ledger_authority}
+        view_ctx = {
+            "effect_class": "read",
+            "ledger_authority": rec.ledger_authority,
+            "connector_name": rec.name,
+        }
         candidates.append(ActionCandidate(action="connector.view", resource=res, context=view_ctx))
         pol = parse_call_policy(json.loads(rec.call_policy_json or "{}"))
         req_ro = requires_explicit_read_only_for_record(adapters, rec)
@@ -198,7 +206,11 @@ def filter_connectors_for_actor(
                 ActionCandidate(
                     action=full,
                     resource=res,
-                    context={"effect_class": eff_class, "ledger_authority": rec.ledger_authority},
+                    context={
+                        "effect_class": eff_class,
+                        "ledger_authority": rec.ledger_authority,
+                        "connector_name": rec.name,
+                    },
                 )
             )
         action_names_by_conn[rec.name] = names

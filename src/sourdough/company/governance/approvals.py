@@ -513,10 +513,18 @@ class ApprovalService:
         if conn_rec is None:
             return {}
         if preview_req.action == "connector.view":
-            return {"ledger_authority": conn_rec.ledger_authority, "effect_class": "read"}
+            return {
+                "ledger_authority": conn_rec.ledger_authority,
+                "effect_class": "read",
+                "connector_name": conn_rec.name,
+            }
         action_name = preview_req.action.removeprefix(f"connector.{conn_name}.")
         effect_class = fallback_connector_effect_class(conn_rec.call_policy_json, action_name)
-        return {"ledger_authority": conn_rec.ledger_authority, "effect_class": effect_class}
+        return {
+            "ledger_authority": conn_rec.ledger_authority,
+            "effect_class": effect_class,
+            "connector_name": conn_rec.name,
+        }
 
     def _commit_decision_transition(
         self,

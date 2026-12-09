@@ -376,18 +376,27 @@ class ConfigManager:
         return (st.st_mtime_ns, st.st_size)
 
     def _normalize_legacy_authored(self, parsed: dict[str, Any]) -> dict[str, Any]:
-        """Drop retired persisted company.allow_live_connectors before strict model validation."""
+        """Translate retired persisted company.allow_live_connectors before strict validation."""
         company_raw = parsed.get("company")
         if not isinstance(company_raw, dict) or "allow_live_connectors" not in company_raw:
             return parsed
         normalized = dict(parsed)
         company_copy = dict(company_raw)
         legacy_val = company_copy.pop("allow_live_connectors")
+        if not bool(legacy_val):
+            # Fail-closed migration: preserve legacy disabled-live denial across all effect
+            # classes until the Board explicitly configures company.external_effect_policy.
+            existing_eff = company_copy.get("external_effect_policy")
+            eff_map = dict(existing_eff) if isinstance(existing_eff, dict) else {}
+            for effect_class in ("read", "internal_write", "external_commit", "financial_commit"):
+                eff_map.setdefault(effect_class, "deny")
+            company_copy["external_effect_policy"] = eff_map
         normalized["company"] = company_copy
         structlog.get_logger("sourdough.config").warning(
             "legacy_config_field_migrated",
             field="company.allow_live_connectors",
             previous_value=legacy_val,
+            translated_external_effect_policy=company_copy.get("external_effect_policy"),
         )
         return normalized
 
