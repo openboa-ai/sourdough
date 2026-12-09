@@ -7,7 +7,7 @@ import inspect
 import os
 import pathlib
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -188,14 +188,29 @@ def _build_governance_and_catalog(
     return approvals, validation, catalog
 
 
+def _make_connector_req_ro_fn(loaded: Any) -> Callable[[Any], bool]:
+    from sourdough.company.connectors.catalog import requires_explicit_read_only_for_record
+    from sourdough.company.connectors.composite import CompositeConnectorAdapter
+
+    adapter_map = dict(loaded.adapters)
+    if "composite" not in adapter_map and (
+        loaded.outbound_drivers or loaded.inbound_drivers or loaded.view_drivers
+    ):
+        adapter_map["composite"] = CompositeConnectorAdapter(
+            outbound_drivers=loaded.outbound_drivers,
+            inbound_drivers=loaded.inbound_drivers,
+            view_drivers=loaded.view_drivers,
+        )
+    return lambda rec: requires_explicit_read_only_for_record(adapter_map, rec)
+
+
 def _build_connectors_service(
-    data_dir: pathlib.Path,
+    loaded: Any,
     state: SqlStateStore,
     secrets: SecretStore,
     events: EventTransport,
     hooks: ConnectorServiceHooks,
 ) -> tuple[ConnectorService, BackendPortHealthDto]:
-    loaded = discover_connector_plugins(manifest_dirs=resolve_manifest_dirs(data_dir))
     if loaded.issues:
         log = get_logger("sourdough.server")
         for issue in loaded.issues:
@@ -334,6 +349,7 @@ def build_control_plane(
         branch_verifier=branch_verifier,
     )
     artifacts = ArtifactService(state=state, data_dir=data_dir)
+    loaded_plugins = discover_connector_plugins(manifest_dirs=resolve_manifest_dirs(data_dir))
     readiness, signals = build_intelligence_services(
         IntelligenceBuildInput(
             state=state,
@@ -345,10 +361,11 @@ def build_control_plane(
             pause=pause,
             sandbox=sandbox,
             transport=events,
+            connector_requires_explicit_read_only_fn=_make_connector_req_ro_fn(loaded_plugins),
         )
     )
     connectors, plugin_health = _build_connectors_service(
-        data_dir,
+        loaded_plugins,
         state,
         secrets,
         events,

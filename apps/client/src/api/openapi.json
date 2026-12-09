@@ -2402,6 +2402,19 @@
       "ConnectorSummaryResponse": {
         "description": "Registered company connector summary returned by GET /v1/admin/connectors.",
         "properties": {
+          "action_effect_classes": {
+            "additionalProperties": {
+              "enum": [
+                "read",
+                "internal_write",
+                "external_commit",
+                "financial_commit"
+              ],
+              "type": "string"
+            },
+            "title": "Action Effect Classes",
+            "type": "object"
+          },
           "actions": {
             "items": {
               "type": "string"

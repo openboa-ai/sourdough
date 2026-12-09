@@ -624,6 +624,23 @@ def build_all_connector_descriptors(
     return descs
 
 
+def resolve_connector_action_effect_classes(
+    rec: ConnectorRecord,
+    *,
+    specs: Sequence[ConnectorActionSpec],
+    adapters: Mapping[str, ConnectorAdapter] | None = None,
+) -> dict[str, ConnectorEffectClass]:
+    """Resolve server-authoritative effect_class map keyed by full connector.<name>.<action>."""
+    pol = parse_call_policy(json.loads(rec.call_policy_json or "{}"))
+    req_ro = requires_explicit_read_only_for_record(adapters, rec)
+    return {
+        f"connector.{rec.name}.{spec.name}": resolve_effective_effect_class(
+            spec, requires_explicit_read_only=req_ro, call_policy=pol
+        )
+        for spec in specs
+    }
+
+
 __all__ = [
     "action_accepts_idempotency_key",
     "build_all_connector_descriptors",
@@ -638,6 +655,7 @@ __all__ = [
     "format_connector_list_payload",
     "reconcile_cached_actions_on_config_change",
     "requires_explicit_read_only_for_record",
+    "resolve_connector_action_effect_classes",
     "resolve_connector_action_spec",
     "resolve_effective_adapter",
     "resolve_effective_effect_class",

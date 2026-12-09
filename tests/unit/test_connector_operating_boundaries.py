@@ -291,6 +291,7 @@ async def test_per_action_effect_class_enforcement_and_zero_grant_denial(
             )
 
         # Zero-grant actor gets default_deny and NEVER creates an approval_requests row.
+        assert rt.approvals is not None
         before_count = len(rt.approvals.list_approvals(actor_id="board:owner"))
         with pytest.raises(PolicyDeniedError, match="default_deny"):
             await rt.gateway.call_action(
@@ -524,9 +525,12 @@ def test_alembic_0012_upgrade_backfill_downgrade_and_hard_controls(tmp_path: pat
         with eng.connect() as conn:
             conn.execute(text("PRAGMA foreign_keys = ON"))
             assert conn.execute(text("PRAGMA foreign_key_check")).all() == []
-            by_name = dict(
-                conn.execute(text("SELECT name, ledger_authority FROM connectors")).fetchall()
-            )
+            by_name: dict[str, str] = {
+                str(k): str(v)
+                for k, v in conn.execute(
+                    text("SELECT name, ledger_authority FROM connectors")
+                ).fetchall()
+            }
             assert by_name == {
                 "stripe": "authoritative",
                 "github": "none",
@@ -576,3 +580,165 @@ def test_alembic_0012_upgrade_backfill_downgrade_and_hard_controls(tmp_path: pat
         {"company.external_effect_policy.external_commit": "require_approval"},
         {"company.external_effect_policy.external_commit": "allow"},
     )
+    # Adding a weaker newly-introduced restrictive class to a partial mapping MUST fail closed.
+    assert validate_hard_control_non_weakening(
+        {"external_effect_policy": {"read": "allow"}},
+        {"external_effect_policy": {"read": "allow", "financial_commit": "allow"}},
+    )
+    assert validate_hard_control_non_weakening(
+        {"external_effect_policy": {"read": "allow"}},
+        {"external_effect_policy": {"read": "allow", "external_commit": "allow"}},
+    )
+
+
+def test_legacy_config_migration_policy_env_migration_and_mcp_readiness_egress(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Upgrade safety: legacy config.json, policy_statements env->ledger_authority, MCP egress."""
+    # 1. Existing config.json carrying legacy company.allow_live_connectors boots cleanly.
+    data_dir = tmp_path / "legacy_data"
+    data_dir.mkdir()
+    (data_dir / "config.json").write_text(
+        json.dumps({"company": {"name": "Legacy Co", "allow_live_connectors": False}}),
+        encoding="utf-8",
+    )
+    rt = build_control_plane(data_dir, sandbox_override=FakeSandboxRuntime(tmp_path / "sbx"))
+    try:
+        admin = TestClient(rt.server.admin_app)
+        cfg_resp = admin.get("/v1/admin/config")
+        assert cfg_resp.status_code == 200
+        company_cfg = cfg_resp.json()["config"]["company"]
+        assert "allow_live_connectors" not in company_cfg
+        assert company_cfg["external_effect_policy"]["financial_commit"] == "deny"
+
+        # New API PATCH passing removed allow_live_connectors still fails closed with 422.
+        bad_patch = admin.patch(
+            "/v1/admin/config",
+            json={
+                "base_hash": cfg_resp.json()["base_hash"],
+                "patch": {"company": {"allow_live_connectors": True}},
+            },
+        )
+        assert bad_patch.status_code == 422
+
+        # 2. HTTP GET read_only action exposes action_effect_classes={'...': 'read'} on admin API.
+        reg_http = admin.post(
+            "/v1/admin/connectors",
+            json={
+                "name": "status_http",
+                "adapter_type": "http_webhook",
+                "ledger_authority": "none",
+                "call_policy": {"allowed_hosts": ["api.status.test"]},
+                "config": {
+                    "base_url": "https://api.status.test",
+                    "outbound_actions": {
+                        "get_status": {
+                            "url": "{base_url}/status",
+                            "method": "GET",
+                            "read_only": True,
+                        }
+                    },
+                },
+            },
+        )
+        assert reg_http.status_code == 201
+        listed = admin.get("/v1/admin/connectors").json()["connectors"]
+        st_conn = next(c for c in listed if c["name"] == "status_http")
+        assert st_conn["action_effect_classes"] == {"connector.status_http.get_status": "read"}
+
+        # 3. MCP connector with read_only_hint=True (no OS override) + allow_http fails egress!
+        with rt.state.begin_write() as uow:
+            uow.connectors.upsert_connector(
+                ConnectorRecord(
+                    connector_id="c-mcp-ro-hint",
+                    name="mcp_insecure",
+                    adapter_type="mcp",
+                    ledger_authority="none",
+                    target_binding_json="{}",
+                    config_json=json.dumps({"server_url": "http://127.0.0.1:9999/mcp"}),
+                    auth_kind="none",
+                    inbound_mode="none",
+                    call_policy_json=json.dumps(
+                        {
+                            "allowed_hosts": ["127.0.0.1"],
+                            "allow_http": True,
+                            "allow_private_ips": True,
+                            "rate_limit_rpm": 60,
+                        }
+                    ),
+                    cached_actions_json=json.dumps(
+                        [
+                            {
+                                "name": "read_docs",
+                                "summary": "Read docs",
+                                "input_schema": {"type": "object"},
+                                "read_only_hint": True,
+                                "destructive_hint": False,
+                                "idempotent_hint": True,
+                            }
+                        ]
+                    ),
+                    status="active",
+                    created_at_ns=1,
+                    updated_at_ns=1,
+                )
+            )
+            uow.commit()
+        assert rt.readiness is not None
+        checks = {c.check_id: c for c in rt.readiness.evaluate(include_custom=False).checks}
+        assert checks["connector_egress_safe"].status == "failed"
+        assert checks["connector_rate_and_circuit_limits"].status == "failed"
+    finally:
+        rt.state.close()
+
+
+def test_alembic_0012_migrates_legacy_policy_env_conditions(tmp_path: pathlib.Path) -> None:
+    """Alembic 0012 migrates legacy policy_statements env conditions -> ledger_authority."""
+    db_path = tmp_path / "pol0012.sqlite3"
+    cfg = _alembic_cfg(db_path)
+    alembic_cmd.upgrade(cfg, "head")
+    alembic_cmd.downgrade(cfg, "0011_operational_signals")
+    eng = create_engine(f"sqlite:///{db_path}")
+    try:
+        with eng.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO policies (policy_id, name, description, version, "
+                    "created_by, created_at_ns, updated_at_ns) VALUES "
+                    "('p1', 'ceo', 'd', 1, 'board:owner', 1, 1)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO policy_statements (statement_id, policy_id, effect, "
+                    "action_pattern, resource_pattern, condition_json) VALUES "
+                    "('s1', 'p1', 'allow', 'connector.*', '*', :c1), "
+                    "('s2', 'p1', 'allow', 'connector.view', '*', :c2)"
+                ),
+                {
+                    "c1": json.dumps({"env": {"in": ["sandbox", "test"]}}),
+                    "c2": json.dumps({"env": "sandbox"}),
+                },
+            )
+        alembic_cmd.upgrade(cfg, "0012_connector_operating_boundaries")
+        with eng.connect() as conn:
+            rows: dict[str, str] = {
+                str(k): str(v)
+                for k, v in conn.execute(
+                    text("SELECT statement_id, condition_json FROM policy_statements")
+                ).fetchall()
+            }
+            assert json.loads(rows["s1"]) == {"ledger_authority": {"in": ["none", "simulated"]}}
+            assert json.loads(rows["s2"]) == {"ledger_authority": "none"}
+        alembic_cmd.downgrade(cfg, "0011_operational_signals")
+        with eng.connect() as conn:
+            rows_back: dict[str, str] = {
+                str(k): str(v)
+                for k, v in conn.execute(
+                    text("SELECT statement_id, condition_json FROM policy_statements")
+                ).fetchall()
+            }
+            assert json.loads(rows_back["s1"]) == {"env": {"in": ["sandbox", "test"]}}
+            assert json.loads(rows_back["s2"]) == {"env": "sandbox"}
+    finally:
+        eng.dispose()

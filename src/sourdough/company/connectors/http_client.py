@@ -22,7 +22,9 @@ from pydantic import (
 )
 
 from sourdough.company.connectors.transport import (
+    ConnectorResilienceGuard,
     DnsResolver,
+    ResilientHttpClient,
     SsrfPooledTransport,
     check_host_allowlist,
     default_dns_resolve,
@@ -31,6 +33,7 @@ from sourdough.company.connectors.transport import (
 )
 from sourdough.foundation.contracts.connector import HttpResponse
 from sourdough.foundation.contracts.state_models import ConnectorEffectClass
+from sourdough.foundation.contracts.types import Clock
 from sourdough.foundation.errors import (
     ExternalTransportError,
     PolicyDeniedError,
@@ -504,9 +507,73 @@ class PinnedSsrfHttpClient:
             raise ExternalTransportError(f"SSE transport error: {exc}") from exc
 
 
+class ConnectorHttpPool:
+    """Pooled per-connector ResilientHttpClient cache with policy-change eviction & close."""
+
+    def __init__(self, *, clock: Clock) -> None:
+        self._clock = clock
+        self._entries: dict[str, tuple[str, PinnedSsrfHttpClient, ResilientHttpClient]] = {}
+        self._orphaned: list[PinnedSsrfHttpClient] = []
+        self._closing_tasks: set[asyncio.Task[None]] = set()
+
+    def _schedule_close(self, client: PinnedSsrfHttpClient) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._orphaned.append(client)
+            return
+        task = loop.create_task(client.aclose())
+        self._closing_tasks.add(task)
+        task.add_done_callback(self._closing_tasks.discard)
+
+    def get_or_create(
+        self,
+        pool_key: str,
+        *,
+        policy_fingerprint: str,
+        ssrf_policy: SsrfPolicy,
+        call_policy: ConnectorCallPolicyConfig,
+        resolver: DnsResolver | None = None,
+        http_transport: httpx.AsyncBaseTransport | None = None,
+    ) -> ResilientHttpClient:
+        existing = self._entries.get(pool_key)
+        if existing is not None and existing[0] == policy_fingerprint:
+            return existing[2]
+        if existing is not None:
+            self._schedule_close(existing[1])
+        raw_client = PinnedSsrfHttpClient(ssrf_policy, resolver=resolver, transport=http_transport)
+        guard = ConnectorResilienceGuard(
+            connector_name=pool_key,
+            max_concurrency=call_policy.max_concurrency,
+            rate_limit_rpm=call_policy.rate_limit_rpm,
+            failure_threshold=call_policy.circuit_breaker_failure_threshold,
+            recovery_seconds=call_policy.circuit_breaker_recovery_seconds,
+            clock=self._clock,
+        )
+        wrapped = ResilientHttpClient(raw_client, guard)
+        self._entries[pool_key] = (policy_fingerprint, raw_client, wrapped)
+        return wrapped
+
+    def evict(self, pool_key: str) -> None:
+        entry = self._entries.pop(pool_key, None)
+        if entry is not None:
+            self._schedule_close(entry[1])
+
+    async def aclose(self) -> None:
+        clients = [entry[1] for entry in self._entries.values()]
+        self._entries.clear()
+        clients.extend(self._orphaned)
+        self._orphaned.clear()
+        for client in clients:
+            await client.aclose()
+        if self._closing_tasks:
+            await asyncio.gather(*list(self._closing_tasks), return_exceptions=True)
+
+
 __all__ = [
     "ActionPolicyOverride",
     "ConnectorCallPolicyConfig",
+    "ConnectorHttpPool",
     "DnsResolver",
     "OutboxPaceCapConfig",
     "PinnedSsrfHttpClient",

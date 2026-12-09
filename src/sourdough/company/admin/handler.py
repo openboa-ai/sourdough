@@ -342,6 +342,7 @@ class CompanyAdminHandler:
                     webhook_secret_present=wh_ok,
                     stream_status=self._deps.connectors.stream_status(c.name),
                     actions=self._deps.connectors.list_action_names(c),
+                    action_effect_classes=self._deps.connectors.list_action_effect_classes(c),
                     preset_id=c.preset_id,
                 )
             )

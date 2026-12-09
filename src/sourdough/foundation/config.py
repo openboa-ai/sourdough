@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 from urllib.parse import urlparse
 
+import structlog
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from sourdough.foundation.config_patch import (
@@ -374,6 +375,22 @@ class ConfigManager:
             return (-1, -1)
         return (st.st_mtime_ns, st.st_size)
 
+    def _normalize_legacy_authored(self, parsed: dict[str, Any]) -> dict[str, Any]:
+        """Drop retired persisted company.allow_live_connectors before strict model validation."""
+        company_raw = parsed.get("company")
+        if not isinstance(company_raw, dict) or "allow_live_connectors" not in company_raw:
+            return parsed
+        normalized = dict(parsed)
+        company_copy = dict(company_raw)
+        legacy_val = company_copy.pop("allow_live_connectors")
+        normalized["company"] = company_copy
+        structlog.get_logger("sourdough.config").warning(
+            "legacy_config_field_migrated",
+            field="company.allow_live_connectors",
+            previous_value=legacy_val,
+        )
+        return normalized
+
     def _read_authored(self) -> dict[str, Any]:
         if not self._path.exists():
             return RuntimeConfig().model_dump(mode="json")
@@ -382,7 +399,8 @@ class ConfigManager:
             raise ValidationFailedError("config.json root must be a JSON object.")
         if contains_redacted_sentinel(parsed):
             raise ValidationFailedError("config.json contains reserved redaction sentinel.")
-        return RuntimeConfig.model_validate(parsed).model_dump(mode="json")
+        normalized = self._normalize_legacy_authored(parsed)
+        return RuntimeConfig.model_validate(normalized).model_dump(mode="json")
 
     def _build_effective(
         self, authored: dict[str, Any], env_overrides: Mapping[str, str]

@@ -254,6 +254,7 @@ class ReadinessServiceHooks:
     semantic_grader: ReadinessSemanticGrader | None = None
     sandbox_health_fn: Callable[[], tuple[bool, str | None]] | None = None
     active_pauses_fn: Callable[[], Sequence[str]] | None = None
+    connector_requires_explicit_read_only_fn: Callable[[ConnectorRecord], bool] | None = None
     clock: Clock | None = None
     ids: IdGenerator | None = None
 
@@ -279,6 +280,7 @@ class ReadinessService:
         self._semantic_grader = h.semantic_grader
         self._sandbox_health_fn = h.sandbox_health_fn
         self._active_pauses_fn = h.active_pauses_fn
+        self._connector_req_ro_fn = h.connector_requires_explicit_read_only_fn
         self._clock: Clock = h.clock or SystemClock()
         self._ids: IdGenerator = h.ids or UuidIdGenerator()
 
@@ -358,6 +360,7 @@ class ReadinessService:
             sandbox_health_fn=self._sandbox_health_fn,
             active_pauses_fn=self._active_pauses_fn,
             proposed_connectors=proposed_connectors,
+            connector_requires_explicit_read_only_fn=self._connector_req_ro_fn,
         )
         prior_id, prior_report = (
             self._load_prior_report() if self._semantic_grader is not None else (None, None)

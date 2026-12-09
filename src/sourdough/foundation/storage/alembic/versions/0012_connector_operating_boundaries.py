@@ -7,6 +7,10 @@ Create Date: 2026-12-09
 
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping
+from typing import Any
+
 import sqlalchemy as sa
 from alembic import op
 
@@ -17,6 +21,8 @@ depends_on = None
 
 _LEDGER_AUTHORITY_CHECK = "ledger_authority IN ('none', 'simulated', 'authoritative')"
 _ENV_CHECK = "environment IN ('sandbox', 'test', 'live')"
+_ENV_TO_AUTHORITY = {"sandbox": "none", "test": "simulated", "live": "authoritative"}
+_AUTHORITY_TO_ENV = {"none": "sandbox", "simulated": "test", "authoritative": "live"}
 
 
 def _sqlite_toggle_fk(bind: sa.Connection, *, enable: bool) -> bool:
@@ -99,9 +105,57 @@ def _rewrite_connectors_constraints(
             _sqlite_toggle_fk(bind, enable=True)
 
 
+def _translate_condition_value(val: Any, mapping: Mapping[str, str]) -> Any:
+    if isinstance(val, str):
+        return mapping.get(val, val)
+    if not isinstance(val, dict):
+        return val
+    out: dict[str, Any] = {}
+    for op_key, op_val in val.items():
+        if op_key in {"eq", "neq"} and isinstance(op_val, str):
+            out[op_key] = mapping.get(op_val, op_val)
+        elif op_key in {"in", "not_in"} and isinstance(op_val, list):
+            seen: list[Any] = []
+            for item in op_val:
+                mapped = mapping.get(item, item) if isinstance(item, str) else item
+                if mapped not in seen:
+                    seen.append(mapped)
+            out[op_key] = seen
+        else:
+            out[op_key] = op_val
+    return out
+
+
+def _migrate_policy_statement_conditions(
+    bind: sa.Connection, inspector: sa.Inspector, *, downgrade: bool = False
+) -> None:
+    if "policy_statements" not in set(inspector.get_table_names()):
+        return
+    src_key, dst_key = ("ledger_authority", "env") if downgrade else ("env", "ledger_authority")
+    mapping = _AUTHORITY_TO_ENV if downgrade else _ENV_TO_AUTHORITY
+    rows = bind.execute(
+        sa.text("SELECT statement_id, condition_json FROM policy_statements")
+    ).fetchall()
+    for sid, raw_cond in rows:
+        if not raw_cond or src_key not in str(raw_cond):
+            continue
+        try:
+            parsed = json.loads(str(raw_cond))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(parsed, dict) or src_key not in parsed or dst_key in parsed:
+            continue
+        parsed[dst_key] = _translate_condition_value(parsed.pop(src_key), mapping)
+        bind.execute(
+            sa.text("UPDATE policy_statements SET condition_json = :cj WHERE statement_id = :sid"),
+            {"cj": json.dumps(parsed, sort_keys=True), "sid": sid},
+        )
+
+
 def upgrade() -> None:
     bind = op.get_bind()
     inspector = sa.inspect(bind)
+    _migrate_policy_statement_conditions(bind, inspector, downgrade=False)
     if "connectors" not in set(inspector.get_table_names()):
         return
     cols = {c["name"] for c in inspector.get_columns("connectors")}
@@ -142,6 +196,7 @@ def upgrade() -> None:
 def downgrade() -> None:
     bind = op.get_bind()
     inspector = sa.inspect(bind)
+    _migrate_policy_statement_conditions(bind, inspector, downgrade=True)
     if "connectors" not in set(inspector.get_table_names()):
         return
     cols = {c["name"] for c in inspector.get_columns("connectors")}

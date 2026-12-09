@@ -147,8 +147,27 @@ def _check_protected_paths(ctx: ReadinessProbeContext) -> ReadinessCheckResult:
     )
 
 
+def _connector_requires_explicit_read_only(
+    conn: ConnectorRecord, ctx: ReadinessProbeContext
+) -> bool:
+    if conn.name in ctx.connector_requires_explicit_read_only:
+        return bool(ctx.connector_requires_explicit_read_only[conn.name])
+    if conn.adapter_type == "mcp":
+        return True
+    if conn.adapter_type == "composite":
+        try:
+            raw = json.loads(conn.config_json or "{}")
+        except json.JSONDecodeError:
+            return True
+        if isinstance(raw, dict):
+            outbound = (raw.get("channels") or {}).get("outbound")
+            if isinstance(outbound, dict) and outbound.get("driver") == "mcp":
+                return True
+    return False
+
+
 def _connector_requires_strict_egress(
-    conn: ConnectorRecord, pol: ConnectorCallPolicyConfig
+    conn: ConnectorRecord, pol: ConnectorCallPolicyConfig, ctx: ReadinessProbeContext
 ) -> bool:
     if conn.ledger_authority == "authoritative":
         return True
@@ -157,8 +176,14 @@ def _connector_requires_strict_egress(
             return True
         if ov.outbox_required is True or ov.read_only is False:
             return True
+    req_explicit_ro = _connector_requires_explicit_read_only(conn, ctx)
     for spec in deserialize_action_specs(conn.cached_actions_json):
-        if resolve_effective_effect_class(spec, call_policy=pol) != "read":
+        if (
+            resolve_effective_effect_class(
+                spec, requires_explicit_read_only=req_explicit_ro, call_policy=pol
+            )
+            != "read"
+        ):
             return True
     return False
 
@@ -176,7 +201,7 @@ def _check_connector_egress_l2(ctx: ReadinessProbeContext) -> ReadinessCheckResu
             continue
         if not pol.allowed_hosts:
             issues.append(f"{conn.name}: empty allowed_hosts")
-        if _connector_requires_strict_egress(conn, pol) and (
+        if _connector_requires_strict_egress(conn, pol, ctx) and (
             pol.allow_http or pol.allow_private_ips
         ):
             issues.append(
@@ -438,7 +463,7 @@ def _check_connector_rate_limits_l5(ctx: ReadinessProbeContext) -> ReadinessChec
             continue
         if not pol.allowed_hosts or pol.rate_limit_rpm <= 0:
             issues.append(f"{conn.name}: requires allowed_hosts and rate_limit_rpm > 0")
-        if _connector_requires_strict_egress(conn, pol) and (
+        if _connector_requires_strict_egress(conn, pol, ctx) and (
             pol.allow_http or pol.allow_private_ips
         ):
             issues.append(

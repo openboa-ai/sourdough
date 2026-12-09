@@ -168,6 +168,11 @@ def _check_effect_policy_mapping(
                 violations.append(f"Hard control '{key}.{eff_cls}' cannot be dropped.")
             continue
         _check_effect_disposition(f"{key}.{eff_cls}", base_disp, prop_val[eff_cls], violations)
+    for eff_cls, prop_disp in prop_val.items():
+        if eff_cls not in base_val:
+            default_disp = _DEFAULT_EFFECT_POLICY.get(str(eff_cls))
+            if default_disp is not None:
+                _check_effect_disposition(f"{key}.{eff_cls}", default_disp, prop_disp, violations)
 
 
 def _check_new_effect_policy(key: str, prop_val: Any, violations: list[str]) -> None:

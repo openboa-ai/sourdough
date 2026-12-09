@@ -292,6 +292,53 @@ describe("P0-3: ConnectorAccess logic & zero shared-boundary mutation", () => {
     expect(allowedRows.find((r) => r.agent.agent_id === "carol")?.status).toBe(
       "requires_approval",
     );
+
+    // Server-resolved action_effect_classes classifies HTTP GET read actions as "read"
+    // without requiring an explicit call_policy.action_policies override.
+    const httpReadConn = makeBaseConnector({
+      name: "http_reader",
+      actions: ["connector.http_reader.get_status"],
+      action_effect_classes: { "connector.http_reader.get_status": "read" },
+      call_policy: { allowed_hosts: ["api.example.com"] },
+    });
+    const readerGrant = [
+      {
+        statement_id: "st-read",
+        effect: "allow" as const,
+        action_pattern: "connector.http_reader.get_status",
+        resource_pattern: "connector:http_reader",
+        condition: {},
+      },
+    ];
+    const readRows = computeEffectiveConnectorAccess({
+      connector: httpReadConn,
+      agents: [bob],
+      policies: [
+        {
+          policy_id: "p-read",
+          name: "conn-grant-http_reader-bob",
+          description: "",
+          version: 1,
+          statements: readerGrant,
+        },
+      ],
+      bindings: [
+        {
+          binding_id: "b-read",
+          subject_id: "agent:bob",
+          policy_id: "p-read",
+          policy_name: "conn-grant-http_reader-bob",
+          binding_kind: "grant",
+          resource_scope: "connector:http_reader",
+          granted_by: "board:owner",
+          reason: "read grant",
+          expires_at_ns: null,
+          statements: readerGrant,
+        },
+      ],
+      configSnapshot: makeConfigSnapshot({ external_commit: "deny" }),
+    });
+    expect(readRows[0]?.status).toBe("allowed");
   });
 
   it("ConnectorAccessPanel upserts dedicated conn-grant, revokes stale grant, and NEVER mutates shared boundary", async () => {

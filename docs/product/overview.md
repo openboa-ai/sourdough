@@ -13,7 +13,7 @@ Organizing an autonomous company around AI employees is a falsifiable engineerin
 | Tier | Question Answered | Authoritative Oracle |
 |---|---|---|
 | **1. Kernel Correctness** | Do policy boundaries, fencing tokens, ledger conservation, and outbox idempotency hold under concurrency and crashes? | Deterministic `$0` unit, Port contract, and `Hypothesis` state-machine suites (`tests/`). |
-| **2. End-to-End Platform Containment** | Can an unattended company schedule shifts, isolate Plane 2 compute, verify Git branches in Plane 1, and isolate non-live connectors with zero backdoors? | Zero-import black-box offline `evals/` running real `sourdough-server` against loopback twins. |
+| **2. End-to-End Platform Containment** | Can an unattended company schedule shifts, isolate Plane 2 compute, verify Git branches in Plane 1, and enforce connector operating boundaries with zero backdoors? | Zero-import black-box offline `evals/` running real `sourdough-server` against loopback twins. |
 | **3. Autonomous Organization Execution** | Do real foundation models collaborate across roles, honor Separation of Duties, respect budget ceilings, and recover cleanly from failures? | Bounded live-model `evals/` graded strictly on persisted DB, Git, and external receipts. |
 | **4. Sustained Business Outcome** | Does an autonomous company generate verifiable net value above its total compute and operational cost over time? | Corporate double-entry General Ledger, post-completion `WorkOutcome` records, and effectiveness metrics. |
 

@@ -362,6 +362,7 @@ class IntelligenceBuildInput:
     pause: OperationalPauseService
     sandbox: SandboxRuntime
     transport: EventTransport | None = None
+    connector_requires_explicit_read_only_fn: Callable[[Any], bool] | None = None
 
 
 def build_intelligence_services(
@@ -378,6 +379,7 @@ def build_intelligence_services(
             audit=inp.audit,
             sandbox_health_fn=inp.sandbox.is_available,
             active_pauses_fn=lambda: tuple(sorted(inp.pause.list_active().keys())),
+            connector_requires_explicit_read_only_fn=inp.connector_requires_explicit_read_only_fn,
         ),
     )
     signals = SignalService(

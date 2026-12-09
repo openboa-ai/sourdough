@@ -148,6 +148,9 @@ class ConnectorSummaryResponse(BaseModel):
     webhook_secret_present: bool = False
     stream_status: str | None = None
     actions: list[str] = Field(default_factory=list)
+    action_effect_classes: dict[
+        str, Literal["read", "internal_write", "external_commit", "financial_commit"]
+    ] = Field(default_factory=dict)
     preset_id: str | None = None
 
 

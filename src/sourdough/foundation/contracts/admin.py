@@ -85,6 +85,7 @@ class ConnectorSummaryDto:
     webhook_secret_present: bool = False
     stream_status: str | None = None
     actions: tuple[str, ...] = ()
+    action_effect_classes: Mapping[str, str] = field(default_factory=dict)
     preset_id: str | None = None
 
 

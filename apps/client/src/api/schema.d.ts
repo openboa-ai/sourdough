@@ -1891,6 +1891,10 @@ export interface components {
          * @description Registered company connector summary returned by GET /v1/admin/connectors.
          */
         ConnectorSummaryResponse: {
+            /** Action Effect Classes */
+            action_effect_classes?: {
+                [key: string]: "read" | "internal_write" | "external_commit" | "financial_commit";
+            };
             /** Actions */
             actions?: string[];
             /** Adapter Type */

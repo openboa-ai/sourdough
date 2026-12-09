@@ -175,6 +175,18 @@ function resolveActionEffectClass(
   const shortName = fullAction.startsWith(`connector.${connector.name}.`)
     ? fullAction.slice(`connector.${connector.name}.`.length)
     : fullAction;
+  const resolvedMap = connector.action_effect_classes;
+  if (resolvedMap && typeof resolvedMap === "object") {
+    const serverEff = resolvedMap[fullAction] ?? resolvedMap[shortName];
+    if (
+      serverEff === "read" ||
+      serverEff === "internal_write" ||
+      serverEff === "external_commit" ||
+      serverEff === "financial_commit"
+    ) {
+      return serverEff;
+    }
+  }
   const actionPolicies = (connector.call_policy as Record<string, unknown> | undefined)
     ?.action_policies;
   if (actionPolicies && typeof actionPolicies === "object") {
