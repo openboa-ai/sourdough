@@ -255,6 +255,18 @@ class LedgerInvariantVerifier:
     ) -> AssertionCheckResult:
         del work
         assert isinstance(assertion, LedgerInvariantAssertion)
+        cfg = ctx.config_provider()
+        if not (ctx.actor_id == "system" or is_board_actor(ctx.actor_id, cfg)):
+            if ctx.policies is None:
+                raise PolicyDeniedError(
+                    "ledger_invariant requires PolicyService to authorize non-Board caller."
+                )
+            iam_action = (
+                "ledger.transactions" if assertion.check == "tx_posted" else "ledger.accounts"
+            )
+            ctx.policies.require_allowed(
+                actor_id=ctx.actor_id, action=iam_action, resource="ledger:*"
+            )
         with ctx.state.begin_read() as ro:
             if assertion.check == "trial_balance_zero":
                 totals: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0, 0])

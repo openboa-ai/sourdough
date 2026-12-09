@@ -48,7 +48,9 @@ _ORACLE_UNLINK_BOOTSTRAP = (
 
 
 def _strip_oracle_prefix(arg: str) -> str | None:
-    clean = arg.lstrip("./") if arg.startswith("./") else arg
+    clean = arg
+    while clean.startswith("./"):
+        clean = clean[2:]
     for pref in _ORACLE_PREFIXES:
         if clean.startswith(pref):
             return clean[len(pref) :].lstrip("/")
@@ -336,7 +338,9 @@ class SandboxBranchVerifier:
                 branch=branch,
                 access="ro",
             )
-            sync_repo_in_sandbox(self._deps.sandbox, handle, mount, shift_token=token)
+            sync_repo_in_sandbox(
+                self._deps.sandbox, handle, mount, shift_token=token, exclude_oracles=True
+            )
             co = self._deps.sandbox.start_exec(
                 handle,
                 ExecRequest(

@@ -76,8 +76,9 @@ def _clone_repo_in_sandbox(
     mount: RepoMountSpec,
     *,
     env: dict[str, str],
+    exclude_oracles: bool,
 ) -> None:
-    if not mount.agent_dir.strip():
+    if not exclude_oracles:
         rc, _, err = exec_git(
             runtime,
             handle,
@@ -164,8 +165,10 @@ def sync_repo_in_sandbox(
     *,
     shift_token: str,
     ctx: GitSyncContext | None = None,
+    exclude_oracles: bool | None = None,
 ) -> str:
     """Clone or fast-forward pull /repo inside Plane 2 via Plane 1 Git Proxy."""
+    should_exclude = bool(mount.agent_dir.strip()) if exclude_oracles is None else exclude_oracles
     env = build_git_auth_env(mount.proxy_url, shift_token)
     check_rc, _, _ = exec_git(
         runtime,
@@ -175,11 +178,10 @@ def sync_repo_in_sandbox(
         env=env,
     )
     if check_rc != 0:
-        _clone_repo_in_sandbox(runtime, handle, mount, env=env)
+        _clone_repo_in_sandbox(runtime, handle, mount, env=env, exclude_oracles=should_exclude)
     else:
         clear_stale_index_lock(runtime, handle, mount, env=env)
-        is_employee_checkout = bool(mount.agent_dir.strip())
-        if is_employee_checkout:
+        if should_exclude:
             _apply_oracle_sparse_exclusion(runtime, handle, mount, env=env)
             _ensure_partial_clone_filter(runtime, handle, mount, env=env)
             rc, _, err = exec_git(
@@ -221,7 +223,7 @@ def sync_repo_in_sandbox(
             )
         if co_rc != 0 or pull_rc != 0:
             reconcile_clone_to_origin(runtime, handle, mount, env=env, ctx=ctx)
-        if mount.agent_dir.strip():
+        if should_exclude:
             _apply_oracle_sparse_exclusion(runtime, handle, mount, env=env)
 
     _, sha, _ = exec_git(

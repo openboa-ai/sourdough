@@ -1894,3 +1894,169 @@ async def test_security_wildcard_delegation_budget_authority_nonwork_checks_and_
         assert obx_res.passed is True
     finally:
         h.close()
+
+
+@pytest.mark.asyncio
+async def test_ledger_iam_live_http_oracle_verifier_and_budget_alert_routing(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify ledger_invariant IAM, live HTTP SandboxBranchVerifier + ./ path, and exec alerts."""
+    h = _build_harness(tmp_path)
+    try:
+        h.agents.hire(HireAgentInput("ceo", "Lead", "default", "board:owner", name="CEO"))
+        h.agents.hire(HireAgentInput("emp", "Dev", "default", "board:owner", name="Emp"))
+        _grant_actions(
+            h,
+            subject_id="agent:emp",
+            name="emp-work-only",
+            statements=(PolicyStatementRecord("ew1", "p", "allow", "work.*"),),
+        )
+        # 1. Default specialist with work.* ONLY is DENIED ledger_invariant validation!
+        w_led, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Ledger Oracle Probe",
+                created_by="agent:emp",
+                validation_spec_json=json.dumps(
+                    {"assertions": [{"kind": "ledger_invariant", "check": "trial_balance_zero"}]}
+                ),
+            )
+        )
+        with pytest.raises(PolicyDeniedError):
+            await h.gateway.call_action(
+                ActionCallRequest("agent:emp", "work.validate", {"work_id": w_led.work_id})
+            )
+        _grant_actions(
+            h,
+            subject_id="agent:emp",
+            name="emp-ledger-ro",
+            statements=(PolicyStatementRecord("el1", "p", "allow", "ledger.accounts"),),
+        )
+        led_ok = await h.gateway.call_action(
+            ActionCallRequest("agent:emp", "work.validate", {"work_id": w_led.work_id})
+        )
+        assert led_ok.data["passed"] is True
+
+        # 2. Live HTTP SandboxBranchVerifier with held-out oracle & './.sourdough/oracles/...'!
+        rp = tmp_path / "data" / "repo.git"
+        br = "work/emp/http-ver"
+        assert _push_branch_commit(rp, br, {"company/ans.txt": "ok\n"}, bypass_hook=True)[0] == 0
+        h.repo.write_file(
+            RepoWriteRequest(
+                path=".sourdough/oracles/rel_check.py",
+                content=(
+                    b"import pathlib\n"
+                    b"assert not pathlib.Path('.sourdough/oracles').exists()\n"
+                    b"assert pathlib.Path('company/ans.txt').read_text().strip() == 'ok'\n"
+                ),
+                message="board adds relative-path oracle",
+            )
+        )
+        checks_raw = json.dumps(
+            {
+                "schema_version": 1,
+                "require_verification_for_merge": True,
+                "checks": [
+                    {
+                        "name": "rel_oracle",
+                        "argv": [sys.executable, "./.sourdough/oracles/rel_check.py"],
+                        "paths_glob": ["**"],
+                        "oracle": True,
+                    }
+                ],
+            }
+        ).encode("utf-8")
+        h.repo.write_file(
+            RepoWriteRequest(path=".sourdough/checks.json", content=checks_raw, message="checks")
+        )
+        app = create_sandbox_proxy_app(
+            SandboxProxyDeps(
+                tokens=h.tokens,
+                dispatcher=h.gateway,
+                bare_repo_path=rp,
+                repo_write_lock=threading.Lock(),
+            )
+        )
+        srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning"))
+        thread = threading.Thread(target=srv.run, daemon=True)
+        thread.start()
+        try:
+            while not srv.started:
+                time.sleep(0.05)
+            port = srv.servers[0].sockets[0].getsockname()[1]
+            http_url = f"http://127.0.0.1:{port}/v1/git/repo.git"
+            rt = FakeSandboxRuntime(tmp_path / "sbx-http")
+            http_ver = SandboxBranchVerifier(
+                BranchVerifierDeps(
+                    sandbox=rt,
+                    tokens=h.tokens,
+                    config_provider=h.cfg_mgr.current_config,
+                    repo_proxy_url=http_url,
+                )
+            )
+            head_sha = _git(rp, "rev-parse", f"refs/heads/{br}").stdout.strip()
+            rep = http_ver.verify_branch(
+                branch=br,
+                commit_sha=head_sha,
+                checks_manifest_raw=checks_raw,
+                changed_files=("company/ans.txt",),
+            )
+            assert rep.passed is True and len(rep.checks) == 1
+        finally:
+            srv.should_exit = True
+            thread.join(timeout=3.0)
+
+        # 3. Exhausted mission budget alert wakes executive cleanly (NOT dead-lettered by cap)!
+        mission, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Exhausted Mission",
+                kind="initiative",
+                created_by="board:owner",
+                assignee_id="emp",
+                budget_max_shifts=0,
+            )
+        )
+        with h.state.begin_write() as uow:
+            uow.scheduler.enqueue_inbox_idempotent(
+                InboxItemRecord(
+                    item_id="in-exec-alert",
+                    agent_id="ceo",
+                    event_id="ev-exec-alert",
+                    topic="company.health_alert",
+                    event_payload_json=json.dumps(
+                        {
+                            "resource_ref": f"work:{mission.work_id}",
+                            "payload": {
+                                "kind": "mission_budget_exceeded",
+                                "work_id": mission.work_id,
+                            },
+                        }
+                    ),
+                    priority=0,
+                    state="queued",
+                    attempt_count=0,
+                    next_attempt_at_ns=1,
+                    created_at_ns=1,
+                    updated_at_ns=1,
+                )
+            )
+            uow.commit()
+        runner = _CapturingRunner()
+        dispatcher = CompanyDispatcher(
+            state=h.state,
+            config_provider=h.cfg_mgr.current_config,
+            runner=runner,
+            tokens=h.tokens,
+            hooks=DispatcherHooks(
+                pause_guard=h.pause,
+                budget_guard=CompanyBudgetGuard(
+                    BudgetGuardDeps(state=h.state, config_mgr=h.cfg_mgr, pause=h.pause)
+                ),
+                transport=h.transport,
+                repo=h.repo,
+                clock=h.clock,
+            ),
+        )
+        exec_out = await dispatcher.dispatch_agent("ceo", authorized_actions=("work.update",))
+        assert exec_out.dispatched is True and len(runner.inputs) == 1
+    finally:
+        h.close()

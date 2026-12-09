@@ -58,6 +58,8 @@ def work_scope_name(work_id: str) -> str:
 def _extract_batch_work_ids(batch: Sequence[InboxItemRecord]) -> tuple[str, ...]:
     found: list[str] = []
     for item in batch:
+        if item.topic == "company.health_alert":
+            continue
         wid = extract_inbox_work_id(item.event_payload_json)
         if wid and wid not in found:
             found.append(wid)
