@@ -281,8 +281,25 @@ def assert_can_mutate_validation_spec(
     )
 
 
+def compute_oracle_tree_sha256(repo: RepoStore, *, default_branch: str) -> str:
+    """Compute a deterministic SHA-256 digest of default_branch:.sourdough/oracles/** contents."""
+    try:
+        entries = sorted(
+            e.path
+            for e in repo.list_files(ref=default_branch, prefix=".sourdough/oracles")
+            if e.kind == "file"
+        )
+    except NotFoundError, RuntimeError:
+        entries = []
+    digest = hashlib.sha256()
+    for path in entries:
+        blob_sha = repo.get_blob_sha(path, ref=default_branch) or ""
+        digest.update(f"{path}:{blob_sha}\n".encode())
+    return digest.hexdigest()
+
+
 def snapshot_repo_for_validation(repo: RepoStore, *, default_branch: str) -> RepoValidationSnapshot:
-    """Snapshot all branch heads (including default_branch) and trusted checks.json."""
+    """Snapshot all branch heads (including default_branch), checks.json & oracle tree digest."""
     branches = list(repo.list_branches())
     if not any(b.name == default_branch for b in branches):
         try:
@@ -303,7 +320,10 @@ def snapshot_repo_for_validation(repo: RepoStore, *, default_branch: str) -> Rep
         raw_checks: bytes | None = repo.read_file(CHECKS_MANIFEST_FILE, ref=default_branch)
     except NotFoundError:
         raw_checks = None
-    return RepoValidationSnapshot(branches=tuple(branches), checks_manifest_raw=raw_checks)
+    oracle_sha = compute_oracle_tree_sha256(repo, default_branch=default_branch)
+    return RepoValidationSnapshot(
+        branches=tuple(branches), checks_manifest_raw=raw_checks, oracle_tree_sha256=oracle_sha
+    )
 
 
 def _receipt_matches_repo_assertions(
@@ -350,6 +370,10 @@ def _receipt_matches_repo_assertions(
             or det.get("branch") != target
             or det.get("commit_sha") != want_sha
             or det.get("checks_manifest_sha256") != want_manifest
+            or (
+                repo_snapshot.oracle_tree_sha256
+                and det.get("oracle_tree_sha256") != repo_snapshot.oracle_tree_sha256
+            )
         ):
             return False
     return True
@@ -630,6 +654,7 @@ __all__ = [
     "assert_can_mutate_validation_spec",
     "assert_work_validation_satisfied",
     "canonical_validation_spec_json",
+    "compute_oracle_tree_sha256",
     "compute_validation_spec_sha256",
     "evaluate_dot_path_predicate",
     "filter_checks_manifest",

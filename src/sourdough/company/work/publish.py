@@ -17,6 +17,7 @@ from sourdough.company.work.events import clean_agent_id
 from sourdough.company.work.validation_spec import (
     RepoValidationSnapshot,
     assert_work_validation_satisfied,
+    compute_oracle_tree_sha256,
     snapshot_repo_for_validation,
 )
 from sourdough.foundation.checks_config import CHECKS_MANIFEST_FILE, parse_checks_manifest
@@ -74,7 +75,12 @@ class VerificationGateContext:
 
 
 def _has_authoritative_verification(
-    state: StateStore, *, work_id: str | None, commit_sha: str, manifest_sha256: str
+    state: StateStore,
+    *,
+    work_id: str | None,
+    commit_sha: str,
+    manifest_sha256: str,
+    oracle_tree_sha256: str = "",
 ) -> bool:
     if not work_id:
         return False
@@ -92,6 +98,7 @@ def _has_authoritative_verification(
             and meta.get("verified_by") == "plane1"
             and meta.get("commit_sha") == commit_sha
             and meta.get("checks_manifest_sha256") == manifest_sha256
+            and (not oracle_tree_sha256 or meta.get("oracle_tree_sha256") == oracle_tree_sha256)
             and meta.get("passed") is True
         ):
             return True
@@ -105,6 +112,7 @@ def _record_system_verification_entry(
     report: BranchVerificationReport,
     manifest_sha256: str,
     now_ns: int,
+    oracle_tree_sha256: str = "",
 ) -> None:
     if not work_id:
         return
@@ -113,6 +121,7 @@ def _record_system_verification_entry(
         "branch": report.branch,
         "commit_sha": report.commit_sha,
         "checks_manifest_sha256": manifest_sha256,
+        "oracle_tree_sha256": oracle_tree_sha256,
         "passed": report.passed,
         "checks": [
             {
@@ -166,8 +175,13 @@ async def enforce_plane1_verification_gate(ctx: VerificationGateContext) -> str 
             )
         head_sha = commits[0].sha
     manifest_sha256 = hashlib.sha256(raw_checks).hexdigest()
+    oracle_tree_sha256 = compute_oracle_tree_sha256(ctx.repo, default_branch=ctx.default_branch)
     if _has_authoritative_verification(
-        ctx.state, work_id=ctx.work_id, commit_sha=head_sha, manifest_sha256=manifest_sha256
+        ctx.state,
+        work_id=ctx.work_id,
+        commit_sha=head_sha,
+        manifest_sha256=manifest_sha256,
+        oracle_tree_sha256=oracle_tree_sha256,
     ):
         return head_sha
     if ctx.branch_verifier is None:
@@ -189,6 +203,7 @@ async def enforce_plane1_verification_gate(ctx: VerificationGateContext) -> str 
         report=report,
         manifest_sha256=manifest_sha256,
         now_ns=ctx.now_ns,
+        oracle_tree_sha256=oracle_tree_sha256,
     )
     if not report.passed:
         raise PreconditionFailedError(
@@ -456,6 +471,11 @@ class PublishCoordinator:
                     )
                 )
 
+        validated_head_sha = (
+            next((b.sha for b in pre_merge_snapshot.branches if b.name == req.branch), None)
+            if pre_merge_snapshot is not None
+            else None
+        )
         res = self._repo.publish_change(
             PublishRequest(
                 mode=req.mode,
@@ -468,7 +488,7 @@ class PublishCoordinator:
                 complete_work=req.complete_work,
                 expected_work_version=req.expected_work_version,
                 is_board_actor=is_board,
-                expected_head_sha=verified_head_sha,
+                expected_head_sha=verified_head_sha or validated_head_sha,
             )
         )
         work_id: str | None = None

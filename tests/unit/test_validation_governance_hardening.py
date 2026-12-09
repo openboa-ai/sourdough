@@ -2195,3 +2195,91 @@ async def test_oracle_cwd_dunder_file_and_wide_three_level_budget_subtree(
         )
     finally:
         h.close()
+
+
+@pytest.mark.asyncio
+async def test_oracle_revision_binding_and_pending_approvals_behind_210_executed(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Oracle edits invalidate receipts without checks.json edits; approvals filter in SQL."""
+    from sourdough.foundation.contracts.state_models import ApprovalRequestRecord
+
+    h = _build_harness(tmp_path)
+    try:
+        h.agents.hire(HireAgentInput("emp", "Dev", "default", "board:owner", name="Emp"))
+        rp = tmp_path / "data" / "repo.git"
+        br = "work/emp/ora-rev"
+        assert _push_branch_commit(rp, br, {"company/x.txt": "1\n"}, bypass_hook=True)[0] == 0
+        w_ora, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Oracle Revision Binding",
+                created_by="board:owner",
+                validation_spec_json=json.dumps(
+                    {
+                        "assertions": [
+                            {
+                                "kind": "repo_check",
+                                "branch": br,
+                                "check_names": ["held_out_oracle"],
+                            }
+                        ]
+                    }
+                ),
+            )
+        )
+        assert (await h.validation.validate_work(w_ora.work_id, actor_id="board:owner")).passed
+        # Board updates ONLY .sourdough/oracles/check.py (checks.json & branch untouched!).
+        h.repo.write_file(
+            RepoWriteRequest(
+                path=".sourdough/oracles/check.py",
+                content=b"assert False, 'tightened oracle'\n",
+                message="board updates oracle script only",
+            )
+        )
+        cur = h.work_board.get_details(w_ora.work_id).item
+        with pytest.raises(PreconditionFailedError, match="validation_spec_json"):
+            await h.work_board.update_item(
+                UpdateWorkInput(
+                    work_id=w_ora.work_id,
+                    expected_version=cur.version,
+                    actor_id="board:owner",
+                    status="done",
+                )
+            )
+
+        # Older unexpired pending approval behind 210 newer executed rows MUST still be listed!
+        with h.state.begin_write() as uow:
+            uow.approvals.create(
+                ApprovalRequestRecord(
+                    approval_id="apr_old_pending",
+                    requester_id="agent:emp",
+                    action="connector.demo.send",
+                    resource="connector:demo",
+                    args_redacted_json="{}",
+                    args_hash="h-old",
+                    status="pending",
+                    expires_at_ns=h.clock.now_ns() + 10**12,
+                    created_at_ns=10,
+                )
+            )
+            for i in range(210):
+                uow.approvals.create(
+                    ApprovalRequestRecord(
+                        approval_id=f"apr_exec_{i:04d}",
+                        requester_id="agent:emp",
+                        action="config.stage_patch",
+                        resource="config:runtime",
+                        args_redacted_json="{}",
+                        args_hash=f"h-{i}",
+                        status="executed",
+                        decided_by="board:owner",
+                        created_at_ns=100 + i,
+                    )
+                )
+            uow.commit()
+        pending_rows = h.approvals.list_approvals(
+            actor_id="board:owner", status="pending", limit=20
+        )
+        assert [r.approval_id for r in pending_rows] == ["apr_old_pending"]
+    finally:
+        h.close()

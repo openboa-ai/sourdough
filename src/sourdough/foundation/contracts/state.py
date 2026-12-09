@@ -451,6 +451,7 @@ class ApprovalStore(Protocol):
         requester_id: str | None = None,
         work_id: str | None = None,
         limit: int = 50,
+        now_ns: int | None = None,
     ) -> Sequence[ApprovalRequestRecord]: ...
     def decide(
         self,

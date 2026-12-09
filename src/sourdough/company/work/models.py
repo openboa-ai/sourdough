@@ -20,10 +20,11 @@ from sourdough.foundation.contracts.state_models import (
 
 @dataclass(frozen=True, slots=True)
 class RepoValidationSnapshot:
-    """Immutable Git snapshot (all branch heads + default_branch checks.json) for receipt checks."""
+    """Immutable Git snapshot (all branch heads, checks.json & oracle tree digest)."""
 
     branches: tuple[RepoBranch, ...]
     checks_manifest_raw: bytes | None = None
+    oracle_tree_sha256: str = ""
 
 
 @dataclass(frozen=True, slots=True)

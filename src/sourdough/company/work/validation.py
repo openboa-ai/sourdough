@@ -26,6 +26,7 @@ from sourdough.company.work.validation_spec import (
     ValidationAssertion,
     ValidationEvalContext,
     authorize_connector_probe,
+    compute_oracle_tree_sha256,
     compute_validation_spec_sha256,
     evaluate_dot_path_predicate,
     filter_checks_manifest,
@@ -95,6 +96,7 @@ class RepoCheckVerifier:
                 f"Requested check(s) not declared in {CHECKS_MANIFEST_FILE}: {', '.join(missing)}.",
             )
         manifest_sha = hashlib.sha256(effective_raw).hexdigest()
+        oracle_tree_sha = compute_oracle_tree_sha256(ctx.repo, default_branch=default_branch)
         if branch.startswith("work/"):
             preview = ctx.repo.publish_change(
                 PublishRequest(
@@ -161,6 +163,7 @@ class RepoCheckVerifier:
                 "branch": branch,
                 "commit_sha": commit_sha,
                 "checks_manifest_sha256": manifest_sha,
+                "oracle_tree_sha256": oracle_tree_sha,
                 "oracle": assertion.oracle or bool(oracle_names),
                 "checks": checks_out,
             },

@@ -384,19 +384,19 @@ class ApprovalService:
         """List approvals: employees see strictly their own; Board sees all."""
         eff_requester = requester_id if self._policies.is_board_actor(actor_id) else actor_id
         now_ns = self._clock.now_ns()
-        query_status = None if status in {"pending", "expired"} else status
         with self._state.begin_read() as ro:
             raw_rows = ro.approvals.list(
-                status=query_status,
+                status=status,
                 requester_id=eff_requester,
                 work_id=work_id,
-                limit=max(limit, 200) if query_status is None and status is not None else limit,
+                limit=limit,
+                now_ns=now_ns,
             )
         projected: list[ApprovalRequestRecord] = []
         for rec in raw_rows:
             eff = (
                 replace(rec, status="expired")
-                if rec.status == "pending"
+                if rec.status in {"pending", "approved"}
                 and rec.expires_at_ns is not None
                 and now_ns >= rec.expires_at_ns
                 else rec
@@ -404,8 +404,6 @@ class ApprovalService:
             if status is not None and eff.status != status:
                 continue
             projected.append(eff)
-            if len(projected) >= limit:
-                break
         return projected
 
     async def _execute_local_payload(

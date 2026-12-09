@@ -144,11 +144,29 @@ class SqlApprovalStore:
         requester_id: str | None = None,
         work_id: str | None = None,
         limit: int = 50,
+        now_ns: int | None = None,
     ) -> Sequence[ApprovalRequestRecord]:
         t = approval_requests_table
         stmt = sa.select(t).order_by(t.c.created_at_ns.desc())
         if status is not None:
-            stmt = stmt.where(t.c.status == status)
+            if now_ns is not None and status in {"pending", "approved"}:
+                stmt = stmt.where(
+                    t.c.status == status,
+                    sa.or_(t.c.expires_at_ns.is_(None), t.c.expires_at_ns > now_ns),
+                )
+            elif now_ns is not None and status == "expired":
+                stmt = stmt.where(
+                    sa.or_(
+                        t.c.status == "expired",
+                        sa.and_(
+                            t.c.status.in_(["pending", "approved"]),
+                            t.c.expires_at_ns.is_not(None),
+                            t.c.expires_at_ns <= now_ns,
+                        ),
+                    )
+                )
+            else:
+                stmt = stmt.where(t.c.status == status)
         if requester_id is not None:
             stmt = stmt.where(t.c.requester_id == requester_id)
         if work_id is not None:
