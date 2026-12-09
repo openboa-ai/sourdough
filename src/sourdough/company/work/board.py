@@ -219,12 +219,12 @@ class WorkBoardService:
             return is_board_actor(actor_id, self._config_provider())
         return is_board_principal(actor_id)
 
-    def _has_validation_manage_grant(self, actor_id: str, work_id: str) -> bool:
+    def _has_work_grant(self, actor_id: str, action: str, work_id: str) -> bool:
         if self._policies is None:
             return False
         dec = self._policies.authorize(
             actor_id=actor_id,
-            action="work.validation.manage",
+            action=action,
             resource=f"work:{work_id}",
             record_audit=False,
         )
@@ -478,19 +478,44 @@ class WorkBoardService:
             return list(await asyncio.to_thread(self._repo.list_branches, prefix="work/")), repo_val
         return None, repo_val
 
+    def _build_governance_patch(self, req: UpdateWorkInput) -> WorkGovernancePatch:
+        is_board = self._is_board(req.actor_id)
+        spec_mut = req.validation_spec_set or req.validation_spec_json is not None
+        usd_set = req.budget_usd_minor_set or req.budget_usd_minor is not None
+        tok_set = req.budget_tokens_set or req.budget_tokens is not None
+        sh_set = req.budget_max_shifts_set or req.budget_max_shifts is not None
+        has_val = (
+            self._has_work_grant(req.actor_id, "work.validation.manage", req.work_id)
+            if spec_mut and not is_board
+            else False
+        )
+        has_bud = (
+            self._has_work_grant(req.actor_id, "budget.manage", req.work_id)
+            if (usd_set or tok_set or sh_set) and not is_board
+            else False
+        )
+        return WorkGovernancePatch(
+            actor_id=req.actor_id,
+            is_board=is_board,
+            has_manage_permission=has_val,
+            has_budget_manage_permission=has_bud,
+            validation_spec_set=spec_mut,
+            validation_spec_json=req.validation_spec_json,
+            budget_usd_minor_set=usd_set,
+            budget_usd_minor=req.budget_usd_minor,
+            budget_tokens_set=tok_set,
+            budget_tokens=req.budget_tokens,
+            budget_max_shifts_set=sh_set,
+            budget_max_shifts=req.budget_max_shifts,
+        )
+
     async def update_item(self, req: UpdateWorkInput) -> tuple[WorkItemRecord, tuple[str, ...]]:
         """Apply CAS update, guards, review feedback, parent rollup & outcome timer scheduling."""
         now_ns = self._clock.now_ns()
         clean_fb = req.review_feedback.strip() if req.review_feedback else ""
-        # Pre-fetch Git branch state & validation.manage grant strictly outside begin_write().
+        # Pre-fetch Git branch state & governance grants strictly outside begin_write().
         branch_snapshot, repo_val_snapshot = await self._prefetch_repo_snapshots(req)
-        is_board = self._is_board(req.actor_id)
-        spec_mutated = req.validation_spec_set or req.validation_spec_json is not None
-        has_manage = (
-            self._has_validation_manage_grant(req.actor_id, req.work_id)
-            if spec_mutated and not is_board
-            else False
-        )
+        gov_patch = self._build_governance_patch(req)
 
         with self._state.begin_write() as uow:
             cur = uow.collab.get_work_item(req.work_id)
@@ -508,25 +533,7 @@ class WorkBoardService:
                 )
             apply_relation_edits(uow, cur, req, now_ns=now_ns)
             gov = resolve_work_governance_update(
-                uow,
-                cur,
-                WorkGovernancePatch(
-                    actor_id=req.actor_id,
-                    is_board=is_board,
-                    has_manage_permission=has_manage,
-                    validation_spec_set=spec_mutated,
-                    validation_spec_json=req.validation_spec_json,
-                    budget_usd_minor_set=req.budget_usd_minor_set
-                    or req.budget_usd_minor is not None,
-                    budget_usd_minor=req.budget_usd_minor,
-                    budget_tokens_set=req.budget_tokens_set or req.budget_tokens is not None,
-                    budget_tokens=req.budget_tokens,
-                    budget_max_shifts_set=req.budget_max_shifts_set
-                    or req.budget_max_shifts is not None,
-                    budget_max_shifts=req.budget_max_shifts,
-                ),
-                audit=self._audit,
-                now_ns=now_ns,
+                uow, cur, gov_patch, audit=self._audit, now_ns=now_ns
             )
             unresolved_now = unresolved_blockers(uow, cur.work_id)
             next_status, next_assignee = resolve_claim_and_status(

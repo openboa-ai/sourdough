@@ -517,34 +517,33 @@ def validate_work_budget_fields(
             raise ValidationFailedError(f"{name} must be >= 0 (got {val}).")
 
 
-def assert_assignee_not_raising_budget(
+def assert_can_raise_mission_budget(
     cur: WorkItemRecord,
     *,
     actor_id: str,
     is_board: bool,
+    has_budget_manage_permission: bool,
     next_usd: int | None,
     next_tokens: int | None,
     next_shifts: int | None,
-) -> None:
-    """Prevent an assignee from raising or clearing their own per-mission budget caps."""
-    if is_board:
-        return
-    actor_clean = clean_agent_id(actor_id)
-    assignee_clean = clean_agent_id(cur.assignee_id)
-    if not (assignee_clean and actor_clean == assignee_clean):
-        return
+) -> list[str]:
+    """Require Board or explicit 'budget.manage' authority to raise or clear mission caps."""
     checks = (
         ("budget_usd_minor", cur.budget_usd_minor, next_usd),
         ("budget_tokens", cur.budget_tokens, next_tokens),
         ("budget_max_shifts", cur.budget_max_shifts, next_shifts),
     )
-    for field_name, old_val, new_val in checks:
-        if old_val is not None and (new_val is None or new_val > old_val):
-            raise PolicyDeniedError(
-                f"Assignee '{cur.assignee_id}' cannot raise or clear '{field_name}' "
-                f"on work '{cur.work_id}'.",
-                hint="Only Board or a non-assignee manager/creator may raise mission budgets.",
-            )
+    raised = [
+        field_name
+        for field_name, old_val, new_val in checks
+        if old_val is not None and (new_val is None or new_val > old_val)
+    ]
+    if not raised or is_board or has_budget_manage_permission:
+        return raised
+    raise PolicyDeniedError(
+        f"Actor '{actor_id}' cannot raise or clear '{raised[0]}' on work '{cur.work_id}'.",
+        hint="Raising or clearing mission budgets requires Board or explicit 'budget.manage'.",
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -554,6 +553,7 @@ class WorkGovernancePatch:
     actor_id: str
     is_board: bool
     has_manage_permission: bool
+    has_budget_manage_permission: bool = False
     validation_spec_set: bool = False
     validation_spec_json: str | None = None
     budget_usd_minor_set: bool = False
@@ -619,14 +619,28 @@ def resolve_work_governance_update(
     next_tok = patch.budget_tokens if patch.budget_tokens_set else cur.budget_tokens
     next_sh = patch.budget_max_shifts if patch.budget_max_shifts_set else cur.budget_max_shifts
     validate_work_budget_fields(next_usd, next_tok, next_sh)
-    assert_assignee_not_raising_budget(
+    raised_fields = assert_can_raise_mission_budget(
         cur,
         actor_id=patch.actor_id,
         is_board=patch.is_board,
+        has_budget_manage_permission=patch.has_budget_manage_permission,
         next_usd=next_usd,
         next_tokens=next_tok,
         next_shifts=next_sh,
     )
+    if raised_fields and audit is not None:
+        audit.record_in_uow(
+            uow,
+            AuditEventInput(
+                actor_id=patch.actor_id,
+                action="budget.manage",
+                resource=f"work:{cur.work_id}",
+                outcome="allowed",
+                reason_code="mission_budget_raised",
+                metadata={"fields": raised_fields},
+            ),
+            now_ns=now_ns,
+        )
     return ResolvedWorkGovernance(
         validation_spec_json=next_spec,
         validation_status=next_val_status,

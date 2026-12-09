@@ -298,6 +298,17 @@ class SqlLedgerStore:
         stmt = stmt.limit(max(1, min(limit, 5000)))
         return [_row_to_tx(r) for r in self._conn.execute(stmt).mappings()]
 
+    def find_posted_tx_by_source_ref(self, source_ref: str) -> str | None:
+        t = ledger_transactions_table
+        stmt = (
+            sa.select(t.c.tx_id)
+            .where(t.c.status == "posted", t.c.source_ref == source_ref)
+            .order_by(t.c.created_at_ns.desc())
+            .limit(1)
+        )
+        row = self._conn.execute(stmt).scalar_one_or_none()
+        return str(row) if row is not None else None
+
     def list_entries(self, tx_id: str) -> Sequence[LedgerEntryRecord]:
         stmt = (
             sa.select(ledger_entries_table)

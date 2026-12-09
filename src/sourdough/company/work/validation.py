@@ -123,7 +123,8 @@ class RepoCheckVerifier:
                 return AssertionCheckResult(
                     "repo_check", False, f"Branch '{branch}' not found in repository."
                 )
-            changed_files = ()
+            tracked = [f.path for f in ctx.repo.list_files(ref=branch) if f.kind == "file"]
+            changed_files = tuple(tracked) if tracked else ("**",)
         report = await asyncio.to_thread(
             ctx.branch_verifier.verify_branch,
             branch=branch,
@@ -223,16 +224,15 @@ class StateQueryVerifier:
                         "state_query", False, f"outbox_confirmed: connector '{eff_conn}' not found."
                     )
                 conn_id = rec.connector_id
-            matched = [
-                r.outbox_id
-                for r in ro.connectors.list_outbox(states=("succeeded",), limit=500)
-                if (conn_id is None or r.connector_id == conn_id)
-                and (
-                    r.action_name == short_act
-                    or (full_act is not None and r.action_name == full_act)
-                    or (full_act is None and r.action_name.endswith(f".{short_act}"))
+            action_names = [short_act] + ([full_act] if full_act is not None else [])
+            matched = list(
+                ro.connectors.find_succeeded_outbox_ids(
+                    connector_id=conn_id,
+                    action_names=action_names,
+                    action_suffix=short_act if full_act is None else None,
+                    limit=10,
                 )
-            ]
+            )
             label = full_act or short_act
             return AssertionCheckResult(
                 "state_query",
@@ -275,14 +275,7 @@ class LedgerInvariantVerifier:
             if assertion.check == "tx_posted":
                 assert assertion.source_ref is not None
                 ref = assertion.source_ref.strip()
-                hit = next(
-                    (
-                        t.tx_id
-                        for t in ro.ledger.list_transactions(status="posted", limit=5000)
-                        if t.source_ref == ref
-                    ),
-                    None,
-                )
+                hit = ro.ledger.find_posted_tx_by_source_ref(ref)
                 return AssertionCheckResult(
                     "ledger_invariant",
                     hit is not None,

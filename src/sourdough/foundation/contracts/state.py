@@ -322,6 +322,15 @@ class ConnectorStore(Protocol):
     def list_outbox(
         self, *, states: Sequence[OutboxState] | None = None, limit: int = 50
     ) -> Sequence[ConnectorOutboxRecord]: ...
+
+    def find_succeeded_outbox_ids(
+        self,
+        *,
+        connector_id: str | None = None,
+        action_names: Sequence[str] = (),
+        action_suffix: str | None = None,
+        limit: int = 10,
+    ) -> tuple[str, ...]: ...
     def count_outbox_for_connector(
         self,
         connector_id: str,
@@ -373,6 +382,8 @@ class LedgerStore(Protocol):
     def list_transactions(
         self, *, status: LedgerTxStatus | None = None, limit: int = 50
     ) -> Sequence[LedgerTransactionRecord]: ...
+
+    def find_posted_tx_by_source_ref(self, source_ref: str) -> str | None: ...
     def list_entries(self, tx_id: str) -> Sequence[LedgerEntryRecord]: ...
     def compute_balances(self) -> Sequence[DerivedAccountBalance]: ...
     def record_usage(self, usage: UsageRecord) -> bool: ...

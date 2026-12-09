@@ -279,6 +279,34 @@ class SqlConnectorStore:
         stmt = stmt.limit(max(1, min(limit, 5000)))
         return [_row_to_outbox(r) for r in self._conn.execute(stmt).mappings()]
 
+    def find_succeeded_outbox_ids(
+        self,
+        *,
+        connector_id: str | None = None,
+        action_names: Sequence[str] = (),
+        action_suffix: str | None = None,
+        limit: int = 10,
+    ) -> tuple[str, ...]:
+        t = connector_outbox_table
+        stmt = (
+            sa.select(t.c.outbox_id)
+            .where(t.c.state == "succeeded")
+            .order_by(t.c.created_at_ns.desc())
+        )
+        if connector_id is not None:
+            stmt = stmt.where(t.c.connector_id == connector_id)
+        preds = []
+        clean_names = [n for n in action_names if n]
+        if clean_names:
+            preds.append(t.c.action_name.in_(clean_names))
+        if action_suffix:
+            esc = action_suffix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            preds.append(t.c.action_name.like(f"%.{esc}", escape="\\"))
+        if preds:
+            stmt = stmt.where(sa.or_(*preds))
+        stmt = stmt.limit(max(1, min(limit, MAX_STORAGE_ROWS)))
+        return tuple(str(r) for r in self._conn.execute(stmt).scalars())
+
     def count_outbox_for_connector(
         self,
         connector_id: str,

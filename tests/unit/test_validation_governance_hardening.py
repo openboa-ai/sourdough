@@ -1655,3 +1655,242 @@ async def test_security_oracle_unlinked_outside_repo_and_no_count_side_channel(
         assert "LEAK_IN_REPO" not in chk.output_tail and "LEAK_GIT_DIR" not in chk.output_tail
     finally:
         h.close()
+
+
+@pytest.mark.asyncio
+async def test_security_wildcard_delegation_budget_authority_nonwork_checks_and_sql_evidence(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify wildcard overlap delegation, budget.manage authority, main checks, and SQL lookups."""
+    # 1. Overlapping wildcard resource scopes CANNOT strip require_approval!
+    b_allow = ResolvedBinding(
+        PolicyBindingRecord("ba", "agent:mgr", "pa", "grant", "*", "board:owner", 1),
+        (PolicyStatementRecord("sa", "pa", "allow", "connector.*"),),
+    )
+    b_req = ResolvedBinding(
+        PolicyBindingRecord("br", "agent:mgr", "pr", "grant", "connector:prod-*", "board:owner", 1),
+        (PolicyStatementRecord("sr", "pr", "require_approval", "connector.*"),),
+    )
+    with pytest.raises(PolicyDeniedError, match="requires approval"):
+        verify_non_escalating_delegation(
+            delegator_bindings=(b_allow, b_req),
+            candidate_statements=(
+                PolicyStatementRecord("d1", "pd", "allow", "connector.*", "connector:*-us"),
+            ),
+            candidate_resource_scope="*",
+            now_ns=10,
+        )
+    # Disjoint sandbox-* resource scope IS allowed to delegate unconditional allow.
+    verify_non_escalating_delegation(
+        delegator_bindings=(b_allow, b_req),
+        candidate_statements=(
+            PolicyStatementRecord("d2", "pd", "allow", "connector.*", "connector:sandbox-*"),
+        ),
+        candidate_resource_scope="*",
+        now_ns=10,
+    )
+
+    h = _build_harness(tmp_path)
+    try:
+        h.agents.hire(HireAgentInput("emp", "Dev", "default", "board:owner", name="Emp"))
+        h.agents.hire(HireAgentInput("peer", "Peer", "default", "board:owner", name="Peer"))
+        h.agents.hire(HireAgentInput("cfo", "CFO", "default", "board:owner", name="CFO"))
+        _grant_actions(
+            h,
+            subject_id="agent:emp",
+            name="emp-work",
+            statements=(PolicyStatementRecord("w1", "p", "allow", "work.*"),),
+        )
+        _grant_actions(
+            h,
+            subject_id="agent:peer",
+            name="peer-work",
+            statements=(PolicyStatementRecord("w2", "p", "allow", "work.*"),),
+        )
+        _grant_actions(
+            h,
+            subject_id="agent:cfo",
+            name="cfo-budget",
+            statements=(
+                PolicyStatementRecord("c1", "p", "allow", "work.*"),
+                PolicyStatementRecord("c2", "p", "allow", "budget.manage"),
+            ),
+        )
+
+        # 2. Reassigning work to peer CANNOT bypass mission cap; requires Board or budget.manage!
+        capped, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Capped Mission",
+                created_by="board:owner",
+                assignee_id="emp",
+                budget_tokens=500,
+            )
+        )
+        reassigned, _ = await h.work_board.update_item(
+            UpdateWorkInput(
+                work_id=capped.work_id,
+                expected_version=capped.version,
+                actor_id="agent:emp",
+                assignee_id="peer",
+            )
+        )
+        with pytest.raises(PolicyDeniedError, match="budget_tokens"):
+            await h.work_board.update_item(
+                UpdateWorkInput(
+                    work_id=capped.work_id,
+                    expected_version=reassigned.version,
+                    actor_id="agent:emp",
+                    budget_tokens_set=True,
+                    budget_tokens=None,
+                )
+            )
+        with pytest.raises(PolicyDeniedError, match="budget_tokens"):
+            await h.work_board.update_item(
+                UpdateWorkInput(
+                    work_id=capped.work_id,
+                    expected_version=reassigned.version,
+                    actor_id="agent:peer",
+                    budget_tokens_set=True,
+                    budget_tokens=9999,
+                )
+            )
+        raised_ok, _ = await h.work_board.update_item(
+            UpdateWorkInput(
+                work_id=capped.work_id,
+                expected_version=reassigned.version,
+                actor_id="agent:cfo",
+                budget_tokens_set=True,
+                budget_tokens=2000,
+            )
+        )
+        assert raised_ok.budget_tokens == 2000
+
+        # 3. Non-work branch ('main') executes path-scoped ['**'] checks (never vacuous pass)!
+        repo_path = tmp_path / "data" / "repo.git"
+        rt = FakeSandboxRuntime(tmp_path / "sbx")
+        h.repo.write_file(
+            RepoWriteRequest(
+                path=".sourdough/checks.json",
+                content=json.dumps(
+                    {
+                        "schema_version": 1,
+                        "require_verification_for_merge": True,
+                        "checks": [
+                            {
+                                "name": "must_fail_main",
+                                "argv": [sys.executable, "-c", "raise SystemExit(1)"],
+                                "paths_glob": ["**"],
+                            }
+                        ],
+                    }
+                ).encode("utf-8"),
+                message="add failing main check",
+            )
+        )
+        real_ver = SandboxBranchVerifier(
+            BranchVerifierDeps(
+                sandbox=rt,
+                tokens=h.tokens,
+                config_provider=h.cfg_mgr.current_config,
+                repo_proxy_url=repo_path.as_uri(),
+                clock=h.clock,
+            )
+        )
+        real_val = WorkValidationService(
+            WorkValidationDeps(
+                state=h.state,
+                config_provider=h.cfg_mgr.current_config,
+                repo=h.repo,
+                branch_verifier=real_ver,
+                connectors=h.connectors,
+                policies=h.policies,
+                pause_guard=h.pause,
+                audit=h.audit,
+                clock=h.clock,
+            )
+        )
+        w_main_fail, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Main Failing Check",
+                created_by="board:owner",
+                validation_spec_json=json.dumps(
+                    {
+                        "assertions": [
+                            {
+                                "kind": "repo_check",
+                                "branch": "main",
+                                "check_names": ["must_fail_main"],
+                            }
+                        ]
+                    }
+                ),
+            )
+        )
+        main_res = await real_val.validate_work(w_main_fail.work_id, actor_id="board:owner")
+        assert main_res.passed is False
+
+        # 4. outbox_confirmed finds matching record even behind >500 newer unrelated outbox rows!
+        demo = h.connectors.register_connector(
+            RegisterConnectorInput(
+                name="demo", adapter_type="demo", environment="sandbox", config={}
+            )
+        )
+        other = h.connectors.register_connector(
+            RegisterConnectorInput(
+                name="noise", adapter_type="demo", environment="sandbox", config={}
+            )
+        )
+        with h.state.begin_write() as uow:
+            uow.connectors.prepare_outbox(
+                ConnectorOutboxRecord(
+                    outbox_id="obx-old-target",
+                    idempotency_key="ik-old",
+                    request_hash="h-old",
+                    connector_id=demo.connector_id,
+                    action_name="send",
+                    actor_id="agent:emp",
+                    state="succeeded",
+                    attempt_count=1,
+                    request_redacted_json="{}",
+                    created_at_ns=1,
+                    updated_at_ns=1,
+                )
+            )
+            for i in range(520):
+                uow.connectors.prepare_outbox(
+                    ConnectorOutboxRecord(
+                        outbox_id=f"obx-noise-{i:04d}",
+                        idempotency_key=f"ik-n-{i}",
+                        request_hash=f"h-n-{i}",
+                        connector_id=other.connector_id,
+                        action_name="ping",
+                        actor_id="agent:emp",
+                        state="succeeded",
+                        attempt_count=1,
+                        request_redacted_json="{}",
+                        created_at_ns=100 + i,
+                        updated_at_ns=100 + i,
+                    )
+                )
+            uow.commit()
+        w_obx, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Deep Outbox Evidence",
+                created_by="board:owner",
+                validation_spec_json=json.dumps(
+                    {
+                        "assertions": [
+                            {
+                                "kind": "state_query",
+                                "query": "outbox_confirmed",
+                                "action": "connector.demo.send",
+                            }
+                        ]
+                    }
+                ),
+            )
+        )
+        obx_res = await h.validation.validate_work(w_obx.work_id, actor_id="board:owner")
+        assert obx_res.passed is True
+    finally:
+        h.close()
