@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Protocol, TypedDict, Unpack
 
 import httpx
 from pydantic import BaseModel
@@ -49,6 +48,22 @@ from sourdough.foundation.contracts.state_models import (
 )
 from sourdough.foundation.contracts.types import CONNECTOR_NAME_RE, Clock, IdGenerator
 from sourdough.foundation.errors import NotFoundError, SchemaDriftError, ValidationFailedError
+from sourdough.foundation.json_codec import (
+    JsonMapping,
+    JsonObject,
+    json_dict,
+    parse_json_object,
+)
+
+
+class AuthoritativeReadinessGateOptions(TypedDict, total=False):
+    """Optional prior-state, override, and actor inputs for L5 authoritative promotion."""
+
+    previous_ledger_authority: str | None
+    proposed_connector: ConnectorRecord | None
+    override_readiness_gate: bool
+    override_reason: str | None
+    actor_id: str | None
 
 
 class AuthoritativeReadinessGate(Protocol):
@@ -59,11 +74,7 @@ class AuthoritativeReadinessGate(Protocol):
         *,
         connector_name: str,
         target_ledger_authority: str,
-        previous_ledger_authority: str | None = None,
-        proposed_connector: ConnectorRecord | None = None,
-        override_readiness_gate: bool = False,
-        override_reason: str | None = None,
-        actor_id: str | None = None,
+        **opts: Unpack[AuthoritativeReadinessGateOptions],
     ) -> None: ...
 
 
@@ -73,14 +84,14 @@ class RegisterConnectorInput:
 
     name: str
     adapter_type: str
-    config: Mapping[str, Any]
+    config: JsonMapping
     ledger_authority: LedgerAuthority = "none"
-    target_binding: Mapping[str, Any] | None = None
+    target_binding: JsonMapping | None = None
     auth_kind: ConnectorAuthKind = "none"
     inbound_mode: ConnectorInboundMode = "none"
     secret_ref: str | None = None
     webhook_secret_ref: str | None = None
-    call_policy: Mapping[str, Any] | None = None
+    call_policy: JsonMapping | None = None
     preset_id: str | None = None
     override_readiness_gate: bool = False
     override_reason: str | None = None
@@ -88,11 +99,32 @@ class RegisterConnectorInput:
 
 
 @dataclass(frozen=True, slots=True)
+class ConnectorRegisterDeps:
+    """Persistence, ID, clock, and L5 readiness gate collaborators for connector registration."""
+
+    state: StateStore
+    ids: IdGenerator
+    now_ns: int
+    authoritative_readiness_gate: AuthoritativeReadinessGate | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectorPatchDeps:
+    """Persistence, adapter lookup, clock, audit, and L5 gate collaborators for connector patch."""
+
+    state: StateStore
+    adapter_lookup: Callable[[str, JsonMapping | None], ConnectorAdapter]
+    now_ns: int
+    audit: AuditService | None = None
+    authoritative_readiness_gate: AuthoritativeReadinessGate | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class SyncResult:
     """Normalized sync outcome supporting preview, approve-and-pin, and strict verify modes."""
 
     actions: list[ConnectorActionSpec]
-    pending_pins: list[dict[str, Any]]
+    pending_pins: list[JsonObject]
     approved: bool = False
 
 
@@ -144,7 +176,7 @@ def validate_connector_name(name: str) -> str:
 _FORBIDDEN_CONFIG_OVERRIDE_KEYS = frozenset({"override_readiness_gate", "override_reason"})
 
 
-def _reject_override_keys_in_config(raw_cfg: Mapping[str, Any] | None) -> None:
+def _reject_override_keys_in_config(raw_cfg: JsonMapping | None) -> None:
     if not raw_cfg:
         return
     leaked = sorted(k for k in raw_cfg if k in _FORBIDDEN_CONFIG_OVERRIDE_KEYS)
@@ -155,13 +187,10 @@ def _reject_override_keys_in_config(raw_cfg: Mapping[str, Any] | None) -> None:
 
 
 def persist_registered_connector(
-    state: StateStore,
+    deps: ConnectorRegisterDeps,
     req: RegisterConnectorInput,
     *,
     adapter: ConnectorAdapter,
-    ids: IdGenerator,
-    now_ns: int,
-    authoritative_readiness_gate: AuthoritativeReadinessGate | None = None,
 ) -> ConnectorRecord:
     """Validate, enforce L5 gate when promoting to authoritative, and upsert a connector record."""
     clean_name = validate_connector_name(req.name)
@@ -169,8 +198,8 @@ def persist_registered_connector(
     cfg_json = validate_adapter_config(adapter, req.config)
     pol_json = parse_call_policy(req.call_policy).model_dump_json()
     tb_json = parse_target_binding(req.target_binding).model_dump_json()
-    if authoritative_readiness_gate is not None and req.ledger_authority == "authoritative":
-        with state.begin_read() as ro:
+    if deps.authoritative_readiness_gate is not None and req.ledger_authority == "authoritative":
+        with deps.state.begin_read() as ro:
             prev = ro.connectors.get_connector(clean_name)
         preview_preset = (
             req.preset_id if req.preset_id is not None else (prev.preset_id if prev else None)
@@ -186,14 +215,14 @@ def persist_registered_connector(
             inbound_mode=req.inbound_mode,
             call_policy_json=pol_json,
             status="active",
-            created_at_ns=prev.created_at_ns if prev else now_ns,
-            updated_at_ns=now_ns,
+            created_at_ns=prev.created_at_ns if prev else deps.now_ns,
+            updated_at_ns=deps.now_ns,
             secret_ref=req.secret_ref,
             webhook_secret_ref=req.webhook_secret_ref,
             cached_actions_json=prev.cached_actions_json if prev else "[]",
             preset_id=preview_preset,
         )
-        authoritative_readiness_gate(
+        deps.authoritative_readiness_gate(
             connector_name=clean_name,
             target_ledger_authority=req.ledger_authority,
             previous_ledger_authority=prev.ledger_authority if prev is not None else None,
@@ -202,7 +231,7 @@ def persist_registered_connector(
             override_reason=req.override_reason,
             actor_id=req.actor_id,
         )
-    with state.begin_write() as uow:
+    with deps.state.begin_write() as uow:
         existing = uow.connectors.get_connector(clean_name)
         preset_id = (
             req.preset_id
@@ -212,10 +241,10 @@ def persist_registered_connector(
         next_cached = reconcile_cached_actions_on_config_change(
             existing.cached_actions_json if existing else "[]",
             adapter,
-            json.loads(cfg_json),
+            parse_json_object(cfg_json),
         )
         rec = ConnectorRecord(
-            connector_id=existing.connector_id if existing else ids.new_id("conn"),
+            connector_id=existing.connector_id if existing else deps.ids.new_id("conn"),
             name=clean_name,
             adapter_type=req.adapter_type,
             ledger_authority=req.ledger_authority,
@@ -225,8 +254,8 @@ def persist_registered_connector(
             inbound_mode=req.inbound_mode,
             call_policy_json=pol_json,
             status="active",
-            created_at_ns=existing.created_at_ns if existing else now_ns,
-            updated_at_ns=now_ns,
+            created_at_ns=existing.created_at_ns if existing else deps.now_ns,
+            updated_at_ns=deps.now_ns,
             secret_ref=req.secret_ref,
             webhook_secret_ref=req.webhook_secret_ref,
             cached_actions_json=next_cached,
@@ -237,8 +266,8 @@ def persist_registered_connector(
     return rec
 
 
-def _extract_override_fields(payload: Mapping[str, Any]) -> tuple[dict[str, Any], bool, str | None]:
-    clean = dict(payload)
+def _extract_override_fields(payload: JsonMapping) -> tuple[JsonObject, bool, str | None]:
+    clean: JsonObject = dict(payload)
     raw_flag = clean.pop("override_readiness_gate", False)
     if raw_flag is None:
         raw_flag = False
@@ -251,42 +280,36 @@ def _extract_override_fields(payload: Mapping[str, Any]) -> tuple[dict[str, Any]
 
 
 def persist_patched_connector(
-    state: StateStore,
+    deps: ConnectorPatchDeps,
     name: str,
-    payload: Mapping[str, Any],
+    payload: JsonMapping,
     *,
-    adapter_lookup: Callable[[str, Mapping[str, Any] | None], ConnectorAdapter],
-    now_ns: int,
-    audit_actor: tuple[AuditService | None, str | None],
-    authoritative_readiness_gate: AuthoritativeReadinessGate | None = None,
+    actor_id: str | None = None,
 ) -> ConnectorRecord:
     """Atomically validate, enforce L5 authoritative gate, patch, and audit a connector record."""
-    audit, actor_id = audit_actor
     clean_payload, override_gate, override_reason = _extract_override_fields(payload)
-    if isinstance(clean_payload.get("config"), Mapping):
-        _reject_override_keys_in_config(clean_payload["config"])
-    with state.begin_read() as ro:
+    raw_cfg_check = clean_payload.get("config")
+    if isinstance(raw_cfg_check, Mapping):
+        _reject_override_keys_in_config(json_dict(raw_cfg_check))
+    with deps.state.begin_read() as ro:
         preview_existing = ro.connectors.get_connector(name)
     if preview_existing is None:
         raise NotFoundError(f"Connector '{name}' not found.")
     raw_cfg_preview = clean_payload.get("config")
-    eff_cfg_preview = (
-        raw_cfg_preview
+    eff_cfg_preview: JsonMapping = (
+        json_dict(raw_cfg_preview)
         if isinstance(raw_cfg_preview, Mapping) and "channels" in raw_cfg_preview
-        else json.loads(preview_existing.config_json or "{}")
+        else parse_json_object(preview_existing.config_json)
     )
-    preview_adapter = adapter_lookup(
-        preview_existing.adapter_type,
-        eff_cfg_preview if isinstance(eff_cfg_preview, Mapping) else None,
-    )
+    preview_adapter = deps.adapter_lookup(preview_existing.adapter_type, eff_cfg_preview)
     preview_updated = build_patched_connector_record(
-        preview_existing, clean_payload, adapter=preview_adapter, now_ns=now_ns
+        preview_existing, clean_payload, adapter=preview_adapter, now_ns=deps.now_ns
     )
     if (
-        authoritative_readiness_gate is not None
+        deps.authoritative_readiness_gate is not None
         and preview_updated.ledger_authority == "authoritative"
     ):
-        authoritative_readiness_gate(
+        deps.authoritative_readiness_gate(
             connector_name=name,
             target_ledger_authority=preview_updated.ledger_authority,
             previous_ledger_authority=preview_existing.ledger_authority,
@@ -295,26 +318,23 @@ def persist_patched_connector(
             override_reason=override_reason,
             actor_id=actor_id,
         )
-    with state.begin_write() as uow:
+    with deps.state.begin_write() as uow:
         existing = uow.connectors.get_connector(name)
         if existing is None:
             raise NotFoundError(f"Connector '{name}' not found.")
         raw_cfg = clean_payload.get("config")
-        effective_cfg = (
-            raw_cfg
+        effective_cfg: JsonMapping = (
+            json_dict(raw_cfg)
             if isinstance(raw_cfg, Mapping) and "channels" in raw_cfg
-            else json.loads(existing.config_json or "{}")
+            else parse_json_object(existing.config_json)
         )
-        adapter = adapter_lookup(
-            existing.adapter_type,
-            effective_cfg if isinstance(effective_cfg, Mapping) else None,
-        )
+        adapter = deps.adapter_lookup(existing.adapter_type, effective_cfg)
         updated = build_patched_connector_record(
-            existing, clean_payload, adapter=adapter, now_ns=now_ns
+            existing, clean_payload, adapter=adapter, now_ns=deps.now_ns
         )
         uow.connectors.upsert_connector(updated)
-        if audit is not None and actor_id is not None:
-            audit.record_in_uow(
+        if deps.audit is not None and actor_id is not None:
+            deps.audit.record_in_uow(
                 uow,
                 AuditEventInput(
                     actor_id=actor_id,
@@ -324,7 +344,7 @@ def persist_patched_connector(
                     reason_code="connector_updated",
                     metadata={"fields": sorted(str(k) for k in clean_payload)},
                 ),
-                now_ns=now_ns,
+                now_ns=deps.now_ns,
             )
         uow.commit()
     return updated
@@ -387,8 +407,8 @@ def _describe_pin_mismatch(expected: Mapping[str, str], live: Mapping[str, str])
 
 def _adapter_supports_pinning_for_record(adapter: ConnectorAdapter, rec: ConnectorRecord) -> bool:
     if isinstance(adapter, CompositeConnectorAdapter):
-        raw = json.loads(rec.config_json or "{}")
-        return adapter.supports_pinning_for_raw(raw if isinstance(raw, Mapping) else None)
+        raw = parse_json_object(rec.config_json)
+        return adapter.supports_pinning_for_raw(raw)
     return isinstance(adapter, PinnableConnectorAdapter)
 
 
@@ -400,12 +420,15 @@ async def run_connector_sync(
     expected_pins: Mapping[str, str] | None = None,
 ) -> SyncResult:
     """Execute connector action discovery, 2-step TOCTOU-safe pin approval, or strict verify."""
-    if (preview or approve) and _adapter_supports_pinning_for_record(ctx.adapter, ctx.rec):
-        assert isinstance(ctx.adapter, PinnableConnectorAdapter)
+    if (
+        (preview or approve)
+        and isinstance(ctx.adapter, PinnableConnectorAdapter)
+        and _adapter_supports_pinning_for_record(ctx.adapter, ctx.rec)
+    ):
         pairs: list[tuple[ConnectorActionSpec, str]] = list(
             await ctx.adapter.preview_tools(ctx.cfg, http=ctx.http, auth=ctx.auth)
         )
-        pending = [
+        pending: list[JsonObject] = [
             {
                 "name": spec.name,
                 "summary": spec.summary,
@@ -457,7 +480,7 @@ def _persist_sync_state(
         next_cfg_json = fresh.config_json
         if approved_pins is not None and isinstance(ctx.adapter, PinnableConnectorAdapter):
             merged_cfg = ctx.adapter.apply_approved_pins(
-                json.loads(fresh.config_json or "{}"), approved_pins
+                parse_json_object(fresh.config_json), approved_pins
             )
             next_cfg_json = validate_adapter_config(ctx.adapter, merged_cfg)
         updated = ConnectorRecord(
@@ -514,59 +537,78 @@ class ConnectorServiceHooks:
     view_drivers: Mapping[str, ViewDriver] | None = None
     repo: RepoStore | None = None
     config_provider: Callable[[], RuntimeConfig] | None = None
-    budget_status_provider: Callable[[], Any] | None = None
+    budget_status_provider: Callable[[], object] | None = None
     authoritative_readiness_gate: AuthoritativeReadinessGate | None = None
 
 
 def call_policy_from_record(rec: ConnectorRecord) -> ConnectorCallPolicyConfig:
     """Parse ConnectorCallPolicyConfig from ConnectorRecord.call_policy_json."""
-    raw = json.loads(rec.call_policy_json) if rec.call_policy_json else {}
-    return parse_call_policy(raw)
+    return parse_call_policy(parse_json_object(rec.call_policy_json))
 
 
-def _parse_optional_mapping(payload: Mapping[str, Any], field: str) -> dict[str, Any]:
+def _parse_optional_mapping(payload: JsonMapping, field: str) -> JsonObject:
     raw = payload.get(field)
     if raw is None:
         return {}
     if not isinstance(raw, Mapping):
         raise ValidationFailedError(f"Field '{field}' must be a JSON object.")
-    return dict(raw)
+    return json_dict(raw)
 
 
-def _parse_register_enum(
-    payload: Mapping[str, Any], field: str, default: str, allowed: frozenset[str], hint: str = ""
-) -> str:
+_REGISTER_LEDGER_AUTHORITIES: Mapping[str, LedgerAuthority] = {
+    "none": "none",
+    "simulated": "simulated",
+    "authoritative": "authoritative",
+}
+_REGISTER_AUTH_KINDS: Mapping[str, ConnectorAuthKind] = {
+    "none": "none",
+    "bearer": "bearer",
+    "oauth2": "oauth2",
+}
+_REGISTER_INBOUND_MODES: Mapping[str, ConnectorInboundMode] = {
+    "none": "none",
+    "webhook": "webhook",
+    "transport": "transport",
+    "stream": "stream",
+}
+
+
+def _parse_register_enum[T](
+    payload: JsonMapping,
+    field: str,
+    default: str,
+    allowed: Mapping[str, T],
+    hint: str = "",
+) -> T:
     val = str(payload.get(field) or default).strip()
     if val not in allowed:
         raise ValidationFailedError(f"Invalid connector {field} '{val}'.", hint=hint)
-    return val
+    return allowed[val]
 
 
 def parse_register_connector_payload(
-    payload: Mapping[str, Any],
+    payload: JsonMapping,
     *,
-    supports_pinning: Callable[[str, Mapping[str, Any] | None], bool],
+    supports_pinning: Callable[[str, JsonMapping | None], bool],
 ) -> tuple[RegisterConnectorInput, bool]:
     """Validate Board connector registration JSON into (RegisterConnectorInput, auto_sync)."""
     name = str(payload.get("name") or "").strip()
     adapter_type = str(payload.get("adapter_type") or "").strip()
     if not name or not adapter_type:
         raise ValidationFailedError("Connector registration requires 'name' and 'adapter_type'.")
-    ledge_raw = _parse_register_enum(
-        payload, "ledger_authority", "none", frozenset({"none", "simulated", "authoritative"})
-    )
-    auth_raw = _parse_register_enum(
+    ledge = _parse_register_enum(payload, "ledger_authority", "none", _REGISTER_LEDGER_AUTHORITIES)
+    auth_kind = _parse_register_enum(
         payload,
         "auth_kind",
         "none",
-        frozenset({"none", "bearer", "oauth2"}),
+        _REGISTER_AUTH_KINDS,
         hint="Use 'none', 'bearer', or 'oauth2' (store HMAC keys in a 'bearer' JSON secret).",
     )
-    in_raw = _parse_register_enum(
+    inbound_mode = _parse_register_enum(
         payload,
         "inbound_mode",
         "none",
-        frozenset({"none", "webhook", "transport", "stream"}),
+        _REGISTER_INBOUND_MODES,
         hint="Use 'none', 'webhook', 'transport', or 'stream'.",
     )
     cfg_dict = _parse_optional_mapping(payload, "config")
@@ -576,15 +618,13 @@ def parse_register_connector_payload(
     if raw_preset is not None and not isinstance(raw_preset, str):
         raise ValidationFailedError("Field 'preset_id' must be a string or null.")
     if "auto_sync" in payload:
-        auto_sync = payload["auto_sync"]
-        if not isinstance(auto_sync, bool):
+        raw_auto = payload["auto_sync"]
+        if not isinstance(raw_auto, bool):
             raise ValidationFailedError("Field 'auto_sync' must be a boolean.")
+        auto_sync = raw_auto
     else:
         auto_sync = not supports_pinning(adapter_type, cfg_dict)
     _, override_gate, override_reason = _extract_override_fields(payload)
-    ledge: LedgerAuthority = ledge_raw  # type: ignore[assignment]
-    auth_kind: ConnectorAuthKind = auth_raw  # type: ignore[assignment]
-    inbound_mode: ConnectorInboundMode = in_raw  # type: ignore[assignment]
     req = RegisterConnectorInput(
         name=name,
         adapter_type=adapter_type,
@@ -607,6 +647,9 @@ def parse_register_connector_payload(
 
 __all__ = [
     "AuthoritativeReadinessGate",
+    "AuthoritativeReadinessGateOptions",
+    "ConnectorPatchDeps",
+    "ConnectorRegisterDeps",
     "ConnectorServiceHooks",
     "ConnectorSyncContext",
     "DriftAuditDeps",

@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import functools
-from collections.abc import Mapping
-from typing import Any, Literal
+from typing import Literal, TypedDict
 
 from pydantic import StrictInt
 
@@ -18,6 +17,19 @@ from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescri
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import AuditOutcome, OutboxState
 from sourdough.foundation.contracts.types import normalize_agent_id
+from sourdough.foundation.json_codec import JsonMapping
+
+
+class _UsageAgentBucket(TypedDict):
+    records: int
+    request_count: int
+    input_tokens: int
+    cached_tokens: int
+    peak_context_tokens: int
+    output_tokens: int
+    reasoning_tokens: int
+    api_cost_minor: int
+    cache_hit_ratio: float
 
 
 class UsageReportArgs(ActionArgsModel):
@@ -44,7 +56,7 @@ class AuditListArgs(ActionArgsModel):
     limit: StrictInt | None = None
 
 
-def _resolve_usage_agent_id(actor_id: str, raw_agent: Any) -> str | None:
+def _resolve_usage_agent_id(actor_id: str, raw_agent: object) -> str | None:
     caller = normalize_agent_id(actor_id) if actor_id.startswith("agent:") else None
     if not isinstance(raw_agent, str) or not raw_agent.strip():
         return None
@@ -54,7 +66,7 @@ def _resolve_usage_agent_id(actor_id: str, raw_agent: Any) -> str | None:
     return normalize_agent_id(stripped) or stripped
 
 
-def _usage_report_context(req: ActionCallRequest) -> Mapping[str, Any]:
+def _usage_report_context(req: ActionCallRequest) -> JsonMapping:
     """Compute {target_agent_id, is_self} for usage.report (omitted agent_id -> org-wide)."""
     caller = normalize_agent_id(req.actor_id) if req.actor_id.startswith("agent:") else None
     target = _resolve_usage_agent_id(req.actor_id, req.args.get("agent_id")) or ""
@@ -63,7 +75,7 @@ def _usage_report_context(req: ActionCallRequest) -> Mapping[str, Any]:
 
 async def _usage_report(
     req: ActionCallRequest, args: UsageReportArgs, *, state: StateStore
-) -> Mapping[str, Any]:
+) -> JsonMapping:
     effective_agent_id = _resolve_usage_agent_id(req.actor_id, args.agent_id)
     with state.begin_read() as ro:
         rows = ro.ledger.list_usage(agent_id=effective_agent_id, limit=5000)
@@ -93,7 +105,7 @@ async def _usage_report(
         }
     total_in = sum(r.input_tokens for r in rows)
     total_cached = sum(r.cached_tokens for r in rows)
-    by_agent: dict[str, dict[str, Any]] = {}
+    by_agent: dict[str, _UsageAgentBucket] = {}
     for r in rows:
         bucket = by_agent.setdefault(
             r.agent_id,
@@ -106,6 +118,7 @@ async def _usage_report(
                 "output_tokens": 0,
                 "reasoning_tokens": 0,
                 "api_cost_minor": 0,
+                "cache_hit_ratio": 0.0,
             },
         )
         bucket["records"] += 1
@@ -118,8 +131,8 @@ async def _usage_report(
         if r.billing_mode == "api_usage":
             bucket["api_cost_minor"] += r.cost_minor or 0
     for bucket in by_agent.values():
-        b_in = int(bucket["input_tokens"])
-        bucket["cache_hit_ratio"] = round(int(bucket["cached_tokens"]) / b_in, 4) if b_in else 0.0
+        b_in = bucket["input_tokens"]
+        bucket["cache_hit_ratio"] = round(bucket["cached_tokens"] / b_in, 4) if b_in else 0.0
     return {
         "mode": "summary",
         "total_records": len(rows),
@@ -139,7 +152,7 @@ async def _usage_report(
 
 async def _outbox_list(
     req: ActionCallRequest, args: OutboxListArgs, *, state: StateStore
-) -> Mapping[str, Any]:
+) -> JsonMapping:
     del req
     states = (args.state,) if args.state is not None else None
     with state.begin_read() as ro:
@@ -174,7 +187,7 @@ async def _outbox_list(
 
 async def _audit_list(
     req: ActionCallRequest, args: AuditListArgs, *, state: StateStore
-) -> Mapping[str, Any]:
+) -> JsonMapping:
     del req
     with state.begin_read() as ro:
         rows = list(

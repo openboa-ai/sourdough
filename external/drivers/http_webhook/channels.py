@@ -10,6 +10,8 @@ from typing import Any, Literal
 from pydantic import BaseModel
 
 from external.drivers.http_webhook.adapter import (
+    HttpViewFetchRequest,
+    SignedWebhookSpec,
     execute_http_json_action,
     execute_http_view_fetch,
     parse_signed_webhook,
@@ -46,6 +48,12 @@ from sourdough.foundation.contracts.connector import (
     WebhookParseResult,
 )
 from sourdough.foundation.errors import ExternalTransportError, NotFoundError, ValidationFailedError
+
+
+def _require_config[T: BaseModel](config: BaseModel, expected: type[T]) -> T:
+    if not isinstance(config, expected):
+        raise ValidationFailedError(f"Expected {expected.__name__}, got {type(config).__name__}.")
+    return config
 
 
 class HttpJsonOutboundDriver:
@@ -100,7 +108,7 @@ class HttpJsonOutboundDriver:
         return merged
 
     def static_actions(self, config: BaseModel) -> Sequence[ConnectorActionSpec]:
-        assert isinstance(config, HttpJsonOutboundConfig)
+        cfg = _require_config(config, HttpJsonOutboundConfig)
         return [
             ConnectorActionSpec(
                 name=name,
@@ -109,16 +117,16 @@ class HttpJsonOutboundDriver:
                 read_only_hint=spec.read_only,
                 destructive_hint=not spec.read_only,
             )
-            for name, spec in sorted(config.outbound_actions.items())
+            for name, spec in sorted(cfg.outbound_actions.items())
         ]
 
     async def health_check(
         self, config: BaseModel, *, http: HttpClient, auth: AuthContext | None
     ) -> HealthStatus:
-        assert isinstance(config, HttpJsonOutboundConfig)
-        if not config.health_url:
+        cfg = _require_config(config, HttpJsonOutboundConfig)
+        if not cfg.health_url:
             return HealthStatus(ok=True, detail="HTTP JSON outbound channel ready.")
-        url = resolve_endpoint_url(config.health_url, config.base_url)
+        url = resolve_endpoint_url(cfg.health_url, cfg.base_url)
         headers: dict[str, str] = {}
         if auth is not None:
             auth.apply_outbound_headers(headers)
@@ -141,8 +149,8 @@ class HttpJsonOutboundDriver:
         session_ctx: OutboundSessionContext | None = None,
     ) -> tuple[InvokeOutcome, str | None]:
         del session_ctx
-        assert isinstance(config, HttpJsonOutboundConfig)
-        spec = config.outbound_actions.get(request.action_name)
+        cfg = _require_config(config, HttpJsonOutboundConfig)
+        spec = cfg.outbound_actions.get(request.action_name)
         if spec is None:
             return (
                 InvokeFailed(
@@ -151,19 +159,19 @@ class HttpJsonOutboundDriver:
                 None,
             )
         outcome = await execute_http_json_action(
-            spec, request, base_url=config.base_url, http=http, auth=auth
+            spec, request, base_url=cfg.base_url, http=http, auth=auth
         )
         return outcome, None
 
     async def reconcile(
         self, config: BaseModel, idempotency_key: str, *, http: HttpClient, auth: AuthContext | None
     ) -> ReconcileOutcome:
-        assert isinstance(config, HttpJsonOutboundConfig)
-        if not config.reconcile_url:
+        cfg = _require_config(config, HttpJsonOutboundConfig)
+        if not cfg.reconcile_url:
             return ReconcileUnsupported(
                 reason="HttpJsonOutboundDriver requires reconcile_url to reconcile outbox records."
             )
-        target = resolve_endpoint_url(config.reconcile_url, config.base_url)
+        target = resolve_endpoint_url(cfg.reconcile_url, cfg.base_url)
         url = append_query_params(target, {"idempotency_key": idempotency_key})
         headers: dict[str, str] = {"Accept": "application/json"}
         if auth is not None:
@@ -192,16 +200,18 @@ class WebhookInboundDriver:
     async def parse_webhook(
         self, config: BaseModel, raw_request: RawWebhookRequest, *, webhook_auth: AuthContext | None
     ) -> Sequence[NormalizedInboundEvent] | WebhookParseResult:
-        assert isinstance(config, WebhookInboundConfig)
+        cfg = _require_config(config, WebhookInboundConfig)
         return parse_signed_webhook(
             raw_request,
+            SignedWebhookSpec(
+                preset=cfg.signature_preset,
+                signature_header=cfg.signature_header,
+                timestamp_header=cfg.timestamp_header,
+                replay_window_seconds=cfg.replay_window_seconds,
+                event_type_header=cfg.event_type_header,
+                event_type_json_path=cfg.event_type_json_path,
+            ),
             webhook_auth=webhook_auth,
-            preset=config.signature_preset,
-            signature_header=config.signature_header,
-            timestamp_header=config.timestamp_header,
-            replay_window_seconds=config.replay_window_seconds,
-            event_type_header=config.event_type_header,
-            event_type_json_path=config.event_type_json_path,
         )
 
     async def prepare_stream(
@@ -257,11 +267,11 @@ class SseGenericInboundDriver:
         last_event_id: str | None = None,
     ) -> StreamOpenSpec | None:
         del http
-        assert isinstance(config, SseGenericInboundConfig)
-        url = resolve_endpoint_url(config.stream_url, config.base_url).strip()
+        cfg = _require_config(config, SseGenericInboundConfig)
+        url = resolve_endpoint_url(cfg.stream_url, cfg.base_url).strip()
         if not url:
             return None
-        headers: dict[str, str] = {"Accept": "text/event-stream", **config.headers}
+        headers: dict[str, str] = {"Accept": "text/event-stream", **cfg.headers}
         if last_event_id:
             headers["Last-Event-ID"] = last_event_id
         if auth is not None:
@@ -277,7 +287,7 @@ class SseGenericInboundDriver:
         data: str,
         now_ns: int,
     ) -> NormalizedInboundEvent | None:
-        assert isinstance(config, SseGenericInboundConfig)
+        cfg = _require_config(config, SseGenericInboundConfig)
         stripped = data.strip()
         if not stripped:
             return None
@@ -287,8 +297,8 @@ class SseGenericInboundDriver:
         except json.JSONDecodeError:
             payload = {"raw": stripped}
         chosen = ""
-        if config.event_type_json_path:
-            raw_ev = resolve_dot_path(payload, config.event_type_json_path)
+        if cfg.event_type_json_path:
+            raw_ev = resolve_dot_path(payload, cfg.event_type_json_path)
             if isinstance(raw_ev, str) and raw_ev.strip():
                 chosen = raw_ev.strip()
         if not chosen and event_type and event_type != "message":
@@ -337,13 +347,17 @@ class HttpViewDriver:
         http: HttpClient,
         auth: AuthContext | None,
     ) -> Mapping[str, Any]:
-        assert isinstance(config, HttpViewChannelConfig)
-        spec = config.views.get(view_id)
+        cfg = _require_config(config, HttpViewChannelConfig)
+        spec = cfg.views.get(view_id)
         if spec is None:
             raise NotFoundError(f"HttpViewDriver has no view '{view_id}'.")
-        merged_params: dict[str, Any] = {**config.default_params, **spec.default_params, **params}
+        merged_params: dict[str, Any] = {**cfg.default_params, **spec.default_params, **params}
         return await execute_http_view_fetch(
-            spec, view_id, merged_params, base_url=config.base_url, http=http, auth=auth
+            HttpViewFetchRequest(
+                spec=spec, view_id=view_id, params=merged_params, base_url=cfg.base_url
+            ),
+            http=http,
+            auth=auth,
         )
 
 

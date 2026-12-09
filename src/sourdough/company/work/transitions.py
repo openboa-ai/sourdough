@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, replace
 
 from sourdough.company.events.causal import next_causal_fields
@@ -21,6 +20,8 @@ from sourdough.company.work.events import (
     resolve_escalation_target,
 )
 from sourdough.company.work.models import (
+    MissionBudgetActor,
+    MissionBudgetCaps,
     assert_can_raise_mission_budget,
     assert_can_reparent_capped_mission,
     validate_work_budget_fields,
@@ -40,6 +41,7 @@ from sourdough.foundation.contracts.state_models import (
     WorkItemRecord,
 )
 from sourdough.foundation.contracts.types import IdGenerator, is_board_principal
+from sourdough.foundation.json_codec import dump_json
 from sourdough.foundation.scrubbing import scrub_text
 
 
@@ -133,9 +135,9 @@ def record_review_feedback(uow: UnitOfWork, params: FeedbackRecordInput) -> Feed
             kind=kind,
             body=clean_fb,
             body_hash=body_hash,
-            mentions_json=json.dumps(mentions),
+            mentions_json=dump_json(mentions, sort_keys=False),
             links_json="[]",
-            meta_json=json.dumps(meta, sort_keys=True),
+            meta_json=dump_json(meta, sort_keys=True),
             shift_id=params.shift_id,
             created_at_ns=params.now_ns,
         )
@@ -151,22 +153,21 @@ def record_review_feedback(uow: UnitOfWork, params: FeedbackRecordInput) -> Feed
 
 def _unblock_dependents(
     uow: UnitOfWork,
+    ctx: TransitionContext,
     *,
-    done_work_id: str,
-    actor_id: str,
-    now_ns: int,
     causal: tuple[int, str, str | None],
     ids: IdGenerator,
 ) -> tuple[list[str], list[EventEnvelope]]:
     unblocked: list[str] = []
     events: list[EventEnvelope] = []
     depth, corr, caus = causal
+    done_work_id = ctx.saved.work_id
     for dep_id in uow.collab.list_dependents(done_work_id):
         dep = uow.collab.get_work_item(dep_id)
         if dep is None or dep.status != "blocked" or unresolved_blockers(uow, dep_id):
             continue
         uow.collab.update_work_item_cas(
-            replace(dep, status="open", updated_at_ns=now_ns),
+            replace(dep, status="open", updated_at_ns=ctx.now_ns),
             expected_version=dep.version,
         )
         unblocked.append(dep_id)
@@ -183,11 +184,11 @@ def _unblock_dependents(
                 correlation_id=corr or ev_id,
                 causation_id=caus,
                 loop_depth=depth,
-                occurred_at_ns=now_ns,
+                occurred_at_ns=ctx.now_ns,
                 payload={
                     "work_id": dep_id,
                     "unblocked_by": done_work_id,
-                    "triggered_by_actor": actor_id,
+                    "triggered_by_actor": ctx.actor_id,
                 },
             )
         )
@@ -457,9 +458,7 @@ def collect_work_transition_events(
     if cur.status != "done" and saved.status == "done":
         unblocked_ids, unblock_evs = _unblock_dependents(
             uow,
-            done_work_id=saved.work_id,
-            actor_id=ctx.actor_id,
-            now_ns=ctx.now_ns,
+            ctx,
             causal=causal,
             ids=ids,
         )
@@ -581,23 +580,22 @@ def resolve_work_governance_update(
     next_tok = patch.budget_tokens if patch.budget_tokens_set else cur.budget_tokens
     next_sh = patch.budget_max_shifts if patch.budget_max_shifts_set else cur.budget_max_shifts
     validate_work_budget_fields(next_usd, next_tok, next_sh)
-    raised_fields = assert_can_raise_mission_budget(
-        cur,
+    budget_actor = MissionBudgetActor(
         actor_id=patch.actor_id,
         is_board=patch.is_board,
         has_budget_manage_permission=patch.has_budget_manage_permission,
-        next_usd=next_usd,
-        next_tokens=next_tok,
-        next_shifts=next_sh,
+    )
+    raised_fields = assert_can_raise_mission_budget(
+        cur,
+        actor=budget_actor,
+        next_caps=MissionBudgetCaps(usd_minor=next_usd, tokens=next_tok, max_shifts=next_sh),
     )
     escaped_caps = (
         assert_can_reparent_capped_mission(
             uow,
             cur,
             patch.next_parent_id,
-            actor_id=patch.actor_id,
-            is_board=patch.is_board,
-            has_budget_manage_permission=patch.has_budget_manage_permission,
+            actor=budget_actor,
         )
         if patch.parent_id_set
         else []

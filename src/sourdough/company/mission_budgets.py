@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import json
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import NotRequired, TypedDict, Unpack
 
 from sourdough.company.budgets import CompanyBudgetGuard
 from sourdough.company.ledger.service import compute_api_cost_minor
@@ -22,12 +21,38 @@ from sourdough.foundation.contracts.types import (
     normalize_agent_id,
     normalize_usd_micro,
 )
+from sourdough.foundation.errors import SourdoughError
+from sourdough.foundation.json_codec import JsonMapping, JsonObject, dump_json
 from sourdough.foundation.telemetry import get_logger
 
 _log = get_logger("sourdough.mission_budgets")
+_SIGNAL_PERSIST_ERRORS = (
+    SourdoughError,
+    OSError,
+    TimeoutError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+)
 
 SOFT_WRAP_UP_RATIO = 0.80
 _MAX_ANCESTOR_DEPTH = 16
+
+
+class ShiftBudgetNoticeOptions(TypedDict):
+    """Shift actor, threshold, and signal-persistence options for build_shift_budget_notice."""
+
+    actor_id: str
+    shift_id: str | None
+    soft_ratio: NotRequired[float]
+    emit_signal: NotRequired[bool]
+
+
+def _notice_utilization(notice: JsonMapping) -> float:
+    raw = notice.get("utilization")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return float(raw)
+    return 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,7 +72,7 @@ class MissionBudgetSnapshot:
     soft_wrap_up: bool
     exhausted: bool
 
-    def to_notice(self) -> dict[str, Any]:
+    def to_notice(self) -> JsonObject:
         """Serialize as a compact provider-agnostic budget_notice payload with remaining budget."""
         usd_rem = (
             max(0, self.budget_usd_minor - self.usd_used_minor)
@@ -248,7 +273,7 @@ def evaluate_effective_mission_budget(
         return evaluate_effective_mission_budget_in_uow(ro, work_id, soft_ratio=soft_ratio)
 
 
-def format_budget_pressure_md(notices: Sequence[Mapping[str, Any]]) -> str:
+def format_budget_pressure_md(notices: Sequence[JsonMapping]) -> str:
     """Format one or more 80% soft wrap-up notices into a concise wake-context Markdown block."""
     if not notices:
         return ""
@@ -269,7 +294,7 @@ def format_budget_pressure_md(notices: Sequence[Mapping[str, Any]]) -> str:
 
 def persist_budget_pressure_signal(
     state: StateStore,
-    notice: Mapping[str, Any],
+    notice: JsonMapping,
     *,
     clock: Clock | None = None,
     ids: IdGenerator | None = None,
@@ -304,14 +329,14 @@ def persist_budget_pressure_signal(
                     resource_ref=ref_part,
                     status="open",
                     summary=summary,
-                    details_json=json.dumps(details, sort_keys=True, ensure_ascii=False),
+                    details_json=dump_json(details, sort_keys=True, ensure_ascii=False),
                     detected_at_ns=now_ns,
                     updated_at_ns=now_ns,
                 )
             )
             uow.commit()
             return rec
-    except Exception as exc:
+    except _SIGNAL_PERSIST_ERRORS as exc:
         _log.warning("budget_pressure_signal_persist_failed", dedupe_key=dedupe_key, error=str(exc))
         return None
 
@@ -319,14 +344,14 @@ def persist_budget_pressure_signal(
 def build_shift_budget_notice(
     state: StateStore,
     budget_guard: CompanyBudgetGuard | None,
-    *,
-    actor_id: str,
-    shift_id: str | None,
-    soft_ratio: float = SOFT_WRAP_UP_RATIO,
-    emit_signal: bool = False,
-) -> dict[str, Any] | None:
+    **opts: Unpack[ShiftBudgetNoticeOptions],
+) -> JsonObject | None:
     """Build lightweight meta.budget_notice for ActionGateway when mission or daily >= 80%."""
-    notices: list[dict[str, Any]] = []
+    actor_id = opts["actor_id"]
+    shift_id = opts["shift_id"]
+    soft_ratio = opts.get("soft_ratio", SOFT_WRAP_UP_RATIO)
+    emit_signal = opts.get("emit_signal", False)
+    notices: list[JsonObject] = []
     inflight = budget_guard.inflight_usage_snapshot() if budget_guard is not None else ()
     cfg = budget_guard.current_config() if budget_guard is not None else None
     if shift_id:
@@ -355,7 +380,7 @@ def build_shift_budget_notice(
             persist_budget_pressure_signal(state, notice)
     if len(notices) == 1:
         return notices[0]
-    peak = max(notices, key=lambda n: float(n.get("utilization") or 0.0))
+    peak = max(notices, key=_notice_utilization)
     return {
         **peak,
         "all_notices": notices,

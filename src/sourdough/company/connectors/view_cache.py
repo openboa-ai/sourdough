@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import threading
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import NotRequired, TypedDict, Unpack
+
+import httpx
 
 from sourdough.foundation.contracts.connector import ViewLayout
 from sourdough.foundation.contracts.types import Clock, SystemClock
@@ -16,9 +17,11 @@ from sourdough.foundation.errors import (
     NotFoundError,
     PausedError,
     PolicyDeniedError,
+    SourdoughError,
     UnauthorizedError,
     ValidationFailedError,
 )
+from sourdough.foundation.json_codec import JsonMapping, JsonObject, dump_json
 
 _NON_STALE_ERRORS = (
     PolicyDeniedError,
@@ -27,9 +30,66 @@ _NON_STALE_ERRORS = (
     UnauthorizedError,
     PausedError,
 )
+_UPSTREAM_VIEW_ERRORS = (
+    SourdoughError,
+    httpx.HTTPError,
+    OSError,
+    TimeoutError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+    KeyError,
+    AttributeError,
+)
 
 
-def validate_view_layout(layout: ViewLayout, data: Mapping[str, Any]) -> None:
+class ViewSnapshotDict(TypedDict):
+    """Cached or freshly fetched read-through connector view snapshot."""
+
+    view_id: str
+    layout: ViewLayout
+    data: JsonObject
+    cached_at_ns: int
+    stale: bool
+    error_hint: NotRequired[str]
+
+
+class ViewFetchOptions(TypedDict):
+    """Parameters for fetching or serving a cached connector view."""
+
+    connector_name: str
+    view_id: str
+    layout: ViewLayout
+    params: JsonMapping
+    fetcher: Callable[[], Awaitable[JsonMapping]]
+    refresh: NotRequired[bool]
+
+
+class ViewFetchWithTtlOptions(TypedDict):
+    """Parameters for fetching a cached connector view with explicit (refresh, ttl_seconds)."""
+
+    connector_name: str
+    view_id: str
+    layout: ViewLayout
+    params: JsonMapping
+    fetcher: Callable[[], Awaitable[JsonMapping]]
+    opts: NotRequired[tuple[bool, int | None]]
+
+
+@dataclass(frozen=True, slots=True)
+class ViewFetchRequest:
+    """Normalized request parameters for BoundedViewCache lookups."""
+
+    connector_name: str
+    view_id: str
+    layout: ViewLayout
+    params: JsonMapping
+    fetcher: Callable[[], Awaitable[JsonMapping]]
+    refresh: bool = False
+    ttl_seconds: int | None = None
+
+
+def validate_view_layout(layout: ViewLayout, data: JsonMapping) -> None:
     """Validate that fetched view data conforms to one of the neutral block layouts."""
     if layout == "metrics" and not isinstance(data.get("items"), list):
         raise ValidationFailedError("metrics view payload must contain list 'items'.")
@@ -55,7 +115,7 @@ def validate_view_layout(layout: ViewLayout, data: Mapping[str, Any]) -> None:
 class _CacheEntry:
     view_id: str
     layout: ViewLayout
-    data: Mapping[str, Any]
+    data: JsonMapping
     cached_at_ns: int
     expires_at_ns: int
 
@@ -77,65 +137,50 @@ class BoundedViewCache:
         self._lock = threading.Lock()
         self._items: OrderedDict[str, _CacheEntry] = OrderedDict()
 
-    def _key(self, connector_name: str, view_id: str, params: Mapping[str, Any]) -> str:
-        return f"{connector_name}:{view_id}:{json.dumps(dict(params), sort_keys=True)}"
+    def _key(self, connector_name: str, view_id: str, params: JsonMapping) -> str:
+        return f"{connector_name}:{view_id}:{dump_json(dict(params))}"
 
     async def get_or_fetch(
         self,
-        *,
-        connector_name: str,
-        view_id: str,
-        layout: ViewLayout,
-        params: Mapping[str, Any],
-        fetcher: Callable[[], Awaitable[Mapping[str, Any]]],
-        refresh: bool = False,
-    ) -> dict[str, Any]:
+        **opts: Unpack[ViewFetchOptions],
+    ) -> ViewSnapshotDict:
         """Return cached snapshot or fetch fresh; fall back to stale snapshot on upstream error."""
         return await self._fetch_with_ttl(
-            connector_name=connector_name,
-            view_id=view_id,
-            layout=layout,
-            params=params,
-            fetcher=fetcher,
-            opts=(refresh, None),
+            ViewFetchRequest(
+                connector_name=opts["connector_name"],
+                view_id=opts["view_id"],
+                layout=opts["layout"],
+                params=opts["params"],
+                fetcher=opts["fetcher"],
+                refresh=opts.get("refresh", False),
+                ttl_seconds=None,
+            )
         )
 
     async def get_or_fetch_with_ttl(
         self,
-        *,
-        connector_name: str,
-        view_id: str,
-        layout: ViewLayout,
-        params: Mapping[str, Any],
-        fetcher: Callable[[], Awaitable[Mapping[str, Any]]],
-        opts: tuple[bool, int | None] = (False, None),
-    ) -> dict[str, Any]:
+        **opts: Unpack[ViewFetchWithTtlOptions],
+    ) -> ViewSnapshotDict:
         """Same as get_or_fetch with optional per-view (refresh, ttl_seconds) tuple."""
+        refresh, ttl_seconds = opts.get("opts", (False, None))
         return await self._fetch_with_ttl(
-            connector_name=connector_name,
-            view_id=view_id,
-            layout=layout,
-            params=params,
-            fetcher=fetcher,
-            opts=opts,
+            ViewFetchRequest(
+                connector_name=opts["connector_name"],
+                view_id=opts["view_id"],
+                layout=opts["layout"],
+                params=opts["params"],
+                fetcher=opts["fetcher"],
+                refresh=refresh,
+                ttl_seconds=ttl_seconds,
+            )
         )
 
-    async def _fetch_with_ttl(
-        self,
-        *,
-        connector_name: str,
-        view_id: str,
-        layout: ViewLayout,
-        params: Mapping[str, Any],
-        fetcher: Callable[[], Awaitable[Mapping[str, Any]]],
-        opts: tuple[bool, int | None],
-    ) -> dict[str, Any]:
-        refresh, ttl_seconds = opts
-        key = self._key(connector_name, view_id, params)
+    async def _fetch_with_ttl(self, req: ViewFetchRequest) -> ViewSnapshotDict:
+        key = self._key(req.connector_name, req.view_id, req.params)
         now_ns = self._clock.now_ns()
         with self._lock:
             existing = self._items.get(key)
-            if existing is not None and not refresh and existing.expires_at_ns > now_ns:
+            if existing is not None and not req.refresh and existing.expires_at_ns > now_ns:
                 self._items.move_to_end(key)
                 return {
                     "view_id": existing.view_id,
@@ -145,11 +190,11 @@ class BoundedViewCache:
                     "stale": False,
                 }
         try:
-            fresh = await fetcher()
-            validate_view_layout(layout, fresh)
+            fresh = await req.fetcher()
+            validate_view_layout(req.layout, fresh)
         except _NON_STALE_ERRORS:
             raise
-        except Exception as exc:
+        except _UPSTREAM_VIEW_ERRORS as exc:
             if existing is not None:
                 return {
                     "view_id": existing.view_id,
@@ -161,20 +206,23 @@ class BoundedViewCache:
                 }
             is_timeout = isinstance(exc, TimeoutError)
             raise ExternalTransportError(
-                f"Upstream connector view '{connector_name}/{view_id}' failed: {exc}",
+                f"Upstream connector view '{req.connector_name}/{req.view_id}' failed: {exc}",
                 status_code=504 if is_timeout else 502,
                 retry_class="unknown_outcome",
-                provenance={"trust": "untrusted_external", "source": f"connector:{connector_name}"},
+                provenance={
+                    "trust": "untrusted_external",
+                    "source": f"connector:{req.connector_name}",
+                },
             ) from exc
 
         eff_ttl_ns = (
-            min(max(1, ttl_seconds), 300) * 1_000_000_000
-            if ttl_seconds is not None
+            min(max(1, req.ttl_seconds), 300) * 1_000_000_000
+            if req.ttl_seconds is not None
             else self._default_ttl_ns
         )
         entry = _CacheEntry(
-            view_id=view_id,
-            layout=layout,
+            view_id=req.view_id,
+            layout=req.layout,
             data=dict(fresh),
             cached_at_ns=now_ns,
             expires_at_ns=now_ns + eff_ttl_ns,

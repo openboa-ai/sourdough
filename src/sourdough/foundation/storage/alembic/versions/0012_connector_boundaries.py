@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import NamedTuple
 
 import sqlalchemy as sa
 from alembic import op
@@ -119,7 +119,23 @@ def _rewrite_connectors_constraints(
             _sqlite_toggle_fk(bind, enable=True)
 
 
-def _rule_matches(rule: Any, value: str) -> bool:
+class _StatementRowMeta(NamedTuple):
+    statement_id: str
+    policy_id: str
+    effect: str
+    action_pattern: str
+    resource_pattern: str
+
+
+class _BoundaryRemapInput(NamedTuple):
+    row_meta: _StatementRowMeta
+    old_rule: object
+    new_rule: object
+    parsed: dict[str, object]
+    remapped: Sequence[tuple[str, str, str]]
+
+
+def _rule_matches(rule: object, value: str) -> bool:
     if isinstance(rule, str):
         return value == rule
     if not isinstance(rule, Mapping) or not rule:
@@ -140,7 +156,7 @@ def _rule_matches(rule: Any, value: str) -> bool:
     return True
 
 
-def _translate_condition_value(val: Any, mapping: Mapping[str, str]) -> Any:
+def _translate_condition_value(val: object, mapping: Mapping[str, str]) -> object:
     if isinstance(val, str):
         return mapping.get(val, val)
     if not isinstance(val, dict):
@@ -148,12 +164,12 @@ def _translate_condition_value(val: Any, mapping: Mapping[str, str]) -> Any:
     if "prefix" in val:
         matched = list(dict.fromkeys(mapping[k] for k in mapping if _rule_matches(val, k)))
         return {"in": matched}
-    out: dict[str, Any] = {}
+    out: dict[str, object] = {}
     for op_key, op_val in val.items():
         if op_key in {"eq", "neq"} and isinstance(op_val, str):
             out[op_key] = mapping.get(op_val, op_val)
         elif op_key in {"in", "not_in"} and isinstance(op_val, list):
-            seen: list[Any] = []
+            seen: list[object] = []
             for item in op_val:
                 mapped = mapping.get(item, item) if isinstance(item, str) else item
                 if mapped not in seen:
@@ -164,7 +180,7 @@ def _translate_condition_value(val: Any, mapping: Mapping[str, str]) -> Any:
     return out
 
 
-def _exclude_connectors_in_condition(parsed: dict[str, Any], excluded: list[str]) -> None:
+def _exclude_connectors_in_condition(parsed: dict[str, object], excluded: list[str]) -> None:
     """Narrow a grant/approval condition so remapped connectors stay denied."""
     existing = parsed.get("connector_name")
     if existing is None:
@@ -185,8 +201,8 @@ def _exclude_connectors_in_condition(parsed: dict[str, Any], excluded: list[str]
 
 
 def _build_companion_deny_condition(
-    parsed: Mapping[str, Any], unprotected: list[str]
-) -> dict[str, Any] | None:
+    parsed: Mapping[str, object], unprotected: list[str]
+) -> dict[str, object] | None:
     """Build condition_json for a companion deny statement preserving legacy env denials."""
     companion = dict(parsed)
     companion.pop("ledger_authority", None)
@@ -207,17 +223,14 @@ def _build_companion_deny_condition(
 
 def _insert_companion_restriction(
     bind: sa.Connection,
+    row_meta: _StatementRowMeta,
     *,
-    row_meta: tuple[str, str, str, str, str],
     prefix: str,
-    base_parsed: Mapping[str, Any],
-    unprotected: list[str],
+    comp_cond: Mapping[str, object],
     existing_ids: set[str],
 ) -> None:
-    sid, policy_id, effect, action_pat, resource_pat = row_meta
-    comp_cond = _build_companion_deny_condition(base_parsed, unprotected)
-    comp_id = f"{prefix}{hashlib.sha256(sid.encode('utf-8')).hexdigest()[:16]}"
-    if comp_cond is None or comp_id in existing_ids:
+    comp_id = f"{prefix}{hashlib.sha256(row_meta.statement_id.encode('utf-8')).hexdigest()[:16]}"
+    if comp_id in existing_ids:
         return
     bind.execute(
         sa.text(
@@ -227,10 +240,10 @@ def _insert_companion_restriction(
         ),
         {
             "sid": comp_id,
-            "pid": policy_id,
-            "eff": effect,
-            "act": action_pat,
-            "res": resource_pat,
+            "pid": row_meta.policy_id,
+            "eff": row_meta.effect,
+            "act": row_meta.action_pattern,
+            "res": row_meta.resource_pattern,
             "cj": json.dumps(comp_cond, sort_keys=True),
         },
     )
@@ -239,43 +252,42 @@ def _insert_companion_restriction(
 
 def _preserve_remapped_connector_boundary(
     bind: sa.Connection,
+    spec: _BoundaryRemapInput,
     *,
-    row_meta: tuple[str, str, str, str, str],
-    old_rule: Any,
-    new_rule: Any,
-    parsed: dict[str, Any],
-    remapped: Sequence[tuple[str, str, str]],
     existing_ids: set[str],
 ) -> None:
-    _sid, _policy_id, effect, _action_pat, _resource_pat = row_meta
-    orig_parsed = dict(parsed)
+    effect = spec.row_meta.effect
+    orig_parsed = dict(spec.parsed)
     if effect in {"allow", "require_approval"}:
         newly_exposed = sorted(
             name
-            for name, old_env, new_auth in remapped
-            if not _rule_matches(old_rule, old_env) and _rule_matches(new_rule, new_auth)
+            for name, old_env, new_auth in spec.remapped
+            if not _rule_matches(spec.old_rule, old_env) and _rule_matches(spec.new_rule, new_auth)
         )
         if newly_exposed:
-            _exclude_connectors_in_condition(parsed, newly_exposed)
+            _exclude_connectors_in_condition(spec.parsed, newly_exposed)
     if effect in {"deny", "require_approval"}:
         unprotected = sorted(
             name
-            for name, old_env, new_auth in remapped
-            if _rule_matches(old_rule, old_env) and not _rule_matches(new_rule, new_auth)
+            for name, old_env, new_auth in spec.remapped
+            if _rule_matches(spec.old_rule, old_env) and not _rule_matches(spec.new_rule, new_auth)
         )
         if unprotected:
-            prefix = _COMPANION_DENY_PREFIX if effect == "deny" else _COMPANION_REQAP_PREFIX
-            _insert_companion_restriction(
-                bind,
-                row_meta=row_meta,
-                prefix=prefix,
-                base_parsed=orig_parsed,
-                unprotected=unprotected,
-                existing_ids=existing_ids,
-            )
+            comp_cond = _build_companion_deny_condition(orig_parsed, unprotected)
+            if comp_cond is not None:
+                prefix = _COMPANION_DENY_PREFIX if effect == "deny" else _COMPANION_REQAP_PREFIX
+                _insert_companion_restriction(
+                    bind,
+                    spec.row_meta,
+                    prefix=prefix,
+                    comp_cond=comp_cond,
+                    existing_ids=existing_ids,
+                )
 
 
-def _parse_migratable_condition(raw_cond: Any, src_key: str, dst_key: str) -> dict[str, Any] | None:
+def _parse_migratable_condition(
+    raw_cond: object, src_key: str, dst_key: str
+) -> dict[str, object] | None:
     if not raw_cond or src_key not in str(raw_cond):
         return None
     try:
@@ -284,7 +296,7 @@ def _parse_migratable_condition(raw_cond: Any, src_key: str, dst_key: str) -> di
         return None
     if not isinstance(parsed, dict) or src_key not in parsed or dst_key in parsed:
         return None
-    return parsed
+    return {str(k): v for k, v in parsed.items()}
 
 
 def _migrate_policy_statement_conditions(
@@ -334,17 +346,19 @@ def _migrate_policy_statement_conditions(
         elif all_connectors:
             _preserve_remapped_connector_boundary(
                 bind,
-                row_meta=(
-                    str(sid),
-                    str(policy_id),
-                    str(effect),
-                    str(action_pat),
-                    str(resource_pat),
+                _BoundaryRemapInput(
+                    row_meta=_StatementRowMeta(
+                        statement_id=str(sid),
+                        policy_id=str(policy_id),
+                        effect=str(effect),
+                        action_pattern=str(action_pat),
+                        resource_pattern=str(resource_pat),
+                    ),
+                    old_rule=old_rule,
+                    new_rule=new_rule,
+                    parsed=parsed,
+                    remapped=all_connectors,
                 ),
-                old_rule=old_rule,
-                new_rule=new_rule,
-                parsed=parsed,
-                remapped=all_connectors,
                 existing_ids=existing_ids,
             )
 

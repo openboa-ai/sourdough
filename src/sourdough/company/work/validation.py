@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Literal
+from typing import Literal
 
 from sourdough.company.governance.audit import AuditEventInput, AuditService
 from sourdough.company.governance.policy_service import PolicyService, is_board_actor
@@ -52,6 +51,7 @@ from sourdough.foundation.errors import (
     ValidationFailedError,
     VersionConflictError,
 )
+from sourdough.foundation.json_codec import JsonObject, dump_json
 from sourdough.foundation.scrubbing import scrub_value
 from sourdough.foundation.work_branches import resolve_work_branch
 
@@ -61,46 +61,12 @@ class RepoCheckVerifier:
 
     kind: AssertionKind = "repo_check"
 
-    async def verify(
-        self,
-        work: WorkItemRecord,
-        assertion: ValidationAssertion,
-        ctx: ValidationEvalContext,
-    ) -> AssertionCheckResult:
-        assert isinstance(assertion, RepoCheckAssertion)
-        if ctx.repo is None or ctx.branch_verifier is None:
-            return AssertionCheckResult(
-                "repo_check", False, "RepoStore or Plane 1 BranchVerifier is not configured."
-            )
-        default_branch = ctx.config_provider().repo.default_branch
-        branches = [b.name for b in ctx.repo.list_branches(prefix="work/")]
-        branch = assertion.branch or resolve_work_branch(
-            work.links_json, work.assignee_id, branches
-        )
-        if not branch:
-            return AssertionCheckResult(
-                "repo_check", False, f"No candidate branch linked to work '{work.work_id}'."
-            )
-        try:
-            raw_checks = ctx.repo.read_file(CHECKS_MANIFEST_FILE, ref=default_branch)
-        except NotFoundError:
-            return AssertionCheckResult(
-                "repo_check",
-                False,
-                f"Missing trusted '{CHECKS_MANIFEST_FILE}' on '{default_branch}'.",
-            )
-        manifest = parse_checks_manifest(raw_checks)
-        effective_raw, missing = filter_checks_manifest(raw_checks, assertion.check_names)
-        if missing:
-            return AssertionCheckResult(
-                "repo_check",
-                False,
-                f"Requested check(s) not declared in {CHECKS_MANIFEST_FILE}: {', '.join(missing)}.",
-            )
-        manifest_sha = hashlib.sha256(effective_raw).hexdigest()
-        oracle_tree_sha = compute_oracle_tree_sha256(ctx.repo, default_branch=default_branch)
+    @staticmethod
+    def _resolve_branch_commit(
+        repo: RepoStore, branch: str, default_branch: str
+    ) -> tuple[str, tuple[str, ...]]:
         if branch.startswith("work/"):
-            preview = ctx.repo.publish_change(
+            preview = repo.publish_change(
                 PublishRequest(
                     mode="propose",
                     branch=branch,
@@ -110,25 +76,76 @@ class RepoCheckVerifier:
                 )
             )
             commit_sha = (preview.commit_sha or "").strip()
-            changed_files = tuple(preview.changed_files)
             if not commit_sha:
-                commits = ctx.repo.log(ref=branch, limit=1)
+                commits = repo.log(ref=branch, limit=1)
                 commit_sha = commits[0].sha if commits else ""
-        else:
-            all_branches = {b.name: b.sha for b in ctx.repo.list_branches() if b.sha}
-            commit_sha = all_branches.get(branch, "")
-            if not commit_sha and branch == default_branch:
-                try:
-                    commits = ctx.repo.log(ref=branch, limit=1)
-                except NotFoundError, RuntimeError:
-                    commits = ()
-                commit_sha = commits[0].sha if commits else ""
-            if not commit_sha:
-                return AssertionCheckResult(
-                    "repo_check", False, f"Branch '{branch}' not found in repository."
-                )
-            tracked = [f.path for f in ctx.repo.list_files(ref=branch) if f.kind == "file"]
-            changed_files = tuple(tracked) if tracked else ("**",)
+            return commit_sha, tuple(preview.changed_files)
+        all_branches = {b.name: b.sha for b in repo.list_branches() if b.sha}
+        commit_sha = all_branches.get(branch, "")
+        if not commit_sha and branch == default_branch:
+            try:
+                commits = repo.log(ref=branch, limit=1)
+            except NotFoundError, RuntimeError:
+                commits = ()
+            commit_sha = commits[0].sha if commits else ""
+        if not commit_sha:
+            return "", ()
+        tracked = [f.path for f in repo.list_files(ref=branch) if f.kind == "file"]
+        return commit_sha, tuple(tracked) if tracked else ("**",)
+
+    async def verify(
+        self,
+        work: WorkItemRecord,
+        assertion: ValidationAssertion,
+        ctx: ValidationEvalContext,
+    ) -> AssertionCheckResult:
+        if not isinstance(assertion, RepoCheckAssertion):
+            raise ValidationFailedError(f"Expected repo_check assertion, got '{assertion.kind}'.")
+        if ctx.repo is None or ctx.branch_verifier is None:
+            return AssertionCheckResult(
+                kind="repo_check",
+                passed=False,
+                summary="RepoStore or Plane 1 BranchVerifier is not configured.",
+            )
+        default_branch = ctx.config_provider().repo.default_branch
+        branches = [b.name for b in ctx.repo.list_branches(prefix="work/")]
+        branch = assertion.branch or resolve_work_branch(
+            work.links_json, work.assignee_id, branches
+        )
+        if not branch:
+            return AssertionCheckResult(
+                kind="repo_check",
+                passed=False,
+                summary=f"No candidate branch linked to work '{work.work_id}'.",
+            )
+        try:
+            raw_checks = ctx.repo.read_file(CHECKS_MANIFEST_FILE, ref=default_branch)
+        except NotFoundError:
+            return AssertionCheckResult(
+                kind="repo_check",
+                passed=False,
+                summary=f"Missing trusted '{CHECKS_MANIFEST_FILE}' on '{default_branch}'.",
+            )
+        manifest = parse_checks_manifest(raw_checks)
+        effective_raw, missing = filter_checks_manifest(raw_checks, assertion.check_names)
+        if missing:
+            return AssertionCheckResult(
+                kind="repo_check",
+                passed=False,
+                summary=(
+                    f"Requested check(s) not declared in {CHECKS_MANIFEST_FILE}: "
+                    f"{', '.join(missing)}."
+                ),
+            )
+        manifest_sha = hashlib.sha256(effective_raw).hexdigest()
+        oracle_tree_sha = compute_oracle_tree_sha256(ctx.repo, default_branch=default_branch)
+        commit_sha, changed_files = self._resolve_branch_commit(ctx.repo, branch, default_branch)
+        if not commit_sha:
+            return AssertionCheckResult(
+                kind="repo_check",
+                passed=False,
+                summary=f"Branch '{branch}' not found in repository.",
+            )
         report = await asyncio.to_thread(
             ctx.branch_verifier.verify_branch,
             branch=branch,
@@ -183,17 +200,24 @@ class StateQueryVerifier:
         assertion: ValidationAssertion,
         ctx: ValidationEvalContext,
     ) -> AssertionCheckResult:
-        assert isinstance(assertion, StateQueryAssertion)
+        if not isinstance(assertion, StateQueryAssertion):
+            raise ValidationFailedError(f"Expected state_query assertion, got '{assertion.kind}'.")
         with ctx.state.begin_read() as ro:
             if assertion.query == "children_all_done":
                 children = list(ro.collab.list_children(work.work_id))
                 pending = [c.work_id for c in children if c.status != "done"]
                 ok = bool(children) and not pending
                 return AssertionCheckResult(
-                    "state_query",
-                    ok,
-                    f"children_all_done: {len(children) - len(pending)}/{len(children)} done.",
-                    {"query": assertion.query, "total": len(children), "pending": pending[:20]},
+                    kind="state_query",
+                    passed=ok,
+                    summary=(
+                        f"children_all_done: {len(children) - len(pending)}/{len(children)} done."
+                    ),
+                    details={
+                        "query": assertion.query,
+                        "total": len(children),
+                        "pending": pending[:20],
+                    },
                 )
             if assertion.query == "artifact_present":
                 rows = list(
@@ -204,29 +228,32 @@ class StateQueryVerifier:
                     )
                 )
                 return AssertionCheckResult(
-                    "state_query",
-                    len(rows) >= assertion.min_count,
-                    f"artifact_present: found {len(rows)} (min {assertion.min_count}).",
-                    {
+                    kind="state_query",
+                    passed=len(rows) >= assertion.min_count,
+                    summary=f"artifact_present: found {len(rows)} (min {assertion.min_count}).",
+                    details={
                         "query": assertion.query,
                         "artifact_kind": assertion.artifact_kind,
                         "count": len(rows),
                         "min_count": assertion.min_count,
                     },
                 )
-            assert assertion.action is not None
+            if assertion.action is None:
+                raise ValidationFailedError("state_query 'outbox_confirmed' requires 'action'.")
             try:
                 eff_conn, short_act, full_act = resolve_outbox_query_target(
                     assertion.action, assertion.connector_name
                 )
             except ValidationFailedError as exc:
-                return AssertionCheckResult("state_query", False, exc.message)
+                return AssertionCheckResult(kind="state_query", passed=False, summary=exc.message)
             conn_id: str | None = None
             if eff_conn:
                 rec = ro.connectors.get_connector(eff_conn)
                 if rec is None:
                     return AssertionCheckResult(
-                        "state_query", False, f"outbox_confirmed: connector '{eff_conn}' not found."
+                        kind="state_query",
+                        passed=False,
+                        summary=f"outbox_confirmed: connector '{eff_conn}' not found.",
                     )
                 conn_id = rec.connector_id
             action_names = [short_act] + ([full_act] if full_act is not None else [])
@@ -243,10 +270,10 @@ class StateQueryVerifier:
             )
             label = full_act or short_act
             return AssertionCheckResult(
-                "state_query",
-                bool(matched),
-                f"outbox_confirmed({label}): {len(matched)} succeeded record(s).",
-                {"query": assertion.query, "matched_outbox_ids": matched[:10]},
+                kind="state_query",
+                passed=bool(matched),
+                summary=f"outbox_confirmed({label}): {len(matched)} succeeded record(s).",
+                details={"query": assertion.query, "matched_outbox_ids": matched[:10]},
             )
 
 
@@ -262,7 +289,10 @@ class LedgerInvariantVerifier:
         ctx: ValidationEvalContext,
     ) -> AssertionCheckResult:
         del work
-        assert isinstance(assertion, LedgerInvariantAssertion)
+        if not isinstance(assertion, LedgerInvariantAssertion):
+            raise ValidationFailedError(
+                f"Expected ledger_invariant assertion, got '{assertion.kind}'."
+            )
         cfg = ctx.config_provider()
         if not (ctx.actor_id == "system" or is_board_actor(ctx.actor_id, cfg)):
             if ctx.policies is None:
@@ -285,30 +315,39 @@ class LedgerInvariantVerifier:
                     totals[b.currency][3] += b.pending_credit_minor
                 balanced = all(v[0] == v[1] and v[2] == v[3] for v in totals.values())
                 return AssertionCheckResult(
-                    "ledger_invariant",
-                    balanced,
-                    "trial_balance_zero: balanced."
-                    if balanced
-                    else "trial_balance_zero: unbalanced.",
-                    {"check": assertion.check, "currencies": sorted(totals.keys())},
+                    kind="ledger_invariant",
+                    passed=balanced,
+                    summary=(
+                        "trial_balance_zero: balanced."
+                        if balanced
+                        else "trial_balance_zero: unbalanced."
+                    ),
+                    details={"check": assertion.check, "currencies": sorted(totals.keys())},
                 )
             if assertion.check == "tx_posted":
-                assert assertion.source_ref is not None
+                if assertion.source_ref is None:
+                    raise ValidationFailedError(
+                        "ledger_invariant 'tx_posted' requires 'source_ref'."
+                    )
                 ref = assertion.source_ref.strip()
                 hit = ro.ledger.find_posted_tx_by_source_ref(ref)
                 return AssertionCheckResult(
-                    "ledger_invariant",
-                    hit is not None,
-                    f"tx_posted({ref}): {'found ' + hit if hit else 'not found'}.",
-                    {"check": assertion.check, "source_ref": ref, "tx_id": hit},
+                    kind="ledger_invariant",
+                    passed=hit is not None,
+                    summary=f"tx_posted({ref}): {'found ' + hit if hit else 'not found'}.",
+                    details={"check": assertion.check, "source_ref": ref, "tx_id": hit},
                 )
-            assert assertion.account_code is not None and assertion.min_balance_minor is not None
+            if assertion.account_code is None or assertion.min_balance_minor is None:
+                raise ValidationFailedError(
+                    "ledger_invariant 'account_balance_gte' requires "
+                    "'account_code' and 'min_balance_minor'."
+                )
             acct = ro.ledger.get_account_by_code(assertion.account_code)
             if acct is None:
                 return AssertionCheckResult(
-                    "ledger_invariant",
-                    False,
-                    f"account_balance_gte: account '{assertion.account_code}' not found.",
+                    kind="ledger_invariant",
+                    passed=False,
+                    summary=f"account_balance_gte: account '{assertion.account_code}' not found.",
                 )
             bal = next((b for b in ro.ledger.compute_balances() if b.code == acct.code), None)
             debit = bal.posted_debit_minor if bal else 0
@@ -317,10 +356,12 @@ class LedgerInvariantVerifier:
                 (debit - credit) if acct.account_type in {"asset", "expense"} else (credit - debit)
             )
             return AssertionCheckResult(
-                "ledger_invariant",
-                net >= assertion.min_balance_minor,
-                f"account_balance_gte({acct.code}): {net} vs min={assertion.min_balance_minor}.",
-                {
+                kind="ledger_invariant",
+                passed=net >= assertion.min_balance_minor,
+                summary=(
+                    f"account_balance_gte({acct.code}): {net} vs min={assertion.min_balance_minor}."
+                ),
+                details={
                     "check": assertion.check,
                     "account_code": acct.code,
                     "balance_minor": net,
@@ -341,10 +382,15 @@ class ConnectorProbeVerifier:
         ctx: ValidationEvalContext,
     ) -> AssertionCheckResult:
         del work
-        assert isinstance(assertion, ConnectorProbeAssertion)
+        if not isinstance(assertion, ConnectorProbeAssertion):
+            raise ValidationFailedError(
+                f"Expected connector_probe assertion, got '{assertion.kind}'."
+            )
         if ctx.connectors is None:
             return AssertionCheckResult(
-                "connector_probe", False, "ConnectorService is not configured for probes."
+                kind="connector_probe",
+                passed=False,
+                summary="ConnectorService is not configured for probes.",
             )
         rec, full_action = authorize_connector_probe(assertion, ctx)
         if assertion.view_id is not None:
@@ -352,13 +398,14 @@ class ConnectorProbeVerifier:
                 rec.name, assertion.view_id, params=dict(assertion.args), refresh=True
             )
             view_data = raw_view.get("data")
-            payload: Any = (
+            payload: object = (
                 view_data
                 if "view_id" in raw_view and isinstance(view_data, (Mapping, list))
                 else raw_view
             )
         else:
-            assert full_action is not None
+            if full_action is None:
+                raise ValidationFailedError("connector_probe resolved without a target action.")
             resolved = ctx.connectors.resolve_connector_action(full_action, args=assertion.args)
             if resolved is None:
                 raise NotFoundError(f"Connector action '{full_action}' is not registered.")
@@ -376,7 +423,7 @@ class ConnectorProbeVerifier:
             payload = (
                 act_res if "trust" in raw_act and isinstance(act_res, (Mapping, list)) else raw_act
             )
-        evals: list[dict[str, Any]] = []
+        evals: list[JsonObject] = []
         all_ok = True
         for pred in assertion.resolved_predicates():
             ok, actual = evaluate_dot_path_predicate(payload, pred)
@@ -385,10 +432,10 @@ class ConnectorProbeVerifier:
                 {"path": pred.path, "op": pred.op, "passed": ok, "actual": scrub_value(actual)}
             )
         return AssertionCheckResult(
-            "connector_probe",
-            all_ok,
-            f"connector_probe({rec.name}): {'passed' if all_ok else 'failed'}.",
-            {"connector": rec.name, "predicates": evals},
+            kind="connector_probe",
+            passed=all_ok,
+            summary=f"connector_probe({rec.name}): {'passed' if all_ok else 'failed'}.",
+            details={"connector": rec.name, "predicates": evals},
         )
 
 
@@ -403,7 +450,8 @@ class HumanGateVerifier:
         assertion: ValidationAssertion,
         ctx: ValidationEvalContext,
     ) -> AssertionCheckResult:
-        assert isinstance(assertion, HumanGateAssertion)
+        if not isinstance(assertion, HumanGateAssertion):
+            raise ValidationFailedError(f"Expected human_gate assertion, got '{assertion.kind}'.")
         cfg = ctx.config_provider()
         assignee_norm = clean_agent_id(work.assignee_id)
         excluded = (assignee_norm, f"agent:{assignee_norm}") if assignee_norm else ()
@@ -426,16 +474,23 @@ class HumanGateVerifier:
             if not matches_required_approver(decider, assertion.required_approver, cfg):
                 continue
             return AssertionCheckResult(
-                "human_gate",
-                True,
-                f"human_gate satisfied by approval '{row.approval_id}' ({decider}).",
-                {"approval_id": row.approval_id, "decided_by": decider, "status": row.status},
+                kind="human_gate",
+                passed=True,
+                summary=f"human_gate satisfied by approval '{row.approval_id}' ({decider}).",
+                details={
+                    "approval_id": row.approval_id,
+                    "decided_by": decider,
+                    "status": row.status,
+                },
             )
         return AssertionCheckResult(
-            "human_gate",
-            False,
-            f"human_gate unsatisfied for work '{work.work_id}' (no SoD-compliant approval found).",
-            {"required_approver": assertion.required_approver, "action": assertion.action},
+            kind="human_gate",
+            passed=False,
+            summary=(
+                f"human_gate unsatisfied for work '{work.work_id}' "
+                "(no SoD-compliant approval found)."
+            ),
+            details={"required_approver": assertion.required_approver, "action": assertion.action},
         )
 
 
@@ -462,7 +517,7 @@ class WorkValidationResult:
     checks_manifest_sha256: str | None = None
     dry_run: bool = False
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "work_id": self.work_id,
             "passed": self.passed,
@@ -536,7 +591,15 @@ class WorkValidationService:
         if work is None:
             raise NotFoundError(f"Work item '{work_id}' not found.")
         if work.validation_spec_json is None:
-            return WorkValidationResult(work_id, True, None, "", None, (), dry_run=dry_run)
+            return WorkValidationResult(
+                work_id=work_id,
+                passed=True,
+                validation_status=None,
+                spec_sha256="",
+                entry_id=None,
+                results=(),
+                dry_run=dry_run,
+            )
         spec = parse_validation_spec(work.validation_spec_json)
         spec_sha = compute_validation_spec_sha256(work.validation_spec_json)
         now_ns = self._clock.now_ns()
@@ -583,20 +646,20 @@ class WorkValidationService:
         )
         entry_id = None if dry_run else self._persist_receipt(rec_write)
         return WorkValidationResult(
-            work_id,
-            passed,
-            val_status,
-            spec_sha,
-            entry_id,
-            tuple(results),
-            commit_sha,
-            manifest_sha,
-            dry_run,
+            work_id=work_id,
+            passed=passed,
+            validation_status=val_status,
+            spec_sha256=spec_sha,
+            entry_id=entry_id,
+            results=tuple(results),
+            commit_sha=commit_sha,
+            checks_manifest_sha256=manifest_sha,
+            dry_run=dry_run,
         )
 
     def _persist_receipt(self, rec: _ReceiptWrite) -> int:
         passed = rec.val_status == "passed"
-        meta: dict[str, Any] = {
+        meta: JsonObject = {
             "verified_by": "plane1",
             "passed": passed,
             "spec_sha256": rec.spec_sha,
@@ -641,8 +704,11 @@ class WorkValidationService:
                     author_id="system",
                     kind="verification",
                     body=body,
-                    links_json=json.dumps([f"commit:{rec.commit_sha}"] if rec.commit_sha else []),
-                    meta_json=json.dumps(meta, sort_keys=True),
+                    links_json=dump_json(
+                        [f"commit:{rec.commit_sha}"] if rec.commit_sha else [],
+                        sort_keys=False,
+                    ),
+                    meta_json=dump_json(meta, sort_keys=True),
                     created_at_ns=rec.now_ns,
                 )
             )

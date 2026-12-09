@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, TypedDict, Unpack
 
 from sourdough.foundation.contracts.admin import (
     AgentSteerDto,
@@ -270,6 +270,15 @@ class AdminSseEvent:
     data: Mapping[str, Any]
 
 
+class ConfigPatchOptions(TypedDict, total=False):
+    """Optional authority and readiness-override options for Board config patching."""
+
+    replace_paths: Sequence[str]
+    actor_id: str
+    override_readiness_gate: bool
+    override_reason: str | None
+
+
 class AdminHandler(Protocol):
     """DIP boundary implemented by company/admin/ and exposed by :8080 admin_ingress."""
 
@@ -284,10 +293,7 @@ class AdminHandler(Protocol):
         patch: Mapping[str, Any],
         *,
         base_hash: str,
-        replace_paths: Sequence[str] = (),
-        actor_id: str = "board:owner",
-        override_readiness_gate: bool = False,
-        override_reason: str | None = None,
+        **opts: Unpack[ConfigPatchOptions],
     ) -> ConfigPatchResponseDto: ...
 
     async def fetch_connector_view(

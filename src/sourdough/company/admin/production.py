@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal
 
 from sourdough.company.admin.oauth import ConnectorOAuthService
 from sourdough.company.admin.overview import BoardOverviewDeps, BoardOverviewReadModel
@@ -68,6 +68,7 @@ from sourdough.foundation.contracts.state_models import (
 )
 from sourdough.foundation.contracts.types import Clock, IdGenerator
 from sourdough.foundation.errors import PreconditionFailedError, ValidationFailedError
+from sourdough.foundation.json_codec import JsonMapping
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,8 +84,8 @@ class AdminProductionDeps:
     publish_coordinator: PublishCoordinator | None = None
     transport: EventTransport | None = None
     audit: AuditService | None = None
-    alerts_provider: Callable[[], Sequence[Mapping[str, Any]]] | None = None
-    budget_status_provider: Callable[[], Mapping[str, Any] | None] | None = None
+    alerts_provider: Callable[[], Sequence[JsonMapping]] | None = None
+    budget_status_provider: Callable[[], JsonMapping | None] | None = None
     approvals: ApprovalService | None = None
     validation: WorkValidationService | None = None
     readiness: ReadinessService | None = None
@@ -306,7 +307,7 @@ class CompanyAdminProductionOps:
         )
 
     async def patch_connector(
-        self, name: str, payload: Mapping[str, Any], *, actor_id: str = "board:owner"
+        self, name: str, payload: JsonMapping, *, actor_id: str = "board:owner"
     ) -> ConnectorPatchDto:
         return await self._recovery.patch_connector(name, payload, actor_id=actor_id)
 

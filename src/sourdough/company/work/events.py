@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -20,6 +19,7 @@ from sourdough.foundation.contracts.types import (
     normalize_agent_id,
 )
 from sourdough.foundation.errors import PreconditionFailedError
+from sourdough.foundation.json_codec import dump_json
 from sourdough.foundation.work_branches import extract_work_branches, work_branch_aliases
 
 
@@ -95,7 +95,7 @@ def verify_linked_branches_pushed(
     existing = {b.name for b in branches}
     actor_agent = clean_agent_id(actor_id)
     for branch in raw_branches:
-        aliases = work_branch_aliases(json.dumps([branch]), assignee_id)
+        aliases = work_branch_aliases(dump_json([branch], sort_keys=False), assignee_id)
         if any(a in existing for a in aliases):
             continue
         owner_hint = ""

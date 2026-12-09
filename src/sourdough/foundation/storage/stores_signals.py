@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from typing import Unpack
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.exc import IntegrityError
 
+from sourdough.foundation.contracts.state import SignalQueryOptions
 from sourdough.foundation.contracts.state_models import (
     OperationalSignalRecord,
     SignalCategory,
@@ -136,14 +138,14 @@ class SqlSignalStore:
 
     def list(
         self,
-        *,
-        status: SignalStatus | None = None,
-        category: SignalCategory | None = None,
-        severity: SignalSeverity | None = None,
-        resource_ref: str | None = None,
-        since_ns: int | None = None,
-        limit: int = 100,
+        **opts: Unpack[SignalQueryOptions],
     ) -> Sequence[OperationalSignalRecord]:
+        status = opts.get("status")
+        category = opts.get("category")
+        severity = opts.get("severity")
+        resource_ref = opts.get("resource_ref")
+        since_ns = opts.get("since_ns")
+        limit = opts.get("limit", 100)
         t = operational_signals_table
         stmt = sa.select(t).order_by(t.c.updated_at_ns.desc(), t.c.detected_at_ns.desc())
         if status is not None:

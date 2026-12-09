@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 
 from sourdough.company.admin import load_template_bundle, write_export_bundle
+from sourdough.foundation.errors import SourdoughError
 
 
 def _admin_url(override: str | None) -> str:
@@ -152,7 +153,7 @@ def main(argv: Sequence[str] | None = None, *, client: httpx.Client | None = Non
     http = client or httpx.Client(timeout=30.0)
     try:
         resp = _execute(ns, http, base, headers)
-    except Exception as exc:
+    except (httpx.HTTPError, SourdoughError, OSError, ValueError, KeyError, RuntimeError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
         return 1
     finally:

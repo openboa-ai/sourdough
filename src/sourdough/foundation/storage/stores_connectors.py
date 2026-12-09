@@ -8,7 +8,7 @@ from typing import Unpack
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection, RowMapping
 
-from sourdough.foundation.contracts.state import OutboxStateOptions
+from sourdough.foundation.contracts.state import OutboxQueryOptions, OutboxStateOptions
 from sourdough.foundation.contracts.state_models import (
     ConnectorOutboxRecord,
     ConnectorRecord,
@@ -305,15 +305,15 @@ class SqlConnectorStore:
 
     def find_succeeded_outbox_ids(
         self,
-        *,
-        connector_id: str | None = None,
-        action_names: Sequence[str] = (),
-        action_suffix: str | None = None,
-        work_id: str | None = None,
-        idempotency_key: str | None = None,
-        min_created_at_ns: int | None = None,
-        limit: int = 10,
+        **opts: Unpack[OutboxQueryOptions],
     ) -> tuple[str, ...]:
+        connector_id = opts.get("connector_id")
+        action_names = opts.get("action_names", ())
+        action_suffix = opts.get("action_suffix")
+        work_id = opts.get("work_id")
+        idempotency_key = opts.get("idempotency_key")
+        min_created_at_ns = opts.get("min_created_at_ns")
+        limit = opts.get("limit", 10)
         t = connector_outbox_table
         stmt = (
             sa.select(t.c.outbox_id)

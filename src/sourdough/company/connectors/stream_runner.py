@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Protocol
 
+import httpx
 from pydantic import BaseModel
 
 from sourdough.foundation.contracts.connector import (
@@ -20,10 +21,22 @@ from sourdough.foundation.contracts.connector import (
 from sourdough.foundation.contracts.proxy import PauseGuard
 from sourdough.foundation.contracts.state_models import ConnectorRecord
 from sourdough.foundation.contracts.types import Clock, SystemClock
-from sourdough.foundation.errors import PausedError
+from sourdough.foundation.errors import PausedError, SourdoughError
 from sourdough.foundation.telemetry import get_logger
 
 _log = get_logger("sourdough.connectors.stream")
+_CURSOR_FLUSH_ERRORS = (SourdoughError, OSError, TimeoutError, RuntimeError, ValueError, TypeError)
+_STREAM_SUPERVISE_ERRORS = (
+    SourdoughError,
+    httpx.HTTPError,
+    OSError,
+    TimeoutError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+    KeyError,
+    AttributeError,
+)
 
 InboundEventSink = Callable[[ConnectorRecord, NormalizedInboundEvent], Awaitable[bool]]
 
@@ -228,7 +241,7 @@ class ConnectorStreamManager:
             return
         try:
             self._deps.persist_cursor(name, cursor, now_ns)
-        except Exception as exc:
+        except _CURSOR_FLUSH_ERRORS as exc:
             _log.warning("connector_stream_cursor_flush_failed", connector=name, error=str(exc))
             return
         self._persisted_cursors[name] = cursor
@@ -265,7 +278,7 @@ class ConnectorStreamManager:
                 await task
             except asyncio.CancelledError:
                 pass
-            except Exception as exc:
+            except _STREAM_SUPERVISE_ERRORS as exc:
                 _log.warning("connector_stream_stop_failed", error=str(exc))
         self.flush_all_cursors()
 
@@ -397,7 +410,7 @@ class ConnectorStreamManager:
                 self._flush_cursor(rec.name, force=True)
                 self._status[rec.name] = "paused"
                 await asyncio.sleep(max(0.05, self._deps.pause_poll_seconds))
-            except Exception as exc:
+            except _STREAM_SUPERVISE_ERRORS as exc:
                 self._flush_cursor(rec.name, force=True)
                 self._status[rec.name] = f"error:{type(exc).__name__}"
                 _log.warning("connector_stream_error", connector=rec.name, error=str(exc))

@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import hashlib
-import json
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal, NotRequired, TypedDict
 
+import httpx
 from pydantic import BaseModel
 
 from sourdough.company.connectors.http_client import OutboxPaceCapConfig, parse_call_policy
@@ -41,14 +41,56 @@ from sourdough.foundation.errors import (
     PreconditionFailedError,
     RateLimitedError,
     SchemaDriftError,
+    SourdoughError,
     UnauthorizedError,
     ValidationFailedError,
+)
+from sourdough.foundation.json_codec import (
+    JsonMapping,
+    JsonObject,
+    dump_json,
+    dump_json_compact,
+    parse_json_object,
 )
 from sourdough.foundation.scrubbing import scrub_value
 
 OUTBOX_RECONCILE_BACKOFF_SECONDS: tuple[int, ...] = (15, 30, 60, 120, 300, 600)
 INITIAL_OUTBOX_RECONCILE_DELAY_NS = OUTBOX_RECONCILE_BACKOFF_SECONDS[0] * 1_000_000_000
 MAX_OUTBOX_RECONCILE_ATTEMPTS = 12
+_OUTBOX_AMBIGUOUS_ERRORS = (
+    SourdoughError,
+    httpx.HTTPError,
+    OSError,
+    TimeoutError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+    KeyError,
+    LookupError,
+    AttributeError,
+)
+
+
+class OutboxReconcileResult(TypedDict):
+    """Typed outcome returned by outbox reconciliation operations."""
+
+    outbox_id: str
+    connector: str
+    idempotency_key: str
+    outcome: str
+    state: str
+    external_ref_id: str | None
+    detail: NotRequired[str]
+    exhausted: NotRequired[bool]
+
+
+@dataclass(frozen=True, slots=True)
+class OutboxReconcileDeps:
+    """Runtime state, clock, and optional audit collaborators for outbox reconciliation."""
+
+    state: StateStore
+    clock: Clock
+    audit: AuditService | None = None
 
 
 def connector_provenance(connector_name: str) -> dict[str, str]:
@@ -62,12 +104,10 @@ def next_outbox_reconcile_delay_ns(attempt_count: int) -> int:
     return OUTBOX_RECONCILE_BACKOFF_SECONDS[idx] * 1_000_000_000
 
 
-def compute_request_hash(connector_id: str, action_name: str, args: Mapping[str, Any]) -> str:
+def compute_request_hash(connector_id: str, action_name: str, args: JsonMapping) -> str:
     """Canonical SHA-256 fingerprint for connector_outbox.request_hash."""
-    canonical = json.dumps(
+    canonical = dump_json_compact(
         {"connector_id": connector_id, "action_name": action_name, "args": dict(args)},
-        sort_keys=True,
-        separators=(",", ":"),
         ensure_ascii=False,
     ).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
@@ -75,8 +115,8 @@ def compute_request_hash(connector_id: str, action_name: str, args: Mapping[str,
 
 def frame_untrusted_result(
     connector_name: str,
-    payload: Mapping[str, Any],
-) -> dict[str, Any]:
+    payload: JsonMapping,
+) -> JsonObject:
     """Wrap external connector result with untrusted_external framing (spilled at :8000)."""
     safe = scrub_value(dict(payload))
     return {
@@ -117,7 +157,7 @@ def _resolve_pace_caps(target: OutboxCallTarget) -> OutboxPaceCapConfig | None:
         return target.pace_caps
     if not target.rec.call_policy_json:
         return None
-    return parse_call_policy(json.loads(target.rec.call_policy_json)).pace_caps
+    return parse_call_policy(parse_json_object(target.rec.call_policy_json)).pace_caps
 
 
 def _enforce_outbox_pace_caps(
@@ -168,7 +208,7 @@ async def invoke_via_outbox(
     deps: OutboxDispatchDeps,
     target: OutboxCallTarget,
     request: ActionCallRequest,
-) -> Mapping[str, Any]:
+) -> JsonMapping:
     """Transactional Outbox: Pace Caps -> Prepare (request_hash) -> Dispatch -> Finalize."""
     rec = target.rec
     act_name = target.act_name
@@ -191,7 +231,7 @@ async def invoke_via_outbox(
                 actor_id=request.actor_id,
                 state="pending",
                 attempt_count=1,
-                request_redacted_json=json.dumps(scrub_value(dict(request.args)), sort_keys=True),
+                request_redacted_json=dump_json(scrub_value(dict(request.args))),
                 created_at_ns=now_ns,
                 updated_at_ns=now_ns,
                 shift_id=request.shift_id,
@@ -239,7 +279,7 @@ async def invoke_via_outbox(
                 uow.commit()
             exc.with_provenance(connector_provenance(rec.name))
             raise
-        except Exception as exc:
+        except _OUTBOX_AMBIGUOUS_ERRORS as exc:
             return await _finalize_outbox(
                 deps=deps,
                 rec=rec,
@@ -254,9 +294,9 @@ async def invoke_via_outbox(
             target.in_flight_ids.discard(ob.outbox_id)
 
 
-def _replay_existing_outbox(connector_name: str, ob: ConnectorOutboxRecord) -> Mapping[str, Any]:
+def _replay_existing_outbox(connector_name: str, ob: ConnectorOutboxRecord) -> JsonMapping:
     if ob.state == "succeeded":
-        cached = json.loads(ob.receipt_redacted_json or "{}")
+        cached = parse_json_object(ob.receipt_redacted_json)
         out = frame_untrusted_result(connector_name, cached)
         out["idempotent_replay"] = True
         out["outbox_id"] = ob.outbox_id
@@ -279,7 +319,7 @@ async def _finalize_outbox(
     ob: ConnectorOutboxRecord,
     act_name: str,
     outcome: InvokeSucceeded | InvokeFailed | InvokeUnknown,
-) -> Mapping[str, Any]:
+) -> JsonMapping:
     fin_ns = deps.clock.now_ns()
     if isinstance(outcome, InvokeSucceeded):
         safe_receipt = scrub_value(dict(outcome.data))
@@ -289,7 +329,7 @@ async def _finalize_outbox(
                 state="succeeded",
                 updated_at_ns=fin_ns,
                 external_ref_id=outcome.external_ref_id,
-                receipt_redacted_json=json.dumps(safe_receipt, sort_keys=True),
+                receipt_redacted_json=dump_json(safe_receipt),
             )
             current = None if updated else uow.connectors.get_outbox(ob.outbox_id)
             uow.commit()
@@ -388,7 +428,7 @@ def _compute_reconcile_disposition(
     """Pure mapping from adapter ReconcileOutcome to durable outbox update parameters."""
     if isinstance(outcome, ReconcileConfirmedSucceeded):
         ext_ref = outcome.external_ref_id or ob.external_ref_id
-        receipt_json = json.dumps(scrub_value(dict(outcome.data)), sort_keys=True)
+        receipt_json = dump_json(scrub_value(dict(outcome.data)))
         return _ReconcileDisposition("succeeded", ext_ref, None, receipt_json, "")
     if isinstance(outcome, ReconcileConfirmedFailed):
         return _ReconcileDisposition(
@@ -459,17 +499,15 @@ def _apply_reconcile_outcome(
 
 
 async def reconcile_outbox_record(
+    deps: OutboxReconcileDeps,
     *,
-    state: StateStore,
-    clock: Clock,
     target: OutboxCallTarget,
     idempotency_key: str,
     actor_id: str,
-    audit: AuditService | None = None,
-) -> dict[str, Any]:
+) -> OutboxReconcileResult:
     """Query-first reconcile() transitioning an outcome_unknown outbox row."""
     rec = target.rec
-    with state.begin_read() as ro:
+    with deps.state.begin_read() as ro:
         ob = ro.connectors.get_outbox_by_key(idempotency_key)
     if ob is None or ob.connector_id != rec.connector_id:
         raise NotFoundError(
@@ -496,8 +534,8 @@ async def reconcile_outbox_record(
         target.cfg, idempotency_key, http=target.http, auth=target.auth
     )
     if isinstance(outcome, ReconcileUnsupported):
-        now_ns = clock.now_ns()
-        with state.begin_write() as uow:
+        now_ns = deps.clock.now_ns()
+        with deps.state.begin_write() as uow:
             if ob.state == "outcome_unknown":
                 uow.connectors.update_outbox_state(
                     ob.outbox_id,
@@ -509,8 +547,8 @@ async def reconcile_outbox_record(
                     next_reconcile_at_ns=None,
                     increment_attempt=True,
                 )
-            if audit is not None:
-                audit.record_in_uow(
+            if deps.audit is not None:
+                deps.audit.record_in_uow(
                     uow,
                     AuditEventInput(
                         actor_id=actor_id,
@@ -529,16 +567,16 @@ async def reconcile_outbox_record(
         )
 
     new_state, ext_ref, detail, exhausted = _apply_reconcile_outcome(
-        state=state,
+        state=deps.state,
         ctx=_ReconcileContext(
             ob=ob,
             connector_name=rec.name,
             idempotency_key=idempotency_key,
             actor_id=actor_id,
-            now_ns=clock.now_ns(),
+            now_ns=deps.clock.now_ns(),
         ),
         outcome=outcome,
-        audit=audit,
+        audit=deps.audit,
     )
     return {
         "outbox_id": ob.outbox_id,

@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any
-
 from pydantic import Field
 
 from sourdough.company.artifacts import MAX_ARTIFACT_READ_BYTES, ArtifactService
@@ -12,6 +9,7 @@ from sourdough.company.governance import PolicyService
 from sourdough.company.handlers.common import ActionArgsModel, ActionSpec, NonEmptyStr, typed_action
 from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor
 from sourdough.foundation.errors import PreconditionFailedError
+from sourdough.foundation.json_codec import JsonMapping
 
 
 class ArtifactReadArgs(ActionArgsModel):
@@ -29,7 +27,7 @@ def build_artifact_actions(
 ) -> list[ActionSpec]:
     """Assemble the read-only artifact.read Core action."""
 
-    async def _artifact_read(req: ActionCallRequest, args: ArtifactReadArgs) -> Mapping[str, Any]:
+    async def _artifact_read(req: ActionCallRequest, args: ArtifactReadArgs) -> JsonMapping:
         if artifacts is None:
             raise PreconditionFailedError("ArtifactService is not configured.")
         return artifacts.read_artifact_chunk(

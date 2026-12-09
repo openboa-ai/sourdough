@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
+from typing import TypedDict, Unpack
 
 import httpx
 
@@ -51,19 +52,29 @@ class CallbackOAuthRefresher:
         return RefreshedLlmCredential(raw_secret=await self._fn(endpoint.provider))
 
 
+class LlmCredentialManagerOptions(TypedDict, total=False):
+    """Optional dependency and timing overrides for LlmCredentialManager."""
+
+    refreshers: Sequence[LlmOAuthRefresher] | None
+    http_client: httpx.AsyncClient | None
+    transport: EventTransport | None
+    clock: Clock | None
+    proactive_skew_ns: int
+
+
 class LlmCredentialManager:
     """Single-flight Plane 1 LLM OAuth credential cache, refresh CAS, persistence & breaker."""
 
     def __init__(
         self,
         secret_store: SecretStore,
-        *,
-        refreshers: Sequence[LlmOAuthRefresher] | None = None,
-        http_client: httpx.AsyncClient | None = None,
-        transport: EventTransport | None = None,
-        clock: Clock | None = None,
-        proactive_skew_ns: int = DEFAULT_PROACTIVE_SKEW_NS,
+        **kwargs: Unpack[LlmCredentialManagerOptions],
     ) -> None:
+        refreshers = kwargs.get("refreshers")
+        http_client = kwargs.get("http_client")
+        transport = kwargs.get("transport")
+        clock = kwargs.get("clock")
+        proactive_skew_ns = kwargs.get("proactive_skew_ns", DEFAULT_PROACTIVE_SKEW_NS)
         self._secrets = secret_store
         self._refreshers: tuple[LlmOAuthRefresher, ...] = (
             tuple(refreshers)
@@ -254,7 +265,7 @@ class LlmCredentialManager:
                     },
                 )
             )
-        except Exception as pub_exc:
+        except (SourdoughError, OSError, TimeoutError, RuntimeError, ValueError) as pub_exc:
             _log.warning("llm_auth_alert_publish_failed", secret_key=key, error=str(pub_exc))
 
 

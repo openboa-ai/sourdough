@@ -100,7 +100,10 @@ class McpResourceViewDriver:
         auth: AuthContext | None,
     ) -> Mapping[str, Any]:
         del params
-        assert isinstance(config, McpResourceViewConfig)
+        if not isinstance(config, McpResourceViewConfig):
+            raise ValidationFailedError(
+                f"Expected McpResourceViewConfig, got {type(config).__name__}."
+            )
         spec = config.views.get(view_id)
         if spec is None:
             raise NotFoundError(f"McpResourceViewDriver has no view '{view_id}'.")

@@ -80,7 +80,7 @@ def build_steps(*, run_all: bool, python_exe: str = sys.executable) -> list[Veri
     else:
         steps.append(
             VerifyStep(
-                name="Python architecture & ratchet guard",
+                name="Python architecture guard",
                 command=(python_exe, "-m", "pytest", "-q", "tests/unit/test_architecture.py"),
                 timeout_seconds=120.0,
             )

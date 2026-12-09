@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -102,7 +102,7 @@ def normalize_upstream_body(endpoint: ProviderEndpoint, raw_body: bytes) -> byte
     return json.dumps(parsed, ensure_ascii=False).encode("utf-8")
 
 
-def extract_tokens(payload: Any) -> tuple[str, int, int, int, int]:
+def extract_tokens(payload: object) -> tuple[str, int, int, int, int]:
     """Extract (model, input, output, cached, reasoning) token counts from provider JSON."""
     if not isinstance(payload, dict):
         return "unknown", 0, 0, 0, 0
@@ -182,7 +182,7 @@ class StreamRequest:
     router_reason: str | None = None
 
 
-def build_base_upstream_headers(raw_headers: Any) -> dict[str, str]:
+def build_base_upstream_headers(raw_headers: Mapping[str, str]) -> dict[str, str]:
     """Strip hop-by-hop/auth headers, disable upstream compression, and inject traceparent."""
     headers = {k: v for k, v in raw_headers.items() if k.lower() not in HOP_BY_HOP_HEADERS}
     headers["Accept-Encoding"] = "identity"

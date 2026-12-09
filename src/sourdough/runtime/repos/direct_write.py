@@ -23,6 +23,28 @@ GitRunner = Callable[..., subprocess.CompletedProcess[bytes]]
 
 
 @dataclass(frozen=True, slots=True)
+class LocalCommitRequest:
+    """Author, message, and branch parameters for committing a bare-repo worktree."""
+
+    author_name: str
+    author_email: str
+    message: str
+    allow_empty: bool = False
+    branch: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RepoRollbackRequest:
+    """Inputs for restoring a scoped repository path prefix to a prior commit."""
+
+    path_prefix: str
+    target_sha: str
+    actor_name: str
+    actor_email: str
+    reason: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class LocalRepoWriteCtx:
     """Internal handle binding LocalGitRepoStore primitives for direct repo mutations."""
 
@@ -30,7 +52,7 @@ class LocalRepoWriteCtx:
     repo_write_lock: threading.Lock | threading.RLock
     default_branch: str
     run_git: GitRunner
-    commit_and_push: Callable[..., str]
+    commit_and_push: Callable[[pathlib.Path, LocalCommitRequest], str]
 
 
 def validate_repo_write_path(path: str) -> str:
@@ -159,10 +181,12 @@ def write_local_repo_file(ctx: LocalRepoWriteCtx, spec: RepoWriteRequest) -> Rep
                 return RepoWriteResult(clean, target_branch, head_sha, blob_sha, len(spec.content))
             commit_sha = ctx.commit_and_push(
                 wt,
-                author_name=spec.author_name,
-                author_email=spec.author_email,
-                message=spec.message.strip() or f"chore(repo): update {clean}",
-                branch=target_branch,
+                LocalCommitRequest(
+                    author_name=spec.author_name,
+                    author_email=spec.author_email,
+                    message=spec.message.strip() or f"chore(repo): update {clean}",
+                    branch=target_branch,
+                ),
             )
             new_blob = get_local_blob_sha(clean, ref=target_branch, run_git=ctx.run_git) or ""
             return RepoWriteResult(clean, target_branch, commit_sha, new_blob, len(spec.content))
@@ -170,15 +194,10 @@ def write_local_repo_file(ctx: LocalRepoWriteCtx, spec: RepoWriteRequest) -> Rep
 
 def rollback_local_repo_path(
     ctx: LocalRepoWriteCtx,
-    *,
-    path_prefix: str,
-    target_sha: str,
-    actor_name: str,
-    actor_email: str,
-    reason: str = "",
+    request: RepoRollbackRequest,
 ) -> str:
     """Restore a scoped path_prefix from target_sha and commit/push inside repo_write_lock."""
-    clean = path_prefix.strip("/")
+    clean = request.path_prefix.strip("/")
     if not clean:
         raise ValidationFailedError("rollback requires a non-empty path_prefix.")
     with ctx.repo_write_lock, tempfile.TemporaryDirectory() as tmp:
@@ -187,24 +206,32 @@ def rollback_local_repo_path(
             ["clone", "--branch", ctx.default_branch, str(ctx.bare_repo_path), str(wt)],
             cwd=pathlib.Path(tmp),
         )
-        if ctx.run_git(["checkout", target_sha, "--", clean], cwd=wt, check=False).returncode != 0:
-            raise NotFoundError(f"Rollback target '{target_sha}' or path '{clean}' not found.")
+        if (
+            ctx.run_git(["checkout", request.target_sha, "--", clean], cwd=wt, check=False)
+        ).returncode != 0:
+            raise NotFoundError(
+                f"Rollback target '{request.target_sha}' or path '{clean}' not found."
+            )
         ctx.run_git(["add", clean], cwd=wt)
-        msg = f"revert(repo): rollback {clean} to {target_sha[:8]}"
-        if reason:
-            msg = f"{msg} ({reason})"
+        msg = f"revert(repo): rollback {clean} to {request.target_sha[:8]}"
+        if request.reason:
+            msg = f"{msg} ({request.reason})"
         return ctx.commit_and_push(
             wt,
-            author_name=actor_name,
-            author_email=actor_email,
-            message=msg,
-            allow_empty=True,
+            LocalCommitRequest(
+                author_name=request.actor_name,
+                author_email=request.actor_email,
+                message=msg,
+                allow_empty=True,
+            ),
         )
 
 
 __all__ = [
     "MAX_DIRECT_WRITE_BYTES",
+    "LocalCommitRequest",
     "LocalRepoWriteCtx",
+    "RepoRollbackRequest",
     "get_local_blob_sha",
     "rollback_local_repo_path",
     "validate_repo_write_path",

@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import Literal, Protocol
 
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import (
@@ -15,11 +15,21 @@ from sourdough.foundation.contracts.state_models import (
     WorkEntryRecord,
 )
 from sourdough.foundation.coverage import CoverageAccumulator
+from sourdough.foundation.errors import SourdoughError
+from sourdough.foundation.json_codec import JsonMapping, JsonObject, json_dict
 from sourdough.foundation.scrubbing import scrub_text, scrub_value
 from sourdough.foundation.telemetry import get_logger
 
 _log = get_logger("sourdough.intelligence.signal_classifier")
 _SLUG_RE = re.compile(r"[^a-z0-9:._/-]+")
+_SEMANTIC_CLASSIFIER_ERRORS = (
+    SourdoughError,
+    OSError,
+    TimeoutError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+)
 
 FRICTION_KINDS: frozenset[str] = frozenset(
     {
@@ -63,13 +73,13 @@ class ClassifiedShiftSignal:
     summary: str
     severity: SignalSeverity = "warning"
     crystallize_skill_candidate: bool = False
-    details: Mapping[str, Any] = field(default_factory=dict)
+    details: JsonMapping = field(default_factory=dict)
 
 
 class SemanticShiftClassifier(Protocol):
     """Optional budget-capped semantic classifier receiving strictly scrubbed shift bundles."""
 
-    def classify(self, scrubbed_bundle: Mapping[str, Any]) -> Sequence[ClassifiedShiftSignal]: ...
+    def classify(self, scrubbed_bundle: JsonMapping) -> Sequence[ClassifiedShiftSignal]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,7 +95,7 @@ class ShiftAnomalyCheck:
     denied_audits: tuple[AuditLogRecord, ...]
     work_entries: tuple[WorkEntryRecord, ...]
     prior_failed_shifts: int
-    coverage: Mapping[str, Any]
+    coverage: JsonMapping
 
 
 def _norm_slug(raw: str, fallback: str) -> str:
@@ -132,30 +142,34 @@ def _latest_distress_and_recovery_state(
     return len(prior_failed), has_unrecovered, last_ok_end
 
 
+@dataclass(frozen=True, slots=True)
+class _AnomalyMetrics:
+    total_reqs: int
+    total_tokens: int
+    denied: Sequence[AuditLogRecord]
+    recent_entries: Sequence[WorkEntryRecord]
+    has_unrecovered_distress: bool
+
+
 def _compute_anomaly_reasons(
     shift: ShiftRecord,
-    *,
-    total_reqs: int,
-    total_tokens: int,
-    denied: Sequence[AuditLogRecord],
-    recent_entries: Sequence[WorkEntryRecord],
-    has_unrecovered_distress: bool,
+    metrics: _AnomalyMetrics,
     cfg: SignalServiceConfig,
 ) -> tuple[tuple[str, ...], bool]:
     reasons: list[str] = []
     if shift.status != "succeeded":
         reasons.append(f"shift_status:{shift.status}")
-    if total_reqs >= cfg.high_request_threshold:
+    if metrics.total_reqs >= cfg.high_request_threshold:
         reasons.append("high_llm_requests")
-    if total_tokens >= cfg.high_token_threshold:
+    if metrics.total_tokens >= cfg.high_token_threshold:
         reasons.append("high_token_burn")
-    if any(a.reason_code == "thrashing_detected" for a in denied):
+    if any(a.reason_code == "thrashing_detected" for a in metrics.denied):
         reasons.append("thrashing_detected")
-    if any(a.outcome == "denied" and a.reason_code != "thrashing_detected" for a in denied):
+    if any(a.outcome == "denied" and a.reason_code != "thrashing_detected" for a in metrics.denied):
         reasons.append("policy_denials")
-    fb_count = sum(1 for e in recent_entries if e.kind == "review_feedback")
-    esc_count = sum(1 for e in recent_entries if e.kind == "escalation")
-    elicit_count = sum(1 for e in recent_entries if e.kind == "elicitation")
+    fb_count = sum(1 for e in metrics.recent_entries if e.kind == "review_feedback")
+    esc_count = sum(1 for e in metrics.recent_entries if e.kind == "escalation")
+    elicit_count = sum(1 for e in metrics.recent_entries if e.kind == "elicitation")
     if fb_count >= cfg.min_feedback_rounds_for_anomaly:
         reasons.append("repeated_review_feedback")
     if esc_count >= 1:
@@ -166,7 +180,7 @@ def _compute_anomaly_reasons(
         shift.status == "succeeded"
         and not shift.no_op
         and bool(shift.work_id)
-        and has_unrecovered_distress
+        and metrics.has_unrecovered_distress
     )
     if is_recovery:
         reasons.append("error_recovery")
@@ -216,12 +230,14 @@ def is_anomalous_shift(
     recent_entries = [e for e in work_entries if last_ok_end < e.created_at_ns <= end_ts]
     reasons, is_recovery = _compute_anomaly_reasons(
         shift,
-        total_reqs=total_reqs,
-        total_tokens=total_tokens,
-        denied=denied,
-        recent_entries=recent_entries,
-        has_unrecovered_distress=has_unrecovered,
-        cfg=cfg,
+        _AnomalyMetrics(
+            total_reqs=total_reqs,
+            total_tokens=total_tokens,
+            denied=denied,
+            recent_entries=recent_entries,
+            has_unrecovered_distress=has_unrecovered,
+        ),
+        cfg,
     )
     return ShiftAnomalyCheck(
         anomalous=bool(reasons),
@@ -358,8 +374,8 @@ def _extract_deterministic_signals(anomaly: ShiftAnomalyCheck) -> list[Classifie
     return signals
 
 
-def _build_scrubbed_bundle(anomaly: ShiftAnomalyCheck) -> dict[str, Any]:
-    raw = {
+def _build_scrubbed_bundle(anomaly: ShiftAnomalyCheck) -> JsonObject:
+    raw: JsonObject = {
         "shift_id": anomaly.shift.shift_id,
         "status": anomaly.shift.status,
         "error_code": anomaly.shift.error_code or "",
@@ -373,8 +389,7 @@ def _build_scrubbed_bundle(anomaly: ShiftAnomalyCheck) -> dict[str, Any]:
             for a in anomaly.denied_audits[:12]
         ],
     }
-    scrubbed = scrub_value(raw)
-    return scrubbed if isinstance(scrubbed, dict) else {}
+    return scrub_value(raw)
 
 
 _VALID_SEVERITIES: frozenset[str] = frozenset({"info", "warning", "danger"})
@@ -393,7 +408,7 @@ def sanitize_classified_signal(sig: ClassifiedShiftSignal) -> ClassifiedShiftSig
         if sig.severity in _VALID_SEVERITIES
         else ("info" if sig.category == "delight" else "warning")
     )
-    scrubbed_details = scrub_value(dict(sig.details))
+    scrubbed_details = scrub_value(json_dict(sig.details))
     return ClassifiedShiftSignal(
         category=sig.category,
         kind=sig.kind,
@@ -402,7 +417,7 @@ def sanitize_classified_signal(sig: ClassifiedShiftSignal) -> ClassifiedShiftSig
         summary=scrub_text(sig.summary.strip())[:400],
         severity=eff_severity,
         crystallize_skill_candidate=bool(sig.crystallize_skill_candidate),
-        details=scrubbed_details if isinstance(scrubbed_details, Mapping) else {},
+        details=scrubbed_details,
     )
 
 
@@ -428,7 +443,7 @@ def classify_shift_signals(
         try:
             extra = semantic_classifier.classify(_build_scrubbed_bundle(anomaly))
             candidates.extend(extra)
-        except Exception as exc:
+        except _SEMANTIC_CLASSIFIER_ERRORS as exc:
             _log.warning("semantic_shift_classifier_failed", error=str(exc))
     seen: set[tuple[str, str, str, str]] = set()
     deduped: list[ClassifiedShiftSignal] = []

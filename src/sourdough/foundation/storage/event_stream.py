@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import pathlib
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, Protocol
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Engine
@@ -94,6 +94,15 @@ def deserialize_envelope(raw: str) -> EventEnvelope:
     )
 
 
+class _DbapiCursor(Protocol):
+    def execute(self, sql: str) -> object: ...
+    def close(self) -> object: ...
+
+
+class _DbapiConnection(Protocol):
+    def cursor(self) -> _DbapiCursor: ...
+
+
 class SqlEventStreamStore:
     """SQLAlchemy 2.0 Core persistence backing SqlEventTransport & NATS event_outbox."""
 
@@ -109,7 +118,7 @@ class SqlEventStreamStore:
         if is_sqlite:
 
             @sa.event.listens_for(self._engine, "connect")
-            def _on_connect(dbapi_conn: Any, _rec: Any) -> None:
+            def _on_connect(dbapi_conn: _DbapiConnection, _rec: object) -> None:
                 cur = dbapi_conn.cursor()
                 try:
                     cur.execute("PRAGMA busy_timeout = 5000")

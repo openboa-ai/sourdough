@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 import os
 import pathlib
 import secrets
 import stat
 import tempfile
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
 from urllib.parse import urlencode
 
 from sourdough.company.connectors import ConnectorService
@@ -26,6 +25,7 @@ from sourdough.foundation.contracts.connector import OAuthConfig
 from sourdough.foundation.contracts.secrets import SecretStore
 from sourdough.foundation.contracts.types import Clock, SystemClock
 from sourdough.foundation.errors import PreconditionFailedError, ValidationFailedError
+from sourdough.foundation.json_codec import JsonObject, dump_json, parse_json_value
 from sourdough.foundation.telemetry import get_logger
 
 OAUTH_STATE_TTL_NS = 600 * 1_000_000_000
@@ -46,7 +46,7 @@ def _state_hash(state_tok: str) -> str:
     return hashlib.sha256(state_tok.encode("utf-8")).hexdigest()
 
 
-def _serialize_pending(state_hash: str, entry: _PendingOAuthState) -> dict[str, Any]:
+def _serialize_pending(state_hash: str, entry: _PendingOAuthState) -> JsonObject:
     return {
         "version": 1,
         "state_hash": state_hash,
@@ -66,8 +66,11 @@ def _serialize_pending(state_hash: str, entry: _PendingOAuthState) -> dict[str, 
     }
 
 
-def _deserialize_pending(raw: Any) -> tuple[str, _PendingOAuthState] | None:
-    if not isinstance(raw, dict) or not isinstance(raw.get("oauth"), dict):
+def _deserialize_pending(raw: object) -> tuple[str, _PendingOAuthState] | None:
+    if not isinstance(raw, dict):
+        return None
+    oa = raw.get("oauth")
+    if not isinstance(oa, dict):
         return None
     sh = raw.get("state_hash")
     cname = raw.get("connector_name")
@@ -81,11 +84,16 @@ def _deserialize_pending(raw: Any) -> tuple[str, _PendingOAuthState] | None:
         or isinstance(created, bool)
     ):
         return None
-    oa = raw["oauth"]
+    raw_scopes = oa.get("scopes")
+    scopes = (
+        tuple(str(s) for s in raw_scopes)
+        if isinstance(raw_scopes, Sequence) and not isinstance(raw_scopes, str)
+        else ()
+    )
     oauth = OAuthConfig(
         authorize_url=str(oa.get("authorize_url") or ""),
         token_url=str(oa.get("token_url") or ""),
-        scopes=tuple(str(s) for s in (oa.get("scopes") or ())),
+        scopes=scopes,
         pkce_required=bool(oa.get("pkce_required", True)),
         client_id=str(oa["client_id"]) if oa.get("client_id") else None,
         resource=str(oa["resource"]) if oa.get("resource") else None,
@@ -114,8 +122,8 @@ def _read_pkce_file_nofollow(path: pathlib.Path) -> tuple[str, _PendingOAuthStat
             return None
         fd_owned = False
         with os.fdopen(fd, "r", encoding="utf-8") as handle:
-            raw: Any = json.load(handle)
-    except OSError, json.JSONDecodeError:
+            raw: object = parse_json_value(handle.read())
+    except OSError, ValueError:
         return None
     finally:
         if fd_owned:
@@ -170,7 +178,7 @@ class _DurablePkceStateStore:
                 os.fchmod(fd, 0o600)
                 fd_owned = False
                 with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    json.dump(_serialize_pending(sh, entry), handle, sort_keys=True)
+                    handle.write(dump_json(_serialize_pending(sh, entry), sort_keys=True))
                     handle.write("\n")
                     handle.flush()
                     os.fsync(handle.fileno())
@@ -234,8 +242,8 @@ class ConnectorOAuthService:
                 return oauth
         rec = self._connectors.get_connector(name)
         for item in self._connectors.list_catalog():
-            if item.get("adapter_type") == rec.adapter_type and item.get("oauth_config"):
-                raw = item["oauth_config"]
+            raw = item.get("oauth_config")
+            if item.get("adapter_type") == rec.adapter_type and raw is not None:
                 return OAuthConfig(
                     authorize_url=str(raw["authorize_url"]),
                     token_url=str(raw.get("token_url") or ""),

@@ -288,19 +288,13 @@ def teaching_refusal(
     field: str,
     rule: str,
     expected: str,
-    *,
-    recovery: Sequence[Mapping[str, Any]] = (),
-    hint: str = "",
-    details: Mapping[str, Any] | None = None,
+    **opts: Unpack[ErrorOptions],
 ) -> ValidationFailedError:
     """Build a concise 1-sentence Teaching Refusal without ever echoing raw caller values."""
     clean_field = field.strip() or "input"
     clean_rule = rule.strip().rstrip(".") or "validation constraint"
     clean_expected = expected.strip().rstrip(".") or "a valid value"
     message = f"Field '{clean_field}' violates {clean_rule}; expected {clean_expected}."
-    return ValidationFailedError(
-        message,
-        hint=hint or f"Fix '{clean_field}' to match {clean_expected} and retry.",
-        recovery=recovery,
-        details=details,
-    )
+    hint = opts.get("hint") or f"Fix '{clean_field}' to match {clean_expected} and retry."
+    merged_opts: ErrorOptions = {**opts, "hint": hint}
+    return ValidationFailedError(message, **merged_opts)

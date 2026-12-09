@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, NotRequired, TypedDict, Unpack
 from urllib.parse import urlparse
 
 from sourdough.company.dispatch.context_vm import SessionDecision
@@ -42,10 +41,28 @@ from sourdough.foundation.errors import (
     ValidationFailedError,
 )
 from sourdough.foundation.inbox_payload import decode_inbox_payload, unwrap_inbox_data
+from sourdough.foundation.json_codec import parse_json_object
 
 ADAPTIVE_OUTCOME_THRESHOLD = 3
 ADAPTIVE_FEEDBACK_THRESHOLD = 2
 ADAPTIVE_SHIFT_THRESHOLD = 10
+
+
+class WakeContextBuildOptions(TypedDict):
+    """Keyword options for build_wake_context_options."""
+
+    is_cons: bool
+    authorized_actions: Sequence[str]
+    executive_agent_id: NotRequired[str]
+    clock: NotRequired[Clock | None]
+
+
+class AdaptiveConsolidationOptions(TypedDict):
+    """Target agent, shift, and timestamp options for maybe_build_adaptive_consolidation_spec."""
+
+    agent_id: str
+    shift_id: str
+    finished_ns: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,13 +204,13 @@ def to_shift_triggers(items: Sequence[InboxItemRecord]) -> tuple[ShiftTriggerEve
 def build_wake_context_options(
     agent: AgentRecord,
     decision: SessionDecision,
-    *,
-    is_cons: bool,
-    authorized_actions: Sequence[str],
-    executive_agent_id: str = DEFAULT_EXECUTIVE_AGENT_ID,
-    clock: Clock | None = None,
+    **opts: Unpack[WakeContextBuildOptions],
 ) -> WakeContextOptions:
     """Build WakeContextOptions for employee radar, Institutional Pulse & MEMORY.md hydration."""
+    is_cons = opts["is_cons"]
+    authorized_actions = opts["authorized_actions"]
+    executive_agent_id = opts.get("executive_agent_id", DEFAULT_EXECUTIVE_AGENT_ID)
+    clock = opts.get("clock")
     return WakeContextOptions(
         agent_id=agent.agent_id,
         agent_dir=agent.agent_dir,
@@ -412,10 +429,7 @@ def load_agent_consolidation_outcomes(
         pairs = ro.collab.list_outcomes_for_agent(agent_id, after_entry_id=after_entry_id, limit=50)
     out: list[ConsolidationOutcomeInput] = []
     for entry, work in pairs:
-        try:
-            meta = json.loads(entry.meta_json or "{}")
-        except json.JSONDecodeError:
-            meta = {}
+        meta = parse_json_object(entry.meta_json)
         out.append(
             ConsolidationOutcomeInput(
                 entry_id=entry.entry_id,
@@ -425,7 +439,7 @@ def load_agent_consolidation_outcomes(
                 outcome_status=work.outcome_status,
                 summary=work.outcome_summary,
                 body=entry.body,
-                meta=meta if isinstance(meta, dict) else {},
+                meta=meta,
                 created_at_ns=entry.created_at_ns,
             )
         )
@@ -477,11 +491,12 @@ def maybe_build_adaptive_consolidation_spec(
     state: StateStore,
     sessions: SessionStore | None,
     consolidation: ConsolidationPlannerPort | None,
-    agent_id: str,
-    shift_id: str,
-    finished_ns: int,
+    **opts: Unpack[AdaptiveConsolidationOptions],
 ) -> LifecycleEventSpec | None:
     """Emit adaptive memory.consolidation_due when outcomes>=3, feedback>=2, or shifts>=10."""
+    agent_id = opts["agent_id"]
+    shift_id = opts["shift_id"]
+    finished_ns = opts["finished_ns"]
     if consolidation is None or sessions is None:
         return None
     with state.begin_read() as ro:
@@ -541,14 +556,7 @@ def collect_post_shift_consolidation_specs(
 ) -> list[LifecycleEventSpec]:
     """Finalize consolidation cursor/diversion and trigger adaptive Dreaming if due."""
     specs: list[LifecycleEventSpec] = []
-    flagged = finalize_consolidation_outcome(
-        consolidation=inp.consolidation,
-        agent_id=inp.agent_id,
-        shift_id=inp.shift_id,
-        result=inp.result,
-        cons_plan=inp.cons_plan,
-        finished_ns=inp.finished_ns,
-    )
+    flagged = finalize_consolidation_outcome(inp)
     if flagged is not None:
         specs.append(flagged)
     if not inp.claimed_is_cons and inp.result.status == "succeeded" and not inp.result.no_op:
@@ -566,15 +574,15 @@ def collect_post_shift_consolidation_specs(
 
 
 def finalize_consolidation_outcome(
-    *,
-    consolidation: ConsolidationPlannerPort | None,
-    agent_id: str,
-    shift_id: str,
-    result: ShiftExecutionResult,
-    cons_plan: ConsolidationPlan | None,
-    finished_ns: int,
+    inp: PostShiftConsolidationInput,
 ) -> LifecycleEventSpec | None:
     """Record diversion or advance consolidation cursors; return optional flagged event spec."""
+    consolidation = inp.consolidation
+    agent_id = inp.agent_id
+    shift_id = inp.shift_id
+    result = inp.result
+    cons_plan = inp.cons_plan
+    finished_ns = inp.finished_ns
     if result.consolidation_diverted_branch:
         if consolidation is not None:
             consolidation.record_diversion(

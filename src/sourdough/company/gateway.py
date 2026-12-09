@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import difflib
-import json
 import threading
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Protocol, TypedDict, Unpack
 
 import structlog
 
@@ -38,10 +37,12 @@ from sourdough.foundation.errors import (
     SourdoughError,
     ThrashingDetectedError,
 )
+from sourdough.foundation.json_codec import JsonMapping, JsonObject, dump_json, json_dict
 from sourdough.foundation.telemetry import current_trace_id
 
 DEFAULT_REPEAT_THRESHOLD = 3
 MAX_TRACED_ACTIONS_PER_SHIFT = 128
+_HOOK_BOUNDARY_ERRORS = (SourdoughError, OSError, TimeoutError, RuntimeError, ValueError, TypeError)
 
 
 class DynamicConnectorBridge(Protocol):
@@ -51,13 +52,13 @@ class DynamicConnectorBridge(Protocol):
 
     def list_connector_candidates(
         self,
-    ) -> Sequence[tuple[ActionDescriptor, str | None, Mapping[str, Any]]]: ...
+    ) -> Sequence[tuple[ActionDescriptor, str | None, JsonMapping]]: ...
 
     def resolve_connector_action(
-        self, action: str, *, args: Mapping[str, Any] | None = None
-    ) -> tuple[ActionDescriptor, str, Mapping[str, Any]] | None: ...
+        self, action: str, *, args: JsonMapping | None = None
+    ) -> tuple[ActionDescriptor, str, JsonMapping] | None: ...
 
-    async def invoke_connector_action(self, request: ActionCallRequest) -> Mapping[str, Any]: ...
+    async def invoke_connector_action(self, request: ActionCallRequest) -> JsonMapping: ...
 
 
 class _ToolRepeatGuard:
@@ -68,10 +69,10 @@ class _ToolRepeatGuard:
         self._lock = threading.Lock()
         self._state: dict[str, tuple[str, int]] = {}
 
-    def check_and_record(self, shift_id: str | None, action: str, args: Mapping[str, Any]) -> None:
+    def check_and_record(self, shift_id: str | None, action: str, args: JsonMapping) -> None:
         if not shift_id:
             return
-        fingerprint = f"{action}:{json.dumps(dict(args), sort_keys=True, ensure_ascii=False)}"
+        fingerprint = f"{action}:{dump_json(dict(args), sort_keys=True, ensure_ascii=False)}"
         with self._lock:
             prev_fp, count = self._state.get(shift_id, ("", 0))
             next_count = count + 1 if prev_fp == fingerprint else 1
@@ -160,7 +161,7 @@ def _is_board_read_only_call(
     return False
 
 
-def _extract_connector_name(action: str, args: Mapping[str, Any] | None = None) -> str | None:
+def _extract_connector_name(action: str, args: JsonMapping | None = None) -> str | None:
     if action == "connector.view":
         raw = args.get("connector_name") if isinstance(args, Mapping) else None
         return raw.strip() if isinstance(raw, str) and raw.strip() else None
@@ -170,18 +171,16 @@ def _extract_connector_name(action: str, args: Mapping[str, Any] | None = None) 
     return None
 
 
-def _resolve_result_provenance(
-    request: ActionCallRequest, data: Mapping[str, Any]
-) -> dict[str, Any] | None:
+def _resolve_result_provenance(request: ActionCallRequest, data: JsonMapping) -> JsonObject | None:
     """Resolve top-level meta.provenance for connector actions, connector views & artifact reads."""
     conn_name = _extract_connector_name(request.action, request.args)
     if conn_name is not None:
         return {"trust": "untrusted_external", "source": f"connector:{conn_name}"}
     raw_prov = data.get("provenance")
     if isinstance(raw_prov, Mapping):
-        return dict(raw_prov)
+        return json_dict(raw_prov)
     if data.get("trust") == "untrusted_external" and isinstance(data.get("source"), str):
-        prov: dict[str, Any] = {"trust": "untrusted_external", "source": data["source"]}
+        prov: JsonObject = {"trust": "untrusted_external", "source": data["source"]}
         raw_sources = data.get("sources")
         if isinstance(raw_sources, list):
             prov["sources"] = list(raw_sources)
@@ -196,7 +195,25 @@ class ActionGatewayHooks:
     audit: AuditService | None = None
     on_shift_action: Callable[[str, str, ShiftActionTrace], object] | None = None
     approvals: ApprovalService | None = None
-    budget_notice_provider: Callable[[str, str | None], Mapping[str, Any] | None] | None = None
+    budget_notice_provider: Callable[[str, str | None], JsonMapping | None] | None = None
+
+
+class ActionGatewayOptions(TypedDict, total=False):
+    """Optional bridge, fencing, repeat-guard, and hook configuration for ActionGateway."""
+
+    connector_bridge: DynamicConnectorBridge | None
+    fencing_validator: Callable[[str, int], None] | None
+    repeat_threshold: int
+    hooks: ActionGatewayHooks | None
+
+
+@dataclass(frozen=True, slots=True)
+class _AuthorizedDispatchSpec:
+    descriptor: ActionDescriptor
+    resource: str
+    context: JsonMapping
+    handler: Callable[[ActionCallRequest], Awaitable[JsonMapping]]
+    mutating: bool | None = None
 
 
 class ActionGateway:
@@ -208,18 +225,17 @@ class ActionGateway:
         catalog: Mapping[str, ActionSpec],
         policies: PolicyService,
         pause: OperationalPauseService,
-        connector_bridge: DynamicConnectorBridge | None = None,
-        fencing_validator: Callable[[str, int], None] | None = None,
-        repeat_threshold: int = DEFAULT_REPEAT_THRESHOLD,
-        hooks: ActionGatewayHooks | None = None,
+        **opts: Unpack[ActionGatewayOptions],
     ) -> None:
-        h = hooks or ActionGatewayHooks()
+        h = opts.get("hooks") or ActionGatewayHooks()
         self._catalog = dict(catalog)
         self._policies = policies
         self._pause = pause
-        self._connectors = connector_bridge
-        self._fencing_validator = fencing_validator
-        self._repeat_guard = _ToolRepeatGuard(threshold=repeat_threshold)
+        self._connectors = opts.get("connector_bridge")
+        self._fencing_validator = opts.get("fencing_validator")
+        self._repeat_guard = _ToolRepeatGuard(
+            threshold=opts.get("repeat_threshold", DEFAULT_REPEAT_THRESHOLD)
+        )
         self._action_recorder = _ShiftActionRecorder()
         self._on_shift_action: Callable[[str, str, ShiftActionTrace], object] | None = (
             h.on_shift_action
@@ -234,7 +250,7 @@ class ActionGateway:
             agent_id = _extract_agent_id(request.actor_id) or request.actor_id
             try:
                 self._on_shift_action(agent_id, request.shift_id, trace)
-            except Exception as exc:
+            except _HOOK_BOUNDARY_ERRORS as exc:
                 structlog.get_logger().warning(
                     "shift_action_observer_failed",
                     shift_id=request.shift_id,
@@ -333,12 +349,12 @@ class ActionGateway:
             )
         return desc
 
-    def _resolve_budget_meta(self, request: ActionCallRequest) -> dict[str, Any]:
+    def _resolve_budget_meta(self, request: ActionCallRequest) -> JsonObject:
         if self._budget_notice_provider is None:
             return {}
         try:
             notice = self._budget_notice_provider(request.actor_id, request.shift_id)
-        except Exception as exc:
+        except _HOOK_BOUNDARY_ERRORS as exc:
             structlog.get_logger().warning("budget_notice_provider_failed", error=str(exc))
             return {}
         return {"budget_notice": dict(notice)} if notice else {}
@@ -348,7 +364,7 @@ class ActionGateway:
         request: ActionCallRequest,
         *,
         resource: str,
-        context: Mapping[str, Any],
+        context: JsonMapping,
     ) -> tuple[ActionCallResult | None, str | None]:
         decision = self._policies.authorize(
             actor_id=request.actor_id,
@@ -455,20 +471,15 @@ class ActionGateway:
     async def _run_authorized(
         self,
         request: ActionCallRequest,
-        *,
-        descriptor: ActionDescriptor,
-        resource: str,
-        context: Mapping[str, Any],
-        handler: Callable[[ActionCallRequest], Awaitable[Mapping[str, Any]]],
-        mutating: bool | None = None,
+        spec: _AuthorizedDispatchSpec,
     ) -> ActionCallResult:
         eff_mutating = (
-            descriptor.mutating if mutating is None else mutating
+            spec.descriptor.mutating if spec.mutating is None else spec.mutating
         ) and not request.dry_run
         consumed_approval_id: str | None = None
         try:
             pending_result, consumed_approval_id = await self._authorize_or_request_approval(
-                request, resource=resource, context=context
+                request, resource=spec.resource, context=spec.context
             )
             if pending_result is not None:
                 self._record_shift_action(
@@ -477,12 +488,12 @@ class ActionGateway:
                         action=request.action,
                         mutating=False,
                         outcome="allowed",
-                        resource=resource,
+                        resource=spec.resource,
                     ),
                 )
                 return pending_result
             self._repeat_guard.check_and_record(request.shift_id, request.action, request.args)
-            data = await handler(request)
+            data = await spec.handler(request)
         except (PolicyDeniedError, ThrashingDetectedError) as exc:
             self._mark_consumed_failed(consumed_approval_id, exc.message)
             if isinstance(exc, ThrashingDetectedError) and self._audit is not None:
@@ -490,7 +501,7 @@ class ActionGateway:
                     AuditEventInput(
                         actor_id=request.actor_id,
                         action=request.action,
-                        resource=resource,
+                        resource=spec.resource,
                         outcome="denied",
                         reason_code="thrashing_detected",
                         shift_id=request.shift_id,
@@ -503,7 +514,7 @@ class ActionGateway:
                     mutating=eff_mutating,
                     outcome="denied",
                     error_code=exc.code.value,
-                    resource=resource,
+                    resource=spec.resource,
                 ),
             )
             raise
@@ -521,7 +532,7 @@ class ActionGateway:
                     mutating=eff_mutating,
                     outcome="error",
                     error_code=exc.code.value,
-                    resource=resource,
+                    resource=spec.resource,
                 ),
             )
             raise
@@ -536,7 +547,7 @@ class ActionGateway:
                 action=request.action,
                 mutating=eff_mutating,
                 outcome="allowed",
-                resource=resource,
+                resource=spec.resource,
             ),
         )
         return ActionCallResult(
@@ -600,11 +611,13 @@ class ActionGateway:
             is_ro = spec.is_read_only_fn is not None and bool(spec.is_read_only_fn(request.args))
             return await self._run_authorized(
                 request,
-                descriptor=spec.descriptor,
-                resource=resource,
-                context=context,
-                handler=spec.handler,
-                mutating=spec.descriptor.mutating and not is_ro,
+                _AuthorizedDispatchSpec(
+                    descriptor=spec.descriptor,
+                    resource=resource,
+                    context=context,
+                    handler=spec.handler,
+                    mutating=spec.descriptor.mutating and not is_ro,
+                ),
             )
 
         if self._connectors is not None:
@@ -613,10 +626,12 @@ class ActionGateway:
                 desc, resource, context = resolved
                 return await self._run_authorized(
                     request,
-                    descriptor=desc,
-                    resource=resource,
-                    context=context,
-                    handler=self._connectors.invoke_connector_action,
+                    _AuthorizedDispatchSpec(
+                        descriptor=desc,
+                        resource=resource,
+                        context=context,
+                        handler=self._connectors.invoke_connector_action,
+                    ),
                 )
 
         raise self._fuzzy_unknown_error(request.actor_id, request.action)

@@ -27,7 +27,9 @@ from sourdough.foundation.errors import (
 )
 from sourdough.runtime.repos.branches import branch_changed_files_and_sha, list_git_branches
 from sourdough.runtime.repos.direct_write import (
+    LocalCommitRequest,
     LocalRepoWriteCtx,
+    RepoRollbackRequest,
     get_local_blob_sha,
     rollback_local_repo_path,
     write_local_repo_file,
@@ -67,23 +69,20 @@ class LocalGitRepoStore:
             timeout=60.0,
         )
 
-    def _commit_and_push(
-        self,
-        wt: pathlib.Path,
-        *,
-        author_name: str,
-        author_email: str,
-        message: str,
-        allow_empty: bool = False,
-        branch: str | None = None,
-    ) -> str:
-        cmd = ["-c", f"user.name={author_name}", "-c", f"user.email={author_email}", "commit"]
-        if allow_empty:
+    def _commit_and_push(self, wt: pathlib.Path, spec: LocalCommitRequest) -> str:
+        cmd = [
+            "-c",
+            f"user.name={spec.author_name}",
+            "-c",
+            f"user.email={spec.author_email}",
+            "commit",
+        ]
+        if spec.allow_empty:
             cmd.append("--allow-empty")
-        cmd.extend(["-m", message])
+        cmd.extend(["-m", spec.message])
         self._git(cmd, cwd=wt)
         self._git(
-            ["push", "origin", branch or self.default_branch],
+            ["push", "origin", spec.branch or self.default_branch],
             cwd=wt,
             env_extra={"SOURDOUGH_BYPASS_HOOK": "1"},
         )
@@ -154,7 +153,10 @@ class LocalGitRepoStore:
                     else "chore(repo): seed missing files"
                 )
                 return self._commit_and_push(
-                    wt, author_name=author_name, author_email=author_email, message=msg
+                    wt,
+                    LocalCommitRequest(
+                        author_name=author_name, author_email=author_email, message=msg
+                    ),
                 )
 
     def list_files(self, *, ref: str = "main", prefix: str = "") -> Sequence[RepoFileEntry]:
@@ -216,11 +218,13 @@ class LocalGitRepoStore:
     ) -> str:
         return rollback_local_repo_path(
             self._write_ctx(),
-            path_prefix=path_prefix,
-            target_sha=target_sha,
-            actor_name=actor_name,
-            actor_email=actor_email,
-            reason=reason,
+            RepoRollbackRequest(
+                path_prefix=path_prefix,
+                target_sha=target_sha,
+                actor_name=actor_name,
+                actor_email=actor_email,
+                reason=reason,
+            ),
         )
 
     def _branch_changed_files(self, branch: str) -> tuple[tuple[str, ...], str]:

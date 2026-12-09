@@ -6,13 +6,48 @@ import base64
 import struct
 import threading
 import time
-from typing import Any
+from collections.abc import Mapping
+from typing import Any, Protocol
+
+import httpx
 
 from sourdough.foundation.contracts.sandbox import ExecResult
-from sourdough.foundation.errors import DomainRefused, ValidationFailedError
+from sourdough.foundation.errors import DomainRefused, SourdoughError, ValidationFailedError
 from sourdough.foundation.telemetry import get_logger
 
 _DEMUX_HEADER_LEN = 8
+_DOCKER_EXEC_ERRORS = (
+    SourdoughError,
+    httpx.HTTPError,
+    OSError,
+    TimeoutError,
+    RuntimeError,
+    ValueError,
+    KeyError,
+)
+
+
+class DockerExecApiProto(Protocol):
+    """Minimal Docker Engine exec API surface used by DockerExecHandle."""
+
+    def exec_start(
+        self, exec_id: str, *, demux: bool = True, stream: bool = False
+    ) -> tuple[bytes, bytes] | bytes: ...
+
+    def exec_inspect(self, exec_id: str) -> Mapping[str, Any]: ...
+
+
+class DockerExecClientProto(Protocol):
+    """Docker client subset exposing `.api` for exec streaming and inspection."""
+
+    @property
+    def api(self) -> DockerExecApiProto: ...
+
+
+class DockerContainerExecProto(Protocol):
+    """Docker container subset supporting synchronous `exec_run`."""
+
+    def exec_run(self, cmd: list[str]) -> tuple[int, bytes]: ...
 
 
 def demux_docker_stream(raw: bytes) -> tuple[bytes, bytes]:
@@ -58,7 +93,9 @@ _WRITE_CHUNK_PY = (
 )
 
 
-def write_container_file(container: Any, sandbox_path: str, content: bytes) -> None:
+def write_container_file(
+    container: DockerContainerExecProto, sandbox_path: str, content: bytes
+) -> None:
     """Atomically write bytes to an absolute path inside a running container via chunked exec."""
     if not sandbox_path.startswith("/"):
         raise ValidationFailedError("sandbox_path must be an absolute path inside the sandbox.")
@@ -89,7 +126,13 @@ def write_container_file(container: Any, sandbox_path: str, content: bytes) -> N
 class DockerExecHandle:
     """Handle wrapping a Docker API exec instance with real process-group kill semantics."""
 
-    def __init__(self, client: Any, container: Any, exec_id: str, timeout_seconds: float) -> None:
+    def __init__(
+        self,
+        client: DockerExecClientProto,
+        container: DockerContainerExecProto,
+        exec_id: str,
+        timeout_seconds: float,
+    ) -> None:
         self._client = client
         self._container = container
         self.exec_id = exec_id
@@ -122,7 +165,7 @@ class DockerExecHandle:
                 stdout = output
             inspect = self._client.api.exec_inspect(self.exec_id)
             exit_code = int(inspect.get("ExitCode", 0))
-        except Exception as exc:
+        except _DOCKER_EXEC_ERRORS as exc:
             stderr = f"docker exec error: {exc}".encode()
             cancelled = self._cancelled.is_set()
             exit_code = 137 if cancelled else 1
@@ -147,7 +190,7 @@ class DockerExecHandle:
                     f"kill -KILL -{pid} 2>/dev/null || kill -KILL {pid} 2>/dev/null || true"
                 )
                 self._container.exec_run(["/bin/sh", "-c", kill_cmd])
-        except Exception as exc:
+        except _DOCKER_EXEC_ERRORS as exc:
             self._logger.warning("docker_exec_kill_failed", exec_id=self.exec_id, error=str(exc))
             return
 

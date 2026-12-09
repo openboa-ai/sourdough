@@ -4,21 +4,20 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from typing import Unpack
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection
 
+from sourdough.foundation.contracts.state import WorkQueryOptions
 from sourdough.foundation.contracts.state_models import (
     WorkEntryKind,
     WorkEntryRecord,
     WorkExecutionStats,
     WorkItemRecord,
-    WorkKind,
-    WorkOutcomeStatus,
     WorkQueryFilter,
     WorkRelationKind,
     WorkRelationRecord,
-    WorkStatus,
     WorkSubtreeUsage,
 )
 from sourdough.foundation.contracts.types import normalize_usd_micro
@@ -107,23 +106,17 @@ class SqlCollabStore:
 
     def list_work_items(
         self,
-        *,
-        status: WorkStatus | None = None,
-        assignee_id: str | None = None,
-        kind: WorkKind | None = None,
-        outcome_status: WorkOutcomeStatus | None = None,
-        parent_id: str | None = None,
-        limit: int = 20,
+        **opts: Unpack[WorkQueryOptions],
     ) -> Sequence[WorkItemRecord]:
         return query_work_items(
             self._conn,
             WorkQueryFilter(
-                status=status,
-                assignee_id=assignee_id,
-                kind=kind,
-                outcome_status=outcome_status,
-                parent_id=parent_id,
-                limit=limit,
+                status=opts.get("status"),
+                assignee_id=opts.get("assignee_id"),
+                kind=opts.get("kind"),
+                outcome_status=opts.get("outcome_status"),
+                parent_id=opts.get("parent_id"),
+                limit=opts.get("limit", 20),
             ),
         )
 

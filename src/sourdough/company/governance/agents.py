@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, TypedDict, Unpack
 
 if TYPE_CHECKING:
-    from sourdough.company.budgets import BudgetOverrideRequest, CompanyBudgetGuard
+    from sourdough.company.budgets import (
+        BudgetOverrideEntry,
+        BudgetOverrideRequest,
+        CompanyBudgetGuard,
+    )
 
 from sourdough.company.governance.audit import AuditEventInput, AuditService
 from sourdough.company.governance.identity import (
@@ -44,6 +47,7 @@ from sourdough.foundation.errors import (
     PolicyDeniedError,
     ValidationFailedError,
 )
+from sourdough.foundation.json_codec import dump_json
 
 DEFAULT_EXECUTIVE_AGENT_ID = "ceo"
 _AGENT_ID_RE = AGENT_ID_RE
@@ -134,6 +138,26 @@ class AgentServiceHooks:
     ids: IdGenerator | None = None
 
 
+class AgentUpdateOptions(TypedDict, total=False):
+    """Optional mutable fields accepted by AgentService.update."""
+
+    execution_profile_ref: str | None
+    mission: str | None
+    role: str | None
+    budget_override: BudgetOverrideRequest | None
+
+
+@dataclass(frozen=True, slots=True)
+class _HireContext:
+    """Resolved hire transaction context shared across policy and lifecycle helpers."""
+
+    req: HireAgentInput
+    subject: str
+    now_ns: int
+    boundary_ids: tuple[str, ...]
+    grant_ids: tuple[str, ...]
+
+
 def _resolve_profile(config: RuntimeConfig, profile_ref: str) -> ExecutionProfileConfig:
     profile = config.execution_profiles.get(profile_ref)
     if profile is None:
@@ -146,14 +170,15 @@ def _resolve_profile(config: RuntimeConfig, profile_ref: str) -> ExecutionProfil
 
 def _provision_default_lifecycle(
     uow: UnitOfWork,
+    ctx: _HireContext,
     *,
-    agent_id: str,
-    actor_id: str,
     active_count: int,
-    now_ns: int,
     ids: IdGenerator,
 ) -> None:
     """Provision scoped sync-conflict sub and universal 2-rhythm timers."""
+    agent_id = ctx.req.agent_id
+    actor_id = ctx.req.actor_id
+    now_ns = ctx.now_ns
     uow.scheduler.upsert_subscription(
         EventSubscriptionRecord(
             subscription_id=ids.new_id("sub"),
@@ -182,7 +207,7 @@ def _provision_default_lifecycle(
                 label="work-checkin",
                 due_at_ns=checkin_due,
                 timezone="UTC",
-                payload_json=json.dumps(
+                payload_json=dump_json(
                     {"kind": "work_checkin", "skill": "proactive-operations"}, sort_keys=True
                 ),
                 status="active",
@@ -205,7 +230,7 @@ def _provision_default_lifecycle(
                 label="dreaming",
                 due_at_ns=dream_due,
                 timezone="UTC",
-                payload_json=json.dumps(
+                payload_json=dump_json(
                     {"topic": "memory.consolidation_due", "min_shifts": 3}, sort_keys=True
                 ),
                 status="active",
@@ -269,53 +294,40 @@ class AgentService:
     def _verify_hire_delegation(
         self,
         uow: UnitOfWork,
-        req: HireAgentInput,
+        ctx: _HireContext,
         cfg: RuntimeConfig,
-        now_ns: int,
-        *,
-        boundary_ids: tuple[str, ...],
-        grant_ids: tuple[str, ...],
     ) -> None:
-        delegator = load_resolved_bindings(uow, req.actor_id, now_ns=now_ns)
+        delegator = load_resolved_bindings(uow, ctx.req.actor_id, now_ns=ctx.now_ns)
         for pid, kind in (
-            *((p, "boundary") for p in boundary_ids),
-            *((p, "grant") for p in grant_ids),
+            *((p, "boundary") for p in ctx.boundary_ids),
+            *((p, "grant") for p in ctx.grant_ids),
         ):
             k: Literal["boundary", "grant"] = "boundary" if kind == "boundary" else "grant"
             verify_non_escalating_delegation(
                 delegator_bindings=delegator,
                 candidate_statements=uow.policies.list_statements(pid),
-                candidate_resource_scope=req.resource_scope,
+                candidate_resource_scope=ctx.req.resource_scope,
                 company_denied_actions=cfg.company.denied_actions,
-                now_ns=now_ns,
+                now_ns=ctx.now_ns,
                 target_binding_kind=k,
             )
 
-    def _bind_hire_policies(
-        self,
-        uow: UnitOfWork,
-        req: HireAgentInput,
-        subject: str,
-        now_ns: int,
-        *,
-        boundary_ids: tuple[str, ...],
-        grant_ids: tuple[str, ...],
-    ) -> None:
+    def _bind_hire_policies(self, uow: UnitOfWork, ctx: _HireContext) -> None:
         groups: tuple[tuple[Literal["grant", "boundary"], tuple[str, ...], str], ...] = (
-            ("boundary", boundary_ids, "hire_boundary"),
-            ("grant", grant_ids, "hire_grant"),
+            ("boundary", ctx.boundary_ids, "hire_boundary"),
+            ("grant", ctx.grant_ids, "hire_grant"),
         )
         for kind, pids, reason in groups:
             for pid in pids:
                 uow.policies.bind_policy(
                     PolicyBindingRecord(
                         binding_id=self._ids.new_id("bnd"),
-                        subject_id=subject,
+                        subject_id=ctx.subject,
                         policy_id=pid,
                         binding_kind=kind,
-                        resource_scope=req.resource_scope,
-                        granted_by=req.actor_id,
-                        created_at_ns=now_ns,
+                        resource_scope=ctx.req.resource_scope,
+                        granted_by=ctx.req.actor_id,
+                        created_at_ns=ctx.now_ns,
                         reason=reason,
                     )
                 )
@@ -351,12 +363,17 @@ class AgentService:
         subject = f"agent:{req.agent_id}"
 
         with self._state.begin_write() as uow:
-            boundary_ids = tuple(self._resolve_policy_id(uow, p) for p in req.boundary_policy_ids)
-            grant_ids = tuple(self._resolve_policy_id(uow, p) for p in req.grant_policy_ids)
+            hire_ctx = _HireContext(
+                req=req,
+                subject=subject,
+                now_ns=now_ns,
+                boundary_ids=tuple(
+                    self._resolve_policy_id(uow, p) for p in req.boundary_policy_ids
+                ),
+                grant_ids=tuple(self._resolve_policy_id(uow, p) for p in req.grant_policy_ids),
+            )
             if not is_board:
-                self._verify_hire_delegation(
-                    uow, req, cfg, now_ns, boundary_ids=boundary_ids, grant_ids=grant_ids
-                )
+                self._verify_hire_delegation(uow, hire_ctx, cfg)
             active_agents = uow.agents.list(status="active")
             ident = validate_or_allocate_identity(
                 active_agents,
@@ -379,16 +396,9 @@ class AgentService:
                 created_at_ns=now_ns,
             )
             uow.agents.insert(agent)
-            self._bind_hire_policies(
-                uow, req, subject, now_ns, boundary_ids=boundary_ids, grant_ids=grant_ids
-            )
+            self._bind_hire_policies(uow, hire_ctx)
             _provision_default_lifecycle(
-                uow,
-                agent_id=agent.agent_id,
-                actor_id=req.actor_id,
-                active_count=len(active_agents),
-                now_ns=now_ns,
-                ids=self._ids,
+                uow, hire_ctx, active_count=len(active_agents), ids=self._ids
             )
             if self._audit is not None:
                 self._audit.record_in_uow(
@@ -425,23 +435,20 @@ class AgentService:
         self,
         agent_id: str,
         *,
-        execution_profile_ref: str | None = None,
-        mission: str | None = None,
-        role: str | None = None,
         actor_id: str,
-        budget_override: BudgetOverrideRequest | None = None,
+        **opts: Unpack[AgentUpdateOptions],
     ) -> AgentRecord:
         """Update same-provider profile/mission/role & optional budget override atomically."""
         cfg = self._config_provider()
         now_ns = self._clock.now_ns()
-        committed_override: tuple[str, dict[str, object]] | None = None
+        committed_override: tuple[str, BudgetOverrideEntry] | None = None
         with self._state.begin_write() as uow:
             existing = uow.agents.get(agent_id)
             if existing is None:
                 raise NotFoundError(f"Agent '{agent_id}' not found.")
             if existing.status != "active":
                 raise DomainRefused(f"Retired agent '{agent_id}' cannot be updated.")
-            next_ref = execution_profile_ref or existing.execution_profile_ref
+            next_ref = opts.get("execution_profile_ref") or existing.execution_profile_ref
             profile = _resolve_profile(cfg, next_ref)
             if profile.adapter != existing.adapter or profile.provider != existing.provider:
                 raise DomainRefused(
@@ -450,11 +457,14 @@ class AgentService:
                     f"{profile.adapter}/{profile.provider} (immutable identity).",
                     hint="Retire this employee and hire a new employee for a different provider.",
                 )
-            next_mission = existing.mission if mission is None else mission
-            next_role = existing.role if role is None else role.strip()
+            raw_mission = opts.get("mission")
+            raw_role = opts.get("role")
+            next_mission = existing.mission if raw_mission is None else raw_mission
+            next_role = existing.role if raw_role is None else raw_role.strip()
             updated = uow.agents.update_profile_and_mission(
                 agent_id, execution_profile_ref=next_ref, mission=next_mission, role=next_role
             )
+            budget_override = opts.get("budget_override")
             if budget_override is not None:
                 if self._budget_guard is None:
                     raise DomainRefused("Budget guard is not configured on this Control Plane.")

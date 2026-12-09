@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, TypedDict, Unpack, runtime_checkable
 
 from pydantic import BaseModel
 
@@ -104,6 +104,15 @@ class HttpResponse:
     body: bytes
 
 
+class HttpRequestOptions(TypedDict, total=False):
+    """Optional headers, payload, and timeout parameters for outbound connector HTTP calls."""
+
+    headers: Mapping[str, str] | None
+    json_body: object
+    content: bytes | None
+    timeout_seconds: float
+
+
 class HttpClient(Protocol):
     """SSRF-enforcing HTTP client injected by ConnectorService (atomic resolve-and-pin)."""
 
@@ -111,11 +120,7 @@ class HttpClient(Protocol):
         self,
         method: str,
         url: str,
-        *,
-        headers: Mapping[str, str] | None = None,
-        json_body: Any = None,
-        content: bytes | None = None,
-        timeout_seconds: float = 30.0,
+        **opts: Unpack[HttpRequestOptions],
     ) -> HttpResponse: ...
 
 

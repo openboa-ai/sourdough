@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import functools
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal, TypedDict, Unpack
 
 from pydantic import Field, StrictInt, model_validator
 
@@ -25,11 +24,30 @@ from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescri
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import AgentRecord, AgentStatus
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
-from sourdough.foundation.errors import DomainRefused
+from sourdough.foundation.errors import DomainRefused, SourdoughError
+from sourdough.foundation.json_codec import JsonMapping, JsonObject, parse_json_object
 from sourdough.foundation.telemetry import get_logger
 
 _log = get_logger("sourdough.handlers.governance")
 _IMMUTABLE_AGENT_KEYS = ("name", "avatar", "avatar_type", "avatar_color")
+
+
+class GovernanceActionsOptions(TypedDict, total=False):
+    """Optional event transport, clock, and ID generator for build_governance_actions."""
+
+    transport: EventTransport | None
+    clock: Clock | None
+    ids: IdGenerator | None
+
+
+@dataclass(frozen=True, slots=True)
+class _GovernanceRuntime:
+    """Collaborators bound into mutating agent governance handlers."""
+
+    agents: AgentService
+    transport: EventTransport | None
+    clk: Clock
+    idg: IdGenerator
 
 
 class AgentListArgs(ActionArgsModel):
@@ -92,7 +110,7 @@ class AgentUpdateArgs(ActionArgsModel):
 
     @model_validator(mode="before")
     @classmethod
-    def _reject_immutable_identity_fields(cls, raw: Any) -> Any:
+    def _reject_immutable_identity_fields(cls, raw: object) -> object:
         if isinstance(raw, Mapping):
             aid = str(raw.get("agent_id") or "")
             for forbidden in _IMMUTABLE_AGENT_KEYS:
@@ -107,7 +125,7 @@ class AgentUpdateArgs(ActionArgsModel):
         return raw
 
 
-def _serialize_agent(a: AgentRecord) -> dict[str, Any]:
+def _serialize_agent(a: AgentRecord) -> JsonObject:
     return {
         "agent_id": a.agent_id,
         "name": a.name,
@@ -127,22 +145,16 @@ class _AgentEventSpec:
     topic: str
     actor_id: str
     agent_id: str
-    payload: Mapping[str, Any]
+    payload: JsonMapping
     target_ids: tuple[str, ...] = ()
 
 
-async def _emit_agent_event(
-    transport: EventTransport | None,
-    spec: _AgentEventSpec,
-    *,
-    clk: Clock,
-    idg: IdGenerator,
-) -> None:
-    if transport is None:
+async def _emit_agent_event(rt: _GovernanceRuntime, spec: _AgentEventSpec) -> None:
+    if rt.transport is None:
         return
-    ev_id = idg.new_id("ev")
+    ev_id = rt.idg.new_id("ev")
     try:
-        await transport.publish(
+        await rt.transport.publish(
             EventEnvelope(
                 event_id=ev_id,
                 topic=spec.topic,
@@ -151,11 +163,11 @@ async def _emit_agent_event(
                 resource_ref=f"agent:{spec.agent_id}",
                 target_ids=spec.target_ids,
                 dedupe_key=f"{spec.topic}:{ev_id}",
-                occurred_at_ns=clk.now_ns(),
+                occurred_at_ns=rt.clk.now_ns(),
                 payload=dict(spec.payload),
             )
         )
-    except Exception as exc:
+    except (SourdoughError, OSError, RuntimeError, ValueError) as exc:
         _log.warning(
             "governance_event_publish_failed",
             topic=spec.topic,
@@ -166,7 +178,7 @@ async def _emit_agent_event(
 
 async def _agent_list(
     req: ActionCallRequest, args: AgentListArgs, *, agents: AgentService
-) -> Mapping[str, Any]:
+) -> JsonMapping:
     del req
     rows = agents.list(status=args.status)
     page, nxt = paginate_items(rows, cursor=args.cursor, limit=args.limit)
@@ -177,11 +189,8 @@ async def _agent_hire(
     req: ActionCallRequest,
     args: AgentHireArgs,
     *,
-    agents: AgentService,
-    transport: EventTransport | None,
-    clk: Clock,
-    idg: IdGenerator,
-) -> Mapping[str, Any]:
+    rt: _GovernanceRuntime,
+) -> JsonMapping:
     prof = args.execution_profile_ref.strip() or "default"
     if req.dry_run:
         return {"dry_run": True, "agent_id": args.agent_id, "execution_profile_ref": prof}
@@ -191,7 +200,7 @@ async def _agent_hire(
     av_color = (
         (args.avatar.color or "").strip() or None if args.avatar is not None else args.avatar_color
     )
-    hired = agents.hire(
+    hired = rt.agents.hire(
         HireAgentInput(
             agent_id=args.agent_id,
             name=args.name,
@@ -207,7 +216,7 @@ async def _agent_hire(
         )
     )
     await _emit_agent_event(
-        transport,
+        rt,
         _AgentEventSpec(
             topic="agent.hired",
             actor_id=req.actor_id,
@@ -220,8 +229,6 @@ async def _agent_hire(
                 "execution_profile_ref": hired.execution_profile_ref,
             },
         ),
-        clk=clk,
-        idg=idg,
     )
     return _serialize_agent(hired)
 
@@ -230,15 +237,12 @@ async def _agent_update(
     req: ActionCallRequest,
     args: AgentUpdateArgs,
     *,
-    agents: AgentService,
-    transport: EventTransport | None,
-    clk: Clock,
-    idg: IdGenerator,
-) -> Mapping[str, Any]:
+    rt: _GovernanceRuntime,
+) -> JsonMapping:
     if req.dry_run:
         return {"dry_run": True, "agent_id": args.agent_id, "mode": args.mode}
     if args.mode == "retire":
-        outcome = agents.retire(args.agent_id, actor_id=req.actor_id, reason=args.reason)
+        outcome = rt.agents.retire(args.agent_id, actor_id=req.actor_id, reason=args.reason)
         retired = outcome.agent
         orphaned_ids = list(outcome.orphaned_work_ids)
         exec_id = outcome.executive_agent_id
@@ -248,7 +252,7 @@ async def _agent_update(
             else ()
         )
         await _emit_agent_event(
-            transport,
+            rt,
             _AgentEventSpec(
                 topic="agent.retired",
                 actor_id=req.actor_id,
@@ -261,8 +265,6 @@ async def _agent_update(
                 },
                 target_ids=retire_targets,
             ),
-            clk=clk,
-            idg=idg,
         )
         return {
             "agent_id": retired.agent_id,
@@ -272,7 +274,7 @@ async def _agent_update(
         }
     override_req: BudgetOverrideRequest | None = None
     if args.daily_usd_minor is not None or args.daily_tokens is not None:
-        if agents.budget_guard is None:
+        if rt.agents.budget_guard is None:
             raise DomainRefused("Budget guard is not configured on this Control Plane instance.")
         override_req = BudgetOverrideRequest(
             agent_id=args.agent_id,
@@ -282,7 +284,7 @@ async def _agent_update(
             reason=args.reason,
             work_id=args.work_id,
         )
-    updated = agents.update(
+    updated = rt.agents.update(
         args.agent_id,
         execution_profile_ref=args.execution_profile_ref,
         mission=args.mission,
@@ -290,17 +292,17 @@ async def _agent_update(
         actor_id=req.actor_id,
         budget_override=override_req,
     )
-    budget_override: dict[str, Any] | None = (
-        json.loads(updated.budget_override_json)
+    budget_override: JsonObject | None = (
+        parse_json_object(updated.budget_override_json)
         if override_req is not None and updated.budget_override_json
         else None
     )
-    exec_id = agents.executive_agent_id()
+    exec_id = rt.agents.executive_agent_id()
     targets: tuple[str, ...] = (
         (exec_id,) if args.mission is not None and updated.agent_id != exec_id else ()
     )
     await _emit_agent_event(
-        transport,
+        rt,
         _AgentEventSpec(
             topic="agent.updated",
             actor_id=req.actor_id,
@@ -314,8 +316,6 @@ async def _agent_update(
             },
             target_ids=targets,
         ),
-        clk=clk,
-        idg=idg,
     )
     out = _serialize_agent(updated)
     if budget_override is not None:
@@ -328,13 +328,13 @@ def build_governance_actions(
     state: StateStore,
     agents: AgentService,
     policies: PolicyService,
-    transport: EventTransport | None = None,
-    clock: Clock | None = None,
-    ids: IdGenerator | None = None,
+    **opts: Unpack[GovernanceActionsOptions],
 ) -> list[ActionSpec]:
     """Build agent.list, agent.hire, agent.update, policy.list, policy.upsert, policy.binding."""
-    clk: Clock = clock or SystemClock()
-    idg: IdGenerator = ids or UuidIdGenerator()
+    transport = opts.get("transport")
+    clk: Clock = opts.get("clock") or SystemClock()
+    idg: IdGenerator = opts.get("ids") or UuidIdGenerator()
+    rt = _GovernanceRuntime(agents=agents, transport=transport, clk=clk, idg=idg)
     return [
         typed_action(
             AgentListArgs,
@@ -348,7 +348,7 @@ def build_governance_actions(
         ),
         typed_action(
             AgentHireArgs,
-            functools.partial(_agent_hire, agents=agents, transport=transport, clk=clk, idg=idg),
+            functools.partial(_agent_hire, rt=rt),
             descriptor=ActionDescriptor(
                 name="agent.hire",
                 namespace="agent",
@@ -360,7 +360,7 @@ def build_governance_actions(
         ),
         typed_action(
             AgentUpdateArgs,
-            functools.partial(_agent_update, agents=agents, transport=transport, clk=clk, idg=idg),
+            functools.partial(_agent_update, rt=rt),
             descriptor=ActionDescriptor(
                 name="agent.update",
                 namespace="agent",

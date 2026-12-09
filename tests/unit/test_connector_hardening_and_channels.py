@@ -314,7 +314,7 @@ async def test_mcp_404_stateless_fallback_and_rate_limit_and_circuit_breaker_out
         r1 = await svc.invoke_connector_action(
             ActionCallRequest("board:owner", "connector.mcp_s.ping", {}, idempotency_key="p1")
         )
-        assert r1["result"]["ok"] is True
+        assert isinstance(r1["result"], dict) and r1["result"]["ok"] is True
         assert svc._sessions["mcp_s"].session_id == "sess-1"
 
         # Server restarts stateless -> 404 renegotiates to stateless (session_id cleared to None).
@@ -323,7 +323,7 @@ async def test_mcp_404_stateless_fallback_and_rate_limit_and_circuit_breaker_out
         r2 = await svc.invoke_connector_action(
             ActionCallRequest("board:owner", "connector.mcp_s.ping", {}, idempotency_key="p2")
         )
-        assert r2["result"]["ok"] is True
+        assert isinstance(r2["result"], dict) and r2["result"]["ok"] is True
         st_after = svc._sessions.get("mcp_s")
         assert st_after is not None and st_after.session_id is None
 

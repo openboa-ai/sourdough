@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import posixpath
 from collections.abc import Mapping
 
@@ -11,6 +10,7 @@ from sourdough.agent.state_dir import build_layer1_playbooks, render_layer1_syst
 from sourdough.foundation.contracts.execution import ShiftExecutionInput
 from sourdough.foundation.contracts.sandbox import ExecRequest
 from sourdough.foundation.errors import DomainRefused
+from sourdough.foundation.json_codec import dump_json
 
 _ACP_TARGETS: dict[str, str] = {
     "openai_codex": "codex",
@@ -96,7 +96,7 @@ class AcpAdapter:
             skill_root = f"{_AGENT_HOME}/.claude/skills"
         elif shift.provider == "google_gemini":
             files[f"{_AGENT_HOME}/.gemini/GEMINI.md"] = system_md
-            files[f"{_AGENT_HOME}/.gemini/settings.json"] = json.dumps(
+            files[f"{_AGENT_HOME}/.gemini/settings.json"] = dump_json(
                 {"context": {"fileName": ["GEMINI.md", "AGENTS.md"]}, "memory": {"enabled": False}},
                 sort_keys=True,
             ).encode("utf-8")

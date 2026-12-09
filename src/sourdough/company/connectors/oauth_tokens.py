@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
-from typing import Any
+from typing import TypedDict, Unpack
 from urllib.parse import urlencode, urlparse
 
 from sourdough.foundation.contracts.connector import HttpClient, OAuthConfig
@@ -17,6 +16,7 @@ from sourdough.foundation.errors import (
     PreconditionFailedError,
     ValidationFailedError,
 )
+from sourdough.foundation.json_codec import parse_json_value
 from sourdough.foundation.oauth import (
     OAuthTokenEnvelope,
     SingleFlightRefresher,
@@ -29,6 +29,28 @@ REFRESH_SKEW_NS = 60 * 1_000_000_000
 _RESOURCE_META_RE = re.compile(r'resource_metadata="([^"]+)"')
 
 
+class OAuthConfigDict(TypedDict):
+    """Serialized OAuth 2.1 configuration for connector catalog responses."""
+
+    authorize_url: str
+    token_url: str
+    scopes: list[str]
+    pkce_required: bool
+    client_id: str | None
+    resource: str | None
+    discovery_url: str | None
+
+
+class OAuthCodeExchangeOptions(TypedDict):
+    """Parameters required for exchanging an OAuth 2.1 authorization code with PKCE."""
+
+    code: str
+    code_verifier: str
+    redirect_uri: str | None
+    http: HttpClient
+    now_ns: int
+
+
 def parse_www_authenticate_resource_metadata(header_value: str) -> str | None:
     """Extract RFC 9728 resource_metadata URL from a 401 WWW-Authenticate header."""
     match = _RESOURCE_META_RE.search(header_value or "")
@@ -39,7 +61,7 @@ def _parse_token_response(
     raw_body: bytes, *, now_ns: int, fallback_refresh: str | None = None
 ) -> OAuthTokenEnvelope:
     try:
-        body: Any = json.loads(raw_body.decode("utf-8"))
+        body = parse_json_value(raw_body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ExternalTransportError(f"Malformed OAuth token response: {exc}") from exc
     if not isinstance(body, dict) or not isinstance(body.get("access_token"), str):
@@ -77,7 +99,7 @@ async def discover_oauth_metadata(server_url: str, *, http: HttpClient) -> OAuth
     )
     if prm_resp.status_code != 200 or not prm_resp.body:
         return None
-    prm: Any = json.loads(prm_resp.body.decode("utf-8"))
+    prm = parse_json_value(prm_resp.body.decode("utf-8"))
     if not isinstance(prm, dict):
         return None
     auth_servers = prm.get("authorization_servers")
@@ -92,7 +114,7 @@ async def discover_oauth_metadata(server_url: str, *, http: HttpClient) -> OAuth
     )
     if as_resp.status_code != 200 or not as_resp.body:
         return None
-    as_meta: Any = json.loads(as_resp.body.decode("utf-8"))
+    as_meta = parse_json_value(as_resp.body.decode("utf-8"))
     if not isinstance(as_meta, dict):
         return None
     auth_url = as_meta.get("authorization_endpoint")
@@ -113,14 +135,14 @@ async def discover_oauth_metadata(server_url: str, *, http: HttpClient) -> OAuth
 
 async def exchange_oauth_code(
     oauth: OAuthConfig,
-    *,
-    code: str,
-    code_verifier: str,
-    redirect_uri: str | None,
-    http: HttpClient,
-    now_ns: int,
+    **opts: Unpack[OAuthCodeExchangeOptions],
 ) -> OAuthTokenEnvelope:
     """Exchange OAuth 2.1 authorization code + PKCE verifier for structured token envelope."""
+    code = opts["code"]
+    code_verifier = opts["code_verifier"]
+    redirect_uri = opts["redirect_uri"]
+    http = opts["http"]
+    now_ns = opts["now_ns"]
     form: dict[str, str] = {
         "grant_type": "authorization_code",
         "code": code,
@@ -223,7 +245,7 @@ class OAuthTokenManager:
         return (env.expires_at_ns - self._clock.now_ns()) <= REFRESH_SKEW_NS
 
 
-def oauth_config_to_dict(oauth: OAuthConfig | None) -> Mapping[str, Any] | None:
+def oauth_config_to_dict(oauth: OAuthConfig | None) -> OAuthConfigDict | None:
     """Serialize an OAuthConfig dataclass into catalog JSON form."""
     if oauth is None:
         return None
@@ -240,6 +262,8 @@ def oauth_config_to_dict(oauth: OAuthConfig | None) -> Mapping[str, Any] | None:
 
 __all__ = [
     "REFRESH_SKEW_NS",
+    "OAuthCodeExchangeOptions",
+    "OAuthConfigDict",
     "OAuthTokenEnvelope",
     "OAuthTokenManager",
     "discover_oauth_metadata",

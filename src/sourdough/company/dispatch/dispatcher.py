@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import pathlib
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
-from typing import Protocol
+from typing import Protocol, TypedDict, Unpack
 
 from sourdough.company.budgets import CompanyBudgetGuard
 from sourdough.company.dispatch.consolidation import (
@@ -39,6 +38,7 @@ from sourdough.company.dispatch.context_vm import (
     resolve_session_scope,
 )
 from sourdough.company.dispatch.routing import (
+    MissionBudgetCheckInput,
     ShiftRoutingInput,
     check_mission_budget_before_shift,
     count_work_escalations,
@@ -67,11 +67,32 @@ from sourdough.foundation.contracts.sandbox import ReconcileReport
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import ShiftRecord
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
+from sourdough.foundation.errors import SourdoughError
+from sourdough.foundation.json_codec import dump_json
 from sourdough.foundation.telemetry import get_logger
 
 MAX_INBOX_BATCH_SIZE = 16
 MAX_INBOX_ATTEMPTS = 5
 LEASE_FINALIZE_GRACE_SECONDS = 60
+_PUBLISH_ERRORS = (SourdoughError, OSError, TimeoutError, RuntimeError, ValueError)
+_SANDBOX_HOOK_ERRORS = (SourdoughError, OSError, TimeoutError, RuntimeError, ValueError, TypeError)
+_SHIFT_EXEC_ERRORS = (
+    SourdoughError,
+    OSError,
+    TimeoutError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+    LookupError,
+    ArithmeticError,
+)
+
+
+class CompanyDispatcherOptions(TypedDict, total=False):
+    """Optional context-VM and lifecycle hooks passed to CompanyDispatcher."""
+
+    context_vm: SessionLifecycleTracker | None
+    hooks: DispatcherHooks | None
 
 
 class ShiftTokenMinter(Protocol):
@@ -123,10 +144,10 @@ class CompanyDispatcher:
         config_provider: Callable[[], RuntimeConfig],
         runner: ShiftRunner,
         tokens: ShiftTokenMinter,
-        context_vm: SessionLifecycleTracker | None = None,
-        hooks: DispatcherHooks | None = None,
+        **opts: Unpack[CompanyDispatcherOptions],
     ) -> None:
-        h = hooks or DispatcherHooks()
+        h = opts.get("hooks") or DispatcherHooks()
+        context_vm = opts.get("context_vm")
         self._state = state
         self._config_provider = config_provider
         self._runner = runner
@@ -178,7 +199,7 @@ class CompanyDispatcher:
                     payload=spec.payload,
                 )
             )
-        except Exception as exc:
+        except _PUBLISH_ERRORS as exc:
             self._logger.warning("lifecycle_event_publish_failed", topic=spec.topic, error=str(exc))
 
     def _reconcile_startup_sandboxes(
@@ -188,7 +209,7 @@ class CompanyDispatcher:
             for agent_id in sorted(agents_to_destroy):
                 try:
                     self._destroy_agent_sandbox(instance_id, agent_id)
-                except Exception as exc:
+                except _SANDBOX_HOOK_ERRORS as exc:
                     self._logger.warning(
                         "startup_destroy_sandbox_failed", agent_id=agent_id, error=str(exc)
                     )
@@ -196,7 +217,7 @@ class CompanyDispatcher:
         if self._reconcile_orphans is not None:
             try:
                 orphans_removed = list(self._reconcile_orphans(instance_id, self._run_token))
-            except Exception as exc:
+            except _SANDBOX_HOOK_ERRORS as exc:
                 self._logger.warning(
                     "startup_reconcile_orphans_failed",
                     instance_id=instance_id,
@@ -246,7 +267,7 @@ class CompanyDispatcher:
             if agent_id:
                 try:
                     await self._runner.interrupt_shift(agent_id, sid)
-                except Exception as exc:
+                except _SANDBOX_HOOK_ERRORS as exc:
                     self._logger.warning(
                         "reclaim_interrupt_failed",
                         agent_id=agent_id,
@@ -265,7 +286,7 @@ class CompanyDispatcher:
             try:
                 if await self._runner.interrupt_shift(agent_id, sid):
                     interrupted += 1
-            except Exception as exc:
+            except _SANDBOX_HOOK_ERRORS as exc:
                 self._logger.warning(
                     "shutdown_interrupt_failed", agent_id=agent_id, shift_id=sid, error=str(exc)
                 )
@@ -296,14 +317,18 @@ class CompanyDispatcher:
                 primary_work_id = None
             budget_alert = check_mission_budget_before_shift(
                 uow,
-                work_id=primary_work_id,
-                shift_id=shift_id,
-                fencing=fencing,
-                now_ns=now_ns,
-                config=cfg,
-                executive_agent_id=resolve_executive_id(cfg),
-                inflight_usage=(
-                    self._budget_guard.inflight_usage() if self._budget_guard is not None else ()
+                MissionBudgetCheckInput(
+                    work_id=primary_work_id,
+                    shift_id=shift_id,
+                    fencing=fencing,
+                    now_ns=now_ns,
+                    config=cfg,
+                    executive_agent_id=resolve_executive_id(cfg),
+                    inflight_usage=(
+                        self._budget_guard.inflight_usage()
+                        if self._budget_guard is not None
+                        else ()
+                    ),
                 ),
             )
             if budget_alert is not None:
@@ -325,7 +350,7 @@ class CompanyDispatcher:
             profile_ref, profile = routed.profile_ref, routed.profile
             work_completed_at_ns = primary_work.completed_at_ns if primary_work else None
             scope = resolve_session_scope(batch, is_consolidation=is_cons)
-            snapshot = json.dumps(profile.model_dump(mode="json"), sort_keys=True)
+            snapshot = dump_json(profile.model_dump(mode="json"), sort_keys=True)
             uow.scheduler.insert_shift(
                 ShiftRecord(
                     shift_id=shift_id,
@@ -471,7 +496,7 @@ class CompanyDispatcher:
             return
         try:
             self._on_shift_settled(shift_id)
-        except Exception as exc:
+        except _SHIFT_EXEC_ERRORS as exc:
             self._logger.warning("on_shift_settled_failed", shift_id=shift_id, error=str(exc))
 
     async def dispatch_agent(
@@ -527,7 +552,7 @@ class CompanyDispatcher:
                 shift_id=claimed.shift_id, status="interrupted", error_code="shift_cancelled"
             )
             raise
-        except Exception as exc:
+        except _SHIFT_EXEC_ERRORS as exc:
             failure_reason = classify_shift_exception(exc)
             settled_result = ShiftExecutionResult(
                 shift_id=claimed.shift_id,
@@ -629,7 +654,7 @@ class CompanyDispatcher:
         if self._on_shift_settled_async is not None:
             try:
                 await self._on_shift_settled_async(shift_id)
-            except Exception as exc:
+            except _SHIFT_EXEC_ERRORS as exc:
                 self._logger.warning(
                     "on_shift_settled_async_failed", shift_id=shift_id, error=str(exc)
                 )

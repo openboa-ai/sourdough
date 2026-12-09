@@ -8,7 +8,8 @@ import pathlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from importlib.metadata import entry_points
-from typing import Any
+
+from pydantic import ValidationError
 
 from sourdough.company.connectors.composite import CompositeConnectorAdapter, is_v2_channel_config
 from sourdough.foundation.contracts.connector import (
@@ -26,12 +27,52 @@ from sourdough.foundation.contracts.connector_manifest import (
     PluginLoadIssue,
     parse_connector_preset_manifest,
 )
-from sourdough.foundation.errors import ValidationFailedError
+from sourdough.foundation.errors import SourdoughError, ValidationFailedError
+from sourdough.foundation.json_codec import JsonObject, json_dict, parse_json_value
 from sourdough.foundation.telemetry import get_logger
 
 CONNECTOR_ENTRY_POINT_GROUP = "sourdough.connectors"
 MANIFEST_DIRS_ENV = "SOURDOUGH_CONNECTOR_MANIFESTS_DIRS"
 _log = get_logger("sourdough.connectors.plugins")
+_PLUGIN_LOAD_ERRORS = (
+    ImportError,
+    SyntaxError,
+    AttributeError,
+    TypeError,
+    ValueError,
+    RuntimeError,
+    OSError,
+    LookupError,
+    SourdoughError,
+)
+_PLUGIN_INIT_ERRORS = (
+    SourdoughError,
+    AttributeError,
+    TypeError,
+    ValueError,
+    RuntimeError,
+    OSError,
+    LookupError,
+)
+_MANIFEST_LOAD_ERRORS = (
+    SourdoughError,
+    OSError,
+    UnicodeDecodeError,
+    json.JSONDecodeError,
+    ValidationError,
+    ValueError,
+    TypeError,
+    KeyError,
+    RuntimeError,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _DriverEntry[T]:
+    target: dict[str, T]
+    key: str
+    item: T
+    kind: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,25 +145,27 @@ def _materialize_plugin(loaded: object) -> object:
 
 
 def _register_unique[T](
-    target: dict[str, T],
-    key: str,
-    item: T,
+    reg: _DriverRegistries,
+    entry: _DriverEntry[T],
     *,
-    kind: str,
     source: str,
-    issues: list[PluginLoadIssue],
 ) -> None:
-    if key in target:
-        issues.append(
+    if entry.key in entry.target:
+        reg.issues.append(
             PluginLoadIssue(
                 source=source,
-                name=key,
-                error=f"Duplicate {kind} '{key}' ignored (fail-closed).",
+                name=entry.key,
+                error=f"Duplicate {entry.kind} '{entry.key}' ignored (fail-closed).",
             )
         )
-        _log.warning("connector_driver_duplicate_rejected", kind=kind, source=source, key=key)
+        _log.warning(
+            "connector_driver_duplicate_rejected",
+            kind=entry.kind,
+            source=source,
+            key=entry.key,
+        )
         return
-    target[key] = item
+    entry.target[entry.key] = entry.item
 
 
 def _register_preset(
@@ -151,30 +194,21 @@ def _register_channel_drivers(
 ) -> None:
     for drv in plugin.get_outbound_drivers():
         _register_unique(
-            reg.outbound,
-            drv.driver_type,
-            drv,
-            kind="outbound_driver",
+            reg,
+            _DriverEntry(reg.outbound, drv.driver_type, drv, "outbound_driver"),
             source=source,
-            issues=reg.issues,
         )
     for drv_in in plugin.get_inbound_drivers():
         _register_unique(
-            reg.inbound,
-            drv_in.driver_type,
-            drv_in,
-            kind="inbound_driver",
+            reg,
+            _DriverEntry(reg.inbound, drv_in.driver_type, drv_in, "inbound_driver"),
             source=source,
-            issues=reg.issues,
         )
     for drv_v in plugin.get_view_drivers():
         _register_unique(
-            reg.views,
-            drv_v.driver_type,
-            drv_v,
-            kind="view_driver",
+            reg,
+            _DriverEntry(reg.views, drv_v.driver_type, drv_v, "view_driver"),
             source=source,
-            issues=reg.issues,
         )
 
 
@@ -186,12 +220,9 @@ def _ingest_entry_point_instance(
         recognized = True
         for adapter in tuple(instance.get_adapters()):
             _register_unique(
-                reg.adapters,
-                adapter.adapter_type,
-                adapter,
-                kind="adapter_type",
+                reg,
+                _DriverEntry(reg.adapters, adapter.adapter_type, adapter, "adapter_type"),
                 source=source,
-                issues=reg.issues,
             )
         for preset in tuple(instance.get_presets()):
             _register_preset(reg, preset, source=source)
@@ -201,42 +232,30 @@ def _ingest_entry_point_instance(
     if not recognized:
         if isinstance(instance, ConnectorAdapter):
             _register_unique(
-                reg.adapters,
-                instance.adapter_type,
-                instance,
-                kind="adapter_type",
+                reg,
+                _DriverEntry(reg.adapters, instance.adapter_type, instance, "adapter_type"),
                 source=source,
-                issues=reg.issues,
             )
             return
         if isinstance(instance, OutboundDriver):
             _register_unique(
-                reg.outbound,
-                instance.driver_type,
-                instance,
-                kind="outbound_driver",
+                reg,
+                _DriverEntry(reg.outbound, instance.driver_type, instance, "outbound_driver"),
                 source=source,
-                issues=reg.issues,
             )
             return
         if isinstance(instance, InboundDriver):
             _register_unique(
-                reg.inbound,
-                instance.driver_type,
-                instance,
-                kind="inbound_driver",
+                reg,
+                _DriverEntry(reg.inbound, instance.driver_type, instance, "inbound_driver"),
                 source=source,
-                issues=reg.issues,
             )
             return
         if isinstance(instance, ViewDriver):
             _register_unique(
-                reg.views,
-                instance.driver_type,
-                instance,
-                kind="view_driver",
+                reg,
+                _DriverEntry(reg.views, instance.driver_type, instance, "view_driver"),
                 source=source,
-                issues=reg.issues,
             )
             return
         reg.issues.append(
@@ -256,7 +275,7 @@ def _load_tier_a_entry_points(group: str, reg: _DriverRegistries) -> None:
         source = f"entry_point:{ep.name}"
         try:
             instance = _materialize_plugin(ep.load())
-        except Exception as exc:
+        except _PLUGIN_LOAD_ERRORS as exc:
             reg.issues.append(PluginLoadIssue(source=source, name=ep.name, error=str(exc)))
             _log.warning("connector_plugin_load_failed", entry_point=ep.name, error=str(exc))
             continue
@@ -273,12 +292,12 @@ def _load_tier_a_entry_points(group: str, reg: _DriverRegistries) -> None:
 
         try:
             _ingest_entry_point_instance(reg, instance, ep_name=ep.name, source=source)
-        except Exception as exc:
+        except _PLUGIN_INIT_ERRORS as exc:
             reg.issues.append(PluginLoadIssue(source=source, name=ep.name, error=str(exc)))
             _log.warning("connector_plugin_init_failed", entry_point=ep.name, error=str(exc))
 
 
-def _read_bounded_manifest(root: pathlib.Path, manifest_path: pathlib.Path) -> dict[str, Any]:
+def _read_bounded_manifest(root: pathlib.Path, manifest_path: pathlib.Path) -> JsonObject:
     if manifest_path.is_symlink() or manifest_path.parent.is_symlink():
         raise ValueError("Symlink manifests are forbidden in Tier-B drop-in directories.")
     resolved_root = root.resolve()
@@ -290,10 +309,10 @@ def _read_bounded_manifest(root: pathlib.Path, manifest_path: pathlib.Path) -> d
         raise ValueError(
             f"Manifest exceeds max size ({stat.st_size} > {MAX_CONNECTOR_MANIFEST_BYTES} bytes)."
         )
-    parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
+    parsed = parse_json_value(manifest_path.read_text(encoding="utf-8"))
     if not isinstance(parsed, dict):
         raise TypeError("Manifest root must be a JSON object.")
-    return parsed
+    return json_dict(parsed)
 
 
 def _validate_manifest_drivers(
@@ -347,7 +366,7 @@ def _load_tier_b_manifest_dirs(
             try:
                 raw = _read_bounded_manifest(root, manifest_path)
                 order, manifest = parse_connector_preset_manifest(raw)
-            except Exception as exc:
+            except _MANIFEST_LOAD_ERRORS as exc:
                 reg.issues.append(PluginLoadIssue(source=source, name=child.name, error=str(exc)))
                 _log.warning(
                     "connector_manifest_load_failed", path=str(manifest_path), error=str(exc)

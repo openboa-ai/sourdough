@@ -5,20 +5,30 @@ from __future__ import annotations
 import base64
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Annotated, Any
+from typing import Annotated, TypedDict, Unpack
 
 from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 
 from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor
 from sourdough.foundation.errors import ValidationFailedError, teaching_refusal
+from sourdough.foundation.json_codec import JsonMapping
 
 DEFAULT_PAGE_LIMIT = 20
 MAX_PAGE_LIMIT = 100
 
-ActionHandlerFn = Callable[[ActionCallRequest], Awaitable[Mapping[str, Any]]]
+ActionHandlerFn = Callable[[ActionCallRequest], Awaitable[JsonMapping]]
 ResourceFn = Callable[[ActionCallRequest], str]
-ContextFn = Callable[[ActionCallRequest], Mapping[str, Any]]
-IsReadOnlyFn = Callable[[Mapping[str, Any]], bool]
+ContextFn = Callable[[ActionCallRequest], JsonMapping]
+IsReadOnlyFn = Callable[[JsonMapping], bool]
+
+
+class TypedActionHooks(TypedDict, total=False):
+    """Optional IAM resource, ABAC context, and read-only predicate hooks for typed_action."""
+
+    resource_fn: ResourceFn | None
+    context_fn: ContextFn | None
+    is_read_only_fn: IsReadOnlyFn | None
+
 
 NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -88,17 +98,15 @@ def format_validation_error(action: str, exc: ValidationError) -> ValidationFail
 
 def typed_action[M: ActionArgsModel](
     model_cls: type[M],
-    handler: Callable[[ActionCallRequest, M], Awaitable[Mapping[str, Any]]],
+    handler: Callable[[ActionCallRequest, M], Awaitable[JsonMapping]],
     *,
     descriptor: ActionDescriptor,
-    resource_fn: ResourceFn | None = None,
-    context_fn: ContextFn | None = None,
-    is_read_only_fn: IsReadOnlyFn | None = None,
+    **hooks: Unpack[TypedActionHooks],
 ) -> ActionSpec:
     """Bind a Pydantic v2 input model as the single source for schema & runtime validation."""
     bound_desc = replace(descriptor, input_schema=model_cls.model_json_schema())
 
-    async def _wrapped(req: ActionCallRequest) -> Mapping[str, Any]:
+    async def _wrapped(req: ActionCallRequest) -> JsonMapping:
         try:
             parsed = model_cls.model_validate(dict(req.args))
         except ValidationError as exc:
@@ -108,9 +116,9 @@ def typed_action[M: ActionArgsModel](
     return ActionSpec(
         descriptor=bound_desc,
         handler=_wrapped,
-        resource_fn=resource_fn,
-        context_fn=context_fn,
-        is_read_only_fn=is_read_only_fn,
+        resource_fn=hooks.get("resource_fn"),
+        context_fn=hooks.get("context_fn"),
+        is_read_only_fn=hooks.get("is_read_only_fn"),
     )
 
 

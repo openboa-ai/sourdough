@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Unpack
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.exc import IntegrityError
 
+from sourdough.foundation.contracts.state import AuditQueryOptions
 from sourdough.foundation.contracts.state_models import (
     AgentRecord,
     AgentStatus,
     AuditLogRecord,
-    AuditOutcome,
     BindingKind,
     BoardAckRecord,
     PolicyBindingRecord,
@@ -415,15 +416,15 @@ class SqlAuditStore:
 
     def list_entries(
         self,
-        *,
-        actor_id: str | None = None,
-        outcome: AuditOutcome | None = None,
-        trace_id: str | None = None,
-        shift_id: str | None = None,
-        since_ns: int | None = None,
-        until_ns: int | None = None,
-        limit: int = 50,
+        **opts: Unpack[AuditQueryOptions],
     ) -> Sequence[AuditLogRecord]:
+        actor_id = opts.get("actor_id")
+        outcome = opts.get("outcome")
+        trace_id = opts.get("trace_id")
+        shift_id = opts.get("shift_id")
+        since_ns = opts.get("since_ns")
+        until_ns = opts.get("until_ns")
+        limit = opts.get("limit", 50)
         stmt = sa.select(audit_log_table).order_by(audit_log_table.c.occurred_at_ns.desc())
         if actor_id is not None:
             stmt = stmt.where(audit_log_table.c.actor_id == actor_id)

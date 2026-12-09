@@ -48,7 +48,7 @@ def inject_traceparent(headers: MutableMapping[str, str]) -> None:
 
 
 def _scrub_structlog_event(
-    _logger: Any,
+    _logger: object,
     _method_name: str,
     event_dict: MutableMapping[str, Any],
 ) -> MutableMapping[str, Any]:

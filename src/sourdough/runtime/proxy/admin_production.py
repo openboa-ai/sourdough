@@ -204,6 +204,7 @@ def _register_recovery_and_view_routes(router: APIRouter, deps: AdminIngressDeps
     async def render_app_view(
         view_id: str,
         request: Request,
+        *,
         refresh: Annotated[BoolFlagQuery, Query()] = False,
     ) -> dict[str, Any]:
         prod = _require_prod(deps, "App views render")
@@ -285,6 +286,7 @@ def _register_intelligence_routes(router: APIRouter, deps: AdminIngressDeps) -> 
     )
     async def get_company_readiness(
         request: Request,
+        *,
         include_custom: Annotated[BoolFlagQuery, Query()] = True,
         persist_report: Annotated[BoolFlagQuery, Query()] = False,
     ) -> dict[str, Any]:

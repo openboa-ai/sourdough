@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import json
-from collections.abc import Mapping
-from dataclasses import dataclass
-from typing import Any, Literal
+from dataclasses import dataclass, replace
+from typing import Literal
 
 from sourdough.company.events.causal import next_causal_fields
 from sourdough.company.governance.agents import DEFAULT_EXECUTIVE_AGENT_ID
 from sourdough.company.work.entries import (
     extract_entry_mentions,
-    replace_work,
     resolve_active_agents,
 )
 from sourdough.company.work.events import (
@@ -35,6 +32,7 @@ from sourdough.foundation.errors import (
     PreconditionFailedError,
     ValidationFailedError,
 )
+from sourdough.foundation.json_codec import JsonMapping, JsonObject, dump_json
 from sourdough.foundation.scrubbing import scrub_text
 
 _VALID_VERDICTS = frozenset({"exceeded", "met", "missed", "mixed"})
@@ -66,7 +64,7 @@ class RecordOutcomeInput:
     summary: str
     details: str = ""
     attribution: OutcomeAttribution | None = None
-    metrics: Mapping[str, Any] | None = None
+    metrics: JsonMapping | None = None
     links: tuple[str, ...] = ()
     mentions: tuple[str, ...] = ()
     follow_ups: tuple[FollowUpWorkSpec, ...] = ()
@@ -88,21 +86,36 @@ class OutcomeRecordResult:
     events: tuple[EventEnvelope, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class OutcomeTimerContext:
+    """Execution context for scheduling an idempotent outcome review timer."""
+
+    actor_id: str
+    now_ns: int
+    ids: IdGenerator
+    executive_agent_id: str = DEFAULT_EXECUTIVE_AGENT_ID
+
+
+@dataclass(frozen=True, slots=True)
+class _FollowUpSpawnContext:
+    """Causal and timing context for spawning follow-up work items."""
+
+    causal: tuple[int, str, str | None]
+    now_ns: int
+    ids: IdGenerator
+
+
 def schedule_outcome_review_timer(
     uow: UnitOfWork,
-    *,
     work: WorkItemRecord,
-    actor_id: str,
-    now_ns: int,
-    ids: IdGenerator,
-    executive_agent_id: str = DEFAULT_EXECUTIVE_AGENT_ID,
+    ctx: OutcomeTimerContext,
 ) -> None:
     """Register idempotent one-shot work.outcome_due timer when work completes with review time."""
     if work.outcome_review_at_ns is None:
         return
     owner: str | None = None
     parent = uow.collab.get_work_item(work.parent_id) if work.parent_id else None
-    for cand in (work.assignee_id, parent.assignee_id if parent else None, executive_agent_id):
+    for cand in (work.assignee_id, parent.assignee_id if parent else None, ctx.executive_agent_id):
         resolved = resolve_active_agent_target(uow, cand)
         if resolved is not None:
             owner = resolved
@@ -115,18 +128,20 @@ def schedule_outcome_review_timer(
             return
     uow.scheduler.upsert_timer(
         TimerRecord(
-            timer_id=ids.new_id("tmr"),
+            timer_id=ctx.ids.new_id("tmr"),
             agent_id=owner,
             kind="once",
             label=label,
             due_at_ns=work.outcome_review_at_ns,
             timezone="UTC",
-            payload_json=json.dumps({"topic": "work.outcome_due", "work_id": work.work_id}),
+            payload_json=dump_json(
+                {"topic": "work.outcome_due", "work_id": work.work_id}, sort_keys=False
+            ),
             status="active",
             fire_count=0,
-            created_by=actor_id,
-            created_at_ns=now_ns,
-            updated_at_ns=now_ns,
+            created_by=ctx.actor_id,
+            created_at_ns=ctx.now_ns,
+            updated_at_ns=ctx.now_ns,
         )
     )
 
@@ -176,12 +191,9 @@ def _spawn_follow_up_works(
     uow: UnitOfWork,
     work: WorkItemRecord,
     req: RecordOutcomeInput,
-    *,
-    causal: tuple[int, str, str | None],
-    now_ns: int,
-    ids: IdGenerator,
+    ctx: _FollowUpSpawnContext,
 ) -> tuple[list[WorkItemRecord], list[EventEnvelope]]:
-    depth, corr, caus = causal
+    depth, corr, caus = ctx.causal
     follow_up_records: list[WorkItemRecord] = []
     events: list[EventEnvelope] = []
     actor_clean = clean_agent_id(req.actor_id)
@@ -190,7 +202,7 @@ def _spawn_follow_up_works(
         fw_status: WorkStatus = "open"
         fw_rec = uow.collab.create_work_item(
             WorkItemRecord(
-                work_id=ids.new_id("wrk"),
+                work_id=ctx.ids.new_id("wrk"),
                 kind="work",
                 parent_id=work.parent_id if work.kind == "work" else work.work_id,
                 title=fspec.title.strip(),
@@ -203,8 +215,8 @@ def _spawn_follow_up_works(
                 links_json="[]",
                 expected_outcome=fspec.expected_outcome,
                 version=1,
-                created_at_ns=now_ns,
-                updated_at_ns=now_ns,
+                created_at_ns=ctx.now_ns,
+                updated_at_ns=ctx.now_ns,
             )
         )
         uow.collab.add_relation(
@@ -213,14 +225,14 @@ def _spawn_follow_up_works(
                 target_work_id=work.work_id,
                 relation_kind="follows_up",
                 created_by=req.actor_id,
-                created_at_ns=now_ns,
+                created_at_ns=ctx.now_ns,
             )
         )
         follow_up_records.append(fw_rec)
         if fw_assignee and fw_assignee != actor_clean:
             events.append(
                 EventEnvelope(
-                    event_id=ids.new_id("ev"),
+                    event_id=ctx.ids.new_id("ev"),
                     topic="work.assigned",
                     source="core.collab",
                     actor_id=req.actor_id,
@@ -230,7 +242,7 @@ def _spawn_follow_up_works(
                     correlation_id=corr,
                     causation_id=caus,
                     loop_depth=depth,
-                    occurred_at_ns=now_ns,
+                    occurred_at_ns=ctx.now_ns,
                     payload={
                         "work_id": fw_rec.work_id,
                         "title": fw_rec.title,
@@ -255,7 +267,7 @@ def execute_record_outcome(
     work, summary = _validate_outcome_request(uow, req)
     body_text = scrub_text(req.details.strip()) if req.details.strip() else summary
     mentions = extract_entry_mentions(body_text, req.mentions)
-    base_meta: dict[str, Any] = {
+    base_meta: JsonObject = {
         "verdict": req.verdict,
         "attribution": req.attribution,
         "metrics": dict(req.metrics) if req.metrics else {},
@@ -270,15 +282,21 @@ def execute_record_outcome(
             idempotency_key=req.idempotency_key,
             body=body_text,
             body_hash=normalize_feedback_hash(body_text),
-            mentions_json=json.dumps(list(mentions)),
-            links_json=json.dumps(list(req.links)),
-            meta_json=json.dumps(base_meta, sort_keys=True),
+            mentions_json=dump_json(list(mentions), sort_keys=False),
+            links_json=dump_json(list(req.links), sort_keys=False),
+            meta_json=dump_json(base_meta, sort_keys=True),
             shift_id=req.shift_id,
             created_at_ns=now_ns,
         )
     )
     if deduped:
-        return OutcomeRecordResult(entry, True, work, (), ())
+        return OutcomeRecordResult(
+            entry=entry,
+            deduplicated=True,
+            work=work,
+            follow_up_works=(),
+            events=(),
+        )
 
     ev_id = ids.new_id("ev")
     causal = next_causal_fields(
@@ -289,19 +307,17 @@ def execute_record_outcome(
         fallback_correlation_id=ev_id,
     )
     follow_ups, events = _spawn_follow_up_works(
-        uow, work, req, causal=causal, now_ns=now_ns, ids=ids
+        uow, work, req, _FollowUpSpawnContext(causal=causal, now_ns=now_ns, ids=ids)
     )
     if follow_ups:
         base_meta["follow_up_work_ids"] = [fw.work_id for fw in follow_ups]
-        meta_json = json.dumps(base_meta, sort_keys=True)
+        meta_json = dump_json(base_meta, sort_keys=True)
         uow.collab.update_work_entry_meta(entry.entry_id, meta_json=meta_json)
         entry = uow.collab.get_work_entry(entry.entry_id) or entry
 
     outcome_st: WorkOutcomeStatus = req.verdict
     updated_work = uow.collab.update_work_item_cas(
-        replace_work(
-            work, outcome_status=outcome_st, outcome_summary=summary, updated_at_ns=now_ns
-        ),
+        replace(work, outcome_status=outcome_st, outcome_summary=summary, updated_at_ns=now_ns),
         expected_version=work.version,
     )
     cancel_outcome_review_timers(uow, work.work_id, now_ns=now_ns)
@@ -335,4 +351,10 @@ def execute_record_outcome(
             },
         )
     )
-    return OutcomeRecordResult(entry, False, updated_work, tuple(follow_ups), tuple(events))
+    return OutcomeRecordResult(
+        entry=entry,
+        deduplicated=False,
+        work=updated_work,
+        follow_up_works=tuple(follow_ups),
+        events=tuple(events),
+    )

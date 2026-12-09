@@ -923,6 +923,10 @@ def test_sandbox_proxy_http_routes_enforce_iam_partial_eval_end_to_end(
             parse_config=lambda _rec, _ad: _DummyAdapterCfg(),
         )
         payload = build_connector_list_payload(all_conns, detail=True, deps=deps, visibility={})
-        assert all(c["actions"] == [] and c["views"] == [] for c in payload["connectors"])
+        connectors_list = payload["connectors"]
+        assert isinstance(connectors_list, list)
+        assert all(
+            isinstance(c, dict) and c["actions"] == [] and c["views"] == [] for c in connectors_list
+        )
     finally:
         state.close()

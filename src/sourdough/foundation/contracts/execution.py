@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, TypedDict, Unpack
 
 from sourdough.foundation.contracts.sandbox import ExecRequest, RepoMountSpec, SandboxPolicy
 from sourdough.foundation.contracts.state_models import ShiftStatus
@@ -199,9 +199,7 @@ class ConsolidationPlannerPort(Protocol):
         shift_id: str | None,
         *,
         updated_at_ns: int,
-        outcome_entry_id: int | None = None,
-        feedback_entry_id: int | None = None,
-        audit_denied_ns: int | None = None,
+        **opts: Unpack[CursorAdvanceOptions],
     ) -> None: ...
 
     def record_diversion(
@@ -251,6 +249,14 @@ class AgentAdapter(Protocol):
     ) -> ExecRequest: ...
 
     def build_cancel_request(self, shift: ShiftExecutionInput) -> ExecRequest | None: ...
+
+
+class CursorAdvanceOptions(TypedDict, total=False):
+    """Optional high-water mark offsets updated alongside a consolidation cursor advance."""
+
+    outcome_entry_id: int | None
+    feedback_entry_id: int | None
+    audit_denied_ns: int | None
 
 
 class ShiftRunner(Protocol):

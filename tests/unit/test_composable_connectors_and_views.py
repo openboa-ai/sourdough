@@ -242,11 +242,19 @@ async def _assert_github_reconcile_webhook_and_view(
     # Both default GitHub preset views render directly from Board without required parameters.
     issues_view = await svc.fetch_view("github", "open_issues", params={})
     assert issues_view["layout"] == "table"
-    assert issues_view["data"]["rows"][0]["author"] == "alice"
-    assert issues_view["data"]["rows"][0]["repository"] == "openboa/sourdough"
+    issues_data = issues_view["data"]
+    assert isinstance(issues_data, dict) and isinstance(issues_data["rows"], list)
+    first_issue = issues_data["rows"][0]
+    assert isinstance(first_issue, dict)
+    assert first_issue["author"] == "alice"
+    assert first_issue["repository"] == "openboa/sourdough"
     repos_view = await svc.fetch_view("github", "repositories", params={})
     assert repos_view["layout"] == "table"
-    assert repos_view["data"]["rows"][0]["full_name"] == "openboa/sourdough"
+    repos_data = repos_view["data"]
+    assert isinstance(repos_data, dict) and isinstance(repos_data["rows"], list)
+    first_repo = repos_data["rows"][0]
+    assert isinstance(first_repo, dict)
+    assert first_repo["full_name"] == "openboa/sourdough"
 
 
 @pytest.mark.asyncio
@@ -320,7 +328,7 @@ async def test_unified_github_v2_preset_mcp_fixes_webhooks_and_rest_views() -> N
             )
         )
         preview = await svc.sync_actions_with_pins("github", preview=True)
-        pin_map = {p["name"]: p["sha256"] for p in preview.pending_pins}
+        pin_map = {str(p["name"]): str(p["sha256"]) for p in preview.pending_pins}
         assert set(pin_map) == {"list_issues", "create_issue", "delete_repo"}
         subset = {"list_issues": pin_map["list_issues"], "create_issue": pin_map["create_issue"]}
         assert (
@@ -336,7 +344,9 @@ async def test_unified_github_v2_preset_mcp_fixes_webhooks_and_rest_views() -> N
                 "board:owner", "connector.github.create_issue", {"title": "1"}, idempotency_key="i1"
             )
         )
-        assert r1["result"]["structuredContent"]["ok"] is True
+        r1_res = r1["result"]
+        assert isinstance(r1_res, dict) and isinstance(r1_res["structuredContent"], dict)
+        assert r1_res["structuredContent"]["ok"] is True
         assert state_box["init_calls"] == 1 and state_box["tools_list_calls"] == 2
         assert state_box["tool_calls"][-1]["args"]["idempotency_key"] == "i1"
 
@@ -345,7 +355,9 @@ async def test_unified_github_v2_preset_mcp_fixes_webhooks_and_rest_views() -> N
                 "board:owner", "connector.github.create_issue", {"title": "2"}, idempotency_key="i2"
             )
         )
-        assert r2["result"]["structuredContent"]["ok"] is True
+        r2_res = r2["result"]
+        assert isinstance(r2_res, dict) and isinstance(r2_res["structuredContent"], dict)
+        assert r2_res["structuredContent"]["ok"] is True
         assert state_box["init_calls"] == 1 and state_box["tools_list_calls"] == 2
         assert state_box["tool_calls"][-1]["args"]["idempotency_key"] == "i2"
 

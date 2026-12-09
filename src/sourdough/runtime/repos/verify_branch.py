@@ -7,7 +7,7 @@ import json
 import secrets
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal
 from urllib.parse import urlparse
 
 from sourdough.foundation.checks_config import (
@@ -22,6 +22,7 @@ from sourdough.foundation.contracts.proxy import ShiftPrincipal
 from sourdough.foundation.contracts.repos import BranchCheckOutcome, BranchVerificationReport
 from sourdough.foundation.contracts.sandbox import (
     ExecRequest,
+    ExecResult,
     NetworkEndpointRule,
     RepoMountSpec,
     SandboxHandle,
@@ -185,6 +186,16 @@ class BranchVerifierDeps:
     ids: IdGenerator | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _CandidateSandboxSpec:
+    cfg: RuntimeConfig
+    policy: SandboxPolicy
+    proxy_url: str
+    branch: str
+    commit_sha: str
+    strip_git: bool = False
+
+
 class SandboxBranchVerifier:
     """Executes default_branch:.sourdough/checks.json strictly inside an ephemeral ro sandbox."""
 
@@ -201,7 +212,7 @@ class SandboxBranchVerifier:
         cwd: str = "/tmp",
         env: dict[str, str] | None = None,
         timeout: float = 15.0,
-    ) -> Any:
+    ) -> ExecResult:
         return self._deps.sandbox.start_exec(
             handle, ExecRequest(argv=argv, cwd=cwd, env=env or {}, timeout_seconds=timeout)
         ).wait(timeout_seconds=timeout + 5.0)
@@ -318,18 +329,12 @@ class SandboxBranchVerifier:
 
     def _acquire_candidate_sandbox(
         self,
-        *,
-        cfg: RuntimeConfig,
-        policy: SandboxPolicy,
-        proxy_url: str,
-        branch: str,
-        commit_sha: str,
-        strip_git: bool = False,
+        spec: _CandidateSandboxSpec,
     ) -> tuple[SandboxHandle | None, str | None]:
         verify_id = self._ids.new_id("ver")
         token = self._deps.tokens.mint(
             ShiftPrincipal(
-                instance_id=cfg.instance_id,
+                instance_id=spec.cfg.instance_id,
                 agent_id="system-verifier-public",
                 shift_id=verify_id,
                 fencing_token=1,
@@ -340,33 +345,36 @@ class SandboxBranchVerifier:
         )
         handle = self._deps.sandbox.acquire(
             SandboxSpec(
-                instance_id=cfg.instance_id,
+                instance_id=spec.cfg.instance_id,
                 agent_id="system-verifier",
-                image=cfg.sandbox.image,
-                policy=policy,
-                policy_sha=_policy_sha(policy),
+                image=spec.cfg.sandbox.image,
+                policy=spec.policy,
+                policy_sha=_policy_sha(spec.policy),
                 request_id=verify_id,
                 ephemeral=True,
                 labels={"sourdough.purpose": "plane1_branch_verify"},
             )
         )
         try:
-            mount = RepoMountSpec("/repo", "", proxy_url, branch=branch, access="ro")
+            mount = RepoMountSpec("/repo", "", spec.proxy_url, branch=spec.branch, access="ro")
             sync_repo_in_sandbox(
                 self._deps.sandbox, handle, mount, shift_token=token, exclude_oracles=True
             )
             co = self._exec(
                 handle,
-                ("git", "-C", "/repo", "checkout", "--detach", commit_sha),
+                ("git", "-C", "/repo", "checkout", "--detach", spec.commit_sha),
                 cwd="/repo",
                 timeout=30.0,
             )
             if co.exit_code != 0:
                 detail = co.stderr.decode("utf-8", errors="replace").strip()[-400:]
                 self._deps.sandbox.release(handle, destroy=True)
-                return None, f"Failed to check out commit {commit_sha[:12]} in ro sandbox: {detail}"
+                return (
+                    None,
+                    f"Failed to check out commit {spec.commit_sha[:12]} in ro sandbox: {detail}",
+                )
             self._exec(handle, ("rm", "-rf", "/repo/.sourdough/oracles"), cwd="/repo", timeout=10.0)
-            if strip_git:
+            if spec.strip_git:
                 self._exec(handle, ("rm", "-rf", "/repo/.git"), cwd="/repo", timeout=10.0)
         except Exception:
             self._deps.sandbox.release(handle, destroy=True)
@@ -389,16 +397,20 @@ class SandboxBranchVerifier:
         selected = [c for c in manifest.checks if matches_check_paths(c.paths_glob, changed_files)]
         if not selected:
             return BranchVerificationReport(
-                branch, commit_sha, True, (), "No matching checks declared in checks.json."
+                branch=branch,
+                commit_sha=commit_sha,
+                passed=True,
+                checks=(),
+                summary="No matching checks declared in checks.json.",
             )
         ok, err = self._deps.sandbox.is_available()
         if not ok:
             return BranchVerificationReport(
-                branch,
-                commit_sha,
-                False,
-                (),
-                f"Plane 1 sandbox unavailable for verification: {err or 'unavailable'}",
+                branch=branch,
+                commit_sha=commit_sha,
+                passed=False,
+                checks=(),
+                summary=f"Plane 1 sandbox unavailable for verification: {err or 'unavailable'}",
             )
         cfg = self._deps.config_provider()
         proxy_url = (
@@ -410,10 +422,22 @@ class SandboxBranchVerifier:
         oracle_specs = [(i, s) for i, s in enumerate(selected) if s.oracle]
         if public_specs:
             handle, err_msg = self._acquire_candidate_sandbox(
-                cfg=cfg, policy=policy, proxy_url=proxy_url, branch=branch, commit_sha=commit_sha
+                _CandidateSandboxSpec(
+                    cfg=cfg,
+                    policy=policy,
+                    proxy_url=proxy_url,
+                    branch=branch,
+                    commit_sha=commit_sha,
+                )
             )
             if handle is None:
-                return BranchVerificationReport(branch, commit_sha, False, (), err_msg or "failed")
+                return BranchVerificationReport(
+                    branch=branch,
+                    commit_sha=commit_sha,
+                    passed=False,
+                    checks=(),
+                    summary=err_msg or "failed",
+                )
             try:
                 for idx, spec in public_specs:
                     by_idx[idx] = self._run_spec(handle, spec)
@@ -422,15 +446,23 @@ class SandboxBranchVerifier:
         for idx, spec in oracle_specs:
             # Fresh sandbox per oracle prevents surviving processes from inspecting stage_dir.
             handle, err_msg = self._acquire_candidate_sandbox(
-                cfg=cfg,
-                policy=policy,
-                proxy_url=proxy_url,
-                branch=branch,
-                commit_sha=commit_sha,
-                strip_git=True,
+                _CandidateSandboxSpec(
+                    cfg=cfg,
+                    policy=policy,
+                    proxy_url=proxy_url,
+                    branch=branch,
+                    commit_sha=commit_sha,
+                    strip_git=True,
+                )
             )
             if handle is None:
-                return BranchVerificationReport(branch, commit_sha, False, (), err_msg or "failed")
+                return BranchVerificationReport(
+                    branch=branch,
+                    commit_sha=commit_sha,
+                    passed=False,
+                    checks=(),
+                    summary=err_msg or "failed",
+                )
             try:
                 by_idx[idx] = self._run_oracle_spec(handle, spec, cfg=cfg, proxy_url=proxy_url)
             finally:

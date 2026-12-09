@@ -7,7 +7,7 @@ import http.cookiejar
 import ssl
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TypedDict, Unpack
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -31,7 +31,7 @@ from sourdough.company.connectors.transport import (
     is_blocked_ip,
     resolve_and_validate_ips,
 )
-from sourdough.foundation.contracts.connector import HttpResponse
+from sourdough.foundation.contracts.connector import HttpRequestOptions, HttpResponse
 from sourdough.foundation.contracts.state_models import ConnectorEffectClass
 from sourdough.foundation.contracts.types import Clock
 from sourdough.foundation.errors import (
@@ -39,6 +39,7 @@ from sourdough.foundation.errors import (
     PolicyDeniedError,
     ValidationFailedError,
 )
+from sourdough.foundation.json_codec import JsonMapping
 from sourdough.foundation.telemetry import current_trace_id
 
 _MAX_REDIRECTS = 5
@@ -51,10 +52,10 @@ class _NoOpCookieJar(http.cookiejar.CookieJar):
     def set_cookie(self, cookie: http.cookiejar.Cookie) -> None:
         del cookie
 
-    def extract_cookies(self, response: Any, request: Any) -> None:
+    def extract_cookies(self, response: object, request: object) -> None:
         del response, request
 
-    def add_cookie_header(self, request: Any) -> None:
+    def add_cookie_header(self, request: object) -> None:
         del request
 
 
@@ -135,7 +136,7 @@ class ConnectorCallPolicyConfig(BaseModel):
         )
 
 
-def parse_call_policy(raw: Mapping[str, Any] | None) -> ConnectorCallPolicyConfig:
+def parse_call_policy(raw: JsonMapping | None) -> ConnectorCallPolicyConfig:
     """Validate raw connector call_policy dict strictly; convert ValidationError to 422."""
     try:
         return ConnectorCallPolicyConfig.model_validate(dict(raw or {}))
@@ -303,27 +304,42 @@ class _BorrowedTransport(httpx.AsyncBaseTransport):
         return None
 
 
+class PinnedHttpClientOptions(TypedDict, total=False):
+    """Optional resolver, transport, TLS context, and connection pool tuning."""
+
+    resolver: DnsResolver | None
+    transport: httpx.AsyncBaseTransport | None
+    ssl_context: ssl.SSLContext | None
+    max_connections: int
+    max_keepalive_connections: int
+    keepalive_expiry: float
+
+
+@dataclass(frozen=True, slots=True)
+class _HttpHopRequest:
+    method: str
+    url: str
+    headers: dict[str, str]
+    json_body: object = None
+    content: bytes | None = None
+    timeout_seconds: float = 30.0
+
+
 class PinnedSsrfHttpClient:
     """Pooled HttpClient enforcing DNS IP pinning, TLS SNI/X.509, trust_env=False & byte caps."""
 
     def __init__(
         self,
         policy: SsrfPolicy,
-        *,
-        resolver: DnsResolver | None = None,
-        transport: httpx.AsyncBaseTransport | None = None,
-        ssl_context: ssl.SSLContext | None = None,
-        max_connections: int = 20,
-        max_keepalive_connections: int = 10,
-        keepalive_expiry: float = 30.0,
+        **opts: Unpack[PinnedHttpClientOptions],
     ) -> None:
         self._policy = policy
-        self._resolver: DnsResolver = resolver or default_dns_resolve
-        self._custom_transport = transport
-        self._ssl_context = ssl_context
-        self._max_connections = max_connections
-        self._max_keepalive_connections = max_keepalive_connections
-        self._keepalive_expiry = keepalive_expiry
+        self._resolver: DnsResolver = opts.get("resolver") or default_dns_resolve
+        self._custom_transport = opts.get("transport")
+        self._ssl_context = opts.get("ssl_context")
+        self._max_connections = opts.get("max_connections", 20)
+        self._max_keepalive_connections = opts.get("max_keepalive_connections", 10)
+        self._keepalive_expiry = opts.get("keepalive_expiry", 30.0)
         self._client: httpx.AsyncClient | None = None
         self._client_loop: asyncio.AbstractEventLoop | None = None
         self._owned_transport: SsrfPooledTransport | None = None
@@ -385,31 +401,22 @@ class PinnedSsrfHttpClient:
         if client is not None and not client.is_closed:
             await client.aclose()
 
-    async def _send_single_hop(
-        self,
-        method: str,
-        url: str,
-        req_headers: dict[str, str],
-        *,
-        json_body: Any,
-        content: bytes | None,
-        timeout_seconds: float,
-    ) -> tuple[int, dict[str, str], bytes]:
+    async def _send_single_hop(self, hop: _HttpHopRequest) -> tuple[int, dict[str, str], bytes]:
         if self._custom_transport is not None:
             await asyncio.to_thread(
-                validate_and_pin_target, url, self._policy, resolver=self._resolver
+                validate_and_pin_target, hop.url, self._policy, resolver=self._resolver
             )
         else:
-            validate_target_policy(url, self._policy)
+            validate_target_policy(hop.url, self._policy)
         client = self._ensure_request_client()
         try:
             async with client.stream(
-                method,
-                url,
-                headers=dict(req_headers),
-                json=json_body,
-                content=content,
-                timeout=timeout_seconds,
+                hop.method,
+                hop.url,
+                headers=dict(hop.headers),
+                json=hop.json_body,
+                content=hop.content,
+                timeout=hop.timeout_seconds,
             ) as resp:
                 status_code = resp.status_code
                 resp_headers = dict(resp.headers)
@@ -430,12 +437,12 @@ class PinnedSsrfHttpClient:
         self,
         method: str,
         url: str,
-        *,
-        headers: Mapping[str, str] | None = None,
-        json_body: Any = None,
-        content: bytes | None = None,
-        timeout_seconds: float = 30.0,
+        **opts: Unpack[HttpRequestOptions],
     ) -> HttpResponse:
+        headers = opts.get("headers")
+        json_body = opts.get("json_body")
+        content = opts.get("content")
+        timeout_seconds = opts.get("timeout_seconds", 30.0)
         req_headers = dict(headers or {})
         trace_id = current_trace_id()
         if trace_id and "traceparent" not in {k.lower() for k in req_headers}:
@@ -445,12 +452,14 @@ class PinnedSsrfHttpClient:
         cur_json, cur_content = json_body, content
         for _ in range(_MAX_REDIRECTS + 1):
             status_code, resp_headers, body = await self._send_single_hop(
-                cur_method,
-                cur_url,
-                req_headers,
-                json_body=cur_json,
-                content=cur_content,
-                timeout_seconds=timeout_seconds,
+                _HttpHopRequest(
+                    method=cur_method,
+                    url=cur_url,
+                    headers=req_headers,
+                    json_body=cur_json,
+                    content=cur_content,
+                    timeout_seconds=timeout_seconds,
+                )
             )
             if status_code not in _REDIRECT_STATUSES or not self._policy.allow_redirects:
                 return HttpResponse(status_code=status_code, headers=resp_headers, body=body)
@@ -507,12 +516,25 @@ class PinnedSsrfHttpClient:
             raise ExternalTransportError(f"SSE transport error: {exc}") from exc
 
 
+@dataclass(frozen=True, slots=True)
+class ConnectorHttpPoolSpec:
+    """Policy, resolver, and transport specification for one pooled connector HTTP client."""
+
+    policy_fingerprint: str
+    ssrf_policy: SsrfPolicy
+    call_policy: ConnectorCallPolicyConfig
+    resolver: DnsResolver | None = None
+    http_transport: httpx.AsyncBaseTransport | None = None
+
+
 class ConnectorHttpPool:
     """Pooled per-connector ResilientHttpClient cache with policy-change eviction & close."""
 
     def __init__(self, *, clock: Clock) -> None:
         self._clock = clock
-        self._entries: dict[str, tuple[str, PinnedSsrfHttpClient, ResilientHttpClient]] = {}
+        self._entries: dict[
+            str, tuple[str, PinnedSsrfHttpClient, ResilientHttpClient[PinnedSsrfHttpClient]]
+        ] = {}
         self._orphaned: list[PinnedSsrfHttpClient] = []
         self._closing_tasks: set[asyncio.Task[None]] = set()
 
@@ -529,29 +551,26 @@ class ConnectorHttpPool:
     def get_or_create(
         self,
         pool_key: str,
-        *,
-        policy_fingerprint: str,
-        ssrf_policy: SsrfPolicy,
-        call_policy: ConnectorCallPolicyConfig,
-        resolver: DnsResolver | None = None,
-        http_transport: httpx.AsyncBaseTransport | None = None,
-    ) -> ResilientHttpClient:
+        spec: ConnectorHttpPoolSpec,
+    ) -> ResilientHttpClient[PinnedSsrfHttpClient]:
         existing = self._entries.get(pool_key)
-        if existing is not None and existing[0] == policy_fingerprint:
+        if existing is not None and existing[0] == spec.policy_fingerprint:
             return existing[2]
         if existing is not None:
             self._schedule_close(existing[1])
-        raw_client = PinnedSsrfHttpClient(ssrf_policy, resolver=resolver, transport=http_transport)
+        raw_client = PinnedSsrfHttpClient(
+            spec.ssrf_policy, resolver=spec.resolver, transport=spec.http_transport
+        )
         guard = ConnectorResilienceGuard(
             connector_name=pool_key,
-            max_concurrency=call_policy.max_concurrency,
-            rate_limit_rpm=call_policy.rate_limit_rpm,
-            failure_threshold=call_policy.circuit_breaker_failure_threshold,
-            recovery_seconds=call_policy.circuit_breaker_recovery_seconds,
+            max_concurrency=spec.call_policy.max_concurrency,
+            rate_limit_rpm=spec.call_policy.rate_limit_rpm,
+            failure_threshold=spec.call_policy.circuit_breaker_failure_threshold,
+            recovery_seconds=spec.call_policy.circuit_breaker_recovery_seconds,
             clock=self._clock,
         )
         wrapped = ResilientHttpClient(raw_client, guard)
-        self._entries[pool_key] = (policy_fingerprint, raw_client, wrapped)
+        self._entries[pool_key] = (spec.policy_fingerprint, raw_client, wrapped)
         return wrapped
 
     def evict(self, pool_key: str) -> None:
@@ -574,8 +593,10 @@ __all__ = [
     "ActionPolicyOverride",
     "ConnectorCallPolicyConfig",
     "ConnectorHttpPool",
+    "ConnectorHttpPoolSpec",
     "DnsResolver",
     "OutboxPaceCapConfig",
+    "PinnedHttpClientOptions",
     "PinnedSsrfHttpClient",
     "SsrfPolicy",
     "is_blocked_ip",

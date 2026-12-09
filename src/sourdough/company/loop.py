@@ -15,7 +15,18 @@ from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.events import ConsumerHandle, EventTransport
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.types import Clock, SystemClock
+from sourdough.foundation.errors import SourdoughError
 from sourdough.foundation.telemetry import get_logger
+
+_ORCHESTRATOR_BOUNDARY_ERRORS = (
+    SourdoughError,
+    OSError,
+    TimeoutError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+    LookupError,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,7 +96,7 @@ class ControlPlaneOrchestrator:
             return
         try:
             self._deps.resume_expired_pauses()
-        except Exception as exc:
+        except _ORCHESTRATOR_BOUNDARY_ERRORS as exc:
             self._logger.warning("resume_expired_pauses_error", error=str(exc))
 
     async def _reconcile_due_outbox_safe(self, now_ns: int) -> None:
@@ -99,7 +110,7 @@ class ControlPlaneOrchestrator:
             processed = await self._deps.reconcile_due_outbox()
             if processed > 0:
                 self._logger.info("reconciled_due_outbox", processed=processed)
-        except Exception as exc:
+        except _ORCHESTRATOR_BOUNDARY_ERRORS as exc:
             self._logger.warning("periodic_outbox_reconcile_error", error=str(exc))
 
     async def _sweep_expired_artifacts_safe(self, now_ns: int) -> None:
@@ -113,7 +124,7 @@ class ControlPlaneOrchestrator:
             swept = await asyncio.to_thread(self._deps.sweep_expired_artifacts)
             if swept > 0:
                 self._logger.info("swept_expired_artifacts", deleted=swept)
-        except Exception as exc:
+        except _ORCHESTRATOR_BOUNDARY_ERRORS as exc:
             self._logger.warning("sweep_expired_artifacts_error", error=str(exc))
 
     async def _run_periodic_maintenance(self, now_ns: int) -> None:
@@ -152,7 +163,7 @@ class ControlPlaneOrchestrator:
             self._last_checkpoint_ns = now_ns
             try:
                 await asyncio.to_thread(self._deps.checkpoint_state)
-            except Exception as exc:
+            except _ORCHESTRATOR_BOUNDARY_ERRORS as exc:
                 self._logger.warning("wal_checkpoint_error", error=str(exc))
 
     async def tick_once(self) -> list[str]:
@@ -163,7 +174,7 @@ class ControlPlaneOrchestrator:
         if self._deps.watchdog is not None:
             try:
                 await self._deps.watchdog.check_if_due()
-            except Exception as exc:
+            except _ORCHESTRATOR_BOUNDARY_ERRORS as exc:
                 self._logger.warning("orchestrator_watchdog_error", error=str(exc))
         cfg = self._deps.config_provider()
         capacity = max(0, cfg.company.max_parallel_agents - len(self._in_flight))
@@ -223,7 +234,7 @@ class ControlPlaneOrchestrator:
             await consumer.stop()
             try:
                 await self._deps.dispatcher.interrupt_active_shifts()
-            except Exception as exc:
+            except _ORCHESTRATOR_BOUNDARY_ERRORS as exc:
                 self._logger.warning("orchestrator_shutdown_interrupt_failed", error=str(exc))
             tasks = list(self._in_flight.values())
             if tasks:

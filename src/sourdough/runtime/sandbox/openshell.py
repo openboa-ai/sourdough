@@ -5,7 +5,10 @@ from __future__ import annotations
 import importlib
 import threading
 import time
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import Any, Protocol, TypedDict, Unpack, cast
+
+import httpx
 
 from sourdough.foundation.contracts.sandbox import (
     ExecRequest,
@@ -16,8 +19,90 @@ from sourdough.foundation.contracts.sandbox import (
     SandboxPolicy,
     SandboxSpec,
 )
-from sourdough.foundation.errors import DomainRefused, ValidationFailedError
+from sourdough.foundation.errors import DomainRefused, SourdoughError, ValidationFailedError
 from sourdough.foundation.telemetry import get_logger
+
+_OPENSHELL_BOUNDARY_ERRORS = (
+    SourdoughError,
+    httpx.HTTPError,
+    OSError,
+    TimeoutError,
+    RuntimeError,
+    ValueError,
+    KeyError,
+)
+
+
+class _OpenShellExecResultProto(Protocol):
+    @property
+    def exit_code(self) -> int: ...
+
+    @property
+    def stdout(self) -> bytes: ...
+
+    @property
+    def stderr(self) -> bytes: ...
+
+
+class _OpenShellSessionProto(Protocol):
+    @property
+    def sandbox_id(self) -> str: ...
+
+    @property
+    def state(self) -> str: ...
+
+    @property
+    def labels(self) -> Mapping[str, str]: ...
+
+
+class _OpenShellCreateSessionOptions(TypedDict):
+    name: str | None
+    workspace: str
+    image: str
+    request_id: str
+    policy: Mapping[str, Any]
+    landlock_compatibility: str
+    labels: Mapping[str, str]
+
+
+class OpenShellClientProto(Protocol):
+    """OpenShell SDK client surface required by OpenShellSandboxRuntime."""
+
+    def health(self) -> object: ...
+
+    def list_sessions(
+        self, *, workspace: str, labels: Mapping[str, str]
+    ) -> Sequence[_OpenShellSessionProto]: ...
+
+    def cancel_orphaned_execs(self, sandbox_id: str) -> int: ...
+
+    def delete_session(self, sandbox_id: str) -> object: ...
+
+    def wait_deleted(self, *, expected_sandbox_id: str) -> object: ...
+
+    def get_session(self, *, name: str, workspace: str) -> _OpenShellSessionProto | None: ...
+
+    def create_session(
+        self, **kwargs: Unpack[_OpenShellCreateSessionOptions]
+    ) -> _OpenShellSessionProto: ...
+
+    def write_file(self, sandbox_id: str, sandbox_path: str, content: bytes) -> object: ...
+
+    def start_exec(
+        self,
+        sandbox_id: str,
+        *,
+        argv: list[str],
+        cwd: str,
+        env: dict[str, str],
+        stdin: bool,
+    ) -> str: ...
+
+    def kill_exec(self, sandbox_id: str, exec_id: str) -> object: ...
+
+    def wait_exec(
+        self, sandbox_id: str, exec_id: str, *, timeout_seconds: float
+    ) -> _OpenShellExecResultProto: ...
 
 
 def build_openshell_policy_dict(policy: SandboxPolicy) -> dict[str, Any]:
@@ -55,7 +140,9 @@ def build_openshell_policy_dict(policy: SandboxPolicy) -> dict[str, Any]:
 class _OpenShellExecHandle:
     """Handle wrapping an OpenShell remote exec invocation."""
 
-    def __init__(self, client: Any, sandbox_id: str, exec_id: str, timeout_seconds: float) -> None:
+    def __init__(
+        self, client: OpenShellClientProto, sandbox_id: str, exec_id: str, timeout_seconds: float
+    ) -> None:
         self._client = client
         self._sandbox_id = sandbox_id
         self.exec_id = exec_id
@@ -99,7 +186,7 @@ class OpenShellSandboxRuntime:
         workspace: str,
         cluster: str | None = None,
         landlock_compatibility: str = "hard_requirement",
-        client: Any | None = None,
+        client: object | None = None,
     ) -> None:
         self._workspace = workspace
         self._cluster = cluster
@@ -107,9 +194,9 @@ class OpenShellSandboxRuntime:
         self._injected_client = client
         self._logger = get_logger("sourdough.sandbox.openshell")
 
-    def _client(self) -> Any:
+    def _client(self) -> OpenShellClientProto:
         if self._injected_client is not None:
-            return self._injected_client
+            return cast(OpenShellClientProto, self._injected_client)
         try:
             sdk = importlib.import_module("openshell")
         except ModuleNotFoundError as exc:
@@ -118,7 +205,10 @@ class OpenShellSandboxRuntime:
                 hint="Install optional extra: pip install 'sourdough[openshell]' "
                 "or select sandbox.runtime='docker' in config.json.",
             ) from exc
-        return sdk.SandboxClient(cluster=self._cluster, workspace=self._workspace)
+        return cast(
+            OpenShellClientProto,
+            sdk.SandboxClient(cluster=self._cluster, workspace=self._workspace),
+        )
 
     def capabilities(self) -> SandboxCapabilities:
         return SandboxCapabilities(
@@ -132,7 +222,7 @@ class OpenShellSandboxRuntime:
         try:
             cli = self._client()
             cli.health()
-        except Exception as exc:
+        except _OPENSHELL_BOUNDARY_ERRORS as exc:
             return False, f"OpenShellSandboxRuntime unavailable: {exc}"
         return True, None
 
@@ -181,7 +271,7 @@ class OpenShellSandboxRuntime:
             try:
                 cli.delete_session(sid)
                 cli.wait_deleted(expected_sandbox_id=sid)
-            except Exception as exc:
+            except _OPENSHELL_BOUNDARY_ERRORS as exc:
                 self._logger.warning(
                     "reconcile_orphan_remove_failed", sandbox_id=sid, error=str(exc)
                 )

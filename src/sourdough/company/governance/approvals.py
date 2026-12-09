@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
-from typing import Any, Literal
+from dataclasses import dataclass, replace
+from typing import Literal, TypedDict, Unpack
 
 from pydantic import ValidationError
 
@@ -30,7 +29,7 @@ from sourdough.company.governance.policy_service import PolicyService
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.config_patch import apply_rfc7396_patch, compute_config_hash
 from sourdough.foundation.contracts.events import EventEnvelope
-from sourdough.foundation.contracts.state import StateStore
+from sourdough.foundation.contracts.state import StateStore, UnitOfWork
 from sourdough.foundation.contracts.state_models import ApprovalRequestRecord, ApprovalStatus
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
 from sourdough.foundation.errors import (
@@ -39,6 +38,13 @@ from sourdough.foundation.errors import (
     SourdoughError,
     ValidationFailedError,
     VersionConflictError,
+)
+from sourdough.foundation.json_codec import (
+    JsonMapping,
+    JsonObject,
+    dump_json,
+    json_dict,
+    parse_json_object,
 )
 from sourdough.foundation.scrubbing import (
     contains_raw_secret,
@@ -49,6 +55,27 @@ from sourdough.foundation.scrubbing import (
 from sourdough.foundation.telemetry import get_logger
 
 _log = get_logger("sourdough.approvals")
+
+
+class StageConfigPatchOptions(TypedDict, total=False):
+    """Optional CAS and provenance fields accepted by stage_config_patch."""
+
+    base_hash: str | None
+    replace_paths: Sequence[str]
+    reason: str
+    work_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _ApprovalEvent:
+    """Internal notification parameters for approval lifecycle events."""
+
+    topic: str
+    actor_id: str
+    rec: ApprovalRequestRecord
+    now_ns: int
+    target_ids: tuple[str, ...] = ()
+    extra: JsonMapping | None = None
 
 
 class ApprovalService:
@@ -73,20 +100,12 @@ class ApprovalService:
         self._clock: Clock = h.clock or SystemClock()
         self._ids: IdGenerator = h.ids or UuidIdGenerator()
 
-    async def _publish_event(
-        self,
-        *,
-        topic: str,
-        actor_id: str,
-        rec: ApprovalRequestRecord,
-        now_ns: int,
-        target_ids: tuple[str, ...] = (),
-        extra: Mapping[str, Any] | None = None,
-    ) -> None:
+    async def _publish_event(self, event: _ApprovalEvent) -> None:
         if self._transport is None:
             return
         ev_id = self._ids.new_id("ev")
-        payload: dict[str, Any] = {
+        rec = event.rec
+        payload: JsonObject = {
             "approval_id": rec.approval_id,
             "requester_id": rec.requester_id,
             "action": rec.action,
@@ -96,26 +115,26 @@ class ApprovalService:
             "work_id": rec.work_id,
             "decided_by": rec.decided_by,
         }
-        if extra:
-            payload.update(extra)
+        if event.extra:
+            payload.update(event.extra)
         try:
             await self._transport.publish(
                 EventEnvelope(
                     event_id=ev_id,
-                    topic=topic,
+                    topic=event.topic,
                     source="core.governance",
-                    actor_id=actor_id,
+                    actor_id=event.actor_id,
                     resource_ref=f"approval:{rec.approval_id}",
-                    target_ids=target_ids,
-                    dedupe_key=f"{topic}:{rec.approval_id}:{rec.status}",
-                    occurred_at_ns=now_ns,
+                    target_ids=event.target_ids,
+                    dedupe_key=f"{event.topic}:{rec.approval_id}:{rec.status}",
+                    occurred_at_ns=event.now_ns,
                     payload=payload,
                 )
             )
-        except Exception as exc:
+        except (SourdoughError, OSError, RuntimeError, ValueError) as exc:
             _log.warning(
                 "approval_event_publish_failed",
-                topic=topic,
+                topic=event.topic,
                 approval_id=rec.approval_id,
                 error=str(exc),
             )
@@ -126,9 +145,9 @@ class ApprovalService:
         """Create or return an existing unexpired pending approval_requests row."""
         now_ns = self._clock.now_ns()
         args_hash = compute_args_hash(inp.action, inp.resource, inp.args)
-        redacted_json = json.dumps(scrub_value(dict(inp.args)), sort_keys=True, ensure_ascii=False)
+        redacted_json = dump_json(scrub_value(dict(inp.args)), sort_keys=True, ensure_ascii=False)
         payload_json = build_local_payload_json(inp.action, inp.args)
-        preview_json = json.dumps(
+        preview_json = dump_json(
             scrub_value(dict(inp.preview)) if inp.preview is not None else {},
             sort_keys=True,
             ensure_ascii=False,
@@ -190,21 +209,23 @@ class ApprovalService:
             uow.commit()
 
         await self._publish_event(
-            topic="approval.requested",
-            actor_id=inp.requester_id,
-            rec=rec,
-            now_ns=now_ns,
+            _ApprovalEvent(
+                topic="approval.requested",
+                actor_id=inp.requester_id,
+                rec=rec,
+                now_ns=now_ns,
+            )
         )
         return rec, False
 
     def preview_config_patch(
         self,
         *,
-        patch: Mapping[str, Any],
+        patch: JsonMapping,
         base_hash: str | None = None,
         replace_paths: Sequence[str] = (),
         reason: str = "",
-    ) -> tuple[str, dict[str, Any]]:
+    ) -> tuple[str, JsonObject]:
         """Validate & dry-run a RuntimeConfig patch without persisting; return (base_hash, diff)."""
         if self._config_mgr is None:
             raise PreconditionFailedError("ConfigManager is not wired into ApprovalService.")
@@ -217,7 +238,7 @@ class ApprovalService:
                 "Staged config patch contains the reserved redaction sentinel.",
                 hint="Omit unchanged secret fields instead of sending '__SOURDOUGH_REDACTED__'.",
             )
-        if contains_raw_secret(json.dumps(dict(patch), sort_keys=True, ensure_ascii=False)):
+        if contains_raw_secret(dump_json(dict(patch), sort_keys=True, ensure_ascii=False)):
             raise ValidationFailedError(
                 "Staged config patch contains raw secret material; use opaque SecretRefs only."
             )
@@ -252,26 +273,28 @@ class ApprovalService:
         self,
         *,
         actor_id: str,
-        patch: Mapping[str, Any],
-        base_hash: str | None = None,
-        replace_paths: Sequence[str] = (),
-        reason: str = "",
-        work_id: str | None = None,
-    ) -> tuple[ApprovalRequestRecord, dict[str, Any]]:
+        patch: JsonMapping,
+        **opts: Unpack[StageConfigPatchOptions],
+    ) -> tuple[ApprovalRequestRecord, JsonObject]:
         """Stage a validated, CAS-bound RuntimeConfig patch with structured diff preview."""
+        replace_paths = opts.get("replace_paths", ())
         eff_base_hash, preview = self.preview_config_patch(
-            patch=patch, base_hash=base_hash, replace_paths=replace_paths, reason=reason
+            patch=patch,
+            base_hash=opts.get("base_hash"),
+            replace_paths=replace_paths,
+            reason=opts.get("reason", ""),
         )
-        stage_payload = {
+        stage_payload: JsonObject = {
             "patch": dict(patch),
             "base_hash": eff_base_hash,
             "replace_paths": list(replace_paths),
         }
         now_ns = self._clock.now_ns()
         args_hash = compute_args_hash("config.stage_patch", "config:runtime", stage_payload)
-        redacted_json = json.dumps(scrub_value(stage_payload), sort_keys=True, ensure_ascii=False)
-        payload_json = json.dumps(stage_payload, sort_keys=True, ensure_ascii=False)
-        preview_json = json.dumps(preview, sort_keys=True, ensure_ascii=False)
+        redacted_json = dump_json(scrub_value(stage_payload), sort_keys=True, ensure_ascii=False)
+        payload_json = dump_json(stage_payload, sort_keys=True, ensure_ascii=False)
+        preview_json = dump_json(preview, sort_keys=True, ensure_ascii=False)
+        work_id = opts.get("work_id")
 
         with self._state.begin_write() as uow:
             eff_work_id = (
@@ -312,11 +335,13 @@ class ApprovalService:
                 )
             uow.commit()
         await self._publish_event(
-            topic="approval.requested",
-            actor_id=actor_id,
-            rec=rec,
-            now_ns=now_ns,
-            extra={"changed_count": preview["changed_count"]},
+            _ApprovalEvent(
+                topic="approval.requested",
+                actor_id=actor_id,
+                rec=rec,
+                now_ns=now_ns,
+                extra={"changed_count": preview["changed_count"]},
+            )
         )
         return rec, preview
 
@@ -406,22 +431,31 @@ class ApprovalService:
 
     async def _execute_local_payload(
         self, req: ApprovalRequestRecord, *, approver_id: str
-    ) -> Mapping[str, Any]:
-        assert req.payload_json is not None
-        parsed: dict[str, Any] = json.loads(req.payload_json)
+    ) -> JsonMapping:
+        if req.payload_json is None:
+            raise PreconditionFailedError(
+                f"Approval request '{req.approval_id}' has no local execution payload."
+            )
+        parsed = parse_json_object(req.payload_json, strict=True)
         if req.action == "config.stage_patch":
             if self._config_mgr is None:
                 raise PreconditionFailedError("ConfigManager is not configured.")
             payload_obj = parsed.get("args") if "patch" not in parsed else parsed
-            if not isinstance(payload_obj, Mapping) or not isinstance(
-                payload_obj.get("patch"), Mapping
-            ):
+            if not isinstance(payload_obj, Mapping):
+                raise ValidationFailedError("Malformed staged config patch payload.")
+            raw_patch = payload_obj.get("patch")
+            if not isinstance(raw_patch, Mapping):
                 raise ValidationFailedError("Malformed staged config patch payload.")
             base_hash = payload_obj.get("base_hash")
             if not isinstance(base_hash, str) or not base_hash.strip():
                 raise ValidationFailedError("Staged config patch payload missing CAS 'base_hash'.")
-            patch_dict = dict(payload_obj["patch"])
-            rep_paths = tuple(payload_obj.get("replace_paths") or ())
+            patch_dict = json_dict(raw_patch)
+            raw_rep_paths = payload_obj.get("replace_paths")
+            rep_paths = (
+                tuple(str(p) for p in raw_rep_paths)
+                if isinstance(raw_rep_paths, (list, tuple))
+                else ()
+            )
             if self._autonomous_effect_policy_gate is not None:
                 cur_snap, proposed_cfg = self._config_mgr.preview_effective(
                     patch_dict, base_hash=base_hash.strip(), replace_paths=rep_paths
@@ -447,9 +481,10 @@ class ApprovalService:
             raise PreconditionFailedError(
                 f"Local approval executor not configured for action '{req.action}'."
             )
+        raw_args = parsed.get("args")
         return await self._local_executor(
             req.action,
-            dict(parsed.get("args") or {}),
+            json_dict(raw_args) if isinstance(raw_args, Mapping) else {},
             approver_id,
             req.requester_id,
         )
@@ -482,7 +517,7 @@ class ApprovalService:
 
     def _load_preview_and_context(
         self, approval_id: str
-    ) -> tuple[ApprovalRequestRecord, dict[str, Any]]:
+    ) -> tuple[ApprovalRequestRecord, JsonObject]:
         with self._state.begin_read() as ro:
             preview_req = ro.approvals.get(approval_id)
             if preview_req is None:
@@ -491,21 +526,16 @@ class ApprovalService:
         return preview_req, extra_ctx
 
     def _resolve_approval_extra_context(
-        self, ro: Any, preview_req: ApprovalRequestRecord
-    ) -> dict[str, Any]:
+        self, ro: UnitOfWork, preview_req: ApprovalRequestRecord
+    ) -> JsonObject:
         if not (
             preview_req.action.startswith("connector.")
             and preview_req.resource.startswith("connector:")
         ):
             return {}
         if self._resolve_connector_action_context is not None:
-            try:
-                args_raw = json.loads(preview_req.args_redacted_json or "{}")
-            except json.JSONDecodeError:
-                args_raw = {}
-            resolved = self._resolve_connector_action_context(
-                preview_req.action, args_raw if isinstance(args_raw, Mapping) else {}
-            )
+            args_raw = parse_json_object(preview_req.args_redacted_json)
+            resolved = self._resolve_connector_action_context(preview_req.action, args_raw)
             if resolved is not None:
                 return dict(resolved)
         conn_name = preview_req.resource.removeprefix("connector:")
@@ -607,16 +637,18 @@ class ApprovalService:
         wake_targets = agent_target_from_principal(decided.requester_id)
         if decision == "reject" or decided.payload_json is None:
             await self._publish_event(
-                topic="approval.decided",
-                actor_id=actor_id,
-                rec=decided,
-                now_ns=now_ns,
-                target_ids=wake_targets,
-                extra={"decision": decision},
+                _ApprovalEvent(
+                    topic="approval.decided",
+                    actor_id=actor_id,
+                    rec=decided,
+                    now_ns=now_ns,
+                    target_ids=wake_targets,
+                    extra={"decision": decision},
+                )
             )
             return ApprovalDecisionResult(record=decided)
 
-        exec_result: Mapping[str, Any] | None = None
+        exec_result: JsonMapping | None = None
         exec_error: str | None = None
         final_status: Literal["executed", "failed"] = "executed"
         final_note = decided.decision_note
@@ -626,7 +658,7 @@ class ApprovalService:
             final_status = "failed"
             exec_error = exc.message
             final_note = f"{final_note}; execution_failed: {exc.message}".lstrip("; ")
-        except Exception as exc:
+        except (OSError, RuntimeError, ValueError, TypeError, LookupError) as exc:
             final_status = "failed"
             exec_error = scrub_text(str(exc)) or type(exc).__name__
             final_note = f"{final_note}; execution_failed: {exec_error}".lstrip("; ")
@@ -658,12 +690,14 @@ class ApprovalService:
             uow.commit()
 
         await self._publish_event(
-            topic="approval.decided",
-            actor_id=actor_id,
-            rec=finished,
-            now_ns=exec_ns,
-            target_ids=wake_targets,
-            extra={"decision": decision, "execution_error": exec_error},
+            _ApprovalEvent(
+                topic="approval.decided",
+                actor_id=actor_id,
+                rec=finished,
+                now_ns=exec_ns,
+                target_ids=wake_targets,
+                extra={"decision": decision, "execution_error": exec_error},
+            )
         )
         return ApprovalDecisionResult(
             record=finished,

@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import json
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TypedDict, Unpack
 
 from sourdough.company.governance import resolve_executive_from_provider
 from sourdough.foundation.config import RuntimeConfig
@@ -30,12 +29,24 @@ from sourdough.foundation.contracts.types import (
     is_board_principal,
     normalize_agent_id,
 )
+from sourdough.foundation.errors import SourdoughError
+from sourdough.foundation.json_codec import JsonMapping, dump_json, parse_json_object
 from sourdough.foundation.telemetry import get_logger
 from sourdough.foundation.work_branches import work_branch_aliases
 
 _log = get_logger("sourdough.watchdog")
 _MAX_EMITTED_KEYS = 2048
 _DANGER_ALERT_KINDS = frozenset({"dead_letter_inbox", "consecutive_shift_failures"})
+_WATCHDOG_BOUNDARY_ERRORS = (SourdoughError, OSError, TimeoutError, RuntimeError, ValueError)
+
+
+class WatchdogInitOptions(TypedDict, total=False):
+    """Optional repository, config, clock, and ID generator overrides for HealthWatchdog."""
+
+    repo: RepoStore | None
+    config: WatchdogConfig | None
+    clock: Clock | None
+    ids: IdGenerator | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,7 +68,7 @@ class HealthAlert:
     dedupe_key: str
     resource_ref: str
     summary: str
-    details: Mapping[str, Any]
+    details: JsonMapping
 
 
 def _detect_dead_letters(dead_letters: list[InboxItemRecord]) -> list[HealthAlert]:
@@ -135,7 +146,7 @@ def _detect_unmerged_done_work(
         return []
     try:
         unmerged_names = {b.name for b in repo.list_branches(prefix="work/") if not b.merged}
-    except Exception as exc:
+    except _WATCHDOG_BOUNDARY_ERRORS as exc:
         _log.warning("watchdog_list_branches_failed", error=str(exc))
         return []
     if not unmerged_names:
@@ -169,11 +180,8 @@ def _detect_unmerged_done_work(
 def _work_ids_awaiting_board_elicitation(open_elicitations: Sequence[WorkEntryRecord]) -> set[str]:
     found: set[str] = set()
     for el in open_elicitations:
-        try:
-            meta = json.loads(el.meta_json or "{}")
-        except json.JSONDecodeError:
-            meta = {}
-        raw_target = str(meta.get("target_id") or "") if isinstance(meta, dict) else ""
+        meta = parse_json_object(el.meta_json)
+        raw_target = str(meta.get("target_id") or "")
         if is_board_principal(raw_target):
             found.add(el.work_id)
     return found
@@ -271,11 +279,8 @@ def _detect_elicitation_anomalies(
         work = by_work.get(el.work_id)
         if work is None or work.status != "needs_input":
             continue
-        try:
-            meta = json.loads(el.meta_json or "{}")
-        except json.JSONDecodeError:
-            meta = {}
-        raw_target = str(meta.get("target_id") or "") if isinstance(meta, dict) else ""
+        meta = parse_json_object(el.meta_json)
+        raw_target = str(meta.get("target_id") or "")
         if not raw_target or is_board_principal(raw_target):
             continue
         clean_target = normalize_agent_id(raw_target)
@@ -324,17 +329,14 @@ class HealthWatchdog:
         *,
         state: StateStore,
         transport: EventTransport,
-        repo: RepoStore | None = None,
-        config: WatchdogConfig | None = None,
-        clock: Clock | None = None,
-        ids: IdGenerator | None = None,
+        **opts: Unpack[WatchdogInitOptions],
     ) -> None:
         self._state = state
         self._transport = transport
-        self._repo = repo
-        self._cfg = config or WatchdogConfig()
-        self._clock: Clock = clock or SystemClock()
-        self._ids: IdGenerator = ids or UuidIdGenerator()
+        self._repo = opts.get("repo")
+        self._cfg = opts.get("config") or WatchdogConfig()
+        self._clock: Clock = opts.get("clock") or SystemClock()
+        self._ids: IdGenerator = opts.get("ids") or UuidIdGenerator()
         self._last_check_ns: int | None = None
         self._emitted_keys: OrderedDict[str, None] = OrderedDict()
         self._last_alerts: tuple[HealthAlert, ...] = ()
@@ -368,13 +370,13 @@ class HealthWatchdog:
                             resource_ref=alert.resource_ref,
                             status="open",
                             summary=alert.summary,
-                            details_json=json.dumps(details, sort_keys=True, ensure_ascii=False),
+                            details_json=dump_json(details, sort_keys=True, ensure_ascii=False),
                             detected_at_ns=now_ns,
                             updated_at_ns=now_ns,
                         )
                     )
                 uow.commit()
-        except Exception as exc:
+        except _WATCHDOG_BOUNDARY_ERRORS as exc:
             _log.warning("watchdog_signal_persist_failed", error=str(exc))
 
     async def check_if_due(self, *, force: bool = False) -> list[HealthAlert]:
@@ -450,7 +452,7 @@ class HealthWatchdog:
                         },
                     )
                 )
-            except Exception as exc:
+            except _WATCHDOG_BOUNDARY_ERRORS as exc:
                 _log.warning(
                     "watchdog_alert_publish_failed",
                     dedupe_key=alert.dedupe_key,

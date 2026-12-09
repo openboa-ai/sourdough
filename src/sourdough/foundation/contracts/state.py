@@ -53,6 +53,99 @@ from sourdough.foundation.contracts.state_models import (
 )
 
 
+class FinishShiftOptions(TypedDict, total=False):
+    """Optional fields settled alongside shift completion."""
+
+    repo_after_sha: str | None
+    error_code: str | None
+    fencing_token: int | None
+
+
+class ShiftQueryOptions(TypedDict, total=False):
+    """Filter options for listing persisted shifts."""
+
+    agent_id: str | None
+    status: ShiftStatus | None
+    work_id: str | None
+    since_ns: int | None
+    until_ns: int | None
+    limit: int
+    offset: int
+
+
+class WorkQueryOptions(TypedDict, total=False):
+    """Filter options for listing persisted work items."""
+
+    status: WorkStatus | None
+    assignee_id: str | None
+    kind: WorkKind | None
+    outcome_status: WorkOutcomeStatus | None
+    parent_id: str | None
+    limit: int
+
+
+class OutboxQueryOptions(TypedDict, total=False):
+    """Filter options for querying succeeded connector_outbox records."""
+
+    connector_id: str | None
+    action_names: Sequence[str]
+    action_suffix: str | None
+    work_id: str | None
+    idempotency_key: str | None
+    min_created_at_ns: int | None
+    limit: int
+
+
+class AuditQueryOptions(TypedDict, total=False):
+    """Filter options for listing append-only audit_log entries."""
+
+    actor_id: str | None
+    outcome: AuditOutcome | None
+    trace_id: str | None
+    shift_id: str | None
+    since_ns: int | None
+    until_ns: int | None
+    limit: int
+
+
+class HumanGateQueryOptions(TypedDict, total=False):
+    """Optional SoD filters for human-gate approval candidate lookup."""
+
+    action: str | None
+    exclude_deciders: Sequence[str]
+    allowed_deciders: Sequence[str] | None
+    limit: int
+
+
+class ApprovalDecisionOptions(TypedDict, total=False):
+    """Optional audit note and timestamps recorded alongside an approval decision."""
+
+    decision_note: str
+    consumed_at_ns: int | None
+    executed_at_ns: int | None
+
+
+class ApprovalConsumeOptions(TypedDict):
+    """Required caller binding tuple verified atomically on approval consumption."""
+
+    requester_id: str
+    action: str
+    resource: str
+    args_hash: str
+    now_ns: int
+
+
+class SignalQueryOptions(TypedDict, total=False):
+    """Filter options for listing durable operational signals."""
+
+    status: SignalStatus | None
+    category: SignalCategory | None
+    severity: SignalSeverity | None
+    resource_ref: str | None
+    since_ns: int | None
+    limit: int
+
+
 @dataclass(frozen=True, slots=True)
 class DerivedAccountBalance:
     """Non-authoritative balance aggregated from immutable ledger_entries."""
@@ -188,21 +281,12 @@ class SchedulerStore(Protocol):
         *,
         status: ShiftStatus,
         finished_at_ns: int,
-        repo_after_sha: str | None = None,
-        error_code: str | None = None,
-        fencing_token: int | None = None,
+        **opts: Unpack[FinishShiftOptions],
     ) -> bool: ...
     def get_shift(self, shift_id: str) -> ShiftRecord | None: ...
     def list_shifts(
         self,
-        *,
-        agent_id: str | None = None,
-        status: ShiftStatus | None = None,
-        work_id: str | None = None,
-        since_ns: int | None = None,
-        until_ns: int | None = None,
-        limit: int = 30,
-        offset: int = 0,
+        **opts: Unpack[ShiftQueryOptions],
     ) -> Sequence[ShiftRecord]: ...
     def get_running_shift(self, agent_id: str) -> ShiftRecord | None: ...
     def list_inbox_items(
@@ -229,13 +313,7 @@ class CollabStore(Protocol):
     def get_work_item(self, work_id: str) -> WorkItemRecord | None: ...
     def list_work_items(
         self,
-        *,
-        status: WorkStatus | None = None,
-        assignee_id: str | None = None,
-        kind: WorkKind | None = None,
-        outcome_status: WorkOutcomeStatus | None = None,
-        parent_id: str | None = None,
-        limit: int = 20,
+        **opts: Unpack[WorkQueryOptions],
     ) -> Sequence[WorkItemRecord]: ...
     def list_children(self, parent_id: str) -> Sequence[WorkItemRecord]: ...
     def find_work_items_by_branch(self, branch: str) -> Sequence[WorkItemRecord]: ...
@@ -331,14 +409,7 @@ class ConnectorStore(Protocol):
 
     def find_succeeded_outbox_ids(
         self,
-        *,
-        connector_id: str | None = None,
-        action_names: Sequence[str] = (),
-        action_suffix: str | None = None,
-        work_id: str | None = None,
-        idempotency_key: str | None = None,
-        min_created_at_ns: int | None = None,
-        limit: int = 10,
+        **opts: Unpack[OutboxQueryOptions],
     ) -> tuple[str, ...]: ...
     def count_outbox_for_connector(
         self,
@@ -362,14 +433,7 @@ class AuditStore(Protocol):
     def append(self, record: AuditLogRecord) -> None: ...
     def list_entries(
         self,
-        *,
-        actor_id: str | None = None,
-        outcome: AuditOutcome | None = None,
-        trace_id: str | None = None,
-        shift_id: str | None = None,
-        since_ns: int | None = None,
-        until_ns: int | None = None,
-        limit: int = 50,
+        **opts: Unpack[AuditQueryOptions],
     ) -> Sequence[AuditLogRecord]: ...
     def list_by_action(
         self,
@@ -483,10 +547,7 @@ class ApprovalStore(Protocol):
         work_id: str,
         *,
         now_ns: int,
-        action: str | None = None,
-        exclude_deciders: Sequence[str] = (),
-        allowed_deciders: Sequence[str] | None = None,
-        limit: int = 200,
+        **opts: Unpack[HumanGateQueryOptions],
     ) -> Sequence[ApprovalRequestRecord]: ...
     def decide(
         self,
@@ -494,19 +555,12 @@ class ApprovalStore(Protocol):
         *,
         status: ApprovalStatus,
         decided_by: str,
-        decision_note: str = "",
-        consumed_at_ns: int | None = None,
-        executed_at_ns: int | None = None,
+        **opts: Unpack[ApprovalDecisionOptions],
     ) -> ApprovalRequestRecord: ...
     def consume(
         self,
         approval_id: str,
-        *,
-        requester_id: str,
-        action: str,
-        resource: str,
-        args_hash: str,
-        now_ns: int,
+        **opts: Unpack[ApprovalConsumeOptions],
     ) -> ApprovalRequestRecord | None: ...
     def mark_execution_outcome(
         self,
@@ -529,13 +583,7 @@ class SignalStore(Protocol):
     def get_active_by_dedupe_key(self, dedupe_key: str) -> OperationalSignalRecord | None: ...
     def list(
         self,
-        *,
-        status: SignalStatus | None = None,
-        category: SignalCategory | None = None,
-        severity: SignalSeverity | None = None,
-        resource_ref: str | None = None,
-        since_ns: int | None = None,
-        limit: int = 100,
+        **opts: Unpack[SignalQueryOptions],
     ) -> Sequence[OperationalSignalRecord]: ...
     def count(
         self,

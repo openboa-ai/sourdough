@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import json
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal, TypedDict, Unpack
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -36,6 +35,7 @@ from sourdough.foundation.errors import (
     PreconditionFailedError,
     ValidationFailedError,
 )
+from sourdough.foundation.json_codec import JsonMapping, dump_json
 
 
 class FinancialSettledEvent(BaseModel):
@@ -62,6 +62,64 @@ class LedgerLegInput:
     currency: str
 
 
+class AccountBalanceRow(TypedDict):
+    """Structured account balance snapshot returned by LedgerService.list_account_balances."""
+
+    account_id: str
+    code: str
+    name: str
+    account_type: AccountType
+    currency: str
+    minor_exponent: int
+    posted_debit_minor: int
+    posted_credit_minor: int
+    pending_debit_minor: int
+    pending_credit_minor: int
+
+
+class TrialBalanceRow(TypedDict):
+    """Single account row inside a trial balance report."""
+
+    code: str
+    name: str
+    account_type: AccountType
+    currency: str
+    posted_debit_minor: int
+    posted_credit_minor: int
+
+
+class TrialBalanceReport(TypedDict):
+    """Double-entry trial balance report grouped by currency."""
+
+    kind: Literal["trial_balance"]
+    rows: list[TrialBalanceRow]
+    totals_by_currency: dict[str, dict[str, int]]
+    balanced: bool
+
+
+class IncomeStatementCurrencyRow(TypedDict):
+    """Revenue, expense, and net income totals for one currency."""
+
+    revenue_minor: int
+    expense_minor: int
+    net_income_minor: int
+
+
+class IncomeStatementReport(TypedDict):
+    """Income statement report grouped by currency."""
+
+    kind: Literal["income_statement"]
+    by_currency: dict[str, IncomeStatementCurrencyRow]
+
+
+class CreateAccountOptions(TypedDict, total=False):
+    """Optional currency and ownership metadata for LedgerService.create_account."""
+
+    currency: str
+    minor_exponent: int
+    owner_id: str | None
+
+
 @dataclass(frozen=True, slots=True)
 class ManualTransactionInput:
     """Validated input for posting a manual posted/pending double-entry transaction."""
@@ -72,7 +130,7 @@ class ManualTransactionInput:
     actor_id: str
     source_ref: str
     entries: Sequence[LedgerLegInput]
-    metadata: Mapping[str, Any] | None = None
+    metadata: JsonMapping | None = None
     shift_id: str | None = None
     outbox_id: str | None = None
 
@@ -125,10 +183,11 @@ class LedgerService:
         code: str,
         name: str,
         account_type: AccountType,
-        currency: str = "USD",
-        minor_exponent: int = 6,
-        owner_id: str | None = None,
+        **opts: Unpack[CreateAccountOptions],
     ) -> LedgerAccountRecord:
+        currency = opts.get("currency", "USD")
+        minor_exponent = opts.get("minor_exponent", 6)
+        owner_id = opts.get("owner_id")
         rec = LedgerAccountRecord(
             account_id=self._ids.new_id("acct"),
             code=code,
@@ -145,7 +204,7 @@ class LedgerService:
             uow.commit()
         return rec
 
-    def list_account_balances(self) -> list[dict[str, Any]]:
+    def list_account_balances(self) -> list[AccountBalanceRow]:
         with self._state.begin_read() as ro:
             accts = {a.account_id: a for a in ro.ledger.list_accounts()}
             balances = ro.ledger.compute_balances()
@@ -194,7 +253,7 @@ class LedgerService:
                     description=req.description,
                     actor_id=req.actor_id,
                     source_ref=req.source_ref or "manual",
-                    metadata_json=json.dumps(dict(req.metadata or {}), sort_keys=True),
+                    metadata_json=dump_json(dict(req.metadata or {}), sort_keys=True),
                     created_at_ns=now_ns,
                     shift_id=req.shift_id,
                     outbox_id=req.outbox_id,
@@ -277,13 +336,15 @@ class LedgerService:
             entries = {t.tx_id: ro.ledger.list_entries(t.tx_id) for t in page}
         return page, nxt, entries
 
-    def generate_report(self, kind: Literal["trial_balance", "income_statement"]) -> dict[str, Any]:
+    def generate_report(
+        self, kind: Literal["trial_balance", "income_statement"]
+    ) -> TrialBalanceReport | IncomeStatementReport:
         with self._state.begin_read() as ro:
             accts = {a.account_id: a for a in ro.ledger.list_accounts()}
             balances = ro.ledger.compute_balances()
         if kind == "trial_balance":
             totals: dict[str, dict[str, int]] = defaultdict(lambda: {"debit": 0, "credit": 0})
-            rows = []
+            rows: list[TrialBalanceRow] = []
             for b in balances:
                 totals[b.currency]["debit"] += b.posted_debit_minor
                 totals[b.currency]["credit"] += b.posted_credit_minor
@@ -405,7 +466,7 @@ class LedgerService:
     def post_external_settlement(
         self,
         connector_name: str,
-        raw_payload: Mapping[str, Any],
+        raw_payload: JsonMapping,
         *,
         actor_id: str,
         shift_id: str | None = None,

@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib
 import importlib.util
-from collections.abc import Awaitable, Callable, Sequence
-from typing import Any
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from typing import Any, Protocol, cast
 
 from sourdough.foundation.config import NatsConfig
 from sourdough.foundation.contracts.events import ConsumerHandle, EventEnvelope, PublishReceipt
 from sourdough.foundation.contracts.types import Clock, SystemClock
-from sourdough.foundation.errors import PreconditionFailedError
+from sourdough.foundation.errors import PreconditionFailedError, SourdoughError
 from sourdough.foundation.storage.event_stream import (
     SqlEventStreamStore,
     deserialize_envelope,
@@ -21,6 +22,68 @@ from sourdough.foundation.telemetry import get_logger
 from sourdough.foundation.topics import validate_topic, validate_topic_filter
 
 _log = get_logger("sourdough.events.nats")
+
+
+class _NatsMsgProto(Protocol):
+    data: bytes
+
+    async def ack(self) -> None: ...
+
+
+class _NatsSubProto(Protocol):
+    async def fetch(self, *, batch: int, timeout: float) -> Sequence[_NatsMsgProto]: ...
+
+
+class _JetStreamProto(Protocol):
+    async def add_stream(
+        self, *, name: str, subjects: list[str], duplicate_window: float
+    ) -> object: ...
+
+    async def publish(
+        self, subject: str, payload: bytes, *, headers: Mapping[str, str]
+    ) -> object: ...
+
+    async def pull_subscribe(self, subject: str, *, durable: str) -> _NatsSubProto: ...
+
+
+class _NatsClientProto(Protocol):
+    def jetstream(self) -> _JetStreamProto: ...
+
+    async def close(self) -> None: ...
+
+
+def _nats_boundary_errors() -> tuple[type[Exception], ...]:
+    base: list[type[Exception]] = [
+        SourdoughError,
+        OSError,
+        TimeoutError,
+        RuntimeError,
+        ValueError,
+        LookupError,
+    ]
+    try:
+        mod = importlib.import_module("nats.errors")
+    except ImportError:
+        return tuple(base)
+    err_cls = getattr(mod, "Error", None)
+    if isinstance(err_cls, type) and issubclass(err_cls, Exception):
+        base.append(err_cls)
+    return tuple(base)
+
+
+def _is_nats_timeout(exc: Exception) -> bool:
+    return type(exc).__name__ == "TimeoutError" and type(exc).__module__.startswith("nats")
+
+
+async def _fetch_nats_batch(sub: _NatsSubProto, batch_size: int) -> Sequence[_NatsMsgProto]:
+    try:
+        return await sub.fetch(batch=max(1, batch_size), timeout=0.5)
+    except TimeoutError:
+        return ()
+    except Exception as exc:
+        if _is_nats_timeout(exc):
+            return ()
+        raise
 
 
 class _NatsConsumerHandle:
@@ -55,8 +118,8 @@ class NatsJetStreamTransport:
         self._outbox = outbox_store
         self._client_factory = client_factory
         self._clock: Clock = clock or SystemClock()
-        self._nc: Any = None
-        self._js: Any = None
+        self._nc: _NatsClientProto | None = None
+        self._js: object = None
 
     def is_available(self) -> tuple[bool, str | None]:
         if self._client_factory is not None:
@@ -68,32 +131,34 @@ class NatsJetStreamTransport:
             )
         return True, None
 
-    async def _ensure_js(self) -> Any:
+    async def _ensure_js(self) -> _JetStreamProto:
         if self._js is not None:
-            return self._js
+            return cast(_JetStreamProto, self._js)
         ok, err = self.is_available()
         if not ok:
             raise PreconditionFailedError(err or "nats-py is unavailable.")
         if self._client_factory is not None:
-            self._nc = await self._client_factory(self._cfg.url)
+            nc: _NatsClientProto = await self._client_factory(self._cfg.url)
         else:
             import nats  # type: ignore[import-not-found]
 
-            self._nc = await nats.connect(self._cfg.url)
-        self._js = self._nc.jetstream()
+            nc = await nats.connect(self._cfg.url)
+        self._nc = nc
+        js = nc.jetstream()
+        self._js = js
         try:
-            await self._js.add_stream(
+            await js.add_stream(
                 name=self._cfg.stream_name,
                 subjects=[">"],
                 duplicate_window=self._cfg.duplicate_window_seconds,
             )
-        except Exception as exc:
+        except _nats_boundary_errors() as exc:
             _log.warning(
                 "nats_stream_ensure_warning",
                 stream=self._cfg.stream_name,
                 error=str(exc),
             )
-        return self._js
+        return js
 
     async def publish(self, event: EventEnvelope) -> PublishReceipt:
         validate_topic(event.topic)
@@ -144,7 +209,7 @@ class NatsJetStreamTransport:
             consecutive_errors = 0
             while not stop_ev.is_set():
                 try:
-                    msgs = await sub.fetch(batch=max(1, batch_size), timeout=0.5)
+                    msgs = await _fetch_nats_batch(sub, batch_size)
                     if not msgs:
                         consecutive_errors = 0
                         continue
@@ -153,15 +218,9 @@ class NatsJetStreamTransport:
                     for msg in msgs:
                         await msg.ack()
                     consecutive_errors = 0
-                except TimeoutError:
-                    continue
                 except asyncio.CancelledError:
                     raise
-                except Exception as exc:
-                    if type(exc).__name__ == "TimeoutError" and type(exc).__module__.startswith(
-                        "nats"
-                    ):
-                        continue
+                except _nats_boundary_errors() as exc:
                     consecutive_errors += 1
                     _log.warning(
                         "nats_event_consumer_error",

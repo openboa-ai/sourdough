@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, NotRequired, TypedDict, Unpack
 
 from sourdough.foundation.contracts.sandbox import (
     RepoMountSpec,
@@ -158,16 +158,32 @@ def _ensure_partial_clone_filter(
         )
 
 
+class SyncRepoOptions(TypedDict, total=False):
+    """Optional sync context and oracle-exclusion overrides for sync_repo_in_sandbox."""
+
+    ctx: GitSyncContext | None
+    exclude_oracles: bool | None
+
+
+class SafetyNetOptions(TypedDict):
+    """Required shift attribution and optional finalize deadline for shift-end git sync."""
+
+    shift_token: str
+    agent_id: str
+    shift_id: str
+    deadline: NotRequired[Deadline | None]
+
+
 def sync_repo_in_sandbox(
     runtime: SandboxRuntime,
     handle: SandboxHandle,
     mount: RepoMountSpec,
     *,
     shift_token: str,
-    ctx: GitSyncContext | None = None,
-    exclude_oracles: bool | None = None,
+    **options: Unpack[SyncRepoOptions],
 ) -> str:
     """Clone or fast-forward pull /repo inside Plane 2 via Plane 1 Git Proxy."""
+    ctx, exclude_oracles = options.get("ctx"), options.get("exclude_oracles")
     should_exclude = bool(mount.agent_dir.strip()) if exclude_oracles is None else exclude_oracles
     env = build_git_auth_env(mount.proxy_url, shift_token)
     check_rc, _, _ = exec_git(
@@ -297,13 +313,15 @@ def commit_and_push_safety_net(
     runtime: SandboxRuntime,
     handle: SandboxHandle,
     mount: RepoMountSpec,
-    *,
-    shift_token: str,
-    agent_id: str,
-    shift_id: str,
-    deadline: Deadline | None = None,
+    **options: Unpack[SafetyNetOptions],
 ) -> SyncResult:
     """Shift-end safety net: push uncommitted/unpushed agents/<id>/ edits on main; never force."""
+    shift_token, agent_id, shift_id, deadline = (
+        options["shift_token"],
+        options["agent_id"],
+        options["shift_id"],
+        options.get("deadline"),
+    )
     env = build_git_auth_env(mount.proxy_url, shift_token)
     ctx = _GitExecCtx(runtime=runtime, handle=handle, mount=mount, env=env, deadline=deadline)
     _, branch, _ = exec_git(

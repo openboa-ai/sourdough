@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -36,6 +35,7 @@ from sourdough.foundation.contracts.connector import (
     WebhookParseResult,
 )
 from sourdough.foundation.errors import NotFoundError, ValidationFailedError
+from sourdough.foundation.json_codec import JsonMapping, JsonObject, json_dict
 
 
 class ChannelBindingConfig(BaseModel):
@@ -43,7 +43,7 @@ class ChannelBindingConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     driver: str = Field(min_length=1, max_length=80)
-    config: dict[str, Any] = Field(default_factory=dict)
+    config: JsonObject = Field(default_factory=dict)
 
 
 class ChannelsConfig(BaseModel):
@@ -71,7 +71,7 @@ class CompositeConnectorConfig(BaseModel):
         return value
 
 
-def is_v2_channel_config(raw_config: Mapping[str, Any] | None) -> bool:
+def is_v2_channel_config(raw_config: JsonMapping | None) -> bool:
     """Return True when raw_config declares the v2 multi-channel 'channels' envelope."""
     return isinstance(raw_config, Mapping) and isinstance(raw_config.get("channels"), Mapping)
 
@@ -174,13 +174,13 @@ class CompositeConnectorAdapter:
             ) from exc
         return drv, sub_cfg
 
-    def validate_raw_config(self, raw_config: Mapping[str, Any]) -> str:
+    def validate_raw_config(self, raw_config: JsonMapping) -> str:
         """Validate envelope plus every declared channel driver config strictly."""
         try:
             top = CompositeConnectorConfig.model_validate(dict(raw_config))
         except ValidationError as exc:
             raise ValidationFailedError(f"Invalid composite connector config: {exc}") from exc
-        normalized_channels: dict[str, Any] = {}
+        normalized_channels: JsonObject = {}
         out_res = self._resolve_outbound(top)
         if out_res is not None and top.channels.outbound is not None:
             normalized_channels["outbound"] = {
@@ -208,7 +208,7 @@ class CompositeConnectorAdapter:
         )
         return merged.model_dump_json()
 
-    def supports_pinning_for_raw(self, raw_config: Mapping[str, Any] | None) -> bool:
+    def supports_pinning_for_raw(self, raw_config: JsonMapping | None) -> bool:
         if not isinstance(raw_config, Mapping):
             return False
         channels = raw_config.get("channels")
@@ -263,37 +263,35 @@ class CompositeConnectorAdapter:
             return None
         return resolved[0].discovery_url(resolved[1])
 
-    def apply_discovered_oauth(
-        self, raw_config: Mapping[str, Any], oauth: OAuthConfig
-    ) -> Mapping[str, Any]:
-        merged = dict(raw_config)
-        channels = dict(merged.get("channels") or {})
-        outbound = dict(channels.get("outbound") or {})
+    def apply_discovered_oauth(self, raw_config: JsonMapping, oauth: OAuthConfig) -> JsonMapping:
+        merged: JsonObject = dict(raw_config)
+        channels = json_dict(merged.get("channels"))
+        outbound = json_dict(channels.get("outbound"))
         drv = self._outbound.get(str(outbound.get("driver") or ""))
         if drv is not None and isinstance(drv, OAuthDiscoverableAdapter):
             outbound["config"] = dict(
-                drv.apply_discovered_oauth(dict(outbound.get("config") or {}), oauth)
+                drv.apply_discovered_oauth(json_dict(outbound.get("config")), oauth)
             )
             channels["outbound"] = outbound
             merged["channels"] = channels
         return merged
 
     def apply_approved_pins(
-        self, raw_config: Mapping[str, Any], approved_pins: Mapping[str, str]
-    ) -> Mapping[str, Any]:
-        merged = dict(raw_config)
-        channels = dict(merged.get("channels") or {})
-        outbound = dict(channels.get("outbound") or {})
+        self, raw_config: JsonMapping, approved_pins: Mapping[str, str]
+    ) -> JsonMapping:
+        merged: JsonObject = dict(raw_config)
+        channels = json_dict(merged.get("channels"))
+        outbound = json_dict(channels.get("outbound"))
         drv = self._outbound.get(str(outbound.get("driver") or ""))
         if drv is not None and isinstance(drv, PinnableConnectorAdapter):
             outbound["config"] = dict(
-                drv.apply_approved_pins(dict(outbound.get("config") or {}), approved_pins)
+                drv.apply_approved_pins(json_dict(outbound.get("config")), approved_pins)
             )
             channels["outbound"] = outbound
             merged["channels"] = channels
         return merged
 
-    def extract_pinned_hashes(self, raw_config: Mapping[str, Any]) -> Mapping[str, str]:
+    def extract_pinned_hashes(self, raw_config: JsonMapping) -> Mapping[str, str]:
         channels = raw_config.get("channels")
         if not isinstance(channels, Mapping):
             return {}
@@ -432,11 +430,11 @@ class CompositeConnectorAdapter:
         self,
         config: BaseModel,
         view_id: str,
-        params: Mapping[str, Any],
+        params: JsonMapping,
         *,
         http: HttpClient,
         auth: AuthContext | None,
-    ) -> Mapping[str, Any]:
+    ) -> JsonMapping:
         resolved = self._resolve_views(config)
         if resolved is None:
             raise NotFoundError(f"Composite connector has no view channel for '{view_id}'.")

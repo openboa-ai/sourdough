@@ -52,8 +52,8 @@ def validate_secret_ref(value: str, *, allow_empty: bool = False) -> str:
 
 
 def _check_array_shrink(
-    current: list[Any],
-    proposed: Any,
+    current: list[object],
+    proposed: object,
     path: str,
     replace_set: frozenset[str],
 ) -> None:

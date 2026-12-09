@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
 
 from sourdough.foundation.contracts.execution import (
     ShiftActionSummary,
@@ -15,6 +13,7 @@ from sourdough.foundation.contracts.execution import (
 )
 from sourdough.foundation.contracts.proxy import UsageRecordInput
 from sourdough.foundation.contracts.state_models import ShiftStatus
+from sourdough.foundation.json_codec import JsonMapping, JsonObject, parse_json_object
 from sourdough.foundation.scrubbing import scrub_text, scrub_value
 
 MAX_SUMMARY_CHARS = 800
@@ -45,7 +44,7 @@ class ReceiptBuildInput:
     repo_changed: bool = False
 
 
-def _extract_content_text(content: Any) -> str:
+def _extract_content_text(content: object) -> str:
     if isinstance(content, dict) and content.get("type") == "text":
         txt = content.get("text")
         return txt if isinstance(txt, str) else ""
@@ -60,7 +59,7 @@ def _extract_content_text(content: Any) -> str:
     return ""
 
 
-def _extract_acp_text(obj: dict[str, Any]) -> tuple[str, bool]:
+def _extract_acp_text(obj: JsonMapping) -> tuple[str, bool]:
     """Return `(assistant_text_chunk, is_turn_boundary)` excluding thoughts, tools & errors."""
     if obj.get("type") == "systemError" or obj.get("error") is not None:
         return "", False
@@ -76,12 +75,14 @@ def _extract_acp_text(obj: dict[str, Any]) -> tuple[str, bool]:
     return (text_val if isinstance(text_val, str) else ""), False
 
 
-def _extract_acp_error(obj: dict[str, Any]) -> tuple[bool, str | None]:
+def _extract_acp_error(obj: JsonMapping) -> tuple[bool, str | None]:
     is_sys_err = obj.get("type") == "systemError"
     err_obj = obj.get("error")
     if err_obj is not None:
-        if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str):
-            return True, err_obj["message"]
+        if isinstance(err_obj, dict):
+            err_msg = err_obj.get("message")
+            if isinstance(err_msg, str):
+                return True, err_msg
         return True, str(err_obj)
     if not is_sys_err:
         return False, None
@@ -89,18 +90,17 @@ def _extract_acp_error(obj: dict[str, Any]) -> tuple[bool, str | None]:
     return True, msg if isinstance(msg, str) else "systemError"
 
 
-def _iter_json_dicts(raw_out: str) -> tuple[bool, list[dict[str, Any]]]:
-    parsed: list[dict[str, Any]] = []
+def _iter_json_dicts(raw_out: str) -> tuple[bool, list[JsonObject]]:
+    parsed: list[JsonObject] = []
     for line in raw_out.splitlines():
         stripped = line.strip()
         if not stripped:
             continue
         try:
-            obj = json.loads(stripped)
-        except json.JSONDecodeError:
+            obj = parse_json_object(stripped, strict=True)
+        except ValueError:
             continue
-        if isinstance(obj, dict):
-            parsed.append(obj)
+        parsed.append(obj)
     return bool(parsed), parsed
 
 
@@ -210,9 +210,9 @@ def build_shift_receipt(shift: ShiftExecutionInput, details: ReceiptBuildInput) 
     )
 
 
-def serialize_receipt(receipt: ShiftReceipt) -> dict[str, Any]:
+def serialize_receipt(receipt: ShiftReceipt) -> JsonObject:
     """Serialize a ShiftReceipt into a scrubbed JSON-safe dict for AgentStateDir JSONL."""
-    payload: dict[str, Any] = {
+    payload: JsonObject = {
         "shift_id": receipt.shift_id,
         "agent_id": receipt.agent_id,
         "shift_kind": receipt.shift_kind,
@@ -244,5 +244,4 @@ def serialize_receipt(receipt: ShiftReceipt) -> dict[str, Any]:
         "branches_pushed": list(receipt.branches_pushed),
         "outcome_summary": receipt.outcome_summary,
     }
-    scrubbed = scrub_value(payload)
-    return scrubbed if isinstance(scrubbed, dict) else payload
+    return scrub_value(payload)

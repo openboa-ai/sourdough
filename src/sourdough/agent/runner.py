@@ -5,11 +5,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import inspect
-import json
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import Literal, NotRequired, TypedDict, Unpack
 
 from sourdough.agent.receipt import (
     ParsedAgentOutput,
@@ -40,6 +39,8 @@ from sourdough.foundation.contracts.sandbox import (
 from sourdough.foundation.contracts.state_models import ShiftStatus
 from sourdough.foundation.contracts.types import Clock, SystemClock
 from sourdough.foundation.deadline import Deadline
+from sourdough.foundation.errors import SourdoughError
+from sourdough.foundation.json_codec import dump_json
 from sourdough.foundation.telemetry import get_logger
 
 
@@ -82,6 +83,17 @@ class ShiftRunnerHooks:
     clock: Clock | None = None
 
 
+class ShiftRunnerOptions(TypedDict):
+    """Git sync callbacks and optional telemetry hooks accepted by AgentShiftRunner."""
+
+    git_pull: GitPullFn
+    git_push: GitPushFn
+    hooks: NotRequired[ShiftRunnerHooks | None]
+
+
+_SANDBOX_BOUNDARY_ERRORS = (SourdoughError, OSError, TimeoutError, RuntimeError, ValueError)
+_SESSION_APPEND_ERRORS = (SourdoughError, OSError, RuntimeError, ValueError, TypeError)
+
 _FATAL_EXIT_CODES = frozenset({134, 137, 139})
 _FATAL_ERROR_CODES = frozenset(
     {
@@ -97,7 +109,7 @@ _FATAL_ERROR_CODES = frozenset(
 
 
 def _compute_policy_sha(shift: ShiftExecutionInput) -> str:
-    payload = json.dumps(
+    payload = dump_json(
         {
             "image": shift.sandbox_image,
             "read_only_root": shift.sandbox_policy.read_only_root,
@@ -135,16 +147,14 @@ class AgentShiftRunner:
         sandbox: SandboxRuntime,
         adapter: AgentAdapter,
         sessions: SessionStore,
-        git_pull: GitPullFn,
-        git_push: GitPushFn,
-        hooks: ShiftRunnerHooks | None = None,
+        **opts: Unpack[ShiftRunnerOptions],
     ) -> None:
-        h = hooks or ShiftRunnerHooks()
+        h = opts.get("hooks") or ShiftRunnerHooks()
         self._sandbox = sandbox
         self._adapter = adapter
         self._sessions = sessions
-        self._git_pull = git_pull
-        self._git_push = git_push
+        self._git_pull = opts["git_pull"]
+        self._git_push = opts["git_push"]
         self._get_actions = h.get_shift_actions
         self._get_usage = h.get_shift_usage
         self._get_pushed_branches = h.get_shift_pushed_branches
@@ -173,7 +183,7 @@ class AgentShiftRunner:
                 await asyncio.to_thread(
                     lambda: self._sandbox.start_exec(handle, cancel_req).wait(timeout_seconds=5.0)
                 )
-            except Exception as exc:
+            except _SANDBOX_BOUNDARY_ERRORS as exc:
                 self._logger.warning("shift_cancel_exec_failed", shift_id=shift_id, error=str(exc))
         exec_handle.kill()
         return True
@@ -235,7 +245,7 @@ class AgentShiftRunner:
         """Release sandbox; return True when cleanup failed (cleanup_incomplete)."""
         try:
             self._sandbox.release(handle, destroy=destroy)
-        except Exception as rel_exc:
+        except _SANDBOX_BOUNDARY_ERRORS as rel_exc:
             self._logger.warning(
                 "sandbox_release_failed",
                 sandbox_id=handle.sandbox_id,
@@ -351,7 +361,7 @@ class AgentShiftRunner:
             )
             try:
                 self._sessions.append(shift.agent_id, err_rec)
-            except Exception as sess_exc:
+            except _SESSION_APPEND_ERRORS as sess_exc:
                 self._logger.warning("shift_error_session_append_failed", err=str(sess_exc))
             self._release_sandbox_checked(handle, shift_id=shift.shift_id, destroy=True)
             raise
@@ -366,7 +376,7 @@ class AgentShiftRunner:
     def _cleanup_prompt(self, handle: SandboxHandle, prompt_path: str) -> None:
         try:
             self._sandbox.write_file(handle, prompt_path, b"")
-        except Exception as exc:
+        except _SANDBOX_BOUNDARY_ERRORS as exc:
             self._logger.warning("prompt_cleanup_failed", path=prompt_path, error=str(exc))
 
     def _parse_adapter_output(self, exec_res: ExecResult) -> ParsedAgentOutput:
@@ -389,7 +399,7 @@ class AgentShiftRunner:
             self._sandbox.start_exec(handle, cancel_req).wait(
                 timeout_seconds=deadline.clamp_timeout(5.0)
             )
-        except Exception as exc:
+        except _SANDBOX_BOUNDARY_ERRORS as exc:
             self._logger.warning("best_effort_cancel_failed", shift_id=shift.shift_id, err=str(exc))
 
     def _classify_outcome(
@@ -574,7 +584,7 @@ class AgentShiftRunner:
             drain_res = self._sandbox.start_exec(handle, drain_req).wait(
                 timeout_seconds=deadline.clamp_timeout(base_s)
             )
-        except Exception as exc:
+        except _SANDBOX_BOUNDARY_ERRORS as exc:
             self._logger.warning(
                 "sandbox_drain_error", sandbox_id=handle.sandbox_id, error=str(exc)
             )

@@ -8,6 +8,7 @@ import pathlib
 from collections.abc import Awaitable, Callable, Sequence
 
 from sourdough.foundation.contracts.events import ConsumerHandle, EventEnvelope, PublishReceipt
+from sourdough.foundation.errors import SourdoughError
 from sourdough.foundation.storage.event_stream import SqlEventStreamStore
 from sourdough.foundation.telemetry import get_logger
 from sourdough.foundation.topics import topic_matches, validate_topic, validate_topic_filter
@@ -113,7 +114,14 @@ class SqlEventTransport:
                         consecutive_errors = 0
                     except asyncio.CancelledError:
                         raise
-                    except Exception as exc:
+                    except (
+                        SourdoughError,
+                        OSError,
+                        TimeoutError,
+                        RuntimeError,
+                        ValueError,
+                        LookupError,
+                    ) as exc:
                         consecutive_errors += 1
                         _log.warning(
                             "sql_event_consumer_error",

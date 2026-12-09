@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import overload
 
 REDACTED_SENTINEL = "__SOURDOUGH_REDACTED__"
 MAX_SCRUB_DEPTH = 16
@@ -88,7 +88,7 @@ def contains_raw_secret(text: str) -> bool:
     return any(pattern.search(text) is not None for pattern in _SECRET_PATTERNS)
 
 
-def contains_redacted_sentinel(value: Any, *, _depth: int = 0) -> bool:
+def contains_redacted_sentinel(value: object, *, _depth: int = 0) -> bool:
     """Return True if value contains the reserved REDACTED_SENTINEL literal anywhere."""
     if _depth > MAX_SCRUB_DEPTH:
         return False
@@ -105,7 +105,27 @@ def contains_redacted_sentinel(value: Any, *, _depth: int = 0) -> bool:
     return False
 
 
-def scrub_value(value: Any, *, _depth: int = 0) -> Any:
+@overload
+def scrub_value(value: Mapping[str, object], *, _depth: int = 0) -> dict[str, object]: ...
+
+
+@overload
+def scrub_value(value: str, *, _depth: int = 0) -> str: ...
+
+
+@overload
+def scrub_value(value: bytes, *, _depth: int = 0) -> str: ...
+
+
+@overload
+def scrub_value(value: list[object], *, _depth: int = 0) -> list[object]: ...
+
+
+@overload
+def scrub_value(value: object, *, _depth: int = 0) -> object: ...
+
+
+def scrub_value(value: object, *, _depth: int = 0) -> object:
     """Recursively redact sensitive keys and raw secret patterns in structured values."""
     if _depth >= MAX_SCRUB_DEPTH:
         return REDACTED_SENTINEL if isinstance(value, str) and contains_raw_secret(value) else value
@@ -114,7 +134,7 @@ def scrub_value(value: Any, *, _depth: int = 0) -> Any:
     if isinstance(value, bytes):
         return scrub_text(value.decode("utf-8", errors="replace"))
     if isinstance(value, Mapping):
-        cleaned: dict[str, Any] = {}
+        cleaned: dict[str, object] = {}
         for raw_key, raw_val in value.items():
             key_str = str(raw_key)
             if _is_sensitive_key(key_str) and raw_val not in (None, ""):

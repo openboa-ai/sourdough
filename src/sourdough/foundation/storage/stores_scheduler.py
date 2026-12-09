@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Unpack
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection
 
-from sourdough.foundation.contracts.state import InboxSettlementUpdate
+from sourdough.foundation.contracts.state import (
+    FinishShiftOptions,
+    InboxSettlementUpdate,
+    ShiftQueryOptions,
+)
 from sourdough.foundation.contracts.state_models import (
     EventSubscriptionRecord,
     InboxItemRecord,
@@ -402,10 +407,11 @@ class SqlSchedulerStore:
         *,
         status: ShiftStatus,
         finished_at_ns: int,
-        repo_after_sha: str | None = None,
-        error_code: str | None = None,
-        fencing_token: int | None = None,
+        **opts: Unpack[FinishShiftOptions],
     ) -> bool:
+        repo_after_sha = opts.get("repo_after_sha")
+        error_code = opts.get("error_code")
+        fencing_token = opts.get("fencing_token")
         conditions = [shifts_table.c.shift_id == shift_id]
         if fencing_token is not None:
             conditions.extend(
@@ -433,25 +439,9 @@ class SqlSchedulerStore:
 
     def list_shifts(
         self,
-        *,
-        agent_id: str | None = None,
-        status: ShiftStatus | None = None,
-        work_id: str | None = None,
-        since_ns: int | None = None,
-        until_ns: int | None = None,
-        limit: int = 30,
-        offset: int = 0,
+        **opts: Unpack[ShiftQueryOptions],
     ) -> Sequence[ShiftRecord]:
-        return query_shifts(
-            self._conn,
-            agent_id=agent_id,
-            status=status,
-            work_id=work_id,
-            since_ns=since_ns,
-            until_ns=until_ns,
-            limit=limit,
-            offset=offset,
-        )
+        return query_shifts(self._conn, **opts)
 
     def get_running_shift(self, agent_id: str) -> ShiftRecord | None:
         stmt = (

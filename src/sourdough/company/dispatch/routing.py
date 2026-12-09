@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -20,6 +19,7 @@ from sourdough.foundation.contracts.state_models import (
     WorkEntryRecord,
     WorkKind,
 )
+from sourdough.foundation.json_codec import dump_json
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,34 +146,42 @@ def count_work_escalations(uow: UnitOfWork, work_id: str | None) -> int:
     return len(uow.collab.list_work_entries(work_id, kind="escalation", limit=20))
 
 
+@dataclass(frozen=True, slots=True)
+class MissionBudgetCheckInput:
+    """Bundled pre-shift mission budget enforcement inputs."""
+
+    work_id: str | None
+    shift_id: str
+    fencing: int
+    now_ns: int
+    config: RuntimeConfig | None = None
+    executive_agent_id: str = ""
+    inflight_usage: Sequence[UsageRecordInput] = ()
+
+
 def check_mission_budget_before_shift(
     uow: UnitOfWork,
-    *,
-    work_id: str | None,
-    shift_id: str,
-    fencing: int,
-    now_ns: int,
-    config: RuntimeConfig | None = None,
-    executive_agent_id: str = "",
-    inflight_usage: Sequence[UsageRecordInput] = (),
+    req: MissionBudgetCheckInput,
 ) -> LifecycleEventSpec | None:
     """Enforce 100% per-mission delivery budget cap cleanly before creating a shift."""
-    if not work_id:
+    if not req.work_id:
         return None
     snap = evaluate_effective_mission_budget_in_uow(
-        uow, work_id, inflight_usage=inflight_usage, config=config
+        uow, req.work_id, inflight_usage=req.inflight_usage, config=req.config
     )
     if snap is None or not snap.exhausted:
         return None
-    exec_id = executive_agent_id or (config.company.executive_agent_id if config else "")
+    exec_id = req.executive_agent_id or (
+        req.config.company.executive_agent_id if req.config else ""
+    )
     err = f"mission_budget_exceeded:{snap.work_id}"
     uow.scheduler.settle_inbox_shift_fenced(
         InboxSettlementUpdate(
-            shift_id=shift_id,
+            shift_id=req.shift_id,
             final_state="dead_letter",
-            updated_at_ns=now_ns,
+            updated_at_ns=req.now_ns,
             last_error=err,
-            fencing_token=fencing,
+            fencing_token=req.fencing,
         )
     )
     summary = (
@@ -190,7 +198,7 @@ def check_mission_budget_before_shift(
             author_id="system",
             kind="escalation",
             body=summary,
-            meta_json=json.dumps(
+            meta_json=dump_json(
                 {
                     "kind": "mission_budget_exceeded",
                     "dimension": snap.peak_dimension,
@@ -207,7 +215,7 @@ def check_mission_budget_before_shift(
                 f"mission_budget_cap:{snap.work_id}:{snap.peak_dimension}:"
                 f"{snap.budget_usd_minor}:{snap.budget_tokens}:{snap.budget_max_shifts}"
             ),
-            created_at_ns=now_ns,
+            created_at_ns=req.now_ns,
         )
     )
     targets = (exec_id,) if exec_id else ()
@@ -215,7 +223,7 @@ def check_mission_budget_before_shift(
         topic="company.health_alert",
         agent_id=exec_id or "system",
         shift_id=f"budget:{snap.work_id}",
-        occurred_at_ns=now_ns,
+        occurred_at_ns=req.now_ns,
         actor_id="system",
         resource_ref=f"work:{snap.work_id}",
         target_ids=targets,
@@ -229,6 +237,7 @@ def check_mission_budget_before_shift(
 
 
 __all__ = [
+    "MissionBudgetCheckInput",
     "ShiftRoutingDecision",
     "ShiftRoutingInput",
     "check_mission_budget_before_shift",

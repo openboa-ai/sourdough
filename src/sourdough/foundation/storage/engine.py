@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pathlib
 from types import TracebackType
-from typing import Any
+from typing import Any, Protocol
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection, Engine
@@ -27,7 +27,16 @@ from sourdough.foundation.storage.stores_signals import SqlSignalStore
 from sourdough.foundation.storage.writer_lease import WriterLease
 
 
-def _apply_sqlite_pragmas(dbapi_conn: Any, *, read_only: bool) -> None:
+class _DbapiCursor(Protocol):
+    def execute(self, sql: str) -> object: ...
+    def close(self) -> object: ...
+
+
+class _DbapiConnection(Protocol):
+    def cursor(self) -> _DbapiCursor: ...
+
+
+def _apply_sqlite_pragmas(dbapi_conn: _DbapiConnection, *, read_only: bool) -> None:
     cursor = dbapi_conn.cursor()
     try:
         cursor.execute("PRAGMA busy_timeout = 5000")
@@ -168,7 +177,7 @@ class SqlStateStore:
         if self._is_sqlite:
 
             @sa.event.listens_for(engine, "connect")
-            def _on_connect(dbapi_conn: Any, _rec: Any) -> None:
+            def _on_connect(dbapi_conn: _DbapiConnection, _rec: object) -> None:
                 _apply_sqlite_pragmas(dbapi_conn, read_only=read_only)
 
         return engine

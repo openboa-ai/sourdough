@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Unpack
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection, RowMapping
 
-from sourdough.foundation.contracts.state import InboxSettlementUpdate
+from sourdough.foundation.contracts.state import InboxSettlementUpdate, ShiftQueryOptions
 from sourdough.foundation.contracts.state_models import (
     EventSubscriptionRecord,
     InboxItemRecord,
     InboxState,
     ShiftRecord,
-    ShiftStatus,
     TimerRecord,
 )
 from sourdough.foundation.inbox_payload import extract_inbox_work_id
@@ -96,15 +96,15 @@ def row_to_shift(row: RowMapping) -> ShiftRecord:
 
 def query_shifts(
     conn: Connection,
-    *,
-    agent_id: str | None = None,
-    status: ShiftStatus | None = None,
-    work_id: str | None = None,
-    since_ns: int | None = None,
-    until_ns: int | None = None,
-    limit: int = 30,
-    offset: int = 0,
+    **opts: Unpack[ShiftQueryOptions],
 ) -> Sequence[ShiftRecord]:
+    agent_id = opts.get("agent_id")
+    status = opts.get("status")
+    work_id = opts.get("work_id")
+    since_ns = opts.get("since_ns")
+    until_ns = opts.get("until_ns")
+    limit = opts.get("limit", 30)
+    offset = opts.get("offset", 0)
     stmt = sa.select(shifts_table).order_by(shifts_table.c.started_at_ns.desc())
     if agent_id is not None:
         stmt = stmt.where(shifts_table.c.agent_id == agent_id)

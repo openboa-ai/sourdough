@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import asdict, dataclass, is_dataclass
-from typing import Any
 
+import httpx
 from pydantic import BaseModel
 
 from sourdough.company.connectors.app_view_manifest import (
@@ -46,11 +46,32 @@ from sourdough.foundation.errors import (
     SourdoughError,
     ValidationFailedError,
 )
+from sourdough.foundation.json_codec import JsonMapping, JsonObject, json_dict, parse_json_value
 from sourdough.foundation.protected_paths import enforce_oracle_read_wall
 from sourdough.foundation.scrubbing import scrub_value
 
 _WORK_SUMMARY_QUERY_LIMIT = 5000
 _READINESS_QUEUE_QUERY_LIMIT = 5000
+_REPO_MANIFEST_ERRORS = (SourdoughError, OSError, ValueError, RuntimeError)
+_VIEW_RENDER_ERRORS = (
+    httpx.HTTPError,
+    OSError,
+    TimeoutError,
+    ValueError,
+    TypeError,
+    KeyError,
+    AttributeError,
+    RuntimeError,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _BlockOutcome:
+    data: JsonMapping | None = None
+    stale: bool = False
+    error: str | None = None
+    error_code: str | None = None
+    error_hint: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,20 +82,20 @@ class AppViewRegistryDeps:
     state: StateStore
     config_provider: Callable[[], RuntimeConfig]
     get_connector: Callable[[str], ConnectorRecord]
-    fetch_connector_view: Callable[..., Awaitable[Mapping[str, Any]]]
+    fetch_connector_view: Callable[..., Awaitable[JsonMapping]]
     policies: PolicyService | None = None
     pause_guard: PauseGuard | None = None
-    budget_status_provider: Callable[[], Any] | None = None
+    budget_status_provider: Callable[[], object] | None = None
     clock: Clock | None = None
 
 
-def _normalize_arbitrary_mapping(value: Any) -> dict[str, Any]:
+def _normalize_arbitrary_mapping(value: object) -> JsonObject:
     if isinstance(value, BaseModel):
-        return value.model_dump(mode="json")
+        return json_dict(value.model_dump(mode="json"))
     if is_dataclass(value) and not isinstance(value, type):
-        return dict(asdict(value))
+        return json_dict(asdict(value))
     if isinstance(value, Mapping):
-        return dict(value)
+        return json_dict(value)
     return {"value": value}
 
 
@@ -122,7 +143,7 @@ class AppViewRegistry:
                 continue
             try:
                 raw = self._deps.repo.read_file(path, ref=branch)
-            except Exception as exc:
+            except _REPO_MANIFEST_ERRORS as exc:
                 results.append(error_widget_summary(path, f"Could not load widget manifest: {exc}"))
                 continue
             summary, blocks = parse_company_widget_manifest(path, raw)
@@ -220,10 +241,10 @@ class AppViewRegistry:
         conn_name: str,
         view_id: str,
         *,
-        params: Mapping[str, Any],
+        params: JsonMapping,
         actor_id: str,
         refresh: bool,
-    ) -> Mapping[str, Any]:
+    ) -> JsonMapping:
         is_board = is_board_actor(actor_id, self._deps.config_provider())
         rec: ConnectorRecord | None = None
         try:
@@ -231,7 +252,7 @@ class AppViewRegistry:
         except NotFoundError:
             rec = None
         if not is_board and self._deps.policies is not None:
-            ctx: Mapping[str, Any] = (
+            ctx: JsonMapping = (
                 {
                     "effect_class": "read",
                     "ledger_authority": rec.ledger_authority,
@@ -266,9 +287,7 @@ class AppViewRegistry:
         *,
         label: str,
         now_ns: int,
-        data: Mapping[str, Any] | None = None,
-        stale: bool = False,
-        error: tuple[str | None, str | None, str | None] | None = None,
+        outcome: _BlockOutcome,
     ) -> AppViewRenderedBlockDto:
         return AppViewRenderedBlockDto(
             id=blk.id,
@@ -280,11 +299,11 @@ class AppViewRegistry:
             connector=blk.source.connector,
             view_id=blk.source.view_id,
             cached_at_ns=now_ns,
-            stale=stale,
-            data=scrub_value(dict(data)) if data is not None else None,
-            error=error[0] if error is not None else None,
-            error_code=error[1] if error is not None else None,
-            error_hint=error[2] if error is not None else None,
+            stale=outcome.stale,
+            data=scrub_value(dict(outcome.data)) if outcome.data is not None else None,
+            error=outcome.error,
+            error_code=outcome.error_code,
+            error_hint=outcome.error_hint,
         )
 
     async def _render_connector_view_block(
@@ -302,25 +321,38 @@ class AppViewRegistry:
             res = await self._authorize_and_fetch_connector_view(
                 conn_name, view_id, params=blk.source.params, actor_id=actor_id, refresh=refresh
             )
+            raw_cached = res.get("cached_at_ns")
+            cached_at = (
+                raw_cached
+                if isinstance(raw_cached, int) and not isinstance(raw_cached, bool)
+                else now_ns
+            )
             hint = str(res["error_hint"]) if res.get("error_hint") else None
             return self._block_dto(
                 blk,
                 label=label,
-                now_ns=int(res.get("cached_at_ns", now_ns)),
-                data=dict(res.get("data") or {}),
-                stale=bool(res.get("stale", False)),
-                error=(None, None, hint) if hint else None,
+                now_ns=cached_at,
+                outcome=_BlockOutcome(
+                    data=json_dict(res.get("data")),
+                    stale=bool(res.get("stale", False)),
+                    error_hint=hint,
+                ),
             )
         except SourdoughError as exc:
             return self._block_dto(
                 blk,
                 label=label,
                 now_ns=now_ns,
-                error=(exc.message, exc.code.value, exc.hint or None),
+                outcome=_BlockOutcome(
+                    error=exc.message, error_code=exc.code.value, error_hint=exc.hint or None
+                ),
             )
-        except Exception as exc:
+        except _VIEW_RENDER_ERRORS as exc:
             return self._block_dto(
-                blk, label=label, now_ns=now_ns, error=(str(exc), "view_render_error", None)
+                blk,
+                label=label,
+                now_ns=now_ns,
+                outcome=_BlockOutcome(error=str(exc), error_code="view_render_error"),
             )
 
     def _render_repo_file_block(
@@ -345,15 +377,17 @@ class AppViewRegistry:
                 or (blk.source.format is None and clean.lower().endswith(".md"))
             )
             if is_md:
-                payload: dict[str, Any] = {"markdown": text}
+                payload: JsonObject = {"markdown": text}
             else:
-                parsed: Any = json.loads(text) if text.strip() else {}
+                parsed = parse_json_value(text) if text.strip() else {}
                 payload = (
                     {"items": parsed}
                     if isinstance(parsed, list)
-                    else (parsed if isinstance(parsed, dict) else {"value": parsed})
+                    else (json_dict(parsed) if isinstance(parsed, Mapping) else {"value": parsed})
                 )
-            return self._block_dto(blk, label=label, now_ns=now_ns, data=payload)
+            return self._block_dto(
+                blk, label=label, now_ns=now_ns, outcome=_BlockOutcome(data=payload)
+            )
         except (SourdoughError, json.JSONDecodeError, OSError, ValueError) as exc:
             msg = exc.message if isinstance(exc, SourdoughError) else f"Repo view error: {exc}"
             code = (
@@ -363,7 +397,9 @@ class AppViewRegistry:
                     "invalid_json" if isinstance(exc, json.JSONDecodeError) else "repo_read_error"
                 )
             )
-            return self._block_dto(blk, label=label, now_ns=now_ns, error=(msg, code, None))
+            return self._block_dto(
+                blk, label=label, now_ns=now_ns, outcome=_BlockOutcome(error=msg, error_code=code)
+            )
 
     def _compute_scorecard_metric(self, params: Mapping[str, object]) -> dict[str, object]:
         days_raw = params.get("window_days", 7)
@@ -378,7 +414,7 @@ class AppViewRegistry:
             repo=self._deps.repo,
             default_branch=self.default_branch(),
         )
-        totals = sc.get("company_totals") or {}
+        totals = sc["company_totals"]
         return {
             **sc,
             "items": [
@@ -505,19 +541,23 @@ class AppViewRegistry:
         label = f"core:{metric}"
         try:
             payload = self._compute_core_metric(metric, blk.source.params)
-            return self._block_dto(blk, label=label, now_ns=now_ns, data=payload)
+            return self._block_dto(
+                blk, label=label, now_ns=now_ns, outcome=_BlockOutcome(data=payload)
+            )
         except (SourdoughError, ValueError) as exc:
             msg = exc.message if isinstance(exc, SourdoughError) else str(exc)
             code = exc.code.value if isinstance(exc, SourdoughError) else "metric_error"
-            return self._block_dto(blk, label=label, now_ns=now_ns, error=(msg, code, None))
+            return self._block_dto(
+                blk, label=label, now_ns=now_ns, outcome=_BlockOutcome(error=msg, error_code=code)
+            )
 
 
-def app_view_list_to_dict(dto: AppViewListDto) -> dict[str, Any]:
+def app_view_list_to_dict(dto: AppViewListDto) -> JsonObject:
     """Serialize AppViewListDto for JSON responses and agent view.list action."""
     return asdict(dto)
 
 
-def app_view_render_to_dict(dto: AppViewRenderDto) -> dict[str, Any]:
+def app_view_render_to_dict(dto: AppViewRenderDto) -> JsonObject:
     """Serialize AppViewRenderDto for JSON responses and agent view.render action."""
     return asdict(dto)
 

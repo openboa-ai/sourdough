@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import json
-from collections.abc import Mapping
 from functools import partial
-from typing import Any
 
 from sourdough.company.handlers.common import ActionSpec, paginate_items, typed_action
 from sourdough.company.handlers.work_models import (
@@ -34,9 +31,16 @@ from sourdough.foundation.contracts.state_models import (
     WorkQueryFilter,
 )
 from sourdough.foundation.errors import PreconditionFailedError
+from sourdough.foundation.json_codec import (
+    JsonMapping,
+    JsonObject,
+    dump_json,
+    parse_json_list,
+    parse_json_object,
+)
 
 
-def _serialize_entry(entry: WorkEntryRecord) -> dict[str, Any]:
+def _serialize_entry(entry: WorkEntryRecord) -> JsonObject:
     return {
         "entry_id": entry.entry_id,
         "work_id": entry.work_id,
@@ -44,16 +48,16 @@ def _serialize_entry(entry: WorkEntryRecord) -> dict[str, Any]:
         "kind": entry.kind,
         "reply_to_entry_id": entry.reply_to_entry_id,
         "body": entry.body,
-        "mentions": json.loads(entry.mentions_json or "[]"),
-        "links": json.loads(entry.links_json or "[]"),
-        "meta": json.loads(entry.meta_json or "{}"),
+        "mentions": parse_json_list(entry.mentions_json),
+        "links": parse_json_list(entry.links_json),
+        "meta": parse_json_object(entry.meta_json),
         "shift_id": entry.shift_id,
         "created_at_ns": entry.created_at_ns,
     }
 
 
-def _serialize_work(item: WorkItemRecord, *, concise: bool = True) -> dict[str, Any]:
-    out: dict[str, Any] = {
+def _serialize_work(item: WorkItemRecord, *, concise: bool = True) -> JsonObject:
+    out: JsonObject = {
         "work_id": item.work_id,
         "kind": item.kind,
         "title": item.title,
@@ -71,12 +75,12 @@ def _serialize_work(item: WorkItemRecord, *, concise: bool = True) -> dict[str, 
     if not concise:
         out["description"] = item.description
         out["created_by"] = item.created_by
-        out["links"] = json.loads(item.links_json or "[]")
+        out["links"] = parse_json_list(item.links_json)
         out["expected_outcome"] = item.expected_outcome
         out["outcome_summary"] = item.outcome_summary
         out["outcome_review_at_ns"] = item.outcome_review_at_ns
         out["validation_spec"] = (
-            json.loads(item.validation_spec_json) if item.validation_spec_json else None
+            parse_json_object(item.validation_spec_json) if item.validation_spec_json else None
         )
         out["budget_usd_minor"] = item.budget_usd_minor
         out["budget_tokens"] = item.budget_tokens
@@ -87,7 +91,7 @@ def _serialize_work(item: WorkItemRecord, *, concise: bool = True) -> dict[str, 
     return out
 
 
-def _serialize_details(det: WorkItemDetails, *, include_entries: bool = True) -> dict[str, Any]:
+def _serialize_details(det: WorkItemDetails, *, include_entries: bool = True) -> JsonObject:
     data = _serialize_work(det.item, concise=False)
     data["blocked_by"] = list(det.blocked_by)
     data["blocked_by_count"] = len(det.blocked_by)
@@ -131,7 +135,7 @@ def _work_resource(req: ActionCallRequest) -> str:
 
 async def _handle_list(
     board: WorkBoardService, req: ActionCallRequest, args: WorkListArgs
-) -> Mapping[str, Any]:
+) -> JsonMapping:
     del req
     items = board.list_items(
         WorkQueryFilter(
@@ -157,7 +161,7 @@ async def _handle_list(
 
 async def _handle_get(
     board: WorkBoardService, req: ActionCallRequest, args: WorkGetArgs
-) -> Mapping[str, Any]:
+) -> JsonMapping:
     del req
     det = board.get_details(
         args.work_id, entries_limit=args.entries_limit, after_entry_id=args.after_entry_id
@@ -167,7 +171,7 @@ async def _handle_get(
 
 async def _handle_create(
     board: WorkBoardService, req: ActionCallRequest, args: WorkCreateArgs
-) -> Mapping[str, Any]:
+) -> JsonMapping:
     if req.dry_run:
         return {
             "dry_run": True,
@@ -197,7 +201,7 @@ async def _handle_create(
             idempotency_key=req.idempotency_key or args.idempotency_key,
             due_at_ns=args.due_at_ns,
             validation_spec_json=(
-                json.dumps(args.validation_spec, sort_keys=True)
+                dump_json(args.validation_spec, sort_keys=True)
                 if args.validation_spec is not None
                 else None
             ),
@@ -216,7 +220,7 @@ async def _handle_create(
 
 async def _handle_update(
     board: WorkBoardService, req: ActionCallRequest, args: WorkUpdateArgs
-) -> Mapping[str, Any]:
+) -> JsonMapping:
     if req.dry_run:
         return {
             "dry_run": True,
@@ -227,7 +231,7 @@ async def _handle_update(
     fset = args.model_fields_set
     links = args.links if "links" in fset else None
     spec_json = (
-        json.dumps(args.validation_spec, sort_keys=True)
+        dump_json(args.validation_spec, sort_keys=True)
         if args.validation_spec is not None
         else None
     )
@@ -276,7 +280,7 @@ async def _handle_update(
 
 async def _handle_comment(
     board: WorkBoardService, req: ActionCallRequest, args: WorkCommentArgs
-) -> Mapping[str, Any]:
+) -> JsonMapping:
     inp = AddWorkEntryInput(
         work_id=args.work_id,
         author_id=req.actor_id,
@@ -317,7 +321,7 @@ async def _handle_comment(
 
 async def _handle_record_outcome(
     board: WorkBoardService, req: ActionCallRequest, args: WorkRecordOutcomeArgs
-) -> Mapping[str, Any]:
+) -> JsonMapping:
     follow_ups = tuple(
         FollowUpWorkSpec(
             title=fu.title,
@@ -366,7 +370,7 @@ async def _handle_validate(
     validation: WorkValidationService | None,
     req: ActionCallRequest,
     args: WorkValidateArgs,
-) -> Mapping[str, Any]:
+) -> JsonMapping:
     if validation is None:
         raise PreconditionFailedError(
             "Plane 1 WorkValidationService is not configured on this instance."

@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import functools
-import json
-from collections.abc import Mapping
-from typing import Any, Literal
+from dataclasses import dataclass
+from typing import Literal
 
 from pydantic import Field, StrictBool, StrictInt, model_validator
 
@@ -26,10 +25,26 @@ from sourdough.foundation.contracts.state_models import (
     PolicyStatementRecord,
 )
 from sourdough.foundation.contracts.types import Clock, IdGenerator
-from sourdough.foundation.errors import NotFoundError
+from sourdough.foundation.errors import NotFoundError, SourdoughError, ValidationFailedError
+from sourdough.foundation.json_codec import (
+    JsonMapping,
+    JsonObject,
+    dump_json,
+    parse_json_object,
+)
 from sourdough.foundation.telemetry import get_logger
 
 _log = get_logger("sourdough.handlers.policies")
+
+
+@dataclass(frozen=True, slots=True)
+class _PolicyHandlerRuntime:
+    """Collaborators bound into mutating policy action handlers."""
+
+    policies: PolicyService
+    transport: EventTransport | None
+    clk: Clock
+    idg: IdGenerator
 
 
 class PolicyListArgs(ActionArgsModel):
@@ -47,7 +62,7 @@ class PolicyStatementArg(ActionArgsModel):
     effect: PolicyEffect
     action_pattern: NonEmptyStr
     resource_pattern: str = "*"
-    condition: dict[str, Any] = Field(default_factory=dict)
+    condition: JsonObject = Field(default_factory=dict)
 
 
 class PolicyUpsertArgs(ActionArgsModel):
@@ -91,36 +106,34 @@ def _to_statement_records(items: tuple[PolicyStatementArg, ...]) -> list[PolicyS
             effect=item.effect,
             action_pattern=item.action_pattern,
             resource_pattern=item.resource_pattern or "*",
-            condition_json=json.dumps(item.condition, sort_keys=True),
+            condition_json=dump_json(item.condition, sort_keys=True),
         )
         for item in items
     ]
 
 
-def _serialize_statement(st: PolicyStatementRecord) -> dict[str, Any]:
+def _serialize_statement(st: PolicyStatementRecord) -> JsonObject:
     return {
         "statement_id": st.statement_id,
         "effect": st.effect,
         "action_pattern": st.action_pattern,
         "resource_pattern": st.resource_pattern,
-        "condition": json.loads(st.condition_json or "{}"),
+        "condition": parse_json_object(st.condition_json),
     }
 
 
 async def _emit_policy(
-    transport: EventTransport | None,
+    rt: _PolicyHandlerRuntime,
     *,
     actor_id: str,
     resource_ref: str,
-    payload: Mapping[str, Any],
-    clk: Clock,
-    idg: IdGenerator,
+    payload: JsonMapping,
 ) -> None:
-    if transport is None:
+    if rt.transport is None:
         return
-    ev_id = idg.new_id("ev")
+    ev_id = rt.idg.new_id("ev")
     try:
-        await transport.publish(
+        await rt.transport.publish(
             EventEnvelope(
                 event_id=ev_id,
                 topic="policy.updated",
@@ -128,17 +141,17 @@ async def _emit_policy(
                 actor_id=actor_id,
                 resource_ref=resource_ref,
                 dedupe_key=f"policy.updated:{ev_id}",
-                occurred_at_ns=clk.now_ns(),
+                occurred_at_ns=rt.clk.now_ns(),
                 payload=dict(payload),
             )
         )
-    except Exception as exc:
+    except (SourdoughError, OSError, RuntimeError, ValueError) as exc:
         _log.warning("policy_event_publish_failed", resource=resource_ref, error=str(exc))
 
 
 async def _policy_list(
     req: ActionCallRequest, args: PolicyListArgs, *, state: StateStore, clk: Clock
-) -> Mapping[str, Any]:
+) -> JsonMapping:
     del req
     if args.mode == "get":
         with state.begin_read() as ro:
@@ -232,15 +245,12 @@ async def _policy_upsert(
     req: ActionCallRequest,
     args: PolicyUpsertArgs,
     *,
-    policies: PolicyService,
-    transport: EventTransport | None,
-    clk: Clock,
-    idg: IdGenerator,
-) -> Mapping[str, Any]:
+    rt: _PolicyHandlerRuntime,
+) -> JsonMapping:
     stmts = _to_statement_records(args.statements)
     if req.dry_run:
         return {"dry_run": True, "name": args.name, "statement_count": len(stmts)}
-    saved = policies.upsert_policy(
+    saved = rt.policies.upsert_policy(
         name=args.name,
         description=args.description,
         statements=stmts,
@@ -248,12 +258,10 @@ async def _policy_upsert(
         expected_version=args.expected_version,
     )
     await _emit_policy(
-        transport,
+        rt,
         actor_id=req.actor_id,
         resource_ref=f"policy:{saved.policy_id}",
         payload={"policy_id": saved.policy_id, "name": saved.name, "version": saved.version},
-        clk=clk,
-        idg=idg,
     )
     return {"policy_id": saved.policy_id, "name": saved.name, "version": saved.version}
 
@@ -262,26 +270,25 @@ async def _policy_binding(
     req: ActionCallRequest,
     args: PolicyBindingArgs,
     *,
-    policies: PolicyService,
-    transport: EventTransport | None,
-    clk: Clock,
-    idg: IdGenerator,
-) -> Mapping[str, Any]:
+    rt: _PolicyHandlerRuntime,
+) -> JsonMapping:
     if args.mode == "revoke":
-        assert args.binding_id is not None
+        if args.binding_id is None:
+            raise ValidationFailedError("policy.binding mode='revoke' requires 'binding_id'.")
         if req.dry_run:
             return {"dry_run": True, "mode": "revoke", "binding_id": args.binding_id}
-        revoked = policies.revoke_binding(args.binding_id, actor_id=req.actor_id)
+        revoked = rt.policies.revoke_binding(args.binding_id, actor_id=req.actor_id)
         await _emit_policy(
-            transport,
+            rt,
             actor_id=req.actor_id,
             resource_ref=f"binding:{args.binding_id}",
             payload={"mode": "revoke", "binding_id": args.binding_id, "revoked": revoked},
-            clk=clk,
-            idg=idg,
         )
         return {"revoked": revoked, "binding_id": args.binding_id}
-    assert args.subject_id is not None and args.policy_id is not None
+    if args.subject_id is None or args.policy_id is None:
+        raise ValidationFailedError(
+            "policy.binding mode='bind' requires 'subject_id' and 'policy_id'."
+        )
     if req.dry_run:
         return {
             "dry_run": True,
@@ -289,7 +296,7 @@ async def _policy_binding(
             "subject_id": args.subject_id,
             "policy_id": args.policy_id,
         }
-    rec = policies.bind_policy(
+    rec = rt.policies.bind_policy(
         BindPolicyInput(
             subject_id=args.subject_id,
             policy_id=args.policy_id,
@@ -301,7 +308,7 @@ async def _policy_binding(
         )
     )
     await _emit_policy(
-        transport,
+        rt,
         actor_id=req.actor_id,
         resource_ref=f"binding:{rec.binding_id}",
         payload={
@@ -311,8 +318,6 @@ async def _policy_binding(
             "policy_id": rec.policy_id,
             "binding_kind": rec.binding_kind,
         },
-        clk=clk,
-        idg=idg,
     )
     return {
         "binding_id": rec.binding_id,
@@ -332,6 +337,7 @@ def build_policy_actions(
     idg: IdGenerator,
 ) -> list[ActionSpec]:
     """Build policy.list, policy.upsert, and policy.binding action specs."""
+    rt = _PolicyHandlerRuntime(policies=policies, transport=transport, clk=clk, idg=idg)
     return [
         typed_action(
             PolicyListArgs,
@@ -345,9 +351,7 @@ def build_policy_actions(
         ),
         typed_action(
             PolicyUpsertArgs,
-            functools.partial(
-                _policy_upsert, policies=policies, transport=transport, clk=clk, idg=idg
-            ),
+            functools.partial(_policy_upsert, rt=rt),
             descriptor=ActionDescriptor(
                 name="policy.upsert",
                 namespace="policy",
@@ -359,9 +363,7 @@ def build_policy_actions(
         ),
         typed_action(
             PolicyBindingArgs,
-            functools.partial(
-                _policy_binding, policies=policies, transport=transport, clk=clk, idg=idg
-            ),
+            functools.partial(_policy_binding, rt=rt),
             descriptor=ActionDescriptor(
                 name="policy.binding",
                 namespace="policy",

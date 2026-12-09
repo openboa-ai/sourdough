@@ -12,6 +12,7 @@ from typing import Literal
 
 from sourdough.foundation.contracts.secrets import SecretStore
 from sourdough.foundation.errors import UnauthorizedError, ValidationFailedError
+from sourdough.foundation.json_codec import parse_json_value
 
 
 def _secret_key_candidates(secret: str) -> tuple[bytes, ...]:
@@ -37,7 +38,7 @@ def _extract_bearer_token(raw: str, *, is_oauth: bool) -> str:
     stripped = raw.strip()
     if stripped.startswith("{"):
         try:
-            parsed = json.loads(stripped)
+            parsed = parse_json_value(stripped)
         except json.JSONDecodeError:
             if is_oauth:
                 raise ValidationFailedError(
@@ -76,7 +77,7 @@ class SecretStoreAuthContext:
         stripped = raw.strip()
         if stripped.startswith("["):
             try:
-                parsed = json.loads(stripped)
+                parsed = parse_json_value(stripped)
                 if isinstance(parsed, list) and all(isinstance(x, str) for x in parsed):
                     return list(parsed)
             except json.JSONDecodeError:
@@ -88,7 +89,7 @@ class SecretStoreAuthContext:
             raise UnauthorizedError("Connector secret_ref is not configured.")
         raw = self._secrets.resolve_secret(self._secret_ref).reveal()
         try:
-            parsed = json.loads(raw)
+            parsed = parse_json_value(raw)
         except json.JSONDecodeError as exc:
             raise ValidationFailedError(
                 "Connector secret must be a JSON object when using structured header/field access."

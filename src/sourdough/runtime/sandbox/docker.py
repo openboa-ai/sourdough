@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import Any, Protocol, Unpack, cast
+
+import httpx
 
 from sourdough.foundation.contracts.sandbox import (
     ExecRequest,
@@ -13,13 +16,87 @@ from sourdough.foundation.contracts.sandbox import (
     SandboxHandle,
     SandboxSpec,
 )
+from sourdough.foundation.errors import SourdoughError
 from sourdough.foundation.telemetry import get_logger
-from sourdough.runtime.sandbox.docker_exec import DockerExecHandle, write_container_file
-from sourdough.runtime.sandbox.docker_http import HttpDockerClient, validate_socket_proxy_url
+from sourdough.runtime.sandbox.docker_exec import (
+    DockerContainerExecProto,
+    DockerExecApiProto,
+    DockerExecClientProto,
+    DockerExecHandle,
+    write_container_file,
+)
+from sourdough.runtime.sandbox.docker_http import (
+    DockerContainerRunOptions,
+    DockerExecCreateOptions,
+    HttpDockerClient,
+    validate_socket_proxy_url,
+)
 
 _AGENT_UID = 1000
 _AGENT_GID = 1000
 _DEFAULT_IDLE_TIMEOUT_SECONDS = 600
+_DOCKER_BOUNDARY_ERRORS = (
+    SourdoughError,
+    httpx.HTTPError,
+    OSError,
+    TimeoutError,
+    RuntimeError,
+    ValueError,
+    KeyError,
+)
+
+
+class DockerContainerProto(DockerContainerExecProto, Protocol):
+    """Docker container handle returned by socket-proxy client."""
+
+    @property
+    def id(self) -> str: ...
+
+    @property
+    def status(self) -> str: ...
+
+    @property
+    def labels(self) -> Mapping[str, str]: ...
+
+    def remove(self, *, force: bool = False) -> None: ...
+
+
+class DockerApiProto(DockerExecApiProto, Protocol):
+    """Low-level Docker Engine API supporting exec creation, start & inspect."""
+
+    def exec_create(
+        self,
+        cid: str,
+        *,
+        cmd: list[str],
+        **options: Unpack[DockerExecCreateOptions],
+    ) -> Mapping[str, Any]: ...
+
+
+class DockerContainersProto(Protocol):
+    """Docker container collection supporting list, get & run."""
+
+    def list(
+        self, *, all: bool = False, filters: Mapping[str, Any] | None = None
+    ) -> Sequence[DockerContainerProto]: ...
+
+    def get(self, cid: str) -> DockerContainerProto: ...
+
+    def run(
+        self, image: str, **kwargs: Unpack[DockerContainerRunOptions]
+    ) -> DockerContainerProto: ...
+
+
+class DockerClientProto(DockerExecClientProto, Protocol):
+    """Docker Engine client surface required by DockerSandboxRuntime."""
+
+    @property
+    def api(self) -> DockerApiProto: ...
+
+    @property
+    def containers(self) -> DockerContainersProto: ...
+
+    def ping(self) -> object: ...
 
 
 class DockerSandboxRuntime:
@@ -32,7 +109,7 @@ class DockerSandboxRuntime:
         *,
         socket_proxy_url: str,
         network_name: str = "sourdough_sandbox_internal",
-        client: Any | None = None,
+        client: object | None = None,
     ) -> None:
         self._socket_proxy_url = validate_socket_proxy_url(socket_proxy_url)
         self._network_name = network_name
@@ -61,11 +138,17 @@ class DockerSandboxRuntime:
             self._idle_timeouts.pop(cid, None)
 
     def _remove_tracked(
-        self, cli: Any, cid: str, *, fallback_at: float, timeout_s: int, log_event: str
+        self,
+        cli: DockerClientProto,
+        cid: str,
+        *,
+        fallback_at: float,
+        timeout_s: int,
+        log_event: str,
     ) -> bool:
         try:
             cli.containers.get(cid).remove(force=True)
-        except Exception as exc:
+        except _DOCKER_BOUNDARY_ERRORS as exc:
             self._logger.warning(log_event, sandbox_id=cid, error=str(exc))
             with self._idle_lock:
                 self._sweeping.discard(cid)
@@ -76,9 +159,9 @@ class DockerSandboxRuntime:
         self._clear_tracking(cid)
         return True
 
-    def _client(self) -> Any:
+    def _client(self) -> DockerClientProto:
         if self._injected_client is not None:
-            return self._injected_client
+            return cast(DockerClientProto, self._injected_client)
         return HttpDockerClient(base_url=self._socket_proxy_url)
 
     def capabilities(self) -> SandboxCapabilities:
@@ -93,7 +176,7 @@ class DockerSandboxRuntime:
         try:
             cli = self._client()
             cli.ping()
-        except Exception as exc:
+        except _DOCKER_BOUNDARY_ERRORS as exc:
             return False, f"DockerSandboxRuntime unavailable at {self._socket_proxy_url}: {exc}"
         return True, None
 
@@ -114,7 +197,7 @@ class DockerSandboxRuntime:
                 cmd = ["/bin/sh", "-c", "pkill -9 -f 'acpx|codex|claude|gemini' || true"]
                 try:
                     container.exec_run(cmd)
-                except Exception as exc:
+                except _DOCKER_BOUNDARY_ERRORS as exc:
                     self._logger.warning("reconcile_pkill_failed", sandbox_id=cid, error=str(exc))
                 with self._idle_lock:
                     if cid not in self._in_use:
@@ -143,7 +226,7 @@ class DockerSandboxRuntime:
             cid = str(container.id)
             try:
                 container.remove(force=True)
-            except Exception as exc:
+            except _DOCKER_BOUNDARY_ERRORS as exc:
                 self._logger.warning(
                     "reconcile_orphan_remove_failed", sandbox_id=cid, error=str(exc)
                 )

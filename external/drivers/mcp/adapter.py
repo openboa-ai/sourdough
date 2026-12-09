@@ -47,9 +47,16 @@ from sourdough.foundation.errors import (
     ExternalTransportError,
     RateLimitedError,
     SchemaDriftError,
+    SourdoughError,
     UnauthorizedError,
     ValidationFailedError,
 )
+
+
+def _require_mcp_config(config: BaseModel) -> McpConnectorConfig:
+    if not isinstance(config, McpConnectorConfig):
+        raise ValidationFailedError(f"Expected McpConnectorConfig, got {type(config).__name__}.")
+    return config
 
 
 def _should_verify_live_pin(
@@ -128,8 +135,8 @@ class _McpDriverBase:
     async def preview_tools(
         self, config: BaseModel, *, http: HttpClient, auth: AuthContext | None
     ) -> list[tuple[ConnectorActionSpec, str]]:
-        assert isinstance(config, McpConnectorConfig)
-        tools, _ = await fetch_mcp_raw_tools(config, http=http, auth=auth)
+        cfg = _require_mcp_config(config)
+        tools, _ = await fetch_mcp_raw_tools(cfg, http=http, auth=auth)
         return [
             (spec, compute_tool_schema_hash(spec.name, spec.summary, spec.input_schema))
             for spec in (tool_to_action_spec(tool) for tool in tools)
@@ -143,13 +150,13 @@ class _McpDriverBase:
         auth: AuthContext | None,
         last_event_id: str | None = None,
     ) -> StreamOpenSpec | None:
-        assert isinstance(config, McpConnectorConfig)
-        if not config.server_url.strip():
+        cfg = _require_mcp_config(config)
+        if not cfg.server_url.strip():
             return None
-        sid = await initialize_mcp_session(config, http=http, auth=auth)
+        sid = await initialize_mcp_session(cfg, http=http, auth=auth)
         headers: dict[str, str] = {
             "Accept": "text/event-stream",
-            "Mcp-Protocol-Version": config.protocol_version or MCP_PROTOCOL_VERSION,
+            "Mcp-Protocol-Version": cfg.protocol_version or MCP_PROTOCOL_VERSION,
         }
         if sid:
             headers["Mcp-Session-Id"] = sid
@@ -157,7 +164,7 @@ class _McpDriverBase:
             headers["Last-Event-ID"] = last_event_id
         if auth is not None:
             auth.apply_outbound_headers(headers)
-        return StreamOpenSpec(url=config.server_url, headers=headers)
+        return StreamOpenSpec(url=cfg.server_url, headers=headers)
 
     def parse_stream_event(
         self,
@@ -174,20 +181,20 @@ class _McpDriverBase:
     async def health_check(
         self, config: BaseModel, *, http: HttpClient, auth: AuthContext | None
     ) -> HealthStatus:
-        assert isinstance(config, McpConnectorConfig)
+        cfg = _require_mcp_config(config)
         try:
-            tools, _ = await fetch_mcp_raw_tools(config, http=http, auth=auth)
-        except Exception as exc:
+            tools, _ = await fetch_mcp_raw_tools(cfg, http=http, auth=auth)
+        except (SourdoughError, OSError, TimeoutError, ValueError, RuntimeError, KeyError) as exc:
             return HealthStatus(ok=False, detail=str(exc))
         return HealthStatus(ok=True, detail=f"MCP reachable ({len(tools)} tools advertised).")
 
     async def list_actions(
         self, config: BaseModel, *, http: HttpClient, auth: AuthContext | None
     ) -> Sequence[ConnectorActionSpec]:
-        assert isinstance(config, McpConnectorConfig)
-        tools, _ = await fetch_mcp_raw_tools(config, http=http, auth=auth)
-        pinned = [t for t in tools if t["name"] in config.pinned_tool_hashes]
-        return [tool_to_action_spec(t) for t in pinned if verify_mcp_pin(config, t)]
+        cfg = _require_mcp_config(config)
+        tools, _ = await fetch_mcp_raw_tools(cfg, http=http, auth=auth)
+        pinned = [t for t in tools if t["name"] in cfg.pinned_tool_hashes]
+        return [tool_to_action_spec(t) for t in pinned if verify_mcp_pin(cfg, t)]
 
     async def _verify_live_pin(
         self,
@@ -196,9 +203,10 @@ class _McpDriverBase:
         *,
         http: HttpClient,
         auth: AuthContext | None,
-        session_id: str | None = None,
-        on_pins_verified: Any = None,
+        session_ctx: OutboundSessionContext | None = None,
     ) -> tuple[dict[str, Any] | None, str | None, InvokeOutcome | None]:
+        session_id = session_ctx.session_id if session_ctx is not None else None
+        on_pins_verified = session_ctx.on_pins_verified if session_ctx is not None else None
         try:
             tools, sid = await fetch_mcp_raw_tools(cfg, http=http, auth=auth, session_id=session_id)
         except (
@@ -232,7 +240,7 @@ class _McpDriverBase:
             ):
                 verify_mcp_pin(cfg, tool)
                 verified_names.append(t_name)
-        if callable(on_pins_verified):
+        if on_pins_verified is not None:
             on_pins_verified(tuple(verified_names))
         return target, sid, None
 
@@ -245,22 +253,21 @@ class _McpDriverBase:
         auth: AuthContext | None,
         session_ctx: OutboundSessionContext | None = None,
     ) -> tuple[InvokeOutcome, str | None]:
-        assert isinstance(config, McpConnectorConfig)
-        if request.action_name not in config.pinned_tool_hashes:
+        cfg = _require_mcp_config(config)
+        if request.action_name not in cfg.pinned_tool_hashes:
             raise SchemaDriftError(
                 f"schema_drift: MCP tool '{request.action_name}' is not pinned.",
                 hint="Run Board sync with approve=true to pin this tool before invocation.",
             )
         sid = session_ctx.session_id if session_ctx is not None else None
         target: dict[str, Any] | None = None
-        if _should_verify_live_pin(config, session_ctx):
+        if _should_verify_live_pin(cfg, session_ctx):
             target, sid, err_outcome = await self._verify_live_pin(
-                config,
+                cfg,
                 request.action_name,
                 http=http,
                 auth=auth,
-                session_id=sid,
-                on_pins_verified=session_ctx.on_pins_verified if session_ctx is not None else None,
+                session_ctx=session_ctx,
             )
             if err_outcome is not None:
                 return err_outcome, sid
@@ -268,7 +275,7 @@ class _McpDriverBase:
         if request.idempotency_key and _resolve_accepts_idempotency_key(target, session_ctx):
             args.setdefault("idempotency_key", request.idempotency_key)
         ctx = McpRpcContext(
-            cfg=config,
+            cfg=cfg,
             http=http,
             auth=auth,
             session_id=sid,
@@ -308,13 +315,13 @@ class _McpDriverBase:
     async def reconcile(
         self, config: BaseModel, idempotency_key: str, *, http: HttpClient, auth: AuthContext | None
     ) -> ReconcileOutcome:
-        assert isinstance(config, McpConnectorConfig)
-        if not config.reconcile_action:
+        cfg = _require_mcp_config(config)
+        if not cfg.reconcile_action:
             return ReconcileUnsupported(reason="No reconcile_action configured for MCP connector.")
         outcome, _ = await self.invoke_with_session(
-            config,
+            cfg,
             ActionInvokeRequest(
-                action_name=config.reconcile_action, args={"idempotency_key": idempotency_key}
+                action_name=cfg.reconcile_action, args={"idempotency_key": idempotency_key}
             ),
             http=http,
             auth=auth,

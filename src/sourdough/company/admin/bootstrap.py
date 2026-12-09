@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import base64
-import json
 import pathlib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal, NotRequired, TypedDict
 
 from sourdough.company.governance import (
     AgentService,
@@ -24,18 +23,134 @@ from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import (
     AccountType,
+    EventSubscriptionRecord,
     LedgerAccountRecord,
     PolicyStatementRecord,
+    TimerRecord,
 )
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
 from sourdough.foundation.errors import PreconditionFailedError, ValidationFailedError
+from sourdough.foundation.json_codec import (
+    JsonMapping,
+    JsonObject,
+    dump_json,
+    json_dict,
+    parse_json_object,
+)
+
+
+class PortableAccountSpec(TypedDict):
+    """Serializable chart-of-accounts entry in portable company export."""
+
+    code: str
+    name: str
+    account_type: AccountType
+    currency: str
+    minor_exponent: int
+
+
+class PortablePolicyStatementSpec(TypedDict):
+    """Serializable policy statement entry in portable company export."""
+
+    effect: str
+    action_pattern: str
+    resource_pattern: str
+    condition: JsonObject
+
+
+class PortablePolicySpec(TypedDict):
+    """Serializable policy bundle entry in portable company export."""
+
+    name: str
+    description: str
+    statements: list[PortablePolicyStatementSpec]
+
+
+class PortableAgentAvatar(TypedDict):
+    """Serializable agent avatar metadata."""
+
+    type: str
+    color: str
+
+
+class PortableAgentSubscriptionSpec(TypedDict):
+    """Serializable agent subscription entry."""
+
+    label: str
+    topic_pattern: str
+    resource_filter: NotRequired[str]
+
+
+class PortableAgentTimerSpec(TypedDict):
+    """Serializable agent timer entry."""
+
+    label: str
+    kind: str
+    timezone: str
+    cron_expr: NotRequired[str]
+    interval_ns: NotRequired[int]
+
+
+class PortableAgentSpec(TypedDict):
+    """Serializable employee definition in portable company export."""
+
+    agent_id: str
+    name: str
+    role: str
+    avatar: PortableAgentAvatar
+    execution_profile_ref: str
+    mission: str
+    grant_policies: list[str]
+    boundary_policies: list[str]
+    subscriptions: list[PortableAgentSubscriptionSpec]
+    timers: list[PortableAgentTimerSpec]
+
+
+class PortableTeamSpec(TypedDict):
+    """Serializable team.yaml structure in portable company export."""
+
+    schema_version: int
+    ledger_accounts: list[PortableAccountSpec]
+    policies: list[PortablePolicySpec]
+    agents: list[PortableAgentSpec]
+
+
+class PortableExportBundle(TypedDict):
+    """Secret-free portable export bundle containing team spec and base64 repo files."""
+
+    team: PortableTeamSpec
+    repo_files_b64: dict[str, str]
+
+
+def _parse_account_type(raw_t: str) -> AccountType:
+    match raw_t:
+        case "asset" | "liability" | "equity" | "revenue" | "expense":
+            return raw_t
+        case _:
+            raise ValidationFailedError(f"Invalid account_type '{raw_t}'.")
+
+
+def _as_object_list(value: object) -> list[JsonObject]:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
+        return []
+    return [json_dict(item) for item in value if isinstance(item, Mapping)]
+
+
+def _as_int(value: object, *, default: int) -> int:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        return int(value)
+    return default
 
 
 @dataclass(frozen=True, slots=True)
 class BootstrapRequest:
     """Inputs for idempotent Day-0 company initialization."""
 
-    template_spec: Mapping[str, Any]
+    template_spec: JsonMapping
     repo_files: Mapping[str, bytes]
     actor_id: str = "board:owner"
     start: bool = False
@@ -60,17 +175,15 @@ class BootstrapDeps:
 
 def load_template_bundle(
     template_dir: pathlib.Path, *, charter_path: pathlib.Path | None = None
-) -> tuple[dict[str, Any], dict[str, bytes]]:
+) -> tuple[JsonObject, dict[str, bytes]]:
     """Read team.yaml + starter repo files from an external bundle (never copying team.yaml!)."""
     team_file = template_dir / "team.yaml"
     if not team_file.exists():
         raise ValidationFailedError(f"Template directory '{template_dir}' missing 'team.yaml'.")
     try:
-        spec = json.loads(team_file.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+        spec = parse_json_object(team_file.read_text(encoding="utf-8"), strict=True)
+    except ValueError as exc:
         raise ValidationFailedError(f"Invalid YAML/JSON in '{team_file}': {exc}") from exc
-    if not isinstance(spec, dict):
-        raise ValidationFailedError("team.yaml root must be an object.")
 
     repo_files: dict[str, bytes] = {}
     for path in sorted(template_dir.rglob("*")):
@@ -88,19 +201,14 @@ def load_template_bundle(
     return spec, repo_files
 
 
-def _seed_accounts(
-    deps: BootstrapDeps, spec: Mapping[str, Any], now_ns: int, idg: IdGenerator
-) -> int:
+def _seed_accounts(deps: BootstrapDeps, spec: JsonMapping, now_ns: int, idg: IdGenerator) -> int:
     created = 0
     with deps.state.begin_write() as uow:
-        for raw in spec.get("ledger_accounts", ()):
+        for raw in _as_object_list(spec.get("ledger_accounts")):
             code = str(raw["code"])
             if uow.ledger.get_account_by_code(code) is not None:
                 continue
-            raw_t = str(raw["account_type"])
-            if raw_t not in {"asset", "liability", "equity", "revenue", "expense"}:
-                raise ValidationFailedError(f"Invalid account_type '{raw_t}'.")
-            atype: AccountType = raw_t  # type: ignore[assignment]
+            atype = _parse_account_type(str(raw["account_type"]))
             uow.ledger.create_account(
                 LedgerAccountRecord(
                     account_id=idg.new_id("acct"),
@@ -108,7 +216,7 @@ def _seed_accounts(
                     name=str(raw["name"]),
                     account_type=atype,
                     currency=str(raw.get("currency", "USD")),
-                    minor_exponent=int(raw.get("minor_exponent", 6)),
+                    minor_exponent=_as_int(raw.get("minor_exponent", 6), default=6),
                     status="active",
                     created_at_ns=now_ns,
                 )
@@ -118,9 +226,9 @@ def _seed_accounts(
     return created
 
 
-def _seed_policies(deps: BootstrapDeps, spec: Mapping[str, Any], actor_id: str) -> dict[str, str]:
+def _seed_policies(deps: BootstrapDeps, spec: JsonMapping, actor_id: str) -> dict[str, str]:
     by_name: dict[str, str] = {}
-    for raw in spec.get("policies", ()):
+    for raw in _as_object_list(spec.get("policies")):
         name = str(raw["name"])
         with deps.state.begin_read() as ro:
             existing = ro.policies.get_policy_by_name(name)
@@ -134,9 +242,9 @@ def _seed_policies(deps: BootstrapDeps, spec: Mapping[str, Any], actor_id: str) 
                 effect="deny" if str(s["effect"]) == "deny" else "allow",
                 action_pattern=str(s["action_pattern"]),
                 resource_pattern=str(s.get("resource_pattern", "*")),
-                condition_json=json.dumps(s.get("condition", {}), sort_keys=True),
+                condition_json=dump_json(s.get("condition", {}), sort_keys=True),
             )
-            for s in raw.get("statements", ())
+            for s in _as_object_list(raw.get("statements"))
         ]
         saved = deps.policies.upsert_policy(
             name=name,
@@ -161,24 +269,33 @@ def _resolve_bootstrap_profile_ref(requested_ref: str, configured_profiles: froz
 
 def _seed_agents_and_schedules(
     deps: BootstrapDeps,
-    spec: Mapping[str, Any],
+    spec: JsonMapping,
     policy_ids: Mapping[str, str],
     actor_id: str,
 ) -> tuple[int, list[str]]:
     created = 0
     agent_ids: list[str] = []
     configured_profiles = deps.agents.configured_profile_names()
-    for raw in spec.get("agents", ()):
+    for raw in _as_object_list(spec.get("agents")):
         aid = str(raw["agent_id"])
         agent_ids.append(aid)
         with deps.state.begin_read() as ro:
             exists = ro.agents.get(aid) is not None
         if not exists:
-            grants = tuple(policy_ids[p] for p in raw.get("grant_policies", ()) if p in policy_ids)
-            bounds = tuple(
-                policy_ids[p] for p in raw.get("boundary_policies", ()) if p in policy_ids
+            raw_grants = raw.get("grant_policies")
+            raw_bounds = raw.get("boundary_policies")
+            grants = (
+                tuple(policy_ids[p] for p in raw_grants if isinstance(p, str) and p in policy_ids)
+                if isinstance(raw_grants, Sequence) and not isinstance(raw_grants, str)
+                else ()
             )
-            raw_av = raw.get("avatar") if isinstance(raw.get("avatar"), Mapping) else None
+            bounds = (
+                tuple(policy_ids[p] for p in raw_bounds if isinstance(p, str) and p in policy_ids)
+                if isinstance(raw_bounds, Sequence) and not isinstance(raw_bounds, str)
+                else ()
+            )
+            raw_av_val = raw.get("avatar")
+            raw_av = json_dict(raw_av_val) if isinstance(raw_av_val, Mapping) else None
             profile_ref = _resolve_bootstrap_profile_ref(
                 str(raw.get("execution_profile_ref", "default")),
                 configured_profiles,
@@ -199,21 +316,22 @@ def _seed_agents_and_schedules(
             )
             created += 1
         # Idempotent validated subscriptions routed through TimerScheduler.
-        for sub in raw.get("subscriptions", ()):
+        for sub in _as_object_list(raw.get("subscriptions")):
+            res_filter = sub.get("resource_filter")
             deps.timers.upsert_subscription(
                 agent_id=aid,
                 label=str(sub["label"]),
                 topic_pattern=str(sub["topic_pattern"]),
                 assigned_by=actor_id,
                 enabled=True,
-                resource_filter=sub.get("resource_filter"),
+                resource_filter=str(res_filter) if isinstance(res_filter, str) else None,
             )
         # Idempotent timer seeding (skip timers already provisioned by AgentService.hire()).
         with deps.state.begin_read() as ro:
             existing_agent_timers = ro.scheduler.list_timers(agent_id=aid, status="active")
             existing_ids = {t.timer_id for t in existing_agent_timers}
             existing_labels = {t.label for t in existing_agent_timers}
-        for tmr in raw.get("timers", ()):
+        for tmr in _as_object_list(raw.get("timers")):
             det_id = f"tmr_boot_{aid}_{tmr['label']}"
             label = str(tmr["label"])
             if det_id in existing_ids or label in existing_labels:
@@ -221,23 +339,30 @@ def _seed_agents_and_schedules(
             kind: Literal["once", "recurring"] = (
                 "once" if str(tmr.get("kind")) == "once" else "recurring"
             )
+            raw_cron = tmr.get("cron_expr")
+            raw_int = tmr.get("interval_ns")
+            raw_payload = tmr.get("payload")
             deps.timers.create_timer(
                 ScheduleTimerInput(
                     agent_id=aid,
                     kind=kind,
-                    label=str(tmr["label"]),
+                    label=label,
                     actor_id=actor_id,
-                    cron_expr=tmr.get("cron_expr"),
-                    interval_ns=tmr.get("interval_ns"),
+                    cron_expr=raw_cron if isinstance(raw_cron, str) else None,
+                    interval_ns=(
+                        raw_int
+                        if isinstance(raw_int, int) and not isinstance(raw_int, bool)
+                        else None
+                    ),
                     timezone=str(tmr.get("timezone", "UTC")),
-                    payload=tmr.get("payload"),
+                    payload=json_dict(raw_payload) if isinstance(raw_payload, Mapping) else None,
                     timer_id=det_id,
                 )
             )
     return created, agent_ids
 
 
-async def run_bootstrap(deps: BootstrapDeps, req: BootstrapRequest) -> dict[str, Any]:
+async def run_bootstrap(deps: BootstrapDeps, req: BootstrapRequest) -> JsonObject:
     """Execute 4-step strictly idempotent Day-0 company bootstrap."""
     repo_ok, repo_err = deps.repo.is_available()
     if not repo_ok:
@@ -304,13 +429,48 @@ async def run_bootstrap(deps: BootstrapDeps, req: BootstrapRequest) -> dict[str,
     }
 
 
+def _export_agent_subscriptions(
+    subs: Sequence[EventSubscriptionRecord],
+) -> list[PortableAgentSubscriptionSpec]:
+    out: list[PortableAgentSubscriptionSpec] = []
+    for s in subs:
+        entry: PortableAgentSubscriptionSpec = {
+            "label": s.label,
+            "topic_pattern": s.topic_pattern,
+        }
+        if s.resource_filter:
+            entry["resource_filter"] = s.resource_filter
+        out.append(entry)
+    return out
+
+
+def _export_agent_timers(
+    agent_id: str, all_timers: Sequence[TimerRecord]
+) -> list[PortableAgentTimerSpec]:
+    out: list[PortableAgentTimerSpec] = []
+    for t in all_timers:
+        if t.agent_id != agent_id or t.status != "active":
+            continue
+        entry: PortableAgentTimerSpec = {
+            "label": t.label,
+            "kind": t.kind,
+            "timezone": t.timezone,
+        }
+        if t.cron_expr:
+            entry["cron_expr"] = t.cron_expr
+        if t.interval_ns:
+            entry["interval_ns"] = t.interval_ns
+        out.append(entry)
+    return out
+
+
 def build_portable_export(
     *,
     state: StateStore,
     repo: RepoStore,
     clock: Clock | None = None,
     now_ns: int | None = None,
-) -> dict[str, Any]:
+) -> PortableExportBundle:
     """Export /repo files + live DB org/policies/schedules/accounts with zero secrets."""
     effective_now_ns = (
         now_ns
@@ -318,7 +478,7 @@ def build_portable_export(
         else (clock.now_ns() if clock is not None else SystemClock().now_ns())
     )
     with state.begin_read() as ro:
-        accounts = [
+        accounts: list[PortableAccountSpec] = [
             {
                 "code": a.code,
                 "name": a.name,
@@ -329,22 +489,22 @@ def build_portable_export(
             for a in ro.ledger.list_accounts()
         ]
         pol_map: dict[str, str] = {}
-        policies: list[dict[str, Any]] = []
+        policies: list[PortablePolicySpec] = []
         for p in ro.policies.list_policies():
             pol_map[p.policy_id] = p.name
-            stmts = [
+            stmts: list[PortablePolicyStatementSpec] = [
                 {
                     "effect": s.effect,
                     "action_pattern": s.action_pattern,
                     "resource_pattern": s.resource_pattern,
-                    "condition": json.loads(s.condition_json or "{}"),
+                    "condition": parse_json_object(s.condition_json),
                 }
                 for s in ro.policies.list_statements(p.policy_id)
             ]
             policies.append({"name": p.name, "description": p.description, "statements": stmts})
 
         all_timers = ro.scheduler.list_timers(status="active", limit=5000)
-        agents: list[dict[str, Any]] = []
+        agents: list[PortableAgentSpec] = []
         for ag in ro.agents.list(status="active"):
             bindings = ro.policies.list_active_bindings(
                 f"agent:{ag.agent_id}", now_ns=effective_now_ns
@@ -363,25 +523,10 @@ def build_portable_export(
                     if b.binding_kind == "boundary" and b.policy_id in pol_map
                 }
             )
-            subs = [
-                {
-                    "label": s.label,
-                    "topic_pattern": s.topic_pattern,
-                    **({"resource_filter": s.resource_filter} if s.resource_filter else {}),
-                }
-                for s in ro.scheduler.list_subscriptions(agent_id=ag.agent_id, enabled_only=True)
-            ]
-            ag_timers = [
-                {
-                    "label": t.label,
-                    "kind": t.kind,
-                    **({"cron_expr": t.cron_expr} if t.cron_expr else {}),
-                    **({"interval_ns": t.interval_ns} if t.interval_ns else {}),
-                    "timezone": t.timezone,
-                }
-                for t in all_timers
-                if t.agent_id == ag.agent_id and t.status == "active"
-            ]
+            subs = _export_agent_subscriptions(
+                ro.scheduler.list_subscriptions(agent_id=ag.agent_id, enabled_only=True)
+            )
+            ag_timers = _export_agent_timers(ag.agent_id, all_timers)
             agents.append(
                 {
                     "agent_id": ag.agent_id,
@@ -397,7 +542,7 @@ def build_portable_export(
                 }
             )
 
-    team_spec = {
+    team_spec: PortableTeamSpec = {
         "schema_version": 1,
         "ledger_accounts": accounts,
         "policies": policies,
@@ -411,18 +556,20 @@ def build_portable_export(
     return {"team": team_spec, "repo_files_b64": repo_files_b64}
 
 
-def write_export_bundle(out_dir: pathlib.Path, exported: dict[str, Any]) -> list[str]:
+def write_export_bundle(out_dir: pathlib.Path, exported: JsonMapping) -> list[str]:
     """Materialize a portable export payload to disk consumable by sourdough init --template."""
     out_dir.mkdir(parents=True, exist_ok=True)
     written: list[str] = []
     team_path = out_dir / "team.yaml"
     team_path.write_text(
-        json.dumps(exported["team"], indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        dump_json(exported["team"], indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     written.append("team.yaml")
-    for rel, b64_content in sorted(exported.get("repo_files_b64", {}).items()):
-        dest = out_dir / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(base64.b64decode(b64_content.encode("ascii")))
-        written.append(rel)
+    raw_files = exported.get("repo_files_b64")
+    if isinstance(raw_files, Mapping):
+        for rel, b64_content in sorted((str(k), str(v)) for k, v in raw_files.items()):
+            dest = out_dir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(base64.b64decode(b64_content.encode("ascii")))
+            written.append(rel)
     return written

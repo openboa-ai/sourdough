@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import functools
-from collections.abc import Mapping
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic import Field, StrictBool, StrictInt, model_validator
 
@@ -25,6 +24,7 @@ from sourdough.foundation.contracts.types import (
     normalize_agent_id,
 )
 from sourdough.foundation.errors import ValidationFailedError
+from sourdough.foundation.json_codec import JsonMapping, JsonObject
 from sourdough.foundation.topics import validate_topic_filter
 
 
@@ -43,7 +43,7 @@ class TimerSetArgs(ActionArgsModel):
     interval_ns: StrictInt | None = None
     due_at_ns: StrictInt | None = None
     timezone: str = "UTC"
-    payload: dict[str, Any] | None = None
+    payload: JsonObject | None = None
     timer_id: str | None = Field(default=None, description="Required when mode='cancel'.")
 
     @model_validator(mode="after")
@@ -99,7 +99,7 @@ def _caller_agent_id(req: ActionCallRequest) -> str | None:
     return normalize_agent_id(req.actor_id) or None
 
 
-def _resolve_target_from_raw(req: ActionCallRequest, raw_agent: Any) -> str:
+def _resolve_target_from_raw(req: ActionCallRequest, raw_agent: object) -> str:
     caller = _caller_agent_id(req)
     if isinstance(raw_agent, str) and raw_agent.strip():
         stripped = raw_agent.strip()
@@ -109,7 +109,7 @@ def _resolve_target_from_raw(req: ActionCallRequest, raw_agent: Any) -> str:
     return caller or ""
 
 
-def _timer_set_context(req: ActionCallRequest, *, state: StateStore) -> Mapping[str, Any]:
+def _timer_set_context(req: ActionCallRequest, *, state: StateStore) -> JsonMapping:
     """Compute {target_agent_id, is_self} ABAC context across all timer.set modes."""
     caller = _caller_agent_id(req)
     raw_tid = req.args.get("timer_id")
@@ -129,7 +129,7 @@ def _timer_set_context(req: ActionCallRequest, *, state: StateStore) -> Mapping[
     return {"target_agent_id": target, "is_self": bool(caller and target and caller == target)}
 
 
-def _sub_set_context(req: ActionCallRequest) -> Mapping[str, Any]:
+def _sub_set_context(req: ActionCallRequest) -> JsonMapping:
     """Compute {target_agent_id, is_self} ABAC context for subscription.set."""
     caller = _caller_agent_id(req)
     target = _resolve_target_from_raw(req, req.args.get("agent_id"))
@@ -155,7 +155,7 @@ def _target_agent(req: ActionCallRequest, explicit: str | None) -> str:
 
 async def _timer_list(
     req: ActionCallRequest, args: TimerListArgs, *, state: StateStore
-) -> Mapping[str, Any]:
+) -> JsonMapping:
     del req
     clean_aid = _optional_agent_id(args.agent_id)
     with state.begin_read() as ro:
@@ -183,14 +183,16 @@ async def _timer_set(
     args: TimerSetArgs,
     *,
     timers: TimerScheduler,
-) -> Mapping[str, Any]:
+) -> JsonMapping:
     if args.mode == "cancel":
-        assert args.timer_id is not None
+        if args.timer_id is None:
+            raise ValidationFailedError("timer.set mode='cancel' requires 'timer_id'.")
         if req.dry_run:
             return {"dry_run": True, "mode": "cancel", "timer_id": args.timer_id}
         timers.cancel_timer(args.timer_id)
         return {"timer_id": args.timer_id, "status": "cancelled"}
-    assert args.label is not None
+    if args.label is None:
+        raise ValidationFailedError("timer.set requires 'label' when mode is 'once'/'recurring'.")
     kind: Literal["once", "recurring"] = args.mode
     agent_id = _target_agent(req, args.agent_id)
     if req.dry_run:
@@ -214,7 +216,7 @@ async def _timer_set(
 
 async def _sub_list(
     req: ActionCallRequest, args: SubscriptionListArgs, *, state: StateStore
-) -> Mapping[str, Any]:
+) -> JsonMapping:
     del req
     clean_aid = _optional_agent_id(args.agent_id)
     with state.begin_read() as ro:
@@ -241,14 +243,15 @@ async def _sub_set(
     args: SubscriptionSetArgs,
     *,
     timers: TimerScheduler,
-) -> Mapping[str, Any]:
+) -> JsonMapping:
     agent_id = _target_agent(req, args.agent_id)
     if args.mode == "delete":
         if req.dry_run:
             return {"dry_run": True, "mode": "delete", "agent_id": agent_id, "label": args.label}
         deleted = timers.delete_subscription(agent_id, args.label)
         return {"deleted": deleted, "agent_id": agent_id, "label": args.label}
-    assert args.topic_pattern is not None
+    if args.topic_pattern is None:
+        raise ValidationFailedError("subscription.set mode='upsert' requires 'topic_pattern'.")
     pattern = validate_topic_filter(args.topic_pattern, allow_catch_all=False)
     if req.dry_run:
         return {"dry_run": True, "mode": "upsert", "agent_id": agent_id, "topic_pattern": pattern}

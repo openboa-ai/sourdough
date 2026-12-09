@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import Any, TypedDict, Unpack
 from urllib.parse import urlparse
 
 import httpx
@@ -13,6 +13,33 @@ from sourdough.foundation.errors import ValidationFailedError
 from sourdough.runtime.sandbox.docker_exec import demux_docker_stream
 
 DEFAULT_MAX_EXEC_OUTPUT_BYTES = 4 * 1024 * 1024
+
+
+class DockerExecCreateOptions(TypedDict, total=False):
+    """Optional working directory, environment, and TTY flags for Docker exec_create."""
+
+    workdir: str | None
+    environment: Mapping[str, str] | None
+    stdin: bool
+    tty: bool
+
+
+class DockerContainerRunOptions(TypedDict, total=False):
+    """Hardened OCI container creation parameters accepted by HttpDockerClient.containers.run."""
+
+    command: Sequence[str]
+    name: str | None
+    detach: bool
+    init: bool
+    network: str
+    read_only: bool
+    cap_drop: Sequence[str]
+    security_opt: Sequence[str]
+    pids_limit: int
+    mem_limit: str | int
+    nano_cpus: int
+    tmpfs: Mapping[str, str]
+    labels: Mapping[str, str]
 
 
 def validate_socket_proxy_url(socket_proxy_url: str) -> str:
@@ -32,7 +59,7 @@ def validate_socket_proxy_url(socket_proxy_url: str) -> str:
     return cleaned
 
 
-def _parse_mem_limit(value: Any) -> int | None:
+def _parse_mem_limit(value: object) -> int | None:
     if value is None:
         return None
     if isinstance(value, int):
@@ -83,11 +110,12 @@ class _HttpDockerApi:
         cid: str,
         *,
         cmd: list[str],
-        workdir: str | None = None,
-        environment: Mapping[str, str] | None = None,
-        stdin: bool = False,
-        tty: bool = False,
+        **options: Unpack[DockerExecCreateOptions],
     ) -> dict[str, Any]:
+        workdir = options.get("workdir")
+        environment = options.get("environment")
+        stdin = options.get("stdin", False)
+        tty = options.get("tty", False)
         env_list = [f"{k}={v}" for k, v in (environment or {}).items()]
         payload: dict[str, Any] = {
             "AttachStdout": True,
@@ -224,7 +252,7 @@ class _HttpContainers:
             self._base_url, self._api, cid=str(data.get("Id", cid)), status=state, labels=labels
         )
 
-    def run(self, image: str, **kwargs: Any) -> _HttpContainer:
+    def run(self, image: str, **kwargs: Unpack[DockerContainerRunOptions]) -> _HttpContainer:
         host_cfg: dict[str, Any] = {
             "NetworkMode": kwargs.get("network") or "bridge",
             "ReadonlyRootfs": bool(kwargs.get("read_only", True)),
@@ -289,6 +317,8 @@ class HttpDockerClient:
 
 __all__ = [
     "DEFAULT_MAX_EXEC_OUTPUT_BYTES",
+    "DockerContainerRunOptions",
+    "DockerExecCreateOptions",
     "HttpDockerClient",
     "demux_docker_stream",
     "validate_socket_proxy_url",
