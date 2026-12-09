@@ -16,6 +16,10 @@ import { CompanyReadinessView, isValidLiveReadiness } from "./company/CompanyRea
 import { LivingFleetWorkspace } from "./company/LivingFleetWorkspace";
 import { computeCompanyReadiness } from "./company/readinessModel";
 
+function isCompanyTabId(value: string): value is CompanyTabId {
+  return value === "desks" || value === "effectiveness" || value === "readiness";
+}
+
 export function CompanyWorkspace({
   initialTab = "desks",
   initialMode,
@@ -51,7 +55,7 @@ export function CompanyWorkspace({
   }, [liveReadinessData, readiness.failingChecks.length]);
 
   const handleTabChange = (next: CompanyTabId) => {
-    replaceRoute({ kind: "company", tab: next, mode });
+    replaceRoute({ kind: "company", tab: next, ...(mode !== undefined ? { mode } : {}) });
   };
 
   return (
@@ -61,20 +65,28 @@ export function CompanyWorkspace({
           label="Company sections"
           presentation="pill"
           value={tab}
-          onValueChange={(next) => handleTabChange(next as CompanyTabId)}
+          onValueChange={(next) => {
+            if (isCompanyTabId(next)) handleTabChange(next);
+          }}
           items={[
             { id: "desks", label: "Desks" },
-            { id: "effectiveness", label: "Effectiveness", count: alertCount || undefined },
+            {
+              id: "effectiveness",
+              label: "Effectiveness",
+              ...(alertCount > 0 ? { count: alertCount } : {}),
+            },
             {
               id: "readiness",
               label: "Readiness",
-              count: readinessFailingCount || undefined,
+              ...(readinessFailingCount > 0 ? { count: readinessFailingCount } : {}),
             },
           ]}
         />
       </div>
 
-      {tab === "desks" && <LivingFleetWorkspace initialMode={mode} />}
+      {tab === "desks" && (
+        <LivingFleetWorkspace {...(mode !== undefined ? { initialMode: mode } : {})} />
+      )}
       {tab === "effectiveness" && <CompanyEffectivenessView />}
       {tab === "readiness" && <CompanyReadinessView />}
     </div>

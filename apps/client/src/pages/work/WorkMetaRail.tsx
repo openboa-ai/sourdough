@@ -6,6 +6,7 @@ import {
   formatNsDateTime,
   humanActorName,
 } from "../../state/format";
+import styles from "./WorkDetail.module.css";
 
 export interface WorkMetaRailProps {
   details: WorkItem;
@@ -39,13 +40,13 @@ export function WorkMetaRail({
   onOpenShiftTrace,
 }: WorkMetaRailProps) {
   const stats = details.execution_stats;
+  const parentId = details.parent_id;
+  const lastShiftId = stats?.last_shift_id;
 
   return (
     <aside className="sd-record-rail" aria-label="Work properties and telemetry">
       <dl className="sd-prop-list">
-        <span className="sd-coord-cap" style={{ marginBlockEnd: 2 }}>
-          Properties
-        </span>
+        <span className="sd-coord-cap sd-mb-2">Properties</span>
         <div className="sd-prop-row">
           <dt>Status</dt>
           <dd>
@@ -73,7 +74,7 @@ export function WorkMetaRail({
           <dt>Reviewer</dt>
           <dd>{humanActorName(details.reviewer_id, agents)}</dd>
         </div>
-        {details.parent_id && (
+        {parentId && (
           <div className="sd-prop-row">
             <dt>Parent</dt>
             <dd>
@@ -81,9 +82,9 @@ export function WorkMetaRail({
                 type="button"
                 emphasis="quiet"
                 size="compact"
-                onClick={() => onOpenWorkDetail(details.parent_id!)}
+                onClick={() => onOpenWorkDetail(parentId)}
               >
-                {details.parent_title ?? lookupTitle(details.parent_id)}
+                {details.parent_title ?? lookupTitle(parentId)}
               </Button>
             </dd>
           </div>
@@ -97,7 +98,7 @@ export function WorkMetaRail({
       </dl>
 
       {(branch || files.length > 0) && (
-        <div className="sd-card-block" style={{ padding: 13 }}>
+        <div className={`sd-card-block ${styles.compactCard}`}>
           <span className="sd-coord-cap">Deliverables</span>
           <div className="sd-file-chip-row">
             {branch && (
@@ -131,9 +132,7 @@ export function WorkMetaRail({
 
       {stats && stats.shift_count > 0 && (
         <dl className="sd-prop-list">
-          <span className="sd-coord-cap" style={{ marginBlockEnd: 2 }}>
-            Execution economics
-          </span>
+          <span className="sd-coord-cap sd-mb-2">Execution economics</span>
           <div className="sd-prop-row">
             <dt>Cycles</dt>
             <dd className="sd-tabular">{stats.shift_count}</dd>
@@ -154,13 +153,13 @@ export function WorkMetaRail({
               {formatMinorAmount(stats.total_api_cost_minor, "USD", 6)}
             </dd>
           </div>
-          {stats.last_shift_id && (
-            <div style={{ marginBlockStart: 4 }}>
+          {lastShiftId && (
+            <div className="sd-mt-4">
               <Button
                 type="button"
                 emphasis="quiet"
                 size="compact"
-                onClick={() => onOpenShiftTrace(stats.last_shift_id!, ownerId ?? undefined)}
+                onClick={() => onOpenShiftTrace(lastShiftId, ownerId ?? undefined)}
               >
                 Inspect last cycle trace
               </Button>

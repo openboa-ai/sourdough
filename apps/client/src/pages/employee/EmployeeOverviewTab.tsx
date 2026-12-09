@@ -32,7 +32,10 @@ export function EmployeeOverviewTab({
 
   const scorecardQuery = useQuery({
     queryKey: scorecardQueryKey(agent.agent_id, 7),
-    queryFn: ({ signal }) => client!.getScorecard(agent.agent_id, 7, { signal }),
+    queryFn: ({ signal }) => {
+      if (!client) return Promise.reject(new Error("Not connected."));
+      return client.getScorecard(agent.agent_id, 7, { signal });
+    },
     enabled: Boolean(client),
   });
 
@@ -57,7 +60,7 @@ export function EmployeeOverviewTab({
       {scorecard && (
         <section className="sd-card-block" aria-label="7-day employee scorecard">
           <span className="sd-section-title">7-Day Scorecard</span>
-          <div className="sd-diag-grid" style={{ marginTop: 8 }}>
+          <div className="sd-diag-grid sd-mt-8">
             <div className="sd-diag-tile">
               <span className="sd-coord-cap">Shift success</span>
               <span className="sd-telemetry-val sd-tabular">
@@ -88,8 +91,8 @@ export function EmployeeOverviewTab({
             </div>
           </div>
           {budgetRow && (
-            <div style={{ marginTop: 12, display: "flex", flexDirection: "column", gap: 6 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+            <div className="sd-stack-6 sd-mt-12">
+              <div className="sd-between sd-gap-8">
                 <span className="sd-muted-small">
                   Daily budget · {formatCompactTokens(budgetRow.tokens_used)} /{" "}
                   {formatCompactTokens(budgetRow.tokens_limit)} tokens

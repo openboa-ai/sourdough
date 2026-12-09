@@ -10,13 +10,28 @@ import {
   Tabs,
   Textarea,
 } from "@openboa/yogurt";
-import { useEffect, useMemo, useState } from "react";
-import type { EmployeeDeskTab, RepoFileContent } from "../../api/types";
+import { useQuery } from "@tanstack/react-query";
+import { useMemo, useState } from "react";
+import type {
+  AgentItem,
+  DirectCeoPrefill,
+  EmployeeDeskTab,
+  JsonObject,
+  PolicyBindingItem,
+  RepoFileContent,
+  RepoFileEntry,
+  ShiftItem,
+  TimerItem,
+  UsageRecordItem,
+  WorkItem,
+} from "../../api/types";
 import { ConsequenceConfirmDialog } from "../../components/ConsequenceConfirmDialog";
 import { useCompany } from "../../state/companyStore";
 import {
+  type AgentModelProfile,
   agentDisplayName,
   agentRoleLabel,
+  type ConfiguredExecutionProfileLike,
   deriveEmployeeSummary,
   formatCompactTokens,
   formatMinorAmount,
@@ -24,12 +39,16 @@ import {
   normalizeAgentId,
   resolveAgentModelProfile,
 } from "../../state/format";
+import { DESK_FILE_QUERY_ROOT } from "../../state/queryKeys";
 import { AgentGlyph } from "../../ui/AgentGlyph";
 import { ShiftRhythmStrip } from "../../workspaces/company/DeskMiniVisual";
 import { EmployeeAuthorityTab } from "./EmployeeAuthorityTab";
 import { EmployeeCyclesTab } from "./EmployeeCyclesTab";
+import styles from "./EmployeeDesk.module.css";
 import { EmployeeFilesTab } from "./EmployeeFilesTab";
 import { EmployeeOverviewTab } from "./EmployeeOverviewTab";
+
+type SteerMode = "follow_up" | "interrupt_redirect";
 
 const STEER_MODE_OPTIONS = [
   { id: "follow_up", label: "Queue for next cycle" },
@@ -40,6 +59,40 @@ const OVERRIDE_MODE_OPTIONS = [
   { id: "follow_up", label: "Queue for next cycle" },
   { id: "interrupt_redirect", label: "Interrupt active work" },
 ];
+
+function isJsonObject(value: unknown): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isEmployeeDeskTab(value: string): value is EmployeeDeskTab {
+  return (
+    value === "overview" ||
+    value === "cycles" ||
+    value === "files" ||
+    value === "authority" ||
+    value === "direct"
+  );
+}
+
+function isSteerMode(value: string): value is SteerMode {
+  return value === "follow_up" || value === "interrupt_redirect";
+}
+
+function parseExecutionProfiles(
+  raw: unknown,
+): Record<string, ConfiguredExecutionProfileLike> | null {
+  if (!isJsonObject(raw)) return null;
+  const out: Record<string, ConfiguredExecutionProfileLike> = {};
+  for (const [key, entry] of Object.entries(raw)) {
+    if (!isJsonObject(entry)) continue;
+    out[key] = {
+      ...(typeof entry.provider === "string" ? { provider: entry.provider } : {}),
+      ...(typeof entry.model === "string" ? { model: entry.model } : {}),
+      ...(typeof entry.billing_mode === "string" ? { billing_mode: entry.billing_mode } : {}),
+    };
+  }
+  return out;
+}
 
 function build24hBuckets(
   shifts: ReadonlyArray<{ started_at_ns: number; status: string }>,
@@ -54,19 +107,508 @@ function build24hBuckets(
       19,
       Math.max(0, Math.floor(((s.started_at_ns - startNs) / windowNs) * 20)),
     );
-    buckets[idx] = s.status === "running" ? 2 : Math.max(buckets[idx], 1);
+    buckets[idx] = s.status === "running" ? 2 : Math.max(buckets[idx] ?? 0, 1);
   }
   return buckets;
 }
 
-export function EmployeeDeskPage({
+function formatBillingModeLabel(billingMode: AgentModelProfile["billingMode"]): string {
+  if (billingMode === "subscription") return "subscription";
+  if (billingMode === "api_usage") return "metered api";
+  return billingMode;
+}
+
+function buildGovernanceDialogCopy(
+  action: "pause" | "retire",
+  agentPaused: boolean,
+  displayName: string,
+): { title: string; whatChanges: string; confirmLabel: string; tone: "danger" | "brand" } {
+  if (action === "retire") {
+    return {
+      title: `Retire ${displayName}?`,
+      whatChanges: `Marks ${displayName} retired and moves them out of the active organization.`,
+      confirmLabel: `Retire ${displayName}`,
+      tone: "danger",
+    };
+  }
+  if (agentPaused) {
+    return {
+      title: `Resume ${displayName}?`,
+      whatChanges: `${displayName} resumes scheduled routines and queued work immediately.`,
+      confirmLabel: `Resume ${displayName}`,
+      tone: "brand",
+    };
+  }
+  return {
+    title: `Pause ${displayName}?`,
+    whatChanges: `Halts autonomous runs for ${displayName} without pausing other employees.`,
+    confirmLabel: `Pause ${displayName}`,
+    tone: "danger",
+  };
+}
+
+function EmployeeDirectTab({
+  isCeo,
+  displayName,
+  steerMsg,
+  steerMode,
+  steering,
+  onSteerMsgChange,
+  onSteerModeChange,
+  onSendSteer,
+  onOpenDirectCeo,
+}: {
+  isCeo: boolean;
+  displayName: string;
+  steerMsg: string;
+  steerMode: SteerMode;
+  steering: boolean;
+  onSteerMsgChange: (value: string) => void;
+  onSteerModeChange: (value: SteerMode) => void;
+  onSendSteer: () => void;
+  onOpenDirectCeo: (prefill?: DirectCeoPrefill) => void;
+}) {
+  return (
+    <section className="sd-card-block">
+      {!isCeo ? (
+        <>
+          <Notice
+            tone="neutral"
+            title="Delegate through your Executive Lead"
+            action={
+              <Button
+                type="button"
+                emphasis="filled"
+                size="compact"
+                onClick={() =>
+                  onOpenDirectCeo({
+                    contextLabel: `Regarding ${displayName}`,
+                    initialText: `Coordinate with ${displayName} to `,
+                  })
+                }
+              >
+                Direct Executive Lead
+              </Button>
+            }
+          >
+            Normal board direction flows through your Executive Lead so company plans and priorities
+            stay aligned.
+          </Notice>
+          <DisclosureRow label={`Emergency Board override: steer ${displayName} directly`}>
+            <div className="sd-stack-10 sd-pt-10">
+              <Textarea
+                label={`Direct override instruction for ${displayName}`}
+                hiddenLabel
+                rows={3}
+                placeholder={`Direct override instruction for ${displayName}…`}
+                value={steerMsg}
+                onChange={(e) => onSteerMsgChange(e.target.value)}
+              />
+              <div className="sd-section-actions">
+                <Select
+                  label="Delivery mode"
+                  hiddenLabel
+                  size="compact"
+                  options={OVERRIDE_MODE_OPTIONS}
+                  value={steerMode}
+                  onValueChange={(next) => {
+                    if (isSteerMode(next)) onSteerModeChange(next);
+                  }}
+                />
+                <Button
+                  type="button"
+                  emphasis="filled"
+                  tone="danger"
+                  size="compact"
+                  disabled={steering || !steerMsg.trim()}
+                  onClick={onSendSteer}
+                >
+                  Send override
+                </Button>
+              </div>
+            </div>
+          </DisclosureRow>
+        </>
+      ) : (
+        <div className="sd-stack-12">
+          <span className="sd-section-title">Direct {displayName}</span>
+          <Textarea
+            label={`Directive for ${displayName}`}
+            hiddenLabel
+            rows={4}
+            placeholder={`Send a priority update or instruction to ${displayName}…`}
+            value={steerMsg}
+            onChange={(e) => onSteerMsgChange(e.target.value)}
+          />
+          <div className="sd-attention-foot">
+            <Select
+              label="Delivery mode"
+              hiddenLabel
+              size="compact"
+              options={STEER_MODE_OPTIONS}
+              value={steerMode}
+              onValueChange={(next) => {
+                if (isSteerMode(next)) onSteerModeChange(next);
+              }}
+            />
+            <Button
+              type="button"
+              emphasis="filled"
+              size="compact"
+              disabled={steering || !steerMsg.trim()}
+              onClick={onSendSteer}
+            >
+              Send directive
+            </Button>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function EmployeePropertyRail({
+  agent,
+  displayName,
+  roleLabel,
+  statusTone,
+  statusLabel,
+  modelProfile,
+}: {
+  agent: AgentItem;
+  displayName: string;
+  roleLabel: string;
+  statusTone: "neutral" | "brand" | "success" | "warning" | "danger";
+  statusLabel: string;
+  modelProfile: AgentModelProfile;
+}) {
+  return (
+    <aside className="sd-record-rail" aria-label="Employee runtime properties">
+      <dl className="sd-prop-list">
+        <span className="sd-coord-cap sd-mb-2">Runtime &amp; harness</span>
+        <div className="sd-prop-row">
+          <dt>Status</dt>
+          <dd>
+            <Status tone={statusTone} label={statusLabel} />
+          </dd>
+        </div>
+        <div className="sd-prop-row">
+          <dt>Role</dt>
+          <dd>{roleLabel}</dd>
+        </div>
+        <div className="sd-prop-row">
+          <dt>Model</dt>
+          <dd className="sd-mono">{modelProfile.model ?? "—"}</dd>
+        </div>
+        <div className="sd-prop-row">
+          <dt>Provider</dt>
+          <dd className="sd-mono">{modelProfile.provider}</dd>
+        </div>
+        <div className="sd-prop-row">
+          <dt>Billing</dt>
+          <dd className="sd-mono">{formatBillingModeLabel(modelProfile.billingMode)}</dd>
+        </div>
+        <div className="sd-prop-row">
+          <dt>Adapter</dt>
+          <dd className="sd-mono">{agent.adapter}</dd>
+        </div>
+        <div className="sd-prop-row">
+          <dt>Profile</dt>
+          <dd className="sd-mono">{agent.execution_profile_ref}</dd>
+        </div>
+        <div className="sd-prop-row">
+          <dt>Desk path</dt>
+          <dd className="sd-mono">{agent.agent_dir}</dd>
+        </div>
+      </dl>
+
+      <div className={`sd-card-block ${styles.compactCard}`}>
+        <span className="sd-coord-cap">Private desk boundary</span>
+        <span className="sd-muted-small">
+          Unpublished drafts inside {displayName}&apos;s harness stay private until pushed to a
+          shared branch or published to /repo.
+        </span>
+      </div>
+    </aside>
+  );
+}
+
+function computeAgentSpendStats(
+  agent: AgentItem | null,
+  usageRecords: readonly UsageRecordItem[],
+): { minor: number; tokens: number; cached: number; pct: number; cachePct: number } {
+  if (!agent) return { minor: 0, tokens: 0, cached: 0, pct: 0, cachePct: 0 };
+  const totalTokensAll = usageRecords.reduce((s, u) => s + u.input_tokens + u.output_tokens, 0);
+  const mine = usageRecords.filter((u) => normalizeAgentId(u.agent_id) === agent.agent_id);
+  const minor = mine.reduce(
+    (s, u) => s + (u.billing_mode === "api_usage" ? (u.cost_minor ?? 0) : 0),
+    0,
+  );
+  const input = mine.reduce((s, u) => s + u.input_tokens, 0);
+  const output = mine.reduce((s, u) => s + u.output_tokens, 0);
+  const cached = mine.reduce((s, u) => s + (u.cached_tokens ?? 0), 0);
+  const tokens = input + output;
+  return {
+    minor,
+    tokens,
+    cached,
+    pct: totalTokensAll > 0 ? Math.round((tokens / totalTokensAll) * 100) : 0,
+    cachePct: input > 0 ? Math.round((cached / input) * 100) : 0,
+  };
+}
+
+function EmployeeKpiStrip({
+  workCount,
+  shiftCount,
+  tokens,
+  cachePct,
+  spendDisplay,
+}: {
+  workCount: number;
+  shiftCount: number;
+  tokens: number;
+  cachePct: number;
+  spendDisplay: string;
+}) {
+  return (
+    <div className="sd-kpi-strip">
+      <div className="sd-kpi-cell">
+        <span className="sd-kpi-label">Assigned work</span>
+        <span className="sd-kpi-val sd-tabular">{workCount}</span>
+      </div>
+      <div className="sd-kpi-cell">
+        <span className="sd-kpi-label">Recorded cycles</span>
+        <span className="sd-kpi-val sd-tabular">{shiftCount}</span>
+      </div>
+      <div className="sd-kpi-cell">
+        <span className="sd-kpi-label">Tokens · Cache</span>
+        <span className="sd-kpi-val sd-tabular">
+          {formatCompactTokens(tokens)} · {cachePct}%
+        </span>
+        <div className="sd-seg-compact sd-mt-2">
+          <Progress
+            label={`Cache hit ${cachePct}%`}
+            presentation="segmented"
+            segments={10}
+            value={cachePct}
+            max={100}
+          />
+        </div>
+      </div>
+      <div className="sd-kpi-cell">
+        <span className="sd-kpi-label">Observed AI spend</span>
+        <span className="sd-kpi-val sd-tabular">{spendDisplay}</span>
+      </div>
+    </div>
+  );
+}
+
+function EmployeeHeroBand({
+  agent,
+  agents,
+  displayName,
+  roleLabel,
+  avatarState,
+  statusTone,
+  statusLabel,
+  badgeLabel,
+  isSubscription,
+  rhythmBuckets,
+  onOpenCharterAuthority,
+  onDirect,
+}: {
+  agent: AgentItem;
+  agents: AgentItem[];
+  displayName: string;
+  roleLabel: string;
+  avatarState: ReturnType<typeof deriveEmployeeSummary>["avatarState"];
+  statusTone: "neutral" | "brand" | "success" | "warning" | "danger";
+  statusLabel: string;
+  badgeLabel: string;
+  isSubscription: boolean;
+  rhythmBuckets: number[];
+  onOpenCharterAuthority: () => void;
+  onDirect: () => void;
+}) {
+  return (
+    <div className="sd-identity-hero">
+      <div className={`sd-agent-identity ${styles.heroIdentity}`}>
+        <AgentGlyph agentId={agent.agent_id} agents={agents} size={50} state={avatarState} />
+        <div className="sd-stack-3">
+          <div className="sd-section-actions">
+            <h1 className="sd-page-headline">{displayName}</h1>
+            <Status tone={statusTone} label={statusLabel} />
+            {badgeLabel && (
+              <Badge dot={false}>
+                {badgeLabel}
+                {isSubscription ? " · SUB" : ""}
+              </Badge>
+            )}
+          </div>
+          <div className={styles.heroMetaRow}>
+            <span className="sd-muted-small">{roleLabel}</span>
+            <ShiftRhythmStrip buckets={rhythmBuckets} label={`${displayName} 24h shift rhythm`} />
+          </div>
+        </div>
+      </div>
+
+      <div className="sd-section-actions">
+        <Button type="button" emphasis="quiet" size="compact" onClick={onOpenCharterAuthority}>
+          Authority matrix
+        </Button>
+        <Button type="button" emphasis="filled" size="compact" onClick={onDirect}>
+          Direct {displayName}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function formatSpendDisplay(modelProfile: AgentModelProfile, minor: number): string {
+  if (modelProfile.billingMode === "subscription" && minor === 0) {
+    return "Subscription";
+  }
+  return formatMinorAmount(minor, "USD", 6);
+}
+
+function EmployeeDeskTabPanel({
+  tab,
+  agent,
+  displayName,
+  isCeo,
+  agentPaused,
+  agentWork,
+  agentTimers,
+  agentShifts,
+  agentBindings,
+  usageRecords,
+  allAgentFiles,
+  visibleAgentFiles,
+  showHidden,
+  selectedFile,
+  loadingFile,
+  rawMarkdown,
+  tokenSharePct,
+  steerMsg,
+  steerMode,
+  steering,
+  onToggleHidden,
+  onToggleRaw,
+  onSelectFile,
+  onOpenRepoFile,
+  onOpenWorkDetail,
+  onOpenShiftTrace,
+  onRequestGovernance,
+  onSteerMsgChange,
+  onSteerModeChange,
+  onSendSteer,
+  onOpenDirectCeo,
+}: {
+  tab: EmployeeDeskTab;
+  agent: AgentItem;
+  displayName: string;
+  isCeo: boolean;
+  agentPaused: boolean;
+  agentWork: WorkItem[];
+  agentTimers: TimerItem[];
+  agentShifts: ShiftItem[];
+  agentBindings: PolicyBindingItem[];
+  usageRecords: UsageRecordItem[];
+  allAgentFiles: RepoFileEntry[];
+  visibleAgentFiles: RepoFileEntry[];
+  showHidden: boolean;
+  selectedFile: RepoFileContent | null;
+  loadingFile: boolean;
+  rawMarkdown: boolean;
+  tokenSharePct: number;
+  steerMsg: string;
+  steerMode: SteerMode;
+  steering: boolean;
+  onToggleHidden: () => void;
+  onToggleRaw: () => void;
+  onSelectFile: (path: string) => void;
+  onOpenRepoFile: (path: string) => void;
+  onOpenWorkDetail: (workId: string) => void;
+  onOpenShiftTrace: (shiftId: string, agentId?: string) => void;
+  onRequestGovernance: (action: "pause" | "retire") => void;
+  onSteerMsgChange: (value: string) => void;
+  onSteerModeChange: (value: SteerMode) => void;
+  onSendSteer: () => void;
+  onOpenDirectCeo: (prefill?: DirectCeoPrefill) => void;
+}) {
+  switch (tab) {
+    case "overview":
+      return (
+        <EmployeeOverviewTab
+          agent={agent}
+          agentWork={agentWork}
+          agentTimers={agentTimers}
+          onOpenWorkDetail={onOpenWorkDetail}
+        />
+      );
+    case "cycles":
+      return (
+        <EmployeeCyclesTab
+          agentId={agent.agent_id}
+          agentShifts={agentShifts}
+          usageRecords={usageRecords}
+          onOpenShiftTrace={onOpenShiftTrace}
+        />
+      );
+    case "files":
+      return (
+        <EmployeeFilesTab
+          agentId={agent.agent_id}
+          allAgentFiles={allAgentFiles}
+          visibleAgentFiles={visibleAgentFiles}
+          showHidden={showHidden}
+          onToggleHidden={onToggleHidden}
+          selectedFile={selectedFile}
+          loadingFile={loadingFile}
+          rawMarkdown={rawMarkdown}
+          onToggleRaw={onToggleRaw}
+          onSelectFile={onSelectFile}
+          onOpenRepoFile={onOpenRepoFile}
+        />
+      );
+    case "authority":
+      return (
+        <EmployeeAuthorityTab
+          agent={agent}
+          displayName={displayName}
+          isCeo={isCeo}
+          agentPaused={agentPaused}
+          tokenSharePct={tokenSharePct}
+          agentBindings={agentBindings}
+          onRequestGovernance={onRequestGovernance}
+        />
+      );
+    case "direct":
+      return (
+        <EmployeeDirectTab
+          isCeo={isCeo}
+          displayName={displayName}
+          steerMsg={steerMsg}
+          steerMode={steerMode}
+          steering={steering}
+          onSteerMsgChange={onSteerMsgChange}
+          onSteerModeChange={onSteerModeChange}
+          onSendSteer={onSendSteer}
+          onOpenDirectCeo={onOpenDirectCeo}
+        />
+      );
+  }
+}
+
+function EmployeeDeskContent({
   agentId,
-  initialTab = "overview",
+  initialTab,
 }: {
   agentId: string;
-  initialTab?: EmployeeDeskTab;
+  initialTab: EmployeeDeskTab;
 }) {
   const {
+    baseUrl,
     client,
     data,
     openWorkDetail,
@@ -79,12 +621,11 @@ export function EmployeeDeskPage({
   } = useCompany();
 
   const [tab, setTab] = useState<EmployeeDeskTab>(initialTab);
-  const [selectedFile, setSelectedFile] = useState<RepoFileContent | null>(null);
+  const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const [rawMarkdown, setRawMarkdown] = useState(false);
   const [showHidden, setShowHidden] = useState(false);
-  const [loadingFile, setLoadingFile] = useState(false);
 
-  const [steerMode, setSteerMode] = useState<"follow_up" | "interrupt_redirect">("follow_up");
+  const [steerMode, setSteerMode] = useState<SteerMode>("follow_up");
   const [steerMsg, setSteerMsg] = useState("");
   const [steering, setSteering] = useState(false);
   const [confirmGovAction, setConfirmGovAction] = useState<"pause" | "retire" | null>(null);
@@ -129,29 +670,37 @@ export function EmployeeDeskPage({
     [allAgentFiles, showHidden],
   );
 
-  const spendStats = useMemo(() => {
-    if (!agent) return { minor: 0, tokens: 0, cached: 0, pct: 0, cachePct: 0 };
-    const totalTokensAll = data.usageRecords.reduce(
-      (s, u) => s + u.input_tokens + u.output_tokens,
-      0,
-    );
-    const mine = data.usageRecords.filter((u) => normalizeAgentId(u.agent_id) === agent.agent_id);
-    const minor = mine.reduce(
-      (s, u) => s + (u.billing_mode === "api_usage" ? (u.cost_minor ?? 0) : 0),
-      0,
-    );
-    const input = mine.reduce((s, u) => s + u.input_tokens, 0);
-    const output = mine.reduce((s, u) => s + u.output_tokens, 0);
-    const cached = mine.reduce((s, u) => s + (u.cached_tokens ?? 0), 0);
-    const tokens = input + output;
-    return {
-      minor,
-      tokens,
-      cached,
-      pct: totalTokensAll > 0 ? Math.round((tokens / totalTokensAll) * 100) : 0,
-      cachePct: input > 0 ? Math.round((cached / input) * 100) : 0,
-    };
-  }, [data.usageRecords, agent]);
+  const preferredFilePath = useMemo(() => {
+    const preferred =
+      visibleAgentFiles.find((f) => f.path.endsWith("/AGENTS.md")) ?? visibleAgentFiles[0];
+    return preferred?.path ?? null;
+  }, [visibleAgentFiles]);
+
+  const effectiveFilePath = tab === "files" ? (selectedFilePath ?? preferredFilePath) : null;
+  const instanceId = data.status?.instance_id ?? "";
+
+  const fileQuery = useQuery<RepoFileContent>({
+    queryKey: [
+      ...DESK_FILE_QUERY_ROOT,
+      baseUrl,
+      instanceId,
+      agent?.agent_id ?? agentId,
+      effectiveFilePath,
+    ],
+    queryFn: ({ signal }) => {
+      if (!client || !effectiveFilePath) {
+        return Promise.reject(new Error("File unavailable."));
+      }
+      return client.readRepoFile(effectiveFilePath, "main", { signal });
+    },
+    enabled: Boolean(client) && tab === "files" && Boolean(effectiveFilePath),
+    staleTime: 0,
+  });
+
+  const spendStats = useMemo(
+    () => computeAgentSpendStats(agent, data.usageRecords),
+    [data.usageRecords, agent],
+  );
 
   const summary = useMemo(
     () =>
@@ -171,36 +720,6 @@ export function EmployeeDeskPage({
   const agentPaused = Boolean(
     agent && (data.status?.active_pauses ?? []).includes(`agent:${agent.agent_id}`),
   );
-
-  useEffect(() => {
-    setTab(initialTab);
-    setSelectedFile(null);
-    setRawMarkdown(false);
-    setSteerMsg("");
-    setSteerMode("follow_up");
-  }, [agentId, initialTab]);
-
-  const handleOpenFile = async (path: string) => {
-    if (!client) return;
-    setLoadingFile(true);
-    try {
-      const content = await client.readRepoFile(path, "main");
-      setSelectedFile(content);
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Could not open file.");
-    } finally {
-      setLoadingFile(false);
-    }
-  };
-
-  useEffect(() => {
-    if (tab === "files" && !selectedFile && visibleAgentFiles.length > 0) {
-      const preferred =
-        visibleAgentFiles.find((f) => f.path.endsWith("/AGENTS.md")) ?? visibleAgentFiles[0];
-      if (preferred) void handleOpenFile(preferred.path);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, visibleAgentFiles]);
 
   const handleSteer = async () => {
     if (!client || !agent || !steerMsg.trim()) return;
@@ -246,7 +765,7 @@ export function EmployeeDeskPage({
 
   if (!agent || !summary) {
     return (
-      <div className="sd-stage-inner" style={{ padding: 28 }}>
+      <div className="sd-stage-inner sd-p-28">
         <EmptyResult empty="Employee record not found." />
       </div>
     );
@@ -255,106 +774,51 @@ export function EmployeeDeskPage({
   const displayName = agentDisplayName(agent);
   const roleLabel = agentRoleLabel(agent);
   const runtimeLabel = humanRuntimeLabel(agent.provider, agent.adapter);
-  const configuredProfiles = (data.configSnapshot?.config?.execution_profiles ?? null) as Record<
-    string,
-    { provider?: string; model?: string; billing_mode?: string }
-  > | null;
+  const configuredProfiles = parseExecutionProfiles(
+    data.configSnapshot?.config?.execution_profiles,
+  );
   const modelProfile = resolveAgentModelProfile(agent, data.usageRecords, configuredProfiles);
   const badgeLabel = modelProfile.model ? modelProfile.fullLabel : runtimeLabel;
+  const spendDisplay = formatSpendDisplay(modelProfile, spendStats.minor);
+  const govDialogCopy = confirmGovAction
+    ? buildGovernanceDialogCopy(confirmGovAction, agentPaused, displayName)
+    : null;
 
   return (
     <div className="sd-record-layout">
       <div className="sd-record-main">
         {/* Hero Band (+Z Surface, Living Avatar + 24h Rhythm Strip) */}
-        <div className="sd-identity-hero">
-          <div className="sd-agent-identity" style={{ gap: 14 }}>
-            <AgentGlyph
-              agentId={agent.agent_id}
-              agents={data.agents}
-              size={50}
-              state={summary.avatarState}
-            />
-            <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-              <div className="sd-section-actions">
-                <h1 className="sd-page-headline">{displayName}</h1>
-                <Status tone={summary.statusTone} label={summary.statusLabel} />
-                {badgeLabel && (
-                  <Badge dot={false}>
-                    {badgeLabel}
-                    {modelProfile.billingMode === "subscription" ? " · SUB" : ""}
-                  </Badge>
-                )}
-              </div>
-              <div style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-                <span className="sd-muted-small">{roleLabel}</span>
-                <ShiftRhythmStrip
-                  buckets={rhythmBuckets}
-                  label={`${displayName} 24h shift rhythm`}
-                />
-              </div>
-            </div>
-          </div>
-
-          <div className="sd-section-actions">
-            <Button
-              type="button"
-              emphasis="quiet"
-              size="compact"
-              onClick={() => openCharterAuthority(agent.agent_id)}
-            >
-              Authority matrix
-            </Button>
-            <Button
-              type="button"
-              emphasis="filled"
-              size="compact"
-              onClick={() => (isCeo ? openDirectCeo() : setTab("direct"))}
-            >
-              Direct {displayName}
-            </Button>
-          </div>
-        </div>
+        <EmployeeHeroBand
+          agent={agent}
+          agents={data.agents}
+          displayName={displayName}
+          roleLabel={roleLabel}
+          avatarState={summary.avatarState}
+          statusTone={summary.statusTone}
+          statusLabel={summary.statusLabel}
+          badgeLabel={badgeLabel}
+          isSubscription={modelProfile.billingMode === "subscription"}
+          rhythmBuckets={rhythmBuckets}
+          onOpenCharterAuthority={() => openCharterAuthority(agent.agent_id)}
+          onDirect={() => (isCeo ? openDirectCeo() : setTab("direct"))}
+        />
 
         {/* 4-Cell KPI Strip */}
-        <div className="sd-kpi-strip">
-          <div className="sd-kpi-cell">
-            <span className="sd-kpi-label">Assigned work</span>
-            <span className="sd-kpi-val sd-tabular">{agentWork.length}</span>
-          </div>
-          <div className="sd-kpi-cell">
-            <span className="sd-kpi-label">Recorded cycles</span>
-            <span className="sd-kpi-val sd-tabular">{agentShifts.length}</span>
-          </div>
-          <div className="sd-kpi-cell">
-            <span className="sd-kpi-label">Tokens · Cache</span>
-            <span className="sd-kpi-val sd-tabular">
-              {formatCompactTokens(spendStats.tokens)} · {spendStats.cachePct}%
-            </span>
-            <div className="sd-seg-compact" style={{ marginTop: 2 }}>
-              <Progress
-                label={`Cache hit ${spendStats.cachePct}%`}
-                presentation="segmented"
-                segments={10}
-                value={spendStats.cachePct}
-                max={100}
-              />
-            </div>
-          </div>
-          <div className="sd-kpi-cell">
-            <span className="sd-kpi-label">Observed AI spend</span>
-            <span className="sd-kpi-val sd-tabular">
-              {modelProfile.billingMode === "subscription" && spendStats.minor === 0
-                ? "Subscription"
-                : formatMinorAmount(spendStats.minor, "USD", 6)}
-            </span>
-          </div>
-        </div>
+        <EmployeeKpiStrip
+          workCount={agentWork.length}
+          shiftCount={agentShifts.length}
+          tokens={spendStats.tokens}
+          cachePct={spendStats.cachePct}
+          spendDisplay={spendDisplay}
+        />
 
         <Tabs
           label="Employee desk sections"
           presentation="pill"
           value={tab}
-          onValueChange={(next) => setTab(next as EmployeeDeskTab)}
+          onValueChange={(next) => {
+            if (isEmployeeDeskTab(next)) setTab(next);
+          }}
           items={[
             { id: "overview", label: "Overview" },
             { id: "cycles", label: "Cycles & Traces", count: agentShifts.length },
@@ -364,242 +828,80 @@ export function EmployeeDeskPage({
           ]}
         />
 
-        {tab === "overview" && (
-          <EmployeeOverviewTab
-            agent={agent}
-            agentWork={agentWork}
-            agentTimers={agentTimers}
-            onOpenWorkDetail={openWorkDetail}
-          />
-        )}
-
-        {tab === "cycles" && (
-          <EmployeeCyclesTab
-            agentId={agent.agent_id}
-            agentShifts={agentShifts}
-            usageRecords={data.usageRecords}
-            onOpenShiftTrace={openShiftTrace}
-          />
-        )}
-
-        {tab === "files" && (
-          <EmployeeFilesTab
-            agentId={agent.agent_id}
-            allAgentFiles={allAgentFiles}
-            visibleAgentFiles={visibleAgentFiles}
-            showHidden={showHidden}
-            onToggleHidden={() => setShowHidden((v) => !v)}
-            selectedFile={selectedFile}
-            loadingFile={loadingFile}
-            rawMarkdown={rawMarkdown}
-            onToggleRaw={() => setRawMarkdown((v) => !v)}
-            onSelectFile={(p) => void handleOpenFile(p)}
-            onOpenRepoFile={openRepoFile}
-          />
-        )}
-
-        {tab === "authority" && (
-          <EmployeeAuthorityTab
-            agent={agent}
-            displayName={displayName}
-            isCeo={isCeo}
-            agentPaused={agentPaused}
-            tokenSharePct={spendStats.pct}
-            agentBindings={agentBindings}
-            onRequestGovernance={setConfirmGovAction}
-          />
-        )}
-
-        {tab === "direct" && (
-          <section className="sd-card-block">
-            {!isCeo ? (
-              <>
-                <Notice
-                  tone="neutral"
-                  title="Delegate through your Executive Lead"
-                  action={
-                    <Button
-                      type="button"
-                      emphasis="filled"
-                      size="compact"
-                      onClick={() =>
-                        openDirectCeo({
-                          contextLabel: `Regarding ${displayName}`,
-                          initialText: `Coordinate with ${displayName} to `,
-                        })
-                      }
-                    >
-                      Direct Executive Lead
-                    </Button>
-                  }
-                >
-                  Normal board direction flows through your Executive Lead so company plans and
-                  priorities stay aligned.
-                </Notice>
-                <DisclosureRow label={`Emergency Board override: steer ${displayName} directly`}>
-                  <div
-                    style={{ display: "flex", flexDirection: "column", gap: 10, paddingTop: 10 }}
-                  >
-                    <Textarea
-                      label={`Direct override instruction for ${displayName}`}
-                      hiddenLabel
-                      rows={3}
-                      placeholder={`Direct override instruction for ${displayName}…`}
-                      value={steerMsg}
-                      onChange={(e) => setSteerMsg(e.target.value)}
-                    />
-                    <div className="sd-section-actions">
-                      <Select
-                        label="Delivery mode"
-                        hiddenLabel
-                        size="compact"
-                        options={OVERRIDE_MODE_OPTIONS}
-                        value={steerMode}
-                        onValueChange={(next) =>
-                          setSteerMode(next as "follow_up" | "interrupt_redirect")
-                        }
-                      />
-                      <Button
-                        type="button"
-                        emphasis="filled"
-                        tone="danger"
-                        size="compact"
-                        disabled={steering || !steerMsg.trim()}
-                        onClick={() => void handleSteer()}
-                      >
-                        Send override
-                      </Button>
-                    </div>
-                  </div>
-                </DisclosureRow>
-              </>
-            ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                <span className="sd-section-title">Direct {displayName}</span>
-                <Textarea
-                  label={`Directive for ${displayName}`}
-                  hiddenLabel
-                  rows={4}
-                  placeholder={`Send a priority update or instruction to ${displayName}…`}
-                  value={steerMsg}
-                  onChange={(e) => setSteerMsg(e.target.value)}
-                />
-                <div className="sd-attention-foot">
-                  <Select
-                    label="Delivery mode"
-                    hiddenLabel
-                    size="compact"
-                    options={STEER_MODE_OPTIONS}
-                    value={steerMode}
-                    onValueChange={(next) =>
-                      setSteerMode(next as "follow_up" | "interrupt_redirect")
-                    }
-                  />
-                  <Button
-                    type="button"
-                    emphasis="filled"
-                    size="compact"
-                    disabled={steering || !steerMsg.trim()}
-                    onClick={() => void handleSteer()}
-                  >
-                    Send directive
-                  </Button>
-                </div>
-              </div>
-            )}
-          </section>
-        )}
+        <EmployeeDeskTabPanel
+          tab={tab}
+          agent={agent}
+          displayName={displayName}
+          isCeo={isCeo}
+          agentPaused={agentPaused}
+          agentWork={agentWork}
+          agentTimers={agentTimers}
+          agentShifts={agentShifts}
+          agentBindings={agentBindings}
+          usageRecords={data.usageRecords}
+          allAgentFiles={allAgentFiles}
+          visibleAgentFiles={visibleAgentFiles}
+          showHidden={showHidden}
+          selectedFile={fileQuery.data ?? null}
+          loadingFile={fileQuery.isFetching}
+          rawMarkdown={rawMarkdown}
+          tokenSharePct={spendStats.pct}
+          steerMsg={steerMsg}
+          steerMode={steerMode}
+          steering={steering}
+          onToggleHidden={() => setShowHidden((v) => !v)}
+          onToggleRaw={() => setRawMarkdown((v) => !v)}
+          onSelectFile={setSelectedFilePath}
+          onOpenRepoFile={openRepoFile}
+          onOpenWorkDetail={openWorkDetail}
+          onOpenShiftTrace={openShiftTrace}
+          onRequestGovernance={setConfirmGovAction}
+          onSteerMsgChange={setSteerMsg}
+          onSteerModeChange={setSteerMode}
+          onSendSteer={() => void handleSteer()}
+          onOpenDirectCeo={openDirectCeo}
+        />
       </div>
 
-      {/* Persistent Right Property Rail (+Z Plane) */}
-      <aside className="sd-record-rail" aria-label="Employee runtime properties">
-        <dl className="sd-prop-list">
-          <span className="sd-coord-cap" style={{ marginBlockEnd: 2 }}>
-            Runtime &amp; harness
-          </span>
-          <div className="sd-prop-row">
-            <dt>Status</dt>
-            <dd>
-              <Status tone={summary.statusTone} label={summary.statusLabel} />
-            </dd>
-          </div>
-          <div className="sd-prop-row">
-            <dt>Role</dt>
-            <dd>{roleLabel}</dd>
-          </div>
-          <div className="sd-prop-row">
-            <dt>Model</dt>
-            <dd className="sd-mono">{modelProfile.model ?? "—"}</dd>
-          </div>
-          <div className="sd-prop-row">
-            <dt>Provider</dt>
-            <dd className="sd-mono">{modelProfile.provider}</dd>
-          </div>
-          <div className="sd-prop-row">
-            <dt>Billing</dt>
-            <dd className="sd-mono">
-              {modelProfile.billingMode === "subscription"
-                ? "subscription"
-                : modelProfile.billingMode === "api_usage"
-                  ? "metered api"
-                  : modelProfile.billingMode}
-            </dd>
-          </div>
-          <div className="sd-prop-row">
-            <dt>Adapter</dt>
-            <dd className="sd-mono">{agent.adapter}</dd>
-          </div>
-          <div className="sd-prop-row">
-            <dt>Profile</dt>
-            <dd className="sd-mono">{agent.execution_profile_ref}</dd>
-          </div>
-          <div className="sd-prop-row">
-            <dt>Desk path</dt>
-            <dd className="sd-mono">{agent.agent_dir}</dd>
-          </div>
-        </dl>
+      <EmployeePropertyRail
+        agent={agent}
+        displayName={displayName}
+        roleLabel={roleLabel}
+        statusTone={summary.statusTone}
+        statusLabel={summary.statusLabel}
+        modelProfile={modelProfile}
+      />
 
-        <div className="sd-card-block" style={{ padding: 13 }}>
-          <span className="sd-coord-cap">Private desk boundary</span>
-          <span className="sd-muted-small">
-            Unpublished drafts inside {displayName}&apos;s harness stay private until pushed to a
-            shared branch or published to /repo.
-          </span>
-        </div>
-      </aside>
-
-      {confirmGovAction && (
+      {govDialogCopy && (
         <ConsequenceConfirmDialog
           open={Boolean(confirmGovAction)}
           onOpenChange={(open) => {
             if (!open) setConfirmGovAction(null);
           }}
-          title={
-            confirmGovAction === "pause"
-              ? agentPaused
-                ? `Resume ${displayName}?`
-                : `Pause ${displayName}?`
-              : `Retire ${displayName}?`
-          }
-          whatChanges={
-            confirmGovAction === "pause"
-              ? agentPaused
-                ? `${displayName} resumes scheduled routines and queued work immediately.`
-                : `Halts autonomous runs for ${displayName} without pausing other employees.`
-              : `Marks ${displayName} retired and moves them out of the active organization.`
-          }
+          title={govDialogCopy.title}
+          whatChanges={govDialogCopy.whatChanges}
           whatStaysUntouched="Published /repo history, ledger books, and other active employees remain untouched."
-          confirmLabel={
-            confirmGovAction === "pause"
-              ? agentPaused
-                ? `Resume ${displayName}`
-                : `Pause ${displayName}`
-              : `Retire ${displayName}`
-          }
-          tone={confirmGovAction === "retire" || !agentPaused ? "danger" : "brand"}
+          confirmLabel={govDialogCopy.confirmLabel}
+          tone={govDialogCopy.tone}
           onConfirm={handleConfirmedGovernance}
         />
       )}
     </div>
+  );
+}
+
+export function EmployeeDeskPage({
+  agentId,
+  initialTab = "overview",
+}: {
+  agentId: string;
+  initialTab?: EmployeeDeskTab;
+}) {
+  return (
+    <EmployeeDeskContent
+      key={`${agentId}:${initialTab}`}
+      agentId={agentId}
+      initialTab={initialTab}
+    />
   );
 }

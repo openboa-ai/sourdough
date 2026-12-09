@@ -551,7 +551,7 @@ describe("Sourdough Board Client v3 production workflows", () => {
       ).toBeInTheDocument();
     });
     const confirmBtns = screen.getAllByRole("button", { name: /Merge & Approve/i });
-    fireEvent.click(confirmBtns[confirmBtns.length - 1]);
+    fireEvent.click(confirmBtns[confirmBtns.length - 1]!);
 
     await waitFor(() => {
       const approveCalls = fetchMock.mock.calls.filter(
@@ -559,7 +559,7 @@ describe("Sourdough Board Client v3 production workflows", () => {
           String(url).endsWith("/v1/admin/work/w-1/approve") && init?.method === "POST",
       );
       expect(approveCalls.length).toBe(1);
-      const payload = JSON.parse(String(approveCalls[0][1]?.body ?? "{}")) as Record<
+      const payload = JSON.parse(String(approveCalls[0]?.[1]?.body ?? "{}")) as Record<
         string,
         unknown
       >;
@@ -590,7 +590,7 @@ describe("Sourdough Board Client v3 production workflows", () => {
       ).toBeInTheDocument();
     });
     const confirmBtns = screen.getAllByRole("button", { name: /Merge & Approve/i });
-    fireEvent.click(confirmBtns[confirmBtns.length - 1]);
+    fireEvent.click(confirmBtns[confirmBtns.length - 1]!);
 
     await waitFor(() => {
       expect(screen.getByText("Merge conflict on main")).toBeInTheDocument();
@@ -613,11 +613,11 @@ describe("Sourdough Board Client v3 production workflows", () => {
         )
         .filter((c) => c.action === "work.update");
       expect(updateCalls.length).toBe(1);
-      expect(updateCalls[0].args).toMatchObject({
+      expect(updateCalls[0]?.args).toMatchObject({
         work_id: "w-1",
         status: "open",
       });
-      expect(String(updateCalls[0].args?.review_feedback ?? "").toLowerCase()).toContain("rebase");
+      expect(String(updateCalls[0]?.args?.review_feedback ?? "").toLowerCase()).toContain("rebase");
     });
     vi.unstubAllGlobals();
   });
@@ -1107,7 +1107,7 @@ describe("Sourdough Board Client v3 production workflows", () => {
     });
 
     // 3. Click completed work -> opens Full-Screen WorkDetailPage (Zero-Drawer!) -> Record outcome
-    fireEvent.click(screen.getAllByText("Q1 outbound campaign")[0]);
+    fireEvent.click(screen.getAllByText("Q1 outbound campaign")[0]!);
     await waitFor(() => {
       expect(screen.getByText("4.5k")).toBeInTheDocument();
     });
@@ -1229,7 +1229,7 @@ describe("Sourdough Board Client v3 production workflows", () => {
     expect(document.querySelectorAll(".sd-floor-desk").length).toBe(2);
 
     // Click CEO Desk on Spatial Floor -> opens 1-click Semi-Detail Studio Deck
-    const ceoFloorDesk = Array.from(document.querySelectorAll(".sd-floor-desk"))[0];
+    const ceoFloorDesk = Array.from(document.querySelectorAll(".sd-floor-desk"))[0]!;
     fireEvent.click(ceoFloorDesk);
     await waitFor(() => {
       expect(
@@ -1254,6 +1254,50 @@ describe("Sourdough Board Client v3 production workflows", () => {
       String(url).includes("/v1/admin/shifts?"),
     ).length;
     expect(shiftFetches).toBe(1);
+
+    vi.unstubAllGlobals();
+  });
+
+  it("revalidates cached repository files when revisiting Repository after remote edits", async () => {
+    let charterVersion = 1;
+    const baseFetch = makeSeededFetch({ bootstrapped: true });
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/v1/admin/repos/file") && url.includes("CHARTER.md")) {
+        return jsonResponse({
+          path: "CHARTER.md",
+          ref: "main",
+          content: `# Company Charter Revision ${charterVersion}`,
+          size_bytes: 32,
+          blob_sha: `blob-charter-v${charterVersion}`,
+        });
+      }
+      return baseFetch(input, init);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByLabelText("Living organization")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /^Repo$/i, hidden: true }));
+    await waitFor(() => {
+      expect(screen.getByText(/Company Charter Revision 1/)).toBeInTheDocument();
+    });
+
+    // Leave Repository, mutate CHARTER.md remotely, then revisit Repository
+    fireEvent.click(screen.getByRole("button", { name: /^Company$/i, hidden: true }));
+    await waitFor(() => {
+      expect(screen.getByLabelText("Living organization")).toBeInTheDocument();
+    });
+
+    charterVersion = 2;
+    fireEvent.click(screen.getByRole("button", { name: /^Repo$/i, hidden: true }));
+    await waitFor(() => {
+      expect(screen.getByText(/Company Charter Revision 2/)).toBeInTheDocument();
+    });
 
     vi.unstubAllGlobals();
   });

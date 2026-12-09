@@ -38,7 +38,7 @@ export function WorkBoardView({
       {columns.map((col) => (
         <section key={col.id} className="sd-kanban-col">
           <header className="sd-kanban-col-head">
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <span className="sd-inline-6">
               {col.id === "decision" && col.items.length > 0 && (
                 <span className="sd-signal-pip" aria-hidden="true" />
               )}
@@ -59,7 +59,7 @@ export function WorkBoardView({
                 onClick={() => onOpenWorkDetail(item.work_id)}
               >
                 <div className="sd-attention-top">
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <span className="sd-inline-6">
                     {escalated && <span className="sd-signal-pip" aria-hidden="true" />}
                     <Badge tone={item.priority === 1 ? "danger" : "neutral"} dot={false}>
                       P{item.priority}

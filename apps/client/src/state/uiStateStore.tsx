@@ -311,10 +311,17 @@ function deriveFullscreenInspector(activeRoute: Route): FullscreenInspector | nu
     return { kind: "diff", workId: activeRoute.workId };
   }
   if (activeRoute.kind === "shift_trace") {
-    return { kind: "trace", shiftId: activeRoute.shiftId, agentId: activeRoute.agentId };
+    return {
+      kind: "trace",
+      shiftId: activeRoute.shiftId,
+      ...(activeRoute.agentId !== undefined ? { agentId: activeRoute.agentId } : {}),
+    };
   }
   if (activeRoute.kind === "charter") {
-    return { kind: "authority", agentId: activeRoute.agentId };
+    return {
+      kind: "authority",
+      ...(activeRoute.agentId !== undefined ? { agentId: activeRoute.agentId } : {}),
+    };
   }
   return null;
 }
@@ -382,7 +389,7 @@ export function UiStateProvider({
   const [navStore] = useState(
     () =>
       new UiNavigationStore({
-        externalRouter,
+        ...(externalRouter !== undefined ? { externalRouter } : {}),
         onMount: () => {
           void syncDesktopAppearance(appearanceRef.current);
         },
@@ -506,7 +513,7 @@ export function UiStateProvider({
 
   const openDirectCeo = useCallback(
     (prefill?: DirectCeoPrefill) => {
-      pushRoute({ kind: "direct_ceo", prefill });
+      pushRoute({ kind: "direct_ceo", ...(prefill !== undefined ? { prefill } : {}) });
     },
     [pushRoute],
   );
@@ -524,7 +531,7 @@ export function UiStateProvider({
 
   const openEmployeeDesk = useCallback(
     (agentId: string, tab?: EmployeeDeskTab) => {
-      pushRoute({ kind: "employee", agentId, tab });
+      pushRoute({ kind: "employee", agentId, ...(tab !== undefined ? { tab } : {}) });
     },
     [pushRoute],
   );
@@ -538,7 +545,7 @@ export function UiStateProvider({
 
   const openWorkNew = useCallback(
     (parentId?: string) => {
-      pushRoute({ kind: "work_new", parentId });
+      pushRoute({ kind: "work_new", ...(parentId !== undefined ? { parentId } : {}) });
     },
     [pushRoute],
   );
@@ -552,14 +559,14 @@ export function UiStateProvider({
 
   const openShiftTrace = useCallback(
     (shiftId: string, agentId?: string) => {
-      pushRoute({ kind: "shift_trace", shiftId, agentId });
+      pushRoute({ kind: "shift_trace", shiftId, ...(agentId !== undefined ? { agentId } : {}) });
     },
     [pushRoute],
   );
 
   const openCharterAuthority = useCallback(
     (agentId?: string) => {
-      pushRoute({ kind: "charter", agentId });
+      pushRoute({ kind: "charter", ...(agentId !== undefined ? { agentId } : {}) });
     },
     [pushRoute],
   );

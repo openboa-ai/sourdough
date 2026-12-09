@@ -69,9 +69,9 @@ export function ShellTopbar({
 
   const handlePointerDown = (e: ReactPointerEvent<HTMLElement>) => {
     if (!isDesktop || e.button !== 0) return;
-    const target = e.target as HTMLElement | null;
     if (
-      target?.closest(
+      e.target instanceof Element &&
+      e.target.closest(
         "button, a, input, select, textarea, [role='button'], [role='tab'], [role='menuitem'], [data-no-drag='true']",
       )
     ) {

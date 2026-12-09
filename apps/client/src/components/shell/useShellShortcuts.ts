@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import type { WorkspaceId } from "../../api/types";
+import { useWindowEvent } from "../../state/browserSync";
 
 interface ShellShortcutsOptions {
   canGoBack: boolean;
@@ -12,139 +13,132 @@ interface ShellShortcutsOptions {
   modalOpen: boolean;
 }
 
+const EDITABLE_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT"]);
+
+const G_CHORD_WORKSPACES: Readonly<Record<string, WorkspaceId>> = {
+  c: "company",
+  d: "company",
+  b: "decisions",
+  i: "decisions",
+  m: "missions",
+  w: "missions",
+  a: "apps",
+  f: "finance",
+  r: "repo",
+  s: "system",
+};
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return EDITABLE_TAGS.has(target.tagName) || target.isContentEditable;
+}
+
+function handleModKey(e: KeyboardEvent, opts: ShellShortcutsOptions): boolean {
+  const lower = e.key.toLowerCase();
+  if (lower === "k") {
+    opts.onTogglePalette();
+    return true;
+  }
+  if (e.key === "\\") {
+    opts.onToggleSidebar();
+    return true;
+  }
+  if (e.key === "[") {
+    opts.goBack();
+    return true;
+  }
+  if (e.key === "]") {
+    opts.goForward();
+    return true;
+  }
+  if (e.key === ",") {
+    opts.setWorkspace("system");
+    return true;
+  }
+  return false;
+}
+
+function handlePlainKey(e: KeyboardEvent, opts: ShellShortcutsOptions): boolean {
+  if (!e.altKey && e.key === "[" && !opts.modalOpen) {
+    opts.onToggleSidebar();
+    return true;
+  }
+  if (e.key === "Escape" && !opts.modalOpen && opts.canGoBack) {
+    opts.goBack();
+    return true;
+  }
+  if (e.key === "?") {
+    opts.onToggleShortcuts();
+    return true;
+  }
+  return false;
+}
+
+function handleGChordKey(
+  e: KeyboardEvent,
+  opts: ShellShortcutsOptions,
+  awaitingGChord: boolean,
+  startChord: () => void,
+  clearChord: () => void,
+): void {
+  if (e.altKey) return;
+  const lower = e.key.toLowerCase();
+  if (awaitingGChord) {
+    clearChord();
+    const targetWorkspace = G_CHORD_WORKSPACES[lower];
+    if (targetWorkspace) {
+      e.preventDefault();
+      opts.setWorkspace(targetWorkspace);
+    }
+    return;
+  }
+  if (lower === "g" && !opts.modalOpen) {
+    startChord();
+  }
+}
+
 /**
  * Global desktop navigation shortcuts: ⌘K, ⌘\, [, ⌘[, ⌘], ⌘,, Esc, ?, and G-chords.
  */
-export function useShellShortcuts({
-  canGoBack,
-  goBack,
-  goForward,
-  setWorkspace,
-  onToggleSidebar,
-  onTogglePalette,
-  onToggleShortcuts,
-  modalOpen,
-}: ShellShortcutsOptions): { gChordVisible: boolean } {
+export function useShellShortcuts(opts: ShellShortcutsOptions): { gChordVisible: boolean } {
   const [gChordVisible, setGChordVisible] = useState(false);
   const gChordTimerRef = useRef<number | null>(null);
   const awaitingGChordRef = useRef(false);
 
-  useEffect(() => {
-    const clearChord = () => {
-      awaitingGChordRef.current = false;
-      setGChordVisible(false);
-      if (gChordTimerRef.current !== null) {
-        window.clearTimeout(gChordTimerRef.current);
-        gChordTimerRef.current = null;
-      }
-    };
+  const clearChord = useCallback(() => {
+    awaitingGChordRef.current = false;
+    setGChordVisible(false);
+    if (gChordTimerRef.current !== null) {
+      window.clearTimeout(gChordTimerRef.current);
+      gChordTimerRef.current = null;
+    }
+  }, []);
 
-    const onKeyDown = (e: KeyboardEvent) => {
-      const mod = e.metaKey || e.ctrlKey;
-      if (mod && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        onTogglePalette();
-        return;
-      }
-      if (mod && e.key === "\\") {
-        e.preventDefault();
-        onToggleSidebar();
-        return;
-      }
-      if (mod && e.key === "[") {
-        e.preventDefault();
-        goBack();
-        return;
-      }
-      if (mod && e.key === "]") {
-        e.preventDefault();
-        goForward();
-        return;
-      }
-      if (mod && e.key === ",") {
-        e.preventDefault();
-        setWorkspace("system");
-        return;
-      }
+  const startChord = useCallback(() => {
+    clearChord();
+    awaitingGChordRef.current = true;
+    setGChordVisible(true);
+    gChordTimerRef.current = window.setTimeout(clearChord, 900);
+  }, [clearChord]);
 
-      const target = e.target as HTMLElement | null;
-      const isEditing =
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable);
-      if (isEditing) return;
-
-      if (!mod && !e.altKey && e.key === "[" && !modalOpen) {
-        e.preventDefault();
-        onToggleSidebar();
+  const handleKeyDown = useCallback(
+    (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (e.metaKey || e.ctrlKey) {
+        if (handleModKey(e, opts)) e.preventDefault();
         return;
       }
-
-      if (e.key === "Escape" && !modalOpen && canGoBack) {
+      if (isEditableTarget(e.target)) return;
+      if (handlePlainKey(e, opts)) {
         e.preventDefault();
-        goBack();
         return;
       }
+      handleGChordKey(e, opts, awaitingGChordRef.current, startChord, clearChord);
+    },
+    [clearChord, opts, startChord],
+  );
 
-      if (!mod && e.key === "?") {
-        e.preventDefault();
-        onToggleShortcuts();
-        return;
-      }
-
-      if (!mod && !e.altKey) {
-        const lower = e.key.toLowerCase();
-        if (awaitingGChordRef.current) {
-          clearChord();
-          if (lower === "c" || lower === "d") {
-            e.preventDefault();
-            setWorkspace("company");
-          } else if (lower === "b" || lower === "i") {
-            e.preventDefault();
-            setWorkspace("decisions");
-          } else if (lower === "m" || lower === "w") {
-            e.preventDefault();
-            setWorkspace("missions");
-          } else if (lower === "a") {
-            e.preventDefault();
-            setWorkspace("apps");
-          } else if (lower === "f") {
-            e.preventDefault();
-            setWorkspace("finance");
-          } else if (lower === "r") {
-            e.preventDefault();
-            setWorkspace("repo");
-          } else if (lower === "s") {
-            e.preventDefault();
-            setWorkspace("system");
-          }
-          return;
-        }
-        if (lower === "g" && !modalOpen) {
-          awaitingGChordRef.current = true;
-          setGChordVisible(true);
-          gChordTimerRef.current = window.setTimeout(clearChord, 900);
-        }
-      }
-    };
-
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      clearChord();
-    };
-  }, [
-    canGoBack,
-    goBack,
-    goForward,
-    modalOpen,
-    onTogglePalette,
-    onToggleShortcuts,
-    onToggleSidebar,
-    setWorkspace,
-  ]);
+  useWindowEvent("keydown", handleKeyDown);
 
   return { gChordVisible };
 }

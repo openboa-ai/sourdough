@@ -40,30 +40,30 @@ const STRING_SEARCH_KEYS = [
 ] as const;
 
 export interface RootSearch {
-  ws?: string;
-  tab?: string;
-  mode?: string;
-  view?: string;
-  section?: string;
-  widget?: string;
-  work?: string;
-  agent?: string;
-  employee?: string;
-  diff?: string;
-  route?: string;
-  app?: string;
-  shift?: string;
-  connector?: string;
-  oauth_connector?: string;
-  code?: string;
-  state?: string;
-  path?: string;
-  filter?: string;
-  parent?: string;
-  selected?: string;
-  theme?: AppearanceMode;
-  sidebar?: string;
-  desktop?: string;
+  ws?: string | undefined;
+  tab?: string | undefined;
+  mode?: string | undefined;
+  view?: string | undefined;
+  section?: string | undefined;
+  widget?: string | undefined;
+  work?: string | undefined;
+  agent?: string | undefined;
+  employee?: string | undefined;
+  diff?: string | undefined;
+  route?: string | undefined;
+  app?: string | undefined;
+  shift?: string | undefined;
+  connector?: string | undefined;
+  oauth_connector?: string | undefined;
+  code?: string | undefined;
+  state?: string | undefined;
+  path?: string | undefined;
+  filter?: string | undefined;
+  parent?: string | undefined;
+  selected?: string | undefined;
+  theme?: AppearanceMode | undefined;
+  sidebar?: string | undefined;
+  desktop?: string | undefined;
 }
 
 export type SourdoughRouteLocation =

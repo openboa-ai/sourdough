@@ -1,0 +1,23 @@
+/*
+ * Sourdough Board Client — Top-Level Page Layout Modifiers
+ * Built strictly on @openboa/yogurt (1.0.0) SSOT tokens inside @layer components.yg-patterns.
+ */
+
+@layer components.yg-patterns {
+  .connectForm {
+    max-inline-size: 740px;
+    gap: 16px;
+  }
+
+  .spaciousCard {
+    gap: 16px;
+  }
+
+  .leadCard {
+    padding: 14px;
+  }
+
+  .staticFeedRow {
+    cursor: default;
+  }
+}

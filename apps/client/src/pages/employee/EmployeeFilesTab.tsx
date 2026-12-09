@@ -1,6 +1,7 @@
 import { Button, CodeBlock, EmptyResult, Icon, List, ListRow } from "@openboa/yogurt";
 import { MarkdownView } from "@openboa/yogurt/agent-kit";
 import type { RepoFileContent, RepoFileEntry } from "../../api/types";
+import styles from "./EmployeeDesk.module.css";
 
 export interface EmployeeFilesTabProps {
   agentId: string;
@@ -33,17 +34,8 @@ export function EmployeeFilesTab({
   onOpenRepoFile,
 }: EmployeeFilesTabProps) {
   return (
-    <div style={{ display: "grid", gridTemplateColumns: "212px minmax(0, 1fr)", gap: 8 }}>
-      <div
-        style={{
-          borderRadius: "var(--yg-radius-panel)",
-          background: "var(--yg-z-recessed)",
-          padding: 8,
-          display: "flex",
-          flexDirection: "column",
-          gap: 4,
-        }}
-      >
+    <div className={styles.filesGrid}>
+      <div className={styles.filesRail}>
         <List label="Employee desk files">
           {visibleAgentFiles.map((f) => {
             const short = f.path.replace(`agents/${agentId}/`, "");
@@ -63,7 +55,7 @@ export function EmployeeFilesTab({
             type="button"
             emphasis="quiet"
             size="compact"
-            style={{ marginBlockStart: 4, alignSelf: "flex-start" }}
+            className={styles.hiddenToggle}
             onClick={onToggleHidden}
           >
             {showHidden
@@ -73,7 +65,7 @@ export function EmployeeFilesTab({
         )}
       </div>
 
-      <div className="sd-card-block" style={{ minWidth: 0 }}>
+      <div className="sd-card-block sd-min-w-0">
         {loadingFile ? (
           <span className="sd-muted-small">Loading file…</span>
         ) : selectedFile ? (

@@ -1,5 +1,6 @@
 import { Badge, Button, Progress } from "@openboa/yogurt";
 import type { AgentItem, PolicyBindingItem } from "../../api/types";
+import styles from "./EmployeeDesk.module.css";
 
 export interface EmployeeAuthorityTabProps {
   agent: AgentItem;
@@ -36,9 +37,9 @@ export function EmployeeAuthorityTab({
             No explicit policy bindings attached to this employee.
           </span>
         ) : (
-          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div className="sd-stack-10">
             {agentBindings.map((b) => (
-              <div key={b.binding_id} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              <div key={b.binding_id} className="sd-stack-4">
                 <div className="sd-attention-top">
                   <span className="sd-label">{b.policy_name || b.policy_id}</span>
                   <span className="sd-muted-small">
@@ -46,11 +47,7 @@ export function EmployeeAuthorityTab({
                   </span>
                 </div>
                 {b.statements.map((st) => (
-                  <div
-                    key={st.statement_id}
-                    className="sd-carved-well"
-                    style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}
-                  >
+                  <div key={st.statement_id} className={`sd-carved-well ${styles.statementRow}`}>
                     <Badge tone={st.effect === "allow" ? "success" : "danger"}>{st.effect}</Badge>
                     <span className="sd-mono">{st.action_pattern}</span>
                     <span className="sd-muted-small">on</span>

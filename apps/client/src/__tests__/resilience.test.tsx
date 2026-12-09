@@ -504,13 +504,15 @@ function makeResilientSeedFetch(state: {
 
 describe("REQ-REF-18 Error-preserving snapshot state & sequence fencing", () => {
   it("preserves previously loaded data on transient 5xx/network errors during SSE topic refresh and full sync, then clears banner on recovery", async () => {
-    const state = {
+    const state: {
+      failWorkAndBriefings: boolean;
+      failTopicWork: boolean;
+      workTitle: string;
+      sseEmit?: (ev: { id: number; event: string; data: Record<string, unknown> }) => void;
+    } = {
       failWorkAndBriefings: false,
       failTopicWork: false,
       workTitle: "Publish Q1 operating cadence",
-      sseEmit: undefined as
-        | ((ev: { id: number; event: string; data: Record<string, unknown> }) => void)
-        | undefined,
     };
     vi.stubGlobal("fetch", makeResilientSeedFetch(state));
 

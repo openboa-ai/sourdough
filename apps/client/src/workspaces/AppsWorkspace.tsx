@@ -5,19 +5,28 @@ import { AppsConnectorsTab } from "./apps/AppsConnectorsTab";
 import { AppsOutboxTab } from "./apps/AppsOutboxTab";
 import { AppsViewsTab } from "./apps/AppsViewsTab";
 
+function isAppsTabId(value: string): value is AppsTabId {
+  return value === "views" || value === "connectors" || value === "outbox";
+}
+
+function buildAppsTabItem(id: AppsTabId, label: string, count: number) {
+  return count > 0 ? { id, label, count } : { id, label };
+}
+
 export function AppsWorkspace({ initialTab = "views" }: { initialTab?: AppsTabId }) {
   const { data, activeRoute, replaceRoute } = useCompany();
   const tab: AppsTabId = activeRoute.kind === "apps" ? (activeRoute.tab ?? initialTab) : initialTab;
 
   const unknownOutboxCount = data.outbox.filter((o) => o.state === "outcome_unknown").length;
 
-  const handleTabChange = (next: AppsTabId) => {
+  const handleTabChange = (next: string) => {
+    if (!isAppsTabId(next)) return;
     replaceRoute({ kind: "apps", tab: next });
   };
 
   return (
     <div className="sd-system-shell">
-      <div className="sd-stage-inner" aria-label="Apps workspace">
+      <section className="sd-stage-inner" aria-label="Apps workspace">
         <div className="sd-page-header">
           <div className="sd-page-header-copy">
             <h1 className="sd-page-headline">Apps</h1>
@@ -31,15 +40,11 @@ export function AppsWorkspace({ initialTab = "views" }: { initialTab?: AppsTabId
             label="Apps workspace sections"
             presentation="pill"
             value={tab}
-            onValueChange={(next) => handleTabChange(next as AppsTabId)}
+            onValueChange={handleTabChange}
             items={[
-              { id: "views", label: "Views", count: data.repoWidgets.length || undefined },
-              { id: "connectors", label: "Connectors", count: data.connectors.length || undefined },
-              {
-                id: "outbox",
-                label: "Outbox & Streams",
-                count: unknownOutboxCount || undefined,
-              },
+              buildAppsTabItem("views", "Views", data.repoWidgets.length),
+              buildAppsTabItem("connectors", "Connectors", data.connectors.length),
+              buildAppsTabItem("outbox", "Outbox & Streams", unknownOutboxCount),
             ]}
           />
         </div>
@@ -47,7 +52,7 @@ export function AppsWorkspace({ initialTab = "views" }: { initialTab?: AppsTabId
         {tab === "views" && <AppsViewsTab />}
         {tab === "connectors" && <AppsConnectorsTab />}
         {tab === "outbox" && <AppsOutboxTab />}
-      </div>
+      </section>
     </div>
   );
 }

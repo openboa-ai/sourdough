@@ -1,6 +1,6 @@
 import { EmptyResult, SearchField, Select, Tabs } from "@openboa/yogurt";
 import { useMemo, useState } from "react";
-import type { WorkItem, WorkViewMode } from "../../api/types";
+import type { AgentItem, ShiftItem, TimerItem, WorkItem, WorkViewMode } from "../../api/types";
 import { ConsequenceConfirmDialog } from "../../components/ConsequenceConfirmDialog";
 import { approveWorkProposal, useCompany } from "../../state/companyStore";
 import {
@@ -13,8 +13,8 @@ import {
   normalizeAgentId,
 } from "../../state/format";
 import { WorkFlowGraph } from "../../ui/WorkFlowGraph";
-import { WorkBoardView } from "./WorkBoardView";
-import { WorkListView } from "./WorkListView";
+import { type KanbanColumn, WorkBoardView } from "./WorkBoardView";
+import { type WorkGroup, WorkListView } from "./WorkListView";
 import { WorkRoutinesView } from "./WorkRoutinesView";
 
 const HEALTH_FILTER_OPTIONS = [
@@ -23,6 +23,229 @@ const HEALTH_FILTER_OPTIONS = [
   { id: "at_risk", label: "At risk" },
   { id: "off_track", label: "Off track" },
 ];
+
+type WorkBucketId = "decision" | "triage" | "blocked" | "active" | "done";
+
+function isWorkViewMode(value: string): value is WorkViewMode {
+  return value === "list" || value === "board" || value === "dag" || value === "routines";
+}
+
+function matchesWorkFilters(
+  item: WorkItem,
+  ownerFilter: string,
+  healthFilter: string,
+  normalizedQuery: string,
+): boolean {
+  if (ownerFilter !== "all" && normalizeAgentId(item.assignee_id) !== ownerFilter) {
+    return false;
+  }
+  if (healthFilter !== "all" && item.health !== healthFilter) {
+    return false;
+  }
+  if (!normalizedQuery) return true;
+  const haystack = `${item.title} ${item.description ?? ""} ${item.work_id}`.toLowerCase();
+  return haystack.includes(normalizedQuery);
+}
+
+function classifyWorkBucket(item: WorkItem, agents: AgentItem[]): WorkBucketId {
+  if (isBoardEscalatedWork(item, agents) || hasBoardOpenElicitation(item)) {
+    return "decision";
+  }
+  if (item.status === "triage") return "triage";
+  if (item.status === "blocked") return "blocked";
+  if (item.status === "done" || item.status === "cancelled") return "done";
+  return "active";
+}
+
+function buildWorkGroups(items: WorkItem[], agents: AgentItem[]): WorkGroup[] {
+  const buckets: Record<WorkBucketId, WorkItem[]> = {
+    decision: [],
+    triage: [],
+    blocked: [],
+    active: [],
+    done: [],
+  };
+  for (const w of items) {
+    buckets[classifyWorkBucket(w, agents)].push(w);
+  }
+  const defs: WorkGroup[] = [
+    { id: "decision", label: "Needs Board decision", tone: "warning", items: buckets.decision },
+    { id: "triage", label: "Triage", tone: "warning", items: buckets.triage },
+    { id: "blocked", label: "Blocked", tone: "danger", items: buckets.blocked },
+    { id: "active", label: "Active & peer review", tone: "brand", items: buckets.active },
+    { id: "done", label: "Completed & outcomes", tone: "success", items: buckets.done },
+  ];
+  return defs.filter((g) => g.items.length > 0);
+}
+
+function buildKanbanColumns(items: WorkItem[], agents: AgentItem[]): KanbanColumn[] {
+  return [
+    {
+      id: "triage",
+      label: "Triage & Open",
+      items: items.filter((w) => w.status === "triage" || w.status === "open"),
+    },
+    {
+      id: "progress",
+      label: "In Progress & Peer Review",
+      items: items.filter(
+        (w) =>
+          w.status === "in_progress" ||
+          w.status === "blocked" ||
+          (w.status === "needs_input" && !hasBoardOpenElicitation(w)) ||
+          isInternalPeerReview(w, agents),
+      ),
+    },
+    {
+      id: "decision",
+      label: "Needs Board Decision",
+      items: items.filter((w) => isBoardEscalatedWork(w, agents) || hasBoardOpenElicitation(w)),
+    },
+    {
+      id: "done",
+      label: "Completed",
+      items: items.filter((w) => w.status === "done" || w.status === "cancelled"),
+    },
+  ];
+}
+
+function WorkStageContent({
+  view,
+  filteredItems,
+  groups,
+  kanbanCols,
+  workById,
+  childrenMap,
+  filteredIds,
+  timers,
+  agents,
+  allWork,
+  shifts,
+  activePauses,
+  updatingId,
+  hasMore,
+  onOpenWorkDetail,
+  onOpenDiffReview,
+  onOpenEmployeeDesk,
+  onTriageDecision,
+  onRequestApprove,
+  onLoadMore,
+}: {
+  view: WorkViewMode;
+  filteredItems: WorkItem[];
+  groups: WorkGroup[];
+  kanbanCols: KanbanColumn[];
+  workById: Map<string, WorkItem>;
+  childrenMap: Map<string, WorkItem[]>;
+  filteredIds: Set<string>;
+  timers: TimerItem[];
+  agents: AgentItem[];
+  allWork: WorkItem[];
+  shifts: ShiftItem[];
+  activePauses: string[];
+  updatingId: string | null;
+  hasMore: boolean;
+  onOpenWorkDetail: (id: string) => void;
+  onOpenDiffReview: (id: string) => void;
+  onOpenEmployeeDesk: (agentId: string) => void;
+  onTriageDecision: (item: WorkItem, next: "open" | "cancelled") => void;
+  onRequestApprove: (item: WorkItem) => void;
+  onLoadMore: () => void;
+}) {
+  if (view === "routines") {
+    return (
+      <WorkRoutinesView
+        timers={timers}
+        agents={agents}
+        workItems={allWork}
+        shifts={shifts}
+        activePauses={activePauses}
+        onOpenEmployeeDesk={onOpenEmployeeDesk}
+      />
+    );
+  }
+  if (filteredItems.length === 0) {
+    return (
+      <div className="sd-p-28">
+        <EmptyResult empty="No work items match the current filter." />
+      </div>
+    );
+  }
+  if (view === "list") {
+    return (
+      <WorkListView
+        groups={groups}
+        workById={workById}
+        childrenMap={childrenMap}
+        filteredIds={filteredIds}
+        agents={agents}
+        allWork={allWork}
+        shifts={shifts}
+        activePauses={activePauses}
+        updatingId={updatingId}
+        hasMore={hasMore}
+        onOpenWorkDetail={onOpenWorkDetail}
+        onOpenDiffReview={onOpenDiffReview}
+        onOpenEmployeeDesk={onOpenEmployeeDesk}
+        onTriageDecision={onTriageDecision}
+        onRequestApprove={onRequestApprove}
+        onLoadMore={onLoadMore}
+      />
+    );
+  }
+  if (view === "dag") {
+    return (
+      <WorkFlowGraph
+        items={filteredItems}
+        agents={agents}
+        shifts={shifts}
+        activePauses={activePauses}
+        onOpenWork={onOpenWorkDetail}
+      />
+    );
+  }
+  return (
+    <WorkBoardView
+      columns={kanbanCols}
+      agents={agents}
+      allWork={allWork}
+      shifts={shifts}
+      activePauses={activePauses}
+      onOpenWorkDetail={onOpenWorkDetail}
+    />
+  );
+}
+
+function ApproveWorkDialog({
+  item,
+  onClose,
+  onConfirm,
+}: {
+  item: WorkItem | null;
+  onClose: () => void;
+  onConfirm: (item: WorkItem) => Promise<void>;
+}) {
+  if (!item) return null;
+  const branch = extractWorkBranch(item);
+  return (
+    <ConsequenceConfirmDialog
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+      title={branch ? `Merge & approve "${item.title}"?` : `Approve "${item.title}"?`}
+      whatChanges={
+        branch
+          ? `Atomically merges ${branch} into main, marks work complete, and unblocks dependents.`
+          : `Marks "${item.title}" complete and unblocks dependent items.`
+      }
+      whatStaysUntouched="Unrelated branches, financial books, and active employee cycles remain untouched."
+      confirmLabel={branch ? "Merge & Approve" : "Approve"}
+      tone="brand"
+      onConfirm={() => onConfirm(item)}
+    />
+  );
+}
 
 /**
  * Consolidated Work OS Surface:
@@ -53,10 +276,6 @@ export function WorkWorkspace() {
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [pendingApproveItem, setPendingApproveItem] = useState<WorkItem | null>(null);
 
-  const handleViewChange = (next: WorkViewMode) => {
-    replaceRoute({ kind: "missions", view: next });
-  };
-
   const activeAgents = useMemo(() => activeAgentsOnly(data.agents), [data.agents]);
 
   const workById = useMemo(
@@ -78,88 +297,16 @@ export function WorkWorkspace() {
 
   const filteredItems = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return data.workItems.filter((item) => {
-      if (ownerFilter !== "all" && normalizeAgentId(item.assignee_id) !== ownerFilter) {
-        return false;
-      }
-      if (healthFilter !== "all" && item.health !== healthFilter) {
-        return false;
-      }
-      if (q) {
-        const haystack = `${item.title} ${item.description ?? ""} ${item.work_id}`.toLowerCase();
-        if (!haystack.includes(q)) return false;
-      }
-      return true;
-    });
+    return data.workItems.filter((item) => matchesWorkFilters(item, ownerFilter, healthFilter, q));
   }, [data.workItems, healthFilter, ownerFilter, query]);
 
   const filteredIds = useMemo(() => new Set(filteredItems.map((i) => i.work_id)), [filteredItems]);
-
-  const groups = useMemo(() => {
-    const needsDecision: WorkItem[] = [];
-    const triage: WorkItem[] = [];
-    const blocked: WorkItem[] = [];
-    const active: WorkItem[] = [];
-    const done: WorkItem[] = [];
-
-    for (const w of filteredItems) {
-      if (isBoardEscalatedWork(w, data.agents) || hasBoardOpenElicitation(w)) {
-        needsDecision.push(w);
-      } else if (w.status === "triage") {
-        triage.push(w);
-      } else if (w.status === "blocked") {
-        blocked.push(w);
-      } else if (w.status === "done" || w.status === "cancelled") {
-        done.push(w);
-      } else {
-        active.push(w);
-      }
-    }
-    return [
-      {
-        id: "decision",
-        label: "Needs Board decision",
-        tone: "warning" as const,
-        items: needsDecision,
-      },
-      { id: "triage", label: "Triage", tone: "warning" as const, items: triage },
-      { id: "blocked", label: "Blocked", tone: "danger" as const, items: blocked },
-      { id: "active", label: "Active & peer review", tone: "brand" as const, items: active },
-      { id: "done", label: "Completed & outcomes", tone: "success" as const, items: done },
-    ].filter((g) => g.items.length > 0);
-  }, [data.agents, filteredItems]);
-
+  const groups = useMemo(
+    () => buildWorkGroups(filteredItems, data.agents),
+    [data.agents, filteredItems],
+  );
   const kanbanCols = useMemo(
-    () => [
-      {
-        id: "triage",
-        label: "Triage & Open",
-        items: filteredItems.filter((w) => w.status === "triage" || w.status === "open"),
-      },
-      {
-        id: "progress",
-        label: "In Progress & Peer Review",
-        items: filteredItems.filter(
-          (w) =>
-            w.status === "in_progress" ||
-            w.status === "blocked" ||
-            (w.status === "needs_input" && !hasBoardOpenElicitation(w)) ||
-            isInternalPeerReview(w, data.agents),
-        ),
-      },
-      {
-        id: "decision",
-        label: "Needs Board Decision",
-        items: filteredItems.filter(
-          (w) => isBoardEscalatedWork(w, data.agents) || hasBoardOpenElicitation(w),
-        ),
-      },
-      {
-        id: "done",
-        label: "Completed",
-        items: filteredItems.filter((w) => w.status === "done" || w.status === "cancelled"),
-      },
-    ],
+    () => buildKanbanColumns(filteredItems, data.agents),
     [data.agents, filteredItems],
   );
 
@@ -210,7 +357,9 @@ export function WorkWorkspace() {
           label="Missions view mode"
           presentation="pill"
           value={view}
-          onValueChange={(next) => handleViewChange(next as WorkViewMode)}
+          onValueChange={(next) => {
+            if (isWorkViewMode(next)) replaceRoute({ kind: "missions", view: next });
+          }}
           items={[
             { id: "list", label: "List", count: filteredItems.length },
             { id: "board", label: "Board" },
@@ -256,80 +405,35 @@ export function WorkWorkspace() {
       </div>
 
       <div className="sd-work-scroll">
-        {view === "routines" ? (
-          <WorkRoutinesView
-            timers={data.timers}
-            agents={data.agents}
-            workItems={data.workItems}
-            shifts={data.shifts}
-            activePauses={data.status?.active_pauses ?? []}
-            onOpenEmployeeDesk={openEmployeeDesk}
-          />
-        ) : filteredItems.length === 0 ? (
-          <div style={{ padding: 28 }}>
-            <EmptyResult empty="No work items match the current filter." />
-          </div>
-        ) : view === "list" ? (
-          <WorkListView
-            groups={groups}
-            workById={workById}
-            childrenMap={childrenMap}
-            filteredIds={filteredIds}
-            agents={data.agents}
-            allWork={data.workItems}
-            shifts={data.shifts}
-            activePauses={data.status?.active_pauses ?? []}
-            updatingId={updatingId}
-            hasMore={Boolean(data.workNextCursor)}
-            onOpenWorkDetail={openWorkDetail}
-            onOpenDiffReview={openDiffReview}
-            onOpenEmployeeDesk={openEmployeeDesk}
-            onTriageDecision={(item, next) => void handleTriageDecision(item, next)}
-            onRequestApprove={setPendingApproveItem}
-            onLoadMore={() => void loadMoreWork()}
-          />
-        ) : view === "dag" ? (
-          <WorkFlowGraph
-            items={filteredItems}
-            agents={data.agents}
-            shifts={data.shifts}
-            activePauses={data.status?.active_pauses ?? []}
-            onOpenWork={(id) => openWorkDetail(id)}
-          />
-        ) : (
-          <WorkBoardView
-            columns={kanbanCols}
-            agents={data.agents}
-            allWork={data.workItems}
-            shifts={data.shifts}
-            activePauses={data.status?.active_pauses ?? []}
-            onOpenWorkDetail={openWorkDetail}
-          />
-        )}
+        <WorkStageContent
+          view={view}
+          filteredItems={filteredItems}
+          groups={groups}
+          kanbanCols={kanbanCols}
+          workById={workById}
+          childrenMap={childrenMap}
+          filteredIds={filteredIds}
+          timers={data.timers}
+          agents={data.agents}
+          allWork={data.workItems}
+          shifts={data.shifts}
+          activePauses={data.status?.active_pauses ?? []}
+          updatingId={updatingId}
+          hasMore={Boolean(data.workNextCursor)}
+          onOpenWorkDetail={openWorkDetail}
+          onOpenDiffReview={openDiffReview}
+          onOpenEmployeeDesk={openEmployeeDesk}
+          onTriageDecision={(item, next) => void handleTriageDecision(item, next)}
+          onRequestApprove={setPendingApproveItem}
+          onLoadMore={() => void loadMoreWork()}
+        />
       </div>
 
-      {pendingApproveItem && (
-        <ConsequenceConfirmDialog
-          open={Boolean(pendingApproveItem)}
-          onOpenChange={(open) => {
-            if (!open) setPendingApproveItem(null);
-          }}
-          title={
-            extractWorkBranch(pendingApproveItem)
-              ? `Merge & approve "${pendingApproveItem.title}"?`
-              : `Approve "${pendingApproveItem.title}"?`
-          }
-          whatChanges={
-            extractWorkBranch(pendingApproveItem)
-              ? `Atomically merges ${extractWorkBranch(pendingApproveItem)} into main, marks work complete, and unblocks dependents.`
-              : `Marks "${pendingApproveItem.title}" complete and unblocks dependent items.`
-          }
-          whatStaysUntouched="Unrelated branches, financial books, and active employee cycles remain untouched."
-          confirmLabel={extractWorkBranch(pendingApproveItem) ? "Merge & Approve" : "Approve"}
-          tone="brand"
-          onConfirm={() => handleApproveConfirmed(pendingApproveItem)}
-        />
-      )}
+      <ApproveWorkDialog
+        item={pendingApproveItem}
+        onClose={() => setPendingApproveItem(null)}
+        onConfirm={handleApproveConfirmed}
+      />
     </>
   );
 }

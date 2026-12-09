@@ -39,14 +39,12 @@ export function SystemBackupTab() {
         <div className="sd-section-head">
           <div>
             <div className="sd-section-actions">
-              <h2 className="sd-md-h2" style={{ margin: 0 }}>
-                Portable Template Export
-              </h2>
+              <h2 className="sd-md-h2 sd-m-0">Portable Template Export</h2>
               <Badge tone="brand" dot={false}>
                 Secret-free
               </Badge>
             </div>
-            <p className="sd-muted-small" style={{ marginTop: 4 }}>
+            <p className="sd-muted-small sd-mt-4">
               Export a reusable JSON company blueprint (team roster, policies, and /repo files)
               suitable for founding another Sourdough instance via POST /v1/admin/bootstrap.
             </p>
@@ -80,17 +78,15 @@ export function SystemBackupTab() {
       </section>
 
       <section className="sd-card-block" aria-label="Operational backup">
-        <div className="sd-section-head" style={{ marginBlockEnd: 0 }}>
+        <div className="sd-section-head sd-mb-0">
           <div>
             <div className="sd-section-actions">
-              <h2 className="sd-md-h2" style={{ margin: 0 }}>
-                Operational Backup
-              </h2>
+              <h2 className="sd-md-h2 sd-m-0">Operational Backup</h2>
               <Badge tone="neutral" dot={false}>
                 Host-managed
               </Badge>
             </div>
-            <p className="sd-muted-small" style={{ marginTop: 4 }}>
+            <p className="sd-muted-small sd-mt-4">
               Full disaster-recovery snapshots include authoritative SQLite ledger/audit state, the
               bare Git repository, and encrypted SecretStore files on the Control Plane host.
             </p>

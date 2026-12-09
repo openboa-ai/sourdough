@@ -22,7 +22,9 @@ export function SystemWorkspace({
 
   const sections: Array<{ id: SystemSectionId; label: string; count?: number }> = [
     { id: "settings", label: "General & Runtime" },
-    { id: "policies", label: "Policies & Recovery", count: deadLetterCount || undefined },
+    deadLetterCount > 0
+      ? { id: "policies", label: "Policies & Recovery", count: deadLetterCount }
+      : { id: "policies", label: "Policies & Recovery" },
     { id: "audit", label: "Audit Log" },
     { id: "backup", label: "Backup & Export" },
   ];

@@ -383,7 +383,7 @@ export function humanCron(cronExpr?: string | null): string {
   const parts = cronExpr.trim().split(/\s+/);
   if (parts.length !== 5) return cronExpr;
   const [min, hour, dom, mon, dow] = parts;
-  if (dom !== "*" || mon !== "*") return cronExpr;
+  if (!min || !hour || !dow || dom !== "*" || mon !== "*") return cronExpr;
 
   if (dow === "*") {
     const interval = formatEveryMinutesCron(min, hour) ?? formatEveryHoursCron(min, hour);
@@ -422,9 +422,10 @@ export interface DerivedEmployeeSummary {
 function summarizeWorkArtifacts(work: WorkItem | null): string | null {
   if (!work) return null;
   const files = extractWorkFiles(work);
-  if (files.length === 1) return formatDeliverableChip(files[0]);
-  if (files.length > 1) return `${formatDeliverableChip(files[0])}, +${files.length - 1}`;
-  return null;
+  const first = files[0];
+  if (!first) return null;
+  if (files.length === 1) return formatDeliverableChip(first);
+  return `${formatDeliverableChip(first)}, +${files.length - 1}`;
 }
 
 function resolvePeerCounterpartId(
@@ -690,7 +691,7 @@ export function formatMinorAmount(
   const scale = 10 ** Math.max(0, Math.min(9, minorExponent));
   const major = minor / scale;
   const formatted = formatNumber(major, {
-    locale,
+    ...(locale !== undefined ? { locale } : {}),
     minimumFractionDigits: 2,
     maximumFractionDigits: Math.min(4, Math.max(2, minorExponent)),
   });
@@ -706,7 +707,7 @@ export function splitMinorAmount(
   const scale = 10 ** Math.max(0, Math.min(9, minorExponent));
   const major = minor / scale;
   const parts = formatCurrencyParts(major, currency, {
-    locale,
+    ...(locale !== undefined ? { locale } : {}),
     minimumFractionDigits: 2,
     maximumFractionDigits: Math.min(4, Math.max(2, minorExponent)),
   });
@@ -718,7 +719,7 @@ export function splitMinorAmount(
 }
 
 export function formatTokenCount(count: number, locale?: string): string {
-  return formatNumber(count, { locale });
+  return formatNumber(count, locale !== undefined ? { locale } : {});
 }
 
 export function summarizeDiff(files: readonly ParsedDiffFile[]): {

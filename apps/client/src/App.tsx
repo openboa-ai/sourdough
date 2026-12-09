@@ -1,5 +1,6 @@
 import { Button, ToastViewport, Yogurt } from "@openboa/yogurt";
-import { useEffect, useRef } from "react";
+import { type ReactNode, useEffect, useRef } from "react";
+import type { Route } from "./api/types";
 import { AppShell } from "./components/AppShell";
 import { ConnectionScreen } from "./components/ConnectionScreen";
 import { FoundingWizard } from "./components/FoundingWizard";
@@ -23,6 +24,202 @@ import { FinanceWorkspace } from "./workspaces/FinanceWorkspace";
 import { RepositoryWorkspace } from "./workspaces/RepositoryWorkspace";
 import { SystemWorkspace } from "./workspaces/SystemWorkspace";
 import { WorkWorkspace } from "./workspaces/WorkWorkspace";
+
+interface RouteViewSpec {
+  content: ReactNode;
+  topbarAction: ReactNode;
+  fillHeight: boolean;
+}
+
+interface RouteActions {
+  openDirectCeo: () => void;
+  openWorkNew: () => void;
+  openConnectApp: () => void;
+}
+
+type SubpageRoute = Extract<
+  Route,
+  {
+    kind:
+      | "work_detail"
+      | "work_new"
+      | "employee"
+      | "direct_ceo"
+      | "diff_review"
+      | "shift_trace"
+      | "charter"
+      | "app_connect"
+      | "app_settings";
+  }
+>;
+
+function resolveSubpageView(activeRoute: SubpageRoute): RouteViewSpec {
+  switch (activeRoute.kind) {
+    case "work_detail":
+      return {
+        content: <WorkDetailPage workId={activeRoute.workId} />,
+        topbarAction: null,
+        fillHeight: true,
+      };
+    case "work_new":
+      return {
+        content: (
+          <WorkNewPage
+            {...(activeRoute.parentId !== undefined
+              ? { initialParentId: activeRoute.parentId }
+              : {})}
+          />
+        ),
+        topbarAction: null,
+        fillHeight: false,
+      };
+    case "employee":
+      return {
+        content: (
+          <EmployeeDeskPage
+            agentId={activeRoute.agentId}
+            {...(activeRoute.tab !== undefined ? { initialTab: activeRoute.tab } : {})}
+          />
+        ),
+        topbarAction: null,
+        fillHeight: true,
+      };
+    case "direct_ceo":
+      return {
+        content: (
+          <DirectCeoPage
+            {...(activeRoute.prefill !== undefined ? { prefill: activeRoute.prefill } : {})}
+          />
+        ),
+        topbarAction: null,
+        fillHeight: true,
+      };
+    case "diff_review":
+      return {
+        content: <DiffReviewFullscreen workId={activeRoute.workId} />,
+        topbarAction: null,
+        fillHeight: true,
+      };
+    case "shift_trace":
+      return {
+        content: <ShiftTraceFullscreen shiftId={activeRoute.shiftId} />,
+        topbarAction: null,
+        fillHeight: false,
+      };
+    case "charter":
+      return {
+        content: (
+          <CharterAuthorityFullscreen
+            {...(activeRoute.agentId !== undefined ? { initialAgentId: activeRoute.agentId } : {})}
+          />
+        ),
+        topbarAction: null,
+        fillHeight: false,
+      };
+    case "app_connect":
+      return {
+        content: <AppConnectPage />,
+        topbarAction: null,
+        fillHeight: false,
+      };
+    case "app_settings":
+      return {
+        content: (
+          <AppSettingsPage
+            key={activeRoute.connectorName}
+            connectorName={activeRoute.connectorName}
+          />
+        ),
+        topbarAction: null,
+        fillHeight: false,
+      };
+  }
+}
+
+function resolveRouteView(activeRoute: Route, actions: RouteActions): RouteViewSpec {
+  switch (activeRoute.kind) {
+    case "company":
+      return {
+        content: (
+          <CompanyWorkspace
+            {...(activeRoute.tab !== undefined ? { initialTab: activeRoute.tab } : {})}
+            {...(activeRoute.mode !== undefined ? { initialMode: activeRoute.mode } : {})}
+          />
+        ),
+        topbarAction: null,
+        fillHeight: true,
+      };
+    case "decisions":
+      return {
+        content: <BriefingsWorkspace />,
+        fillHeight: true,
+        topbarAction: (
+          <Button size="compact" emphasis="soft" onClick={() => actions.openDirectCeo()}>
+            Direct CEO
+          </Button>
+        ),
+      };
+    case "missions":
+      return {
+        content: <WorkWorkspace />,
+        fillHeight: true,
+        topbarAction: (
+          <Button size="compact" emphasis="soft" onClick={() => actions.openWorkNew()}>
+            New Initiative
+          </Button>
+        ),
+      };
+    case "apps":
+      return {
+        content: (
+          <AppsWorkspace
+            {...(activeRoute.tab !== undefined ? { initialTab: activeRoute.tab } : {})}
+          />
+        ),
+        fillHeight: true,
+        topbarAction: (
+          <Button size="compact" emphasis="soft" onClick={actions.openConnectApp}>
+            Connect app
+          </Button>
+        ),
+      };
+    case "app_view":
+    case "company_widget":
+      return {
+        content: <ExternalAppWorkspace />,
+        fillHeight: false,
+        topbarAction: (
+          <Button size="compact" emphasis="soft" onClick={actions.openConnectApp}>
+            Connect app
+          </Button>
+        ),
+      };
+    case "finance":
+      return {
+        content: <FinanceWorkspace />,
+        topbarAction: null,
+        fillHeight: false,
+      };
+    case "repo":
+      return {
+        content: <RepositoryWorkspace />,
+        topbarAction: null,
+        fillHeight: true,
+      };
+    case "system":
+      return {
+        content: (
+          <SystemWorkspace
+            {...(activeRoute.section !== undefined ? { initialSection: activeRoute.section } : {})}
+          />
+        ),
+        topbarAction: null,
+        fillHeight: true,
+      };
+    default:
+      return resolveSubpageView(activeRoute);
+  }
+}
 
 function RoutedClient() {
   const {
@@ -81,100 +278,11 @@ function RoutedClient() {
   }, [connected, client, router, replaceRoute, pushToast, refreshAll, openAppView]);
 
   const needsFounding = connected && data.status !== null && data.status.agent_count === 0;
-
-  let content = <CompanyWorkspace />;
-  let topbarAction: React.ReactNode = null;
-  let fillHeight = false;
-
-  switch (activeRoute.kind) {
-    case "company":
-      content = <CompanyWorkspace initialTab={activeRoute.tab} initialMode={activeRoute.mode} />;
-      fillHeight = true;
-      break;
-    case "decisions":
-      content = <BriefingsWorkspace />;
-      fillHeight = true;
-      topbarAction = (
-        <Button size="compact" emphasis="soft" onClick={() => openDirectCeo()}>
-          Direct CEO
-        </Button>
-      );
-      break;
-    case "missions":
-      content = <WorkWorkspace />;
-      fillHeight = true;
-      topbarAction = (
-        <Button size="compact" emphasis="soft" onClick={() => openWorkNew()}>
-          New Initiative
-        </Button>
-      );
-      break;
-    case "work_detail":
-      content = <WorkDetailPage workId={activeRoute.workId} />;
-      fillHeight = true;
-      break;
-    case "work_new":
-      content = <WorkNewPage initialParentId={activeRoute.parentId} />;
-      break;
-    case "employee":
-      content = <EmployeeDeskPage agentId={activeRoute.agentId} initialTab={activeRoute.tab} />;
-      fillHeight = true;
-      break;
-    case "direct_ceo":
-      content = <DirectCeoPage prefill={activeRoute.prefill} />;
-      fillHeight = true;
-      break;
-    case "diff_review":
-      content = <DiffReviewFullscreen workId={activeRoute.workId} />;
-      fillHeight = true;
-      break;
-    case "shift_trace":
-      content = <ShiftTraceFullscreen shiftId={activeRoute.shiftId} />;
-      break;
-    case "charter":
-      content = <CharterAuthorityFullscreen initialAgentId={activeRoute.agentId} />;
-      break;
-    case "apps":
-      content = <AppsWorkspace initialTab={activeRoute.tab} />;
-      fillHeight = true;
-      topbarAction = (
-        <Button size="compact" emphasis="soft" onClick={openConnectApp}>
-          Connect app
-        </Button>
-      );
-      break;
-    case "app_view":
-    case "company_widget":
-      content = <ExternalAppWorkspace />;
-      topbarAction = (
-        <Button size="compact" emphasis="soft" onClick={openConnectApp}>
-          Connect app
-        </Button>
-      );
-      break;
-    case "app_connect":
-      content = <AppConnectPage />;
-      break;
-    case "app_settings":
-      content = (
-        <AppSettingsPage
-          key={activeRoute.connectorName}
-          connectorName={activeRoute.connectorName}
-        />
-      );
-      break;
-    case "finance":
-      content = <FinanceWorkspace />;
-      break;
-    case "repo":
-      content = <RepositoryWorkspace />;
-      fillHeight = true;
-      break;
-    case "system":
-      content = <SystemWorkspace initialSection={activeRoute.section} />;
-      fillHeight = true;
-      break;
-  }
+  const { content, topbarAction, fillHeight } = resolveRouteView(activeRoute, {
+    openDirectCeo,
+    openWorkNew,
+    openConnectApp,
+  });
 
   return (
     <Yogurt appearance={appearance} material="neutral" density="compact">

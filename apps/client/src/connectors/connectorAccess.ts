@@ -3,6 +3,7 @@ import type {
   ConfigSnapshot,
   ConnectorItem,
   ConnectorPresetManifest,
+  JsonObject,
   PermissionPresetSpec,
   PolicyBindingItem,
   PolicyItem,
@@ -46,6 +47,10 @@ export interface EffectiveEmployeeAccess {
   connectorGrantBindings: PolicyBindingItem[];
   restrictingBoundaryBindings: PolicyBindingItem[];
   restrictingBoundaryPolicies: PolicyItem[];
+}
+
+function isJsonObject(value: unknown): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function fnmatchCase(pattern: string, value: string): boolean {
@@ -101,6 +106,12 @@ function actionPatternCoveredBy(childPattern: string, parentPattern: string): bo
   return actionMatches(parentPattern, childPattern);
 }
 
+function patternCoversOrMatches(target: string, statementPattern: string): boolean {
+  return (
+    actionPatternCoveredBy(target, statementPattern) || actionMatches(statementPattern, target)
+  );
+}
+
 function actionAppliesToConnector(
   pattern: string,
   connectorName: string,
@@ -145,35 +156,61 @@ function normalizeDisposition(
   return fallback;
 }
 
+function parseEffectClass(value: unknown): ConnectorEffectClass | null {
+  if (
+    value === "read" ||
+    value === "internal_write" ||
+    value === "external_commit" ||
+    value === "financial_commit"
+  ) {
+    return value;
+  }
+  return null;
+}
+
 export function getExternalEffectPolicy(
   configSnapshot: ConfigSnapshot | null,
 ): ExternalEffectPolicy {
-  const cfg = configSnapshot?.config;
-  if (!cfg || typeof cfg !== "object") return { ...DEFAULT_EXTERNAL_EFFECT_POLICY };
-  const company = (cfg as Record<string, unknown>).company;
-  const rawPolicy =
-    company && typeof company === "object"
-      ? (company as Record<string, unknown>).external_effect_policy
-      : (cfg as Record<string, unknown>).external_effect_policy;
-  if (!rawPolicy || typeof rawPolicy !== "object") {
+  const cfg: unknown = configSnapshot?.config;
+  if (!isJsonObject(cfg)) return { ...DEFAULT_EXTERNAL_EFFECT_POLICY };
+  const company = cfg.company;
+  const rawPolicy = isJsonObject(company)
+    ? company.external_effect_policy
+    : cfg.external_effect_policy;
+  if (!isJsonObject(rawPolicy)) {
     return { ...DEFAULT_EXTERNAL_EFFECT_POLICY };
   }
-  const map = rawPolicy as Record<string, unknown>;
   return {
-    read: normalizeDisposition(map.read, DEFAULT_EXTERNAL_EFFECT_POLICY.read),
+    read: normalizeDisposition(rawPolicy.read, DEFAULT_EXTERNAL_EFFECT_POLICY.read),
     internal_write: normalizeDisposition(
-      map.internal_write,
+      rawPolicy.internal_write,
       DEFAULT_EXTERNAL_EFFECT_POLICY.internal_write,
     ),
     external_commit: normalizeDisposition(
-      map.external_commit,
+      rawPolicy.external_commit,
       DEFAULT_EXTERNAL_EFFECT_POLICY.external_commit,
     ),
     financial_commit: normalizeDisposition(
-      map.financial_commit,
+      rawPolicy.financial_commit,
       DEFAULT_EXTERNAL_EFFECT_POLICY.financial_commit,
     ),
   };
+}
+
+function resolveCallPolicyEffectClass(
+  callPolicy: unknown,
+  shortName: string,
+): ConnectorEffectClass | null {
+  if (!isJsonObject(callPolicy)) return null;
+  const actionPolicies = callPolicy.action_policies;
+  if (!isJsonObject(actionPolicies)) return null;
+  const override = actionPolicies[shortName];
+  if (!isJsonObject(override)) return null;
+  const explicit = parseEffectClass(override.effect_class);
+  if (explicit) return explicit;
+  if (override.outbox_required === true) return "external_commit";
+  if (override.read_only === true) return "read";
+  return null;
 }
 
 function resolveActionEffectClass(
@@ -184,37 +221,11 @@ function resolveActionEffectClass(
     ? fullAction.slice(`connector.${connector.name}.`.length)
     : fullAction;
   const resolvedMap = connector.action_effect_classes;
-  if (resolvedMap && typeof resolvedMap === "object") {
-    const serverEff = resolvedMap[fullAction] ?? resolvedMap[shortName];
-    if (
-      serverEff === "read" ||
-      serverEff === "internal_write" ||
-      serverEff === "external_commit" ||
-      serverEff === "financial_commit"
-    ) {
-      return serverEff;
-    }
+  if (isJsonObject(resolvedMap)) {
+    const serverEff = parseEffectClass(resolvedMap[fullAction] ?? resolvedMap[shortName]);
+    if (serverEff) return serverEff;
   }
-  const actionPolicies = (connector.call_policy as Record<string, unknown> | undefined)
-    ?.action_policies;
-  if (actionPolicies && typeof actionPolicies === "object") {
-    const override = (actionPolicies as Record<string, unknown>)[shortName];
-    if (override && typeof override === "object") {
-      const ov = override as Record<string, unknown>;
-      const eff = ov.effect_class;
-      if (
-        eff === "read" ||
-        eff === "internal_write" ||
-        eff === "external_commit" ||
-        eff === "financial_commit"
-      ) {
-        return eff;
-      }
-      if (ov.outbox_required === true) return "external_commit";
-      if (ov.read_only === true) return "read";
-    }
-  }
-  return "external_commit";
+  return resolveCallPolicyEffectClass(connector.call_policy, shortName) ?? "external_commit";
 }
 
 function evaluateEffectDispositionsForGrantedActions(
@@ -236,6 +247,202 @@ function evaluateEffectDispositionsForGrantedActions(
   return { allDenied, anyRequiresApproval };
 }
 
+function collectConnectorGrants(
+  grantBindings: readonly PolicyBindingItem[],
+  connectorName: string,
+  resource: string,
+  candidateActions: readonly string[],
+): {
+  grantedList: string[];
+  connectorGrantBindings: PolicyBindingItem[];
+  hasRequireApproval: boolean;
+} {
+  const matchedPatterns = new Set<string>();
+  const connectorGrantBindings: PolicyBindingItem[] = [];
+  let hasRequireApproval = false;
+
+  for (const b of grantBindings) {
+    if (!resourceMatches(b.resource_scope, resource)) continue;
+    const matchedStmts = b.statements.filter(
+      (s) =>
+        GRANT_LIKE_EFFECTS.has(s.effect) &&
+        resourceMatches(s.resource_pattern, resource) &&
+        actionAppliesToConnector(s.action_pattern, connectorName, candidateActions),
+    );
+    if (matchedStmts.length === 0) continue;
+    for (const st of matchedStmts) {
+      matchedPatterns.add(st.action_pattern);
+      if (st.effect === "require_approval") {
+        hasRequireApproval = true;
+      }
+    }
+    if (isConnectorDedicatedGrantBinding(b, connectorName)) {
+      connectorGrantBindings.push(b);
+    }
+  }
+
+  return {
+    grantedList: Array.from(matchedPatterns),
+    connectorGrantBindings,
+    hasRequireApproval,
+  };
+}
+
+function hasExplicitConnectorDeny(
+  subjBindings: readonly PolicyBindingItem[],
+  resource: string,
+  targets: readonly string[],
+): boolean {
+  return subjBindings.some(
+    (b) =>
+      resourceMatches(b.resource_scope, resource) &&
+      b.statements.some(
+        (s) =>
+          s.effect === "deny" &&
+          resourceMatches(s.resource_pattern, resource) &&
+          targets.some((target) => patternCoversOrMatches(target, s.action_pattern)),
+      ),
+  );
+}
+
+function boundaryCoversTargets(
+  binding: PolicyBindingItem,
+  resource: string,
+  targets: readonly string[],
+): boolean {
+  if (!resourceMatches(binding.resource_scope, resource)) return false;
+  return targets.every((target) =>
+    binding.statements.some(
+      (s) =>
+        GRANT_LIKE_EFFECTS.has(s.effect) &&
+        resourceMatches(s.resource_pattern, resource) &&
+        patternCoversOrMatches(target, s.action_pattern),
+    ),
+  );
+}
+
+function boundaryRequiresApproval(
+  binding: PolicyBindingItem,
+  resource: string,
+  targets: readonly string[],
+): boolean {
+  if (!resourceMatches(binding.resource_scope, resource)) return false;
+  return binding.statements.some(
+    (s) =>
+      s.effect === "require_approval" &&
+      resourceMatches(s.resource_pattern, resource) &&
+      targets.some((target) => patternCoversOrMatches(target, s.action_pattern)),
+  );
+}
+
+function evaluateBoundaryRestrictions(
+  boundaryBindings: readonly PolicyBindingItem[],
+  resource: string,
+  targets: readonly string[],
+  policyById: ReadonlyMap<string, PolicyItem>,
+): {
+  restrictingBoundaryBindings: PolicyBindingItem[];
+  restrictingBoundaryPolicies: PolicyItem[];
+  hasRequireApproval: boolean;
+} {
+  const restrictingBoundaryBindings: PolicyBindingItem[] = [];
+  const restrictingBoundaryPolicies: PolicyItem[] = [];
+  let hasRequireApproval = false;
+
+  for (const b of boundaryBindings) {
+    if (boundaryRequiresApproval(b, resource, targets)) {
+      hasRequireApproval = true;
+    }
+    if (!boundaryCoversTargets(b, resource, targets)) {
+      restrictingBoundaryBindings.push(b);
+      const pol = policyById.get(b.policy_id);
+      if (pol) restrictingBoundaryPolicies.push(pol);
+    }
+  }
+
+  return {
+    restrictingBoundaryBindings,
+    restrictingBoundaryPolicies,
+    hasRequireApproval,
+  };
+}
+
+function resolveAccessStatus(params: {
+  hasExplicitDeny: boolean;
+  hasGrants: boolean;
+  allEffectsDenied: boolean;
+  hasBoundaryRestrictions: boolean;
+  requiresApproval: boolean;
+}): EffectiveEmployeeAccess["status"] {
+  if (params.hasExplicitDeny) return "denied";
+  if (!params.hasGrants) return "none";
+  if (params.allEffectsDenied) return "blocked_effect_policy";
+  if (params.hasBoundaryRestrictions) return "blocked_boundary";
+  if (params.requiresApproval) return "requires_approval";
+  return "allowed";
+}
+
+function computeAgentConnectorAccess(params: {
+  agent: AgentItem;
+  connector: ConnectorItem;
+  resource: string;
+  candidateActions: readonly string[];
+  effectPolicy: ExternalEffectPolicy;
+  policyById: ReadonlyMap<string, PolicyItem>;
+  bindings: readonly PolicyBindingItem[];
+}): EffectiveEmployeeAccess {
+  const { agent, connector, resource, candidateActions, effectPolicy, policyById, bindings } =
+    params;
+  const subjectId = `agent:${agent.agent_id}`;
+  const subjBindings = bindings.filter((b) => b.subject_id === subjectId);
+
+  const grants = collectConnectorGrants(
+    subjBindings.filter((b) => b.binding_kind === "grant"),
+    connector.name,
+    resource,
+    candidateActions,
+  );
+  const targetsToCheck = grants.grantedList.length > 0 ? grants.grantedList : candidateActions;
+  const hasExplicitDeny = hasExplicitConnectorDeny(subjBindings, resource, targetsToCheck);
+  const boundaryEval = evaluateBoundaryRestrictions(
+    subjBindings.filter((b) => b.binding_kind === "boundary"),
+    resource,
+    targetsToCheck,
+    policyById,
+  );
+  const effectEval =
+    grants.grantedList.length > 0
+      ? evaluateEffectDispositionsForGrantedActions(
+          connector,
+          candidateActions,
+          grants.grantedList,
+          effectPolicy,
+        )
+      : { allDenied: false, anyRequiresApproval: false };
+
+  const status = resolveAccessStatus({
+    hasExplicitDeny,
+    hasGrants: grants.grantedList.length > 0,
+    allEffectsDenied: effectEval.allDenied,
+    hasBoundaryRestrictions: boundaryEval.restrictingBoundaryBindings.length > 0,
+    requiresApproval:
+      grants.hasRequireApproval ||
+      boundaryEval.hasRequireApproval ||
+      effectEval.anyRequiresApproval,
+  });
+
+  return {
+    agent,
+    subjectId,
+    status,
+    grantedPatterns: grants.grantedList,
+    connectorGrantBindingIds: grants.connectorGrantBindings.map((b) => b.binding_id),
+    connectorGrantBindings: grants.connectorGrantBindings,
+    restrictingBoundaryBindings: boundaryEval.restrictingBoundaryBindings,
+    restrictingBoundaryPolicies: boundaryEval.restrictingBoundaryPolicies,
+  };
+}
+
 export function computeEffectiveConnectorAccess(params: {
   connector: ConnectorItem;
   agents: readonly AgentItem[];
@@ -254,125 +461,17 @@ export function computeEffectiveConnectorAccess(params: {
 
   return agents
     .filter((a) => a.status !== "retired")
-    .map((agent) => {
-      const subjectId = `agent:${agent.agent_id}`;
-      const subjBindings = bindings.filter((b) => b.subject_id === subjectId);
-
-      const grantBindings = subjBindings.filter((b) => b.binding_kind === "grant");
-      const matchedPatterns = new Set<string>();
-      const connectorGrantBindings: PolicyBindingItem[] = [];
-      let hasRequireApprovalStatement = false;
-      for (const b of grantBindings) {
-        const matchedStmts = b.statements.filter(
-          (s) =>
-            GRANT_LIKE_EFFECTS.has(s.effect) &&
-            resourceMatches(b.resource_scope, resource) &&
-            resourceMatches(s.resource_pattern, resource) &&
-            actionAppliesToConnector(s.action_pattern, connector.name, candidateActions),
-        );
-        if (matchedStmts.length > 0) {
-          for (const st of matchedStmts) {
-            matchedPatterns.add(st.action_pattern);
-            if (st.effect === "require_approval") {
-              hasRequireApprovalStatement = true;
-            }
-          }
-          if (isConnectorDedicatedGrantBinding(b, connector.name)) {
-            connectorGrantBindings.push(b);
-          }
-        }
-      }
-
-      const grantedList = Array.from(matchedPatterns);
-      const targetsToCheck = grantedList.length > 0 ? grantedList : candidateActions;
-
-      const hasExplicitDeny = subjBindings.some((b) =>
-        b.statements.some(
-          (s) =>
-            s.effect === "deny" &&
-            resourceMatches(b.resource_scope, resource) &&
-            resourceMatches(s.resource_pattern, resource) &&
-            targetsToCheck.some(
-              (target) =>
-                actionPatternCoveredBy(target, s.action_pattern) ||
-                actionMatches(s.action_pattern, target),
-            ),
-        ),
-      );
-
-      const boundaryBindings = subjBindings.filter((b) => b.binding_kind === "boundary");
-      const restrictingBoundaryBindings: PolicyBindingItem[] = [];
-      const restrictingBoundaryPolicies: PolicyItem[] = [];
-      for (const b of boundaryBindings) {
-        const coversAll = targetsToCheck.every((target) =>
-          b.statements.some(
-            (s) =>
-              GRANT_LIKE_EFFECTS.has(s.effect) &&
-              resourceMatches(b.resource_scope, resource) &&
-              resourceMatches(s.resource_pattern, resource) &&
-              (actionPatternCoveredBy(target, s.action_pattern) ||
-                actionMatches(s.action_pattern, target)),
-          ),
-        );
-        if (
-          b.statements.some(
-            (s) =>
-              s.effect === "require_approval" &&
-              resourceMatches(b.resource_scope, resource) &&
-              resourceMatches(s.resource_pattern, resource) &&
-              targetsToCheck.some(
-                (target) =>
-                  actionPatternCoveredBy(target, s.action_pattern) ||
-                  actionMatches(s.action_pattern, target),
-              ),
-          )
-        ) {
-          hasRequireApprovalStatement = true;
-        }
-        if (!coversAll) {
-          restrictingBoundaryBindings.push(b);
-          const pol = policyById.get(b.policy_id);
-          if (pol) restrictingBoundaryPolicies.push(pol);
-        }
-      }
-
-      const effectEval =
-        matchedPatterns.size > 0
-          ? evaluateEffectDispositionsForGrantedActions(
-              connector,
-              candidateActions,
-              grantedList,
-              effectPolicy,
-            )
-          : { allDenied: false, anyRequiresApproval: false };
-
-      let status: EffectiveEmployeeAccess["status"] = "none";
-      if (hasExplicitDeny) {
-        status = "denied";
-      } else if (matchedPatterns.size > 0 && effectEval.allDenied) {
-        status = "blocked_effect_policy";
-      } else if (matchedPatterns.size > 0 && restrictingBoundaryBindings.length > 0) {
-        status = "blocked_boundary";
-      } else if (
-        matchedPatterns.size > 0 &&
-        (hasRequireApprovalStatement || effectEval.anyRequiresApproval)
-      ) {
-        status = "requires_approval";
-      } else if (matchedPatterns.size > 0) {
-        status = "allowed";
-      }
-
-      return {
+    .map((agent) =>
+      computeAgentConnectorAccess({
         agent,
-        subjectId,
-        status,
-        grantedPatterns: grantedList,
-        connectorGrantBindingIds: connectorGrantBindings.map((b) => b.binding_id),
-        connectorGrantBindings,
-        restrictingBoundaryBindings,
-        restrictingBoundaryPolicies,
-      };
-    });
+        connector,
+        resource,
+        candidateActions,
+        effectPolicy,
+        policyById,
+        bindings,
+      }),
+    );
 }
 
 export function arePatternsBlockedByBoundaries(
@@ -382,19 +481,7 @@ export function arePatternsBlockedByBoundaries(
 ): boolean {
   const resource = `connector:${connectorName}`;
   const boundaryBindings = subjectBindings.filter((b) => b.binding_kind === "boundary");
-  return boundaryBindings.some(
-    (b) =>
-      !actionPatterns.every((target) =>
-        b.statements.some(
-          (s) =>
-            GRANT_LIKE_EFFECTS.has(s.effect) &&
-            resourceMatches(b.resource_scope, resource) &&
-            resourceMatches(s.resource_pattern, resource) &&
-            (actionPatternCoveredBy(target, s.action_pattern) ||
-              actionMatches(s.action_pattern, target)),
-        ),
-      ),
-  );
+  return boundaryBindings.some((b) => !boundaryCoversTargets(b, resource, actionPatterns));
 }
 
 export function resolvePermissionPresetsForConnector(

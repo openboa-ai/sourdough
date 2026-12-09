@@ -12,18 +12,160 @@ import {
   Textarea,
   TextField,
 } from "@openboa/yogurt";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
+import type { SourdoughAdminClient } from "../api/client";
 import { openExternalUrl } from "../api/desktopBridge";
-import type { LedgerAuthority } from "../api/types";
+import type { ConnectorItem, JsonObject, LedgerAuthority } from "../api/types";
 import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
 import { useCompany } from "../state/companyStore";
 import { isDesktopWebView } from "../state/format";
+import styles from "./Pages.module.css";
 
 const EDIT_LEDGER_AUTHORITY_OPTIONS = [
   { id: "none", label: "None (non-ledger)" },
   { id: "simulated", label: "Simulated (isolated from ledger)" },
   { id: "authoritative", label: "Authoritative (Corporate Ledger eligible, L5 gated)" },
 ];
+
+function isJsonObject(value: unknown): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isLedgerAuthority(value: string): value is LedgerAuthority {
+  return value === "none" || value === "simulated" || value === "authoritative";
+}
+
+function readCallPolicyFlag(callPolicy: unknown, key: string): boolean {
+  if (!isJsonObject(callPolicy)) return false;
+  return Boolean(callPolicy[key]);
+}
+
+function parseConfigPatchJson(raw: string): { ok: true; value: JsonObject } | { ok: false } {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return { ok: true, value: isJsonObject(parsed) ? parsed : {} };
+  } catch {
+    return { ok: false };
+  }
+}
+
+async function maybeRotateSecret(params: {
+  client: SourdoughAdminClient;
+  connectorName: string;
+  secretRef: string;
+  secretValue: string;
+  onStored: (nextRef: string) => void;
+}): Promise<string> {
+  const trimmedRef = params.secretRef.trim();
+  const trimmedValue = params.secretValue.trim();
+  if (!trimmedValue) return trimmedRef;
+  const targetRef = trimmedRef || `${params.connectorName}_token`;
+  const stored = await params.client.putSecret(targetRef, trimmedValue);
+  const resolvedRef = stored?.secret_ref || targetRef;
+  params.onStored(resolvedRef);
+  return resolvedRef;
+}
+
+function AppSettingsHero({
+  connector,
+  offline,
+  onReconnectOauth,
+  onTest,
+  onSync,
+}: {
+  connector: ConnectorItem;
+  offline: boolean;
+  onReconnectOauth: () => void;
+  onTest: () => void;
+  onSync: () => void;
+}) {
+  return (
+    <div className="sd-identity-hero">
+      <div>
+        <h1 className="sd-md-h1 sd-m-0">{connector.name}</h1>
+        <Inline gap={8} align="center" wrap>
+          <span className="sd-muted-small sd-mono">
+            {connector.adapter_type} · {connector.auth_kind} · {connector.inbound_mode}
+          </span>
+          {connector.auth_kind !== "none" && (
+            <Badge tone={connector.secret_present ? "success" : "warning"} dot={false}>
+              {connector.secret_present ? "Secret stored" : "Secret missing"}
+            </Badge>
+          )}
+          {connector.stream_status && (
+            <Badge tone={connector.stream_status === "connected" ? "success" : "warning"} dot>
+              Stream: {connector.stream_status}
+            </Badge>
+          )}
+        </Inline>
+      </div>
+      <div className="sd-section-actions">
+        <Status
+          tone={connector.status === "active" ? "success" : "warning"}
+          label={connector.status}
+        />
+        {connector.auth_kind === "oauth2" && (
+          <Button
+            type="button"
+            emphasis="quiet"
+            size="compact"
+            disabled={offline}
+            onClick={onReconnectOauth}
+          >
+            Authorize OAuth
+          </Button>
+        )}
+        <Button type="button" emphasis="quiet" size="compact" disabled={offline} onClick={onTest}>
+          Test
+        </Button>
+        <Button type="button" emphasis="quiet" size="compact" disabled={offline} onClick={onSync}>
+          Sync
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function PendingPinsCard({
+  pendingPins,
+  offline,
+  onApprove,
+}: {
+  pendingPins: ReadonlyArray<{ name: string; summary?: string; sha256: string }>;
+  offline: boolean;
+  onApprove: () => void;
+}) {
+  return (
+    <Card
+      title="Pending tool schema pins"
+      description="Confirm SHA-256 digests before updating pinned tools."
+      headerAction={
+        <Button
+          type="button"
+          emphasis="filled"
+          tone="brand"
+          size="compact"
+          disabled={offline}
+          onClick={onApprove}
+        >
+          Approve &amp; Pin ({pendingPins.length})
+        </Button>
+      }
+    >
+      <Stack gap={6}>
+        {pendingPins.map((tool) => (
+          <Inline key={tool.name} justify="between" gap={12}>
+            <span className="sd-label sd-mono">
+              {tool.name}
+              {tool.summary ? ` — ${tool.summary}` : ""}
+            </span>
+            <Text variant="meta">{tool.sha256.slice(0, 16)}…</Text>
+          </Inline>
+        ))}
+      </Stack>
+    </Card>
+  );
+}
 
 export function AppSettingsPage({ connectorName }: { connectorName: string }) {
   const { connected, baseUrl, client, data, goBack, refreshAll, pushToast } = useCompany();
@@ -47,17 +189,21 @@ export function AppSettingsPage({ connectorName }: { connectorName: string }) {
   const [secretRef, setSecretRef] = useState(connector?.secret_ref ?? "");
   const [secretValue, setSecretValue] = useState("");
   const [allowHttp, setAllowHttp] = useState(
-    Boolean((connector?.call_policy as Record<string, unknown> | undefined)?.allow_http),
+    readCallPolicyFlag(connector?.call_policy, "allow_http"),
   );
   const [allowPrivateIps, setAllowPrivateIps] = useState(
-    Boolean((connector?.call_policy as Record<string, unknown> | undefined)?.allow_private_ips),
+    readCallPolicyFlag(connector?.call_policy, "allow_private_ips"),
   );
-  const [configJson, setConfigJson] = useState(() =>
-    JSON.stringify(connector?.config ?? {}, null, 2),
-  );
-  useEffect(() => {
-    setConfigJson(JSON.stringify(connector?.config ?? {}, null, 2));
-  }, [connector?.connector_id, connector?.config]);
+
+  const serverConfigJson = JSON.stringify(connector?.config ?? {}, null, 2);
+  const configSourceKey = `${connector?.connector_id ?? ""}:${serverConfigJson}`;
+  const [configDraft, setConfigDraft] = useState<{ key: string; value: string }>(() => ({
+    key: configSourceKey,
+    value: serverConfigJson,
+  }));
+  const configJson = configDraft.key === configSourceKey ? configDraft.value : serverConfigJson;
+  const setConfigJson = (value: string) => setConfigDraft({ key: configSourceKey, value });
+
   const [pendingPins, setPendingPins] = useState<Array<{
     name: string;
     summary?: string;
@@ -78,26 +224,23 @@ export function AppSettingsPage({ connectorName }: { connectorName: string }) {
 
   const executeSave = async () => {
     if (!client || !connected) return;
-    let parsedConfig: Record<string, unknown> = {};
-    try {
-      const parsed: unknown = JSON.parse(configJson);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        parsedConfig = parsed as Record<string, unknown>;
-      }
-    } catch {
+    const parsed = parseConfigPatchJson(configJson);
+    if (!parsed.ok) {
       pushToast("Config patch must be valid JSON.");
       return;
     }
     setSaving(true);
     try {
-      const targetSecretRef = secretRef.trim() || `${connector.name}_token`;
-      let nextSecretRef = secretRef.trim();
-      if (secretValue.trim()) {
-        const stored = await client.putSecret(targetSecretRef, secretValue.trim());
-        nextSecretRef = stored?.secret_ref || targetSecretRef;
-        setSecretRef(nextSecretRef);
-        setSecretValue("");
-      }
+      const nextSecretRef = await maybeRotateSecret({
+        client,
+        connectorName: connector.name,
+        secretRef,
+        secretValue,
+        onStored: (resolvedRef) => {
+          setSecretRef(resolvedRef);
+          setSecretValue("");
+        },
+      });
       await client.patchConnector(connector.name, {
         ledger_authority: ledgerAuthority,
         target_binding: { account_label: accountLabel.trim() },
@@ -105,7 +248,7 @@ export function AppSettingsPage({ connectorName }: { connectorName: string }) {
           allow_http: allowHttp,
           allow_private_ips: allowPrivateIps,
         },
-        ...(Object.keys(parsedConfig).length > 0 ? { config: parsedConfig } : {}),
+        ...(Object.keys(parsed.value).length > 0 ? { config: parsed.value } : {}),
         ...(nextSecretRef ? { secret_ref: nextSecretRef } : {}),
       });
       pushToast(`Updated '${connector.name}' settings.`);
@@ -197,103 +340,32 @@ export function AppSettingsPage({ connectorName }: { connectorName: string }) {
 
   return (
     <div className="sd-stage-narrow">
-      <div className="sd-identity-hero">
-        <div>
-          <h1 className="sd-md-h1" style={{ margin: 0 }}>
-            {connector.name}
-          </h1>
-          <Inline gap={8} align="center" wrap>
-            <span className="sd-muted-small sd-mono">
-              {connector.adapter_type} · {connector.auth_kind} · {connector.inbound_mode}
-            </span>
-            {connector.auth_kind !== "none" && (
-              <Badge tone={connector.secret_present ? "success" : "warning"} dot={false}>
-                {connector.secret_present ? "Secret stored" : "Secret missing"}
-              </Badge>
-            )}
-            {connector.stream_status && (
-              <Badge tone={connector.stream_status === "connected" ? "success" : "warning"} dot>
-                Stream: {connector.stream_status}
-              </Badge>
-            )}
-          </Inline>
-        </div>
-        <div className="sd-section-actions">
-          <Status
-            tone={connector.status === "active" ? "success" : "warning"}
-            label={connector.status}
-          />
-          {connector.auth_kind === "oauth2" && (
-            <Button
-              type="button"
-              emphasis="quiet"
-              size="compact"
-              disabled={offline}
-              onClick={() => void handleReconnectOauth()}
-            >
-              Authorize OAuth
-            </Button>
-          )}
-          <Button
-            type="button"
-            emphasis="quiet"
-            size="compact"
-            disabled={offline}
-            onClick={() => void handleTest()}
-          >
-            Test
-          </Button>
-          <Button
-            type="button"
-            emphasis="quiet"
-            size="compact"
-            disabled={offline}
-            onClick={() => void handleSyncPreview()}
-          >
-            Sync
-          </Button>
-        </div>
-      </div>
+      <AppSettingsHero
+        connector={connector}
+        offline={offline}
+        onReconnectOauth={() => void handleReconnectOauth()}
+        onTest={() => void handleTest()}
+        onSync={() => void handleSyncPreview()}
+      />
 
       {pendingPins && (
-        <Card
-          title="Pending tool schema pins"
-          description="Confirm SHA-256 digests before updating pinned tools."
-          headerAction={
-            <Button
-              type="button"
-              emphasis="filled"
-              tone="brand"
-              size="compact"
-              disabled={offline}
-              onClick={() => void handleApprovePins()}
-            >
-              Approve &amp; Pin ({pendingPins.length})
-            </Button>
-          }
-        >
-          <Stack gap={6}>
-            {pendingPins.map((tool) => (
-              <Inline key={tool.name} justify="between" gap={12}>
-                <span className="sd-label sd-mono">
-                  {tool.name}
-                  {tool.summary ? ` — ${tool.summary}` : ""}
-                </span>
-                <Text variant="meta">{tool.sha256.slice(0, 16)}…</Text>
-              </Inline>
-            ))}
-          </Stack>
-        </Card>
+        <PendingPinsCard
+          pendingPins={pendingPins}
+          offline={offline}
+          onApprove={() => void handleApprovePins()}
+        />
       )}
 
-      <section className="sd-card-block" style={{ gap: 16 }}>
+      <section className={`sd-card-block ${styles.spaciousCard}`}>
         <div className="sd-radio-cards">
           <Select
             id="edit-conn-ledger-authority"
             label="Ledger authority"
             options={EDIT_LEDGER_AUTHORITY_OPTIONS}
             value={ledgerAuthority}
-            onValueChange={(next) => setLedgerAuthority(next as LedgerAuthority)}
+            onValueChange={(next) => {
+              if (isLedgerAuthority(next)) setLedgerAuthority(next);
+            }}
           />
           <TextField
             id="edit-conn-target-account"

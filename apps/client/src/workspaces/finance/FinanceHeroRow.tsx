@@ -44,12 +44,11 @@ function UsageSparkline({ points }: { points: readonly number[] }) {
       </svg>
     );
   }
-  const coords = points.map((v, i) => {
-    const x = (i / (points.length - 1)) * 156 + 2;
-    const y = 24 - (v / max) * 20;
-    return `${x.toFixed(1)},${y.toFixed(1)}`;
-  });
-  const last = coords[coords.length - 1].split(",");
+  const pointsXY = points.map((v, i) => ({
+    x: ((i / (points.length - 1)) * 156 + 2).toFixed(1),
+    y: (24 - (v / max) * 20).toFixed(1),
+  }));
+  const lastPoint = pointsXY.at(-1);
   return (
     <svg className="sd-sparkline-svg" viewBox="0 0 160 28" aria-hidden="true">
       <polyline
@@ -58,9 +57,9 @@ function UsageSparkline({ points }: { points: readonly number[] }) {
         strokeWidth="1.4"
         strokeLinejoin="round"
         strokeLinecap="round"
-        points={coords.join(" ")}
+        points={pointsXY.map((p) => `${p.x},${p.y}`).join(" ")}
       />
-      <circle cx={last[0]} cy={last[1]} r="2.2" fill="var(--yg-text)" />
+      {lastPoint && <circle cx={lastPoint.x} cy={lastPoint.y} r="2.2" fill="var(--yg-text)" />}
     </svg>
   );
 }
@@ -169,7 +168,7 @@ export function FinanceHeroRow({
         <span className="sd-hero-amount sd-tabular">
           <MetricValue value={`${cacheHitPct}%`} />
         </span>
-        <div className="sd-seg-compact" style={{ marginBlock: 2 }}>
+        <div className="sd-seg-compact sd-mt-2 sd-mb-2">
           <Progress
             label={`Cache efficiency ${cacheHitPct}%`}
             presentation="segmented"

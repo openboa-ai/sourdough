@@ -8,6 +8,7 @@ import {
   humanActorName,
   normalizeAgentId,
 } from "../../state/format";
+import styles from "./WorkDetail.module.css";
 
 export interface WorkActivityThreadProps {
   entries: WorkEntryItem[];
@@ -34,17 +35,13 @@ export function WorkActivityThread({
       {entries.length === 0 ? (
         <span className="sd-muted-small">No comments, status updates, or feedback yet.</span>
       ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        <div className="sd-stack-8">
           {entries.map((entry) => {
             const aid = normalizeAgentId(entry.author_id);
             return (
-              <div
-                key={entry.entry_id}
-                className="sd-carved-well"
-                style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "10px 12px" }}
-              >
+              <div key={entry.entry_id} className={`sd-carved-well ${styles.entryCard}`}>
                 {aid && <AgentAvatar {...avatarPropsForAgent(aid, agents)} size={24} label="" />}
-                <div style={{ flex: 1, minWidth: 0 }}>
+                <div className="sd-flex-1">
                   <div className="sd-attention-top">
                     <span className="sd-label">
                       {humanActorName(entry.author_id, agents)}{" "}

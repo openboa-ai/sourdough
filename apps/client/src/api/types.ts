@@ -33,31 +33,36 @@ export type SystemSectionId = "settings" | "policies" | "audit" | "backup";
 export type ViewLayout = "metrics" | "table" | "series" | "json" | "markdown" | "progress";
 
 export interface DirectCeoPrefill {
-  contextLabel?: string;
-  initialText?: string;
-  urgent?: boolean;
-  createGoal?: boolean;
+  contextLabel?: string | undefined;
+  initialText?: string | undefined;
+  urgent?: boolean | undefined;
+  createGoal?: boolean | undefined;
 }
 
 export type Route =
-  | { kind: "company"; tab?: CompanyTabId; mode?: FleetLayoutMode }
-  | { kind: "decisions"; selectedId?: string; mode?: DecisionsMode }
-  | { kind: "missions"; view?: WorkViewMode }
+  | { kind: "company"; tab?: CompanyTabId | undefined; mode?: FleetLayoutMode | undefined }
+  | { kind: "decisions"; selectedId?: string | undefined; mode?: DecisionsMode | undefined }
+  | { kind: "missions"; view?: WorkViewMode | undefined }
   | { kind: "work_detail"; workId: string }
-  | { kind: "work_new"; parentId?: string }
-  | { kind: "employee"; agentId: string; tab?: EmployeeDeskTab }
-  | { kind: "direct_ceo"; prefill?: DirectCeoPrefill }
+  | { kind: "work_new"; parentId?: string | undefined }
+  | { kind: "employee"; agentId: string; tab?: EmployeeDeskTab | undefined }
+  | { kind: "direct_ceo"; prefill?: DirectCeoPrefill | undefined }
   | { kind: "diff_review"; workId: string }
-  | { kind: "shift_trace"; shiftId: string; agentId?: string }
-  | { kind: "charter"; agentId?: string }
-  | { kind: "apps"; tab?: AppsTabId }
+  | { kind: "shift_trace"; shiftId: string; agentId?: string | undefined }
+  | { kind: "charter"; agentId?: string | undefined }
+  | { kind: "apps"; tab?: AppsTabId | undefined }
   | { kind: "app_view"; connectorName: string; viewId: string }
   | { kind: "company_widget"; widgetPath: string }
   | { kind: "app_connect" }
   | { kind: "app_settings"; connectorName: string }
   | { kind: "finance" }
-  | { kind: "repo"; path?: string; mode?: RepoTabMode; filter?: string }
-  | { kind: "system"; section?: SystemSectionId };
+  | {
+      kind: "repo";
+      path?: string | undefined;
+      mode?: RepoTabMode | undefined;
+      filter?: string | undefined;
+    }
+  | { kind: "system"; section?: SystemSectionId | undefined };
 
 export interface ActiveAppView {
   connectorName: string;
@@ -74,8 +79,8 @@ export interface SavedCompanyEntry {
 
 export type FullscreenInspector =
   | { kind: "diff"; workId: string }
-  | { kind: "trace"; shiftId: string; agentId?: string }
-  | { kind: "authority"; agentId?: string };
+  | { kind: "trace"; shiftId: string; agentId?: string | undefined }
+  | { kind: "authority"; agentId?: string | undefined };
 
 // ---------------------------------------------------------------------------
 // Wire DTOs derived directly from OpenAPI schema.d.ts (components["schemas"])

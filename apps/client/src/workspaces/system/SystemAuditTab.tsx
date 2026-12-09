@@ -2,10 +2,23 @@ import { Button, EmptyResult, SearchField, SegmentedControl, Status } from "@ope
 import { Fragment, useMemo, useState } from "react";
 import { useCompany } from "../../state/companyStore";
 import { formatNsDateTime, humanActorName } from "../../state/format";
+import styles from "./system.module.css";
+
+type AuditOutcomeFilter = "all" | "denied" | "allowed" | "error";
+
+function isAuditOutcomeFilter(value: string): value is AuditOutcomeFilter {
+  return value === "all" || value === "denied" || value === "allowed" || value === "error";
+}
+
+function auditOutcomeTone(outcome: string): "success" | "danger" | "warning" {
+  if (outcome === "allowed") return "success";
+  if (outcome === "denied") return "danger";
+  return "warning";
+}
 
 export function SystemAuditTab() {
   const { data, loadMoreAudit, openShiftTrace } = useCompany();
-  const [auditOutcome, setAuditOutcome] = useState<"all" | "denied" | "allowed" | "error">("all");
+  const [auditOutcome, setAuditOutcome] = useState<AuditOutcomeFilter>("all");
   const [auditQuery, setAuditQuery] = useState("");
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
@@ -30,7 +43,9 @@ export function SystemAuditTab() {
           label="Outcome filter"
           size="compact"
           value={auditOutcome}
-          onValueChange={(next) => setAuditOutcome(next as "all" | "denied" | "allowed" | "error")}
+          onValueChange={(next) => {
+            if (isAuditOutcomeFilter(next)) setAuditOutcome(next);
+          }}
           options={[
             { id: "all", label: "All", count: data.auditEntries.length },
             { id: "denied", label: "Denied" },
@@ -68,6 +83,9 @@ export function SystemAuditTab() {
               <tbody>
                 {filteredAudit.map((e) => {
                   const isOpen = expandedId === e.audit_id;
+                  const shiftId =
+                    typeof e.metadata?.shift_id === "string" ? e.metadata.shift_id : null;
+                  const hasMetadata = Boolean(e.metadata && Object.keys(e.metadata).length > 0);
                   return (
                     <Fragment key={e.audit_id}>
                       <tr
@@ -79,21 +97,12 @@ export function SystemAuditTab() {
                         <td className="sd-mono">{e.action}</td>
                         <td className="sd-mono sd-muted-small">{e.resource}</td>
                         <td data-align="right">
-                          <Status
-                            tone={
-                              e.outcome === "allowed"
-                                ? "success"
-                                : e.outcome === "denied"
-                                  ? "danger"
-                                  : "warning"
-                            }
-                            label={e.outcome}
-                          />
+                          <Status tone={auditOutcomeTone(e.outcome)} label={e.outcome} />
                         </td>
                       </tr>
                       {isOpen && (
                         <tr>
-                          <td colSpan={5} style={{ padding: "8px 13px 12px" }}>
+                          <td colSpan={5} className="sd-pad-card-compact">
                             <dl className="sd-impact-dl">
                               <dt>Audit ID</dt>
                               <dd className="sd-mono">{e.audit_id}</dd>
@@ -107,7 +116,7 @@ export function SystemAuditTab() {
                                   <dd className="sd-mono">{e.trace_id}</dd>
                                 </>
                               )}
-                              {typeof e.metadata?.shift_id === "string" && (
+                              {shiftId && (
                                 <>
                                   <dt>Work cycle</dt>
                                   <dd>
@@ -116,20 +125,17 @@ export function SystemAuditTab() {
                                       emphasis="quiet"
                                       size="compact"
                                       className="sd-mono"
-                                      onClick={() => openShiftTrace(String(e.metadata!.shift_id))}
+                                      onClick={() => openShiftTrace(shiftId)}
                                     >
-                                      {String(e.metadata.shift_id)} →
+                                      {shiftId} →
                                     </Button>
                                   </dd>
                                 </>
                               )}
-                              {e.metadata && Object.keys(e.metadata).length > 0 && (
+                              {hasMetadata && (
                                 <>
                                   <dt>Metadata</dt>
-                                  <dd
-                                    className="sd-mono"
-                                    style={{ whiteSpace: "pre-wrap", fontSize: 12 }}
-                                  >
+                                  <dd className={`sd-mono ${styles.metadataPre}`}>
                                     {JSON.stringify(e.metadata, null, 2)}
                                   </dd>
                                 </>

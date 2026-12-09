@@ -13,6 +13,7 @@ import {
 } from "../state/format";
 import {
   buildCausalTrajectoryLayout,
+  type CausalNodeLayout,
   computeCausalLineage,
   deriveAvatarStateForAgent,
 } from "../state/graph";
@@ -25,6 +26,67 @@ export interface WorkFlowGraphProps {
   onOpenWork: (workId: string) => void;
 }
 
+type TrajectoryViewMode = "graph" | "spine";
+
+interface TrajectoryNodeContext {
+  items: readonly WorkItem[];
+  agents: readonly AgentItem[];
+  shifts: readonly ShiftItem[];
+  activePauses: readonly string[];
+}
+
+function resolveNodeStatus(
+  item: WorkItem,
+  agents: readonly AgentItem[],
+): { label: string; tone: TrajectoryNode["statusTone"] } {
+  if (hasBoardOpenElicitation(item)) {
+    return { label: "Needs input", tone: "warning" };
+  }
+  if (isInternalPeerReview(item, agents)) {
+    return { label: "Peer review", tone: "neutral" };
+  }
+  return humanWorkStatus(item.status);
+}
+
+function buildNodeEyebrow(item: WorkItem): string {
+  const totalTok = item.execution_stats
+    ? item.execution_stats.total_input_tokens + item.execution_stats.total_output_tokens
+    : 0;
+  const parts: string[] = [`P${item.priority}`];
+  if (item.kind === "initiative") parts.push("INITIATIVE");
+  if (totalTok > 0) parts.push(formatCompactTokens(totalTok).toUpperCase());
+  return parts.join(" · ");
+}
+
+function buildTrajectoryNode(node: CausalNodeLayout, ctx: TrajectoryNodeContext): TrajectoryNode {
+  const { item, col, row, x, y, unblocksCount } = node;
+  const statusInfo = resolveNodeStatus(item, ctx.agents);
+  const ownerId = normalizeAgentId(item.assignee_id);
+  const ownerName = humanActorName(item.assignee_id, ctx.agents);
+  const ownerAvatar = ownerId ? avatarPropsForAgent(ownerId, ctx.agents) : undefined;
+  const ownerState = ownerId
+    ? deriveAvatarStateForAgent(ownerId, ctx.items, ctx.shifts, ctx.activePauses, ctx.agents)
+    : "ready";
+
+  return {
+    id: item.work_id,
+    title: item.title,
+    eyebrow: buildNodeEyebrow(item),
+    statusLabel: statusInfo.label,
+    statusTone: statusInfo.tone,
+    ownerName,
+    ...(ownerAvatar?.agent !== undefined ? { ownerAgent: ownerAvatar.agent } : {}),
+    ...(ownerAvatar?.color !== undefined ? { ownerColor: ownerAvatar.color } : {}),
+    ownerState,
+    unblocksCount,
+    active: item.status === "in_progress",
+    col,
+    row,
+    x,
+    y,
+  };
+}
+
 export function WorkFlowGraph({
   items,
   agents,
@@ -33,7 +95,7 @@ export function WorkFlowGraph({
   onOpenWork,
 }: WorkFlowGraphProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [viewMode, setViewMode] = useState<"graph" | "spine">("graph");
+  const [viewMode, setViewMode] = useState<TrajectoryViewMode>("graph");
 
   const layout = useMemo(() => buildCausalTrajectoryLayout(items), [items]);
   const lineageSet = useMemo(
@@ -42,51 +104,13 @@ export function WorkFlowGraph({
   );
 
   const trajectoryNodes = useMemo<TrajectoryNode[]>(() => {
-    return layout.nodes.map(({ item, col, row, x, y, unblocksCount }) => {
-      const statusInfo = hasBoardOpenElicitation(item)
-        ? { label: "Needs input", tone: "warning" as const }
-        : isInternalPeerReview(item, agents)
-          ? { label: "Peer review", tone: "neutral" as const }
-          : humanWorkStatus(item.status);
-      const ownerId = normalizeAgentId(item.assignee_id);
-      const ownerName = humanActorName(item.assignee_id, agents);
-      const ownerAvatar = ownerId ? avatarPropsForAgent(ownerId, agents) : undefined;
-      const ownerState = ownerId
-        ? deriveAvatarStateForAgent(ownerId, items, shifts, activePauses, agents)
-        : "ready";
-
-      const totalTok = item.execution_stats
-        ? item.execution_stats.total_input_tokens + item.execution_stats.total_output_tokens
-        : 0;
-      const eyebrowParts = [
-        `P${item.priority}`,
-        item.kind === "initiative" ? "INITIATIVE" : null,
-        totalTok > 0 ? formatCompactTokens(totalTok).toUpperCase() : null,
-      ].filter(Boolean);
-
-      return {
-        id: item.work_id,
-        title: item.title,
-        eyebrow: eyebrowParts.join(" · "),
-        statusLabel: statusInfo.label,
-        statusTone: statusInfo.tone,
-        ownerName,
-        ownerAgent: ownerAvatar?.agent,
-        ownerColor: ownerAvatar?.color,
-        ownerState,
-        unblocksCount,
-        active: item.status === "in_progress",
-        col,
-        row,
-        x,
-        y,
-      };
-    });
+    const ctx: TrajectoryNodeContext = { items, agents, shifts, activePauses };
+    return layout.nodes.map((node) => buildTrajectoryNode(node, ctx));
   }, [activePauses, agents, items, layout.nodes, shifts]);
 
   if (items.length === 0) {
     return (
-      <div style={{ padding: 32 }}>
+      <div className="sd-p-32">
         <EmptyResult empty="No work items match the current filters." />
       </div>
     );
@@ -115,7 +139,11 @@ export function WorkFlowGraph({
             label="Trajectory presentation"
             size="compact"
             value={viewMode}
-            onValueChange={(next) => setViewMode(next as "graph" | "spine")}
+            onValueChange={(next) => {
+              if (next === "graph" || next === "spine") {
+                setViewMode(next);
+              }
+            }}
             options={[
               { id: "graph", label: "Graph" },
               { id: "spine", label: "Causal Spine" },

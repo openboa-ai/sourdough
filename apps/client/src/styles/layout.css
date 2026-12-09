@@ -1,0 +1,293 @@
+/*
+ * Sourdough Board Client — Shared Layout & Spacing Primitives
+ * Built strictly on @openboa/yogurt (1.0.0) SSOT tokens inside @layer components.yg-patterns.
+ * Eliminates ad-hoc static JSX inline styles across workspaces, pages, and components.
+ */
+
+@layer components.yg-patterns {
+  /* Display & Sizing */
+  .sd-block {
+    display: block;
+  }
+  .sd-contents {
+    display: contents;
+  }
+  .sd-flex-1 {
+    flex: 1 1 0%;
+    min-width: 0;
+  }
+  .sd-min-w-0 {
+    min-width: 0;
+  }
+  .sd-shrink-0 {
+    flex-shrink: 0;
+  }
+  .sd-w-full {
+    width: 100%;
+  }
+
+  /* Vertical Flex Stacks */
+  .sd-stack-3 {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .sd-stack-4 {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .sd-stack-6 {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .sd-stack-8 {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .sd-stack-10 {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .sd-stack-12 {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .sd-stack-14 {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .sd-stack-16 {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .sd-stack-20 {
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+
+  /* Horizontal Flex Rows */
+  .sd-row-4 {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .sd-row-6 {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .sd-row-8 {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .sd-row-10 {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .sd-row-12 {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .sd-row-14 {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  .sd-row-16 {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+  }
+
+  /* Inline Flex Rows */
+  .sd-inline-4 {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .sd-inline-6 {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .sd-inline-8 {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .sd-inline-12 {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  /* Alignment & Wrap Modifiers */
+  .sd-wrap {
+    flex-wrap: wrap;
+  }
+  .sd-between {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .sd-between-start {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+  }
+  .sd-justify-end {
+    justify-content: flex-end;
+  }
+  .sd-align-start {
+    align-items: flex-start;
+  }
+  .sd-align-baseline {
+    align-items: baseline;
+  }
+  .sd-gap-0 {
+    gap: 0;
+  }
+  .sd-gap-6 {
+    gap: 6px;
+  }
+  .sd-gap-8 {
+    gap: 8px;
+  }
+  .sd-gap-10 {
+    gap: 10px;
+  }
+  .sd-gap-12 {
+    gap: 12px;
+  }
+  .sd-gap-16 {
+    gap: 16px;
+  }
+
+  /* Margins */
+  .sd-m-0 {
+    margin: 0;
+  }
+  .sd-mb-0 {
+    margin-block-end: 0;
+  }
+  .sd-mb-2 {
+    margin-block-end: 2px;
+  }
+  .sd-mb-4 {
+    margin-block-end: 4px;
+  }
+  .sd-mb-8 {
+    margin-block-end: 8px;
+  }
+  .sd-mb-12 {
+    margin-block-end: 12px;
+  }
+  .sd-mt-2 {
+    margin-block-start: 2px;
+  }
+  .sd-mt-4 {
+    margin-block-start: 4px;
+  }
+  .sd-mt-6 {
+    margin-block-start: 6px;
+  }
+  .sd-mt-8 {
+    margin-block-start: 8px;
+  }
+  .sd-mt-10 {
+    margin-block-start: 10px;
+  }
+  .sd-mt-12 {
+    margin-block-start: 12px;
+  }
+  .sd-mt-16 {
+    margin-block-start: 16px;
+  }
+
+  /* Padding */
+  .sd-p-0 {
+    padding: 0;
+  }
+  .sd-p-8 {
+    padding: 8px;
+  }
+  .sd-p-10 {
+    padding: 10px;
+  }
+  .sd-p-12 {
+    padding: 12px;
+  }
+  .sd-p-13 {
+    padding: 13px;
+  }
+  .sd-p-14 {
+    padding: 14px;
+  }
+  .sd-p-16 {
+    padding: 16px;
+  }
+  .sd-p-20 {
+    padding: 20px;
+  }
+  .sd-p-24 {
+    padding: 24px;
+  }
+  .sd-p-28 {
+    padding: 28px;
+  }
+  .sd-p-32 {
+    padding: 32px;
+  }
+  .sd-pad-card {
+    padding: 12px 16px;
+  }
+  .sd-pad-card-compact {
+    padding: 8px 13px 12px;
+  }
+  .sd-pad-list-foot {
+    padding: 8px 6px;
+  }
+  .sd-pad-banner-top {
+    padding: 12px 24px 0;
+  }
+  .sd-pt-8 {
+    padding-block-start: 8px;
+  }
+  .sd-pt-10 {
+    padding-block-start: 10px;
+  }
+  .sd-pb-16 {
+    padding-block-end: 16px;
+  }
+
+  /* Surfaces & Text */
+  .sd-recessed-surface {
+    background: var(--yg-z-recessed);
+  }
+  .sd-text-primary {
+    color: var(--yg-text);
+  }
+  .sd-text-muted {
+    color: var(--yg-muted);
+  }
+  .sd-text-danger {
+    color: var(--yg-danger);
+  }
+  .sd-pre-wrap {
+    white-space: pre-wrap;
+  }
+  .sd-overflow-x {
+    overflow-x: auto;
+  }
+}

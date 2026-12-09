@@ -57,6 +57,10 @@ export interface RepoSidebarRailProps {
   onSelectCommit: (c: RepoCommitItem) => void;
 }
 
+function isRepoTabMode(value: string): value is RepoTabMode {
+  return value === "files" || value === "branches" || value === "history";
+}
+
 function toYogurtNodes(nodes: readonly TreeNode[], dirIds: string[]): YogurtTreeNode[] {
   return nodes.map((node) => {
     if (node.isDir) {
@@ -146,7 +150,9 @@ export function RepoSidebarRail({
           label="Repository views"
           presentation="pill"
           value={tab}
-          onValueChange={(next) => onTabChange(next as RepoTabMode)}
+          onValueChange={(next) => {
+            if (isRepoTabMode(next)) onTabChange(next);
+          }}
           items={[
             { id: "files", label: "Files", count: visibleFileCount },
             { id: "branches", label: "Branches", count: branches.length },
@@ -165,9 +171,8 @@ export function RepoSidebarRail({
               onValueChange={onFilterQueryChange}
             />
 
-            <div
-              className="sd-contract-chips"
-              role="group"
+            <fieldset
+              className="yg-fieldset sd-contract-chips"
               aria-label="Company contracts quick-jump"
             >
               {contractFilters.map((filter) => {
@@ -186,7 +191,7 @@ export function RepoSidebarRail({
                   </Button>
                 );
               })}
-            </div>
+            </fieldset>
           </>
         )}
       </div>
@@ -208,9 +213,7 @@ export function RepoSidebarRail({
                 }}
               />
             ) : (
-              <span className="sd-muted-small" style={{ display: "block", padding: 12 }}>
-                No matching files.
-              </span>
+              <span className="sd-muted-small sd-block sd-p-12">No matching files.</span>
             )}
           </div>
 
@@ -228,7 +231,7 @@ export function RepoSidebarRail({
       {tab === "branches" && (
         <div className="sd-split-list-scroll">
           {branches.length === 0 ? (
-            <div style={{ padding: 20 }}>
+            <div className="sd-p-20">
               <EmptyResult empty="No pending work or escalation branches." />
             </div>
           ) : (
@@ -264,7 +267,7 @@ export function RepoSidebarRail({
       {tab === "history" && (
         <div className="sd-split-list-scroll">
           {commits.length === 0 ? (
-            <div style={{ padding: 20 }}>
+            <div className="sd-p-20">
               <EmptyResult empty="No commits recorded yet." />
             </div>
           ) : (

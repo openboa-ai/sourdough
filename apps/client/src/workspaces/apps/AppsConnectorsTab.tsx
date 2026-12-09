@@ -1,9 +1,177 @@
 import { Badge, Button, Card, EmptyResult, Inline, Stack, Status, Text } from "@openboa/yogurt";
 import { useState } from "react";
 import { openExternalUrl } from "../../api/desktopBridge";
+import type { ConnectorCatalogEntry, ConnectorItem } from "../../api/types";
 import { ConsequenceConfirmDialog } from "../../components/ConsequenceConfirmDialog";
 import { useCompany } from "../../state/companyStore";
 import { isDesktopWebView } from "../../state/format";
+
+type PendingPinReview = {
+  connectorName: string;
+  pins: Array<{ name: string; summary?: string; sha256: string }>;
+};
+
+function connectorSecretSummary(c: ConnectorItem): string {
+  if (c.auth_kind === "none") return "";
+  return c.secret_present === false ? " · secret missing" : " · secret stored";
+}
+
+function connectorLedgerBadge(c: ConnectorItem): {
+  tone: "danger" | "warning" | "neutral";
+  label: string;
+} {
+  const tone =
+    c.ledger_authority === "authoritative"
+      ? "danger"
+      : c.ledger_authority === "simulated"
+        ? "warning"
+        : "neutral";
+  const label =
+    c.ledger_authority === "none"
+      ? c.target_binding?.account_label || "non-ledger"
+      : `ledger:${c.ledger_authority}`;
+  return { tone, label };
+}
+
+function connectorStatusProps(
+  c: ConnectorItem,
+  isPaused: boolean,
+): { tone: "danger" | "warning" | "success" | "neutral"; label: string } {
+  if (isPaused) return { tone: "danger", label: "paused" };
+  if (c.auth_kind !== "none" && c.secret_present === false) {
+    return { tone: "warning", label: c.status };
+  }
+  return { tone: c.status === "active" ? "success" : "neutral", label: c.status };
+}
+
+function ConnectorRow({
+  connector: c,
+  catalogEntry: cat,
+  isPaused,
+  offline,
+  onOpenView,
+  onOpenSettings,
+  onStartOauth,
+  onTest,
+  onSync,
+  onRequestRemove,
+}: {
+  connector: ConnectorItem;
+  catalogEntry: ConnectorCatalogEntry | undefined;
+  isPaused: boolean;
+  offline: boolean;
+  onOpenView: (name: string, viewId: string) => void;
+  onOpenSettings: (name: string) => void;
+  onStartOauth: (name: string) => void;
+  onTest: (name: string) => void;
+  onSync: (name: string) => void;
+  onRequestRemove: (name: string) => void;
+}) {
+  const outboundSummary = `${(c.actions ?? []).length} action(s)`;
+  const inboundSummary =
+    c.inbound_mode === "stream" ? `stream (${c.stream_status ?? "starting"})` : c.inbound_mode;
+  const viewsSummary = `${c.views.length} view(s)`;
+  const ledgerBadge = connectorLedgerBadge(c);
+  const statusProps = connectorStatusProps(c, isPaused);
+  const firstView = c.views[0];
+  const supportsOauth = c.auth_kind === "oauth2" || Boolean(cat?.oauth_config);
+
+  return (
+    <tr>
+      <td>
+        <span className="sd-label">{c.name}</span>
+        <span className="sd-acct-subcode">
+          {c.adapter_type} · {c.auth_kind}
+          {connectorSecretSummary(c)}
+        </span>
+      </td>
+      <td>
+        <span className="sd-mono sd-muted-small">
+          Out: {outboundSummary} · In: {inboundSummary} · Views: {viewsSummary}
+        </span>
+      </td>
+      <td>
+        <Badge tone={ledgerBadge.tone} dot={false}>
+          {ledgerBadge.label}
+        </Badge>
+      </td>
+      <td>
+        <Status tone={statusProps.tone} label={statusProps.label} />
+      </td>
+      <td data-align="right">
+        <div className="sd-section-actions sd-justify-end">
+          {firstView && (
+            <Button
+              type="button"
+              emphasis="quiet"
+              size="compact"
+              onClick={() => onOpenView(c.name, firstView.view_id)}
+            >
+              Open
+            </Button>
+          )}
+          <Button
+            type="button"
+            emphasis="quiet"
+            size="compact"
+            onClick={() => onOpenSettings(c.name)}
+          >
+            Configure
+          </Button>
+          {supportsOauth && (
+            <Button
+              type="button"
+              emphasis="quiet"
+              size="compact"
+              disabled={offline}
+              onClick={() => onStartOauth(c.name)}
+            >
+              Authorize
+            </Button>
+          )}
+          <Button
+            type="button"
+            emphasis="quiet"
+            size="compact"
+            disabled={offline}
+            onClick={() => onTest(c.name)}
+          >
+            Test
+          </Button>
+          <Button
+            type="button"
+            emphasis="quiet"
+            size="compact"
+            disabled={offline}
+            onClick={() => onSync(c.name)}
+          >
+            Sync
+          </Button>
+          <Button
+            type="button"
+            emphasis="quiet"
+            tone="danger"
+            size="compact"
+            disabled={offline}
+            onClick={() => onRequestRemove(c.name)}
+          >
+            Remove
+          </Button>
+        </div>
+      </td>
+    </tr>
+  );
+}
+
+function supportsConnectorPinning(
+  connectors: ConnectorItem[],
+  catalog: ConnectorCatalogEntry[],
+  name: string,
+): boolean {
+  const conn = connectors.find((c) => c.name === name);
+  const cat = conn ? catalog.find((a) => a.adapter_type === conn.adapter_type) : undefined;
+  return Boolean(cat?.capabilities.supports_pinning);
+}
 
 export function AppsConnectorsTab() {
   const {
@@ -19,10 +187,7 @@ export function AppsConnectorsTab() {
   } = useCompany();
 
   const [pendingRemoveConnector, setPendingRemoveConnector] = useState<string | null>(null);
-  const [pendingPinReview, setPendingPinReview] = useState<{
-    connectorName: string;
-    pins: Array<{ name: string; summary?: string; sha256: string }>;
-  } | null>(null);
+  const [pendingPinReview, setPendingPinReview] = useState<PendingPinReview | null>(null);
   const offline = !connected || !client;
 
   const handleStartOauth = async (name: string) => {
@@ -39,35 +204,45 @@ export function AppsConnectorsTab() {
     }
   };
 
-  const handleConnectorOp = async (name: string, op: "test" | "sync" | "delete") => {
+  const handleTestConnector = async (name: string) => {
     if (!client || !connected) return;
     try {
-      if (op === "test") {
-        const res = await client.testConnector(name);
-        pushToast(`${name}: ${res.ok ? "Connected" : "Issue"} (${res.detail})`);
-      } else if (op === "sync") {
-        const conn = data.connectors.find((c) => c.name === name);
-        const cat = conn
-          ? data.catalog.find((a) => a.adapter_type === conn.adapter_type)
-          : undefined;
-        if (cat?.capabilities.supports_pinning) {
-          const preview = await client.syncConnector(name, { preview: true });
-          const pins = preview.pending_pins ?? [];
-          if (pins.length > 0) {
-            setPendingPinReview({ connectorName: name, pins });
-            pushToast(`Previewed ${pins.length} tool(s) for '${name}' — review and approve pins.`);
-            return;
-          }
-        }
-        const res = await client.syncConnector(name);
-        pushToast(`Synced ${name}: ${res.actions.length} action(s) verified.`);
-      } else {
-        await client.deleteConnector(name);
-        pushToast(`Disconnected '${name}'.`);
-      }
+      const res = await client.testConnector(name);
+      pushToast(`${name}: ${res.ok ? "Connected" : "Issue"} (${res.detail})`);
       await refreshAll();
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : `Could not ${op} '${name}'.`);
+      pushToast(err instanceof Error ? err.message : `Could not test '${name}'.`);
+    }
+  };
+
+  const handleSyncConnector = async (name: string) => {
+    if (!client || !connected) return;
+    try {
+      if (supportsConnectorPinning(data.connectors, data.catalog, name)) {
+        const preview = await client.syncConnector(name, { preview: true });
+        const pins = preview.pending_pins ?? [];
+        if (pins.length > 0) {
+          setPendingPinReview({ connectorName: name, pins });
+          pushToast(`Previewed ${pins.length} tool(s) for '${name}' — review and approve pins.`);
+          return;
+        }
+      }
+      const res = await client.syncConnector(name);
+      pushToast(`Synced ${name}: ${res.actions.length} action(s) verified.`);
+      await refreshAll();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : `Could not sync '${name}'.`);
+    }
+  };
+
+  const handleDeleteConnector = async (name: string) => {
+    if (!client || !connected) return;
+    try {
+      await client.deleteConnector(name);
+      pushToast(`Disconnected '${name}'.`);
+      await refreshAll();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : `Could not delete '${name}'.`);
     }
   };
 
@@ -91,8 +266,10 @@ export function AppsConnectorsTab() {
     }
   };
 
+  const activePauses = data.status?.active_pauses ?? [];
+
   return (
-    <div className="sd-system-wide" aria-label="Connected external apps">
+    <section className="sd-system-wide" aria-label="Connected external apps">
       {pendingPinReview && (
         <Card
           title={`Approve tool schema pins for "${pendingPinReview.connectorName}"`}
@@ -161,130 +338,21 @@ export function AppsConnectorsTab() {
                 </tr>
               </thead>
               <tbody>
-                {data.connectors.map((c) => {
-                  const cat = data.catalog.find((a) => a.adapter_type === c.adapter_type);
-                  const isPaused = (data.status?.active_pauses ?? []).includes(
-                    `connector:${c.name}`,
-                  );
-                  const outboundSummary = `${(c.actions ?? []).length} action(s)`;
-                  const inboundSummary =
-                    c.inbound_mode === "stream"
-                      ? `stream (${c.stream_status ?? "starting"})`
-                      : c.inbound_mode;
-                  const viewsSummary = `${c.views.length} view(s)`;
-
-                  return (
-                    <tr key={c.connector_id || c.name}>
-                      <td>
-                        <span className="sd-label">{c.name}</span>
-                        <span className="sd-acct-subcode">
-                          {c.adapter_type} · {c.auth_kind}
-                          {c.auth_kind !== "none"
-                            ? c.secret_present === false
-                              ? " · secret missing"
-                              : " · secret stored"
-                            : ""}
-                        </span>
-                      </td>
-                      <td>
-                        <span className="sd-mono sd-muted-small">
-                          Out: {outboundSummary} · In: {inboundSummary} · Views: {viewsSummary}
-                        </span>
-                      </td>
-                      <td>
-                        <Badge
-                          tone={
-                            c.ledger_authority === "authoritative"
-                              ? "danger"
-                              : c.ledger_authority === "simulated"
-                                ? "warning"
-                                : "neutral"
-                          }
-                          dot={false}
-                        >
-                          {c.ledger_authority === "none"
-                            ? c.target_binding?.account_label || "non-ledger"
-                            : `ledger:${c.ledger_authority}`}
-                        </Badge>
-                      </td>
-                      <td>
-                        <Status
-                          tone={
-                            isPaused
-                              ? "danger"
-                              : c.auth_kind !== "none" && c.secret_present === false
-                                ? "warning"
-                                : c.status === "active"
-                                  ? "success"
-                                  : "neutral"
-                          }
-                          label={isPaused ? "paused" : c.status}
-                        />
-                      </td>
-                      <td data-align="right">
-                        <div className="sd-section-actions" style={{ justifyContent: "flex-end" }}>
-                          {c.views.length > 0 && (
-                            <Button
-                              type="button"
-                              emphasis="quiet"
-                              size="compact"
-                              onClick={() => openAppView(c.name, c.views[0].view_id)}
-                            >
-                              Open
-                            </Button>
-                          )}
-                          <Button
-                            type="button"
-                            emphasis="quiet"
-                            size="compact"
-                            onClick={() => openAppSettings(c.name)}
-                          >
-                            Configure
-                          </Button>
-                          {(c.auth_kind === "oauth2" || cat?.oauth_config) && (
-                            <Button
-                              type="button"
-                              emphasis="quiet"
-                              size="compact"
-                              disabled={offline}
-                              onClick={() => void handleStartOauth(c.name)}
-                            >
-                              Authorize
-                            </Button>
-                          )}
-                          <Button
-                            type="button"
-                            emphasis="quiet"
-                            size="compact"
-                            disabled={offline}
-                            onClick={() => void handleConnectorOp(c.name, "test")}
-                          >
-                            Test
-                          </Button>
-                          <Button
-                            type="button"
-                            emphasis="quiet"
-                            size="compact"
-                            disabled={offline}
-                            onClick={() => void handleConnectorOp(c.name, "sync")}
-                          >
-                            Sync
-                          </Button>
-                          <Button
-                            type="button"
-                            emphasis="quiet"
-                            tone="danger"
-                            size="compact"
-                            disabled={offline}
-                            onClick={() => setPendingRemoveConnector(c.name)}
-                          >
-                            Remove
-                          </Button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
+                {data.connectors.map((c) => (
+                  <ConnectorRow
+                    key={c.connector_id || c.name}
+                    connector={c}
+                    catalogEntry={data.catalog.find((a) => a.adapter_type === c.adapter_type)}
+                    isPaused={activePauses.includes(`connector:${c.name}`)}
+                    offline={offline}
+                    onOpenView={openAppView}
+                    onOpenSettings={openAppSettings}
+                    onStartOauth={(name) => void handleStartOauth(name)}
+                    onTest={(name) => void handleTestConnector(name)}
+                    onSync={(name) => void handleSyncConnector(name)}
+                    onRequestRemove={setPendingRemoveConnector}
+                  />
+                ))}
               </tbody>
             </table>
           </div>
@@ -302,9 +370,9 @@ export function AppsConnectorsTab() {
           whatStaysUntouched="Historical ledger entries, audit logs, and /repo commits remain intact."
           confirmLabel="Remove connector"
           tone="danger"
-          onConfirm={() => handleConnectorOp(pendingRemoveConnector, "delete")}
+          onConfirm={() => handleDeleteConnector(pendingRemoveConnector)}
         />
       )}
-    </div>
+    </section>
   );
 }

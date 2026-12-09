@@ -13,6 +13,7 @@ import {
 } from "../../state/format";
 import { deriveAvatarStateForAgent } from "../../state/graph";
 import { AgentGlyph } from "../../ui/AgentGlyph";
+import styles from "./work.module.css";
 
 export interface WorkRoutinesViewProps {
   timers: TimerItem[];
@@ -21,6 +22,88 @@ export interface WorkRoutinesViewProps {
   shifts: ShiftItem[];
   activePauses: string[];
   onOpenEmployeeDesk: (agentId: string) => void;
+}
+
+function RoutineTableRow({
+  timer,
+  agents,
+  workItems,
+  shifts,
+  activePauses,
+  connected,
+  busy,
+  onOpenEmployeeDesk,
+  onCancelRoutine,
+}: {
+  timer: TimerItem;
+  agents: AgentItem[];
+  workItems: WorkItem[];
+  shifts: ShiftItem[];
+  activePauses: string[];
+  connected: boolean;
+  busy: boolean;
+  onOpenEmployeeDesk: (agentId: string) => void;
+  onCancelRoutine: (timerId: string, routineLabel: string) => void;
+}) {
+  const rowOwner = normalizeAgentId(timer.agent_id);
+  const rel = formatFutureRelativeNs(timer.due_at_ns);
+  const isActive = timer.status === "active";
+
+  return (
+    <tr
+      data-clickable={rowOwner ? "true" : undefined}
+      onClick={() => {
+        if (rowOwner) onOpenEmployeeDesk(rowOwner);
+      }}
+    >
+      <td>
+        <span className="sd-label">{timer.label || timer.kind}</span>
+        <span className="sd-acct-subcode">{timer.kind}</span>
+      </td>
+      <td>
+        <div className="sd-agent-identity">
+          {rowOwner && (
+            <AgentGlyph
+              agentId={rowOwner}
+              agents={agents}
+              state={deriveAvatarStateForAgent(rowOwner, workItems, shifts, activePauses, agents)}
+              size={22}
+              showOrbit={false}
+            />
+          )}
+          <span>{humanActorName(timer.agent_id, agents)}</span>
+        </div>
+      </td>
+      <td className="sd-tabular">{humanCron(timer.cron_expr)}</td>
+      <td className="sd-tabular">
+        {formatNsDateTime(timer.due_at_ns)}
+        {rel && <span className="sd-muted-small"> · {rel}</span>}
+      </td>
+      <td>
+        <Status
+          tone={isActive ? "success" : "neutral"}
+          label={isActive ? "Active" : timer.status}
+        />
+      </td>
+      <td data-align="right">
+        {isActive && (
+          <Button
+            type="button"
+            size="compact"
+            emphasis="quiet"
+            tone="danger"
+            disabled={!connected || busy}
+            onClick={(e) => {
+              e.stopPropagation();
+              onCancelRoutine(timer.timer_id, timer.label || timer.kind);
+            }}
+          >
+            {busy ? "Cancelling…" : "Cancel"}
+          </Button>
+        )}
+      </td>
+    </tr>
+  );
 }
 
 export function WorkRoutinesView({
@@ -83,7 +166,7 @@ export function WorkRoutinesView({
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+    <div className="sd-stack-14">
       <div className="sd-section-head">
         <span className="sd-section-title">Scheduled routines ({timers.length})</span>
         {activeAgents.length > 0 && (
@@ -100,16 +183,7 @@ export function WorkRoutinesView({
       </div>
 
       {adding && (
-        <div
-          className="sd-settings-section"
-          style={{
-            padding: 14,
-            display: "flex",
-            gap: 10,
-            flexWrap: "wrap",
-            alignItems: "flex-end",
-          }}
-        >
+        <div className={`sd-settings-section ${styles.routineFormRow}`}>
           <Select
             label="Owner"
             size="compact"
@@ -148,7 +222,7 @@ export function WorkRoutinesView({
       )}
 
       {timers.length === 0 ? (
-        <div style={{ padding: 28 }}>
+        <div className="sd-p-28">
           <EmptyResult empty="No scheduled routines configured yet." />
         </div>
       ) : (
@@ -167,67 +241,22 @@ export function WorkRoutinesView({
               </tr>
             </thead>
             <tbody>
-              {timers.map((t) => {
-                const rowOwner = normalizeAgentId(t.agent_id);
-                const rel = formatFutureRelativeNs(t.due_at_ns);
-                return (
-                  <tr
-                    key={t.timer_id}
-                    data-clickable={rowOwner ? "true" : undefined}
-                    onClick={() => rowOwner && onOpenEmployeeDesk(rowOwner)}
-                  >
-                    <td>
-                      <span className="sd-label">{t.label || t.kind}</span>
-                      <span className="sd-acct-subcode">{t.kind}</span>
-                    </td>
-                    <td>
-                      <div className="sd-agent-identity">
-                        {rowOwner && (
-                          <AgentGlyph
-                            agentId={rowOwner}
-                            agents={agents}
-                            state={deriveAvatarStateForAgent(
-                              rowOwner,
-                              workItems,
-                              shifts,
-                              activePauses,
-                              agents,
-                            )}
-                            size={22}
-                            showOrbit={false}
-                          />
-                        )}
-                        <span>{humanActorName(t.agent_id, agents)}</span>
-                      </div>
-                    </td>
-                    <td className="sd-tabular">{humanCron(t.cron_expr)}</td>
-                    <td className="sd-tabular">
-                      {formatNsDateTime(t.due_at_ns)}
-                      {rel && <span className="sd-muted-small"> · {rel}</span>}
-                    </td>
-                    <td>
-                      <Status
-                        tone={t.status === "active" ? "success" : "neutral"}
-                        label={t.status === "active" ? "Active" : t.status}
-                      />
-                    </td>
-                    <td data-align="right" onClick={(e) => e.stopPropagation()}>
-                      {t.status === "active" && (
-                        <Button
-                          type="button"
-                          size="compact"
-                          emphasis="quiet"
-                          tone="danger"
-                          disabled={!connected || busyId === t.timer_id}
-                          onClick={() => void handleCancelRoutine(t.timer_id, t.label || t.kind)}
-                        >
-                          {busyId === t.timer_id ? "Cancelling…" : "Cancel"}
-                        </Button>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
+              {timers.map((t) => (
+                <RoutineTableRow
+                  key={t.timer_id}
+                  timer={t}
+                  agents={agents}
+                  workItems={workItems}
+                  shifts={shifts}
+                  activePauses={activePauses}
+                  connected={connected}
+                  busy={busyId === t.timer_id}
+                  onOpenEmployeeDesk={onOpenEmployeeDesk}
+                  onCancelRoutine={(timerId, routineLabel) =>
+                    void handleCancelRoutine(timerId, routineLabel)
+                  }
+                />
+              ))}
             </tbody>
           </table>
         </div>

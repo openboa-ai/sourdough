@@ -2,6 +2,7 @@ import { Button, DisclosureRow, RadioGroup, Select, Textarea, TextField } from "
 import { type FormEvent, useMemo, useState } from "react";
 import { useCompany } from "../state/companyStore";
 import { activeAgentsOnly, agentDisplayName, humanActorName } from "../state/format";
+import styles from "./Pages.module.css";
 
 const PRIORITY_OPTIONS = [
   { id: "1", label: "P1 — Critical" },
@@ -78,12 +79,17 @@ export function WorkNewPage({ initialParentId }: { initialParentId?: string }) {
         </p>
       </div>
 
-      <form className="sd-card-block" onSubmit={(e) => void handleSubmit(e)} style={{ gap: 16 }}>
+      <form
+        className={`sd-card-block ${styles.spaciousCard}`}
+        onSubmit={(e) => void handleSubmit(e)}
+      >
         <RadioGroup
           label="Work scope"
           presentation="cards"
           value={kind}
-          onValueChange={(next) => setKind(next as "initiative" | "work")}
+          onValueChange={(next) => {
+            if (next === "initiative" || next === "work") setKind(next);
+          }}
           options={[
             {
               id: "initiative",
@@ -142,7 +148,7 @@ export function WorkNewPage({ initialParentId }: { initialParentId?: string }) {
         </div>
 
         <DisclosureRow label="Emergency Board override: assign specialist directly">
-          <div style={{ paddingBlockStart: 8 }}>
+          <div className="sd-pt-8">
             <Select
               id="work-new-assignee"
               label="Direct owner override"

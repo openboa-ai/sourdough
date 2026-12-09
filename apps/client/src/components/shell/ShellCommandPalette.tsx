@@ -13,6 +13,52 @@ export interface AppViewNavEntry {
   hasUnknown: boolean;
 }
 
+interface PaletteCommandItem {
+  id: string;
+  label: string;
+  hint: string;
+  icon: IconName;
+}
+
+const WORKSPACE_BY_NAV_ID: Readonly<Record<string, WorkspaceId>> = {
+  "nav:company": "company",
+  "nav:decisions": "decisions",
+  "nav:missions": "missions",
+  "nav:apps": "apps",
+  "nav:finance": "finance",
+  "nav:repo": "repo",
+  "nav:system": "system",
+};
+
+function dispatchPrefixedPaletteCommand(
+  id: string,
+  handlers: {
+    onOpenEmployee: (agentId: string) => void;
+    onOpenWork: (workId: string) => void;
+    onOpenFile: (path: string) => void;
+    onOpenAppView: (connectorName: string, viewId: string) => void;
+    onOpenCompanyWidget: (widgetPath: string) => void;
+  },
+): void {
+  if (id.startsWith("agent:")) {
+    handlers.onOpenEmployee(id.slice(6));
+  } else if (id.startsWith("work:")) {
+    handlers.onOpenWork(id.slice(5));
+  } else if (id.startsWith("file:")) {
+    handlers.onOpenFile(id.slice(5));
+  } else if (id.startsWith("widget:")) {
+    handlers.onOpenCompanyWidget(id.slice(7));
+  } else if (id.startsWith("app:")) {
+    const rest = id.slice(4);
+    const sep = rest.indexOf(":");
+    if (sep > 0) {
+      const connectorName = rest.slice(0, sep);
+      const viewId = rest.slice(sep + 1);
+      if (connectorName && viewId) handlers.onOpenAppView(connectorName, viewId);
+    }
+  }
+}
+
 interface ShellCommandPaletteProps {
   paletteOpen: boolean;
   onPaletteOpenChange: (open: boolean) => void;
@@ -62,127 +108,127 @@ export function ShellCommandPalette({
   onOpenAppView,
   onOpenCompanyWidget,
 }: ShellCommandPaletteProps) {
-  const commandItems = useMemo(() => {
-    const base = [
+  const commandItems = useMemo<PaletteCommandItem[]>(() => {
+    const base: PaletteCommandItem[] = [
       {
         id: "toggle-sidebar",
         label: sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar to rail",
         hint: "⌘\\ or [",
-        icon: "menu" as IconName,
+        icon: "menu",
       },
       {
         id: "direct-ceo",
         label: "Direct CEO",
         hint: "Send an executive directive",
-        icon: "send" as IconName,
+        icon: "send",
       },
       {
         id: "new-initiative",
         label: "New Initiative",
         hint: "Delegate a tracked company goal",
-        icon: "plus" as IconName,
+        icon: "plus",
       },
       {
         id: "charter",
         label: "Charter & Authority Matrix",
         hint: "Governing charter & employee boundaries",
-        icon: "sliders" as IconName,
+        icon: "sliders",
       },
       {
         id: "connect-app",
         label: "Connect external app",
         hint: "Attach an external connector",
-        icon: "puzzle" as IconName,
+        icon: "puzzle",
       },
       {
         id: "pause-toggle",
         label: isPaused ? "Resume company operations" : "Pause company operations",
         hint: "Global safety control",
-        icon: "sliders" as IconName,
+        icon: "sliders",
       },
       {
         id: "nav:company",
         label: "Company",
         hint: "Desks, Effectiveness & Readiness",
-        icon: "home" as IconName,
+        icon: "home",
       },
       {
         id: "nav:decisions",
         label: "Decisions",
         hint: "Board sign-offs, questions, holds & briefings",
-        icon: "chat" as IconName,
+        icon: "chat",
       },
       {
         id: "nav:missions",
         label: "Missions",
         hint: "List, Board, DAG & Routines",
-        icon: "workflow" as IconName,
+        icon: "workflow",
       },
       {
         id: "nav:apps",
         label: "Apps",
         hint: "Company Views, Connectors & Outbox",
-        icon: "puzzle" as IconName,
+        icon: "puzzle",
       },
       {
         id: "nav:finance",
         label: "Finance",
         hint: "Budget guardrails, AI spend & ledger",
-        icon: "chart" as IconName,
+        icon: "chart",
       },
       {
         id: "nav:repo",
         label: "Repo",
         hint: "Company contracts, files, branches & history",
-        icon: "folder" as IconName,
+        icon: "folder",
       },
       {
         id: "nav:system",
         label: "System",
         hint: "Runtime settings, policies, audit & export",
-        icon: "sliders" as IconName,
+        icon: "sliders",
       },
       {
         id: "theme",
         label: `Switch to ${appearance === "light" ? "dark" : "light"} mode`,
         hint: "Appearance",
-        icon: (appearance === "light" ? "moon" : "sun") as IconName,
+        icon: appearance === "light" ? "moon" : "sun",
       },
     ];
-    const empItems = data.agents.map((ag) => ({
+    const empItems: PaletteCommandItem[] = data.agents.map((ag) => ({
       id: `agent:${ag.agent_id}`,
       label: agentDisplayName(ag),
       hint: ag.status === "retired" ? "Retired employee" : ag.role?.trim() || "Employee desk",
-      icon: "person" as IconName,
+      icon: "person",
     }));
-    const workCmds = data.workItems.slice(0, 14).map((w) => ({
+    const workCmds: PaletteCommandItem[] = data.workItems.slice(0, 14).map((w) => ({
       id: `work:${w.work_id}`,
       label: w.title,
       hint: `Mission · ${w.status.replace(/_/g, " ")}`,
-      icon: "workflow" as IconName,
+      icon: "workflow",
     }));
-    const fileCmds = data.repoFiles
+    const fileCmds: PaletteCommandItem[] = data.repoFiles
       .filter((f) => f.kind === "file" && !f.path.endsWith("/.gitkeep") && f.path !== ".gitkeep")
       .slice(0, 14)
       .map((f) => ({
         id: `file:${f.path}`,
         label: f.path,
         hint: "Repository file",
-        icon: "folder" as IconName,
+        icon: "folder",
       }));
-    const appItems = appViewEntries.map((entry) => ({
+    const appItems: PaletteCommandItem[] = appViewEntries.map((entry) => ({
       id: `app:${entry.connectorName}:${entry.viewId}`,
       label: entry.title,
       hint: entry.targetAccount
         ? `${entry.targetAccount} · ledger:${entry.ledgerAuthority}`
         : `ledger:${entry.ledgerAuthority} app`,
-      icon: "puzzle" as IconName,
+      icon: "puzzle",
     }));
-    const widgetItems = data.repoWidgets.map((w) => ({
+    const widgetItems: PaletteCommandItem[] = data.repoWidgets.map((w) => ({
       id: `widget:${w.path}`,
       label: w.title,
       hint: `Company App View · ${w.path}`,
-      icon: "chart" as IconName,
+      icon: "chart",
     }));
     return [...base, ...empItems, ...workCmds, ...fileCmds, ...appItems, ...widgetItems];
   }, [
@@ -196,30 +242,35 @@ export function ShellCommandPalette({
     appViewEntries,
   ]);
 
+  const staticActions: Readonly<Record<string, () => void>> = {
+    "toggle-sidebar": onToggleSidebar,
+    "direct-ceo": onDirectCeo,
+    "new-initiative": onNewInitiative,
+    charter: onOpenCharter,
+    "connect-app": onConnectApp,
+    "pause-toggle": onOpenPauseDialog,
+    theme: onToggleAppearance,
+  };
+
   const handleSelect = (id: string) => {
     onPaletteOpenChange(false);
-    if (id === "toggle-sidebar") onToggleSidebar();
-    else if (id === "direct-ceo") onDirectCeo();
-    else if (id === "new-initiative") onNewInitiative();
-    else if (id === "charter") onOpenCharter();
-    else if (id === "connect-app") onConnectApp();
-    else if (id === "pause-toggle") onOpenPauseDialog();
-    else if (id === "theme") onToggleAppearance();
-    else if (id.startsWith("nav:")) onSelectWorkspace(id.slice(4) as WorkspaceId);
-    else if (id.startsWith("agent:")) onOpenEmployee(id.slice(6));
-    else if (id.startsWith("work:")) onOpenWork(id.slice(5));
-    else if (id.startsWith("file:")) onOpenFile(id.slice(5));
-    else if (id.startsWith("app:")) {
-      const rest = id.slice(4);
-      const sep = rest.indexOf(":");
-      if (sep > 0) {
-        const connectorName = rest.slice(0, sep);
-        const viewId = rest.slice(sep + 1);
-        if (connectorName && viewId) onOpenAppView(connectorName, viewId);
-      }
-    } else if (id.startsWith("widget:")) {
-      onOpenCompanyWidget(id.slice(7));
+    const direct = staticActions[id];
+    if (direct) {
+      direct();
+      return;
     }
+    const workspaceTarget = WORKSPACE_BY_NAV_ID[id];
+    if (workspaceTarget) {
+      onSelectWorkspace(workspaceTarget);
+      return;
+    }
+    dispatchPrefixedPaletteCommand(id, {
+      onOpenEmployee,
+      onOpenWork,
+      onOpenFile,
+      onOpenAppView,
+      onOpenCompanyWidget,
+    });
   };
 
   return (

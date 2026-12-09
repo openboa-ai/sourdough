@@ -9,8 +9,19 @@ import {
 } from "@openboa/yogurt";
 import { AgentAvatar } from "@openboa/yogurt/agent-kit";
 import { type FormEvent, useState } from "react";
+import type { JsonObject } from "../api/types";
 import { useCompany } from "../state/companyStore";
 import { encodeUtf8Base64, isDesktopWebView } from "../state/format";
+
+function isJsonObject(value: unknown): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readProfileModel(profiles: JsonObject | null, key: string): string | undefined {
+  if (!profiles) return undefined;
+  const entry = profiles[key];
+  return isJsonObject(entry) && typeof entry.model === "string" ? entry.model : undefined;
+}
 
 const FOUNDING_TEAM_SPEC = {
   schema_version: 1,
@@ -261,14 +272,14 @@ Operate an autonomous, auditable organization that delivers measurable outcomes 
 export function FoundingWizard() {
   const { client, data, baseUrl, appearance, toggleAppearance, disconnect, refreshAll, pushToast } =
     useCompany();
-  const profiles = (data.configSnapshot?.config?.execution_profiles ?? {}) as Record<
-    string,
-    { model?: string }
-  >;
-  const hasCeoProfile = Boolean(profiles.ceo);
+  const rawProfiles = data.configSnapshot?.config?.execution_profiles;
+  const profiles = isJsonObject(rawProfiles) ? rawProfiles : null;
+  const hasCeoProfile = Boolean(profiles?.ceo);
   const ceoProfileRef = hasCeoProfile ? "ceo" : "default";
-  const defaultModel = profiles.default?.model ?? "gpt-6.1-terra";
-  const ceoModel = (hasCeoProfile ? profiles.ceo?.model : profiles.default?.model) ?? "gpt-6.2-sol";
+  const defaultModel = readProfileModel(profiles, "default") ?? "gpt-6.1-terra";
+  const ceoModel =
+    (hasCeoProfile ? readProfileModel(profiles, "ceo") : readProfileModel(profiles, "default")) ??
+    "gpt-6.2-sol";
   const [charter, setCharter] = useState(DEFAULT_CHARTER);
   const [startKickoff, setStartKickoff] = useState(true);
   const [kickoffMessage, setKickoffMessage] = useState(
@@ -333,18 +344,15 @@ export function FoundingWizard() {
           </div>
         </header>
 
-        <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+        <div className="sd-stack-3">
           <span className="sd-label">Initialize Your Autonomous Company</span>
-          <p className="sd-muted-small" style={{ margin: 0 }}>
+          <p className="sd-muted-small sd-m-0">
             Creates your company Charter, shared conventions, double-entry accounts, Work OS
             policies, and founding leadership pair safely.
           </p>
         </div>
 
-        <form
-          onSubmit={(e) => void handleBootstrap(e)}
-          style={{ display: "flex", flexDirection: "column", gap: 14 }}
-        >
+        <form onSubmit={(e) => void handleBootstrap(e)} className="sd-stack-14">
           {error && (
             <Notice tone="danger" title="Founding bootstrap error">
               {error}

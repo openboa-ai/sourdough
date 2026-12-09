@@ -58,22 +58,31 @@ function parseSseFieldLines(rawFrame: string): ParsedSseFields {
   return { id, eventType, dataLines };
 }
 
+function assignOptionalSseMetadata(event: SsePulseEvent, parsed: JsonObject): void {
+  if (typeof parsed.occurred_at_ns === "number") {
+    event.occurred_at_ns = parsed.occurred_at_ns;
+  }
+  const actorId = readOptionalString(parsed, "actor_id");
+  if (actorId !== undefined) event.actor_id = actorId;
+  const resourceRef = readOptionalString(parsed, "resource_ref");
+  if (resourceRef !== undefined) event.resource_ref = resourceRef;
+  const source = readOptionalString(parsed, "source");
+  if (source !== undefined) event.source = source;
+}
+
 export function parseSseFrame(rawFrame: string): SsePulseEvent | null {
   const { id, eventType, dataLines } = parseSseFieldLines(rawFrame);
   if (!dataLines.length) return null;
   try {
     const parsed: unknown = JSON.parse(dataLines.join("\n"));
     if (!isJsonObject(parsed)) return null;
-    const payload = isJsonObject(parsed.payload) ? parsed.payload : parsed;
-    return {
+    const event: SsePulseEvent = {
       event_id: id || String(parsed.event_id ?? ""),
       event_type: eventType,
-      occurred_at_ns: typeof parsed.occurred_at_ns === "number" ? parsed.occurred_at_ns : undefined,
-      actor_id: readOptionalString(parsed, "actor_id"),
-      resource_ref: readOptionalString(parsed, "resource_ref"),
-      source: readOptionalString(parsed, "source"),
-      payload,
+      payload: isJsonObject(parsed.payload) ? parsed.payload : parsed,
     };
+    assignOptionalSseMetadata(event, parsed);
+    return event;
   } catch {
     return null;
   }
