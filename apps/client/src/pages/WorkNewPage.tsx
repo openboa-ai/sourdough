@@ -1,12 +1,5 @@
-import { useMemo, useState, type FormEvent } from "react";
-import {
-  Button,
-  DisclosureRow,
-  RadioGroup,
-  Select,
-  TextField,
-  Textarea,
-} from "@openboa/yogurt";
+import { Button, DisclosureRow, RadioGroup, Select, Textarea, TextField } from "@openboa/yogurt";
+import { type FormEvent, useMemo, useState } from "react";
 import { useCompany } from "../state/companyStore";
 import { activeAgentsOnly, agentDisplayName, humanActorName } from "../state/format";
 
@@ -85,11 +78,7 @@ export function WorkNewPage({ initialParentId }: { initialParentId?: string }) {
         </p>
       </div>
 
-      <form
-        className="sd-card-block"
-        onSubmit={(e) => void handleSubmit(e)}
-        style={{ gap: 16 }}
-      >
+      <form className="sd-card-block" onSubmit={(e) => void handleSubmit(e)} style={{ gap: 16 }}>
         <RadioGroup
           label="Work scope"
           presentation="cards"

@@ -1,5 +1,5 @@
-import { useState, type ReactNode } from "react";
 import { Badge, Button, Icon, IconButton, Progress, Status } from "@openboa/yogurt";
+import { type ReactNode, useState } from "react";
 import type { AgentItem, ShiftItem, WorkItem } from "../../api/types";
 import {
   extractWorkBranch,
@@ -110,6 +110,7 @@ export function WorkListView({
           tabIndex={0}
           onClick={() => onOpenWorkDetail(item.work_id)}
           onKeyDown={(e) => {
+            if (e.target !== e.currentTarget) return;
             if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
               onOpenWorkDetail(item.work_id);
@@ -177,7 +178,8 @@ export function WorkListView({
                 {deliverableFiles.length > 0 && (
                   <span className="sd-muted-small">
                     {" "}
-                    · {deliverableFiles.length} deliverable{deliverableFiles.length === 1 ? "" : "s"}
+                    · {deliverableFiles.length} deliverable
+                    {deliverableFiles.length === 1 ? "" : "s"}
                   </span>
                 )}
                 {verificationCount > 0 && (
@@ -199,7 +201,7 @@ export function WorkListView({
             </div>
           </div>
 
-          <div className="sd-work-row-right" onClick={(e) => e.stopPropagation()}>
+          <div className="sd-work-row-right">
             {childPct !== null && (
               <div className="sd-seg-inline sd-seg-compact">
                 <div className="sd-seg-inline-bar">
@@ -219,7 +221,9 @@ export function WorkListView({
             {healthInfo && <Status tone={healthInfo.tone} label={healthInfo.label} />}
             {outcomeInfo && <Status tone={outcomeInfo.tone} label={outcomeInfo.label} />}
             {totalTokens > 0 && (
-              <span className="sd-muted-small sd-tabular">{formatCompactTokens(totalTokens)} tok</span>
+              <span className="sd-muted-small sd-tabular">
+                {formatCompactTokens(totalTokens)} tok
+              </span>
             )}
             {ownerId && (
               <Button
@@ -227,7 +231,10 @@ export function WorkListView({
                 emphasis="quiet"
                 size="compact"
                 title={`Open ${ownerName}'s desk`}
-                onClick={() => onOpenEmployeeDesk(ownerId)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenEmployeeDesk(ownerId);
+                }}
               >
                 <AgentGlyph
                   agentId={ownerId}
@@ -246,7 +253,10 @@ export function WorkListView({
                   emphasis="filled"
                   size="compact"
                   disabled={updatingId === item.work_id}
-                  onClick={() => onTriageDecision(item, "open")}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onTriageDecision(item, "open");
+                  }}
                 >
                   Accept
                 </Button>
@@ -255,7 +265,10 @@ export function WorkListView({
                   emphasis="quiet"
                   size="compact"
                   disabled={updatingId === item.work_id}
-                  onClick={() => onTriageDecision(item, "cancelled")}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onTriageDecision(item, "cancelled");
+                  }}
                 >
                   Decline
                 </Button>
@@ -268,7 +281,10 @@ export function WorkListView({
                     type="button"
                     emphasis="quiet"
                     size="compact"
-                    onClick={() => onOpenDiffReview(item.work_id)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenDiffReview(item.work_id);
+                    }}
                   >
                     Review diff
                   </Button>
@@ -278,7 +294,10 @@ export function WorkListView({
                   emphasis="filled"
                   size="compact"
                   disabled={updatingId === item.work_id}
-                  onClick={() => onRequestApprove(item)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onRequestApprove(item);
+                  }}
                 >
                   {branch ? "Merge & Approve" : "Approve"}
                 </Button>
@@ -313,9 +332,7 @@ export function WorkListView({
               size="compact"
               className="sd-work-group-head"
               aria-expanded={!isCollapsed}
-              onClick={() =>
-                setCollapsedGroups((prev) => ({ ...prev, [group.id]: !isCollapsed }))
-              }
+              onClick={() => setCollapsedGroups((prev) => ({ ...prev, [group.id]: !isCollapsed }))}
             >
               <span className="sd-work-group-title">
                 <Icon name={isCollapsed ? "next" : "down"} size={14} />

@@ -10,7 +10,7 @@ from sourdough.foundation.contracts.proxy import AdminAuditHandler, AdminProduct
 from sourdough.foundation.errors import NotFoundError
 from sourdough.runtime.proxy.admin import AdminIngressDeps, dto_to_dict, extract_admin_actor
 from sourdough.runtime.proxy.admin_schemas import Limit20Query, Limit30Query
-from sourdough.runtime.proxy.admin_schemas_ops import (
+from sourdough.runtime.proxy.admin_schemas_operations import (
     AgentSteerRequest,
     AgentSteerResponse,
     RepoBranchesResponse,

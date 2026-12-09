@@ -1,4 +1,3 @@
-import { useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import {
   Badge,
   Button,
@@ -10,6 +9,7 @@ import {
   Stack,
   Text,
 } from "@openboa/yogurt";
+import { type ReactNode, type PointerEvent as ReactPointerEvent, useState } from "react";
 import { startDesktopWindowDrag } from "../../api/desktopBridge";
 import type { SavedCompanyEntry, WorkspaceId } from "../../api/types";
 import { ShellTelemetryIsland } from "./ShellTelemetryIsland";

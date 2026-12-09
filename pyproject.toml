@@ -78,10 +78,36 @@ select = [
     "PLR0912",
     "PLR0913",
     "PLR0915",
+    "TID252",
+    "DTZ",
+    "S102",
+    "S301",
+    "S307",
+    "ERA001",
+    "SLF001",
+    "G",
+    "LOG",
+    "ISC",
+    "RSE",
+    "TD",
+    "D100",
+    "D2",
+    "D3",
+    "D4",
+    "N",
+    "PIE",
+    "RET",
+    "C4",
+    "PERF",
+    "PLW",
+    "PTH",
 ]
 ignore = [
     "TRY003",
 ]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
 
 [tool.ruff.lint.mccabe]
 max-complexity = 10
@@ -89,12 +115,13 @@ max-complexity = 10
 [tool.ruff.lint.pylint]
 max-branches = 12
 max-args = 8
-max-statements = 50
+max-statements = 40
 
 [tool.ruff.lint.per-file-ignores]
 "src/sourdough/sdk/cli.py" = ["T20"]
 "src/sourdough/cli.py" = ["T20"]
-"tests/**/*.py" = ["PLR0913"]
+"tests/**/*.py" = ["PLR0913", "PLR0915", "SLF001", "S101"]
+"evals/**/*.py" = ["S101"]
 
 [tool.mypy]
 python_version = "3.14"
@@ -102,6 +129,7 @@ strict = true
 warn_unreachable = true
 disallow_any_generics = true
 mypy_path = "src"
+plugins = ["pydantic.mypy"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

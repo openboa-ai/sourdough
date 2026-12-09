@@ -1,4 +1,3 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   Badge,
   Button,
@@ -7,17 +6,14 @@ import {
   Notice,
   RadioGroup,
   Status,
-  TextField,
   Textarea,
+  TextField,
 } from "@openboa/yogurt";
+import { type FormEvent, useEffect, useMemo, useState } from "react";
 import type { DirectCeoPrefill } from "../api/types";
 import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
 import { useCompany } from "../state/companyStore";
-import {
-  agentDisplayName,
-  formatRelativeNs,
-  normalizeAgentId,
-} from "../state/format";
+import { agentDisplayName, formatRelativeNs, normalizeAgentId } from "../state/format";
 import { AgentGlyph } from "../ui/AgentGlyph";
 
 export function DirectCeoPage({ prefill }: { prefill?: DirectCeoPrefill | null }) {
@@ -292,7 +288,9 @@ export function DirectCeoPage({ prefill }: { prefill?: DirectCeoPrefill | null }
         </div>
 
         <div>
-          <span className="sd-section-title">Active {ceoName} work ({ceoInitiatives.length})</span>
+          <span className="sd-section-title">
+            Active {ceoName} work ({ceoInitiatives.length})
+          </span>
           {ceoInitiatives.length === 0 ? (
             <p className="sd-muted-small" style={{ marginTop: 8 }}>
               No active items assigned.

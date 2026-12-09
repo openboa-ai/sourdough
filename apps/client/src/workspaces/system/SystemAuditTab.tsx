@@ -1,11 +1,5 @@
+import { Button, EmptyResult, SearchField, SegmentedControl, Status } from "@openboa/yogurt";
 import { Fragment, useMemo, useState } from "react";
-import {
-  Button,
-  EmptyResult,
-  SearchField,
-  SegmentedControl,
-  Status,
-} from "@openboa/yogurt";
 import { useCompany } from "../../state/companyStore";
 import { formatNsDateTime, humanActorName } from "../../state/format";
 
@@ -36,9 +30,7 @@ export function SystemAuditTab() {
           label="Outcome filter"
           size="compact"
           value={auditOutcome}
-          onValueChange={(next) =>
-            setAuditOutcome(next as "all" | "denied" | "allowed" | "error")
-          }
+          onValueChange={(next) => setAuditOutcome(next as "all" | "denied" | "allowed" | "error")}
           options={[
             { id: "all", label: "All", count: data.auditEntries.length },
             { id: "denied", label: "Denied" },
@@ -68,7 +60,9 @@ export function SystemAuditTab() {
                   <th scope="col">Actor</th>
                   <th scope="col">Action</th>
                   <th scope="col">Resource</th>
-                  <th scope="col" data-align="right">Outcome</th>
+                  <th scope="col" data-align="right">
+                    Outcome
+                  </th>
                 </tr>
               </thead>
               <tbody>
@@ -132,7 +126,10 @@ export function SystemAuditTab() {
                               {e.metadata && Object.keys(e.metadata).length > 0 && (
                                 <>
                                   <dt>Metadata</dt>
-                                  <dd className="sd-mono" style={{ whiteSpace: "pre-wrap", fontSize: 12 }}>
+                                  <dd
+                                    className="sd-mono"
+                                    style={{ whiteSpace: "pre-wrap", fontSize: 12 }}
+                                  >
                                     {JSON.stringify(e.metadata, null, 2)}
                                   </dd>
                                 </>

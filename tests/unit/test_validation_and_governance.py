@@ -166,7 +166,7 @@ class _DemoConnectorAdapter:
 
     def oauth_config(self, config: Any = None) -> None:
         del config
-        return None
+        return
 
     async def health_check(
         self, config: Any, *, http: HttpClient, auth: AuthContext | None

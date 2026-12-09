@@ -506,19 +506,17 @@ class DockerSandboxTwin:
 
     def _list_containers(self, filters: dict[str, Any]) -> list[dict[str, Any]]:
         with self._lock:
-            rows = []
-            for c in self._containers.values():
-                if _matches_filters(c, filters):
-                    rows.append(
-                        {
-                            "Id": c.cid,
-                            "Names": [f"/{c.name}"] if c.name else [],
-                            "Image": c.image,
-                            "State": c.status,
-                            "Labels": dict(c.labels),
-                        }
-                    )
-            return rows
+            return [
+                {
+                    "Id": c.cid,
+                    "Names": [f"/{c.name}"] if c.name else [],
+                    "Image": c.image,
+                    "State": c.status,
+                    "Labels": dict(c.labels),
+                }
+                for c in self._containers.values()
+                if _matches_filters(c, filters)
+            ]
 
     def _inspect_container(self, cid: str) -> dict[str, Any] | None:
         with self._lock:
@@ -611,11 +609,11 @@ class DockerSandboxTwin:
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(target.name + ".sd_tmp")
         mode = "wb" if is_append == "0" else "ab"
-        with open(tmp, mode) as handle:
+        with tmp.open(mode) as handle:
             handle.write(base64.b64decode(b64_data))
-        os.chmod(tmp, 0o600)
+        tmp.chmod(0o600)
         if is_final == "1":
-            os.replace(tmp, target)
+            tmp.replace(target)
         return 0, b"", b""
 
     def _handle_acpx_prompt(

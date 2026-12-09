@@ -1,8 +1,8 @@
-import { useMemo } from "react";
 import { Command, Dialog, type IconName } from "@openboa/yogurt";
+import { useMemo } from "react";
 import type { AppearanceMode, LedgerAuthority, WorkspaceId } from "../../api/types";
-import type { CompanyDataState } from "../../state/snapshotStore";
 import { agentDisplayName } from "../../state/format";
+import type { CompanyDataState } from "../../state/snapshotStore";
 
 export interface AppViewNavEntry {
   connectorName: string;
@@ -64,20 +64,90 @@ export function ShellCommandPalette({
 }: ShellCommandPaletteProps) {
   const commandItems = useMemo(() => {
     const base = [
-      { id: "toggle-sidebar", label: sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar to rail", hint: "⌘\\ or [", icon: "menu" as IconName },
-      { id: "direct-ceo", label: "Direct CEO", hint: "Send an executive directive", icon: "send" as IconName },
-      { id: "new-initiative", label: "New Initiative", hint: "Delegate a tracked company goal", icon: "plus" as IconName },
-      { id: "charter", label: "Charter & Authority Matrix", hint: "Governing charter & employee boundaries", icon: "sliders" as IconName },
-      { id: "connect-app", label: "Connect external app", hint: "Attach an external connector", icon: "puzzle" as IconName },
-      { id: "pause-toggle", label: isPaused ? "Resume company operations" : "Pause company operations", hint: "Global safety control", icon: "sliders" as IconName },
-      { id: "nav:company", label: "Company", hint: "Desks, Effectiveness & Readiness", icon: "home" as IconName },
-      { id: "nav:decisions", label: "Decisions", hint: "Board sign-offs, questions, holds & briefings", icon: "chat" as IconName },
-      { id: "nav:missions", label: "Missions", hint: "List, Board, DAG & Routines", icon: "workflow" as IconName },
-      { id: "nav:apps", label: "Apps", hint: "Company Views, Connectors & Outbox", icon: "puzzle" as IconName },
-      { id: "nav:finance", label: "Finance", hint: "Budget guardrails, AI spend & ledger", icon: "chart" as IconName },
-      { id: "nav:repo", label: "Repo", hint: "Company contracts, files, branches & history", icon: "folder" as IconName },
-      { id: "nav:system", label: "System", hint: "Runtime settings, policies, audit & export", icon: "sliders" as IconName },
-      { id: "theme", label: `Switch to ${appearance === "light" ? "dark" : "light"} mode`, hint: "Appearance", icon: (appearance === "light" ? "moon" : "sun") as IconName },
+      {
+        id: "toggle-sidebar",
+        label: sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar to rail",
+        hint: "⌘\\ or [",
+        icon: "menu" as IconName,
+      },
+      {
+        id: "direct-ceo",
+        label: "Direct CEO",
+        hint: "Send an executive directive",
+        icon: "send" as IconName,
+      },
+      {
+        id: "new-initiative",
+        label: "New Initiative",
+        hint: "Delegate a tracked company goal",
+        icon: "plus" as IconName,
+      },
+      {
+        id: "charter",
+        label: "Charter & Authority Matrix",
+        hint: "Governing charter & employee boundaries",
+        icon: "sliders" as IconName,
+      },
+      {
+        id: "connect-app",
+        label: "Connect external app",
+        hint: "Attach an external connector",
+        icon: "puzzle" as IconName,
+      },
+      {
+        id: "pause-toggle",
+        label: isPaused ? "Resume company operations" : "Pause company operations",
+        hint: "Global safety control",
+        icon: "sliders" as IconName,
+      },
+      {
+        id: "nav:company",
+        label: "Company",
+        hint: "Desks, Effectiveness & Readiness",
+        icon: "home" as IconName,
+      },
+      {
+        id: "nav:decisions",
+        label: "Decisions",
+        hint: "Board sign-offs, questions, holds & briefings",
+        icon: "chat" as IconName,
+      },
+      {
+        id: "nav:missions",
+        label: "Missions",
+        hint: "List, Board, DAG & Routines",
+        icon: "workflow" as IconName,
+      },
+      {
+        id: "nav:apps",
+        label: "Apps",
+        hint: "Company Views, Connectors & Outbox",
+        icon: "puzzle" as IconName,
+      },
+      {
+        id: "nav:finance",
+        label: "Finance",
+        hint: "Budget guardrails, AI spend & ledger",
+        icon: "chart" as IconName,
+      },
+      {
+        id: "nav:repo",
+        label: "Repo",
+        hint: "Company contracts, files, branches & history",
+        icon: "folder" as IconName,
+      },
+      {
+        id: "nav:system",
+        label: "System",
+        hint: "Runtime settings, policies, audit & export",
+        icon: "sliders" as IconName,
+      },
+      {
+        id: "theme",
+        label: `Switch to ${appearance === "light" ? "dark" : "light"} mode`,
+        hint: "Appearance",
+        icon: (appearance === "light" ? "moon" : "sun") as IconName,
+      },
     ];
     const empItems = data.agents.map((ag) => ({
       id: `agent:${ag.agent_id}`,

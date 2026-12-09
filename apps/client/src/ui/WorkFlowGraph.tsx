@@ -1,6 +1,6 @@
-import { useMemo, useState } from "react";
 import { Button, EmptyResult, SegmentedControl } from "@openboa/yogurt";
 import { TrajectoryGraph, type TrajectoryNode } from "@openboa/yogurt/agent-kit";
+import { useMemo, useState } from "react";
 import type { AgentItem, ShiftItem, WorkItem } from "../api/types";
 import {
   avatarPropsForAgent,
@@ -97,7 +97,8 @@ export function WorkFlowGraph({
       <div className="sd-trajectory-bar">
         <div className="sd-trajectory-meta">
           <span className="sd-coord-cap">
-            TRAJECTORY · {layout.nodes.length} NODES · {layout.edges.length} LINKS · {layout.columnCount} STAGES
+            TRAJECTORY · {layout.nodes.length} NODES · {layout.edges.length} LINKS ·{" "}
+            {layout.columnCount} STAGES
           </span>
           <span className="sd-muted-small">
             Solid: Hierarchy · Dashed: Blocker · Dotted: Follow-up

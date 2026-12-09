@@ -61,27 +61,25 @@ class HealthAlert:
 
 
 def _detect_dead_letters(dead_letters: list[InboxItemRecord]) -> list[HealthAlert]:
-    alerts: list[HealthAlert] = []
-    for item in dead_letters[:20]:
-        alerts.append(
-            HealthAlert(
-                kind="dead_letter_inbox",
-                dedupe_key=f"health:dead_letter:{item.item_id}",
-                resource_ref=f"agent:{item.agent_id}",
-                summary=(
-                    f"Inbox item '{item.item_id}' ({item.topic}) for '{item.agent_id}' "
-                    f"reached dead_letter after {item.attempt_count} attempts."
-                ),
-                details={
-                    "item_id": item.item_id,
-                    "agent_id": item.agent_id,
-                    "topic": item.topic,
-                    "attempt_count": item.attempt_count,
-                    "last_error": item.last_error or "",
-                },
-            )
+    return [
+        HealthAlert(
+            kind="dead_letter_inbox",
+            dedupe_key=f"health:dead_letter:{item.item_id}",
+            resource_ref=f"agent:{item.agent_id}",
+            summary=(
+                f"Inbox item '{item.item_id}' ({item.topic}) for '{item.agent_id}' "
+                f"reached dead_letter after {item.attempt_count} attempts."
+            ),
+            details={
+                "item_id": item.item_id,
+                "agent_id": item.agent_id,
+                "topic": item.topic,
+                "attempt_count": item.attempt_count,
+                "last_error": item.last_error or "",
+            },
         )
-    return alerts
+        for item in dead_letters[:20]
+    ]
 
 
 def _detect_consecutive_failures(
@@ -147,24 +145,24 @@ def _detect_unmerged_done_work(
     for item in work_items:
         if item.status != "done" or (now_ns - item.updated_at_ns) < grace_ns:
             continue
-        for branch in work_branch_aliases(item.links_json, item.assignee_id):
-            if branch in unmerged_names:
-                alerts.append(
-                    HealthAlert(
-                        kind="unmerged_done_branch",
-                        dedupe_key=f"health:unmerged_done:{item.work_id}:{branch}",
-                        resource_ref=f"work:{item.work_id}",
-                        summary=(
-                            f"Work item '{item.work_id}' is marked 'done' but linked branch "
-                            f"'{branch}' remains unmerged."
-                        ),
-                        details={
-                            "work_id": item.work_id,
-                            "branch": branch,
-                            "assignee_id": item.assignee_id or "",
-                        },
-                    )
-                )
+        alerts.extend(
+            HealthAlert(
+                kind="unmerged_done_branch",
+                dedupe_key=f"health:unmerged_done:{item.work_id}:{branch}",
+                resource_ref=f"work:{item.work_id}",
+                summary=(
+                    f"Work item '{item.work_id}' is marked 'done' but linked branch "
+                    f"'{branch}' remains unmerged."
+                ),
+                details={
+                    "work_id": item.work_id,
+                    "branch": branch,
+                    "assignee_id": item.assignee_id or "",
+                },
+            )
+            for branch in work_branch_aliases(item.links_json, item.assignee_id)
+            if branch in unmerged_names
+        )
     return alerts
 
 

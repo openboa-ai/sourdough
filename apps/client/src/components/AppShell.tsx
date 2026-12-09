@@ -1,8 +1,7 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
 import {
   Button,
   Icon,
+  type IconName,
   Notice,
   SidebarContent,
   SidebarFooter,
@@ -10,11 +9,11 @@ import {
   SidebarItem,
   SidebarLayout,
   Stack,
-  type IconName,
 } from "@openboa/yogurt";
+import { useQuery } from "@tanstack/react-query";
+import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import type { Route, WorkspaceId } from "../api/types";
 import { useCompany } from "../state/companyStore";
-import { approvalsQueryKey } from "../state/queryKeys";
 import {
   agentDisplayName,
   countActiveWork,
@@ -24,9 +23,10 @@ import {
   isBoardEscalatedWork,
   isDesktopWebView,
 } from "../state/format";
+import { approvalsQueryKey } from "../state/queryKeys";
 import { isFullscreenRoute, routeFrameKey } from "../state/uiStateStore";
 import { ConsequenceConfirmDialog } from "./ConsequenceConfirmDialog";
-import { ShellCommandPalette, type AppViewNavEntry } from "./shell/ShellCommandPalette";
+import { type AppViewNavEntry, ShellCommandPalette } from "./shell/ShellCommandPalette";
 import { ShellTopbar } from "./shell/ShellTopbar";
 import { useShellShortcuts } from "./shell/useShellShortcuts";
 
@@ -268,8 +268,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
   }, [data.agents, data.outbox, data.repoBranches, data.workItems]);
 
   const activeWorkCount = useMemo(() => countActiveWork(data.workItems), [data.workItems]);
-  const companyDisplayName =
-    data.overview?.company_name || data.status?.instance_id || "Sourdough";
+  const companyDisplayName = data.overview?.company_name || data.status?.instance_id || "Sourdough";
 
   const appViewEntries = useMemo<AppViewNavEntry[]>(
     () =>
@@ -487,10 +486,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
           {primaryItems.map((item) => {
             const badge =
               item.id === "decisions" && item.count !== undefined ? (
-                <span
-                  className="sd-nav-signal-badge"
-                  aria-label={`${item.count} pending sign-off`}
-                >
+                <span className="sd-nav-signal-badge" aria-label={`${item.count} pending sign-off`}>
                   <span className="sd-signal-pip" aria-hidden="true" />
                   {!sidebarCollapsed && <span className="sd-tabular">{item.count}</span>}
                 </span>

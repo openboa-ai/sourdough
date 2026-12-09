@@ -1,5 +1,5 @@
-import { useMemo } from "react";
 import { Tabs } from "@openboa/yogurt";
+import { useMemo } from "react";
 import type {
   CompanyReadinessReportDto,
   CompanyTabId,
@@ -12,10 +12,7 @@ import {
   CompanyEffectivenessView,
   countOperationalSignals,
 } from "./company/CompanyEffectivenessView";
-import {
-  CompanyReadinessView,
-  isValidLiveReadiness,
-} from "./company/CompanyReadinessView";
+import { CompanyReadinessView, isValidLiveReadiness } from "./company/CompanyReadinessView";
 import { LivingFleetWorkspace } from "./company/LivingFleetWorkspace";
 import { computeCompanyReadiness } from "./company/readinessModel";
 

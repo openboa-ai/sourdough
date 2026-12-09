@@ -1,4 +1,3 @@
-import { useEffect, useState, type FormEvent } from "react";
 import {
   Badge,
   Button,
@@ -9,10 +8,11 @@ import {
   Progress,
   Select,
   Status,
-  TextField,
   Textarea,
+  TextField,
 } from "@openboa/yogurt";
 import { MarkdownView } from "@openboa/yogurt/agent-kit";
+import { type FormEvent, useEffect, useState } from "react";
 import type { WorkItem } from "../../api/types";
 import { ConsequenceConfirmDialog } from "../../components/ConsequenceConfirmDialog";
 import { approveWorkProposal, useCompany } from "../../state/companyStore";
@@ -226,8 +226,7 @@ export function WorkDetailPage({ workId }: { workId: string }) {
   const verificationEntries = entries.filter((e) => e.kind === "verification");
   const hasOpenBoardElicit = hasBoardOpenElicitation(details);
 
-  const lookupTitle = (id: string) =>
-    data.workItems.find((w) => w.work_id === id)?.title ?? id;
+  const lookupTitle = (id: string) => data.workItems.find((w) => w.work_id === id)?.title ?? id;
 
   return (
     <div className="sd-record-layout">

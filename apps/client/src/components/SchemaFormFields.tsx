@@ -35,11 +35,8 @@ interface SchemaFormFieldsProps {
   embedded?: boolean;
 }
 
-function resolveRef(
-  prop: SchemaProperty,
-  defs: Record<string, SchemaProperty>,
-): SchemaProperty {
-  if (prop.$ref && prop.$ref.startsWith("#/$defs/")) {
+function resolveRef(prop: SchemaProperty, defs: Record<string, SchemaProperty>): SchemaProperty {
+  if (prop.$ref?.startsWith("#/$defs/")) {
     const defName = prop.$ref.slice("#/$defs/".length);
     const target = defs[defName];
     if (target) {
@@ -91,15 +88,14 @@ export function SchemaFormFields({
 }: SchemaFormFieldsProps) {
   const defs =
     rootDefs ??
-    ((schema.$defs && typeof schema.$defs === "object"
-      ? schema.$defs
-      : {}) as Record<string, SchemaProperty>);
+    ((schema.$defs && typeof schema.$defs === "object" ? schema.$defs : {}) as Record<
+      string,
+      SchemaProperty
+    >);
 
   const rawProps = schema.properties;
   if (!rawProps || typeof rawProps !== "object") {
-    return (
-      <span className="sd-muted-small">No configurable fields declared for this schema.</span>
-    );
+    return <span className="sd-muted-small">No configurable fields declared for this schema.</span>;
   }
   const properties = rawProps as Record<string, SchemaProperty>;
   const required = new Set<string>(Array.isArray(schema.required) ? schema.required : []);
@@ -212,10 +208,7 @@ export function SchemaFormFields({
           value={current === undefined || current === null ? "" : String(current)}
           onChange={(e) => {
             const n = Number(e.target.value);
-            updateKey(
-              key,
-              e.target.value === "" ? undefined : Number.isFinite(n) ? n : undefined,
-            );
+            updateKey(key, e.target.value === "" ? undefined : Number.isFinite(n) ? n : undefined);
           }}
         />,
       );

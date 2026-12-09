@@ -43,9 +43,9 @@ def _write_secret_file(directory: pathlib.Path, clean_key: str, secret: str) -> 
             handle.write(secret)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, target)
-        os.chmod(target, 0o600)
+        tmp.chmod(0o600)
+        tmp.replace(target)
+        target.chmod(0o600)
     except Exception:
         tmp.unlink(missing_ok=True)
         raise

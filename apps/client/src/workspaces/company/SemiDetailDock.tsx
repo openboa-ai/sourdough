@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Button, Checkbox, TextField } from "@openboa/yogurt";
+import { type FormEvent, useEffect, useMemo, useState } from "react";
 import type { RepoFileContent, ShiftTranscript } from "../../api/types";
 import { useCompany } from "../../state/companyStore";
 import { extractWorkBranch, formatRelativeNs } from "../../state/format";
@@ -28,15 +28,8 @@ export function SemiDetailDock({
   onOpenDesk,
   onOpenBoardSignOff,
 }: SemiDetailDockProps) {
-  const {
-    client,
-    data,
-    openWorkDetail,
-    openDiffReview,
-    openRepoFile,
-    refreshAll,
-    pushToast,
-  } = useCompany();
+  const { client, data, openWorkDetail, openDiffReview, openRepoFile, refreshAll, pushToast } =
+    useCompany();
 
   const selected = useMemo(
     () => viewports.find((v) => v.agentId === selectedId) ?? viewports[0] ?? null,
@@ -59,9 +52,7 @@ export function SemiDetailDock({
       const target = e.target as HTMLElement | null;
       if (
         target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.isContentEditable)
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)
       ) {
         return;
       }
@@ -139,17 +130,20 @@ export function SemiDetailDock({
     };
   }, [client, selectedFilePath]);
 
-  if (!selected) return null;
-
-  const peerSet = new Set(selected.peerIds);
-  const selectedIndex = viewports.findIndex((v) => v.agentId === selected.agentId);
-  const workBranch = selected.activeWork ? extractWorkBranch(selected.activeWork) : null;
+  const selectedRecentTrace = selected?.recentTrace;
 
   // Build deduplicated real trace timeline (transcript audit/actions + live SSE pulseEvents fallback)
   const traceItems = useMemo(() => {
-    const rows: Array<{ key: string; glyph: string; text: string; meta?: string; live?: boolean }> = [];
+    const rows: Array<{ key: string; glyph: string; text: string; meta?: string; live?: boolean }> =
+      [];
     const seen = new Set<string>();
-    const pushUnique = (item: { key: string; glyph: string; text: string; meta?: string; live?: boolean }) => {
+    const pushUnique = (item: {
+      key: string;
+      glyph: string;
+      text: string;
+      meta?: string;
+      live?: boolean;
+    }) => {
       const sig = `${item.glyph}:${item.text}`;
       if (seen.has(sig)) return;
       seen.add(sig);
@@ -178,9 +172,9 @@ export function SemiDetailDock({
         }
       }
     }
-    if (rows.length === 0) {
-      for (let i = 0; i < selected.recentTrace.length; i += 1) {
-        const line = selected.recentTrace[i];
+    if (rows.length === 0 && selectedRecentTrace) {
+      for (let i = 0; i < selectedRecentTrace.length; i += 1) {
+        const line = selectedRecentTrace[i];
         pushUnique({
           key: `tr-${i}`,
           glyph: line.glyph,
@@ -190,7 +184,13 @@ export function SemiDetailDock({
       }
     }
     return rows.slice(0, 5);
-  }, [selected.recentTrace, transcript]);
+  }, [selectedRecentTrace, transcript]);
+
+  if (!selected) return null;
+
+  const peerSet = new Set(selected.peerIds);
+  const selectedIndex = viewports.findIndex((v) => v.agentId === selected.agentId);
+  const workBranch = selected.activeWork ? extractWorkBranch(selected.activeWork) : null;
 
   const handleSteerSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -289,7 +289,9 @@ export function SemiDetailDock({
               {isShiftRunning ? "LIVE SHIFT TRACE" : "LATEST SHIFT & DESK FILES"}
             </span>
             {selected.latestShift && (
-              <span className="sd-mono sd-semi-meta">{selected.latestShift.shift_id.slice(-8)}</span>
+              <span className="sd-mono sd-semi-meta">
+                {selected.latestShift.shift_id.slice(-8)}
+              </span>
             )}
           </div>
 
@@ -377,7 +379,10 @@ export function SemiDetailDock({
 
           {selected.activeWork?.description ? (
             <p className="sd-semi-work-desc">
-              {selected.activeWork.description.replace(/[#*`>_]/g, "").trim().slice(0, 220)}
+              {selected.activeWork.description
+                .replace(/[#*`>_]/g, "")
+                .trim()
+                .slice(0, 220)}
             </p>
           ) : (
             <p className="sd-semi-work-desc">{selected.agent.mission || selected.role}</p>
@@ -505,9 +510,7 @@ export function SemiDetailDock({
                 emphasis="quiet"
                 size="compact"
                 disabled={
-                  sendingSteer ||
-                  !steerDraft.trim() ||
-                  (!selected.isCeo && !overrideUnlocked)
+                  sendingSteer || !steerDraft.trim() || (!selected.isCeo && !overrideUnlocked)
                 }
               >
                 Send

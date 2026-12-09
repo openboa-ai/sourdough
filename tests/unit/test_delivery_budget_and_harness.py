@@ -192,7 +192,7 @@ class _StubConnectorAdapter:
 
     def oauth_config(self, config: BaseModel | None = None) -> None:
         del config
-        return None
+        return
 
     def list_views(self, config: BaseModel | None = None) -> Sequence[ConnectorViewSpec]:
         del config
@@ -216,16 +216,16 @@ class _StubConnectorAdapter:
                 destructive_hint=True,
             ),
         ]
-        for idx in range(self._extra_actions):
-            specs.append(
-                ConnectorActionSpec(
-                    name=f"op_{idx:02d}",
-                    summary=f"Extra op {idx}",
-                    input_schema={"type": "object", "properties": {}},
-                    read_only_hint=True,
-                    destructive_hint=False,
-                )
+        specs.extend(
+            ConnectorActionSpec(
+                name=f"op_{idx:02d}",
+                summary=f"Extra op {idx}",
+                input_schema={"type": "object", "properties": {}},
+                read_only_hint=True,
+                destructive_hint=False,
             )
+            for idx in range(self._extra_actions)
+        )
         return specs
 
     async def health_check(

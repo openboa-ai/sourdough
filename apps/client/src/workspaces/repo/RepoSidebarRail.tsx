@@ -1,4 +1,3 @@
-import { useMemo } from "react";
 import {
   Button,
   EmptyResult,
@@ -10,6 +9,7 @@ import {
   Tree,
   type TreeNode as YogurtTreeNode,
 } from "@openboa/yogurt";
+import { useMemo } from "react";
 import type { RepoBranchItem, RepoCommitItem, RepoTabMode } from "../../api/types";
 import { formatRelativeNs } from "../../state/format";
 
@@ -165,7 +165,11 @@ export function RepoSidebarRail({
               onValueChange={onFilterQueryChange}
             />
 
-            <div className="sd-contract-chips" role="group" aria-label="Company contracts quick-jump">
+            <div
+              className="sd-contract-chips"
+              role="group"
+              aria-label="Company contracts quick-jump"
+            >
               {contractFilters.map((filter) => {
                 const active = activeContractFilterId === filter.id;
                 return (

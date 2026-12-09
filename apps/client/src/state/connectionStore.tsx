@@ -1,12 +1,12 @@
 import {
   createContext,
+  type ReactNode,
   useCallback,
   useContext,
   useEffect,
   useMemo,
   useRef,
   useState,
-  type ReactNode,
 } from "react";
 import { AdminApiError, SourdoughAdminClient } from "../api/client";
 import {
@@ -15,14 +15,10 @@ import {
   saveBaseUrl,
   upsertSavedCompany,
 } from "../api/connection";
-import {
-  readDesktopToken,
-  saveDesktopToken,
-  subscribeDesktopEvents,
-} from "../api/desktopBridge";
-import { subscribeAdminEvents, type SseConnectionState } from "../api/sse";
+import { readDesktopToken, saveDesktopToken, subscribeDesktopEvents } from "../api/desktopBridge";
+import { type SseConnectionState, subscribeAdminEvents } from "../api/sse";
 import type { SavedCompanyEntry } from "../api/types";
-import { useCompanySnapshot, type SnapshotSyncCallbacks } from "./snapshotStore";
+import { type SnapshotSyncCallbacks, useCompanySnapshot } from "./snapshotStore";
 import { useUiState } from "./uiStateStore";
 
 interface ConnectionContextValue {
@@ -160,7 +156,9 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
       invalidatePendingFetches();
       resetInstanceState(false);
       const saved = savedCompanies.find((entry) => entry.baseUrl === url);
-      const cachedToken = saved?.instanceId ? (await readDesktopToken(saved.instanceId)) ?? "" : "";
+      const cachedToken = saved?.instanceId
+        ? ((await readDesktopToken(saved.instanceId)) ?? "")
+        : "";
       const ok = await connect(url, cachedToken);
       if (!ok) {
         setBaseUrl(url);
@@ -188,7 +186,9 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
     autoAttempted.current = true;
     void (async () => {
       const saved = loadSavedCompanies().find((entry) => entry.baseUrl === baseUrl);
-      const storedToken = saved?.instanceId ? (await readDesktopToken(saved.instanceId)) ?? "" : "";
+      const storedToken = saved?.instanceId
+        ? ((await readDesktopToken(saved.instanceId)) ?? "")
+        : "";
       const probe = new SourdoughAdminClient(baseUrl, storedToken);
       try {
         await probe.health();

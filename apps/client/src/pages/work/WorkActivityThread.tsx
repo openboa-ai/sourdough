@@ -1,6 +1,6 @@
-import type { FormEvent } from "react";
 import { AgentAvatar, Button, TextField } from "@openboa/yogurt";
 import { MarkdownView } from "@openboa/yogurt/agent-kit";
+import type { FormEvent } from "react";
 import type { AgentItem, WorkEntryItem } from "../../api/types";
 import {
   avatarPropsForAgent,
@@ -43,16 +43,12 @@ export function WorkActivityThread({
                 className="sd-carved-well"
                 style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "10px 12px" }}
               >
-                {aid && (
-                  <AgentAvatar {...avatarPropsForAgent(aid, agents)} size={24} label="" />
-                )}
+                {aid && <AgentAvatar {...avatarPropsForAgent(aid, agents)} size={24} label="" />}
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div className="sd-attention-top">
                     <span className="sd-label">
                       {humanActorName(entry.author_id, agents)}{" "}
-                      <span className="sd-muted-small">
-                        · {entry.kind.replace(/_/g, " ")}
-                      </span>
+                      <span className="sd-muted-small">· {entry.kind.replace(/_/g, " ")}</span>
                     </span>
                     <span className="sd-muted-small sd-tabular">
                       {formatRelativeNs(entry.created_at_ns)}

@@ -1,6 +1,6 @@
+import { Yogurt } from "@openboa/yogurt/yogurt";
 import { render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { Yogurt } from "@openboa/yogurt/yogurt";
 import type { LoadedRepoWidget } from "../api/types";
 import { CompanyWidgetView } from "../connectors/CompanyWidgetView";
 

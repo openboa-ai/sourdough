@@ -317,7 +317,12 @@ function makeEffectivenessV2Scorecard(options?: {
         },
       ],
       outcome_attribution: {
-        met: { work_count: 3, unique_shift_count: 8, tokens_total: 160_000, api_cost_minor: 4_800_000 },
+        met: {
+          work_count: 3,
+          unique_shift_count: 8,
+          tokens_total: 160_000,
+          api_cost_minor: 4_800_000,
+        },
       },
     },
     router_and_cache: {
@@ -484,7 +489,11 @@ function createIntelligenceFetchMock(opts: MockServerOptions = {}) {
       readinessFetches += 1;
       if (opts.readinessStatus && opts.readinessStatus >= 400) {
         return jsonResp(
-          { status: opts.readinessStatus, code: "readiness_unavailable", detail: "Readiness offline" },
+          {
+            status: opts.readinessStatus,
+            code: "readiness_unavailable",
+            detail: "Readiness offline",
+          },
           opts.readinessStatus,
         );
       }
@@ -523,7 +532,11 @@ function createIntelligenceFetchMock(opts: MockServerOptions = {}) {
       signalQueryStatuses.push(wantedStatus);
       if (opts.signalsStatus && opts.signalsStatus >= 400) {
         return jsonResp(
-          { status: opts.signalsStatus, code: "signals_unavailable", detail: "Signal store unavailable" },
+          {
+            status: opts.signalsStatus,
+            code: "signals_unavailable",
+            detail: "Signal store unavailable",
+          },
           opts.signalsStatus,
         );
       }
@@ -569,7 +582,9 @@ function createIntelligenceFetchMock(opts: MockServerOptions = {}) {
     if (pathname === "/v1/admin/approvals" && method === "GET") {
       approvalsFetches += 1;
       const wantedStatus = parsed.searchParams.get("status");
-      const filtered = wantedStatus ? approvals.filter((a) => a.status === wantedStatus) : approvals;
+      const filtered = wantedStatus
+        ? approvals.filter((a) => a.status === wantedStatus)
+        : approvals;
       return jsonResp({ items: filtered });
     }
     const decideMatch = pathname.match(/^\/v1\/admin\/approvals\/([^/]+)\/decide$/);
@@ -684,7 +699,8 @@ function createIntelligenceFetchMock(opts: MockServerOptions = {}) {
       }
       if (action === "outbox.list") return jsonResp({ ok: true, action, data: { outbox: [] } });
       if (action === "audit.list") return jsonResp({ ok: true, action, data: { entries: [] } });
-      if (action === "ledger.accounts") return jsonResp({ ok: true, action, data: { accounts: [] } });
+      if (action === "ledger.accounts")
+        return jsonResp({ ok: true, action, data: { accounts: [] } });
       if (action === "ledger.transactions") {
         return jsonResp({ ok: true, action, data: { transactions: [] } });
       }
@@ -796,7 +812,9 @@ describe("Live Readiness, Effectiveness v2, Durable Operational Signals & Dual-C
 
     // Custom Board Criteria renders separately from core L1-L5
     const customSection = within(view).getByLabelText("Custom Board criteria");
-    expect(within(customSection).getByText("Board incident runbook documented")).toBeInTheDocument();
+    expect(
+      within(customSection).getByText("Board incident runbook documented"),
+    ).toBeInTheDocument();
     expect(within(customSection).getByText(/Separate from core L1–L5 gate/i)).toBeInTheDocument();
 
     const fetchesBeforeFix = mock.getReadinessFetches();
@@ -804,7 +822,9 @@ describe("Live Readiness, Effectiveness v2, Durable Operational Signals & Dual-C
 
     await waitFor(() => {
       expect(mock.assignFixCalls).toEqual([{ check_id: "l5_checks_manifest", assignee_id: null }]);
-      expect(within(failingSection).getByRole("button", { name: "Open wrk_fix_99" })).toBeInTheDocument();
+      expect(
+        within(failingSection).getByRole("button", { name: "Open wrk_fix_99" }),
+      ).toBeInTheDocument();
       expect(mock.getReadinessFetches()).toBeGreaterThan(fetchesBeforeFix);
     });
   });
@@ -948,7 +968,9 @@ describe("Live Readiness, Effectiveness v2, Durable Operational Signals & Dual-C
     const eff = await screen.findByLabelText("Company effectiveness and operational signals");
     await waitFor(() => {
       expect(within(eff).getByText("Coverage: unknown")).toBeInTheDocument();
-      expect(within(eff).getByText("Could not load durable operational signals")).toBeInTheDocument();
+      expect(
+        within(eff).getByText("Could not load durable operational signals"),
+      ).toBeInTheDocument();
     });
     expect(within(eff).queryByText(/NaN/)).toBeNull();
   });
@@ -1096,7 +1118,9 @@ describe("Live Readiness, Effectiveness v2, Durable Operational Signals & Dual-C
         check_id: "custom:runbook_present",
         assignee_id: null,
       });
-      expect(within(customSection).getByRole("button", { name: "Open wrk_custom_1" })).toBeInTheDocument();
+      expect(
+        within(customSection).getByRole("button", { name: "Open wrk_custom_1" }),
+      ).toBeInTheDocument();
     });
 
     // 409 precondition failure (check already passed on server) triggers readiness refresh
@@ -1197,7 +1221,9 @@ describe("Live Readiness, Effectiveness v2, Durable Operational Signals & Dual-C
     const ackBtn2 = await within(inbox2).findByRole("button", { name: "Ack" });
     fireEvent.click(ackBtn2);
     await waitFor(() => {
-      expect(within(inbox2).queryByText("Friction cluster without explicit resource ref")).toBeNull();
+      expect(
+        within(inbox2).queryByText("Friction cluster without explicit resource ref"),
+      ).toBeNull();
     });
   });
 
@@ -1237,7 +1263,9 @@ describe("Live Readiness, Effectiveness v2, Durable Operational Signals & Dual-C
       expect(within(decisions).getByRole("button", { name: "Approve" })).toBeDisabled();
       // Sidebar Decisions nav badge syncs to live pending approval count (1)
       const primaryNav = screen.getByRole("navigation", { name: "Workspace navigation" });
-      expect(within(primaryNav).getByRole("button", { name: /Decisions/i }).textContent).toContain("1");
+      expect(within(primaryNav).getByRole("button", { name: /Decisions/i }).textContent).toContain(
+        "1",
+      );
     });
     const legend = within(decisions).getByLabelText("Keyboard shortcuts");
     expect(within(legend).queryByText("Request changes")).toBeNull();

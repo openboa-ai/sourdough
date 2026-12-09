@@ -1,4 +1,3 @@
-import { useEffect, useMemo, useState } from "react";
 import {
   Badge,
   Button,
@@ -6,9 +5,10 @@ import {
   DisclosureRow,
   Notice,
   Status,
-  TextField,
   Textarea,
+  TextField,
 } from "@openboa/yogurt";
+import { useEffect, useMemo, useState } from "react";
 import { AdminApiError } from "../../api/client";
 import type { BackendHealthEntry } from "../../api/types";
 import { SchemaFormFields } from "../../components/SchemaFormFields";
@@ -97,7 +97,7 @@ export function SystemSettingsTab() {
         patch: parsed,
         base_hash: useLatestHash
           ? data.configSnapshot.base_hash
-          : draftBaseHash ?? data.configSnapshot.base_hash,
+          : (draftBaseHash ?? data.configSnapshot.base_hash),
         replace_paths: replacePaths.length > 0 ? replacePaths : undefined,
       });
       setConfigObj(updated.config);
@@ -130,7 +130,15 @@ export function SystemSettingsTab() {
 
   return (
     <div className="sd-system-inner">
-      <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+      <div
+        style={{
+          display: "flex",
+          alignItems: "flex-start",
+          justifyContent: "space-between",
+          gap: 12,
+          flexWrap: "wrap",
+        }}
+      >
         <div>
           <h2 className="sd-md-h2" style={{ margin: 0 }}>
             General &amp; Runtime Settings
@@ -149,7 +157,14 @@ export function SystemSettingsTab() {
         <div className="sd-diag-grid" aria-label="Control Plane backend health">
           {healthEntries.map(([name, info]) => (
             <div key={name} className="sd-diag-tile">
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 6,
+                }}
+              >
                 <span className="sd-coord-cap">{name.replace(/_/g, " ")}</span>
                 <Status tone={info.ok ? "success" : "danger"} />
               </div>
@@ -250,9 +265,7 @@ export function SystemSettingsTab() {
                   size="compact"
                   placeholder="Paste new token or JSON…"
                   value={secretDrafts[ref] ?? ""}
-                  onChange={(e) =>
-                    setSecretDrafts((prev) => ({ ...prev, [ref]: e.target.value }))
-                  }
+                  onChange={(e) => setSecretDrafts((prev) => ({ ...prev, [ref]: e.target.value }))}
                 />
                 <Button
                   type="button"
@@ -271,7 +284,8 @@ export function SystemSettingsTab() {
 
       {data.configSnapshot && Object.keys(data.configSnapshot.env_overrides ?? {}).length > 0 && (
         <Notice tone="brand" title="Environment overrides active">
-          Locked by host environment: {Object.keys(data.configSnapshot.env_overrides ?? {}).join(", ")}.
+          Locked by host environment:{" "}
+          {Object.keys(data.configSnapshot.env_overrides ?? {}).join(", ")}.
         </Notice>
       )}
 
@@ -280,9 +294,7 @@ export function SystemSettingsTab() {
           schema={data.configSnapshot.json_schema}
           values={configObj}
           envOverrides={data.configSnapshot.env_overrides}
-          onReplacePath={(p) =>
-            setReplacePaths((prev) => (prev.includes(p) ? prev : [...prev, p]))
-          }
+          onReplacePath={(p) => setReplacePaths((prev) => (prev.includes(p) ? prev : [...prev, p]))}
           onChange={(nextObj) => {
             setConfigObj(nextObj);
             setConfigDraft(JSON.stringify(nextObj, null, 2));

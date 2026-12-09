@@ -1,5 +1,5 @@
-import { Fragment, useState } from "react";
 import { Badge, Button, EmptyResult } from "@openboa/yogurt";
+import { Fragment, useState } from "react";
 import type { AgentItem, LedgerTxItem, TrialBalanceReport } from "../../api/types";
 import { formatMinorAmount, formatNsDateTime, humanActorName } from "../../state/format";
 
@@ -43,8 +43,12 @@ export function CorporateLedger({
                 <tr>
                   <th scope="col">Account</th>
                   <th scope="col">Type</th>
-                  <th scope="col" data-align="right">Debit</th>
-                  <th scope="col" data-align="right">Credit</th>
+                  <th scope="col" data-align="right">
+                    Debit
+                  </th>
+                  <th scope="col" data-align="right">
+                    Credit
+                  </th>
                 </tr>
               </thead>
               <tbody>
@@ -103,7 +107,9 @@ export function CorporateLedger({
                   <th scope="col">Posted</th>
                   <th scope="col">Description</th>
                   <th scope="col">Actor</th>
-                  <th scope="col" data-align="right">Provenance</th>
+                  <th scope="col" data-align="right">
+                    Provenance
+                  </th>
                 </tr>
               </thead>
               <tbody>

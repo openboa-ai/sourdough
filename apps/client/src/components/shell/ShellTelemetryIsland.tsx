@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
 import { Button, List, ListRow, Status } from "@openboa/yogurt";
 import { ActivityIsland } from "@openboa/yogurt/agent-kit";
+import { useEffect, useMemo, useState } from "react";
 import { useCompany } from "../../state/companyStore";
 import {
   formatNsTime,
@@ -196,7 +196,10 @@ export function ShellTelemetryIsland() {
       openShiftTrace(item.shiftId, item.agentId);
     } else if (item.workId) {
       openWorkDetail(item.workId);
-    } else if (item.agentId && data.agents.some((a) => normalizeAgentId(a.agent_id) === item.agentId)) {
+    } else if (
+      item.agentId &&
+      data.agents.some((a) => normalizeAgentId(a.agent_id) === item.agentId)
+    ) {
       openEmployeeDesk(item.agentId);
     } else {
       setWorkspace("system");
@@ -237,9 +240,7 @@ export function ShellTelemetryIsland() {
           </div>
           <div>
             <div className="sd-coord-cap">NEXT WAKE</div>
-            <div className="sd-telemetry-val">
-              {nextWakeNs ? formatNsTime(nextWakeNs) : "—"}
-            </div>
+            <div className="sd-telemetry-val">{nextWakeNs ? formatNsTime(nextWakeNs) : "—"}</div>
           </div>
         </div>
 
@@ -278,9 +279,7 @@ export function ShellTelemetryIsland() {
                       )
                     }
                     trailing={
-                      <span className="sd-mono sd-muted-small">
-                        {formatRelativeNs(item.tsNs)}
-                      </span>
+                      <span className="sd-mono sd-muted-small">{formatRelativeNs(item.tsNs)}</span>
                     }
                     onActivate={() => handleRowClick(item)}
                   />

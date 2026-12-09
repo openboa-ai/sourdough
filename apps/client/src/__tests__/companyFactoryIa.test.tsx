@@ -622,7 +622,17 @@ describe("Six-Workspace Company Factory IA, Legacy Redirects & React Query SSE",
       ],
       policies: [{ policy_id: "p1", name: "default", description: "", version: 1 }],
       policyBindings: [],
-      timers: [{ timer_id: "t1", agent_id: "ceo", kind: "cron", label: "Daily", due_at_ns: 1, cron_expr: "0 9 * * *", status: "active" }],
+      timers: [
+        {
+          timer_id: "t1",
+          agent_id: "ceo",
+          kind: "cron",
+          label: "Daily",
+          due_at_ns: 1,
+          cron_expr: "0 9 * * *",
+          status: "active",
+        },
+      ],
       shifts: [],
       inboxItems: [],
       outbox: [],
@@ -690,7 +700,9 @@ describe("Six-Workspace Company Factory IA, Legacy Redirects & React Query SSE",
       expect(effView.getByText(/120\.0k tok/i)).toBeInTheDocument();
       expect(effView.getByText(/USD 4\.50/)).toBeInTheDocument();
       expect(effView.queryByText(/NaN/)).toBeNull();
-      expect(effView.getByText(/Primary LLM API credential requires rotation/i)).toBeInTheDocument();
+      expect(
+        effView.getByText(/Primary LLM API credential requires rotation/i),
+      ).toBeInTheDocument();
       expect(effView.getByText(/GitHub OAuth token expires within 48 hours/i)).toBeInTheDocument();
       expect(effView.getByText(/Daily token budget exceeded 80% threshold/i)).toBeInTheDocument();
       expect(effView.getByText(/Exceeded max retry attempts/i)).toBeInTheDocument();

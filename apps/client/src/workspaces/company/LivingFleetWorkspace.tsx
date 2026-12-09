@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState, type KeyboardEvent } from "react";
 import { Button, DisclosureRow, Tabs } from "@openboa/yogurt";
+import { type KeyboardEvent, useEffect, useMemo, useState } from "react";
 import { useCompany } from "../../state/companyStore";
 import {
   activeAgentsOnly,
@@ -11,9 +11,9 @@ import {
 import { deriveAgentConnections } from "../../state/graph";
 import { AgentGlyph } from "../../ui/AgentGlyph";
 import { DeskMiniVisual, ShiftRhythmStrip } from "./DeskMiniVisual";
+import { type AgentDeskViewport, buildAgentDeskViewport } from "./deskViewportModel";
 import { ExecutiveCommandBar } from "./ExecutiveCommandBar";
 import { SemiDetailDock } from "./SemiDetailDock";
-import { buildAgentDeskViewport, type AgentDeskViewport } from "./deskViewportModel";
 
 type FleetViewMode = "grid" | "floor";
 type FleetFilter = "all" | "active" | "signoff" | "standby";
@@ -122,9 +122,7 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
 
   const allViewports = useMemo(
     () =>
-      orderedAgents.map((agent) =>
-        buildAgentDeskViewport({ agent, data, connectionGraph, nowMs }),
-      ),
+      orderedAgents.map((agent) => buildAgentDeskViewport({ agent, data, connectionGraph, nowMs })),
     [connectionGraph, data, nowMs, orderedAgents],
   );
 
@@ -147,11 +145,9 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
   );
 
   const totalTokens =
-    (data.usageSummary?.total_input_tokens ?? 0) +
-    (data.usageSummary?.total_output_tokens ?? 0);
+    (data.usageSummary?.total_input_tokens ?? 0) + (data.usageSummary?.total_output_tokens ?? 0);
   const totalApiCostMinor = data.usageSummary?.total_api_cost_minor ?? 0;
-  const apiExponent =
-    data.usageRecords.find((u) => u.minor_exponent != null)?.minor_exponent ?? 6;
+  const apiExponent = data.usageRecords.find((u) => u.minor_exponent != null)?.minor_exponent ?? 6;
 
   const companyName = data.overview?.company_name || data.status?.instance_id || "Company";
   const showAckButton =
@@ -219,17 +215,23 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
                 <span>
                   {allViewports.length} desk{allViewports.length === 1 ? "" : "s"}
                 </span>
-                <span className="sd-dot-sep" aria-hidden="true">·</span>
+                <span className="sd-dot-sep" aria-hidden="true">
+                  ·
+                </span>
                 <span>{runningCount} active</span>
                 {totalTokens > 0 && (
                   <>
-                    <span className="sd-dot-sep" aria-hidden="true">·</span>
+                    <span className="sd-dot-sep" aria-hidden="true">
+                      ·
+                    </span>
                     <span className="sd-mono">{formatCompactTokens(totalTokens)} tok</span>
                   </>
                 )}
                 {totalApiCostMinor > 0 && (
                   <>
-                    <span className="sd-dot-sep" aria-hidden="true">·</span>
+                    <span className="sd-dot-sep" aria-hidden="true">
+                      ·
+                    </span>
                     <span className="sd-mono">
                       {formatMinorAmount(totalApiCostMinor, "USD", apiExponent)}
                     </span>
@@ -309,7 +311,11 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
                       {vp.escalatedToBoard ? (
                         <span className="sd-signal-pip" aria-hidden="true" />
                       ) : (
-                        <span className="sd-mono-dot" data-active={vp.isActive ? "true" : "false"} aria-hidden="true" />
+                        <span
+                          className="sd-mono-dot"
+                          data-active={vp.isActive ? "true" : "false"}
+                          aria-hidden="true"
+                        />
                       )}
                       <span className="sd-mono sd-tabular">{vp.statusBadge}</span>
                     </div>
@@ -325,15 +331,25 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
                     <ShiftRhythmStrip buckets={vp.shiftRhythm} />
                   </div>
 
-                  <div className="sd-solo-actions" onClick={(e) => e.stopPropagation()}>
+                  <div className="sd-solo-actions">
                     <Button
                       size="compact"
                       emphasis="filled"
-                      onClick={() => openEmployeeDesk(vp.agentId)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openEmployeeDesk(vp.agentId);
+                      }}
                     >
                       Open Desk ↗
                     </Button>
-                    <Button size="compact" emphasis="soft" onClick={handleHireSpecialist}>
+                    <Button
+                      size="compact"
+                      emphasis="soft"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleHireSpecialist();
+                      }}
+                    >
                       + Hire first specialist
                     </Button>
                   </div>
@@ -356,7 +372,9 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
                     data-active={vp.isActive ? "true" : "false"}
                     aria-label={`${vp.name} — ${vp.role}`}
                     onClick={() => setSelectedAgentId(vp.agentId)}
-                    onKeyDown={(e) => handleCardActivateKey(e, () => setSelectedAgentId(vp.agentId))}
+                    onKeyDown={(e) =>
+                      handleCardActivateKey(e, () => setSelectedAgentId(vp.agentId))
+                    }
                   >
                     <div className="sd-desk-head">
                       <AgentGlyph
@@ -455,7 +473,9 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
                     }}
                     onClick={() => setSelectedAgentId(vp.agentId)}
                     onDoubleClick={() => openEmployeeDesk(vp.agentId)}
-                    onKeyDown={(e) => handleCardActivateKey(e, () => setSelectedAgentId(vp.agentId))}
+                    onKeyDown={(e) =>
+                      handleCardActivateKey(e, () => setSelectedAgentId(vp.agentId))
+                    }
                   >
                     <div className="sd-floor-avatar-perch">
                       <AgentGlyph
@@ -469,7 +489,9 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
                     <div className="sd-floor-desk-head">
                       <span className="sd-desk-name">{vp.name}</span>
                       <span className="sd-floor-status sd-mono sd-tabular">
-                        {vp.escalatedToBoard && <span className="sd-signal-pip" aria-hidden="true" />}
+                        {vp.escalatedToBoard && (
+                          <span className="sd-signal-pip" aria-hidden="true" />
+                        )}
                         {vp.statusBadge}
                       </span>
                     </div>
@@ -520,7 +542,9 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
                 items={[
                   { id: "all", label: "All", count: allViewports.length },
                   { id: "active", label: "Active", count: runningCount },
-                  ...(signOffCount > 0 ? [{ id: "signoff", label: "Sign-off", count: signOffCount }] : []),
+                  ...(signOffCount > 0
+                    ? [{ id: "signoff", label: "Sign-off", count: signOffCount }]
+                    : []),
                   { id: "standby", label: "Standby" },
                 ]}
               />

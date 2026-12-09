@@ -1,6 +1,6 @@
-import { useMemo, useState } from "react";
 import { Button } from "@openboa/yogurt";
 import { CommandBar, type CommandBarMode } from "@openboa/yogurt/agent-kit";
+import { useMemo, useState } from "react";
 import { ConsequenceConfirmDialog } from "../../components/ConsequenceConfirmDialog";
 import { useCompany } from "../../state/companyStore";
 import { activeAgentsOnly, agentDisplayName } from "../../state/format";

@@ -1,11 +1,11 @@
-import { useCallback, useSyncExternalStore } from "react";
 import {
-  QueryClient,
   hashKey,
   notifyManager,
-  useQueryClient,
+  QueryClient,
   type QueryKey,
+  useQueryClient,
 } from "@tanstack/react-query";
+import { useCallback, useSyncExternalStore } from "react";
 
 let schedulerConfigured = false;
 

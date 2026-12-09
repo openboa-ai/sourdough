@@ -1,6 +1,6 @@
-import type { FormEvent } from "react";
-import { Badge, Button, Icon, Notice, Status, TextField, Textarea } from "@openboa/yogurt";
+import { Badge, Button, Icon, Notice, Status, Textarea, TextField } from "@openboa/yogurt";
 import { MarkdownView } from "@openboa/yogurt/agent-kit";
+import type { FormEvent } from "react";
 import type {
   AgentItem,
   ApprovalItem,
@@ -46,12 +46,7 @@ export interface DecisionDossierProps {
   onRequestChanges: (work: WorkItem, explicit?: string) => void;
   onDecideApproval: (approval: ApprovalItem, decision: "approve" | "reject", note: string) => void;
   onRefreshApprovals?: () => void;
-  onSubmitReply: (
-    e: FormEvent,
-    workId: string,
-    replyToEntryId: number,
-    successMsg: string,
-  ) => void;
+  onSubmitReply: (e: FormEvent, workId: string, replyToEntryId: number, successMsg: string) => void;
   onReconcileOutbox: (o: OutboxItem) => void;
   onResolveOutbox: (o: OutboxItem, outcome: "succeeded" | "failed") => void;
   onOpenWorkDetail: (workId: string) => void;
@@ -543,7 +538,11 @@ export function DecisionDossier({
 
             <MarkdownView content={cleanBriefingCopy(entry.entry.body)} />
 
-            <div className="sd-dossier-telemetry" data-cols="3" aria-label="Question context telemetry">
+            <div
+              className="sd-dossier-telemetry"
+              data-cols="3"
+              aria-label="Question context telemetry"
+            >
               <div className="sd-dossier-telemetry-cell">
                 <span className="sd-coord-cap">Asked by</span>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 6, marginTop: 2 }}>

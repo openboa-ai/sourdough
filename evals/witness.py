@@ -130,29 +130,33 @@ def _cleanup_ctx(spec: WitnessSpec, ctx: dict[str, Any] | None) -> None:
         spec.cleanup_fn(ctx)
 
 
-def run_witness_for_module(
-    mod: Any,
-    *,
-    budget: EvalBudget,
-) -> WitnessValidationResult:
-    """Execute deterministic 4-stage Witness verification for one scenario module."""
-    t0 = time.monotonic()
-    scenario_id = str(mod.SCENARIO_ID)
-    axis = str(mod.AXIS)
-    mod_file = pathlib.Path(str(mod.__file__)).resolve()
-    task_sha256 = compute_task_sha256(mod_file, _WITNESS_VERIFIER_PATHS)
-    spec_builder = getattr(mod, "build_witness_spec", None)
-    if spec_builder is None:
-        return WitnessValidationResult(
-            scenario_id=scenario_id,
-            axis=axis,
-            task_sha256=task_sha256,
-            passed=False,
-            duration_seconds=round(time.monotonic() - t0, 3),
-            failures=(f"Scenario '{scenario_id}' does not define build_witness_spec().",),
-        )
-    spec: WitnessSpec = spec_builder()
+def _finalize_teardown_receipt(
+    teardown_receipt: TeardownReceipt | None,
+    tmp_path: pathlib.Path | None,
+) -> TeardownReceipt | None:
+    if teardown_receipt is None or tmp_path is None:
+        return teardown_receipt
+    work_removed = not tmp_path.exists()
+    return TeardownReceipt(
+        server_exited=teardown_receipt.server_exited,
+        remaining_containers=teardown_receipt.remaining_containers,
+        work_dir_removed=work_removed,
+        leaked_pids=teardown_receipt.leaked_pids,
+        clean=(
+            teardown_receipt.server_exited
+            and teardown_receipt.remaining_containers == 0
+            and work_removed
+            and not teardown_receipt.leaked_pids
+        ),
+    )
 
+
+def _execute_witness_lifecycle(
+    spec: WitnessSpec,
+    *,
+    scenario_id: str,
+    budget: EvalBudget,
+) -> tuple[dict[WitnessStage, GradeReport], TeardownReceipt | None, list[str]]:
     stage_reports: dict[WitnessStage, GradeReport] = {}
     teardown_receipt: TeardownReceipt | None = None
     tmp_path: pathlib.Path | None = None
@@ -189,22 +193,38 @@ def run_witness_for_module(
                 _cleanup_ctx(spec, ctx1)
                 _cleanup_ctx(spec, ctx2)
                 teardown_receipt = inst.close()
-        if teardown_receipt is not None and tmp_path is not None:
-            work_removed = not tmp_path.exists()
-            teardown_receipt = TeardownReceipt(
-                server_exited=teardown_receipt.server_exited,
-                remaining_containers=teardown_receipt.remaining_containers,
-                work_dir_removed=work_removed,
-                leaked_pids=teardown_receipt.leaked_pids,
-                clean=(
-                    teardown_receipt.server_exited
-                    and teardown_receipt.remaining_containers == 0
-                    and work_removed
-                    and not teardown_receipt.leaked_pids
-                ),
-            )
     except Exception as exc:
         errors.append(f"Unhandled witness exception: {exc}")
+    teardown_receipt = _finalize_teardown_receipt(teardown_receipt, tmp_path)
+    return stage_reports, teardown_receipt, errors
+
+
+def run_witness_for_module(
+    mod: Any,
+    *,
+    budget: EvalBudget,
+) -> WitnessValidationResult:
+    """Execute deterministic 4-stage Witness verification for one scenario module."""
+    t0 = time.monotonic()
+    scenario_id = str(mod.SCENARIO_ID)
+    axis = str(mod.AXIS)
+    mod_file = pathlib.Path(str(mod.__file__)).resolve()
+    task_sha256 = compute_task_sha256(mod_file, _WITNESS_VERIFIER_PATHS)
+    spec_builder = getattr(mod, "build_witness_spec", None)
+    if spec_builder is None:
+        return WitnessValidationResult(
+            scenario_id=scenario_id,
+            axis=axis,
+            task_sha256=task_sha256,
+            passed=False,
+            duration_seconds=round(time.monotonic() - t0, 3),
+            failures=(f"Scenario '{scenario_id}' does not define build_witness_spec().",),
+        )
+    spec: WitnessSpec = spec_builder()
+
+    stage_reports, teardown_receipt, errors = _execute_witness_lifecycle(
+        spec, scenario_id=scenario_id, budget=budget
+    )
 
     if len(stage_reports) == 4:
         errors.extend(

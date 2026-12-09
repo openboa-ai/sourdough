@@ -1,5 +1,5 @@
-import { useEffect, useRef } from "react";
 import { Button, ToastViewport, Yogurt } from "@openboa/yogurt";
+import { useEffect, useRef } from "react";
 import { AppShell } from "./components/AppShell";
 import { ConnectionScreen } from "./components/ConnectionScreen";
 import { FoundingWizard } from "./components/FoundingWizard";
@@ -157,7 +157,10 @@ function RoutedClient() {
       break;
     case "app_settings":
       content = (
-        <AppSettingsPage key={activeRoute.connectorName} connectorName={activeRoute.connectorName} />
+        <AppSettingsPage
+          key={activeRoute.connectorName}
+          connectorName={activeRoute.connectorName}
+        />
       );
       break;
     case "finance":

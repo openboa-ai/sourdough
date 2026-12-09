@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { Button, EmptyResult, Notice } from "@openboa/yogurt";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { EmptyResult, Notice, Button } from "@openboa/yogurt";
+import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { AdminApiError } from "../../api/client";
 import type { ApprovalItem, DecisionsMode, OutboxItem, WorkItem } from "../../api/types";
 import { ConsequenceConfirmDialog } from "../../components/ConsequenceConfirmDialog";
@@ -65,7 +65,7 @@ export function DecisionsWorkspace() {
   );
 
   const routeSelectedId =
-    activeRoute.kind === "decisions" ? activeRoute.selectedId ?? null : null;
+    activeRoute.kind === "decisions" ? (activeRoute.selectedId ?? null) : null;
   const routeMode = activeRoute.kind === "decisions" ? activeRoute.mode : undefined;
 
   const userSwitchedModeRef = useRef(false);
@@ -180,7 +180,14 @@ export function DecisionsWorkspace() {
     }));
 
     return { actionEntries: actions, updateEntries: updates };
-  }, [data.agents, data.briefings, data.outbox, data.repoBranches, data.workItems, pendingApprovals]);
+  }, [
+    data.agents,
+    data.briefings,
+    data.outbox,
+    data.repoBranches,
+    data.workItems,
+    pendingApprovals,
+  ]);
 
   const visibleEntries = mode === "action" ? actionEntries : updateEntries;
 
@@ -406,10 +413,7 @@ export function DecisionsWorkspace() {
   const anyBusy = busy || decideApprovalMutation.isPending;
 
   return (
-    <div
-      className="sd-split-pane"
-      aria-label="Exceptions and decisions requiring your attention"
-    >
+    <div className="sd-split-pane" aria-label="Exceptions and decisions requiring your attention">
       <DecisionQueue
         mode={mode}
         onModeChange={handleModeChange}

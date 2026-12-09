@@ -247,6 +247,7 @@ def _list_changed_files(old_sha: str, new_sha: str, default_branch: str) -> tupl
         subprocess.run(
             ["git", "rev-parse", "--verify", f"refs/heads/{default_branch}"],
             capture_output=True,
+            check=False,
             timeout=15.0,
         ).returncode
         == 0
@@ -263,6 +264,7 @@ def _list_changed_files(old_sha: str, new_sha: str, default_branch: str) -> tupl
                 f"{default_branch}...{new_sha}",
             ],
             capture_output=True,
+            check=False,
             text=True,
             timeout=15.0,
         )
@@ -301,7 +303,9 @@ def _inspect_git_update(
         True
         if old_sha == zero
         else subprocess.run(
-            ["git", "merge-base", "--is-ancestor", old_sha, new_sha], timeout=15.0
+            ["git", "merge-base", "--is-ancestor", old_sha, new_sha],
+            check=False,
+            timeout=15.0,
         ).returncode
         == 0
     )
@@ -314,20 +318,29 @@ def _inspect_git_update(
         is_gov = _is_inspected_governance_path(path)
         if path in targets or "/.agents/skills/" in f"/{path}" or is_gov:
             p = subprocess.run(
-                ["git", "show", f"{new_sha}:{path}"], capture_output=True, timeout=15.0
+                ["git", "show", f"{new_sha}:{path}"],
+                capture_output=True,
+                check=False,
+                timeout=15.0,
             )
             if p.returncode == 0:
                 contents[path] = p.stdout
         if is_gov:
             prev = subprocess.run(
-                ["git", "show", f"{base_ref}:{path}"], capture_output=True, timeout=15.0
+                ["git", "show", f"{base_ref}:{path}"],
+                capture_output=True,
+                check=False,
+                timeout=15.0,
             )
             if prev.returncode == 0:
                 old_contents[path] = prev.stdout
     old_mem: int | None = None
     if is_consolidation and old_sha != zero:
         p = subprocess.run(
-            ["git", "show", f"{old_sha}:{agent_dir}/MEMORY.md"], capture_output=True, timeout=15.0
+            ["git", "show", f"{old_sha}:{agent_dir}/MEMORY.md"],
+            capture_output=True,
+            check=False,
+            timeout=15.0,
         )
         if p.returncode == 0:
             old_mem = len(p.stdout.splitlines())
@@ -401,10 +414,9 @@ def render_pre_receive_hook(python_executable: str) -> str:
 
 def install_pre_receive_hook(bare_repo_path: pathlib.Path) -> None:
     """Install executable native Git pre-receive hook into a bare repository."""
-    import os
     import sys
 
     hook_path = bare_repo_path / "hooks" / "pre-receive"
     hook_path.parent.mkdir(parents=True, exist_ok=True)
     hook_path.write_text(render_pre_receive_hook(sys.executable), encoding="utf-8")
-    os.chmod(hook_path, 0o755)
+    hook_path.chmod(0o755)

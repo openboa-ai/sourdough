@@ -26,8 +26,12 @@ export function EmployeeCyclesTab({
           <tr>
             <th scope="col">Started</th>
             <th scope="col">Outcome</th>
-            <th scope="col" data-align="right">Tokens</th>
-            <th scope="col" data-align="right">Status</th>
+            <th scope="col" data-align="right">
+              Tokens
+            </th>
+            <th scope="col" data-align="right">
+              Status
+            </th>
           </tr>
         </thead>
         <tbody>

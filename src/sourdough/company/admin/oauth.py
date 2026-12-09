@@ -134,7 +134,7 @@ class _DurablePkceStateStore:
         if self._dir.is_symlink():
             raise PreconditionFailedError("OAuth PKCE state directory must not be a symlink.")
         self._dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(self._dir, 0o700)
+        self._dir.chmod(0o700)
 
     def _path_for_hash(self, sh: str) -> pathlib.Path:
         return self._dir / f"{sh}.json"
@@ -174,7 +174,7 @@ class _DurablePkceStateStore:
                     handle.write("\n")
                     handle.flush()
                     os.fsync(handle.fileno())
-                os.replace(tmp_path, target)
+                tmp_path.replace(target)
             except Exception:
                 if fd_owned:
                     os.close(fd)
@@ -196,7 +196,7 @@ class _DurablePkceStateStore:
             if expected_connector is not None and entry.connector_name != expected_connector:
                 return None
             try:
-                os.unlink(target)
+                target.unlink()
             except FileNotFoundError:
                 return None
             except OSError as exc:

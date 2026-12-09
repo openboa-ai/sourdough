@@ -1,10 +1,11 @@
 /// <reference types="vite/client" />
-import { afterEach, describe, expect, it, vi } from "vitest";
-import openapiTS, { astToString, COMMENT_HEADER } from "openapi-typescript";
+
 import type { OpenAPI3 } from "openapi-typescript";
+import openapiTS, { astToString, COMMENT_HEADER } from "openapi-typescript";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AdminApiError, isAbortError, SourdoughAdminClient } from "../api/client";
 import openapiRaw from "../api/openapi.json?raw";
 import schemaRaw from "../api/schema.d.ts?raw";
-import { AdminApiError, isAbortError, SourdoughAdminClient } from "../api/client";
 import { deriveVerificationBadge } from "../pages/work/WorkDetailPage";
 import {
   approvalsQueryKey,
@@ -13,11 +14,7 @@ import {
   signalsQueryKey,
 } from "../state/queryKeys";
 
-function makeJsonResponse(
-  body: unknown,
-  status = 200,
-  contentType = "application/json",
-): Response {
+function makeJsonResponse(body: unknown, status = 200, contentType = "application/json"): Response {
   const payload = typeof body === "string" ? body : JSON.stringify(body);
   return {
     ok: status >= 200 && status < 300,
@@ -299,7 +296,13 @@ describe("OpenAPI generated schema & openapi-fetch typed client", () => {
   it("isolates company vs agent scorecard query keys and derives truthful verification badges", () => {
     // An employee literally named "company" must never collide with the company-wide cache key.
     expect(scorecardQueryKey("company", 7)).not.toEqual(scorecardQueryKey(undefined, 7));
-    expect(scorecardQueryKey("company", 7)).toEqual(["sourdough", "scorecard", "agent", "company", 7]);
+    expect(scorecardQueryKey("company", 7)).toEqual([
+      "sourdough",
+      "scorecard",
+      "agent",
+      "company",
+      7,
+    ]);
     expect(scorecardQueryKey(undefined, 7)).toEqual(["sourdough", "scorecard", "company", 7]);
 
     // Verification status reflects authoritative Plane 1 outcome rather than entry.kind alone.
@@ -480,7 +483,11 @@ describe("OpenAPI generated schema & openapi-fetch typed client", () => {
             name: "billing_api",
             adapter_type: "http_webhook",
             ledger_authority: "authoritative",
-            target_binding: { account_label: "prod-billing", resource_scopes: [], allowed_auth_hosts: [] },
+            target_binding: {
+              account_label: "prod-billing",
+              resource_scopes: [],
+              allowed_auth_hosts: [],
+            },
             status: "active",
             actions: [],
           });
@@ -491,7 +498,11 @@ describe("OpenAPI generated schema & openapi-fetch typed client", () => {
             name: "billing_api",
             adapter_type: "http_webhook",
             ledger_authority: "authoritative",
-            target_binding: { account_label: "prod-billing", resource_scopes: [], allowed_auth_hosts: [] },
+            target_binding: {
+              account_label: "prod-billing",
+              resource_scopes: [],
+              allowed_auth_hosts: [],
+            },
             auth_kind: "bearer",
             inbound_mode: "none",
             status: "active",

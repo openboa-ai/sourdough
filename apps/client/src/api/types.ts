@@ -17,13 +17,7 @@ export type WorkspaceId =
   | "repo"
   | "system";
 
-export type LegacyWorkspaceId =
-  | WorkspaceId
-  | "briefings"
-  | "work"
-  | "flow"
-  | "app"
-  | "repository";
+export type LegacyWorkspaceId = WorkspaceId | "briefings" | "work" | "flow" | "app" | "repository";
 
 export type CompanyTabId = "desks" | "effectiveness" | "readiness";
 export type AppsTabId = "views" | "connectors" | "outbox";
@@ -165,11 +159,7 @@ export type RepoBranchItem = SchemaOmit<Schemas["RepoBranchResponse"], "merged">
 
 export type UsageRecordItem = SchemaOmit<
   Schemas["UsageRecordResponse"],
-  | "billing_mode"
-  | "cached_tokens"
-  | "peak_context_tokens"
-  | "reasoning_tokens"
-  | "request_count"
+  "billing_mode" | "cached_tokens" | "peak_context_tokens" | "reasoning_tokens" | "request_count"
 > & {
   agent_id?: string;
   shift_id?: string;
@@ -604,7 +594,12 @@ export interface CompanyWidgetBlockSpec {
   layout: ViewLayout;
   span?: number;
   source:
-    | { kind: "connector_view"; connector: string; view_id: string; params?: Record<string, unknown> }
+    | {
+        kind: "connector_view";
+        connector: string;
+        view_id: string;
+        params?: Record<string, unknown>;
+      }
     | { kind: "repo_file"; path: string; format?: "json" | "markdown" }
     | { kind: "core_metric"; metric: string; params?: Record<string, unknown> };
 }

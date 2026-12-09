@@ -1,12 +1,6 @@
-import { render, screen, fireEvent } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
 import { Yogurt } from "@openboa/yogurt/yogurt";
-import { ViewBlockRenderer } from "../connectors/ViewBlockRenderer";
-import { WidgetGridRenderer } from "../connectors/WidgetGridRenderer";
-import {
-  computeEffectiveConnectorAccess,
-  resolvePermissionPresetsForConnector,
-} from "../connectors/connectorAccess";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
 import type {
   AgentItem,
   ConnectorItem,
@@ -14,6 +8,12 @@ import type {
   PolicyBindingItem,
   PolicyItem,
 } from "../api/types";
+import {
+  computeEffectiveConnectorAccess,
+  resolvePermissionPresetsForConnector,
+} from "../connectors/connectorAccess";
+import { ViewBlockRenderer } from "../connectors/ViewBlockRenderer";
+import { WidgetGridRenderer } from "../connectors/WidgetGridRenderer";
 
 describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Effective Access", () => {
   it("renders metrics, table (with columns[].key labels), single/multi-series charts, markdown, progress, and json layouts", () => {
@@ -253,7 +253,12 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
         description: "",
         version: 1,
         statements: [
-          { statement_id: "s1", effect: "allow", action_pattern: "connector.list", resource_pattern: "*" },
+          {
+            statement_id: "s1",
+            effect: "allow",
+            action_pattern: "connector.list",
+            resource_pattern: "*",
+          },
         ],
       },
       {
@@ -262,7 +267,12 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
         description: "",
         version: 1,
         statements: [
-          { statement_id: "s2", effect: "allow", action_pattern: "connector.*", resource_pattern: "*" },
+          {
+            statement_id: "s2",
+            effect: "allow",
+            action_pattern: "connector.*",
+            resource_pattern: "*",
+          },
         ],
       },
     ];

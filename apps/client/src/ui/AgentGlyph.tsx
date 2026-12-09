@@ -1,7 +1,7 @@
 import {
-  AgentGlyph as YogurtAgentGlyph,
   type AgentColor,
   type AgentVariant,
+  AgentGlyph as YogurtAgentGlyph,
 } from "@openboa/yogurt";
 import type { AgentItem } from "../api/types";
 import {

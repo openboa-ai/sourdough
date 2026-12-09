@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import os
 import pathlib
 import stat
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -940,8 +939,8 @@ async def test_durable_0600_oauth_pkce_store_restart_and_security(tmp_path: path
         started = await oauth1.start_oauth("my_oauth", redirect_uri="http://127.0.0.1/cb")
         state_tok = parse_qs(urlparse(started.authorize_url).query)["state"][0]
         pkce_file = pkce_dir / f"{hashlib.sha256(state_tok.encode()).hexdigest()}.json"
-        assert stat.S_IMODE(os.stat(pkce_file).st_mode) == 0o600
-        assert stat.S_IMODE(os.stat(pkce_dir).st_mode) == 0o700
+        assert stat.S_IMODE(pkce_file.stat().st_mode) == 0o600
+        assert stat.S_IMODE(pkce_dir.stat().st_mode) == 0o700
         assert state_tok not in json.dumps(
             build_portable_export(state=state, repo=repo, clock=clock)
         )

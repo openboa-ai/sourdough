@@ -1,11 +1,11 @@
 import { EmptyResult, Progress } from "@openboa/yogurt";
 import type { AgentItem, ShiftItem, WorkItem } from "../../api/types";
 import {
+  type AgentModelProfile,
   agentDisplayName,
   agentRoleLabel,
   formatCompactTokens,
   formatMinorAmount,
-  type AgentModelProfile,
 } from "../../state/format";
 import { deriveAvatarStateForAgent } from "../../state/graph";
 import { AgentGlyph } from "../../ui/AgentGlyph";
@@ -42,7 +42,10 @@ export interface AiUnitEconomicsProps {
   workItems: WorkItem[];
   shifts: ShiftItem[];
   activePauses: string[];
-  onOpenEmployeeDesk: (agentId: string, tab?: "overview" | "cycles" | "files" | "authority" | "direct") => void;
+  onOpenEmployeeDesk: (
+    agentId: string,
+    tab?: "overview" | "cycles" | "files" | "authority" | "direct",
+  ) => void;
 }
 
 export function AiUnitEconomics({
@@ -78,10 +81,16 @@ export function AiUnitEconomics({
                 <tr>
                   <th scope="col">Employee</th>
                   <th scope="col">Model</th>
-                  <th scope="col" data-align="right">Turns</th>
-                  <th scope="col" data-align="right">Tokens</th>
+                  <th scope="col" data-align="right">
+                    Turns
+                  </th>
+                  <th scope="col" data-align="right">
+                    Tokens
+                  </th>
                   <th scope="col">Cache Hit</th>
-                  <th scope="col" data-align="right">Observed Spend</th>
+                  <th scope="col" data-align="right">
+                    Observed Spend
+                  </th>
                   <th scope="col">Spend Share</th>
                 </tr>
               </thead>
@@ -181,9 +190,7 @@ export function AiUnitEconomics({
                                 max={100}
                               />
                             </div>
-                            <span className="sd-muted-small sd-mono sd-tabular">
-                              {sharePct}%
-                            </span>
+                            <span className="sd-muted-small sd-mono sd-tabular">{sharePct}%</span>
                           </div>
                         )}
                       </td>
@@ -209,10 +216,18 @@ export function AiUnitEconomics({
                   <th scope="col">Model</th>
                   <th scope="col">Billing</th>
                   <th scope="col">Employees</th>
-                  <th scope="col" data-align="right">Turns</th>
-                  <th scope="col" data-align="right">Tokens</th>
-                  <th scope="col" data-align="right">Cache Hit</th>
-                  <th scope="col" data-align="right">Observed Spend</th>
+                  <th scope="col" data-align="right">
+                    Turns
+                  </th>
+                  <th scope="col" data-align="right">
+                    Tokens
+                  </th>
+                  <th scope="col" data-align="right">
+                    Cache Hit
+                  </th>
+                  <th scope="col" data-align="right">
+                    Observed Spend
+                  </th>
                   <th scope="col">Spend Share</th>
                 </tr>
               </thead>
@@ -291,9 +306,7 @@ export function AiUnitEconomics({
                                 max={100}
                               />
                             </div>
-                            <span className="sd-muted-small sd-mono sd-tabular">
-                              {sharePct}%
-                            </span>
+                            <span className="sd-muted-small sd-mono sd-tabular">{sharePct}%</span>
                           </div>
                         )}
                       </td>

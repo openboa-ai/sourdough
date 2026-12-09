@@ -33,7 +33,7 @@ def test_structlog_processor_scrubs_secrets_before_json_output() -> None:
         logger.info(
             "proxy_request",
             authorization="Bearer " + "x" * 20,
-            msg=f"token {fake_key} leaked",
+            msg=f"token {fake_key} leaked",  # noqa: G004
         )
     line = buf.getvalue().strip().splitlines()[-1]
     parsed = json.loads(line)

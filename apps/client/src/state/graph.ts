@@ -1,6 +1,8 @@
 import type { AgentItem, ShiftItem, WorkItem } from "../api/types";
 import {
   activeAgentsOnly,
+  type DerivedEmployeeSummary,
+  type EmployeeStatusTone,
   formatCompactTokens,
   hasBoardOpenElicitation,
   humanActorName,
@@ -8,8 +10,6 @@ import {
   isBoardEscalatedWork,
   isInternalPeerReview,
   normalizeAgentId,
-  type DerivedEmployeeSummary,
-  type EmployeeStatusTone,
 } from "./format";
 
 export type AgentConnectionKind =
@@ -50,7 +50,8 @@ export function deriveAvatarStateForAgent(
   }
 
   const owned = workItems.filter(
-    (w) => normalizeAgentId(w.assignee_id) === norm && w.status !== "done" && w.status !== "cancelled",
+    (w) =>
+      normalizeAgentId(w.assignee_id) === norm && w.status !== "done" && w.status !== "cancelled",
   );
   const agentShifts = shifts.filter((s) => normalizeAgentId(s.agent_id) === norm);
   const runningShift = agentShifts.find((s) => s.status === "running");
@@ -166,7 +167,12 @@ export function deriveAgentConnections(
     if (w.parent_id && assignee) {
       const parent = workById.get(w.parent_id);
       const parentOwner = normalizeAgentId(parent?.assignee_id);
-      if (parentOwner && parentOwner !== assignee && activeIds.has(parentOwner) && activeIds.has(assignee)) {
+      if (
+        parentOwner &&
+        parentOwner !== assignee &&
+        activeIds.has(parentOwner) &&
+        activeIds.has(assignee)
+      ) {
         pushEdge({
           from: parentOwner,
           to: assignee,
@@ -240,14 +246,28 @@ export function deriveWorkRelaySteps(input: {
     const key = `agent:${norm}`;
     if (addedKeys.has(key)) return;
     addedKeys.add(key);
-    const state = deriveAvatarStateForAgent(norm, allWork.length > 0 ? allWork : [work], shifts, activePauses, agents);
+    const state = deriveAvatarStateForAgent(
+      norm,
+      allWork.length > 0 ? allWork : [work],
+      shifts,
+      activePauses,
+      agents,
+    );
     steps.push({
       id: key,
       agentId: norm,
       name: humanActorName(norm, agents),
       caption: opts.caption,
       avatarState: state,
-      tone: opts.tone ?? (state === "working" ? "brand" : state === "blocked" ? "danger" : state === "waiting" ? "warning" : "neutral"),
+      tone:
+        opts.tone ??
+        (state === "working"
+          ? "brand"
+          : state === "blocked"
+            ? "danger"
+            : state === "waiting"
+              ? "warning"
+              : "neutral"),
       edgeLabel: opts.edgeLabel,
       edgeActive: opts.edgeActive,
     });
@@ -297,7 +317,7 @@ export function deriveWorkRelaySteps(input: {
         ? "Blocked"
         : work.status === "done"
           ? "Shipped"
-          : tokLabel ?? "Owner";
+          : (tokLabel ?? "Owner");
 
   if (assigneeNorm) {
     pushAgentStep(assigneeNorm, {
@@ -530,10 +550,7 @@ export function buildCausalTrajectoryLayout(
       680,
       padX * 2 + Math.max(1, colKeys.length) * nodeW + Math.max(0, colKeys.length - 1) * colGap,
     ),
-    height: Math.max(
-      340,
-      padY * 2 + maxRows * nodeH + Math.max(0, maxRows - 1) * rowGap,
-    ),
+    height: Math.max(340, padY * 2 + maxRows * nodeH + Math.max(0, maxRows - 1) * rowGap),
     columnCount: colKeys.length,
     parentsOf,
     childrenOf,

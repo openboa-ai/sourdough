@@ -1,6 +1,6 @@
-import { useState } from "react";
 import { ConfirmDialog, DisclosureRow, Stack, Text } from "@openboa/yogurt";
 import { HoldButton } from "@openboa/yogurt/agent-kit";
+import { useState } from "react";
 
 interface ConsequenceConfirmProps {
   open: boolean;

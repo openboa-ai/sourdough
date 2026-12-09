@@ -1,6 +1,6 @@
-import type { FormEvent } from "react";
 import { Button, Icon, TextField } from "@openboa/yogurt";
 import { MarkdownView } from "@openboa/yogurt/agent-kit";
+import type { FormEvent } from "react";
 import type { AgentItem, BriefingItem, ShiftItem, WorkItem } from "../../api/types";
 import {
   cleanBriefingCopy,
@@ -21,12 +21,7 @@ export interface BriefingDossierProps {
   busy: boolean;
   replyDraft: string;
   onReplyDraftChange: (v: string) => void;
-  onSubmitReply: (
-    e: FormEvent,
-    workId: string,
-    replyToEntryId: number,
-    successMsg: string,
-  ) => void;
+  onSubmitReply: (e: FormEvent, workId: string, replyToEntryId: number, successMsg: string) => void;
   onOpenWorkDetail: (workId: string) => void;
   onOpenRepoFile: (path: string) => void;
 }
@@ -111,7 +106,10 @@ export function BriefingDossier({
             <div className="sd-dossier-reply-box">
               <span className="sd-coord-cap">Thread ({replies.length})</span>
               {replies.map((rep) => (
-                <div key={rep.entry_id} style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                <div
+                  key={rep.entry_id}
+                  style={{ display: "flex", flexDirection: "column", gap: 3 }}
+                >
                   <div className="sd-attention-top">
                     <span className="sd-label">{humanActorName(rep.author_id, agents)}</span>
                     <span className="sd-muted-small sd-tabular">

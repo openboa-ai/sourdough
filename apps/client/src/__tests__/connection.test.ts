@@ -35,6 +35,10 @@ describe("REQ-UI-03 strict connection validation & SSE Bearer headers", () => {
     expect(validateControlPlaneUrl("https://user:pass@board.example.com").ok).toBe(false);
     expect(validateControlPlaneUrl("https://board.example.com?token=abc").ok).toBe(false);
     expect(validateControlPlaneUrl("javascript:alert(1)").ok).toBe(false);
+    expect(validateControlPlaneUrl("http://127.0.0.1:8080/path with space").ok).toBe(false);
+    expect(validateControlPlaneUrl("http://127.0.0.1:8080/\u0000").ok).toBe(false);
+    expect(validateControlPlaneUrl("http://127.0.0.1:8080/\u001f").ok).toBe(false);
+    expect(validateControlPlaneUrl("http://127.0.0.1:8080/\u007f").ok).toBe(false);
   });
 
   it("parses SSE frames and sends Authorization Bearer header without URL query tokens", async () => {

@@ -83,13 +83,12 @@ def _compact_shift_entry(recs: Sequence[SessionRecord]) -> dict[str, Any]:
         scrubbed = scrub_value(compact)
         return scrubbed if isinstance(scrubbed, dict) else compact
     cleaned = {k: v for k, v in end_rec.data.items() if k not in {"stdout_tail", "stderr_tail"}}
-    raw_entry = {
+    return {
         "shift_id": end_rec.shift_id,
         "kind": end_rec.kind,
         "occurred_at_ns": end_rec.occurred_at_ns,
         "data": scrub_value(cleaned),
     }
-    return raw_entry
 
 
 class ConsolidationPlanner:
@@ -118,7 +117,7 @@ class ConsolidationPlanner:
             handle.write(payload + "\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, state_dir.cursor_path)
+        tmp.replace(state_dir.cursor_path)
 
     def read_cursor(self, agent_id: str) -> str | None:
         val = self._read_cursor_doc(agent_id).get("last_consolidated_shift_id")

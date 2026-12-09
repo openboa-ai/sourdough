@@ -1,5 +1,5 @@
-import { useState } from "react";
 import { Badge, Button, EmptyResult, Status } from "@openboa/yogurt";
+import { useState } from "react";
 import { useCompany } from "../../state/companyStore";
 import { formatNsDateTime, humanActorName } from "../../state/format";
 
@@ -87,9 +87,7 @@ export function SystemPoliciesRecoveryTab() {
                 ) : (
                   (p.statements ?? []).map((st) => (
                     <div key={st.statement_id} className="sd-policy-rule-row">
-                      <Badge tone={st.effect === "allow" ? "success" : "danger"}>
-                        {st.effect}
-                      </Badge>
+                      <Badge tone={st.effect === "allow" ? "success" : "danger"}>{st.effect}</Badge>
                       <span className="sd-mono">{st.action_pattern}</span>
                       <span className="sd-muted-small">on</span>
                       <span className="sd-mono">{st.resource_pattern}</span>
@@ -120,16 +118,16 @@ export function SystemPoliciesRecoveryTab() {
                   <th scope="col">Attempts</th>
                   <th scope="col">Updated</th>
                   <th scope="col">State</th>
-                  <th scope="col" data-align="right">Recovery</th>
+                  <th scope="col" data-align="right">
+                    Recovery
+                  </th>
                 </tr>
               </thead>
               <tbody>
                 {data.inboxItems.slice(0, 30).map((it) => (
                   <tr key={it.item_id}>
                     <td>
-                      <span className="sd-label">
-                        {humanActorName(it.agent_id, data.agents)}
-                      </span>
+                      <span className="sd-label">{humanActorName(it.agent_id, data.agents)}</span>
                       <span className="sd-acct-subcode">
                         {it.topic}
                         {it.last_error ? ` · ${it.last_error}` : ""}

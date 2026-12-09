@@ -106,7 +106,7 @@ def _write_blob_atomic(blob_path: pathlib.Path, data: bytes) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, blob_path)
+        tmp_path.replace(blob_path)
     except Exception:
         if fd_owned:
             os.close(fd)
@@ -207,10 +207,11 @@ class ArtifactService:
                 removed = uow.artifacts.delete_expired_spills(older_than_ns=cutoff_ns, limit=500)
                 if not removed:
                     break
-                unreferenced: list[str] = []
-                for digest in {r.sha256 for r in removed}:
-                    if uow.artifacts.count_by_sha256(digest) == 0:
-                        unreferenced.append(digest)
+                unreferenced = [
+                    digest
+                    for digest in {r.sha256 for r in removed}
+                    if uow.artifacts.count_by_sha256(digest) == 0
+                ]
                 uow.commit()
             deleted_total += len(removed)
             for digest in unreferenced:

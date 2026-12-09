@@ -363,10 +363,7 @@ export class SourdoughAdminClient {
     );
   }
 
-  ackBoardVisit(
-    ackAtNs?: number,
-    opts?: RequestOptions,
-  ): Promise<Schemas["BoardAckResponse"]> {
+  ackBoardVisit(ackAtNs?: number, opts?: RequestOptions): Promise<Schemas["BoardAckResponse"]> {
     return this.exec(
       (ctx) =>
         this.raw.POST("/v1/admin/board/ack", {

@@ -14,12 +14,7 @@ export function ShiftRhythmStrip({
   return (
     <div className="sd-rhythm-strip" role="img" aria-label={label} title={label}>
       {buckets.map((level, idx) => (
-        <span
-          key={idx}
-          className="sd-rhythm-bar"
-          data-level={level}
-          aria-hidden="true"
-        />
+        <span key={idx} className="sd-rhythm-bar" data-level={level} aria-hidden="true" />
       ))}
     </div>
   );
@@ -43,39 +38,47 @@ export function DeskMiniVisual({
       return (
         <div className="sd-desk-visual sd-vis-brief" data-wide={wide ? "true" : "false"}>
           <div className="sd-vis-checklist">
-            {viewport.checklistItems.length > 0 ? (
-              viewport.checklistItems.slice(0, wide ? 4 : 3).map((item) => (
-                <div key={item.id} className="sd-check-row" data-state={item.state}>
-                  <span className="sd-check-mark" aria-hidden="true">
-                    {item.state === "done"
-                      ? "✓"
-                      : item.state === "blocked"
-                        ? "!"
-                        : item.state === "active"
-                          ? "◐"
-                          : "○"}
-                  </span>
-                  <span className="sd-check-title">{item.title}</span>
-                  {item.ownerLabel && !(wide && hasRelays) && (
-                    <span className="sd-check-owner">{item.ownerLabel}</span>
-                  )}
-                </div>
-              ))
-            ) : (
-              viewport.recentTrace.slice(0, 3).map((line, i) => (
-                <div key={i} className="sd-check-row" data-state={line.tone === "live" ? "active" : "done"}>
-                  <span className="sd-check-mark" aria-hidden="true">{line.glyph}</span>
-                  <span className="sd-check-title">{line.text}</span>
-                </div>
-              ))
-            )}
+            {viewport.checklistItems.length > 0
+              ? viewport.checklistItems.slice(0, wide ? 4 : 3).map((item) => (
+                  <div key={item.id} className="sd-check-row" data-state={item.state}>
+                    <span className="sd-check-mark" aria-hidden="true">
+                      {item.state === "done"
+                        ? "✓"
+                        : item.state === "blocked"
+                          ? "!"
+                          : item.state === "active"
+                            ? "◐"
+                            : "○"}
+                    </span>
+                    <span className="sd-check-title">{item.title}</span>
+                    {item.ownerLabel && !(wide && hasRelays) && (
+                      <span className="sd-check-owner">{item.ownerLabel}</span>
+                    )}
+                  </div>
+                ))
+              : viewport.recentTrace.slice(0, 3).map((line, i) => (
+                  <div
+                    key={i}
+                    className="sd-check-row"
+                    data-state={line.tone === "live" ? "active" : "done"}
+                  >
+                    <span className="sd-check-mark" aria-hidden="true">
+                      {line.glyph}
+                    </span>
+                    <span className="sd-check-title">{line.text}</span>
+                  </div>
+                ))}
           </div>
 
           {wide && hasRelays && (
             <div className="sd-vis-relays">
               <div className="sd-vis-subcap">ACTIVE RELAYS</div>
               {viewport.relayPeers.map((peer) => (
-                <div key={peer.id} className="sd-relay-line" data-active={peer.active ? "true" : "false"}>
+                <div
+                  key={peer.id}
+                  className="sd-relay-line"
+                  data-active={peer.active ? "true" : "false"}
+                >
                   <span className="sd-relay-dir" aria-hidden="true">
                     {peer.direction === "out" ? "→" : peer.direction === "in" ? "←" : "↔"}
                   </span>
@@ -130,7 +133,9 @@ export function DeskMiniVisual({
           <div className="sd-groove-track" aria-hidden="true">
             <div
               className="sd-groove-fill"
-              style={{ inlineSize: `${Math.max(8, Math.min(100, viewport.ledgerUtilizationPct))}%` }}
+              style={{
+                inlineSize: `${Math.max(8, Math.min(100, viewport.ledgerUtilizationPct))}%`,
+              }}
             />
           </div>
         </div>
@@ -142,9 +147,7 @@ export function DeskMiniVisual({
       const ticks = Array.from({ length: 24 }, (_, idx) => {
         if (viewport.usageSeries.length > 0) {
           const mapped =
-            viewport.usageSeries[
-              Math.floor((idx / 24) * viewport.usageSeries.length)
-            ] ?? 0;
+            viewport.usageSeries[Math.floor((idx / 24) * viewport.usageSeries.length)] ?? 0;
           return mapped;
         }
         return idx < Math.round((viewport.cachePct / 100) * 24) ? 75 : 16;
@@ -168,9 +171,7 @@ export function DeskMiniVisual({
             </div>
           </div>
 
-          {viewport.usageExcerpt && (
-            <p className="sd-vis-excerpt">{viewport.usageExcerpt}</p>
-          )}
+          {viewport.usageExcerpt && <p className="sd-vis-excerpt">{viewport.usageExcerpt}</p>}
         </div>
       );
     }
@@ -217,7 +218,9 @@ export function DeskMiniVisual({
                 <span
                   key={i}
                   className="sd-boot-dot"
-                  data-lit={i <= (activeIndex === -1 ? 12 : (activeIndex + 1) * 5) ? "true" : "false"}
+                  data-lit={
+                    i <= (activeIndex === -1 ? 12 : (activeIndex + 1) * 5) ? "true" : "false"
+                  }
                 />
               ))}
             </div>
@@ -245,7 +248,6 @@ export function DeskMiniVisual({
       );
     }
 
-    case "standby":
     default: {
       return (
         <div className="sd-desk-visual sd-vis-standby">

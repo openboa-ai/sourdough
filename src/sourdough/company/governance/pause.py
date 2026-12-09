@@ -101,7 +101,7 @@ class OperationalPauseService:
             handle.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, self._state_path)
+        tmp.replace(self._state_path)
 
     def engage(
         self,

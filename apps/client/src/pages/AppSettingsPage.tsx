@@ -1,4 +1,3 @@
-import { useEffect, useMemo, useState } from "react";
 import {
   Badge,
   Button,
@@ -10,9 +9,10 @@ import {
   Stack,
   Status,
   Text,
-  TextField,
   Textarea,
+  TextField,
 } from "@openboa/yogurt";
+import { useEffect, useMemo, useState } from "react";
 import { openExternalUrl } from "../api/desktopBridge";
 import type { LedgerAuthority } from "../api/types";
 import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
@@ -43,9 +43,7 @@ export function AppSettingsPage({ connectorName }: { connectorName: string }) {
   const [ledgerAuthority, setLedgerAuthority] = useState<LedgerAuthority>(
     connector?.ledger_authority ?? "none",
   );
-  const [accountLabel, setAccountLabel] = useState(
-    connector?.target_binding?.account_label ?? "",
-  );
+  const [accountLabel, setAccountLabel] = useState(connector?.target_binding?.account_label ?? "");
   const [secretRef, setSecretRef] = useState(connector?.secret_ref ?? "");
   const [secretValue, setSecretValue] = useState("");
   const [allowHttp, setAllowHttp] = useState(
@@ -133,7 +131,7 @@ export function AppSettingsPage({ connectorName }: { connectorName: string }) {
     if (!client || !connected) return;
     try {
       const res = await client.testConnector(connector.name);
-      pushToast(res.ok ? `${connector.name} health check passed.` : res.detail ?? "Test failed.");
+      pushToast(res.ok ? `${connector.name} health check passed.` : (res.detail ?? "Test failed."));
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Health test failed.");
     }
@@ -162,9 +160,7 @@ export function AppSettingsPage({ connectorName }: { connectorName: string }) {
   const handleApprovePins = async () => {
     if (!client || !connected || !pendingPins) return;
     try {
-      const expectedPins = Object.fromEntries(
-        pendingPins.map((tool) => [tool.name, tool.sha256]),
-      );
+      const expectedPins = Object.fromEntries(pendingPins.map((tool) => [tool.name, tool.sha256]));
       const res = await client.syncConnector(connector.name, {
         approve: true,
         expected_pins: expectedPins,
@@ -180,7 +176,8 @@ export function AppSettingsPage({ connectorName }: { connectorName: string }) {
   const handleReconnectOauth = async () => {
     if (!client || !connected) return;
     try {
-      const origin = isDesktopWebView() && baseUrl ? baseUrl.replace(/\/+$/, "") : window.location.origin;
+      const origin =
+        isDesktopWebView() && baseUrl ? baseUrl.replace(/\/+$/, "") : window.location.origin;
       const redirectUri = `${origin}/oauth/callback`;
       const res = await client.startConnectorOauth(connector.name, redirectUri);
       await openExternalUrl(res.authorize_url);
@@ -215,10 +212,7 @@ export function AppSettingsPage({ connectorName }: { connectorName: string }) {
               </Badge>
             )}
             {connector.stream_status && (
-              <Badge
-                tone={connector.stream_status === "connected" ? "success" : "warning"}
-                dot
-              >
+              <Badge tone={connector.stream_status === "connected" ? "success" : "warning"} dot>
                 Stream: {connector.stream_status}
               </Badge>
             )}

@@ -54,18 +54,16 @@ function asMetricsFacts(data: Record<string, unknown>): Fact[] {
   if (items) {
     return items.map((entry, idx) => {
       const obj = (entry && typeof entry === "object" ? entry : {}) as Record<string, unknown>;
+      const id = String(obj.id ?? obj.label ?? idx);
       const formattedVal = formatSignedMinus(obj.value ?? "—");
       const rawDelta =
         obj.delta !== undefined && obj.delta !== null && String(obj.delta).trim() !== ""
           ? formatSignedMinus(obj.delta)
           : null;
       const valueNode = rawDelta ? (
-        <span className="sd-metric-value-group">
+        <span key={id} className="sd-metric-value-group">
           <span>{formattedVal}</span>
-          <span
-            className="sd-metric-delta"
-            data-direction={classifyDeltaDirection(rawDelta)}
-          >
+          <span className="sd-metric-delta" data-direction={classifyDeltaDirection(rawDelta)}>
             {rawDelta}
           </span>
         </span>
@@ -73,7 +71,7 @@ function asMetricsFacts(data: Record<string, unknown>): Fact[] {
         formattedVal
       );
       return {
-        id: String(obj.id ?? obj.label ?? idx),
+        id,
         label: String(obj.label ?? `Metric ${idx + 1}`),
         value: valueNode,
         unit: typeof obj.unit === "string" ? obj.unit : undefined,
@@ -123,8 +121,7 @@ function asTable(data: Record<string, unknown>): { columns: DataColumn[]; rows: 
     const cells: Record<string, string> = {};
     for (const col of columns) {
       const val = obj[col.id];
-      const isSignedNumericStr =
-        typeof val === "string" && /^-\s*(?:\$|\d)/.test(val.trim());
+      const isSignedNumericStr = typeof val === "string" && /^-\s*(?:\$|\d)/.test(val.trim());
       cells[col.id] =
         typeof val === "object" && val !== null
           ? JSON.stringify(val)
@@ -213,7 +210,7 @@ function asSeries(data: Record<string, unknown>): {
     const seriesList: ChartSeries[] = parsedGroups.map((group) => ({
       id: group.id,
       label: group.label,
-      ...(group.entryUnit ?? fallbackUnit ? { unit: group.entryUnit ?? fallbackUnit } : {}),
+      ...((group.entryUnit ?? fallbackUnit) ? { unit: group.entryUnit ?? fallbackUnit } : {}),
       points: unionXOrder.map((xLabel, idx) => ({
         id: `${group.id}:${idx}`,
         label: xLabel,

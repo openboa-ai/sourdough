@@ -95,11 +95,7 @@ class SecretStoreAuthContext:
             ) from exc
         if not isinstance(parsed, dict):
             raise ValidationFailedError("Connector secret JSON value must be an object.")
-        out: dict[str, str] = {}
-        for k, v in parsed.items():
-            if isinstance(k, str) and isinstance(v, str):
-                out[k] = v
-        return out
+        return {k: v for k, v in parsed.items() if isinstance(k, str) and isinstance(v, str)}
 
     def apply_outbound_headers(
         self,

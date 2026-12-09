@@ -1,5 +1,3 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
 import { MetricValue, TokenInput } from "@openboa/yogurt";
 import {
   extractMarkdownToc,
@@ -7,6 +5,8 @@ import {
   MarkdownView,
   parseUnifiedDiff,
 } from "@openboa/yogurt/agent-kit";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
 import type { AgentItem, LedgerAccountItem, WorkItem } from "../api/types";
 import {
   deriveEmployeeSummary,
@@ -18,17 +18,18 @@ import {
   splitMinorAmount,
   summarizeDiff,
 } from "../state/format";
-import { AgentGlyph } from "../ui/AgentGlyph";
-import { AgentRelay } from "../ui/AgentRelay";
-import { WorkFlowGraph } from "../ui/WorkFlowGraph";
 import {
   buildCausalTrajectoryLayout,
   deriveAgentConnections,
   deriveWorkRelaySteps,
 } from "../state/graph";
+import type { CompanyDataState } from "../state/snapshotStore";
+import { AgentGlyph } from "../ui/AgentGlyph";
+import { AgentRelay } from "../ui/AgentRelay";
+import { WorkFlowGraph } from "../ui/WorkFlowGraph";
 import { buildAgentDeskViewport } from "../workspaces/company/deskViewportModel";
 import { bentoSpanFor } from "../workspaces/company/LivingFleetWorkspace";
-import type { CompanyDataState } from "../state/snapshotStore";
+import { WorkListView } from "../workspaces/work/WorkListView";
 
 const SAMPLE_AGENTS: AgentItem[] = [
   {
@@ -289,12 +290,7 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
     try {
       const onConfirm = vi.fn().mockRejectedValueOnce(new Error("409 merge conflict"));
       render(
-        <HoldButton
-          label="Pause company"
-          tone="danger"
-          durationMs={1200}
-          onConfirm={onConfirm}
-        />,
+        <HoldButton label="Pause company" tone="danger" durationMs={1200} onConfirm={onConfirm} />,
       );
 
       const btn = screen.getByRole("button", { name: "Pause company" });
@@ -388,9 +384,7 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
   });
 
   it("splits fractional currency decimals in Yogurt MetricValue and uses typographic minus U+2212", () => {
-    const { container } = render(
-      <MetricValue value={267080} currency="USD" splitDecimals />,
-    );
+    const { container } = render(<MetricValue value={267080} currency="USD" splitDecimals />);
     expect(container.textContent).toBe("$267,080.00");
     expect(container.querySelector(".yg-metric-fraction")?.textContent).toBe(".00");
 
@@ -437,11 +431,21 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
 
     const graph = deriveAgentConnections(SAMPLE_AGENTS, workItems, []);
 
-    expect(graph.edges.some((c) => c.kind === "escalation" && c.from === "ceo" && c.to === "board")).toBe(true);
-    expect(graph.edges.some((c) => c.kind === "peer_review" && c.from === "finance" && c.to === "ceo")).toBe(true);
-    expect(graph.edges.some((c) => c.kind === "delegation" && c.from === "ceo" && c.to === "finance")).toBe(true);
-    expect(graph.edges.some((c) => c.kind === "blocker" && c.from === "finance" && c.to === "research")).toBe(true);
-    expect(graph.edges.some((c) => c.kind === "authority" && c.from === "ceo" && c.to === "research")).toBe(true);
+    expect(
+      graph.edges.some((c) => c.kind === "escalation" && c.from === "ceo" && c.to === "board"),
+    ).toBe(true);
+    expect(
+      graph.edges.some((c) => c.kind === "peer_review" && c.from === "finance" && c.to === "ceo"),
+    ).toBe(true);
+    expect(
+      graph.edges.some((c) => c.kind === "delegation" && c.from === "ceo" && c.to === "finance"),
+    ).toBe(true);
+    expect(
+      graph.edges.some((c) => c.kind === "blocker" && c.from === "finance" && c.to === "research"),
+    ).toBe(true);
+    expect(
+      graph.edges.some((c) => c.kind === "authority" && c.from === "ceo" && c.to === "research"),
+    ).toBe(true);
   });
 
   it("lays out causal trajectories beyond 4 layers without arbitrary column capping", () => {
@@ -665,7 +669,12 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
     };
     const graph = deriveAgentConnections(data.agents, data.workItems, data.shifts);
 
-    const ceoVp = buildAgentDeskViewport({ agent: SAMPLE_AGENTS[0], data, connectionGraph: graph, nowMs });
+    const ceoVp = buildAgentDeskViewport({
+      agent: SAMPLE_AGENTS[0],
+      data,
+      connectionGraph: graph,
+      nowMs,
+    });
     expect(ceoVp.escalatedToBoard).toBe(true);
     expect(ceoVp.shiftRhythm).toHaveLength(20);
     expect(ceoVp.shiftRhythm[19]).toBe(2); // running shift lights up most recent bucket
@@ -673,7 +682,12 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
     expect(ceoVp.peerIds).not.toContain("board");
     expect(ceoVp.relayPeers.some((p) => p.id === "finance")).toBe(true);
 
-    const finVp = buildAgentDeskViewport({ agent: SAMPLE_AGENTS[1], data, connectionGraph: graph, nowMs });
+    const finVp = buildAgentDeskViewport({
+      agent: SAMPLE_AGENTS[1],
+      data,
+      connectionGraph: graph,
+      nowMs,
+    });
     expect(finVp.mode).toBe("ledger");
     expect(finVp.financeKpis[0].label).toBe("Operating cash");
     expect(finVp.ledgerRows.length).toBeGreaterThan(0);
@@ -696,15 +710,107 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
     expect(appCss.indexOf("./fleet.css")).toBeGreaterThanOrEqual(0);
     expect(appCss.indexOf("./responsive.css")).toBeGreaterThan(appCss.indexOf("./fleet.css"));
 
-    const bp960 = responsiveCss.match(/@media\s*\(max-width:\s*960px\)\s*\{([\s\S]*?)@media\s*\(max-width:\s*640px\)/);
+    const bp960 = responsiveCss.match(
+      /@media\s*\(max-width:\s*960px\)\s*\{([\s\S]*?)@media\s*\(max-width:\s*640px\)/,
+    );
     expect(bp960).not.toBeNull();
-    expect(bp960![1]).toMatch(/\.sd-fleet-grid\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+    expect(bp960![1]).toMatch(
+      /\.sd-fleet-grid\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/,
+    );
     expect(bp960![1]).toMatch(/\.sd-desk-card\[data-span="6"\]\s*\{[^}]*grid-column:\s*span 2/);
-    expect(bp960![1]).toMatch(/\.sd-desk-card\[data-span="3"\],\s*\.sd-desk-card\[data-span="2"\]\s*\{[^}]*grid-column:\s*span 1/);
+    expect(bp960![1]).toMatch(
+      /\.sd-desk-card\[data-span="3"\],\s*\.sd-desk-card\[data-span="2"\]\s*\{[^}]*grid-column:\s*span 1/,
+    );
 
-    const bp640 = responsiveCss.match(/@media\s*\(max-width:\s*640px\)\s*\{([\s\S]*?)@media\s*\(prefers-contrast:\s*more\)/);
+    const bp640 = responsiveCss.match(
+      /@media\s*\(max-width:\s*640px\)\s*\{([\s\S]*?)@media\s*\(prefers-contrast:\s*more\)/,
+    );
     expect(bp640).not.toBeNull();
-    expect(bp640![1]).toMatch(/\.sd-fleet-grid\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+    expect(bp640![1]).toMatch(
+      /\.sd-fleet-grid\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/,
+    );
     expect(bp640![1]).toMatch(/\.sd-desk-card\[data-span="6"\]\s*\{[^}]*grid-column:\s*span 1/);
+  });
+
+  it("stops row click and keydown activation when invoking action buttons inside WorkListView", () => {
+    const triageItem: WorkItem = {
+      work_id: "w-triage",
+      kind: "work",
+      title: "Triage Proposal",
+      status: "triage",
+      priority: 1,
+      assignee_id: "ceo",
+      reviewer_id: null,
+      version: 1,
+    };
+    const reviewItem: WorkItem = {
+      work_id: "w-review",
+      kind: "work",
+      title: "Board Review Proposal",
+      status: "in_review",
+      priority: 1,
+      assignee_id: "finance",
+      reviewer_id: "board:owner",
+      links: ["branch:work/w-review"],
+      version: 1,
+    };
+    const items = [triageItem, reviewItem];
+    const onOpenWorkDetail = vi.fn();
+    const onOpenDiffReview = vi.fn();
+    const onOpenEmployeeDesk = vi.fn();
+    const onTriageDecision = vi.fn();
+    const onRequestApprove = vi.fn();
+
+    render(
+      <WorkListView
+        groups={[{ id: "g1", label: "Active", tone: "brand", items }]}
+        workById={new Map(items.map((item) => [item.work_id, item]))}
+        childrenMap={new Map()}
+        filteredIds={new Set(items.map((item) => item.work_id))}
+        agents={SAMPLE_AGENTS}
+        allWork={items}
+        shifts={[]}
+        activePauses={[]}
+        updatingId={null}
+        hasMore={false}
+        onOpenWorkDetail={onOpenWorkDetail}
+        onOpenDiffReview={onOpenDiffReview}
+        onOpenEmployeeDesk={onOpenEmployeeDesk}
+        onTriageDecision={onTriageDecision}
+        onRequestApprove={onRequestApprove}
+        onLoadMore={vi.fn()}
+      />,
+    );
+
+    const acceptBtn = screen.getByRole("button", { name: /^Accept$/i });
+    const declineBtn = screen.getByRole("button", { name: /^Decline$/i });
+    const diffBtn = screen.getByRole("button", { name: /^Review diff$/i });
+    const approveBtn = screen.getByRole("button", { name: /^Merge & Approve$/i });
+    const deskBtn = screen.getByTitle("Open Nilo's desk");
+
+    fireEvent.click(acceptBtn);
+    fireEvent.click(declineBtn);
+    fireEvent.click(diffBtn);
+    fireEvent.click(approveBtn);
+    fireEvent.click(deskBtn);
+    fireEvent.keyDown(acceptBtn, { key: "Enter" });
+    fireEvent.keyDown(approveBtn, { key: " " });
+
+    expect(onTriageDecision).toHaveBeenCalledWith(triageItem, "open");
+    expect(onTriageDecision).toHaveBeenCalledWith(triageItem, "cancelled");
+    expect(onOpenDiffReview).toHaveBeenCalledWith("w-review");
+    expect(onRequestApprove).toHaveBeenCalledWith(reviewItem);
+    expect(onOpenEmployeeDesk).toHaveBeenCalledWith("ceo");
+    expect(onOpenWorkDetail).not.toHaveBeenCalled();
+
+    // Clicking the row title or pressing Enter directly on the row still opens detail
+    const triageTitle = screen.getByText("Triage Proposal");
+    fireEvent.click(triageTitle);
+    expect(onOpenWorkDetail).toHaveBeenCalledWith("w-triage");
+    onOpenWorkDetail.mockClear();
+    const triageRow = triageTitle.closest(".sd-work-row");
+    expect(triageRow).not.toBeNull();
+    fireEvent.keyDown(triageRow!, { key: "Enter" });
+    expect(onOpenWorkDetail).toHaveBeenCalledWith("w-triage");
   });
 });

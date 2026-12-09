@@ -653,3 +653,68 @@ def test_stochastic_exact_monetary_budget_no_float_overshoot() -> None:
     assert rep_50.band == "in_band"
     assert rep_50.stopped == "band_classified"
     assert rep_50.spent_usd == 0.5
+
+
+def test_witness_preserves_partial_stages_and_teardown_on_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mid-run witness exception MUST preserve prior stage reports and dirty teardown receipt."""
+    import types
+
+    import evals.witness as witness_mod
+    from evals.harness import EvalBudget, TeardownReceipt
+
+    class _FakeInstance:
+        def __init__(self, tmp_path: pathlib.Path) -> None:
+            self.tmp_path = tmp_path
+
+        def start(self) -> None:
+            return
+
+        def reset(self) -> None:
+            return
+
+        def close(self) -> TeardownReceipt:
+            return TeardownReceipt(
+                server_exited=True,
+                remaining_containers=1,
+                work_dir_removed=False,
+                leaked_pids=(42424,),
+                clean=False,
+            )
+
+    monkeypatch.setattr(witness_mod, "BlackBoxInstance", _FakeInstance)
+
+    def _seed_fn(_inst: Any, _budget: EvalBudget) -> dict[str, Any]:
+        return {"seeded": True}
+
+    def _exploding_edit(_inst: Any, _ctx: dict[str, Any], _budget: EvalBudget) -> None:
+        raise RuntimeError("stage 2 exploded")
+
+    def _near_miss(_inst: Any, _ctx: dict[str, Any], _budget: EvalBudget) -> None:
+        return
+
+    def _grade(_inst: Any, _ctx: dict[str, Any]) -> GradeReport:
+        return GradeReport(assertions=(check_assertion("a1", False, "not yet solved"),))
+
+    fake_mod = types.SimpleNamespace(
+        SCENARIO_ID="demo_crash",
+        AXIS="axis1",
+        __file__=witness_mod.__file__,
+        build_witness_spec=lambda: witness_mod.WitnessSpec(
+            seed_fn=_seed_fn,
+            edit_fn=_exploding_edit,
+            near_miss_fn=_near_miss,
+            grade_fn=_grade,
+        ),
+    )
+
+    result = witness_mod.run_witness_for_module(fake_mod, budget=EvalBudget())
+    assert result.passed is False
+    assert list(result.stages.keys()) == ["seed"]
+    assert result.teardown["remaining_containers"] == 1
+    assert result.teardown["leaked_pids"] == [42424]
+    assert result.teardown["work_dir_removed"] is True
+    assert result.teardown["clean"] is False
+    assert any("stage 2 exploded" in err for err in result.failures)
+    assert any("Dirty teardown detected" in err for err in result.failures)

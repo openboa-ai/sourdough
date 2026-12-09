@@ -16,6 +16,15 @@ interface ValidationFailure {
   error: string;
 }
 
+function hasWhitespaceOrControlChar(value: string): boolean {
+  if (/\s/.test(value)) return true;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
 export function validateControlPlaneUrl(raw: string): ValidationResult | ValidationFailure {
   const trimmed = raw.trim();
   if (!trimmed) {
@@ -24,7 +33,7 @@ export function validateControlPlaneUrl(raw: string): ValidationResult | Validat
       error: "Enter a Control Plane URL (http://127.0.0.1:8080 or https://...).",
     };
   }
-  if (/[\u0000-\u001F\u007F\s]/.test(trimmed)) {
+  if (hasWhitespaceOrControlChar(trimmed)) {
     return { ok: false, error: "URL must not contain whitespace or control characters." };
   }
   let parsed: URL;

@@ -147,7 +147,9 @@ def _git_run(
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     if env_extra:
         env.update(env_extra)
-    return subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True)
+    return subprocess.run(
+        ["git", *args], cwd=cwd, env=env, capture_output=True, check=False, text=True
+    )
 
 
 def test_local_git_store_bootstrap_native_hook_publish_and_rollback(tmp_path: pathlib.Path) -> None:
