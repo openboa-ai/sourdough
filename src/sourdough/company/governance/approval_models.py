@@ -103,8 +103,28 @@ class ApprovalServiceHooks:
     audit: AuditService | None = None
     local_executor: LocalActionExecutor | None = None
     autonomous_effect_policy_gate: Callable[..., None] | None = None
+    resolve_connector_action_context: (
+        Callable[[str, Mapping[str, Any] | None], Mapping[str, Any] | None] | None
+    ) = None
     clock: Clock | None = None
     ids: IdGenerator | None = None
+
+
+def fallback_connector_effect_class(call_policy_json: str, action_name: str) -> str:
+    """Resolve effect_class from persisted call_policy_json when connector resolver is absent."""
+    try:
+        policy_obj = json.loads(call_policy_json or "{}")
+    except json.JSONDecodeError:
+        return "external_commit"
+    action_policies = policy_obj.get("action_policies") if isinstance(policy_obj, dict) else None
+    override = action_policies.get(action_name) if isinstance(action_policies, dict) else None
+    if isinstance(override, dict):
+        eff = override.get("effect_class")
+        if isinstance(eff, str):
+            return eff
+        if override.get("read_only") is True and override.get("outbox_required") is not True:
+            return "read"
+    return "external_commit"
 
 
 def agent_target_from_principal(principal: str) -> tuple[str, ...]:

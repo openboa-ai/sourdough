@@ -23,12 +23,13 @@ from sourdough.company.connectors.ingress import (
     publish_normalized_inbound_event,
 )
 from sourdough.company.connectors.plugin_loader import discover_connector_plugins
-from sourdough.company.governance import BindPolicyInput
+from sourdough.company.governance import ApprovalRequestInput, BindPolicyInput
+from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.connector import ConnectorActionSpec, NormalizedInboundEvent
 from sourdough.foundation.contracts.proxy import ActionCallRequest
 from sourdough.foundation.contracts.state_models import ConnectorRecord, PolicyStatementRecord
 from sourdough.foundation.contracts.types import UuidIdGenerator
-from sourdough.foundation.errors import PolicyDeniedError
+from sourdough.foundation.errors import PolicyDeniedError, ValidationFailedError
 from sourdough.foundation.managed_controls import validate_hard_control_non_weakening
 from sourdough.server import build_control_plane
 
@@ -742,3 +743,177 @@ def test_alembic_0012_migrates_legacy_policy_env_conditions(tmp_path: pathlib.Pa
             assert json.loads(rows_back["s2"]) == {"env": "sandbox"}
     finally:
         eng.dispose()
+
+
+@pytest.mark.asyncio
+async def test_staged_config_patch_accepts_upgraded_legacy_config_and_rejects_new_legacy_field(
+    tmp_path: pathlib.Path,
+) -> None:
+    """preview_config_patch normalizes persisted legacy config.json yet rejects new legacy patch."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True)
+    raw = RuntimeConfig().model_dump(mode="json")
+    raw["company"]["allow_live_connectors"] = False
+    (data_dir / "config.json").write_text(json.dumps(raw), encoding="utf-8")
+
+    rt = build_control_plane(data_dir, sandbox_override=FakeSandboxRuntime(tmp_path / "sbx"))
+    try:
+        assert rt.approvals is not None
+        base_hash, preview = rt.approvals.preview_config_patch(
+            patch={"company": {"name": "Upgraded Co"}}
+        )
+        assert base_hash
+        assert preview["changes"]
+
+        with pytest.raises(ValidationFailedError):
+            rt.approvals.preview_config_patch(patch={"company": {"allow_live_connectors": True}})
+    finally:
+        rt.state.close()
+
+
+@pytest.mark.asyncio
+async def test_approval_decision_resolves_http_read_only_action_effect_class(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Non-Board approver with unconditional read grant approves read-only HTTP action."""
+    rt = build_control_plane(
+        tmp_path / "data", sandbox_override=FakeSandboxRuntime(tmp_path / "sbx")
+    )
+    try:
+        admin = TestClient(rt.server.admin_app)
+        admin.post(
+            "/v1/admin/bootstrap",
+            json={
+                "team": {
+                    "agents": [
+                        {"agent_id": "ceo", "name": "CEO"},
+                        {"agent_id": "intern", "name": "Intern"},
+                    ]
+                }
+            },
+        )
+        reg = admin.post(
+            "/v1/admin/connectors",
+            json={
+                "name": "status_api",
+                "adapter_type": "http_webhook",
+                "ledger_authority": "none",
+                "auth_kind": "none",
+                "config": {
+                    "base_url": "https://api.example.com",
+                    "outbound_actions": {
+                        "get_health": {
+                            "method": "GET",
+                            "url": "{base_url}/health",
+                            "read_only": True,
+                        }
+                    },
+                },
+            },
+        )
+        assert reg.status_code == 201, reg.text
+
+        # Grant intern require_approval on status_api, and ceo allow on status_api.
+        pol_ceo = rt.policies.upsert_policy(
+            actor_id="board:owner",
+            name="ceo-status-allow",
+            description="Allow CEO on status_api subject to company external_effect_policy",
+            statements=[
+                PolicyStatementRecord(
+                    "s-ceo",
+                    "",
+                    "allow",
+                    "connector.status_api.*",
+                    "connector:status_api",
+                )
+            ],
+        )
+        rt.policies.bind_policy(
+            BindPolicyInput(
+                actor_id="board:owner",
+                subject_id="agent:ceo",
+                policy_id=pol_ceo.policy_id,
+                binding_kind="grant",
+                resource_scope="connector:status_api",
+            )
+        )
+        pol_intern = rt.policies.upsert_policy(
+            actor_id="board:owner",
+            name="intern-status-req-approval",
+            description="Require approval for intern status reads",
+            statements=[
+                PolicyStatementRecord(
+                    "s-intern",
+                    "",
+                    "require_approval",
+                    "connector.status_api.*",
+                    "connector:status_api",
+                )
+            ],
+        )
+        rt.policies.bind_policy(
+            BindPolicyInput(
+                actor_id="board:owner",
+                subject_id="agent:intern",
+                policy_id=pol_intern.policy_id,
+                binding_kind="grant",
+                resource_scope="connector:status_api",
+            )
+        )
+        assert rt.approvals is not None
+        req_rec, _ = await rt.approvals.request_approval(
+            ApprovalRequestInput(
+                requester_id="agent:intern",
+                action="connector.status_api.get_health",
+                resource="connector:status_api",
+                args={},
+                required_approver="agent:ceo",
+            )
+        )
+        # Under default company external_effect_policy (read=allow,
+        # external_commit=require_approval), CEO holds unconditional allow for read only.
+        decided = await rt.approvals.decide_approval(
+            req_rec.approval_id,
+            decision="approve",
+            actor_id="agent:ceo",
+            note="Read-only HTTP probe approved.",
+        )
+        assert decided.record.status == "approved"
+    finally:
+        rt.state.close()
+
+
+def test_parse_connector_preset_manifest_normalizes_legacy_default_environment() -> None:
+    """Legacy v1/v2 drop-in presets with default_environment remain loadable after upgrade."""
+    from sourdough.foundation.contracts.connector_manifest import parse_connector_preset_manifest
+
+    sort_order, manifest = parse_connector_preset_manifest(
+        {
+            "manifest_schema_version": 2,
+            "sort_order": 10,
+            "preset_id": "legacy_github",
+            "adapter_type": "composite",
+            "display_name": "Legacy GitHub",
+            "category": "engineering",
+            "description": "Pre-upgrade preset manifest.",
+            "default_environment": "sandbox",
+            "default_auth_kind": "bearer",
+            "default_inbound_mode": "webhook",
+        }
+    )
+    assert sort_order == 10
+    assert manifest.preset_id == "legacy_github"
+    assert manifest.default_ledger_authority == "none"
+
+    with pytest.raises(ValueError, match="Unsupported legacy default_environment"):
+        parse_connector_preset_manifest(
+            {
+                "manifest_schema_version": 2,
+                "preset_id": "bad_legacy",
+                "adapter_type": "composite",
+                "display_name": "Bad",
+                "category": "engineering",
+                "description": "Invalid legacy env.",
+                "default_environment": "bogus",
+            }
+        )

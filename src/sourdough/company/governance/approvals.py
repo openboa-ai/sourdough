@@ -20,6 +20,7 @@ from sourdough.company.governance.approval_models import (
     build_local_payload_json,
     check_approver_authority,
     compute_args_hash,
+    fallback_connector_effect_class,
     is_local_core_approval_action,
     serialize_approval_record,
 )
@@ -68,6 +69,7 @@ class ApprovalService:
         self._audit = h.audit
         self._local_executor = h.local_executor
         self._autonomous_effect_policy_gate = h.autonomous_effect_policy_gate
+        self._resolve_connector_action_context = h.resolve_connector_action_context
         self._clock: Clock = h.clock or SystemClock()
         self._ids: IdGenerator = h.ids or UuidIdGenerator()
 
@@ -230,12 +232,7 @@ class ApprovalService:
                 "Configuration changed concurrently (stale base_hash).",
                 hint="Refresh current config base_hash before staging changes.",
             )
-        raw_authored = (
-            json.loads(self._config_mgr.config_path.read_text(encoding="utf-8"))
-            if self._config_mgr.config_path.exists()
-            else RuntimeConfig().model_dump(mode="json")
-        )
-        raw_authored = RuntimeConfig.model_validate(raw_authored).model_dump(mode="json")
+        raw_authored = self._config_mgr.read_authored()
         if compute_config_hash(raw_authored) != eff_base_hash:
             raise VersionConflictError("Configuration changed concurrently (stale base_hash).")
         merged = apply_rfc7396_patch(raw_authored, patch, replace_paths=replace_paths)
@@ -497,43 +494,40 @@ class ApprovalService:
     def _load_preview_and_context(
         self, approval_id: str
     ) -> tuple[ApprovalRequestRecord, dict[str, Any]]:
-        extra_ctx: dict[str, Any] = {}
         with self._state.begin_read() as ro:
             preview_req = ro.approvals.get(approval_id)
-            if (
-                preview_req is not None
-                and preview_req.action.startswith("connector.")
-                and preview_req.resource.startswith("connector:")
-            ):
-                conn_name = preview_req.resource.removeprefix("connector:")
-                conn_rec = ro.connectors.get_connector(conn_name)
-                if conn_rec is not None:
-                    extra_ctx["ledger_authority"] = conn_rec.ledger_authority
-                    if preview_req.action == "connector.view":
-                        extra_ctx["effect_class"] = "read"
-                    else:
-                        act_name = preview_req.action.removeprefix(f"connector.{conn_name}.")
-                        eff_class = "external_commit"
-                        try:
-                            pol_obj = json.loads(conn_rec.call_policy_json or "{}")
-                        except json.JSONDecodeError:
-                            pol_obj = {}
-                        act_pols = (
-                            pol_obj.get("action_policies") if isinstance(pol_obj, dict) else None
-                        )
-                        ov = act_pols.get(act_name) if isinstance(act_pols, dict) else None
-                        if isinstance(ov, dict):
-                            if isinstance(ov.get("effect_class"), str):
-                                eff_class = ov["effect_class"]
-                            elif (
-                                ov.get("read_only") is True
-                                and ov.get("outbox_required") is not True
-                            ):
-                                eff_class = "read"
-                        extra_ctx["effect_class"] = eff_class
-        if preview_req is None:
-            raise NotFoundError(f"Approval request '{approval_id}' not found.")
+            if preview_req is None:
+                raise NotFoundError(f"Approval request '{approval_id}' not found.")
+            extra_ctx = self._resolve_approval_extra_context(ro, preview_req)
         return preview_req, extra_ctx
+
+    def _resolve_approval_extra_context(
+        self, ro: Any, preview_req: ApprovalRequestRecord
+    ) -> dict[str, Any]:
+        if not (
+            preview_req.action.startswith("connector.")
+            and preview_req.resource.startswith("connector:")
+        ):
+            return {}
+        if self._resolve_connector_action_context is not None:
+            try:
+                args_raw = json.loads(preview_req.args_redacted_json or "{}")
+            except json.JSONDecodeError:
+                args_raw = {}
+            resolved = self._resolve_connector_action_context(
+                preview_req.action, args_raw if isinstance(args_raw, Mapping) else {}
+            )
+            if resolved is not None:
+                return dict(resolved)
+        conn_name = preview_req.resource.removeprefix("connector:")
+        conn_rec = ro.connectors.get_connector(conn_name)
+        if conn_rec is None:
+            return {}
+        if preview_req.action == "connector.view":
+            return {"ledger_authority": conn_rec.ledger_authority, "effect_class": "read"}
+        action_name = preview_req.action.removeprefix(f"connector.{conn_name}.")
+        effect_class = fallback_connector_effect_class(conn_rec.call_policy_json, action_name)
+        return {"ledger_authority": conn_rec.ledger_authority, "effect_class": effect_class}
 
     def _commit_decision_transition(
         self,

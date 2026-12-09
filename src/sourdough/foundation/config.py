@@ -391,6 +391,10 @@ class ConfigManager:
         )
         return normalized
 
+    def read_authored(self) -> dict[str, Any]:
+        """Load and validate authored config.json with legacy field normalization."""
+        return self._read_authored()
+
     def _read_authored(self) -> dict[str, Any]:
         if not self._path.exists():
             return RuntimeConfig().model_dump(mode="json")

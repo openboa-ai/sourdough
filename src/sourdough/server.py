@@ -156,6 +156,12 @@ def _build_governance_and_catalog(
             ActionCallRequest(actor_id=approver_id, action=action, args=dict(args))
         )
 
+    def _resolve_conn_ctx(
+        action: str, args: Mapping[str, Any] | None = None
+    ) -> Mapping[str, Any] | None:
+        resolved = connectors.resolve_connector_action(action, args=args)
+        return resolved[2] if resolved is not None else None
+
     approvals = ApprovalService(
         state=deps.state,
         policies=deps.policies,
@@ -169,6 +175,7 @@ def _build_governance_and_catalog(
                 if deps.readiness is not None
                 else None
             ),
+            resolve_connector_action_context=_resolve_conn_ctx,
         ),
     )
     validation = WorkValidationService(

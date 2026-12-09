@@ -158,7 +158,15 @@ def parse_connector_preset_manifest(
     raw: Mapping[str, Any],
 ) -> tuple[int, ConnectorPresetManifest]:
     """Validate a raw JSON manifest mapping and return `(sort_order, ConnectorPresetManifest)`."""
-    parsed = DeclarativePresetFile.model_validate(dict(raw))
+    data = dict(raw)
+    if "default_environment" in data:
+        legacy_env = data.pop("default_environment")
+        if legacy_env not in {"sandbox", "test", "live"}:
+            raise ValueError(
+                f"Unsupported legacy default_environment '{legacy_env}'; "
+                "use default_ledger_authority instead."
+            )
+    parsed = DeclarativePresetFile.model_validate(data)
     auth_fields = tuple(
         CredentialFieldSpec(
             field_id=f.field_id,
