@@ -1,6 +1,7 @@
 import {
   createContext,
   type ReactNode,
+  type RefObject,
   useCallback,
   useContext,
   useEffect,
@@ -17,7 +18,7 @@ import {
 } from "../api/connection";
 import { readDesktopToken, saveDesktopToken, subscribeDesktopEvents } from "../api/desktopBridge";
 import { type SseConnectionState, subscribeAdminEvents } from "../api/sse";
-import type { SavedCompanyEntry } from "../api/types";
+import type { SavedCompanyEntry, SsePulseEvent } from "../api/types";
 import { type SnapshotSyncCallbacks, useCompanySnapshot } from "./snapshotStore";
 import { useUiState } from "./uiStateStore";
 
@@ -38,6 +39,93 @@ interface ConnectionContextValue {
 }
 
 const ConnectionContext = createContext<ConnectionContextValue | null>(null);
+
+function formatConnectError(err: unknown): string {
+  if (err instanceof AdminApiError && err.status === 401) {
+    return "Sign-in token required (HTTP 401). Enter your instance access token.";
+  }
+  return err instanceof Error ? err.message : "Could not reach the Sourdough server.";
+}
+
+function handleMaybeUnauthorized(err: unknown, onUnauthorized: () => void): void {
+  if (err instanceof AdminApiError && err.status === 401) {
+    onUnauthorized();
+  }
+}
+
+interface SseStreamBridgeOptions {
+  baseUrl: string;
+  token: string;
+  client: SourdoughAdminClient;
+  syncCallbacks: SnapshotSyncCallbacks;
+  prevSseStateRef: RefObject<SseConnectionState>;
+  pendingTopicsRef: RefObject<Set<string>>;
+  debounceTimerRef: RefObject<number | null>;
+  setSseState: (state: SseConnectionState) => void;
+  setSsePermanentError: (message: string | null) => void;
+  fetchSnapshot: (api: SourdoughAdminClient, callbacks: SnapshotSyncCallbacks) => Promise<void>;
+  refreshTopics: (
+    api: SourdoughAdminClient,
+    topics: Set<string>,
+    callbacks: SnapshotSyncCallbacks,
+  ) => Promise<void>;
+  appendPulseEvent: (ev: SsePulseEvent) => void;
+  handleUnauthorized: () => void;
+}
+
+function startSseBridge(opts: SseStreamBridgeOptions): () => void {
+  const stop = subscribeAdminEvents({
+    baseUrl: opts.baseUrl,
+    token: opts.token,
+    onUnauthorized: opts.handleUnauthorized,
+    onPermanentError: (status) => {
+      opts.setSsePermanentError(
+        `Live event stream unavailable (HTTP ${status}). Manual refresh remains available.`,
+      );
+    },
+    onStateChange: (nextState) => {
+      const prev = opts.prevSseStateRef.current;
+      opts.prevSseStateRef.current = nextState;
+      opts.setSseState(nextState);
+      if (nextState === "live") {
+        opts.setSsePermanentError(null);
+      }
+      if (prev === "reconnecting" && nextState === "live") {
+        void opts
+          .fetchSnapshot(opts.client, opts.syncCallbacks)
+          .catch((err) => handleMaybeUnauthorized(err, opts.handleUnauthorized));
+      }
+    },
+    onEvent: (ev) => {
+      opts.appendPulseEvent(ev);
+      // Ephemeral high-frequency shift.progress updates live Desk traces in place
+      // without triggering full-domain HTTP refetch storms.
+      if (ev.event_type === "shift.progress") {
+        return;
+      }
+      opts.pendingTopicsRef.current.add(ev.event_type);
+      if (opts.debounceTimerRef.current !== null) {
+        window.clearTimeout(opts.debounceTimerRef.current);
+      }
+      opts.debounceTimerRef.current = window.setTimeout(() => {
+        const topics = new Set(opts.pendingTopicsRef.current);
+        opts.pendingTopicsRef.current.clear();
+        void opts
+          .refreshTopics(opts.client, topics, opts.syncCallbacks)
+          .catch((err) => handleMaybeUnauthorized(err, opts.handleUnauthorized));
+      }, 220);
+    },
+  });
+
+  return () => {
+    stop();
+    if (opts.debounceTimerRef.current !== null) {
+      window.clearTimeout(opts.debounceTimerRef.current);
+      opts.debounceTimerRef.current = null;
+    }
+    opts.pendingTopicsRef.current.clear();
+  };
+}
 
 export function ConnectionProvider({ children }: { children: ReactNode }) {
   const { pushToast, resetTransientUi } = useUiState();
@@ -133,15 +221,7 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
         await fetchSnapshot(probe, syncCallbacks);
         return true;
       } catch (err) {
-        if (err instanceof AdminApiError && err.status === 401) {
-          setConnectionError(
-            "Sign-in token required (HTTP 401). Enter your instance access token.",
-          );
-        } else {
-          setConnectionError(
-            err instanceof Error ? err.message : "Could not reach the Sourdough server.",
-          );
-        }
+        setConnectionError(formatConnectError(err));
         return false;
       } finally {
         setConnecting(false);
@@ -202,9 +282,9 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
     })();
   }, [baseUrl, fetchSnapshot, syncCallbacks]);
 
-  // Listen for Native Desktop tray commands (Sync now / Switch company)
+  // External event bridges: Native Desktop tray commands + topic-scoped SSE stream
   useEffect(() => {
-    return subscribeDesktopEvents({
+    const unsubDesktop = subscribeDesktopEvents({
       onSync: () => {
         if (client && connected) {
           void fetchSnapshot(client, syncCallbacks).catch(() => undefined);
@@ -214,64 +294,27 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
         disconnect();
       },
     });
-  }, [client, connected, fetchSnapshot, syncCallbacks, disconnect]);
-
-  // Topic-scoped SSE stream + mandatory resync on reconnecting -> live or sse.replay_gap
-  useEffect(() => {
-    if (!connected || !client) return;
-    const stop = subscribeAdminEvents({
-      baseUrl,
-      token,
-      onUnauthorized: handleUnauthorized,
-      onPermanentError: (status) => {
-        setSsePermanentError(
-          `Live event stream unavailable (HTTP ${status}). Manual refresh remains available.`,
-        );
-      },
-      onStateChange: (nextState) => {
-        const prev = prevSseStateRef.current;
-        prevSseStateRef.current = nextState;
-        setSseState(nextState);
-        if (nextState === "live") {
-          setSsePermanentError(null);
-        }
-        if (prev === "reconnecting" && nextState === "live") {
-          void fetchSnapshot(client, syncCallbacks).catch((err) => {
-            if (err instanceof AdminApiError && err.status === 401) {
-              handleUnauthorized();
-            }
-          });
-        }
-      },
-      onEvent: (ev) => {
-        appendPulseEvent(ev);
-        // Ephemeral high-frequency shift.progress updates live Desk traces in place
-        // without triggering full-domain HTTP refetch storms.
-        if (ev.event_type === "shift.progress") {
-          return;
-        }
-        pendingTopicsRef.current.add(ev.event_type);
-        if (debounceTimerRef.current !== null) {
-          window.clearTimeout(debounceTimerRef.current);
-        }
-        debounceTimerRef.current = window.setTimeout(() => {
-          const topics = new Set(pendingTopicsRef.current);
-          pendingTopicsRef.current.clear();
-          void refreshTopics(client, topics, syncCallbacks).catch((err) => {
-            if (err instanceof AdminApiError && err.status === 401) {
-              handleUnauthorized();
-            }
-          });
-        }, 220);
-      },
-    });
+    const unsubSse =
+      connected && client
+        ? startSseBridge({
+            baseUrl,
+            token,
+            client,
+            syncCallbacks,
+            prevSseStateRef,
+            pendingTopicsRef,
+            debounceTimerRef,
+            setSseState,
+            setSsePermanentError,
+            fetchSnapshot,
+            refreshTopics,
+            appendPulseEvent,
+            handleUnauthorized,
+          })
+        : undefined;
     return () => {
-      stop();
-      if (debounceTimerRef.current !== null) {
-        window.clearTimeout(debounceTimerRef.current);
-        debounceTimerRef.current = null;
-      }
-      pendingTopicsRef.current.clear();
+      unsubDesktop();
+      unsubSse?.();
     };
   }, [
     connected,
@@ -283,6 +326,7 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
     syncCallbacks,
     appendPulseEvent,
     handleUnauthorized,
+    disconnect,
   ]);
 
   const value = useMemo<ConnectionContextValue>(

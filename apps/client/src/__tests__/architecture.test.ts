@@ -62,6 +62,20 @@ const BIOME_CATEGORY_TO_METRIC: Readonly<Record<string, MetricName>> = {
 };
 
 const API_FORBIDDEN_LAYERS = new Set([
+  "router",
+  "state",
+  "workspaces",
+  "components",
+  "app",
+  "App",
+  "main",
+  "pages",
+  "connectors",
+  "ui",
+  "styles",
+]);
+
+const ROUTER_FORBIDDEN_LAYERS = new Set([
   "state",
   "workspaces",
   "components",
@@ -220,7 +234,14 @@ function checkImportBoundary(
     return formatDiag(
       loc,
       `imports forbidden layer '${targetRelFromSrc}'.`,
-      "Keep src/api/* transport-only with zero imports from state/, components/, workspaces/, or app/.",
+      "Keep src/api/* transport-only with zero imports from router/, state/, components/, workspaces/, or app/.",
+    );
+  }
+  if (srcLayer === "router" && ROUTER_FORBIDDEN_LAYERS.has(tgtLayer)) {
+    return formatDiag(
+      loc,
+      `imports forbidden layer '${targetRelFromSrc}'.`,
+      "Keep src/router/* pure typed route and search definitions with imports limited to src/api/*.",
     );
   }
   if (srcLayer === "state" && STATE_FORBIDDEN_LAYERS.has(tgtLayer)) {
@@ -358,6 +379,105 @@ function findDisallowedSyntax(relFile: string, content: string): string[] {
           "Replace with 'as const' object + string literal union type.",
         ),
       );
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return violations;
+}
+
+const GLOBAL_HOST_IDENTIFIERS = new Set(["window", "globalThis", "self"]);
+const AD_HOC_HISTORY_METHODS = new Set(["pushState", "replaceState"]);
+const AD_HOC_ROUTING_EVENTS = new Set(["popstate", "hashchange"]);
+const AD_HOC_ROUTING_HANDLERS = new Set(["onpopstate", "onhashchange"]);
+
+function isGlobalHostExpr(expr: ts.Expression): boolean {
+  return ts.isIdentifier(expr) && GLOBAL_HOST_IDENTIFIERS.has(expr.text);
+}
+
+function isNamedGlobalProperty(expr: ts.Expression, propName: string): boolean {
+  if (ts.isIdentifier(expr) && expr.text === propName) return true;
+  return (
+    ts.isPropertyAccessExpression(expr) &&
+    expr.name.text === propName &&
+    isGlobalHostExpr(expr.expression)
+  );
+}
+
+function findForbiddenDirectFetch(relFile: string, content: string): string[] {
+  if (relFile.startsWith("src/api/")) return [];
+  const sf = parseTsSource(relFile, content);
+  const violations: string[] = [];
+
+  const visit = (node: ts.Node) => {
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      const isDirectFetch =
+        (ts.isIdentifier(callee) && callee.text === "fetch") ||
+        (ts.isPropertyAccessExpression(callee) &&
+          callee.name.text === "fetch" &&
+          isGlobalHostExpr(callee.expression));
+      if (isDirectFetch) {
+        violations.push(
+          formatDiag(
+            `${relFile}:${lineOfNode(sf, node)}`,
+            "disallowed direct 'fetch()' call outside src/api/.",
+            "Route all HTTP access through generated openapi-fetch methods in src/api/client.ts and domain TanStack Query hooks in src/state/queries/.",
+          ),
+        );
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return violations;
+}
+
+function findAdHocHistoryRouting(relFile: string, content: string): string[] {
+  if (relFile.startsWith("src/router/")) return [];
+  const sf = parseTsSource(relFile, content);
+  const violations: string[] = [];
+
+  const pushViolation = (node: ts.Node, detail: string) => {
+    violations.push(
+      formatDiag(
+        `${relFile}:${lineOfNode(sf, node)}`,
+        `disallowed ad-hoc browser routing (${detail}) outside src/router/.`,
+        "Use typed routes and helpers from src/router/ and useUiState()/useSourdoughRouter() instead of mutating history, reading location.hash, or binding popstate/hashchange directly.",
+      ),
+    );
+  };
+
+  const visit = (node: ts.Node) => {
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      if (
+        ts.isPropertyAccessExpression(callee) &&
+        AD_HOC_HISTORY_METHODS.has(callee.name.text) &&
+        isNamedGlobalProperty(callee.expression, "history")
+      ) {
+        pushViolation(node, `history.${callee.name.text}()`);
+      } else if (
+        ((ts.isIdentifier(callee) && callee.text === "addEventListener") ||
+          (ts.isPropertyAccessExpression(callee) &&
+            callee.name.text === "addEventListener" &&
+            isGlobalHostExpr(callee.expression))) &&
+        node.arguments.length > 0
+      ) {
+        const firstArg = node.arguments[0];
+        if (
+          (ts.isStringLiteral(firstArg) || ts.isNoSubstitutionTemplateLiteral(firstArg)) &&
+          AD_HOC_ROUTING_EVENTS.has(firstArg.text)
+        ) {
+          pushViolation(node, `addEventListener("${firstArg.text}")`);
+        }
+      }
+    } else if (ts.isPropertyAccessExpression(node)) {
+      if (node.name.text === "hash" && isNamedGlobalProperty(node.expression, "location")) {
+        pushViolation(node, "location.hash");
+      } else if (AD_HOC_ROUTING_HANDLERS.has(node.name.text) && isGlobalHostExpr(node.expression)) {
+        pushViolation(node, node.name.text);
+      }
     }
     ts.forEachChild(node, visit);
   };
@@ -1031,6 +1151,24 @@ describe("Frontend architecture guards (live src/)", () => {
     expect(violations).toEqual([]);
   });
 
+  it("enforces zero direct fetch() calls outside src/api/", () => {
+    const violations: string[] = [];
+    for (const relFile of walkSrcTsFiles({ includeTests: false })) {
+      const content = readFileSync(path.join(CLIENT_DIR, relFile), "utf8");
+      violations.push(...findForbiddenDirectFetch(relFile, content));
+    }
+    expect(violations).toEqual([]);
+  });
+
+  it("enforces zero ad-hoc history/hash routing outside src/router/", () => {
+    const violations: string[] = [];
+    for (const relFile of walkSrcTsFiles({ includeTests: false })) {
+      const content = readFileSync(path.join(CLIENT_DIR, relFile), "utf8");
+      violations.push(...findAdHocHistoryRouting(relFile, content));
+    }
+    expect(violations).toEqual([]);
+  });
+
   it("enforces exact working-tree parity and target-branch monotonicity for frontend_ratchet.json", () => {
     expect(existsSync(RATCHET_PATH)).toBe(true);
     const baseline = JSON.parse(readFileSync(RATCHET_PATH, "utf8")) as FrontendRatchetFile;
@@ -1183,6 +1321,14 @@ describe("Frontend architecture guard & ratchet unit proofs", () => {
     expect(checkImportBoundary("api/client.ts", "state/companyStore", 4)).toContain(
       "src/api/client.ts:4:",
     );
+    expect(checkImportBoundary("api/client.ts", "router/router")).toContain("HOW TO FIX:");
+    expect(checkImportBoundary("router/routes.ts", "state/uiStateStore")).toContain("HOW TO FIX:");
+    expect(checkImportBoundary("router/router.tsx", "components/AppShell")).toContain(
+      "HOW TO FIX:",
+    );
+    expect(checkImportBoundary("router/router.tsx", "workspaces/CompanyWorkspace")).toContain(
+      "HOW TO FIX:",
+    );
     expect(checkImportBoundary("api/client.ts", "workspaces/CompanyWorkspace")).toContain(
       "HOW TO FIX:",
     );
@@ -1236,6 +1382,8 @@ describe("Frontend architecture guard & ratchet unit proofs", () => {
 
     // Permitted edges
     expect(checkImportBoundary("api/client.ts", "api/types")).toBeNull();
+    expect(checkImportBoundary("router/routes.ts", "api/types")).toBeNull();
+    expect(checkImportBoundary("state/uiStateStore.tsx", "router/router")).toBeNull();
     expect(checkImportBoundary("state/companyStore.tsx", "api/client")).toBeNull();
     expect(checkImportBoundary("components/AppShell.tsx", "state/companyStore")).toBeNull();
     expect(
@@ -1512,5 +1660,55 @@ describe("Frontend architecture guard & ratchet unit proofs", () => {
     expect(countAstStructuralDebt("src/cast.ts", sampleTs)).toEqual({
       as_type_cast: 1,
     });
+  });
+
+  it("blocks direct fetch() outside src/api/ and ad-hoc history/hash routing outside src/router/ with HOW TO FIX diagnostics", () => {
+    const fetchViolations = findForbiddenDirectFetch(
+      "src/workspaces/CompanyWorkspace.tsx",
+      [
+        '// fetch("/ignored-comment")',
+        'const label = "window.fetch()";',
+        'export async function bad() { await fetch("/v1/status"); await window.fetch("/v1/work"); await globalThis.fetch("/v1/audit"); return label; }',
+      ].join("\n"),
+    );
+    expect(fetchViolations).toHaveLength(3);
+    expect(
+      fetchViolations.every(
+        (e) =>
+          e.includes("src/workspaces/CompanyWorkspace.tsx:3:") &&
+          e.includes("HOW TO FIX:") &&
+          e.includes(STANDARDS_DOC),
+      ),
+    ).toBe(true);
+    expect(
+      findForbiddenDirectFetch(
+        "src/api/client.ts",
+        'export const run = () => fetch("/v1/status");',
+      ),
+    ).toEqual([]);
+
+    const routingViolations = findAdHocHistoryRouting(
+      "src/components/AppShell.tsx",
+      [
+        '// window.history.replaceState({}, "", "/");',
+        'window.history.pushState({}, "", "/missions");',
+        'history.replaceState({}, "", "/");',
+        "const h = window.location.hash;",
+        'window.addEventListener("popstate", () => {});',
+        'addEventListener("hashchange", () => {});',
+        "window.onpopstate = null;",
+        "export { h };",
+      ].join("\n"),
+    );
+    expect(routingViolations).toHaveLength(6);
+    expect(
+      routingViolations.every((e) => e.includes("HOW TO FIX:") && e.includes(STANDARDS_DOC)),
+    ).toBe(true);
+    expect(
+      findAdHocHistoryRouting(
+        "src/router/router.tsx",
+        'export const href = () => window.location.hash; window.history.replaceState({}, "", "/");',
+      ),
+    ).toEqual([]);
   });
 });

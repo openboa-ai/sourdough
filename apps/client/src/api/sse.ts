@@ -1,4 +1,4 @@
-import type { SsePulseEvent } from "./types";
+import type { JsonObject, SsePulseEvent } from "./types";
 
 export type SseConnectionState = "connecting" | "live" | "reconnecting" | "disconnected";
 
@@ -17,7 +17,30 @@ interface SseSubscriptionOptions {
   baseBackoffMs?: number;
 }
 
-export function parseSseFrame(rawFrame: string): SsePulseEvent | null {
+interface ParsedSseFields {
+  id: string;
+  eventType: string;
+  dataLines: string[];
+}
+
+interface SseStreamState {
+  controller: AbortController;
+  lastEventId: string;
+  active: boolean;
+  attempt: number;
+  activeReader: ReadableStreamDefaultReader<Uint8Array> | null;
+}
+
+function isJsonObject(value: unknown): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readOptionalString(obj: JsonObject, key: string): string | undefined {
+  const val = obj[key];
+  return typeof val === "string" ? val : undefined;
+}
+
+function parseSseFieldLines(rawFrame: string): ParsedSseFields {
   let id = "";
   let eventType = "message";
   const dataLines: string[] = [];
@@ -31,20 +54,25 @@ export function parseSseFrame(rawFrame: string): SsePulseEvent | null {
     else if (field === "event") eventType = val;
     else if (field === "data") dataLines.push(val);
   }
+
+  return { id, eventType, dataLines };
+}
+
+export function parseSseFrame(rawFrame: string): SsePulseEvent | null {
+  const { id, eventType, dataLines } = parseSseFieldLines(rawFrame);
   if (!dataLines.length) return null;
   try {
-    const parsed = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
+    const parsed: unknown = JSON.parse(dataLines.join("\n"));
+    if (!isJsonObject(parsed)) return null;
+    const payload = isJsonObject(parsed.payload) ? parsed.payload : parsed;
     return {
       event_id: id || String(parsed.event_id ?? ""),
       event_type: eventType,
       occurred_at_ns: typeof parsed.occurred_at_ns === "number" ? parsed.occurred_at_ns : undefined,
-      actor_id: typeof parsed.actor_id === "string" ? parsed.actor_id : undefined,
-      resource_ref: typeof parsed.resource_ref === "string" ? parsed.resource_ref : undefined,
-      source: typeof parsed.source === "string" ? parsed.source : undefined,
-      payload:
-        parsed.payload && typeof parsed.payload === "object"
-          ? (parsed.payload as Record<string, unknown>)
-          : parsed,
+      actor_id: readOptionalString(parsed, "actor_id"),
+      resource_ref: readOptionalString(parsed, "resource_ref"),
+      source: readOptionalString(parsed, "source"),
+      payload,
     };
   } catch {
     return null;
@@ -72,103 +100,150 @@ function computeBackoffMs(attempt: number, baseMs: number): number {
   return Math.max(10, Math.round(capped * (0.85 + Math.random() * 0.15)));
 }
 
+function isStreamRunning(state: SseStreamState): boolean {
+  return state.active && !state.controller.signal.aborted;
+}
+
+function buildSseHeaders(token: string, lastEventId: string): Record<string, string> {
+  const headers: Record<string, string> = { Accept: "text/event-stream" };
+  const trimmedToken = token.trim();
+  if (trimmedToken) {
+    headers.Authorization = `Bearer ${trimmedToken}`;
+  }
+  if (lastEventId) {
+    headers["Last-Event-ID"] = lastEventId;
+  }
+  return headers;
+}
+
+function dispatchSseFrames(
+  frames: string[],
+  state: SseStreamState,
+  onEvent: (event: SsePulseEvent) => void,
+): void {
+  for (const frame of frames) {
+    if (!isStreamRunning(state)) break;
+    const ev = parseSseFrame(frame);
+    if (!ev) continue;
+    if (ev.event_id) state.lastEventId = ev.event_id;
+    try {
+      onEvent(ev);
+    } catch {
+      // Isolate consumer errors so a single handler fault never tears down the stream.
+    }
+  }
+}
+
+async function consumeSseStream(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  state: SseStreamState,
+  maxBuffer: number,
+  onEvent: (event: SsePulseEvent) => void,
+): Promise<void> {
+  state.activeReader = reader;
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  try {
+    while (isStreamRunning(state)) {
+      const { value, done } = await reader.read();
+      if (done || !isStreamRunning(state)) break;
+      buffer += decoder.decode(value, { stream: true });
+      if (buffer.length > maxBuffer) {
+        throw new Error(`SSE buffer exceeded ${maxBuffer} chars`);
+      }
+      const frames = buffer.split(/\r?\n\r?\n/);
+      buffer = frames.pop() ?? "";
+      dispatchSseFrames(frames, state, onEvent);
+    }
+  } finally {
+    if (state.activeReader === reader) {
+      state.activeReader = null;
+    }
+    await reader.cancel().catch(() => undefined);
+  }
+}
+
+function handlePermanentStopStatus(
+  status: number,
+  state: SseStreamState,
+  opts: SseSubscriptionOptions,
+): void {
+  state.active = false;
+  opts.onStateChange("disconnected");
+  if (status === 401) {
+    opts.onUnauthorized?.();
+  } else {
+    opts.onPermanentError?.(status);
+  }
+}
+
+async function runSseAttempt(
+  state: SseStreamState,
+  opts: SseSubscriptionOptions,
+  fetcher: typeof fetch,
+  maxBuffer: number,
+): Promise<"permanent_stop" | "continue"> {
+  opts.onStateChange(state.attempt === 0 ? "connecting" : "reconnecting");
+  const headers = buildSseHeaders(opts.token, state.lastEventId);
+
+  try {
+    const resp = await fetcher(`${opts.baseUrl.replace(/\/+$/, "")}/v1/admin/events/stream`, {
+      method: "GET",
+      headers,
+      signal: state.controller.signal,
+    });
+    if (!isStreamRunning(state)) return "continue";
+    if (PERMANENT_STOP_STATUSES.has(resp.status)) {
+      handlePermanentStopStatus(resp.status, state, opts);
+      return "permanent_stop";
+    }
+    if (!resp.ok || !resp.body) {
+      throw new Error(`SSE HTTP ${resp.status}`);
+    }
+    state.attempt = 0;
+    opts.onStateChange("live");
+    await consumeSseStream(resp.body.getReader(), state, maxBuffer, opts.onEvent);
+  } catch {
+    // Reconnect after bounded backoff while the subscription remains active.
+  }
+  return "continue";
+}
+
 export function subscribeAdminEvents(opts: SseSubscriptionOptions): () => void {
-  const controller = new AbortController();
   const fetcher = opts.fetchImpl ?? fetch;
   const maxBuffer = opts.maxBufferChars ?? MAX_SSE_BUFFER_CHARS;
   const baseBackoffMs = opts.baseBackoffMs ?? 500;
-  let lastEventId = "";
-  let active = true;
-  let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  const state: SseStreamState = {
+    controller: new AbortController(),
+    lastEventId: "",
+    active: true,
+    attempt: 0,
+    activeReader: null,
+  };
 
   async function loop(): Promise<void> {
-    let attempt = 0;
-    while (active && !controller.signal.aborted) {
-      opts.onStateChange(attempt === 0 ? "connecting" : "reconnecting");
-      const headers: Record<string, string> = { Accept: "text/event-stream" };
-      if (opts.token.trim()) {
-        headers.Authorization = `Bearer ${opts.token.trim()}`;
-      }
-      if (lastEventId) {
-        headers["Last-Event-ID"] = lastEventId;
-      }
-
-      try {
-        const resp = await fetcher(`${opts.baseUrl.replace(/\/+$/, "")}/v1/admin/events/stream`, {
-          method: "GET",
-          headers,
-          signal: controller.signal,
-        });
-        if (!active || controller.signal.aborted) break;
-        if (PERMANENT_STOP_STATUSES.has(resp.status)) {
-          active = false;
-          opts.onStateChange("disconnected");
-          if (resp.status === 401) {
-            opts.onUnauthorized?.();
-          } else {
-            opts.onPermanentError?.(resp.status);
-          }
-          return;
-        }
-        if (!resp.ok || !resp.body) {
-          throw new Error(`SSE HTTP ${resp.status}`);
-        }
-        attempt = 0;
-        opts.onStateChange("live");
-        const reader = resp.body.getReader();
-        activeReader = reader;
-        const decoder = new TextDecoder();
-        let buffer = "";
-        try {
-          while (active && !controller.signal.aborted) {
-            const { value, done } = await reader.read();
-            if (done || !active || controller.signal.aborted) break;
-            buffer += decoder.decode(value, { stream: true });
-            if (buffer.length > maxBuffer) {
-              throw new Error(`SSE buffer exceeded ${maxBuffer} chars`);
-            }
-            const frames = buffer.split(/\r?\n\r?\n/);
-            buffer = frames.pop() ?? "";
-            for (const frame of frames) {
-              if (!active || controller.signal.aborted) break;
-              const ev = parseSseFrame(frame);
-              if (!ev) continue;
-              if (ev.event_id) lastEventId = ev.event_id;
-              try {
-                opts.onEvent(ev);
-              } catch {
-                // Isolate consumer errors so a single handler fault never tears down the stream.
-              }
-            }
-          }
-        } finally {
-          if (activeReader === reader) {
-            activeReader = null;
-          }
-          await reader.cancel().catch(() => undefined);
-        }
-      } catch {
-        if (!active || controller.signal.aborted) break;
-      }
-
-      if (!active || controller.signal.aborted) break;
-      attempt += 1;
+    while (isStreamRunning(state)) {
+      const outcome = await runSseAttempt(state, opts, fetcher, maxBuffer);
+      if (outcome === "permanent_stop") return;
+      if (!isStreamRunning(state)) break;
+      state.attempt += 1;
       opts.onStateChange("reconnecting");
-      const delayMs = computeBackoffMs(attempt, baseBackoffMs);
-      const completed = await waitAbortable(delayMs, controller.signal);
-      if (!completed || !active || controller.signal.aborted) break;
+      const delayMs = computeBackoffMs(state.attempt, baseBackoffMs);
+      const completed = await waitAbortable(delayMs, state.controller.signal);
+      if (!completed || !isStreamRunning(state)) break;
     }
-    if (!controller.signal.aborted) {
+    if (!state.controller.signal.aborted) {
       opts.onStateChange("disconnected");
     }
   }
 
   void loop();
   return () => {
-    active = false;
-    controller.abort();
-    const reader = activeReader;
-    activeReader = null;
+    state.active = false;
+    state.controller.abort();
+    const reader = state.activeReader;
+    state.activeReader = null;
     if (reader) {
       void reader.cancel().catch(() => undefined);
     }

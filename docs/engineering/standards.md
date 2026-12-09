@@ -78,11 +78,12 @@ All Board Client code under `apps/client/src/` follows strict typing, single-too
   - Hard zero-tolerance rules include `noExplicitAny`, `noDefaultExport` (named exports only), `noEnum` (prefer string literal unions / `as const` objects), `useImportType`, `noDangerouslySetInnerHtml`, `useHookAtTopLevel`, `noComponentHookFactories`, `useJsxKeyInIterable`, `noStaticElementInteractions`, `noUnusedImports`, `noUnusedVariables`, `noUselessSwitchCase`, `useOptionalChain`, and `useTemplate`.
 - **Hardened TypeScript (`apps/client/tsconfig.json`):**
   - Compiles with `strict`, `verbatimModuleSyntax`, `erasableSyntaxOnly`, `noImplicitReturns`, `noUnusedLocals`, `noUnusedParameters`, `noFallthroughCasesInSwitch`, and `isolatedModules`.
-  - API types MUST be generated from `:8080` OpenAPI (`apps/client/src/api/schema.d.ts`) and consumed through typed `openapi-fetch` + TanStack Query hooks rather than hand-typed wire DTOs.
+  - API types MUST be generated from `:8080` OpenAPI (`apps/client/src/api/schema.d.ts`) and consumed through typed `openapi-fetch` (`apps/client/src/api/client.ts`) and domain-scoped TanStack Query hooks (`apps/client/src/state/queries/`) rather than hand-typed wire DTOs or direct `fetch()` calls.
+  - Client navigation and URL search-param parsing MUST use the typed `@tanstack/react-router` spine (`apps/client/src/router/`) and `useUiState()`/`useSourdoughRouter()` rather than ad-hoc `window.history.*`, `location.hash`, or raw `popstate`/`hashchange` listeners.
 - **Yogurt Design-System Compliance (`npm --prefix apps/client run check:yogurt`):**
   - Views MUST compose `@openboa/yogurt` primitives and semantic tokens rather than inventing parallel button/badge/surface styling or raw hex color palettes.
 - **Vitest Client Architecture Boundary & Ratchet Guard (`apps/client/src/__tests__/architecture.test.ts`):**
-  - Mechanically enforces unidirectional client layer import boundaries (`workspaces/` & `pages/` -> `components/` -> `state/` -> `api/`, zero cross-workspace deep imports, zero `export default` or TypeScript `enum`), target-branch-monotonic frontend ratchet parity (`apps/client/.quality/frontend_ratchet.json`), and emits `HOW TO FIX:` remediation diagnostics pointing to `docs/engineering/standards.md`.
+  - Mechanically enforces unidirectional client layer import boundaries (`workspaces/` & `pages/` -> `components/` -> `state/` -> `router/` -> `api/`, zero cross-workspace deep imports, zero `export default` or TypeScript `enum`), zero direct `fetch()` outside `src/api/`, zero ad-hoc browser history/hash routing outside `src/router/`, target-branch-monotonic frontend ratchet parity (`apps/client/.quality/frontend_ratchet.json`), and emits `HOW TO FIX:` remediation diagnostics pointing to `docs/engineering/standards.md`.
 
 ---
 

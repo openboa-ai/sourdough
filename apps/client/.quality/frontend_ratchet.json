@@ -13,42 +13,23 @@
     "record_unknown",
     "use_effect"
   ],
-  "total_violations": 589,
+  "total_violations": 499,
   "metric_totals": {
-    "as_type_cast": 123,
+    "as_type_cast": 96,
     "biome_noArrayIndexKey": 9,
-    "biome_noExcessiveCognitiveComplexity": 89,
-    "biome_noNonNullAssertion": 32,
+    "biome_noExcessiveCognitiveComplexity": 69,
+    "biome_noNonNullAssertion": 25,
     "biome_useAriaPropsSupportedByRole": 18,
-    "biome_useExhaustiveDependencies": 26,
+    "biome_useExhaustiveDependencies": 12,
     "biome_useKeyWithClickEvents": 3,
     "biome_useSemanticElements": 7,
     "inline_style": 169,
-    "record_unknown": 68,
-    "use_effect": 45
+    "record_unknown": 50,
+    "use_effect": 41
   },
   "files": {
     "src/App.tsx": {
       "use_effect": 1
-    },
-    "src/api/client.ts": {
-      "as_type_cast": 12,
-      "biome_noExcessiveCognitiveComplexity": 3,
-      "record_unknown": 9
-    },
-    "src/api/connection.ts": {
-      "biome_noExcessiveCognitiveComplexity": 1
-    },
-    "src/api/desktopBridge.ts": {
-      "as_type_cast": 2
-    },
-    "src/api/sse.ts": {
-      "as_type_cast": 2,
-      "biome_noExcessiveCognitiveComplexity": 2,
-      "record_unknown": 2
-    },
-    "src/api/types.ts": {
-      "record_unknown": 7
     },
     "src/components/AppShell.tsx": {
       "as_type_cast": 1,
@@ -190,27 +171,6 @@
       "inline_style": 4
     },
     "src/state/connectionStore.tsx": {
-      "biome_noExcessiveCognitiveComplexity": 1,
-      "use_effect": 3
-    },
-    "src/state/format.ts": {
-      "as_type_cast": 5,
-      "biome_noExcessiveCognitiveComplexity": 3
-    },
-    "src/state/graph.ts": {
-      "biome_noExcessiveCognitiveComplexity": 5,
-      "biome_noNonNullAssertion": 6
-    },
-    "src/state/snapshotStore.tsx": {
-      "as_type_cast": 4,
-      "biome_noExcessiveCognitiveComplexity": 4,
-      "biome_noNonNullAssertion": 1,
-      "biome_useExhaustiveDependencies": 14,
-      "use_effect": 1
-    },
-    "src/state/uiStateStore.tsx": {
-      "as_type_cast": 2,
-      "biome_noExcessiveCognitiveComplexity": 1,
       "use_effect": 2
     },
     "src/ui/WorkFlowGraph.tsx": {
