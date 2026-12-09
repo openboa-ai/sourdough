@@ -469,6 +469,19 @@ class WorkValidationResult:
 
 
 @dataclass(frozen=True, slots=True)
+class _ReceiptWrite:
+    work_id: str
+    actor_id: str
+    val_status: Literal["passed", "failed"]
+    spec_sha: str
+    commit_sha: str | None
+    branch_commits: Mapping[str, str]
+    manifest_sha: str | None
+    results: Sequence[AssertionCheckResult]
+    now_ns: int
+
+
+@dataclass(frozen=True, slots=True)
 class WorkValidationDeps:
     """Dependencies wired into WorkValidationService."""
 
@@ -517,14 +530,18 @@ class WorkValidationService:
         )
         results: list[AssertionCheckResult] = []
         commit_sha: str | None = None
+        branch_commits: dict[str, str] = {}
         manifest_sha: str | None = None
         for assertion in spec.assertions:
             res = await self._verifiers[assertion.kind].verify(work, assertion, ctx)
             results.append(res)
             if assertion.kind == "repo_check":
                 raw_sha = res.details.get("commit_sha")
+                raw_br = res.details.get("branch")
                 if isinstance(raw_sha, str) and raw_sha:
-                    commit_sha = raw_sha
+                    commit_sha = commit_sha or raw_sha
+                    if isinstance(raw_br, str) and raw_br:
+                        branch_commits[raw_br] = raw_sha
                 raw_msha = res.details.get("checks_manifest_sha256")
                 if isinstance(raw_msha, str) and raw_msha:
                     manifest_sha = raw_msha
@@ -535,14 +552,17 @@ class WorkValidationService:
             None
             if dry_run
             else self._persist_receipt(
-                work_id=work_id,
-                actor_id=actor_id,
-                val_status=val_status,
-                spec_sha=spec_sha,
-                commit_sha=commit_sha,
-                manifest_sha=manifest_sha,
-                results=results,
-                now_ns=now_ns,
+                _ReceiptWrite(
+                    work_id=work_id,
+                    actor_id=actor_id,
+                    val_status=val_status,
+                    spec_sha=spec_sha,
+                    commit_sha=commit_sha,
+                    branch_commits=branch_commits,
+                    manifest_sha=manifest_sha,
+                    results=results,
+                    now_ns=now_ns,
+                )
             )
         )
         return WorkValidationResult(
@@ -557,26 +577,16 @@ class WorkValidationService:
             dry_run=dry_run,
         )
 
-    def _persist_receipt(
-        self,
-        *,
-        work_id: str,
-        actor_id: str,
-        val_status: Literal["passed", "failed"],
-        spec_sha: str,
-        commit_sha: str | None,
-        manifest_sha: str | None,
-        results: Sequence[AssertionCheckResult],
-        now_ns: int,
-    ) -> int:
-        passed = val_status == "passed"
+    def _persist_receipt(self, rec: _ReceiptWrite) -> int:
+        passed = rec.val_status == "passed"
         meta: dict[str, Any] = {
             "verified_by": "plane1",
             "passed": passed,
-            "spec_sha256": spec_sha,
-            "commit_sha": commit_sha,
-            "checks_manifest_sha256": manifest_sha,
-            "triggered_by": actor_id,
+            "spec_sha256": rec.spec_sha,
+            "commit_sha": rec.commit_sha,
+            "commit_shas_by_branch": dict(rec.branch_commits),
+            "checks_manifest_sha256": rec.manifest_sha,
+            "triggered_by": rec.actor_id,
             "results": [
                 {
                     "kind": r.kind,
@@ -584,57 +594,57 @@ class WorkValidationService:
                     "summary": r.summary,
                     "details": dict(r.details),
                 }
-                for r in results
+                for r in rec.results
             ],
         }
-        passed_cnt = sum(1 for r in results if r.passed)
+        passed_cnt = sum(1 for r in rec.results if r.passed)
         body = (
             f"Plane 1 validation {'PASSED' if passed else 'FAILED'} "
-            f"({passed_cnt}/{len(results)} assertions passed, spec={spec_sha[:12]})."
+            f"({passed_cnt}/{len(rec.results)} assertions passed, spec={rec.spec_sha[:12]})."
         )
         with self._deps.state.begin_write() as uow:
-            cur = uow.collab.get_work_item(work_id)
+            cur = uow.collab.get_work_item(rec.work_id)
             if cur is None:
-                raise NotFoundError(f"Work item '{work_id}' not found.")
+                raise NotFoundError(f"Work item '{rec.work_id}' not found.")
             if (
                 cur.validation_spec_json is None
-                or compute_validation_spec_sha256(cur.validation_spec_json) != spec_sha
+                or compute_validation_spec_sha256(cur.validation_spec_json) != rec.spec_sha
             ):
                 raise VersionConflictError(
-                    f"Work '{work_id}' validation_spec_json changed concurrently during validation."
+                    f"Work '{rec.work_id}' validation_spec_json changed during validation."
                 )
             uow.collab.update_work_item_cas(
-                replace(cur, validation_status=val_status, updated_at_ns=now_ns),
+                replace(cur, validation_status=rec.val_status, updated_at_ns=rec.now_ns),
                 expected_version=cur.version,
             )
             entry, _ = uow.collab.add_work_entry(
                 WorkEntryRecord(
                     entry_id=0,
-                    work_id=work_id,
+                    work_id=rec.work_id,
                     author_id="system",
                     kind="verification",
                     body=body,
-                    links_json=json.dumps([f"commit:{commit_sha}"] if commit_sha else []),
+                    links_json=json.dumps([f"commit:{rec.commit_sha}"] if rec.commit_sha else []),
                     meta_json=json.dumps(meta, sort_keys=True),
-                    created_at_ns=now_ns,
+                    created_at_ns=rec.now_ns,
                 )
             )
             if self._deps.audit is not None:
                 self._deps.audit.record_in_uow(
                     uow,
                     AuditEventInput(
-                        actor_id=actor_id,
+                        actor_id=rec.actor_id,
                         action="work.validate",
-                        resource=f"work:{work_id}",
+                        resource=f"work:{rec.work_id}",
                         outcome="allowed",
-                        reason_code=f"validation_{val_status}",
+                        reason_code=f"validation_{rec.val_status}",
                         metadata={
                             "passed": passed,
-                            "spec_sha256": spec_sha,
+                            "spec_sha256": rec.spec_sha,
                             "entry_id": entry.entry_id,
                         },
                     ),
-                    now_ns=now_ns,
+                    now_ns=rec.now_ns,
                 )
             uow.commit()
             return entry.entry_id

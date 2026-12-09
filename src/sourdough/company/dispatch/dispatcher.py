@@ -298,7 +298,11 @@ class CompanyDispatcher:
                 shift_id=shift_id,
                 fencing=fencing,
                 now_ns=now_ns,
+                config=cfg,
                 executive_agent_id=resolve_executive_id(cfg),
+                inflight_usage=(
+                    self._budget_guard.inflight_usage() if self._budget_guard is not None else ()
+                ),
             )
             if budget_alert is not None:
                 uow.commit()

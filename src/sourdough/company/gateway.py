@@ -376,6 +376,23 @@ class ActionGateway:
                 hint="Configure ApprovalService or request an unconditional allow grant.",
             )
         args_hash = compute_args_hash(request.action, resource, request.args)
+        if request.dry_run:
+            return (
+                ActionCallResult(
+                    action=request.action,
+                    data={
+                        "status": "approval_required",
+                        "dry_run": True,
+                        "action": request.action,
+                        "resource": resource,
+                        "args_hash": args_hash,
+                    },
+                    trace_id=request.trace_id or current_trace_id(),
+                    mutating=False,
+                    meta=self._resolve_budget_meta(request),
+                ),
+                None,
+            )
         consumed = self._approvals.consume_approved(
             approval_id=request.approval_id,
             requester_id=request.actor_id,
@@ -402,23 +419,6 @@ class ActionGateway:
                 f"Approval '{request.approval_id}' is missing, expired, mismatched, "
                 "or already consumed.",
                 hint="Request a fresh approval matching the exact action, resource, and args.",
-            )
-        if request.dry_run:
-            return (
-                ActionCallResult(
-                    action=request.action,
-                    data={
-                        "status": "approval_required",
-                        "dry_run": True,
-                        "action": request.action,
-                        "resource": resource,
-                        "args_hash": args_hash,
-                    },
-                    trace_id=request.trace_id or current_trace_id(),
-                    mutating=False,
-                    meta=self._resolve_budget_meta(request),
-                ),
-                None,
             )
         rec, deduped = await self._approvals.request_approval(
             ApprovalRequestInput(

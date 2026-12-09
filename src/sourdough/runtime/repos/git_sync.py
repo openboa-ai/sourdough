@@ -135,6 +135,28 @@ def _clone_repo_in_sandbox(
         raise PreconditionFailedError(f"Sandbox git checkout failed: {co_err}")
 
 
+def _ensure_partial_clone_filter(
+    runtime: SandboxRuntime,
+    handle: SandboxHandle,
+    mount: RepoMountSpec,
+    *,
+    env: dict[str, str],
+) -> None:
+    """Migrate pre-upgrade full clones to promisor blobless fetches before hitting oracle wall."""
+    for key, val in (
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.partialclonefilter", "blob:none"),
+    ):
+        exec_git(
+            runtime,
+            handle,
+            argv=("git", "config", key, val),
+            cwd=mount.mount_path,
+            env=env,
+        )
+
+
 def sync_repo_in_sandbox(
     runtime: SandboxRuntime,
     handle: SandboxHandle,
@@ -156,15 +178,33 @@ def sync_repo_in_sandbox(
         _clone_repo_in_sandbox(runtime, handle, mount, env=env)
     else:
         clear_stale_index_lock(runtime, handle, mount, env=env)
-        if mount.agent_dir.strip():
+        is_employee_checkout = bool(mount.agent_dir.strip())
+        if is_employee_checkout:
             _apply_oracle_sparse_exclusion(runtime, handle, mount, env=env)
-        rc, _, err = exec_git(
-            runtime,
-            handle,
-            argv=("git", "fetch", "origin", mount.branch),
-            cwd=mount.mount_path,
-            env=env,
-        )
+            _ensure_partial_clone_filter(runtime, handle, mount, env=env)
+            rc, _, err = exec_git(
+                runtime,
+                handle,
+                argv=("git", "fetch", "--filter=blob:none", "origin", mount.branch),
+                cwd=mount.mount_path,
+                env=env,
+            )
+            if rc != 0:
+                rc, _, err = exec_git(
+                    runtime,
+                    handle,
+                    argv=("git", "fetch", "origin", mount.branch),
+                    cwd=mount.mount_path,
+                    env=env,
+                )
+        else:
+            rc, _, err = exec_git(
+                runtime,
+                handle,
+                argv=("git", "fetch", "origin", mount.branch),
+                cwd=mount.mount_path,
+                env=env,
+            )
         if rc != 0:
             raise PreconditionFailedError(f"Sandbox git fetch failed: {err}")
         co_rc, _, _ = exec_git(

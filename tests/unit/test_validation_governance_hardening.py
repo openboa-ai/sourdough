@@ -54,6 +54,7 @@ from sourdough.foundation.contracts.state_models import (
     PolicyBindingRecord,
     PolicyStatementRecord,
     ShiftRecord,
+    WorkEntryRecord,
 )
 from sourdough.foundation.errors import PolicyDeniedError, PreconditionFailedError
 from sourdough.runtime.proxy import (
@@ -768,7 +769,10 @@ async def test_live_inflight_mission_budget_notice_and_final_shift_pressure(
                 billing_mode="api_usage",
             ),
             body=json.dumps(
-                {"model": "gpt-6-luna", "usage": {"prompt_tokens": 600, "completion_tokens": 250}}
+                {
+                    "model": "gpt-test-mini",
+                    "usage": {"prompt_tokens": 600, "completion_tokens": 250},
+                }
             ).encode("utf-8"),
         )
         _grant_actions(
@@ -882,6 +886,316 @@ def test_live_http_gzip_partial_clone_and_oracle_attacks_blocked(tmp_path: pathl
             clone_res = _git(tmp_path, "clone", url, str(leak_dir), env=env)
             assert clone_res.returncode != 0
             assert not (leak_dir / ".sourdough" / "oracles" / "check.py").exists()
+        finally:
+            srv.should_exit = True
+            thread.join(timeout=3.0)
+    finally:
+        h.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Review Hardening Regressions (Dry-Run, Pagination, Sibling Spend, Multi-Branch, Upgrade)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_dry_run_preserves_approval_and_receipt_pagination_beyond_100(
+    tmp_path: pathlib.Path,
+) -> None:
+    h = _build_harness(tmp_path)
+    try:
+        h.agents.hire(HireAgentInput("emp", "Work", "default", "board:owner", name="Emp"))
+        h.connectors.register_connector(
+            RegisterConnectorInput(
+                name="demo", adapter_type="demo", environment="sandbox", config={}
+            )
+        )
+        await h.connectors.sync_actions_with_pins("demo", approve=True, actor_id="board:owner")
+        _grant_actions(
+            h,
+            subject_id="agent:emp",
+            name="emp-req",
+            statements=(PolicyStatementRecord("r1", "p", "require_approval", "connector.demo.*"),),
+        )
+        pending = await h.gateway.call_action(
+            ActionCallRequest("agent:emp", "connector.demo.send", {"target": "bob", "amount": 50})
+        )
+        apr_id = pending.data["approval_id"]
+        await h.approvals.decide_approval(apr_id, decision="approve", actor_id="board:owner")
+
+        # dry_run=True MUST NOT consume single-use approval_id.
+        dry = await h.gateway.call_action(
+            ActionCallRequest(
+                "agent:emp",
+                "connector.demo.send",
+                {"target": "bob", "amount": 50},
+                approval_id=apr_id,
+                dry_run=True,
+            )
+        )
+        assert dry.data["dry_run"] is True and len(h.adapter.calls) == 0
+        with h.state.begin_read() as uow:
+            rec_before = uow.approvals.get(apr_id)
+        assert rec_before is not None and rec_before.consumed_at_ns is None
+
+        # Subsequent real call consumes the preserved approval_id cleanly.
+        real = await h.gateway.call_action(
+            ActionCallRequest(
+                "agent:emp",
+                "connector.demo.send",
+                {"target": "bob", "amount": 50},
+                approval_id=apr_id,
+            )
+        )
+        assert real.data.get("status") != "pending" and len(h.adapter.calls) == 1
+        with h.state.begin_read() as uow:
+            rec_after = uow.approvals.get(apr_id)
+        assert rec_after is not None and rec_after.consumed_at_ns is not None
+
+        # Work with >100 prior verification entries still resolves its newest Plane 1 receipt.
+        w_many, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Long Verification History",
+                created_by="board:owner",
+                validation_spec_json=json.dumps(
+                    {"assertions": [{"kind": "ledger_invariant", "check": "trial_balance_zero"}]}
+                ),
+            )
+        )
+        with h.state.begin_write() as uow:
+            for i in range(110):
+                uow.collab.add_work_entry(
+                    WorkEntryRecord(
+                        entry_id=0,
+                        work_id=w_many.work_id,
+                        author_id="system",
+                        kind="verification",
+                        body=f"prior failure {i}",
+                        created_at_ns=i + 1,
+                        meta_json=json.dumps({"verified_by": "plane1", "passed": False}),
+                    )
+                )
+            uow.commit()
+        val_res = await h.validation.validate_work(w_many.work_id, actor_id="board:owner")
+        assert val_res.passed is True
+        cur = h.work_board.get_details(w_many.work_id).item
+        done, _ = await h.work_board.update_item(
+            UpdateWorkInput(
+                work_id=w_many.work_id,
+                expected_version=cur.version,
+                actor_id="board:owner",
+                status="done",
+            )
+        )
+        assert done.status == "done"
+    finally:
+        h.close()
+
+
+@pytest.mark.asyncio
+async def test_dispatch_halts_on_sibling_inflight_budget_and_multibranch_receipt_staleness(
+    tmp_path: pathlib.Path,
+) -> None:
+    h = _build_harness(tmp_path)
+    try:
+        h.agents.hire(HireAgentInput("w1", "Dev 1", "default", "board:owner", name="W1"))
+        h.agents.hire(HireAgentInput("w2", "Dev 2", "default", "board:owner", name="W2"))
+        tracker = ShiftUsageTracker()
+        live_guard = CompanyBudgetGuard(
+            BudgetGuardDeps(
+                state=h.state,
+                config_mgr=h.cfg_mgr,
+                pause=h.pause,
+                inflight_provider=tracker.snapshot_all,
+                clock=h.clock,
+            )
+        )
+        mission, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Shared Mission",
+                kind="initiative",
+                created_by="board:owner",
+                assignee_id="w1",
+                budget_tokens=1000,
+            )
+        )
+        with h.state.begin_write() as uow:
+            uow.scheduler.insert_shift(
+                ShiftRecord("sh-w1-live", "w1", 1, "{}", "running", 10, work_id=mission.work_id)
+            )
+            uow.scheduler.enqueue_inbox_idempotent(
+                InboxItemRecord(
+                    item_id="in-w2",
+                    agent_id="w2",
+                    event_id="ev-w2",
+                    topic="work.assigned",
+                    event_payload_json=json.dumps({"payload": {"work_id": mission.work_id}}),
+                    priority=1,
+                    state="queued",
+                    attempt_count=0,
+                    next_attempt_at_ns=1,
+                    created_at_ns=1,
+                    updated_at_ns=1,
+                )
+            )
+            uow.commit()
+        tracker.record_turn(
+            agent_id="w1",
+            shift_id="sh-w1-live",
+            endpoint=ProviderEndpoint(
+                provider="openai_codex",
+                upstream_base_url="https://mock",
+                secret_ref="file:k",
+                auth_header="Authorization",
+                auth_prefix="Bearer ",
+                billing_mode="api_usage",
+            ),
+            body=json.dumps(
+                {
+                    "model": "gpt-test-mini",
+                    "usage": {"prompt_tokens": 700, "completion_tokens": 400},
+                }
+            ).encode("utf-8"),
+        )
+        runner = _CapturingRunner()
+        dispatcher = CompanyDispatcher(
+            state=h.state,
+            config_provider=h.cfg_mgr.current_config,
+            runner=runner,
+            tokens=h.tokens,
+            hooks=DispatcherHooks(
+                pause_guard=h.pause,
+                budget_guard=live_guard,
+                transport=h.transport,
+                repo=h.repo,
+                clock=h.clock,
+            ),
+        )
+        out = await dispatcher.dispatch_agent("w2", authorized_actions=("work.list",))
+        assert (
+            out.dispatched is False and out.reason == f"mission_budget_exceeded:{mission.work_id}"
+        )
+        assert len(runner.inputs) == 0
+
+        # Multi-branch repo_check must verify every checked branch head on done transition.
+        rp = tmp_path / "data" / "repo.git"
+        br_a, br_b = "work/w1/multi-a", "work/w2/multi-b"
+        assert _push_branch_commit(rp, br_a, {"company/a.txt": "a1\n"}, bypass_hook=True)[0] == 0
+        assert _push_branch_commit(rp, br_b, {"company/b.txt": "b1\n"}, bypass_hook=True)[0] == 0
+        w_multi, _ = await h.work_board.create_item(
+            CreateWorkInput(
+                title="Multi Branch Check",
+                created_by="board:owner",
+                validation_spec_json=json.dumps(
+                    {
+                        "assertions": [
+                            {
+                                "kind": "repo_check",
+                                "branch": br_a,
+                                "check_names": ["held_out_oracle"],
+                            },
+                            {
+                                "kind": "repo_check",
+                                "branch": br_b,
+                                "check_names": ["held_out_oracle"],
+                            },
+                        ]
+                    }
+                ),
+            )
+        )
+        v_ok = await h.validation.validate_work(w_multi.work_id, actor_id="board:owner")
+        assert v_ok.passed is True
+        # Advance ONLY the second branch; first branch stays identical!
+        assert _push_branch_commit(rp, br_b, {"company/b.txt": "b2\n"}, bypass_hook=True)[0] == 0
+        cur_m = h.work_board.get_details(w_multi.work_id).item
+        with pytest.raises(PreconditionFailedError, match="validation_spec_json"):
+            await h.work_board.update_item(
+                UpdateWorkInput(
+                    work_id=w_multi.work_id,
+                    expected_version=cur_m.version,
+                    actor_id="board:owner",
+                    status="done",
+                )
+            )
+        v_ok2 = await h.validation.validate_work(w_multi.work_id, actor_id="board:owner")
+        assert v_ok2.passed is True
+        cur_m2 = h.work_board.get_details(w_multi.work_id).item
+        done_m, _ = await h.work_board.update_item(
+            UpdateWorkInput(
+                work_id=w_multi.work_id,
+                expected_version=cur_m2.version,
+                actor_id="board:owner",
+                status="done",
+            )
+        )
+        assert done_m.status == "done"
+    finally:
+        h.close()
+
+
+def test_preupgrade_full_clone_migrates_to_partial_clone_under_oracle_wall(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Existing full clones auto-upgrade to blob:none promisor when fetching over oracle wall."""
+    h = _build_harness(tmp_path)
+    try:
+        rp = tmp_path / "repo.git"
+        repo = LocalGitRepoStore(rp)
+        repo.ensure_repo(initial_files={"company/a.txt": b"v1\n"})
+        rt = FakeSandboxRuntime(tmp_path / "sbx")
+        handle = rt.acquire(SandboxSpec("inst", "eng", "img", SandboxPolicy(), "sha-upg"))
+        sbx_repo = tmp_path / "sbx" / handle.sandbox_id / "repo"
+        # Simulate pre-upgrade full clone without partialclonefilter/promisor.
+        subprocess.run(["git", "clone", str(rp), str(sbx_repo)], check=True, capture_output=True)
+        assert _git(sbx_repo, "config", "--get", "remote.origin.partialclonefilter").returncode != 0
+
+        # Add held-out oracle + new company file to bare repo after legacy clone existed.
+        repo.write_file(
+            RepoWriteRequest(
+                path=".sourdough/oracles/check.py",
+                content=b"SECRET_UPGRADE_ORACLE=42\n",
+                message="board adds oracle",
+            )
+        )
+        repo.write_file(
+            RepoWriteRequest(
+                path="company/a.txt",
+                content=b"v2\n",
+                message="update a",
+            )
+        )
+
+        tokens = ShiftTokenRegistry()
+        tok = tokens.mint(
+            ShiftPrincipal(
+                "inst", "eng", "sh-upg", 1, 10**19, repo_access="rw", agent_dir="agents/eng"
+            )
+        )
+        app = create_sandbox_proxy_app(
+            SandboxProxyDeps(
+                tokens=tokens,
+                dispatcher=h.gateway,
+                bare_repo_path=rp,
+                repo_write_lock=threading.Lock(),
+            )
+        )
+        srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning"))
+        thread = threading.Thread(target=srv.run, daemon=True)
+        thread.start()
+        try:
+            while not srv.started:
+                time.sleep(0.05)
+            port = srv.servers[0].sockets[0].getsockname()[1]
+            url = f"http://127.0.0.1:{port}/v1/git/repo.git"
+            sha = sync_repo_in_sandbox(
+                rt, handle, RepoMountSpec("/repo", "agents/eng", url, "main"), shift_token=tok
+            )
+            assert len(sha) == 40
+            assert (sbx_repo / "company" / "a.txt").read_text(encoding="utf-8") == "v2\n"
+            assert not (sbx_repo / ".sourdough" / "oracles" / "check.py").exists()
+            pf = _git(sbx_repo, "config", "--get", "remote.origin.partialclonefilter")
+            assert pf.returncode == 0 and pf.stdout.strip() == "blob:none"
         finally:
             srv.should_exit = True
             thread.join(timeout=3.0)

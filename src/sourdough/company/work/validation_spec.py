@@ -242,6 +242,12 @@ def evaluate_dot_path_predicate(payload: Any, pred: ConnectorProbePredicate) -> 
     return bool(actual < pred.expected), actual
 
 
+def _same_actor(target: str | None, actor_id: str, actor_clean: str | None) -> bool:
+    return bool(
+        target and (target == actor_id or (actor_clean and clean_agent_id(target) == actor_clean))
+    )
+
+
 def assert_can_mutate_validation_spec(
     cur: WorkItemRecord,
     *,
@@ -258,26 +264,13 @@ def assert_can_mutate_validation_spec(
         raise PolicyDeniedError(
             f"Assignee '{cur.assignee_id}' cannot alter or clear validation_spec_json "
             f"on work '{cur.work_id}'.",
-            hint=(
-                "Only Board, non-assignee creator/reviewer, or work.validation.manage "
-                "holder may alter it."
-            ),
+            hint="Only Board, creator/reviewer, or work.validation.manage holder may alter it.",
         )
-    is_creator = bool(
-        cur.created_by
-        and (
-            cur.created_by == actor_id
-            or (actor_clean and clean_agent_id(cur.created_by) == actor_clean)
-        )
-    )
-    is_reviewer = bool(
-        cur.reviewer_id
-        and (
-            cur.reviewer_id == actor_id
-            or (actor_clean and clean_agent_id(cur.reviewer_id) == actor_clean)
-        )
-    )
-    if is_creator or is_reviewer or has_manage_permission:
+    if (
+        _same_actor(cur.created_by, actor_id, actor_clean)
+        or _same_actor(cur.reviewer_id, actor_id, actor_clean)
+        or has_manage_permission
+    ):
         return
     raise PolicyDeniedError(
         f"Actor '{actor_id}' is not authorized to alter validation_spec_json "
@@ -286,42 +279,81 @@ def assert_can_mutate_validation_spec(
     )
 
 
+def _receipt_matches_commits(
+    meta: Mapping[str, Any],
+    *,
+    needs_repo_sha: bool,
+    candidate_commit_sha: str | None,
+    candidate_commit_shas: Mapping[str, str] | None,
+) -> bool:
+    if not needs_repo_sha:
+        return True
+    raw_map = meta.get("commit_shas_by_branch")
+    by_br = raw_map if isinstance(raw_map, Mapping) else {}
+    if not meta.get("commit_sha") and not by_br:
+        return False
+    if candidate_commit_shas:
+        if by_br:
+            return all(by_br.get(br) == sha for br, sha in candidate_commit_shas.items())
+        return len(candidate_commit_shas) == 1 and (
+            meta.get("commit_sha") == next(iter(candidate_commit_shas.values()))
+        )
+    if candidate_commit_sha:
+        return (
+            meta.get("commit_sha") == candidate_commit_sha or candidate_commit_sha in by_br.values()
+        )
+    return True
+
+
+def _iter_verification_entries(uow: UnitOfWork, work_id: str) -> list[Any]:
+    out: list[Any] = []
+    cursor: int | None = None
+    for _ in range(50):
+        page = uow.collab.list_work_entries(
+            work_id, kind="verification", limit=200, after_entry_id=cursor
+        )
+        if not page:
+            break
+        out.extend(page)
+        if len(page) < 200:
+            break
+        cursor = page[-1].entry_id
+    return out
+
+
 def has_current_validation_receipt(
     uow: UnitOfWork,
     work: WorkItemRecord,
     *,
     candidate_commit_sha: str | None = None,
+    candidate_commit_shas: Mapping[str, str] | None = None,
 ) -> bool:
     """Return True iff an unforgeable Plane 1 system verification receipt matches current spec."""
     if work.validation_spec_json is None:
         return True
     spec = parse_validation_spec(work.validation_spec_json)
     spec_sha = compute_validation_spec_sha256(work.validation_spec_json)
-    needs_repo_sha = any(a.kind == "repo_check" for a in spec.assertions)
-    entries = uow.collab.list_work_entries(work.work_id, kind="verification", limit=100)
-    for entry in reversed(entries):
+    needs_repo = any(a.kind == "repo_check" for a in spec.assertions)
+    for entry in reversed(_iter_verification_entries(uow, work.work_id)):
         if entry.author_id != "system":
             continue
         try:
             meta = json.loads(entry.meta_json or "{}")
         except json.JSONDecodeError:
             continue
-        if not (
+        if (
             isinstance(meta, Mapping)
             and meta.get("verified_by") == "plane1"
             and meta.get("passed") is True
             and meta.get("spec_sha256") == spec_sha
+            and _receipt_matches_commits(
+                meta,
+                needs_repo_sha=needs_repo,
+                candidate_commit_sha=candidate_commit_sha,
+                candidate_commit_shas=candidate_commit_shas,
+            )
         ):
-            continue
-        if needs_repo_sha and not meta.get("commit_sha"):
-            continue
-        if (
-            needs_repo_sha
-            and candidate_commit_sha
-            and meta.get("commit_sha") != candidate_commit_sha
-        ):
-            continue
-        return True
+            return True
     return False
 
 
@@ -330,11 +362,17 @@ def assert_work_validation_satisfied(
     work: WorkItemRecord,
     *,
     candidate_commit_sha: str | None = None,
+    candidate_commit_shas: Mapping[str, str] | None = None,
 ) -> None:
     """Fail closed (409) before ANY transition to done unless a current Plane 1 receipt exists."""
     if work.validation_spec_json is None:
         return
-    if not has_current_validation_receipt(uow, work, candidate_commit_sha=candidate_commit_sha):
+    if not has_current_validation_receipt(
+        uow,
+        work,
+        candidate_commit_sha=candidate_commit_sha,
+        candidate_commit_shas=candidate_commit_shas,
+    ):
         raise PreconditionFailedError(
             f"Work '{work.work_id}' cannot transition to 'done': missing current Plane 1 "
             "validation receipt matching validation_spec_json.",
@@ -441,24 +479,20 @@ def resolve_work_governance_update(
             )
             next_val_status = "pending" if next_spec is not None else None
             if audit is not None:
-                audit.record_in_uow(
-                    uow,
-                    AuditEventInput(
-                        actor_id=patch.actor_id,
-                        action="work.validation.manage",
-                        resource=f"work:{cur.work_id}",
-                        outcome="allowed",
-                        reason_code="validation_spec_updated",
-                        metadata={
-                            "had_spec": cur.validation_spec_json is not None,
-                            "has_spec": next_spec is not None,
-                            "spec_sha256": (
-                                compute_validation_spec_sha256(next_spec) if next_spec else None
-                            ),
-                        },
-                    ),
-                    now_ns=now_ns,
+                meta = {
+                    "had_spec": cur.validation_spec_json is not None,
+                    "has_spec": next_spec is not None,
+                    "spec_sha256": compute_validation_spec_sha256(next_spec) if next_spec else None,
+                }
+                ev = AuditEventInput(
+                    actor_id=patch.actor_id,
+                    action="work.validation.manage",
+                    resource=f"work:{cur.work_id}",
+                    outcome="allowed",
+                    reason_code="validation_spec_updated",
+                    metadata=meta,
                 )
+                audit.record_in_uow(uow, ev, now_ns=now_ns)
     next_usd = patch.budget_usd_minor if patch.budget_usd_minor_set else cur.budget_usd_minor
     next_tok = patch.budget_tokens if patch.budget_tokens_set else cur.budget_tokens
     next_sh = patch.budget_max_shifts if patch.budget_max_shifts_set else cur.budget_max_shifts
@@ -480,6 +514,30 @@ def resolve_work_governance_update(
     )
 
 
+def resolve_candidate_commit_shas(
+    links_json: str,
+    assignee_id: str | None,
+    branches: Sequence[RepoBranch] | None,
+    *,
+    validation_spec_json: str | None = None,
+) -> dict[str, str]:
+    """Resolve head commit SHAs for every repo_check branch referenced by work/spec."""
+    if not branches:
+        return {}
+    by_name = {b.name: b.sha for b in branches if b.sha}
+    resolved: dict[str, str] = {}
+    fallback_branch = resolve_work_branch(links_json, assignee_id, list(by_name.keys()))
+    if validation_spec_json:
+        for assertion in parse_validation_spec(validation_spec_json).assertions:
+            if isinstance(assertion, RepoCheckAssertion):
+                target = (assertion.branch or "").strip() or fallback_branch
+                if target and target in by_name:
+                    resolved[target] = by_name[target]
+    if not resolved and fallback_branch and fallback_branch in by_name:
+        resolved[fallback_branch] = by_name[fallback_branch]
+    return resolved
+
+
 def resolve_candidate_commit_sha(
     links_json: str,
     assignee_id: str | None,
@@ -488,18 +546,10 @@ def resolve_candidate_commit_sha(
     validation_spec_json: str | None = None,
 ) -> str | None:
     """Resolve the candidate work branch head commit SHA from spec or branch links."""
-    if not branches:
-        return None
-    by_name = {b.name: (b.sha or None) for b in branches}
-    if validation_spec_json:
-        spec = parse_validation_spec(validation_spec_json)
-        for assertion in spec.assertions:
-            if isinstance(assertion, RepoCheckAssertion) and assertion.branch:
-                sha = by_name.get(assertion.branch.strip())
-                if sha:
-                    return sha
-    branch = resolve_work_branch(links_json, assignee_id, list(by_name.keys()))
-    return by_name.get(branch) if branch else None
+    resolved = resolve_candidate_commit_shas(
+        links_json, assignee_id, branches, validation_spec_json=validation_spec_json
+    )
+    return next(iter(resolved.values()), None)
 
 
 def resolve_outbox_query_target(
@@ -634,6 +684,7 @@ __all__ = [
     "parse_or_cluster_oracle",
     "parse_validation_spec",
     "resolve_candidate_commit_sha",
+    "resolve_candidate_commit_shas",
     "resolve_dot_path",
     "resolve_outbox_query_target",
     "resolve_work_governance_update",

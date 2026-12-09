@@ -508,6 +508,10 @@ class CompanyBudgetGuard:
         self.after_override_committed(clean_aid, entry, actor_id=req.actor_id, now_ns=now_ns)
         return entry
 
+    def inflight_usage(self) -> Sequence[UsageRecordInput]:
+        """Return live in-flight usage records from the LLM proxy tracker (zero I/O)."""
+        return self._deps.inflight_provider() if self._deps.inflight_provider else ()
+
     def snapshot(self) -> dict[str, Any]:
         """Return authoritative daily budget status for :8080 Board overview & Finance UI."""
         cfg = self._deps.config_mgr.current_config()

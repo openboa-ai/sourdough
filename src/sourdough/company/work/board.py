@@ -53,6 +53,7 @@ from sourdough.company.work.validation_spec import (
     assert_work_validation_satisfied,
     canonical_validation_spec_json,
     resolve_candidate_commit_sha,
+    resolve_candidate_commit_shas,
     resolve_work_governance_update,
     validate_work_budget_fields,
 )
@@ -451,6 +452,12 @@ class WorkBoardService:
                 else cur.validation_spec_json
             )
             if eff_spec is not None:
+                cand_shas = resolve_candidate_commit_shas(
+                    resolved.links_json,
+                    resolved.assignee_id,
+                    branch_snapshot,
+                    validation_spec_json=eff_spec,
+                )
                 cand_sha = resolved.candidate_commit_sha or resolve_candidate_commit_sha(
                     resolved.links_json,
                     resolved.assignee_id,
@@ -461,6 +468,7 @@ class WorkBoardService:
                     uow,
                     replace(cur, validation_spec_json=eff_spec),
                     candidate_commit_sha=cand_sha,
+                    candidate_commit_shas=cand_shas or None,
                 )
 
     async def update_item(self, req: UpdateWorkInput) -> tuple[WorkItemRecord, tuple[str, ...]]:

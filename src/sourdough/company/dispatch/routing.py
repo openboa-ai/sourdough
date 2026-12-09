@@ -13,6 +13,7 @@ from sourdough.company.dispatch.consolidation import (
 )
 from sourdough.company.mission_budgets import evaluate_effective_mission_budget_in_uow
 from sourdough.foundation.config import ExecutionProfileConfig, RuntimeConfig
+from sourdough.foundation.contracts.proxy import UsageRecordInput
 from sourdough.foundation.contracts.state import InboxSettlementUpdate, UnitOfWork
 from sourdough.foundation.contracts.state_models import (
     AgentRecord,
@@ -152,14 +153,19 @@ def check_mission_budget_before_shift(
     shift_id: str,
     fencing: int,
     now_ns: int,
-    executive_agent_id: str,
+    config: RuntimeConfig | None = None,
+    executive_agent_id: str = "",
+    inflight_usage: Sequence[UsageRecordInput] = (),
 ) -> LifecycleEventSpec | None:
     """Enforce 100% per-mission delivery budget cap cleanly before creating a shift."""
     if not work_id:
         return None
-    snap = evaluate_effective_mission_budget_in_uow(uow, work_id)
+    snap = evaluate_effective_mission_budget_in_uow(
+        uow, work_id, inflight_usage=inflight_usage, config=config
+    )
     if snap is None or not snap.exhausted:
         return None
+    exec_id = executive_agent_id or (config.company.executive_agent_id if config else "")
     err = f"mission_budget_exceeded:{snap.work_id}"
     uow.scheduler.settle_inbox_shift_fenced(
         InboxSettlementUpdate(
@@ -204,10 +210,10 @@ def check_mission_budget_before_shift(
             created_at_ns=now_ns,
         )
     )
-    targets = (executive_agent_id,) if executive_agent_id else ()
+    targets = (exec_id,) if exec_id else ()
     return LifecycleEventSpec(
         topic="company.health_alert",
-        agent_id=executive_agent_id or "system",
+        agent_id=exec_id or "system",
         shift_id=f"budget:{snap.work_id}",
         occurred_at_ns=now_ns,
         actor_id="system",
