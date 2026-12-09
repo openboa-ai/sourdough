@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import TypedDict, Unpack
 
 from sourdough.company.mission_budgets import (
     evaluate_effective_mission_budget_in_uow,
@@ -22,8 +21,16 @@ from sourdough.foundation.contracts.state_models import (
 )
 from sourdough.foundation.contracts.types import Clock
 from sourdough.foundation.coverage import BoundedList
-from sourdough.foundation.errors import NotFoundError
+from sourdough.foundation.errors import NotFoundError, SourdoughError
 from sourdough.foundation.inbox_payload import extract_inbox_work_id
+from sourdough.foundation.json_codec import (
+    JsonMapping,
+    JsonObject,
+    dump_json,
+    parse_json_list,
+    parse_json_object,
+    parse_json_value,
+)
 from sourdough.foundation.protected_paths import is_oracle_path
 from sourdough.foundation.scrubbing import scrub_text
 from sourdough.foundation.work_branches import extract_work_branches
@@ -35,6 +42,16 @@ _MAX_RADAR_BYTES = 1024
 _MAX_PULSE_BYTES = 2048
 _MAX_MEMORY_HYDRATE_BYTES = 4096
 _MAX_PROGRESS_HYDRATE_BYTES = 1024
+_REPO_READ_ERRORS = (SourdoughError, OSError, TimeoutError, RuntimeError, ValueError)
+
+
+class BuildWakeContextOptions(TypedDict, total=False):
+    """Optional repository, rollover, and employee context inputs for build_wake_context_md."""
+
+    repo: RepoStore | None
+    default_branch: str
+    rollover_handoff_md: str
+    options: WakeContextOptions | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,7 +64,7 @@ class WakeContextOptions:
     include_org_radar: bool = False
     include_institutional_pulse: bool = False
     clock: Clock | None = None
-    budget_notices: tuple[Mapping[str, Any], ...] = ()
+    budget_notices: tuple[JsonMapping, ...] = ()
 
 
 def _fmt_ns_utc(ts_ns: int | None) -> str:
@@ -104,7 +121,7 @@ def _render_branch_diffs(
     for branch in bounded.items:
         try:
             stat = _summarize_diffstat(repo.diff(default_branch, branch))
-        except Exception:
+        except _REPO_READ_ERRORS:
             continue
         if stat:
             lines.append(f"- branch `{branch}` diffstat (`{default_branch}..{branch}`):")
@@ -168,8 +185,8 @@ def _render_open_elicitations(ro: UnitOfWork, work_id: str) -> list[str]:
     bounded = BoundedList.from_sequence(open_els, limit=3)
     lines = ["- OPEN ELICITATIONS (reply via work.comment with reply_to_entry_id):"]
     for el in bounded.items:
-        meta = json.loads(el.meta_json or "{}")
-        tgt = meta.get("target_id", "-") if isinstance(meta, dict) else "-"
+        meta = parse_json_object(el.meta_json)
+        tgt = meta.get("target_id", "-")
         lines.append(
             f"  - `[#{el.entry_id} from {el.author_id} -> {tgt}]` "
             f"{el.body.strip().replace(chr(10), ' ')[:_MAX_ENTRY_CHARS]}"
@@ -183,7 +200,7 @@ def _render_work_section_db(ro: UnitOfWork, work_id: str) -> tuple[list[str], st
     item = ro.collab.get_work_item(work_id)
     if item is None:
         return None
-    links = json.loads(item.links_json or "[]")
+    links = parse_json_list(item.links_json)
     lines = [
         f"### {item.kind.title()} `{item.work_id}` — {item.title}",
         (
@@ -305,7 +322,7 @@ def _render_memory_snapshot(repo: RepoStore | None, *, agent_dir: str, default_b
     mem_path = f"{agent_dir.strip('/')}/MEMORY.md"
     try:
         raw = repo.read_file(mem_path, ref=default_branch)
-    except Exception:
+    except _REPO_READ_ERRORS:
         return ""
     text = raw.decode("utf-8", errors="replace").strip()
     if not text:
@@ -324,19 +341,19 @@ def _render_progress_snapshot(
     prog_path = f"{agent_dir.strip('/')}/state/progress.json"
     try:
         raw = repo.read_file(prog_path, ref=default_branch)
-    except Exception:
+    except _REPO_READ_ERRORS:
         return ""
     text = raw.decode("utf-8", errors="replace").strip()
     if not text or text in {"{}", "[]", "null"}:
         return ""
     try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
+        parsed = parse_json_value(text)
+    except ValueError:
         formatted = text
     else:
         if not parsed:
             return ""
-        formatted = json.dumps(parsed, sort_keys=True, ensure_ascii=False, indent=2)
+        formatted = dump_json(parsed, sort_keys=True, ensure_ascii=False, indent=2)
     return _truncate_utf8(
         f"## Desk Progress Snapshot (`{prog_path}`)\n```json\n{formatted}\n```",
         _MAX_PROGRESS_HYDRATE_BYTES,
@@ -427,10 +444,10 @@ def _render_institutional_pulse(
 
 def _collect_work_and_radar(
     state: StateStore, work_ids: Sequence[str], opts: WakeContextOptions
-) -> tuple[list[tuple[list[str], str]], int, str, list[dict[str, Any]]]:
+) -> tuple[list[tuple[list[str], str]], int, str, list[JsonObject]]:
     bounded = BoundedList.from_sequence(work_ids, limit=5)
     work_snapshots: list[tuple[list[str], str]] = []
-    mission_notices: list[dict[str, Any]] = []
+    mission_notices: list[JsonObject] = []
     seen_cap_ids: set[str] = set()
     with state.begin_read() as ro:
         for wid in bounded.items:
@@ -475,14 +492,13 @@ def _render_work_snapshots_section(
 def build_wake_context_md(
     state: StateStore,
     batch: Sequence[InboxItemRecord],
-    *,
-    repo: RepoStore | None = None,
-    default_branch: str = "main",
-    rollover_handoff_md: str = "",
-    options: WakeContextOptions | None = None,
+    **kw: Unpack[BuildWakeContextOptions],
 ) -> str:
     """Assemble bounded (<= 12 KiB), scrubbed State-Carrying Wake Context for claimed triggers."""
-    opts = options or WakeContextOptions()
+    repo = kw.get("repo")
+    default_branch = kw.get("default_branch", "main")
+    rollover_handoff_md = kw.get("rollover_handoff_md", "")
+    opts = kw.get("options") or WakeContextOptions()
     sections: list[str] = []
     if rollover_handoff_md.strip():
         sections.append(rollover_handoff_md.strip())

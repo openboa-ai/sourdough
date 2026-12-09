@@ -227,23 +227,27 @@ class StandardOAuth2LlmRefresher:
         client: httpx.AsyncClient,
         secret_store: SecretStore,
     ) -> RefreshedLlmCredential:
-        assert endpoint.oauth is not None
+        oauth = endpoint.oauth
+        if oauth is None:
+            raise LlmOAuthRefreshError(
+                f"Provider '{endpoint.provider}' has no OAuth configuration.",
+                permanent=True,
+                reason_code="missing_oauth_config",
+            )
         parsed = parse_secret_json_obj(raw_secret) or {}
         rt = extract_refresh_token(raw_secret) or ""
         payload: dict[str, str] = {"grant_type": "refresh_token", "refresh_token": rt}
-        if endpoint.oauth.client_id:
-            payload["client_id"] = endpoint.oauth.client_id
-        if endpoint.oauth.client_secret_ref:
-            payload["client_secret"] = secret_store.resolve_secret(
-                endpoint.oauth.client_secret_ref
-            ).reveal()
-        if endpoint.oauth.body_format == "json":
+        if oauth.client_id:
+            payload["client_id"] = oauth.client_id
+        if oauth.client_secret_ref:
+            payload["client_secret"] = secret_store.resolve_secret(oauth.client_secret_ref).reveal()
+        if oauth.body_format == "json":
             resp = await client.post(
-                endpoint.oauth.token_url, json=payload, headers={"Accept": "application/json"}
+                oauth.token_url, json=payload, headers={"Accept": "application/json"}
             )
         else:
             resp = await client.post(
-                endpoint.oauth.token_url, data=payload, headers={"Accept": "application/json"}
+                oauth.token_url, data=payload, headers={"Accept": "application/json"}
             )
         if not (200 <= resp.status_code < 300):
             raise classify_refresh_error(resp.status_code, resp.content)

@@ -569,7 +569,7 @@ async def test_p0_5_mcp_pin_toctou_and_concurrent_patch_delete_safety(
             )
         )
         prev = await svc.sync_actions_with_pins("demo_mcp", preview=True)
-        expected = {p["name"]: p["sha256"] for p in prev.pending_pins}
+        expected = {str(p["name"]): str(p["sha256"]) for p in prev.pending_pins}
 
         with pytest.raises(ValidationFailedError, match="expected_pins"):
             await svc.sync_actions_with_pins("demo_mcp", approve=True)

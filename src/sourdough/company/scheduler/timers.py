@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import datetime
-import json
-from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TypedDict, Unpack
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from croniter import croniter
@@ -21,12 +19,21 @@ from sourdough.foundation.contracts.state_models import (
     TimerStatus,
 )
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
-from sourdough.foundation.errors import PolicyDeniedError, ValidationFailedError
+from sourdough.foundation.errors import PolicyDeniedError, SourdoughError, ValidationFailedError
+from sourdough.foundation.json_codec import JsonMapping, JsonObject, dump_json, parse_json_value
 from sourdough.foundation.telemetry import get_logger
 from sourdough.foundation.topics import validate_topic_filter
 
 _log = get_logger("sourdough.timers")
 _ALLOWED_LIFECYCLE_TOPICS = frozenset({"memory.consolidation_due", "work.outcome_due"})
+_PUBLISH_ERRORS = (SourdoughError, OSError, TimeoutError, RuntimeError, ValueError)
+
+
+class UpsertSubscriptionOptions(TypedDict, total=False):
+    """Optional enablement and resource filter settings for TimerScheduler.upsert_subscription."""
+
+    enabled: bool
+    resource_filter: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,7 +48,7 @@ class ScheduleTimerInput:
     cron_expr: str | None = None
     interval_ns: int | None = None
     timezone: str = "UTC"
-    payload: Mapping[str, Any] | None = None
+    payload: JsonMapping | None = None
     timer_id: str | None = None
 
 
@@ -90,7 +97,8 @@ def _compute_initial_due_ns(req: ScheduleTimerInput, *, now_ns: int) -> int:
             if req.due_at_ns is not None
             else compute_next_cron_ns(req.cron_expr, req.timezone, after_ns=now_ns)
         )
-    assert req.interval_ns is not None
+    if req.interval_ns is None:
+        raise ValidationFailedError("Recurring timer requires interval_ns.")
     if req.interval_ns <= 0:
         raise ValidationFailedError("interval_ns must be > 0.")
     return req.due_at_ns if req.due_at_ns is not None else now_ns + req.interval_ns
@@ -128,7 +136,7 @@ class TimerScheduler:
             label=req.label.strip() or "timer",
             due_at_ns=due_ns,
             timezone=req.timezone,
-            payload_json=json.dumps(dict(req.payload or {}), sort_keys=True, ensure_ascii=False),
+            payload_json=dump_json(dict(req.payload or {}), sort_keys=True, ensure_ascii=False),
             status="active",
             fire_count=0,
             created_by=req.actor_id,
@@ -164,8 +172,8 @@ class TimerScheduler:
         self, timer: TimerRecord, *, next_count: int, now_ns: int
     ) -> EventEnvelope:
         try:
-            raw_payload = json.loads(timer.payload_json)
-        except json.JSONDecodeError:
+            raw_payload: object = parse_json_value(timer.payload_json)
+        except ValueError:
             raw_payload = {}
         explicit_topic = raw_payload.get("topic") if isinstance(raw_payload, dict) else None
         emitted_topic = (
@@ -173,7 +181,7 @@ class TimerScheduler:
             if isinstance(explicit_topic, str) and explicit_topic in _ALLOWED_LIFECYCLE_TOPICS
             else "timer.due"
         )
-        payload: dict[str, Any] = {
+        payload: JsonObject = {
             "timer_id": timer.timer_id,
             "label": timer.label,
             "fire_count": next_count,
@@ -221,7 +229,10 @@ class TimerScheduler:
                         timer.cron_expr, timer.timezone, after_ns=now_ns
                     )
                 else:
-                    assert timer.interval_ns is not None
+                    if timer.interval_ns is None:
+                        raise ValidationFailedError(
+                            f"Recurring timer '{timer.timer_id}' is missing interval_ns."
+                        )
                     next_due = compute_next_interval_ns(
                         timer.due_at_ns, timer.interval_ns, after_ns=now_ns
                     )
@@ -243,7 +254,7 @@ class TimerScheduler:
             try:
                 await self._transport.publish(env)
                 published.append(env)
-            except Exception as exc:
+            except _PUBLISH_ERRORS as exc:
                 _log.warning(
                     "timer_event_publish_failed",
                     topic=env.topic,
@@ -273,10 +284,11 @@ class TimerScheduler:
         label: str,
         topic_pattern: str,
         assigned_by: str,
-        enabled: bool = True,
-        resource_filter: str | None = None,
+        **opts: Unpack[UpsertSubscriptionOptions],
     ) -> EventSubscriptionRecord:
         """Validate topic_pattern and persist an agent event subscription."""
+        enabled = opts.get("enabled", True)
+        resource_filter = opts.get("resource_filter")
         pattern = validate_topic_filter(topic_pattern, allow_catch_all=False)
         now_ns = self._clock.now_ns()
         sub = EventSubscriptionRecord(

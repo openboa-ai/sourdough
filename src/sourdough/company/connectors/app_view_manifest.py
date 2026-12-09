@@ -6,10 +6,11 @@ import json
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Literal
 
 from sourdough.foundation.contracts.admin import AppViewSummaryDto
 from sourdough.foundation.errors import ValidationFailedError
+from sourdough.foundation.json_codec import JsonMapping, JsonObject, json_dict, parse_json_value
 
 WIDGET_DIR_PREFIX = "company/widgets/"
 MIN_WIDGET_REFRESH_SECONDS = 5
@@ -34,11 +35,11 @@ class ParsedWidgetSource:
     path: str | None = None
     format: Literal["json", "markdown"] | None = None
     metric: str | None = None
-    params: Mapping[str, Any] = field(default_factory=dict)
+    params: JsonMapping = field(default_factory=dict)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         if self.kind == "connector_view":
-            base: dict[str, Any] = {
+            base: JsonObject = {
                 "kind": "connector_view",
                 "connector": self.connector or "",
                 "view_id": self.view_id or "",
@@ -61,8 +62,8 @@ class ParsedWidgetBlock:
     source: ParsedWidgetSource
     span: int | None = None
 
-    def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
+    def to_dict(self) -> JsonObject:
+        out: JsonObject = {
             "id": self.id,
             "title": self.title,
             "layout": self.layout,
@@ -73,7 +74,7 @@ class ParsedWidgetBlock:
         return out
 
 
-def clamp_widget_refresh_seconds(raw: Any) -> int | None:
+def clamp_widget_refresh_seconds(raw: object) -> int | None:
     """Clamp optional refresh_seconds strictly to [5, 3600]; non-positive or invalid -> None."""
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return None
@@ -106,7 +107,7 @@ def validate_repo_relative_path(raw: str) -> str:
 
 
 def _parse_connector_view_source(
-    raw: Mapping[str, Any],
+    raw: JsonMapping,
 ) -> tuple[ParsedWidgetSource | None, str | None]:
     conn = raw.get("connector")
     vid = raw.get("view_id")
@@ -122,14 +123,14 @@ def _parse_connector_view_source(
             kind="connector_view",
             connector=conn.strip(),
             view_id=vid.strip(),
-            params=dict(params_raw) if isinstance(params_raw, Mapping) else {},
+            params=json_dict(params_raw) if isinstance(params_raw, Mapping) else {},
         ),
         None,
     )
 
 
 def _parse_repo_file_source(
-    raw: Mapping[str, Any],
+    raw: JsonMapping,
 ) -> tuple[ParsedWidgetSource | None, str | None]:
     raw_path = raw.get("path")
     if not isinstance(raw_path, str) or not raw_path.strip():
@@ -151,7 +152,7 @@ def _parse_repo_file_source(
 
 
 def _parse_core_metric_source(
-    raw: Mapping[str, Any],
+    raw: JsonMapping,
 ) -> tuple[ParsedWidgetSource | None, str | None]:
     metric = raw.get("metric")
     if not isinstance(metric, str) or metric.strip() not in ALLOWED_CORE_METRICS:
@@ -164,37 +165,39 @@ def _parse_core_metric_source(
         ParsedWidgetSource(
             kind="core_metric",
             metric=metric.strip(),
-            params=dict(params_raw) if isinstance(params_raw, Mapping) else {},
+            params=json_dict(params_raw) if isinstance(params_raw, Mapping) else {},
         ),
         None,
     )
 
 
-def _parse_block_source(raw: Any) -> tuple[ParsedWidgetSource | None, str | None]:
+def _parse_block_source(raw: object) -> tuple[ParsedWidgetSource | None, str | None]:
     if not isinstance(raw, Mapping):
         return None, "block source must be a JSON object"
-    kind = raw.get("kind")
+    obj = json_dict(raw)
+    kind = obj.get("kind")
     if kind == "connector_view":
-        return _parse_connector_view_source(raw)
+        return _parse_connector_view_source(obj)
     if kind == "repo_file":
-        return _parse_repo_file_source(raw)
+        return _parse_repo_file_source(obj)
     if kind == "core_metric":
-        return _parse_core_metric_source(raw)
+        return _parse_core_metric_source(obj)
     return None, f"unsupported block source kind '{kind}'"
 
 
-def _parse_block(raw: Any, idx: int) -> tuple[ParsedWidgetBlock | None, str | None]:
+def _parse_block(raw: object, idx: int) -> tuple[ParsedWidgetBlock | None, str | None]:
     if not isinstance(raw, Mapping):
         return None, f"Block {idx + 1} must be a JSON object."
-    layout = raw.get("layout")
+    obj = json_dict(raw)
+    layout = obj.get("layout")
     if not isinstance(layout, str) or layout not in ALLOWED_WIDGET_LAYOUTS:
         return None, f"Block {idx + 1} has unsupported layout '{layout}'."
-    source, err = _parse_block_source(raw.get("source"))
+    source, err = _parse_block_source(obj.get("source"))
     if source is None:
         return None, f"Block {idx + 1}: {err}."
-    raw_id = raw.get("id")
-    raw_title = raw.get("title")
-    raw_span = raw.get("span")
+    raw_id = obj.get("id")
+    raw_title = obj.get("title")
+    raw_span = obj.get("span")
     span: int | None = None
     if (
         isinstance(raw_span, (int, float))
@@ -233,7 +236,7 @@ def error_widget_summary(
     )
 
 
-def _parse_manifest_blocks(raw_blocks: Any) -> tuple[list[ParsedWidgetBlock], str | None]:
+def _parse_manifest_blocks(raw_blocks: object) -> tuple[list[ParsedWidgetBlock], str | None]:
     valid_blocks: list[ParsedWidgetBlock] = []
     block_errors: list[str] = []
     if isinstance(raw_blocks, list):
@@ -262,7 +265,7 @@ def parse_company_widget_manifest(
             f"Widget manifest exceeds max size ({len(raw_bytes)} > {MAX_WIDGET_FILE_BYTES} bytes).",
         )
     try:
-        parsed: Any = json.loads(raw_bytes.decode("utf-8"))
+        parsed = parse_json_value(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         return error_widget_summary(path, f"Invalid widget JSON: {exc}")
     if not isinstance(parsed, dict):

@@ -24,11 +24,13 @@ from sourdough.foundation.contracts.types import (
     is_board_principal,
     normalize_agent_id,
 )
+from sourdough.foundation.errors import SourdoughError
 from sourdough.foundation.inbox_payload import InboxPayloadEnvelope, encode_inbox_payload
 from sourdough.foundation.telemetry import get_logger
 from sourdough.foundation.topics import topic_matches
 
 _log = get_logger("sourdough.router")
+_PUBLISH_ERRORS = (SourdoughError, OSError, TimeoutError, RuntimeError, ValueError)
 MAX_LOOP_DEPTH = 12
 _MAX_TRACKED_SOURCES = 1024
 
@@ -207,7 +209,7 @@ class EventRouter:
             for esc in stats.escalations:
                 try:
                     await self._transport.publish(esc)
-                except Exception as exc:
+                except _PUBLISH_ERRORS as exc:
                     _log.warning(
                         "router_escalation_publish_failed",
                         dedupe_key=esc.dedupe_key,

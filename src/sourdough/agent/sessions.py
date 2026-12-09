@@ -2,18 +2,28 @@
 
 from __future__ import annotations
 
-import json
 import pathlib
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Literal
 
 from sourdough.agent.state_dir import AgentStateDir
 from sourdough.foundation.contracts.execution import SessionRecord
+from sourdough.foundation.json_codec import dump_json, json_dict, parse_json_object
 from sourdough.foundation.scrubbing import scrub_value
 from sourdough.foundation.telemetry import get_logger
 
 DEFAULT_MAX_SESSION_FILES = 500
 _log = get_logger("sourdough.sessions")
+SessionRecordKind = Literal["shift_start", "assistant", "action_call", "error", "shift_end"]
+
+
+def _parse_session_kind(value: object) -> SessionRecordKind:
+    match value:
+        case "shift_start" | "assistant" | "action_call" | "error" | "shift_end":
+            return value
+        case _:
+            raise ValueError(f"Unsupported session record kind: {value!r}")
 
 
 class JsonlSessionStore:
@@ -73,7 +83,7 @@ class JsonlSessionStore:
 
     def append(self, agent_id: str, record: SessionRecord) -> None:
         path = self._session_file(agent_id, record.shift_id)
-        line = json.dumps(
+        line = dump_json(
             {
                 "shift_id": record.shift_id,
                 "agent_id": record.agent_id,
@@ -126,15 +136,19 @@ class JsonlSessionStore:
 
     @staticmethod
     def _parse_line(raw: str) -> SessionRecord:
-        row = json.loads(raw)
-        if not isinstance(row, dict):
-            raise TypeError("Session JSONL row must be an object.")
+        row = parse_json_object(raw, strict=True)
+        occ_raw = row["occurred_at_ns"]
+        if isinstance(occ_raw, bool) or not isinstance(occ_raw, (int, str)):
+            raise TypeError("Session JSONL occurred_at_ns must be an int.")
+        raw_data = row.get("data")
+        if raw_data is not None and not isinstance(raw_data, Mapping):
+            raise TypeError("Session JSONL data must be an object.")
         return SessionRecord(
             shift_id=str(row["shift_id"]),
             agent_id=str(row["agent_id"]),
-            occurred_at_ns=int(row["occurred_at_ns"]),
-            kind=row["kind"],
-            data=row.get("data") or {},
+            occurred_at_ns=int(occ_raw),
+            kind=_parse_session_kind(row["kind"]),
+            data=json_dict(raw_data),
         )
 
     @staticmethod
@@ -149,7 +163,7 @@ class JsonlSessionStore:
                 continue
             try:
                 records.append(JsonlSessionStore._parse_line(raw))
-            except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            except (KeyError, TypeError, ValueError) as exc:
                 _log.warning(
                     "session_jsonl_corrupt_line_skipped",
                     path=str(path),

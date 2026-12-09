@@ -229,9 +229,9 @@ def append_query_params(url: str, params: Mapping[str, Any]) -> str:
     return f"{url}{sep}{'&'.join(pairs)}"
 
 
-def resolve_dot_path(obj: Any, path: str) -> Any:
+def resolve_dot_path(obj: object, path: str) -> object:
     """Zero-dependency O(depth) dot-path resolver over nested JSON mappings and lists."""
-    cur: Any = obj
+    cur: object = obj
     for part in path.split("."):
         if not part:
             continue
@@ -267,7 +267,9 @@ def _project_rows(rows: list[Any], spec: HttpViewConfig) -> dict[str, Any]:
     return {"items": sliced}
 
 
-def project_view_payload(parsed: Any, spec: HttpViewConfig, *, view_id: str) -> Mapping[str, Any]:
+def project_view_payload(
+    parsed: object, spec: HttpViewConfig, *, view_id: str
+) -> Mapping[str, Any]:
     """Auto-wrap JSON arrays as {'items': parsed} and apply O(N) dot-path projection."""
     if isinstance(parsed, list):
         wrapped: dict[str, Any] = {"items": parsed}

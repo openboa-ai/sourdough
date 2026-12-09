@@ -9,7 +9,7 @@ import subprocess
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from typing import Any
+from typing import TypedDict, Unpack
 
 import httpx
 
@@ -32,6 +32,14 @@ from sourdough.runtime.repos.local_git import LocalGitRepoStore
 _DEFAULT_API_BASE_URL = "https://api.github.com"
 
 
+class GitHubRepoStoreOptions(TypedDict, total=False):
+    """Optional default branch, HTTP client, and API base URL overrides for GitHubRepoStore."""
+
+    default_branch: str
+    http_client: httpx.Client | None
+    api_base_url: str
+
+
 class GitHubRepoStore:
     """Remote GitHub RepoStore reusing Plane 1 bare mirror, pre-receive gate & core httpx."""
 
@@ -43,10 +51,11 @@ class GitHubRepoStore:
         bare_mirror_path: pathlib.Path,
         config: GitHubRepoConfig,
         secret_store: SecretStore,
-        default_branch: str = "main",
-        http_client: httpx.Client | None = None,
-        api_base_url: str = _DEFAULT_API_BASE_URL,
+        **options: Unpack[GitHubRepoStoreOptions],
     ) -> None:
+        default_branch = options.get("default_branch", "main")
+        http_client = options.get("http_client")
+        api_base_url = options.get("api_base_url", _DEFAULT_API_BASE_URL)
         self._mirror = LocalGitRepoStore(bare_mirror_path, default_branch=default_branch)
         self._org = config.org
         self._repo = config.repo
@@ -63,7 +72,7 @@ class GitHubRepoStore:
         return self._mirror.bare_repo_path
 
     @property
-    def repo_write_lock(self) -> Any:
+    def repo_write_lock(self) -> threading.RLock:
         return self._mirror.repo_write_lock
 
     def is_available(self) -> tuple[bool, str | None]:
@@ -191,7 +200,7 @@ class GitHubRepoStore:
                     resp = client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
-        except Exception as exc:
+        except (httpx.HTTPError, ValueError, OSError, TimeoutError, RuntimeError) as exc:
             raise PreconditionFailedError(
                 f"Failed to create GitHub PR: {scrub_text(str(exc))}"
             ) from None

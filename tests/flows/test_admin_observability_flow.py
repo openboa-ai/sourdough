@@ -451,6 +451,7 @@ def test_phase3_connector_catalog_restart_hydration_and_all_reconcile_outcomes(
                     ActionCallRequest(actor_id="board:owner", action="connector.jobs.get_status")
                 )
             )
+            assert isinstance(read_out["result"], dict)
             assert read_out["result"]["status"] == "healthy"
             _verify_all_reconcile_outcomes(client, rt, adapter)
 

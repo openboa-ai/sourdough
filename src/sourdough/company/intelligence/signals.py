@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TypedDict, Unpack
 
 from sourdough.company.governance import (
     AuditEventInput,
@@ -45,7 +44,15 @@ from sourdough.foundation.contracts.types import (
     is_board_principal,
 )
 from sourdough.foundation.coverage import CoverageAccumulator
-from sourdough.foundation.errors import PolicyDeniedError, ValidationFailedError
+from sourdough.foundation.errors import PolicyDeniedError, SourdoughError, ValidationFailedError
+from sourdough.foundation.json_codec import (
+    JsonMapping,
+    JsonObject,
+    dump_json,
+    json_dict,
+    parse_json_object,
+    parse_json_value,
+)
 from sourdough.foundation.scrubbing import scrub_text, scrub_value
 from sourdough.foundation.telemetry import get_logger
 
@@ -54,6 +61,55 @@ _DAY_NS = 24 * 60 * 60 * 1_000_000_000
 FRICTION_SAMPLE_ACTION = "signal.friction_sample"
 _SHIFT_AUDIT_LIMIT = 200
 _CLUSTER_SAMPLES_LIMIT = 2000
+_PUBLISH_ERRORS = (SourdoughError, OSError, TimeoutError, RuntimeError, ValueError)
+
+
+class SerializedSignalDict(TypedDict):
+    """Serialized operational_signals dictionary matching OperationalSignalDto fields."""
+
+    signal_id: str
+    category: SignalCategory
+    severity: SignalSeverity
+    dedupe_key: str
+    resource_ref: str
+    status: SignalStatus
+    summary: str
+    details: JsonObject
+    detected_at_ns: int
+    updated_at_ns: int
+    acked_by: str | None
+    resolved_at_ns: int | None
+
+
+class SignalServiceInitOptions(TypedDict, total=False):
+    """Optional collaborators and configuration overrides for SignalService."""
+
+    hooks: SignalServiceHooks | None
+    work_board: WorkBoardService | None
+    config_provider: Callable[[], RuntimeConfig] | None
+    audit: AuditService | None
+    semantic_classifier: SemanticShiftClassifier | None
+    config: SignalServiceConfig | None
+    clock: Clock | None
+
+
+class EmitSignalOptions(TypedDict, total=False):
+    """Optional resource reference, details mapping, and actor override for emit_signal."""
+
+    resource_ref: str
+    details: JsonMapping | None
+    actor_id: str
+
+
+class ListSignalsOptions(TypedDict, total=False):
+    """SQL-pushed filter options and row cap for listing operational signals."""
+
+    status: SignalStatus | None
+    category: SignalCategory | None
+    severity: SignalSeverity | None
+    resource_ref: str | None
+    since_ns: int | None
+    limit: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,13 +124,13 @@ class ShiftSignalAnalysisResult:
     delight_signals: tuple[OperationalSignalRecord, ...] = ()
 
 
-def serialize_signal_record(rec: OperationalSignalRecord) -> dict[str, Any]:
+def serialize_signal_record(rec: OperationalSignalRecord) -> SerializedSignalDict:
     """Serialize OperationalSignalRecord into an API/DTO-ready dictionary."""
     try:
-        parsed = json.loads(rec.details_json or "{}")
-    except json.JSONDecodeError:
+        parsed = parse_json_value(rec.details_json or "{}")
+    except ValueError:
         parsed = {}
-    details = parsed if isinstance(parsed, dict) else {"raw": parsed}
+    details: JsonObject = json_dict(parsed) if isinstance(parsed, dict) else {"raw": parsed}
     return {
         "signal_id": rec.signal_id,
         "category": rec.category,
@@ -112,15 +168,15 @@ class SignalService:
         self,
         *,
         state: StateStore,
-        hooks: SignalServiceHooks | None = None,
-        work_board: WorkBoardService | None = None,
-        config_provider: Callable[[], RuntimeConfig] | None = None,
-        audit: AuditService | None = None,
-        semantic_classifier: SemanticShiftClassifier | None = None,
-        config: SignalServiceConfig | None = None,
-        clock: Clock | None = None,
+        **opts: Unpack[SignalServiceInitOptions],
     ) -> None:
-        h = hooks or SignalServiceHooks()
+        h = opts.get("hooks") or SignalServiceHooks()
+        work_board = opts.get("work_board")
+        config_provider = opts.get("config_provider")
+        audit = opts.get("audit")
+        semantic_classifier = opts.get("semantic_classifier")
+        config = opts.get("config")
+        clock = opts.get("clock")
         self._state = state
         self._work_board = work_board if work_board is not None else h.work_board
         self._config_provider = (
@@ -160,7 +216,7 @@ class SignalService:
                     },
                 )
             )
-        except Exception as exc:
+        except _PUBLISH_ERRORS as exc:
             _log.warning("signal_event_publish_failed", topic=topic, error=str(exc))
 
     def _assert_operator_actor(self, actor_id: str, action: str) -> str:
@@ -183,22 +239,19 @@ class SignalService:
         severity: SignalSeverity,
         dedupe_key: str,
         summary: str,
-        resource_ref: str = "",
-        details: Mapping[str, Any] | None = None,
-        actor_id: str = "system",
+        **opts: Unpack[EmitSignalOptions],
     ) -> tuple[OperationalSignalRecord, bool]:
         """Scrub and atomically upsert an active operational signal."""
+        resource_ref = opts.get("resource_ref", "")
+        details = opts.get("details")
+        actor_id = opts.get("actor_id", "system")
         clean_key = dedupe_key.strip()
         clean_summary = scrub_text(summary.strip())
         if not clean_key or not clean_summary:
             raise ValidationFailedError("Operational signal requires non-empty dedupe_key/summary.")
         now_ns = self._clock.now_ns()
-        scrubbed_details = scrub_value(dict(details or {}))
-        details_json = json.dumps(
-            scrubbed_details if isinstance(scrubbed_details, Mapping) else {},
-            sort_keys=True,
-            ensure_ascii=False,
-        )
+        scrubbed_details = scrub_value(json_dict(details)) if details is not None else {}
+        details_json = dump_json(scrubbed_details, ensure_ascii=False)
         rec = OperationalSignalRecord(
             signal_id=self._ids.new_id("sig"),
             category=category,
@@ -231,30 +284,24 @@ class SignalService:
 
     def list_signals(
         self,
-        *,
-        status: SignalStatus | None = None,
-        category: SignalCategory | None = None,
-        severity: SignalSeverity | None = None,
-        resource_ref: str | None = None,
-        since_ns: int | None = None,
-        limit: int = 100,
-    ) -> tuple[tuple[OperationalSignalRecord, ...], dict[str, Any]]:
+        **opts: Unpack[ListSignalsOptions],
+    ) -> tuple[tuple[OperationalSignalRecord, ...], JsonObject]:
         """List operational signals with SQL-pushed filters and explicit CoverageAccumulator."""
-        bounded = max(1, min(int(limit), 500))
+        bounded = max(1, min(int(opts.get("limit", 100)), 500))
         cov = CoverageAccumulator()
         with self._state.begin_read() as ro:
             rows = list(
                 ro.signals.list(
-                    status=status,
-                    category=category,
-                    severity=severity,
-                    resource_ref=resource_ref,
-                    since_ns=since_ns,
+                    status=opts.get("status"),
+                    category=opts.get("category"),
+                    severity=opts.get("severity"),
+                    resource_ref=opts.get("resource_ref"),
+                    since_ns=opts.get("since_ns"),
                     limit=bounded,
                 )
             )
         cov.observe_bounded_query("operational_signals", returned=len(rows), limit=bounded)
-        return tuple(rows), cov.to_dict()
+        return tuple(rows), json_dict(cov.to_dict())
 
     def ack_signal(self, signal_id: str, *, actor_id: str) -> OperationalSignalRecord:
         """Atomically acknowledge an open operational signal with synchronous audit logging."""
@@ -321,13 +368,9 @@ class SignalService:
             for row in existing:
                 if row.action != FRICTION_SAMPLE_ACTION:
                     continue
-                try:
-                    meta = json.loads(row.metadata_redacted_json or "{}")
-                except json.JSONDecodeError:
-                    meta = {}
+                meta = parse_json_object(row.metadata_redacted_json)
                 if (
-                    isinstance(meta, dict)
-                    and meta.get("kind") == sig.kind
+                    meta.get("kind") == sig.kind
                     and meta.get("root_cause") == sig.root_cause
                     and meta.get("resource_ref") == sig.resource_ref
                 ):
@@ -350,14 +393,14 @@ class SignalService:
                     outcome="allowed",
                     reason_code=f"{sig.kind}:{sig.root_cause}",
                     trace_id="",
-                    metadata_redacted_json=json.dumps(payload, sort_keys=True, ensure_ascii=False),
+                    metadata_redacted_json=dump_json(payload, ensure_ascii=False),
                 )
             )
             uow.commit()
 
     def _collect_cluster_shift_ids(
         self, *, root_cause: str, resource_ref: str, dedupe_key: str, now_ns: int
-    ) -> tuple[list[str], dict[str, Any]]:
+    ) -> tuple[list[str], JsonObject]:
         cov = CoverageAccumulator()
         since_ns = max(0, now_ns - self._cfg.cluster_window_days * _DAY_NS)
         with self._state.begin_read() as ro:
@@ -376,17 +419,15 @@ class SignalService:
             if row.occurred_at_ns <= last_resolved:
                 continue
             try:
-                meta = json.loads(row.metadata_redacted_json or "{}")
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(meta, dict):
+                meta = parse_json_object(row.metadata_redacted_json or "{}", strict=True)
+            except ValueError:
                 continue
             if meta.get("root_cause") == root_cause and meta.get("resource_ref") == resource_ref:
                 sid = str(meta.get("shift_id") or row.shift_id or "")
                 if sid and sid not in seen:
                     seen.add(sid)
                     matched_shifts.append(sid)
-        return matched_shifts, cov.to_dict()
+        return matched_shifts, json_dict(cov.to_dict())
 
     def _resolve_active_executive_id(self) -> str | None:
         exec_id = resolve_executive_from_provider(self._config_provider)
@@ -399,15 +440,9 @@ class SignalService:
             existing_sig = ro.signals.get_active_by_dedupe_key(dedupe_key)
         if existing_sig is None:
             return None
-        try:
-            prev_meta = json.loads(existing_sig.details_json or "{}")
-        except json.JSONDecodeError:
-            return None
-        if isinstance(prev_meta, dict):
-            raw_wid = prev_meta.get("remediation_work_id")
-            if isinstance(raw_wid, str):
-                return raw_wid
-        return None
+        prev_meta = parse_json_object(existing_sig.details_json)
+        raw_wid = prev_meta.get("remediation_work_id")
+        return raw_wid if isinstance(raw_wid, str) else None
 
     async def _maybe_trigger_cluster(
         self, sig: ClassifiedShiftSignal, *, now_ns: int
@@ -423,7 +458,7 @@ class SignalService:
             return None, None
         existing_work_id = self._existing_remediation_work_id(dedupe_key)
         samples = matched_shifts[: self._cfg.max_sample_shift_ids]
-        details: dict[str, Any] = {
+        details: JsonObject = {
             "kind": sig.kind,
             "root_cause": sig.root_cause,
             "resource_ref": sig.resource_ref,

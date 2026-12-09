@@ -8,7 +8,7 @@ import json
 import pathlib
 import sys
 from collections.abc import AsyncIterator, Mapping, Sequence
-from typing import Any
+from typing import Any, Unpack
 
 from sourdough.foundation.contracts.admin import (
     ConfigPatchResponseDto,
@@ -21,6 +21,7 @@ from sourdough.foundation.contracts.proxy import (
     ActionCallResult,
     ActionDescriptor,
     AdminSseEvent,
+    ConfigPatchOptions,
 )
 from sourdough.runtime.proxy import AdminIngressDeps, create_admin_ingress_app
 
@@ -45,12 +46,9 @@ class _SchemaOnlyAdminHandler:
         patch: Mapping[str, Any],
         *,
         base_hash: str,
-        replace_paths: Sequence[str] = (),
-        actor_id: str = "board:owner",
-        override_readiness_gate: bool = False,
-        override_reason: str | None = None,
+        **opts: Unpack[ConfigPatchOptions],
     ) -> ConfigPatchResponseDto:
-        del patch, base_hash, replace_paths, actor_id, override_readiness_gate, override_reason
+        del patch, base_hash, opts
         raise NotImplementedError
 
     async def fetch_connector_view(

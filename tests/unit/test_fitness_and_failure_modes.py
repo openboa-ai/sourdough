@@ -701,3 +701,358 @@ async def test_runner_finalize_session_failure_still_destroys_sandbox_once() -> 
     # original OSError is preserved and sandbox.release(destroy=True) executes exactly once.
     assert sessions.calls.count("shift_end") == 2
     assert sbx.released == [("sbx-1", True)]
+
+
+def test_docker_sandbox_runtime_translates_httpx_errors_at_port_boundary() -> None:
+    """DockerSandboxRuntime translates raw httpx transport/timeout errors into Port errors."""
+    from sourdough.foundation.contracts.sandbox import SandboxSpec
+    from sourdough.foundation.errors import ExternalTransportError
+    from sourdough.runtime.sandbox.docker import DockerSandboxRuntime
+
+    def _connect_err(req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("docker proxy refused", request=req)
+
+    def _status_err(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="daemon unavailable", request=req)
+
+    def _timeout_err(req: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("docker proxy timed out", request=req)
+
+    spec = SandboxSpec(
+        instance_id="inst-1",
+        agent_id="ceo",
+        image="sourdough-agent:test",
+        policy=SandboxPolicy(
+            allowed_endpoints=(NetworkEndpointRule("p", "127.0.0.1", 8000, "http"),)
+        ),
+        policy_sha="sha-1",
+    )
+
+    rt_conn = DockerSandboxRuntime(
+        socket_proxy_url="http://docker.test",
+        client=HttpDockerClient(
+            base_url="http://docker.test", transport=httpx.MockTransport(_connect_err)
+        ),
+    )
+    with pytest.raises(ExternalTransportError, match="Docker sandbox acquire"):
+        rt_conn.acquire(spec)
+
+    rt_status = DockerSandboxRuntime(
+        socket_proxy_url="http://docker.test",
+        client=HttpDockerClient(
+            base_url="http://docker.test", transport=httpx.MockTransport(_status_err)
+        ),
+    )
+    with pytest.raises(ExternalTransportError, match="Docker sandbox acquire"):
+        rt_status.acquire(spec)
+
+    rt_timeout = DockerSandboxRuntime(
+        socket_proxy_url="http://docker.test",
+        client=HttpDockerClient(
+            base_url="http://docker.test", transport=httpx.MockTransport(_timeout_err)
+        ),
+    )
+    with pytest.raises(TimeoutError, match="Docker sandbox acquire"):
+        rt_timeout.acquire(spec)
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_settles_shift_on_httpx_connect_error(tmp_path: pathlib.Path) -> None:
+    """CompanyDispatcher MUST settle shift & schedule inbox retry when runner raises httpx error."""
+    from sourdough.company.dispatch.dispatcher import CompanyDispatcher, DispatcherHooks
+    from sourdough.foundation.config import RuntimeConfig
+    from sourdough.foundation.contracts.execution import ShiftExecutionResult
+    from sourdough.foundation.contracts.state_models import AgentRecord, InboxItemRecord
+    from sourdough.runtime.proxy.tokens import ShiftTokenRegistry
+
+    state = SqlStateStore.from_data_dir(tmp_path / "disp-db")
+    tokens = ShiftTokenRegistry()
+    events = FakeEventTransport()
+
+    with state.begin_write() as uow:
+        uow.agents.insert(
+            AgentRecord(
+                agent_id="ceo",
+                name="CEO",
+                agent_dir="agents/ceo",
+                mission="Lead",
+                adapter="acp",
+                provider="openai_codex",
+                execution_profile_ref="default",
+                fencing_token=1,
+                status="active",
+                created_at_ns=1_000,
+            )
+        )
+        uow.scheduler.enqueue_inbox_idempotent(
+            InboxItemRecord(
+                item_id="inb-1",
+                agent_id="ceo",
+                event_id="ev-1",
+                topic="board.steer",
+                event_payload_json='{"message":"go"}',
+                priority=1,
+                state="queued",
+                attempt_count=0,
+                next_attempt_at_ns=0,
+                created_at_ns=1_000,
+                updated_at_ns=1_000,
+            )
+        )
+        uow.commit()
+
+    class _ConnectErrorRunner:
+        async def run_shift(self, shift_input: ShiftExecutionInput) -> ShiftExecutionResult:
+            del shift_input
+            raise httpx.ConnectError("docker socket proxy unreachable")
+
+        async def interrupt_shift(self, agent_id: str, shift_id: str) -> bool:
+            del agent_id, shift_id
+            return False
+
+    try:
+        disp = CompanyDispatcher(
+            state=state,
+            config_provider=RuntimeConfig,
+            runner=_ConnectErrorRunner(),
+            tokens=tokens,
+            hooks=DispatcherHooks(transport=events),
+        )
+        outcome = await disp.dispatch_agent("ceo")
+        assert outcome.dispatched is True
+        assert outcome.shift_id is not None
+        assert outcome.result is not None
+        assert outcome.result.status == "failed"
+        with state.begin_read() as ro:
+            sh = ro.scheduler.get_shift(outcome.shift_id)
+            assert sh is not None and sh.status == "failed"
+            inbox = ro.scheduler.list_inbox_items(agent_id="ceo")
+            assert len(inbox) == 1 and inbox[0].state == "queued"
+    finally:
+        state.close()
+
+
+def test_stream_cursor_flush_recovers_from_storage_operational_error(
+    tmp_path: pathlib.Path,
+) -> None:
+    """SqlStateStore translates OperationalError to StorageError; stream flush recovers cleanly."""
+    from sourdough.company.connectors.stream_runner import (
+        ConnectorStreamManager,
+        StreamManagerDeps,
+        StreamTarget,
+    )
+    from sourdough.foundation.contracts.connector import NormalizedInboundEvent
+    from sourdough.foundation.contracts.state_models import ConnectorRecord
+
+    state = SqlStateStore.from_data_dir(tmp_path / "stream-db")
+    try:
+
+        def _persist_via_readonly_conn(name: str, cursor: str, now_ns: int) -> None:
+            # Force a real SQLite OperationalError (write on read-only connection) through UoW.
+            with state.begin_read() as ro:
+                ro.connectors.update_stream_cursor(name, stream_cursor=cursor, updated_at_ns=now_ns)
+
+        async def _unused_target(_rec: ConnectorRecord) -> StreamTarget:
+            raise NotImplementedError
+
+        async def _unused_event(_rec: ConnectorRecord, _ev: NormalizedInboundEvent) -> bool:
+            return True
+
+        mgr = ConnectorStreamManager(
+            StreamManagerDeps(
+                list_connectors=list,
+                resolve_stream_target=_unused_target,
+                on_event=_unused_event,
+                persist_cursor=_persist_via_readonly_conn,
+                cursor_flush_interval_seconds=0.0,
+                cursor_flush_event_threshold=1,
+            )
+        )
+        mgr._on_cursor_observed("gh", "cursor-42")
+        # Flush failed safely (StorageError caught), preserving dirty cursor for next retry.
+        assert mgr._cursors["gh"] == "cursor-42"
+        assert mgr._persisted_cursors.get("gh") is None
+        assert mgr._dirty_events["gh"] == 1
+    finally:
+        state.close()
+
+
+@pytest.mark.asyncio
+async def test_nats_publish_failure_translated_and_dispatcher_preserves_settlement(
+    tmp_path: pathlib.Path,
+) -> None:
+    """NatsJetStreamTransport translates nats.errors.* so lifecycle publish never skips settle."""
+    from sourdough.company.dispatch.dispatcher import CompanyDispatcher, DispatcherHooks
+    from sourdough.foundation.config import NatsConfig, RuntimeConfig
+    from sourdough.foundation.contracts.events import EventEnvelope
+    from sourdough.foundation.contracts.execution import ShiftExecutionResult
+    from sourdough.foundation.contracts.state_models import AgentRecord, InboxItemRecord
+    from sourdough.foundation.errors import ExternalTransportError
+    from sourdough.runtime.events.nats import NatsJetStreamTransport
+    from sourdough.runtime.proxy.tokens import ShiftTokenRegistry
+
+    nats_closed = type("ConnectionClosedError", (Exception,), {"__module__": "nats.errors"})
+
+    class _FailingJs:
+        async def add_stream(self, **_kwargs: Any) -> None:
+            return None
+
+        async def publish(self, *_args: Any, **_kwargs: Any) -> object:
+            raise nats_closed("nats: connection closed")
+
+        async def pull_subscribe(self, *_args: Any, **_kwargs: Any) -> object:
+            raise NotImplementedError
+
+    class _FakeNc:
+        def jetstream(self) -> _FailingJs:
+            return _FailingJs()
+
+        async def close(self) -> None:
+            return None
+
+    async def _factory(_url: str) -> _FakeNc:
+        return _FakeNc()
+
+    nats_transport = NatsJetStreamTransport(NatsConfig(), client_factory=_factory)
+
+    # 1. Direct publish translates nats.errors.ConnectionClosedError -> ExternalTransportError.
+    with pytest.raises(ExternalTransportError, match="NATS publish failed"):
+        await nats_transport.publish(
+            EventEnvelope(
+                event_id="ev-nats-1",
+                topic="shift.started",
+                source="system",
+                payload={"shift_id": "sh-1"},
+                occurred_at_ns=1_000,
+            )
+        )
+
+    # 2. Dispatcher best-effort lifecycle publish absorbs translated NATS failure and runs/settles.
+    state = SqlStateStore.from_data_dir(tmp_path / "nats-disp-db")
+    with state.begin_write() as uow:
+        uow.agents.insert(
+            AgentRecord(
+                agent_id="ceo",
+                name="CEO",
+                agent_dir="agents/ceo",
+                mission="Lead",
+                adapter="acp",
+                provider="openai_codex",
+                execution_profile_ref="default",
+                fencing_token=1,
+                status="active",
+                created_at_ns=1_000,
+            )
+        )
+        uow.scheduler.enqueue_inbox_idempotent(
+            InboxItemRecord(
+                item_id="inb-nats-1",
+                agent_id="ceo",
+                event_id="ev-nats-inb-1",
+                topic="board.steer",
+                event_payload_json='{"message":"go"}',
+                priority=1,
+                state="queued",
+                attempt_count=0,
+                next_attempt_at_ns=0,
+                created_at_ns=1_000,
+                updated_at_ns=1_000,
+            )
+        )
+        uow.commit()
+
+    class _OkRunner:
+        async def run_shift(self, shift_input: ShiftExecutionInput) -> ShiftExecutionResult:
+            return ShiftExecutionResult(shift_id=shift_input.shift_id, status="succeeded")
+
+        async def interrupt_shift(self, agent_id: str, shift_id: str) -> bool:
+            del agent_id, shift_id
+            return False
+
+    try:
+        disp = CompanyDispatcher(
+            state=state,
+            config_provider=RuntimeConfig,
+            runner=_OkRunner(),
+            tokens=ShiftTokenRegistry(),
+            hooks=DispatcherHooks(transport=nats_transport),
+        )
+        outcome = await disp.dispatch_agent("ceo")
+        assert outcome.dispatched is True and outcome.shift_id is not None
+        assert outcome.result is not None and outcome.result.status == "succeeded"
+        with state.begin_read() as ro:
+            sh = ro.scheduler.get_shift(outcome.shift_id)
+            assert sh is not None and sh.status == "succeeded"
+    finally:
+        state.close()
+
+
+@pytest.mark.asyncio
+async def test_local_git_subprocess_failure_translated_and_approval_records_failed(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LocalGitRepoStore translates CalledProcessError so approval execution finalizes cleanly."""
+    import subprocess
+
+    from sourdough.company.governance.approval_models import (
+        ApprovalRequestInput,
+        ApprovalServiceHooks,
+    )
+    from sourdough.company.governance.approvals import ApprovalService
+    from sourdough.company.governance.policy_service import PolicyService
+    from sourdough.foundation.config import RuntimeConfig
+    from sourdough.foundation.errors import ExternalTransportError
+    from sourdough.runtime.repos.local_git import LocalGitRepoStore
+
+    repo = LocalGitRepoStore(tmp_path / "broken-repo.git")
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise subprocess.CalledProcessError(128, ["git", "init"], stderr=b"fatal: disk error")
+
+    monkeypatch.setattr(subprocess, "run", _boom)
+
+    # 1. LocalGitRepoStore._git translates CalledProcessError -> ExternalTransportError.
+    with pytest.raises(ExternalTransportError, match="Git operation failed"):
+        repo.ensure_repo()
+
+    # 2. ApprovalService.decide_approval records terminal 'failed' when local git fails.
+    state = SqlStateStore.from_data_dir(tmp_path / "approval-git-db")
+    try:
+
+        async def _hire_executor(
+            _action: str, _payload: Mapping[str, object], _requester: str, _approver: str
+        ) -> dict[str, object]:
+            repo.ensure_repo()
+            return {"ok": True}
+
+        approvals = ApprovalService(
+            state=state,
+            policies=PolicyService(state=state, config_provider=RuntimeConfig),
+            hooks=ApprovalServiceHooks(local_executor=_hire_executor),
+        )
+        created, _ = await approvals.request_approval(
+            ApprovalRequestInput(
+                requester_id="agent:ceo",
+                action="agent.hire",
+                resource="agent:eng",
+                args={
+                    "agent_id": "eng",
+                    "name": "Eng",
+                    "mission": "Build",
+                    "execution_profile_ref": "default",
+                },
+            )
+        )
+        decided = await approvals.decide_approval(
+            created.approval_id, decision="approve", actor_id="board:owner"
+        )
+        assert decided.record.status == "failed"
+        assert decided.execution_error is not None
+        assert "Git operation failed" in decided.execution_error
+        with state.begin_read() as ro:
+            saved = ro.approvals.get(created.approval_id)
+            assert saved is not None and saved.status == "failed"
+            assert saved.executed_at_ns is not None
+    finally:
+        state.close()

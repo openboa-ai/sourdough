@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import pathlib
 import re
@@ -10,7 +9,7 @@ import tempfile
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, TypedDict, Unpack
+from typing import NotRequired, Required, TypedDict, Unpack
 
 from sourdough.foundation.config import ExecutionProfileConfig
 from sourdough.foundation.contracts.execution import (
@@ -20,6 +19,13 @@ from sourdough.foundation.contracts.execution import (
 )
 from sourdough.foundation.contracts.state_models import InboxItemRecord
 from sourdough.foundation.inbox_payload import extract_inbox_work_id
+from sourdough.foundation.json_codec import (
+    JsonMapping,
+    JsonObject,
+    dump_json,
+    json_dict,
+    parse_json_object,
+)
 from sourdough.foundation.lru import BoundedLru
 from sourdough.foundation.telemetry import get_logger
 
@@ -39,13 +45,26 @@ _log = get_logger("sourdough.context_vm")
 
 
 class RolloverHandoffOptions(TypedDict, total=False):
-    """Optional iterative anchored compression inputs for build_rollover_handoff_md()."""
+    """Rollover threshold, summary, and optional iterative anchored compression inputs."""
 
+    peak_context_tokens: Required[int]
+    threshold_tokens: Required[int]
+    prior_summary: Required[str]
+    agent_dir: Required[str]
     prior_handoff_md: str
     artifacts: Sequence[str]
     decisions: Sequence[str]
     next_steps: Sequence[str]
     max_bytes: int
+
+
+class SessionDecideOptions(TypedDict):
+    """Keyword arguments required by SessionLifecycleTracker.decide."""
+
+    is_consolidation: bool
+    profile: ExecutionProfileConfig
+    agent_dir: str
+    work_completed_at_ns: NotRequired[int | None]
 
 
 def work_scope_name(work_id: str) -> str:
@@ -176,13 +195,13 @@ def build_rollover_handoff_md(
     *,
     session_scope: str,
     prior_shift_id: str,
-    peak_context_tokens: int,
-    threshold_tokens: int,
-    prior_summary: str,
-    agent_dir: str,
     **opts: Unpack[RolloverHandoffOptions],
 ) -> str:
     """Build 4-section anchored iterative Session Rollover Handoff within bounded budget."""
+    peak_context_tokens = opts["peak_context_tokens"]
+    threshold_tokens = opts["threshold_tokens"]
+    prior_summary = opts["prior_summary"]
+    agent_dir = opts["agent_dir"]
     trimmed = prior_summary.strip()[:_MAX_HANDOFF_SUMMARY_CHARS] or "(no text summary recorded)"
     clean_dir = agent_dir.strip("/")
     prior_sections = _parse_anchored_sections(opts.get("prior_handoff_md") or "")
@@ -234,23 +253,21 @@ def _scope_state_path(data_dir: pathlib.Path, agent_id: str) -> pathlib.Path:
     return data_dir / "state" / "agents" / safe_id / "scope_state.json"
 
 
-def _read_scope_state_file(path: pathlib.Path) -> dict[str, dict[str, Any]] | None:
+def _read_scope_state_file(path: pathlib.Path) -> dict[str, JsonObject] | None:
     if not path.is_file():
         return None
     try:
-        raw: Any = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = parse_json_object(path.read_text(encoding="utf-8"), strict=True)
+    except (OSError, ValueError) as exc:
         _log.warning("scope_state_read_failed", path=str(path), error=str(exc))
-        return None
-    if not isinstance(raw, dict):
         return None
     scopes = raw.get("scopes")
     if not isinstance(scopes, dict):
         return None
-    return {str(k): v for k, v in scopes.items() if isinstance(v, dict)}
+    return {str(k): json_dict(v) for k, v in scopes.items() if isinstance(v, Mapping)}
 
 
-def _write_scope_state_file(path: pathlib.Path, scopes: dict[str, dict[str, Any]]) -> None:
+def _write_scope_state_file(path: pathlib.Path, scopes: dict[str, JsonObject]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".scope_state-", suffix=".tmp")
     tmp_path = pathlib.Path(tmp_name)
@@ -259,7 +276,14 @@ def _write_scope_state_file(path: pathlib.Path, scopes: dict[str, dict[str, Any]
         os.fchmod(fd, 0o600)
         fd_owned = False
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump({"version": 1, "scopes": scopes}, handle, indent=2, ensure_ascii=False)
+            handle.write(
+                dump_json(
+                    {"version": 1, "scopes": scopes},
+                    sort_keys=False,
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
@@ -283,7 +307,7 @@ class _ScopeEntry:
     last_reset_at_ns: int = 0
     hydrated: bool = False
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "seen": self.seen,
             "tainted": self.tainted,
@@ -293,7 +317,7 @@ class _ScopeEntry:
         }
 
     @classmethod
-    def from_dict(cls, raw: Mapping[str, Any]) -> _ScopeEntry:
+    def from_dict(cls, raw: JsonMapping) -> _ScopeEntry:
         handoff = raw.get("rollover_handoff_md")
         last_handoff = raw.get("last_handoff_md")
         raw_reset = raw.get("last_reset_at_ns", 0)
@@ -491,7 +515,16 @@ class SessionLifecycleTracker:
             entry.last_handoff_md = ""
             if work_completed_at_ns is not None and work_completed_at_ns > last_reset:
                 entry.last_reset_at_ns = work_completed_at_ns
-            return SessionDecision(scope, True, "", "tainted", True), True
+            return (
+                SessionDecision(
+                    session_scope=scope,
+                    reset_session=True,
+                    rollover_handoff_md="",
+                    reset_reason="tainted",
+                    is_fresh_scope=True,
+                ),
+                True,
+            )
         closed_by_ts = work_completed_at_ns is not None and work_completed_at_ns > last_reset
         closed_by_ram = scope in self._closed_work_scopes
         if closed_by_ts or closed_by_ram:
@@ -503,25 +536,52 @@ class SessionLifecycleTracker:
                 entry.last_reset_at_ns = max(last_reset, work_completed_at_ns)
             entry.rollover_handoff_md = ""
             entry.last_handoff_md = ""
-            return SessionDecision(scope, True, "", "work_closed", True), True
+            return (
+                SessionDecision(
+                    session_scope=scope,
+                    reset_session=True,
+                    rollover_handoff_md="",
+                    reset_reason="work_closed",
+                    is_fresh_scope=True,
+                ),
+                True,
+            )
         if entry is not None and entry.rollover_handoff_md:
             handoff = entry.rollover_handoff_md
             entry.rollover_handoff_md = ""
-            return SessionDecision(scope, True, handoff, "context_rollover", True), True
+            return (
+                SessionDecision(
+                    session_scope=scope,
+                    reset_session=True,
+                    rollover_handoff_md=handoff,
+                    reset_reason="context_rollover",
+                    is_fresh_scope=True,
+                ),
+                True,
+            )
         fresh = entry is None or not entry.seen
-        return SessionDecision(scope, False, "", "", fresh), False
+        return (
+            SessionDecision(
+                session_scope=scope,
+                reset_session=False,
+                rollover_handoff_md="",
+                reset_reason="",
+                is_fresh_scope=fresh,
+            ),
+            False,
+        )
 
     def decide(
         self,
         agent_id: str,
         batch: Sequence[InboxItemRecord],
-        *,
-        is_consolidation: bool,
-        profile: ExecutionProfileConfig,
-        agent_dir: str,
-        work_completed_at_ns: int | None = None,
+        **opts: Unpack[SessionDecideOptions],
     ) -> SessionDecision:
         """Determine session_scope, reset_session, and optional rollover handoff."""
+        is_consolidation = opts["is_consolidation"]
+        profile = opts["profile"]
+        agent_dir = opts["agent_dir"]
+        work_completed_at_ns = opts.get("work_completed_at_ns")
         scope = resolve_session_scope(batch, is_consolidation=is_consolidation)
         if is_consolidation:
             return SessionDecision(

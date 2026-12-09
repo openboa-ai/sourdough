@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import functools
-import json
 import pathlib
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from sourdough.foundation.contracts.state_models import AgentRecord
 from sourdough.foundation.errors import ValidationFailedError
+from sourdough.foundation.json_codec import dump_json, parse_json_list
 
 _CATALOG_PATH = pathlib.Path(__file__).with_name("identity_catalog_data.json")
 
@@ -54,15 +54,19 @@ def hue_family(avatar_color: str) -> str:
 @functools.lru_cache(maxsize=1)
 def load_identity_catalog() -> tuple[IdentityCatalogEntry, ...]:
     """Load the 1,170 neutral static (name, type, color) entries with zero UI library imports."""
-    raw = json.loads(_CATALOG_PATH.read_text(encoding="utf-8"))
-    return tuple(
-        IdentityCatalogEntry(
-            name=str(item["name"]),
-            avatar_type=str(item["type"]),
-            avatar_color=str(item["color"]),
+    raw = parse_json_list(_CATALOG_PATH.read_text(encoding="utf-8"), strict=True)
+    entries: list[IdentityCatalogEntry] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            raise TypeError("Identity catalog entries must be JSON objects.")
+        entries.append(
+            IdentityCatalogEntry(
+                name=str(item["name"]),
+                avatar_type=str(item["type"]),
+                avatar_color=str(item["color"]),
+            )
         )
-        for item in raw
-    )
+    return tuple(entries)
 
 
 @functools.lru_cache(maxsize=1)
@@ -281,7 +285,12 @@ def default_agent_scaffold(
         f"agents/{agent_id}/memory/daily/.gitkeep": b"",
         f"agents/{agent_id}/memory/topics/.gitkeep": b"",
         f"agents/{agent_id}/state/progress.json": (
-            json.dumps({"schema_version": 1, "active_work_id": None, "notes": []}, indent=2) + "\n"
+            dump_json(
+                {"schema_version": 1, "active_work_id": None, "notes": []},
+                sort_keys=False,
+                indent=2,
+            )
+            + "\n"
         ).encode(),
         f"agents/{agent_id}/.agents/skills/.gitkeep": b"",
     }

@@ -266,6 +266,15 @@ class ExternalTransportError(OutcomeUnknownError):
     """Normalized outbound HTTP/transport failure whose remote side effect is ambiguous."""
 
 
+class StorageError(SourdoughError):
+    """Transient or operational StateStore failure translated at the storage boundary."""
+
+    def __init__(self, message: str, **opts: Unpack[ErrorOptions]) -> None:
+        opts.setdefault("retry_class", "same_call")
+        opts.setdefault("status_code", 503)
+        super().__init__(ErrorCode.OUTCOME_UNKNOWN, message, **opts)
+
+
 class CircuitBreakerOpenError(SourdoughError):
     """Fail-fast local rejection when a connector circuit breaker is open (no bytes sent)."""
 
@@ -288,19 +297,13 @@ def teaching_refusal(
     field: str,
     rule: str,
     expected: str,
-    *,
-    recovery: Sequence[Mapping[str, Any]] = (),
-    hint: str = "",
-    details: Mapping[str, Any] | None = None,
+    **opts: Unpack[ErrorOptions],
 ) -> ValidationFailedError:
     """Build a concise 1-sentence Teaching Refusal without ever echoing raw caller values."""
     clean_field = field.strip() or "input"
     clean_rule = rule.strip().rstrip(".") or "validation constraint"
     clean_expected = expected.strip().rstrip(".") or "a valid value"
     message = f"Field '{clean_field}' violates {clean_rule}; expected {clean_expected}."
-    return ValidationFailedError(
-        message,
-        hint=hint or f"Fix '{clean_field}' to match {clean_expected} and retry.",
-        recovery=recovery,
-        details=details,
-    )
+    hint = opts.get("hint") or f"Fix '{clean_field}' to match {clean_expected} and retry."
+    merged_opts: ErrorOptions = {**opts, "hint": hint}
+    return ValidationFailedError(message, **merged_opts)

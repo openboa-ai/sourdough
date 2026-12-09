@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TypedDict, Unpack
 
 from sourdough.company.governance.audit import AuditEventInput, AuditService
 from sourdough.company.governance.policy import (
@@ -33,6 +33,24 @@ from sourdough.foundation.contracts.types import (
     is_board_principal,
 )
 from sourdough.foundation.errors import NotFoundError, PolicyDeniedError
+from sourdough.foundation.json_codec import JsonMapping
+
+
+class AuthorizeOptions(TypedDict, total=False):
+    """Optional resource, ABAC context, shift, audit, and approval flags for authorize."""
+
+    resource: str
+    context: JsonMapping | None
+    shift_id: str | None
+    record_audit: bool
+    approval_granted: bool
+
+
+class UpsertPolicyOptions(TypedDict, total=False):
+    """Optional CAS version and explicit policy_id for upsert_policy."""
+
+    expected_version: int | None
+    policy_id: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,13 +118,10 @@ class PolicyService:
         *,
         actor_id: str,
         action: str,
-        resource: str = "*",
-        context: Mapping[str, Any] | None = None,
-        shift_id: str | None = None,
-        record_audit: bool = False,
-        approval_granted: bool = False,
+        **opts: Unpack[AuthorizeOptions],
     ) -> AccessDecision:
         """Evaluate authorization for actor_id; Board admins pass, employees run 6-step lattice."""
+        resource = opts.get("resource", "*")
         cfg = self._config_provider()
         if is_board_actor(actor_id, cfg):
             decision = AccessDecision(allowed=True, reason_code="board_admin")
@@ -119,15 +134,19 @@ class PolicyService:
                     subject_id=actor_id,
                     action=action,
                     resource=resource,
-                    context=context or {},
+                    context=opts.get("context") or {},
                 ),
                 resolved,
                 company_denied_actions=cfg.company.denied_actions,
                 external_effect_policy=cfg.company.external_effect_policy.model_dump(),
                 now_ns=now_ns,
-                approval_granted=approval_granted,
+                approval_granted=opts.get("approval_granted", False),
             )
-        if record_audit and self._audit is not None and not decision.requires_approval:
+        if (
+            opts.get("record_audit", False)
+            and self._audit is not None
+            and not decision.requires_approval
+        ):
             self._audit.record(
                 AuditEventInput(
                     actor_id=actor_id,
@@ -135,7 +154,7 @@ class PolicyService:
                     resource=resource,
                     outcome="allowed" if decision.allowed else "denied",
                     reason_code=decision.reason_code,
-                    shift_id=shift_id,
+                    shift_id=opts.get("shift_id"),
                 )
             )
         return decision
@@ -146,7 +165,7 @@ class PolicyService:
         actor_id: str,
         action: str,
         resource: str = "*",
-        context: Mapping[str, Any] | None = None,
+        context: JsonMapping | None = None,
         shift_id: str | None = None,
     ) -> AccessDecision:
         """Evaluate and raise PolicyDeniedError (403) when denied."""
@@ -215,8 +234,7 @@ class PolicyService:
         description: str,
         statements: Sequence[PolicyStatementRecord],
         actor_id: str,
-        expected_version: int | None = None,
-        policy_id: str | None = None,
+        **opts: Unpack[UpsertPolicyOptions],
     ) -> PolicyRecord:
         """Create or CAS-update a policy document, enforcing non-escalation for non-Board actors."""
         cfg = self._config_provider()
@@ -252,7 +270,11 @@ class PolicyService:
                     company_denied_actions=cfg.company.denied_actions,
                     now_ns=now_ns,
                 )
-            pid = existing.policy_id if existing else (policy_id or self._ids.new_id("pol"))
+            pid = (
+                existing.policy_id
+                if existing
+                else (opts.get("policy_id") or self._ids.new_id("pol"))
+            )
             normalized = [
                 PolicyStatementRecord(
                     statement_id=s.statement_id or self._ids.new_id("stmt"),
@@ -273,7 +295,9 @@ class PolicyService:
                 created_at_ns=existing.created_at_ns if existing else now_ns,
                 updated_at_ns=now_ns,
             )
-            saved = uow.policies.upsert_policy(rec, normalized, expected_version=expected_version)
+            saved = uow.policies.upsert_policy(
+                rec, normalized, expected_version=opts.get("expected_version")
+            )
             if self._audit is not None:
                 self._audit.record_in_uow(
                     uow,

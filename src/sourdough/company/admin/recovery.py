@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal
 
 from sourdough.company.connectors import ConnectorService
 from sourdough.company.governance import (
@@ -54,15 +53,29 @@ from sourdough.foundation.contracts.types import (
 from sourdough.foundation.errors import (
     NotFoundError,
     PreconditionFailedError,
+    SourdoughError,
     ValidationFailedError,
     VersionConflictError,
 )
+from sourdough.foundation.json_codec import JsonMapping, dump_json
 from sourdough.foundation.telemetry import get_logger
 from sourdough.foundation.work_branches import resolve_work_branch
 
 MAX_REPO_TEXT_BYTES = 256 * 1024
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{4,64}$")
 _log = get_logger("sourdough.admin.recovery")
+_RECOVERY_BOUNDARY_ERRORS = (SourdoughError, OSError, TimeoutError, RuntimeError, ValueError)
+
+
+@dataclass(frozen=True, slots=True)
+class AdminRepoWriteInput:
+    """Bundled Board direct repository file write parameters."""
+
+    path: str
+    content: str
+    expected_blob_sha: str | None = None
+    message: str = ""
+    actor_id: str = "board:owner"
 
 
 def safe_utf8_slice(raw: bytes, cap: int) -> tuple[str, bool]:
@@ -126,28 +139,23 @@ def read_repo_file(ctx: RepoAdminContext, path: str, *, ref: str = "main") -> Re
 
 async def write_repo_file(
     ctx: RepoAdminContext,
-    path: str,
-    content: str,
-    *,
-    expected_blob_sha: str | None = None,
-    message: str = "",
-    actor_id: str = "board:owner",
+    req: AdminRepoWriteInput,
 ) -> RepoFileWriteDto:
-    raw = content.encode("utf-8")
+    raw = req.content.encode("utf-8")
     if len(raw) > MAX_REPO_TEXT_BYTES:
         raise ValidationFailedError(
             f"File content exceeds maximum direct write size ({MAX_REPO_TEXT_BYTES} bytes)."
         )
     cfg = ctx.config_provider() if ctx.config_provider is not None else None
     branch = cfg.repo.default_branch if cfg is not None else "main"
-    commit_msg = message.strip() or f"chore(board): update {path.strip().lstrip('/')}"
+    commit_msg = req.message.strip() or f"chore(board): update {req.path.strip().lstrip('/')}"
     res = ctx.repo.write_file(
         RepoWriteRequest(
-            path=path,
+            path=req.path,
             content=raw,
-            expected_blob_sha=expected_blob_sha,
+            expected_blob_sha=req.expected_blob_sha,
             message=commit_msg,
-            author_name=actor_id,
+            author_name=req.actor_id,
             author_email="board@sourdough.local",
             branch=branch,
         )
@@ -155,7 +163,7 @@ async def write_repo_file(
     if ctx.audit is not None:
         ctx.audit.record(
             AuditEventInput(
-                actor_id=actor_id,
+                actor_id=req.actor_id,
                 action="repo.file_write",
                 resource=f"repo:{res.path}",
                 outcome="allowed",
@@ -177,7 +185,7 @@ async def write_repo_file(
                     event_id=ev_id,
                     topic="company.charter_updated",
                     source="admin",
-                    actor_id=actor_id,
+                    actor_id=req.actor_id,
                     resource_ref="repo:CHARTER.md",
                     target_ids=targets,
                     dedupe_key=f"charter:{res.commit_sha}",
@@ -188,11 +196,11 @@ async def write_repo_file(
                         "commit_sha": res.commit_sha,
                         "blob_sha": res.blob_sha,
                         "message": commit_msg,
-                        "actor_id": actor_id,
+                        "actor_id": req.actor_id,
                     },
                 )
             )
-        except Exception as exc:
+        except _RECOVERY_BOUNDARY_ERRORS as exc:
             _log.warning("charter_updated_publish_failed", error=str(exc))
     return RepoFileWriteDto(
         path=res.path,
@@ -329,7 +337,7 @@ class BoardRecoveryOps:
         topic: str,
         actor_id: str,
         resource_ref: str,
-        payload: Mapping[str, Any],
+        payload: JsonMapping,
         target_ids: tuple[str, ...] = (),
     ) -> None:
         if self._deps.transport is None:
@@ -349,7 +357,7 @@ class BoardRecoveryOps:
                     payload=dict(payload),
                 )
             )
-        except Exception as exc:
+        except _RECOVERY_BOUNDARY_ERRORS as exc:
             _log.warning("board_recovery_event_publish_failed", topic=topic, error=str(exc))
 
     async def approve_work(
@@ -369,7 +377,7 @@ class BoardRecoveryOps:
             )
         try:
             existing_names = [b.name for b in self._deps.repo.list_branches(prefix="work/")]
-        except Exception as exc:
+        except _RECOVERY_BOUNDARY_ERRORS as exc:
             _log.warning("approve_work_list_branches_failed", work_id=work_id, error=str(exc))
             existing_names = []
         branch = resolve_work_branch(item.links_json, item.assignee_id, existing_names)
@@ -550,8 +558,9 @@ class BoardRecoveryOps:
                 outbox_id,
                 state=out_lit,
                 updated_at_ns=now_ns,
-                receipt_redacted_json=json.dumps(
-                    {"resolved_by": actor_id, "outcome": outcome, "reason": reason.strip()}
+                receipt_redacted_json=dump_json(
+                    {"resolved_by": actor_id, "outcome": outcome, "reason": reason.strip()},
+                    sort_keys=False,
                 ),
                 error_code=None if outcome == "succeeded" else "board_resolved_failed",
             )
@@ -583,7 +592,7 @@ class BoardRecoveryOps:
         return OutboxResolveDto(outbox_id=outbox_id, state=outcome, resolved_by=actor_id)
 
     async def patch_connector(
-        self, name: str, payload: Mapping[str, Any], *, actor_id: str = "board:owner"
+        self, name: str, payload: JsonMapping, *, actor_id: str = "board:owner"
     ) -> ConnectorPatchDto:
         prev = self._deps.connectors.get_connector(name)
         rec = self._deps.connectors.patch_connector(name, payload, actor_id=actor_id)

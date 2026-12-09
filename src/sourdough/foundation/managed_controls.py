@@ -6,7 +6,7 @@ import fnmatch
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, TypeGuard
 
 from sourdough.foundation.checks_config import CHECKS_MANIFEST_FILE, parse_checks_manifest
 from sourdough.foundation.errors import ValidationFailedError
@@ -118,7 +118,9 @@ def clamp_operating_defaults(
     return out
 
 
-def _check_set_hard_control(key: str, base_val: Any, prop_val: Any, violations: list[str]) -> None:
+def _check_set_hard_control(
+    key: str, base_val: object, prop_val: object, violations: list[str]
+) -> None:
     if isinstance(base_val, list) and isinstance(prop_val, list):
         removed = sorted({str(x) for x in base_val} - {str(x) for x in prop_val})
         if removed:
@@ -129,7 +131,9 @@ def _check_set_hard_control(key: str, base_val: Any, prop_val: Any, violations: 
         violations.append(f"Hard control '{key}' cannot be cleared.")
 
 
-def _check_numeric_ceiling(key: str, base_val: Any, prop_val: Any, violations: list[str]) -> None:
+def _check_numeric_ceiling(
+    key: str, base_val: object, prop_val: object, violations: list[str]
+) -> None:
     if not (isinstance(base_val, (int, float)) and not isinstance(base_val, bool)):
         return
     if prop_val is None and base_val > 0:
@@ -142,7 +146,7 @@ def _check_numeric_ceiling(key: str, base_val: Any, prop_val: Any, violations: l
 
 
 def _check_effect_disposition(
-    label: str, base_disp: Any, prop_disp: Any, violations: list[str]
+    label: str, base_disp: object, prop_disp: object, violations: list[str]
 ) -> None:
     base_rank = _EFFECT_POLICY_DISPOSITION_RANK.get(str(base_disp))
     prop_rank = _EFFECT_POLICY_DISPOSITION_RANK.get(str(prop_disp))
@@ -155,7 +159,7 @@ def _check_effect_disposition(
 
 
 def _check_effect_policy_mapping(
-    key: str, base_val: Any, prop_val: Any, violations: list[str]
+    key: str, base_val: object, prop_val: object, violations: list[str]
 ) -> None:
     if not isinstance(base_val, Mapping):
         return
@@ -175,7 +179,7 @@ def _check_effect_policy_mapping(
                 _check_effect_disposition(f"{key}.{eff_cls}", default_disp, prop_disp, violations)
 
 
-def _check_new_effect_policy(key: str, prop_val: Any, violations: list[str]) -> None:
+def _check_new_effect_policy(key: str, prop_val: object, violations: list[str]) -> None:
     if key in _EFFECT_POLICY_KEYS and isinstance(prop_val, Mapping):
         for eff_cls, prop_disp in prop_val.items():
             default_disp = _DEFAULT_EFFECT_POLICY.get(str(eff_cls))
@@ -190,7 +194,7 @@ def _check_new_effect_policy(key: str, prop_val: Any, violations: list[str]) -> 
 
 
 def _check_single_hard_control(
-    key: str, base_val: Any, prop_val: Any, violations: list[str]
+    key: str, base_val: object, prop_val: object, violations: list[str]
 ) -> None:
     if key in {"denied_actions", "company.denied_actions", "protected_paths"}:
         _check_set_hard_control(key, base_val, prop_val, violations)
@@ -217,7 +221,7 @@ def _check_single_hard_control(
     _check_numeric_ceiling(key, base_val, prop_val, violations)
 
 
-def _is_restrictive_effect_policy(key: str, base_val: Any) -> bool:
+def _is_restrictive_effect_policy(key: str, base_val: object) -> bool:
     if key in _EFFECT_POLICY_KEYS and isinstance(base_val, Mapping):
         return any(_EFFECT_POLICY_DISPOSITION_RANK.get(str(v), 2) < 2 for v in base_val.values())
     if key.startswith(_EFFECT_POLICY_PREFIXES):
@@ -225,7 +229,7 @@ def _is_restrictive_effect_policy(key: str, base_val: Any) -> bool:
     return False
 
 
-def _check_dropped_hard_control(key: str, base_val: Any, violations: list[str]) -> None:
+def _check_dropped_hard_control(key: str, base_val: object, violations: list[str]) -> None:
     if key in {"denied_actions", "company.denied_actions", "protected_paths"}:
         if isinstance(base_val, list) and base_val:
             violations.append(f"Hard control '{key}' cannot be dropped.")
@@ -293,11 +297,11 @@ def _resource_matches(pattern: str, resource: str) -> bool:
     return fnmatch.fnmatchcase(resource, pattern)
 
 
-def _is_number(value: Any) -> bool:
+def _is_number(value: object) -> TypeGuard[int | float]:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _cond_op_matches(op: str, expected: Any, actual: Any) -> bool:
+def _cond_op_matches(op: str, expected: object, actual: object) -> bool:
     if op in {"eq", "neq", "in", "not_in", "prefix"}:
         if op == "eq":
             return bool(actual == expected)

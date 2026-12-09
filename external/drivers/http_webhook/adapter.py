@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from pydantic import BaseModel
@@ -106,55 +107,76 @@ async def execute_http_json_action(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class HttpViewFetchRequest:
+    """Parameters needed to fetch and project one configured HTTP view."""
+
+    spec: HttpViewConfig
+    view_id: str
+    params: Mapping[str, Any]
+    base_url: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SignedWebhookSpec:
+    """Signature verification and event-type routing rules for inbound webhooks."""
+
+    preset: WebhookPreset
+    signature_header: str
+    timestamp_header: str
+    replay_window_seconds: int
+    event_type_header: str | None = None
+    event_type_json_path: str | None = None
+
+
+def _require_webhook_config(config: BaseModel) -> HttpWebhookConfig:
+    if not isinstance(config, HttpWebhookConfig):
+        raise ValidationFailedError(f"Expected HttpWebhookConfig, got {type(config).__name__}.")
+    return config
+
+
 async def execute_http_view_fetch(
-    spec: HttpViewConfig,
-    view_id: str,
-    params: Mapping[str, Any],
+    request: HttpViewFetchRequest,
     *,
-    base_url: str | None,
     http: HttpClient,
     auth: AuthContext | None,
 ) -> Mapping[str, Any]:
     """Fetch and project one HTTP read-through view with path interpolation & auth_mode."""
+    spec = request.spec
     headers: dict[str, str] = {"Accept": "application/json", **spec.headers}
     if auth is not None and spec.auth_mode == "shared":
         auth.apply_outbound_headers(headers)
-    resolved_base = resolve_endpoint_url(spec.url, base_url)
-    effective_params: dict[str, Any] = {**spec.default_params, **params}
+    resolved_base = resolve_endpoint_url(spec.url, request.base_url)
+    effective_params: dict[str, Any] = {**spec.default_params, **request.params}
     interpolated, remaining = interpolate_path_params(resolved_base, effective_params)
     resp = await http.request(
         "GET", append_query_params(interpolated, remaining), headers=headers, timeout_seconds=15.0
     )
     if not (200 <= resp.status_code < 300):
-        raise ExternalTransportError(f"View '{view_id}' upstream HTTP {resp.status_code}.")
+        raise ExternalTransportError(f"View '{request.view_id}' upstream HTTP {resp.status_code}.")
     try:
-        parsed: Any = json.loads(resp.body.decode("utf-8")) if resp.body else {}
+        parsed: object = json.loads(resp.body.decode("utf-8")) if resp.body else {}
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ExternalTransportError(f"View '{view_id}' malformed JSON: {exc}") from exc
-    return project_view_payload(parsed, spec, view_id=view_id)
+        raise ExternalTransportError(f"View '{request.view_id}' malformed JSON: {exc}") from exc
+    return project_view_payload(parsed, spec, view_id=request.view_id)
 
 
 def parse_signed_webhook(
     raw_request: RawWebhookRequest,
+    spec: SignedWebhookSpec,
     *,
     webhook_auth: AuthContext | None,
-    preset: WebhookPreset,
-    signature_header: str,
-    timestamp_header: str,
-    replay_window_seconds: int,
-    event_type_header: str | None,
-    event_type_json_path: str | None,
 ) -> Sequence[NormalizedInboundEvent] | WebhookParseResult:
     """Verify raw-body webhook HMAC signature, handle challenges & normalize event type."""
     if webhook_auth is None:
         raise UnauthorizedError("Webhook connector requires configured webhook_secret_ref.")
     dedupe_key = verify_webhook_signature(
-        preset=preset,
+        preset=spec.preset,
         raw_request=raw_request,
         auth=webhook_auth,
-        signature_header=signature_header,
-        timestamp_header=timestamp_header,
-        replay_window_seconds=replay_window_seconds,
+        signature_header=spec.signature_header,
+        timestamp_header=spec.timestamp_header,
+        replay_window_seconds=spec.replay_window_seconds,
     )
     try:
         payload = json.loads(raw_request.raw_body.decode("utf-8")) if raw_request.raw_body else {}
@@ -167,8 +189,8 @@ def parse_signed_webhook(
     ev_type = resolve_webhook_event_type(
         raw_request.headers,
         payload,
-        event_type_header=event_type_header,
-        event_type_json_path=event_type_json_path,
+        event_type_header=spec.event_type_header,
+        event_type_json_path=spec.event_type_json_path,
     )
     return (
         NormalizedInboundEvent(
@@ -240,7 +262,7 @@ class HttpWebhookAdapter:
         return merged
 
     def static_actions(self, config: BaseModel) -> Sequence[ConnectorActionSpec]:
-        assert isinstance(config, HttpWebhookConfig)
+        cfg = _require_webhook_config(config)
         return [
             ConnectorActionSpec(
                 name=name,
@@ -249,16 +271,16 @@ class HttpWebhookAdapter:
                 read_only_hint=spec.read_only,
                 destructive_hint=not spec.read_only,
             )
-            for name, spec in sorted(config.outbound_actions.items())
+            for name, spec in sorted(cfg.outbound_actions.items())
         ]
 
     async def health_check(
         self, config: BaseModel, *, http: HttpClient, auth: AuthContext | None
     ) -> HealthStatus:
-        assert isinstance(config, HttpWebhookConfig)
-        if not config.health_url:
+        cfg = _require_webhook_config(config)
+        if not cfg.health_url:
             return HealthStatus(ok=True, detail="Webhook-only connector ready.")
-        url = resolve_endpoint_url(config.health_url, config.base_url)
+        url = resolve_endpoint_url(cfg.health_url, cfg.base_url)
         headers: dict[str, str] = {}
         if auth is not None:
             auth.apply_outbound_headers(headers)
@@ -279,25 +301,25 @@ class HttpWebhookAdapter:
         http: HttpClient,
         auth: AuthContext | None,
     ) -> InvokeOutcome:
-        assert isinstance(config, HttpWebhookConfig)
-        spec = config.outbound_actions.get(request.action_name)
+        cfg = _require_webhook_config(config)
+        spec = cfg.outbound_actions.get(request.action_name)
         if spec is None:
             return InvokeFailed(
                 error_code="not_found", message=f"Unknown action '{request.action_name}'."
             )
         return await execute_http_json_action(
-            spec, request, base_url=config.base_url, http=http, auth=auth
+            spec, request, base_url=cfg.base_url, http=http, auth=auth
         )
 
     async def reconcile(
         self, config: BaseModel, idempotency_key: str, *, http: HttpClient, auth: AuthContext | None
     ) -> ReconcileOutcome:
-        assert isinstance(config, HttpWebhookConfig)
-        if not config.reconcile_url:
+        cfg = _require_webhook_config(config)
+        if not cfg.reconcile_url:
             return ReconcileUnsupported(
                 reason="HttpWebhookAdapter requires reconcile_url to reconcile outbox records."
             )
-        reconcile_target = resolve_endpoint_url(config.reconcile_url, config.base_url)
+        reconcile_target = resolve_endpoint_url(cfg.reconcile_url, cfg.base_url)
         url = append_query_params(reconcile_target, {"idempotency_key": idempotency_key})
         headers: dict[str, str] = {"Accept": "application/json"}
         if auth is not None:
@@ -311,16 +333,18 @@ class HttpWebhookAdapter:
     async def parse_webhook(
         self, config: BaseModel, raw_request: RawWebhookRequest, *, webhook_auth: AuthContext | None
     ) -> Sequence[NormalizedInboundEvent] | WebhookParseResult:
-        assert isinstance(config, HttpWebhookConfig)
+        cfg = _require_webhook_config(config)
         return parse_signed_webhook(
             raw_request,
+            SignedWebhookSpec(
+                preset=cfg.webhook_preset,
+                signature_header=cfg.signature_header,
+                timestamp_header=cfg.timestamp_header,
+                replay_window_seconds=cfg.replay_window_seconds,
+                event_type_header=cfg.event_type_header,
+                event_type_json_path=cfg.event_type_json_path,
+            ),
             webhook_auth=webhook_auth,
-            preset=config.webhook_preset,
-            signature_header=config.signature_header,
-            timestamp_header=config.timestamp_header,
-            replay_window_seconds=config.replay_window_seconds,
-            event_type_header=config.event_type_header,
-            event_type_json_path=config.event_type_json_path,
         )
 
     def list_views(self, config: BaseModel | None = None) -> Sequence[ConnectorViewSpec]:
@@ -346,20 +370,24 @@ class HttpWebhookAdapter:
         http: HttpClient,
         auth: AuthContext | None,
     ) -> Mapping[str, Any]:
-        assert isinstance(config, HttpWebhookConfig)
-        spec = config.views.get(view_id)
+        cfg = _require_webhook_config(config)
+        spec = cfg.views.get(view_id)
         if spec is None:
             raise NotFoundError(f"HttpWebhookAdapter has no view '{view_id}'.")
         return await execute_http_view_fetch(
-            spec, view_id, params, base_url=config.base_url, http=http, auth=auth
+            HttpViewFetchRequest(spec=spec, view_id=view_id, params=params, base_url=cfg.base_url),
+            http=http,
+            auth=auth,
         )
 
 
 __all__ = [
     "HttpViewConfig",
+    "HttpViewFetchRequest",
     "HttpWebhookAdapter",
     "HttpWebhookConfig",
     "OutboundJsonAction",
+    "SignedWebhookSpec",
     "execute_http_json_action",
     "execute_http_view_fetch",
     "parse_signed_webhook",

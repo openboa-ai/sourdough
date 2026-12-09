@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import NotRequired, TypedDict, Unpack
 
 from sourdough.foundation.contracts.sandbox import (
     ExecRequest,
@@ -24,17 +25,27 @@ class GitSyncContext:
     on_conflict: Callable[[str], None] | None = None
 
 
+class GitExecOptions(TypedDict):
+    """Command arguments, environment, and optional timeout bounds for sandbox git exec."""
+
+    argv: tuple[str, ...]
+    cwd: str
+    env: dict[str, str]
+    timeout_seconds: NotRequired[float | None]
+    deadline: NotRequired[Deadline | None]
+
+
 def exec_git(
     runtime: SandboxRuntime,
     handle: SandboxHandle,
-    *,
-    argv: tuple[str, ...],
-    cwd: str,
-    env: dict[str, str],
-    timeout_seconds: float | None = None,
-    deadline: Deadline | None = None,
+    **options: Unpack[GitExecOptions],
 ) -> tuple[int, str, str]:
     """Run one git CLI command inside Plane 2 sandbox and return (exit_code, stdout, stderr)."""
+    argv = options["argv"]
+    cwd = options["cwd"]
+    env = options["env"]
+    timeout_seconds = options.get("timeout_seconds")
+    deadline = options.get("deadline")
     if deadline is not None:
         if deadline.expired():
             raise TimeoutError("Git operation aborted: shift finalize deadline expired.")
@@ -103,8 +114,7 @@ def preserve_own_edits_if_dirty(
     mount: RepoMountSpec,
     *,
     env: dict[str, str],
-    agent_id: str,
-    shift_id: str,
+    ctx: GitSyncContext,
 ) -> str | None:
     """Back up unsaved agents/<id>/ edits or unpushed commits to conflict/* before realignment."""
     agent_dir = mount.agent_dir.strip("/")
@@ -127,8 +137,8 @@ def preserve_own_edits_if_dirty(
     has_unpushed = ahead_rc == 0 and ahead_raw.isdigit() and int(ahead_raw) > 0
     if not porcelain and not has_unpushed:
         return None
-    aid = agent_id or agent_dir.split("/")[-1]
-    sid = shift_id or "reconcile"
+    aid = ctx.agent_id or agent_dir.split("/")[-1]
+    sid = ctx.shift_id or "reconcile"
     if porcelain:
         exec_git(
             runtime, handle, argv=("git", "add", "--", agent_dir), cwd=mount.mount_path, env=env
@@ -186,8 +196,7 @@ def reconcile_clone_to_origin(
         handle,
         mount,
         env=env,
-        agent_id=sync_ctx.agent_id,
-        shift_id=sync_ctx.shift_id,
+        ctx=sync_ctx,
     )
     if conflict_branch and sync_ctx.on_conflict is not None:
         sync_ctx.on_conflict(conflict_branch)

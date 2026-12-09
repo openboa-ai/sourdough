@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Literal
+from typing import Literal, TypedDict
 
 from sourdough.company.events.causal import next_causal_fields
 from sourdough.company.governance.agents import DEFAULT_EXECUTIVE_AGENT_ID
@@ -37,6 +36,12 @@ from sourdough.foundation.errors import (
     PreconditionFailedError,
     ValidationFailedError,
 )
+from sourdough.foundation.json_codec import (
+    JsonMapping,
+    JsonObject,
+    dump_json,
+    parse_json_object,
+)
 from sourdough.foundation.scrubbing import scrub_text
 
 MAX_WORK_DEPTH = 3
@@ -57,10 +62,10 @@ class AddWorkEntryInput:
     reply_to_entry_id: int | None = None
     target_id: str | None = None
     await_input: bool = True
-    question_schema: Mapping[str, Any] | None = None
+    question_schema: JsonMapping | None = None
     health: WorkHealth | None = None
     audience: Literal["board", "internal"] | None = None
-    verification: Mapping[str, Any] | None = None
+    verification: JsonMapping | None = None
     mentions: tuple[str, ...] = ()
     links: tuple[str, ...] = ()
     idempotency_key: str | None = None
@@ -87,12 +92,25 @@ class _EntryEventCtx:
     req: AddWorkEntryInput
     entry: WorkEntryRecord
     work: WorkItemRecord
-    meta: Mapping[str, Any]
+    meta: JsonMapping
     resolved_el_id: int | None
     resumed: bool
     now_ns: int
     ids: IdGenerator
     executive_agent_id: str = DEFAULT_EXECUTIVE_AGENT_ID
+
+
+class _EnvelopeBaseKwargs(TypedDict):
+    """Shared causal and provenance kwargs unpacked into EventEnvelope."""
+
+    event_id: str
+    source: str
+    actor_id: str
+    resource_ref: str
+    correlation_id: str
+    causation_id: str | None
+    loop_depth: int
+    occurred_at_ns: int
 
 
 def extract_entry_mentions(body: str, explicit: Sequence[str] = ()) -> tuple[str, ...]:
@@ -106,10 +124,6 @@ def extract_entry_mentions(body: str, explicit: Sequence[str] = ()) -> tuple[str
 
 def _is_board_actor(actor_id: str) -> bool:
     return is_board_principal(actor_id)
-
-
-def replace_work(cur: WorkItemRecord, **changes: Any) -> WorkItemRecord:
-    return replace(cur, **changes)
 
 
 def resolve_active_agents(
@@ -162,12 +176,8 @@ def validate_parent_hierarchy(
         depth += 1
 
 
-def _parse_entry_meta(meta_json: str) -> dict[str, Any]:
-    try:
-        parsed = json.loads(meta_json or "{}")
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
+def _parse_entry_meta(meta_json: str) -> JsonObject:
+    return parse_json_object(meta_json)
 
 
 def has_open_blocking_elicitations(uow: UnitOfWork, work_id: str) -> bool:
@@ -218,7 +228,7 @@ def check_elicitation_mutual_wait(uow: UnitOfWork, *, requester_id: str, target_
             frontier.extend(waiting_graph.get(node, ()))
 
 
-def _build_elicitation_meta(req: AddWorkEntryInput, uow: UnitOfWork) -> dict[str, Any]:
+def _build_elicitation_meta(req: AddWorkEntryInput, uow: UnitOfWork) -> JsonObject:
     if not req.target_id or not req.target_id.strip():
         raise ValidationFailedError("kind='elicitation' requires 'target_id'.")
     raw_target = req.target_id.strip()
@@ -240,9 +250,7 @@ def _build_elicitation_meta(req: AddWorkEntryInput, uow: UnitOfWork) -> dict[str
     }
 
 
-def _build_entry_meta(
-    req: AddWorkEntryInput, work: WorkItemRecord, uow: UnitOfWork
-) -> dict[str, Any]:
+def _build_entry_meta(req: AddWorkEntryInput, work: WorkItemRecord, uow: UnitOfWork) -> JsonObject:
     if req.kind == "elicitation":
         return _build_elicitation_meta(req, uow)
     if req.kind == "status_update":
@@ -259,10 +267,11 @@ def _build_entry_meta(
             raise ValidationFailedError(
                 "kind='verification' requires a 'verification' receipt dict."
             )
+        raw_checks = req.verification.get("checks")
         return {
             "commit_sha": str(req.verification.get("commit_sha") or ""),
             "passed": bool(req.verification.get("passed", False)),
-            "checks": list(req.verification.get("checks") or []),
+            "checks": list(raw_checks) if isinstance(raw_checks, (list, tuple)) else [],
         }
     return {}
 
@@ -284,11 +293,11 @@ def _maybe_resolve_elicitation(
         return work, None, False
     meta["resolved"] = True
     meta["resolved_by_entry_id"] = saved_entry.entry_id
-    uow.collab.update_work_entry_meta(parent.entry_id, meta_json=json.dumps(meta, sort_keys=True))
+    uow.collab.update_work_entry_meta(parent.entry_id, meta_json=dump_json(meta, sort_keys=True))
     resumed = False
     if work.status == "needs_input" and not has_open_blocking_elicitations(uow, work.work_id):
         work = uow.collab.update_work_item_cas(
-            replace_work(work, status="in_progress", updated_at_ns=now_ns),
+            replace(work, status="in_progress", updated_at_ns=now_ns),
             expected_version=work.version,
         )
         resumed = True
@@ -307,7 +316,7 @@ def _build_entry_events(
         fallback_correlation_id=ev_id,
     )
     mentions = extract_entry_mentions(ctx.entry.body, ctx.req.mentions)
-    base_kw: dict[str, Any] = {
+    base_kw: _EnvelopeBaseKwargs = {
         "event_id": ev_id,
         "source": "core.collab",
         "actor_id": ctx.req.author_id,
@@ -426,15 +435,22 @@ def execute_add_entry(
             idempotency_key=req.idempotency_key,
             body=clean_body,
             body_hash=normalize_feedback_hash(clean_body),
-            mentions_json=json.dumps(list(mentions)),
-            links_json=json.dumps(list(req.links)),
-            meta_json=json.dumps(meta, sort_keys=True),
+            mentions_json=dump_json(list(mentions), sort_keys=False),
+            links_json=dump_json(list(req.links), sort_keys=False),
+            meta_json=dump_json(meta, sort_keys=True),
             shift_id=req.shift_id,
             created_at_ns=now_ns,
         )
     )
     if deduped:
-        return WorkEntryResult(saved, True, work, None, (), ())
+        return WorkEntryResult(
+            entry=saved,
+            deduplicated=True,
+            work=work,
+            resolved_elicitation_id=None,
+            targeted_agents=(),
+            events=(),
+        )
 
     actor_clean = clean_agent_id(req.author_id)
     if (
@@ -445,12 +461,12 @@ def execute_add_entry(
         and actor_clean == work.assignee_id
     ):
         work = uow.collab.update_work_item_cas(
-            replace_work(work, status="needs_input", updated_at_ns=now_ns),
+            replace(work, status="needs_input", updated_at_ns=now_ns),
             expected_version=work.version,
         )
     elif req.kind == "status_update" and req.health is not None:
         work = uow.collab.update_work_item_cas(
-            replace_work(work, health=req.health, updated_at_ns=now_ns),
+            replace(work, health=req.health, updated_at_ns=now_ns),
             expected_version=work.version,
         )
 
@@ -463,7 +479,14 @@ def execute_add_entry(
             req, saved, work, meta, resolved_el_id, resumed, now_ns, ids, executive_agent_id
         ),
     )
-    return WorkEntryResult(saved, False, work, resolved_el_id, targets, tuple(events))
+    return WorkEntryResult(
+        entry=saved,
+        deduplicated=False,
+        work=work,
+        resolved_elicitation_id=resolved_el_id,
+        targeted_agents=targets,
+        events=tuple(events),
+    )
 
 
 def validate_create_input(req: CreateWorkInput) -> None:

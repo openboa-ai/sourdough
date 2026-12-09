@@ -3,21 +3,109 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from collections.abc import Mapping
-from typing import Any
+from dataclasses import dataclass
+from typing import NotRequired, TypedDict, Unpack, cast
 
 from sourdough.company.artifacts import MAX_ARTIFACT_BLOB_BYTES, ArtifactService
+from sourdough.foundation.errors import SourdoughError
+from sourdough.foundation.json_codec import JsonMapping, JsonObject, dump_json_compact, json_dict
 from sourdough.foundation.scrubbing import scrub_value
 from sourdough.foundation.telemetry import get_logger
 
 DEFAULT_DELIVERY_BUDGET_BYTES = 32 * 1024
 _DEFAULT_PREVIEW_CAP_BYTES = 1024
 _log = get_logger("sourdough.delivery")
+_SPILL_PERSIST_ERRORS = (SourdoughError, OSError, TimeoutError, RuntimeError, ValueError, TypeError)
 
 
-def _json_bytes(obj: Any) -> bytes:
-    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+class ProvenancePayload(TypedDict, total=False):
+    """Trust and source provenance metadata attached to delivery envelopes."""
+
+    trust: str
+    source: str
+    sources: list[object]
+
+
+class EnvelopeMetaPayload(TypedDict, total=False):
+    """Metadata section carried on :8000 success and error envelopes."""
+
+    trace_id: str
+    truncated: bool
+    provenance: ProvenancePayload
+    budget_notice: JsonObject
+
+
+class DeliverySpillInfo(TypedDict, total=False):
+    """Recovery pointer metadata emitted when a success payload spills to ArtifactService."""
+
+    budget_bytes: int
+    complete_bytes: int
+    artifact_id: str | None
+    sha256: str
+    overflow_recovery: str
+    next: str
+    truncated_at_storage_cap: bool
+    spill_unavailable: bool
+
+
+class DeliverySpillData(TypedDict, total=False):
+    """Success data payload shape after delivery-budget spilling."""
+
+    summary: str
+    delivery: DeliverySpillInfo
+
+
+class DeliverySuccessEnvelope(TypedDict, total=False):
+    """Typed :8000 success envelope returned by apply_delivery_budget."""
+
+    ok: bool
+    action: str
+    data: DeliverySpillData
+    meta: EnvelopeMetaPayload
+
+
+class ErrorBodyPayload(TypedDict, total=False):
+    """Structured error body packed by pack_error_envelope."""
+
+    code: str
+    message: str
+    hint: str
+    retry_class: str
+    retryable: bool
+    recovery: list[JsonObject]
+    details: JsonObject
+    omitted_details: list[str]
+
+
+class DeliveryErrorEnvelope(TypedDict, total=False):
+    """Typed :8000 error envelope returned by pack_error_envelope."""
+
+    ok: bool
+    error: ErrorBodyPayload
+    meta: EnvelopeMetaPayload
+
+
+class DeliveryBudgetOptions(TypedDict):
+    """Delivery spill context and byte budget options for apply_delivery_budget."""
+
+    mutating: bool
+    actor_id: str
+    shift_id: str | None
+    budget_bytes: NotRequired[int]
+
+
+@dataclass(frozen=True, slots=True)
+class _SpillPersistInput:
+    blob_bytes: bytes
+    action: str
+    actor_id: str
+    shift_id: str | None
+    art_meta: JsonMapping
+
+
+def _json_bytes(obj: object) -> bytes:
+    return dump_json_compact(obj, sort_keys=False, ensure_ascii=False).encode("utf-8")
 
 
 def _truncate_utf8_prefix(raw: bytes, max_bytes: int) -> str:
@@ -28,10 +116,10 @@ def _truncate_utf8_prefix(raw: bytes, max_bytes: int) -> str:
     return raw[:max_bytes].decode("utf-8", errors="ignore")
 
 
-def _extract_provenance(meta: Mapping[str, Any], complete_data: Any) -> dict[str, Any] | None:
+def _extract_provenance(meta: JsonMapping, complete_data: object) -> JsonObject | None:
     raw_prov = meta.get("provenance")
     if isinstance(raw_prov, Mapping):
-        return dict(raw_prov)
+        return json_dict(raw_prov)
     if (
         isinstance(complete_data, Mapping)
         and complete_data.get("trust") == "untrusted_external"
@@ -41,12 +129,13 @@ def _extract_provenance(meta: Mapping[str, Any], complete_data: Any) -> dict[str
     return None
 
 
-def _compact_skeleton_to_budget(skeleton: dict[str, Any], *, budget_bytes: int) -> dict[str, Any]:
+def _compact_skeleton_to_budget(skeleton: JsonObject, *, budget_bytes: int) -> JsonObject:
     """Ensure spill skeleton fits strictly in tight budgets while preserving core fields."""
     if len(_json_bytes(skeleton)) <= budget_bytes:
         return skeleton
-    delivery = dict(skeleton["data"]["delivery"])
-    out = {**skeleton, "data": {**skeleton["data"], "delivery": delivery}}
+    data = json_dict(skeleton.get("data"))
+    delivery = json_dict(data.get("delivery"))
+    out: JsonObject = {**skeleton, "data": {**data, "delivery": delivery}}
     if delivery.get("next"):
         delivery["next"] = ""
         if len(_json_bytes(out)) <= budget_bytes:
@@ -58,26 +147,27 @@ def _compact_skeleton_to_budget(skeleton: dict[str, Any], *, budget_bytes: int) 
 
 
 def _fit_summary_into_budget(
-    skeleton: dict[str, Any],
+    skeleton: JsonObject,
     raw_payload: bytes,
     *,
     budget_bytes: int,
-) -> dict[str, Any]:
+) -> JsonObject:
     """Attach the largest compact UTF-8 preview (<= 1 KiB) that fits strictly in budget_bytes."""
     fitted_skeleton = _compact_skeleton_to_budget(skeleton, budget_bytes=budget_bytes)
     base_len = len(_json_bytes(fitted_skeleton))
     available = min(_DEFAULT_PREVIEW_CAP_BYTES, max(0, budget_bytes - base_len - 16))
     if available <= 0:
         return fitted_skeleton
+    base_data = json_dict(fitted_skeleton.get("data"))
     preview = _truncate_utf8_prefix(raw_payload, available)
     lo, hi = 0, len(preview)
     best = ""
     while lo <= hi:
         mid = (lo + hi) // 2
         cand_text = preview[:mid]
-        cand = {
+        cand: JsonObject = {
             **fitted_skeleton,
-            "data": {**fitted_skeleton["data"], "summary": cand_text},
+            "data": {**base_data, "summary": cand_text},
         }
         if len(_json_bytes(cand)) <= budget_bytes:
             best = cand_text
@@ -86,65 +176,60 @@ def _fit_summary_into_budget(
             hi = mid - 1
     return {
         **fitted_skeleton,
-        "data": {**fitted_skeleton["data"], "summary": best},
+        "data": {**base_data, "summary": best},
     }
 
 
 def _persist_spill_blob(
     artifacts: ArtifactService | None,
-    *,
-    blob_bytes: bytes,
-    action: str,
-    actor_id: str,
-    shift_id: str | None,
-    art_meta: Mapping[str, Any],
+    req: _SpillPersistInput,
 ) -> tuple[str | None, str, bool]:
     if artifacts is None:
-        return None, hashlib.sha256(blob_bytes).hexdigest(), False
+        return None, hashlib.sha256(req.blob_bytes).hexdigest(), False
     try:
-        eff_shift_id = artifacts.resolve_existing_shift_id(shift_id)
+        eff_shift_id = artifacts.resolve_existing_shift_id(req.shift_id)
         art = artifacts.store_blob(
-            blob_bytes,
+            req.blob_bytes,
             kind="delivery_spill",
-            title=f"{action} delivery spill",
+            title=f"{req.action} delivery spill",
             media_type="application/json",
-            created_by=actor_id,
+            created_by=req.actor_id,
             shift_id=eff_shift_id,
-            metadata=art_meta,
+            metadata=req.art_meta,
         )
-    except Exception as exc:
+    except _SPILL_PERSIST_ERRORS as exc:
         _log.warning(
             "delivery_spill_persist_failed",
-            action=action,
-            actor_id=actor_id,
-            blob_bytes=len(blob_bytes),
+            action=req.action,
+            actor_id=req.actor_id,
+            blob_bytes=len(req.blob_bytes),
             error_type=type(exc).__name__,
             error=str(exc),
         )
-        return None, hashlib.sha256(blob_bytes).hexdigest(), True
+        return None, hashlib.sha256(req.blob_bytes).hexdigest(), True
     return art.artifact_id, art.sha256, False
 
 
 def apply_delivery_budget(
-    envelope: Mapping[str, Any],
+    envelope: JsonMapping,
     *,
-    mutating: bool,
     artifacts: ArtifactService | None,
-    actor_id: str,
-    shift_id: str | None,
     action: str,
-    budget_bytes: int = DEFAULT_DELIVERY_BUDGET_BYTES,
-) -> dict[str, Any]:
+    **opts: Unpack[DeliveryBudgetOptions],
+) -> DeliverySuccessEnvelope:
     """Enforce non-refusing :8000 byte budget by scrubbing & spilling oversized payloads."""
-    out = dict(envelope)
+    mutating = opts["mutating"]
+    actor_id = opts["actor_id"]
+    shift_id = opts["shift_id"]
+    budget_bytes = opts.get("budget_bytes", DEFAULT_DELIVERY_BUDGET_BYTES)
+    out: JsonObject = dict(envelope)
     if len(_json_bytes(out)) <= budget_bytes:
-        return out
+        return cast("DeliverySuccessEnvelope", out)
 
     complete_data = scrub_value(out.get("data"))
     complete_raw = _json_bytes(complete_data)
     complete_bytes = len(complete_raw)
-    raw_meta = out.get("meta")
-    meta: dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+    meta = json_dict(out.get("meta"))
     provenance = _extract_provenance(meta, complete_data)
     if provenance is not None:
         meta["provenance"] = provenance
@@ -153,7 +238,7 @@ def apply_delivery_budget(
     truncated_at_cap = complete_bytes > cap
     blob_bytes = complete_raw[:cap] if truncated_at_cap else complete_raw
 
-    art_meta: dict[str, Any] = {"action": action, "complete_bytes": complete_bytes}
+    art_meta: JsonObject = {"action": action, "complete_bytes": complete_bytes}
     if provenance is not None:
         art_meta["provenance"] = provenance
     if shift_id:
@@ -163,25 +248,26 @@ def apply_delivery_budget(
 
     artifact_id, sha256, spill_unavailable = _persist_spill_blob(
         artifacts,
-        blob_bytes=blob_bytes,
-        action=action,
-        actor_id=actor_id,
-        shift_id=shift_id,
-        art_meta=art_meta,
+        _SpillPersistInput(
+            blob_bytes=blob_bytes,
+            action=action,
+            actor_id=actor_id,
+            shift_id=shift_id,
+            art_meta=art_meta,
+        ),
     )
-    overflow_recovery = "committed" if mutating else "retained"
     next_cmd = (
         f"sd call artifact.read --json "
         f'\'{{"artifact_id":"{artifact_id}","offset_bytes":0,"max_bytes":24576}}\''
         if artifact_id is not None
         else ""
     )
-    delivery: dict[str, Any] = {
+    delivery: JsonObject = {
         "budget_bytes": budget_bytes,
         "complete_bytes": complete_bytes,
         "artifact_id": artifact_id,
         "sha256": sha256,
-        "overflow_recovery": overflow_recovery,
+        "overflow_recovery": "committed" if mutating else "retained",
         "next": next_cmd,
     }
     if truncated_at_cap:
@@ -190,13 +276,14 @@ def apply_delivery_budget(
         delivery["spill_unavailable"] = True
 
     meta["truncated"] = True
-    skeleton: dict[str, Any] = {
+    skeleton: JsonObject = {
         "ok": bool(out.get("ok", True)),
         "action": out.get("action", action),
         "data": {"summary": "", "delivery": delivery},
         "meta": meta,
     }
-    return _fit_summary_into_budget(skeleton, blob_bytes, budget_bytes=budget_bytes)
+    fitted = _fit_summary_into_budget(skeleton, blob_bytes, budget_bytes=budget_bytes)
+    return cast("DeliverySuccessEnvelope", fitted)
 
 
 def _format_omitted_slice(omitted: list[str], keep_count: int) -> list[str]:
@@ -210,14 +297,19 @@ def _format_omitted_slice(omitted: list[str], keep_count: int) -> list[str]:
 
 
 def _bound_omitted_details(
-    out: dict[str, Any],
-    err: dict[str, Any],
+    out: JsonObject,
+    err: JsonObject,
     *,
     budget_bytes: int,
 ) -> None:
-    omitted = err.get("omitted_details")
-    if not isinstance(omitted, list) or not omitted or len(_json_bytes(out)) <= budget_bytes:
+    raw_omitted = err.get("omitted_details")
+    if (
+        not isinstance(raw_omitted, list)
+        or not raw_omitted
+        or len(_json_bytes(out)) <= budget_bytes
+    ):
         return
+    omitted = [str(item) for item in raw_omitted]
     lo, hi = 0, len(omitted)
     best: list[str] = [f"... ({len(omitted)} omitted)"]
     while lo <= hi:
@@ -233,9 +325,9 @@ def _bound_omitted_details(
 
 
 def _pack_details_smallest_first(
-    out: dict[str, Any],
-    err: dict[str, Any],
-    details: Mapping[str, Any],
+    out: JsonObject,
+    err: JsonObject,
+    details: JsonMapping,
     *,
     budget_bytes: int,
 ) -> None:
@@ -243,20 +335,20 @@ def _pack_details_smallest_first(
         details.items(),
         key=lambda kv: (len(_json_bytes({str(kv[0]): kv[1]})), str(kv[0])),
     )
-    kept: dict[str, Any] = {}
+    kept: JsonObject = {}
     all_keys = [str(k) for k, _ in scored]
     for idx, (raw_k, val) in enumerate(scored):
         key = str(raw_k)
         remaining_keys = all_keys[idx + 1 :]
-        cand_kept = {**kept, key: val}
-        cand_err = {**err, "details": cand_kept}
+        cand_kept: JsonObject = {**kept, key: val}
+        cand_err: JsonObject = {**err, "details": cand_kept}
         if remaining_keys:
             cand_err["omitted_details"] = remaining_keys
             if len(_json_bytes({**out, "error": cand_err})) > budget_bytes:
                 cand_err["omitted_details"] = [f"... ({len(remaining_keys)} omitted)"]
         else:
             cand_err.pop("omitted_details", None)
-        cand_out = {**out, "error": cand_err}
+        cand_out: JsonObject = {**out, "error": cand_err}
         if len(_json_bytes(cand_out)) <= budget_bytes:
             kept[key] = val
         else:
@@ -271,8 +363,8 @@ def _pack_details_smallest_first(
 
 
 def _shrink_error_text_field(
-    out: dict[str, Any],
-    err: dict[str, Any],
+    out: JsonObject,
+    err: JsonObject,
     field_name: str,
     *,
     budget_bytes: int,
@@ -287,9 +379,10 @@ def _shrink_error_text_field(
     best = ""
     while lo <= hi:
         mid = (lo + hi) // 2
-        err[field_name] = f"{raw[:mid]}{suffix}" if mid > 0 else ""
+        candidate = f"{raw[:mid]}{suffix}" if mid > 0 else ""
+        err[field_name] = candidate
         if len(_json_bytes(out)) <= budget_bytes:
-            best = err[field_name]
+            best = candidate
             lo = mid + 1
         else:
             hi = mid - 1
@@ -297,27 +390,27 @@ def _shrink_error_text_field(
 
 
 def pack_error_envelope(
-    envelope: Mapping[str, Any],
+    envelope: JsonMapping,
     *,
     budget_bytes: int = DEFAULT_DELIVERY_BUDGET_BYTES,
-) -> dict[str, Any]:
+) -> DeliveryErrorEnvelope:
     """Pack oversized :8000 error envelopes smallest-first while preserving core error fields."""
-    out = dict(envelope)
+    out: JsonObject = dict(envelope)
     if len(_json_bytes(out)) <= budget_bytes:
-        return out
+        return cast("DeliveryErrorEnvelope", out)
     raw_err = out.get("error")
     if not isinstance(raw_err, Mapping):
-        return out
-    err = dict(raw_err)
+        return cast("DeliveryErrorEnvelope", out)
+    err = json_dict(raw_err)
     out["error"] = err
     raw_details = err.get("details")
     if isinstance(raw_details, Mapping) and raw_details:
-        _pack_details_smallest_first(out, err, raw_details, budget_bytes=budget_bytes)
+        _pack_details_smallest_first(out, err, json_dict(raw_details), budget_bytes=budget_bytes)
     if len(_json_bytes(out)) > budget_bytes:
         _shrink_error_text_field(out, err, "hint", budget_bytes=budget_bytes)
     if len(_json_bytes(out)) > budget_bytes:
         _shrink_error_text_field(out, err, "message", budget_bytes=budget_bytes)
-    return out
+    return cast("DeliveryErrorEnvelope", out)
 
 
 class CompanyDeliveryBudget:
@@ -334,30 +427,35 @@ class CompanyDeliveryBudget:
 
     def apply_success(
         self,
-        envelope: Mapping[str, Any],
+        envelope: JsonMapping,
         *,
         mutating: bool,
         actor_id: str,
         shift_id: str | None,
         action: str,
-    ) -> dict[str, Any]:
-        return apply_delivery_budget(
-            envelope,
-            mutating=mutating,
-            artifacts=self._artifacts,
-            actor_id=actor_id,
-            shift_id=shift_id,
-            action=action,
-            budget_bytes=self._budget_bytes,
+    ) -> JsonObject:
+        return dict(
+            apply_delivery_budget(
+                envelope,
+                mutating=mutating,
+                artifacts=self._artifacts,
+                actor_id=actor_id,
+                shift_id=shift_id,
+                action=action,
+                budget_bytes=self._budget_bytes,
+            )
         )
 
-    def apply_error(self, envelope: Mapping[str, Any]) -> dict[str, Any]:
-        return pack_error_envelope(envelope, budget_bytes=self._budget_bytes)
+    def apply_error(self, envelope: JsonMapping) -> JsonObject:
+        return dict(pack_error_envelope(envelope, budget_bytes=self._budget_bytes))
 
 
 __all__ = [
     "DEFAULT_DELIVERY_BUDGET_BYTES",
     "CompanyDeliveryBudget",
+    "DeliveryBudgetOptions",
+    "DeliveryErrorEnvelope",
+    "DeliverySuccessEnvelope",
     "apply_delivery_budget",
     "pack_error_envelope",
 ]

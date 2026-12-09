@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import base64
-import json
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Unpack
 
 from sourdough.company.admin.bootstrap import (
     BootstrapDeps,
     BootstrapRequest,
+    PortableExportBundle,
     build_portable_export,
     run_bootstrap,
 )
@@ -45,17 +45,20 @@ from sourdough.foundation.contracts.admin import (
 )
 from sourdough.foundation.contracts.connector_manifest import parse_target_binding
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
-from sourdough.foundation.contracts.proxy import AdminSseEvent
+from sourdough.foundation.contracts.proxy import AdminSseEvent, ConfigPatchOptions
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
 from sourdough.foundation.errors import (
     PreconditionFailedError,
+    SourdoughError,
     ValidationFailedError,
 )
+from sourdough.foundation.json_codec import JsonMapping, JsonObject, json_dict, parse_json_object
 from sourdough.foundation.telemetry import get_logger
 
 _log = get_logger("sourdough.admin.handler")
+_ADMIN_IO_ERRORS = (SourdoughError, OSError, TimeoutError, RuntimeError, ValueError)
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,7 +99,7 @@ class CompanyAdminHandler:
         topic: str,
         actor_id: str,
         resource_ref: str,
-        payload: Mapping[str, Any],
+        payload: JsonMapping,
         target_ids: tuple[str, ...] = (),
     ) -> None:
         if self._deps.transport is None:
@@ -116,7 +119,7 @@ class CompanyAdminHandler:
                     payload=dict(payload),
                 )
             )
-        except Exception as exc:
+        except _ADMIN_IO_ERRORS as exc:
             _log.warning("admin_event_publish_failed", topic=topic, error=str(exc))
 
     async def health(self) -> HealthStatusDto:
@@ -170,7 +173,7 @@ class CompanyAdminHandler:
             for ref in sorted(refs):
                 try:
                     secret_presence[ref] = bool(self._deps.has_secret_fn(ref))
-                except Exception:
+                except _ADMIN_IO_ERRORS:
                     secret_presence[ref] = False
         return ConfigResponseDto(
             config=snap.config.model_dump(mode="json"),
@@ -183,14 +186,15 @@ class CompanyAdminHandler:
 
     async def patch_config(
         self,
-        patch: Mapping[str, Any],
+        patch: JsonMapping,
         *,
         base_hash: str,
-        replace_paths: Sequence[str] = (),
-        actor_id: str = "board:owner",
-        override_readiness_gate: bool = False,
-        override_reason: str | None = None,
+        **opts: Unpack[ConfigPatchOptions],
     ) -> ConfigPatchResponseDto:
+        replace_paths = opts.get("replace_paths", ())
+        actor_id = opts.get("actor_id", "board:owner")
+        override_readiness_gate = opts.get("override_readiness_gate", False)
+        override_reason = opts.get("override_reason")
         if self._deps.autonomous_effect_policy_gate is not None:
             cur_snap, proposed_cfg = self._deps.config_mgr.preview_effective(
                 patch, base_hash=base_hash, replace_paths=replace_paths
@@ -228,22 +232,21 @@ class CompanyAdminHandler:
 
     async def bootstrap(
         self,
-        payload: Mapping[str, Any],
+        payload: JsonMapping,
         *,
         actor_id: str = "board:owner",
-    ) -> Mapping[str, Any]:
+    ) -> JsonObject:
         team = payload.get("team")
-        raw_files = payload.get("repo_files_b64") or {}
-        files = {
-            str(k): base64.b64decode(str(v).encode("ascii")) for k, v in dict(raw_files).items()
-        }
+        raw_files = payload.get("repo_files_b64")
+        files_map = json_dict(raw_files) if isinstance(raw_files, Mapping) else {}
+        files = {str(k): base64.b64decode(str(v).encode("ascii")) for k, v in files_map.items()}
         start_val = payload.get("start", False)
         if not isinstance(start_val, bool):
             raise ValidationFailedError("Bootstrap 'start' field must be a boolean.")
         return await run_bootstrap(
             self._deps.bootstrap_deps,
             BootstrapRequest(
-                template_spec=dict(team) if isinstance(team, Mapping) else {},
+                template_spec=json_dict(team) if isinstance(team, Mapping) else {},
                 repo_files=files,
                 actor_id=actor_id,
                 start=start_val,
@@ -256,7 +259,7 @@ class CompanyAdminHandler:
             ),
         )
 
-    async def export_bundle(self) -> Mapping[str, Any]:
+    async def export_bundle(self) -> PortableExportBundle:
         return build_portable_export(
             state=self._deps.state, repo=self._deps.repo, clock=self._clock
         )
@@ -292,9 +295,9 @@ class CompanyAdminHandler:
         connector_name: str,
         view_id: str,
         *,
-        params: Mapping[str, Any],
+        params: JsonMapping,
         refresh: bool = False,
-    ) -> Mapping[str, Any]:
+    ) -> JsonMapping:
         return await self._deps.connectors.fetch_view(
             connector_name, view_id, params=params, refresh=refresh
         )
@@ -321,8 +324,8 @@ class CompanyAdminHandler:
                     auth_kind=c.auth_kind,
                     inbound_mode=c.inbound_mode,
                     status=c.status,
-                    config=json.loads(c.config_json or "{}"),
-                    call_policy=json.loads(c.call_policy_json or "{}"),
+                    config=parse_json_object(c.config_json),
+                    call_policy=parse_json_object(c.call_policy_json),
                     secret_ref=c.secret_ref,
                     webhook_secret_ref=c.webhook_secret_ref,
                     views=tuple(self._deps.connectors.list_connector_views(c)),
@@ -337,7 +340,7 @@ class CompanyAdminHandler:
         return ConnectorListDto(connectors=tuple(items))
 
     async def register_connector(
-        self, payload: Mapping[str, Any], *, actor_id: str = "board:owner"
+        self, payload: JsonMapping, *, actor_id: str = "board:owner"
     ) -> ConnectorRegistrationDto:
         req, auto_sync = parse_register_connector_payload(
             payload, supports_pinning=self._deps.connectors.adapter_supports_pinning

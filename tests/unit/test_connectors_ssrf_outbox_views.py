@@ -324,7 +324,11 @@ async def test_bounded_view_cache_ttl_lru_and_stale_while_error(tmp_path: pathli
         )
         view = await svc.fetch_view("demo", "summary", params={})
         assert view["layout"] == "metrics"
-        assert view["data"]["items"][0]["value"] == 42
+        view_data = view["data"]
+        assert isinstance(view_data, dict)
+        view_items = view_data["items"]
+        assert isinstance(view_items, list) and isinstance(view_items[0], dict)
+        assert view_items[0]["value"] == 42
     finally:
         state.close()
 
@@ -461,7 +465,9 @@ async def test_wave2_patch_connector_atomic_reject_and_view_cache_invalidation(
             RegisterConnectorInput("demo", "view_cnt", {}, ledger_authority="none", call_policy={})
         )
         first = await svc.fetch_view("demo", "summary", params={})
-        assert first["data"]["items"][0]["value"] == 1
+        first_data = first["data"]
+        assert isinstance(first_data, dict) and isinstance(first_data["items"], list)
+        assert isinstance(first_data["items"][0], dict) and first_data["items"][0]["value"] == 1
 
         # Invalid patches (bad call_policy, unknown key, invalid status) MUST NOT mutate DB.
         for bad_patch in (
@@ -477,7 +483,9 @@ async def test_wave2_patch_connector_atomic_reject_and_view_cache_invalidation(
         # Valid patch invalidates cached views so next fetch_view hits upstream again.
         svc.patch_connector("demo", {"ledger_authority": "simulated"})
         second = await svc.fetch_view("demo", "summary", params={})
-        assert second["data"]["items"][0]["value"] == 2
+        second_data = second["data"]
+        assert isinstance(second_data, dict) and isinstance(second_data["items"], list)
+        assert isinstance(second_data["items"][0], dict) and second_data["items"][0]["value"] == 2
     finally:
         state.close()
 

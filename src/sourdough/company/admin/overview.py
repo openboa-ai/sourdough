@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import itertools
-import json
 import pathlib
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TypedDict, Unpack
 
 from sourdough.company.governance import AuditEventInput, AuditService, OperationalPauseService
 from sourdough.company.handlers.common import paginate_items
@@ -27,18 +26,80 @@ from sourdough.foundation.contracts.events import ConsumerHandle, EventEnvelope,
 from sourdough.foundation.contracts.proxy import AdminSseEvent
 from sourdough.foundation.contracts.repos import RepoBranch, RepoStore
 from sourdough.foundation.contracts.state import StateStore
-from sourdough.foundation.contracts.state_models import BoardAckRecord, WorkItemRecord
+from sourdough.foundation.contracts.state_models import (
+    BoardAckRecord,
+    WorkEntryRecord,
+    WorkItemRecord,
+)
 from sourdough.foundation.contracts.types import Clock, SystemClock, is_board_principal
-from sourdough.foundation.errors import PreconditionFailedError, ValidationFailedError
+from sourdough.foundation.errors import (
+    PreconditionFailedError,
+    SourdoughError,
+    ValidationFailedError,
+)
+from sourdough.foundation.json_codec import (
+    JsonMapping,
+    JsonObject,
+    parse_json_list,
+    parse_json_object,
+)
 from sourdough.foundation.scrubbing import scrub_value
 from sourdough.foundation.telemetry import get_logger
 
 _log = get_logger("sourdough.admin.overview")
 _DAY_NS = 24 * 60 * 60 * 1_000_000_000
+_OVERVIEW_READ_ERRORS = (
+    SourdoughError,
+    OSError,
+    TimeoutError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+    LookupError,
+)
 
 DEFAULT_RING_SIZE = 500
 DEFAULT_SUBSCRIBER_QUEUE_SIZE = 128
 DEFAULT_MAX_SUBSCRIBERS = 64
+
+
+class AdminEventHubOptions(TypedDict, total=False):
+    """Optional consumer, ring-buffer, subscriber-cap, and clock settings for AdminEventHub."""
+
+    consumer_name: str
+    ring_size: int
+    subscriber_queue_size: int
+    max_subscribers: int
+    clock: Clock | None
+
+
+class BriefingReplyRow(TypedDict):
+    """Serialized reply attached to an Executive Briefing entry."""
+
+    entry_id: int
+    author_id: str
+    body: str
+    created_at_ns: int
+
+
+class BriefingItemRow(TypedDict):
+    """Serialized Executive Briefing projection row."""
+
+    entry_id: int
+    work_id: str
+    work_title: str
+    work_kind: str
+    work_status: str
+    health: object
+    outcome_status: str
+    entry_kind: str
+    author_id: str
+    body: str
+    links: list[object]
+    meta: JsonObject
+    created_at_ns: int
+    reply_count: int
+    replies: list[BriefingReplyRow]
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,13 +140,13 @@ class AdminEventHub:
     def __init__(
         self,
         transport: EventTransport,
-        *,
-        consumer_name: str = "admin_sse_hub",
-        ring_size: int = DEFAULT_RING_SIZE,
-        subscriber_queue_size: int = DEFAULT_SUBSCRIBER_QUEUE_SIZE,
-        max_subscribers: int = DEFAULT_MAX_SUBSCRIBERS,
-        clock: Clock | None = None,
+        **opts: Unpack[AdminEventHubOptions],
     ) -> None:
+        consumer_name = opts.get("consumer_name", "admin_sse_hub")
+        ring_size = opts.get("ring_size", DEFAULT_RING_SIZE)
+        subscriber_queue_size = opts.get("subscriber_queue_size", DEFAULT_SUBSCRIBER_QUEUE_SIZE)
+        max_subscribers = opts.get("max_subscribers", DEFAULT_MAX_SUBSCRIBERS)
+        clock = opts.get("clock")
         self._transport = transport
         self._consumer_name = consumer_name
         self._ring: deque[AdminSseEvent] = deque(maxlen=max(1, ring_size))
@@ -279,11 +340,9 @@ def import_legacy_board_ack(
     if not ack_path.is_file():
         return None
     try:
-        raw = json.loads(ack_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = parse_json_object(ack_path.read_text(encoding="utf-8"), strict=True)
+    except (OSError, ValueError) as exc:
         _log.warning("legacy_board_ack_read_failed", path=str(ack_path), error=str(exc))
-        return None
-    if not isinstance(raw, dict):
         return None
     ack_ns = raw.get("ack_at_ns")
     if not isinstance(ack_ns, int) or isinstance(ack_ns, bool) or ack_ns < 0:
@@ -326,8 +385,8 @@ class BoardOverviewDeps:
     config_mgr: ConfigManager
     pause: OperationalPauseService
     audit: AuditService | None = None
-    alerts_provider: Callable[[], Sequence[Mapping[str, Any]]] | None = None
-    budget_status_provider: Callable[[], Mapping[str, Any] | None] | None = None
+    alerts_provider: Callable[[], Sequence[JsonMapping]] | None = None
+    budget_status_provider: Callable[[], JsonMapping | None] | None = None
     clock: Clock | None = None
 
 
@@ -341,7 +400,7 @@ class BoardOverviewReadModel:
     def _safe_branches(self, *, prefix: str = "") -> list[RepoBranch]:
         try:
             return list(self._deps.repo.list_branches(prefix=prefix))
-        except Exception as exc:
+        except _OVERVIEW_READ_ERRORS as exc:
             _log.warning("board_overview_list_branches_failed", prefix=prefix, error=str(exc))
             return []
 
@@ -373,17 +432,17 @@ class BoardOverviewReadModel:
         blocked_work = [w for w in work_items if w.status == "blocked"]
         active_shifts = [s for s in shifts if s.status == "running"]
         failed_shifts = [s for s in shifts[:50] if s.status in {"failed", "timed_out"}]
-        active_alerts: tuple[Mapping[str, Any], ...] = ()
+        active_alerts: tuple[JsonMapping, ...] = ()
         if self._deps.alerts_provider is not None:
             try:
                 active_alerts = tuple(self._deps.alerts_provider())
-            except Exception as exc:
+            except _OVERVIEW_READ_ERRORS as exc:
                 _log.warning("board_overview_alerts_failed", error=str(exc))
-        budget_status: Mapping[str, Any] | None = None
+        budget_status: JsonMapping | None = None
         if self._deps.budget_status_provider is not None:
             try:
                 budget_status = self._deps.budget_status_provider()
-            except Exception as exc:
+            except _OVERVIEW_READ_ERRORS as exc:
                 _log.warning("board_overview_budget_status_failed", error=str(exc))
         return BoardOverviewDto(
             instance_id=cfg.instance_id,
@@ -444,7 +503,7 @@ class BoardOverviewReadModel:
         recent_usage = [u for u in usage if u.recorded_at_ns > effective_since]
         try:
             commits = [c for c in self._deps.repo.log(limit=50) if c.timestamp_ns > effective_since]
-        except Exception as exc:
+        except _OVERVIEW_READ_ERRORS as exc:
             _log.warning("board_digest_repo_log_failed", error=str(exc))
             commits = []
         highlights: list[DigestHighlightDto] = (
@@ -543,18 +602,14 @@ class BoardOverviewReadModel:
             )
             roots = [e for e in raw_entries if e.reply_to_entry_id is None]
             work_cache: dict[str, WorkItemRecord | None] = {}
-            filtered: list[tuple[Any, WorkItemRecord, dict[str, Any]]] = []
+            filtered: list[tuple[WorkEntryRecord, WorkItemRecord, JsonObject]] = []
             for entry in roots:
                 if entry.work_id not in work_cache:
                     work_cache[entry.work_id] = ro.collab.get_work_item(entry.work_id)
                 work = work_cache[entry.work_id]
                 if work is None:
                     continue
-                try:
-                    meta = json.loads(entry.meta_json or "{}")
-                except json.JSONDecodeError:
-                    meta = {}
-                meta_dict = meta if isinstance(meta, dict) else {}
+                meta_dict = parse_json_object(entry.meta_json)
                 audience = meta_dict.get("audience") or (
                     "board" if work.kind == "initiative" else "internal"
                 )
@@ -562,21 +617,21 @@ class BoardOverviewReadModel:
                     continue
                 filtered.append((entry, work, meta_dict))
             replies_all = ro.collab.list_entry_replies([e.entry_id for e, _, _ in filtered])
-            by_root: dict[int, list[Any]] = {}
+            by_root: dict[int, list[WorkEntryRecord]] = {}
             for rep in replies_all:
                 if rep.reply_to_entry_id is not None:
                     by_root.setdefault(rep.reply_to_entry_id, []).append(rep)
             items = _format_briefing_items(filtered, by_root)
-        items.sort(key=lambda x: int(x["created_at_ns"]), reverse=True)
+        items.sort(key=lambda x: x["created_at_ns"], reverse=True)
         page, nxt = paginate_items(items, cursor=cursor, limit=max(1, min(limit, 100)))
         return BriefingListDto(briefings=tuple(page), next_cursor=nxt)
 
 
 def _format_briefing_items(
-    filtered: list[tuple[Any, WorkItemRecord, dict[str, Any]]],
-    by_root: dict[int, list[Any]],
-) -> list[dict[str, Any]]:
-    items: list[dict[str, Any]] = []
+    filtered: list[tuple[WorkEntryRecord, WorkItemRecord, JsonObject]],
+    by_root: dict[int, list[WorkEntryRecord]],
+) -> list[BriefingItemRow]:
+    items: list[BriefingItemRow] = []
     for entry, work, meta_dict in filtered:
         replies = sorted(by_root.get(entry.entry_id, []), key=lambda r: r.created_at_ns)
         items.append(
@@ -591,7 +646,7 @@ def _format_briefing_items(
                 "entry_kind": entry.kind,
                 "author_id": entry.author_id,
                 "body": entry.body,
-                "links": json.loads(entry.links_json or "[]"),
+                "links": parse_json_list(entry.links_json),
                 "meta": meta_dict,
                 "created_at_ns": entry.created_at_ns,
                 "reply_count": len(replies),

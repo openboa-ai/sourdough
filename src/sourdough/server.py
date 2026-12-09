@@ -11,6 +11,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
+import httpx
+
 from sourdough.agent.adapters.acp import AcpAdapter
 from sourdough.agent.consolidation import ConsolidationPlanner
 from sourdough.agent.runner import AgentShiftRunner, ShiftRunnerHooks
@@ -58,6 +60,7 @@ from sourdough.company import (
     import_legacy_board_ack,
 )
 from sourdough.company.connectors.plugin_loader import (
+    LoadedConnectorPlugins,
     discover_connector_plugins,
     resolve_manifest_dirs,
 )
@@ -86,7 +89,8 @@ from sourdough.foundation.contracts.proxy import ActionCallRequest
 from sourdough.foundation.contracts.repos import BranchVerifier, RepoStore
 from sourdough.foundation.contracts.sandbox import SandboxRuntime
 from sourdough.foundation.contracts.secrets import SecretStore
-from sourdough.foundation.errors import NotFoundError
+from sourdough.foundation.contracts.state_models import ConnectorRecord
+from sourdough.foundation.errors import NotFoundError, SourdoughError
 from sourdough.foundation.storage import SqlStateStore
 from sourdough.foundation.telemetry import get_logger
 from sourdough.runtime.proxy import (
@@ -195,7 +199,7 @@ def _build_governance_and_catalog(
     return approvals, validation, catalog
 
 
-def _make_connector_req_ro_fn(loaded: Any) -> Callable[[Any], bool]:
+def _make_connector_req_ro_fn(loaded: LoadedConnectorPlugins) -> Callable[[ConnectorRecord], bool]:
     from sourdough.company.connectors.catalog import requires_explicit_read_only_for_record
     from sourdough.company.connectors.composite import CompositeConnectorAdapter
 
@@ -212,7 +216,7 @@ def _make_connector_req_ro_fn(loaded: Any) -> Callable[[Any], bool]:
 
 
 def _build_connectors_service(
-    loaded: Any,
+    loaded: LoadedConnectorPlugins,
     state: SqlStateStore,
     secrets: SecretStore,
     events: EventTransport,
@@ -680,6 +684,16 @@ def build_control_plane(
     )
 
 
+_LIFECYCLE_BOUNDARY_ERRORS = (
+    SourdoughError,
+    httpx.HTTPError,
+    OSError,
+    TimeoutError,
+    RuntimeError,
+    ValueError,
+)
+
+
 async def _close_event_transport(events: object) -> None:
     close_fn = getattr(events, "close", None)
     if not callable(close_fn):
@@ -688,7 +702,7 @@ async def _close_event_transport(events: object) -> None:
         res = close_fn()
         if inspect.isawaitable(res):
             await res
-    except Exception as exc:
+    except _LIFECYCLE_BOUNDARY_ERRORS as exc:
         get_logger("sourdough.server").warning("event_transport_close_failed", error=str(exc))
 
 
@@ -704,7 +718,7 @@ async def _serve_with_orchestrator(runtime: ControlPlaneRuntime, *, run_loop: bo
                 transitioned_unknown=outbox_report.transitioned_unknown,
                 errors=outbox_report.errors,
             )
-    except Exception as exc:
+    except _LIFECYCLE_BOUNDARY_ERRORS as exc:
         logger.warning("startup_outbox_reconcile_error", error=str(exc))
     await runtime.event_hub.start()
     await runtime.connectors.stream_manager.start()
@@ -723,19 +737,19 @@ async def _serve_with_orchestrator(runtime: ControlPlaneRuntime, *, run_loop: bo
                 await loop_task
             except asyncio.CancelledError:
                 pass
-            except Exception as exc:
+            except _LIFECYCLE_BOUNDARY_ERRORS as exc:
                 logger.warning("orchestrator_stop_failed", error=str(exc))
         try:
             await runtime.connectors.stream_manager.stop()
-        except Exception as exc:
+        except _LIFECYCLE_BOUNDARY_ERRORS as exc:
             logger.warning("connector_stream_stop_failed", error=str(exc))
         try:
             await runtime.connectors.aclose()
-        except Exception as exc:
+        except _LIFECYCLE_BOUNDARY_ERRORS as exc:
             logger.warning("connector_pool_close_failed", error=str(exc))
         try:
             await runtime.event_hub.stop()
-        except Exception as exc:
+        except _LIFECYCLE_BOUNDARY_ERRORS as exc:
             logger.warning("event_hub_stop_failed", error=str(exc))
         await _close_event_transport(runtime.events)
 
@@ -764,7 +778,7 @@ def main() -> int:
             if callable(close_fn) and not inspect.iscoroutinefunction(close_fn):
                 try:
                     close_fn()
-                except Exception as exc:
+                except _LIFECYCLE_BOUNDARY_ERRORS as exc:
                     logger.warning("event_transport_close_failed", error=str(exc))
         runtime.state.close()
     return 0

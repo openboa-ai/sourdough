@@ -1,15 +1,11 @@
-"""Actionable AST architecture guard enforcing 3-tier DIP, pure-core rules, and Python ratchet."""
+"""Actionable AST architecture guard enforcing 3-tier DIP, typed boundaries, and pure-core rules."""
 
 from __future__ import annotations
 
 import ast
-import json
-import os
 import pathlib
 import re
-import subprocess
 import sys
-from collections.abc import Mapping
 from dataclasses import dataclass
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -20,40 +16,8 @@ EVALS_ROOT = REPO_ROOT / "evals"
 TESTS_ROOT = REPO_ROOT / "tests"
 TEMPLATES_ROOT = REPO_ROOT / "templates" / "founding"
 STANDARDS_DOC = "docs/engineering/standards.md"
-PYTHON_RATCHET_REL = "tools/quality/python_ratchet.json"
-PYTHON_RATCHET_PATH = REPO_ROOT / PYTHON_RATCHET_REL
-RATCHET_RUFF_SELECT = "S101,BLE001,ANN401,FBT,PLR0913"
-RATCHET_RUFF_MAX_ARGS = 5
-RATCHET_RULE_CODES: tuple[str, ...] = (
-    "ANN401",
-    "BLE001",
-    "FBT001",
-    "FBT002",
-    "FBT003",
-    "PLR0913",
-    "S101",
-    "domain_any_dict",
-    "domain_raw_json",
-)
 _SHALLOW_SHARD_SUFFIXES: tuple[str, ...] = ("_ops.py", "_inputs.py")
 _ANY_DICT_BASES = frozenset({"dict", "Dict", "Mapping", "MutableMapping"})
-_RATCHET_RULE_FIXES: dict[str, str] = {
-    "S101": "Replace runtime `assert` with an explicit check raising a typed SourdoughError.",
-    "BLE001": "Catch narrow expected exceptions instead of bare `except Exception`.",
-    "ANN401": "Replace `Any` with a concrete type, Protocol, typed union, or `object`.",
-    "FBT001": "Make boolean function parameters keyword-only (after `*`).",
-    "FBT002": "Make defaulted boolean parameters keyword-only (after `*`).",
-    "FBT003": "Pass boolean arguments by keyword instead of positionally.",
-    "PLR0913": "Keep parameter lists <= 5 by grouping cohesive inputs into a frozen dataclass.",
-    "domain_any_dict": (
-        "Replace `dict[str, Any]` / `Mapping[str, Any]` in domain modules with frozen "
-        "dataclasses, typed DTOs, or Pydantic boundary models."
-    ),
-    "domain_raw_json": (
-        "Parse and serialize JSON at the boundary/storage layer instead of calling "
-        "`json.loads`/`json.dumps` inside domain modules."
-    ),
-}
 
 TIER1_PACKAGES = frozenset({"runtime", "agent", "company"})
 DB_MODULES = frozenset({"sqlite3", "sqlalchemy", "alembic"})
@@ -1078,6 +1042,7 @@ def check_source_violations(rel: str, source: str) -> list[str]:
     violations.extend(_check_subprocess_timeouts(rel, tree))
     violations.extend(_check_storage_select_limits(rel, tree))
     violations.extend(_check_no_historical_tags(rel, source))
+    violations.extend(_check_domain_typed_boundaries(rel, tree))
     return violations
 
 
@@ -1139,529 +1104,36 @@ def _is_raw_json_call(node: ast.Call, json_mods: set[str], json_fns: set[str]) -
     )
 
 
-def count_domain_ast_ratchet_in_source(rel: str, source: str) -> dict[str, int]:
-    """Count domain_any_dict and domain_raw_json occurrences in one company/ or agent/ module."""
-    tree = ast.parse(source, filename=rel)
+def _check_domain_typed_boundaries(rel: str, tree: ast.AST) -> list[str]:
+    """Enforce zero dict[str, Any] and zero raw json.loads/json.dumps in company/ and agent/."""
+    top = rel.split("/", 1)[0]
+    if top not in {"company", "agent"}:
+        return []
     any_names = _collect_any_aliases(tree)
     json_mods, json_fns = _collect_json_aliases(tree)
-    any_dict_count = 0
-    raw_json_count = 0
+    violations: list[str] = []
     for node in ast.walk(tree):
+        lineno = getattr(node, "lineno", 1)
         if _is_any_dict_subscript(node, any_names):
-            any_dict_count += 1
+            violations.append(
+                _diag(
+                    f"{rel}:{lineno}",
+                    "Domain module uses untyped `dict[str, Any]` / `Mapping[str, Any]` "
+                    "(domain_any_dict).",
+                    "Use a frozen dataclass, TypedDict, Pydantic model, or JsonObject/JsonMapping "
+                    "from `sourdough.foundation.json_codec`.",
+                )
+            )
         elif isinstance(node, ast.Call) and _is_raw_json_call(node, json_mods, json_fns):
-            raw_json_count += 1
-    out: dict[str, int] = {}
-    if any_dict_count:
-        out["domain_any_dict"] = any_dict_count
-    if raw_json_count:
-        out["domain_raw_json"] = raw_json_count
-    return out
-
-
-def collect_ruff_ratchet_counts(repo_root: pathlib.Path = REPO_ROOT) -> dict[str, dict[str, int]]:
-    """Run Ruff ratchet checks directly (no overlay config) across src/ and external/."""
-    targets = [name for name in ("src", "external") if (repo_root / name).exists()]
-    if not targets:
-        return {}
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "ruff",
-            "check",
-            "--select",
-            RATCHET_RUFF_SELECT,
-            "--config",
-            f"lint.pylint.max-args={RATCHET_RUFF_MAX_ARGS}",
-            "--output-format",
-            "json",
-            "--no-cache",
-            *targets,
-        ],
-        cwd=repo_root,
-        capture_output=True,
-        check=False,
-        text=True,
-        timeout=60.0,
-    )
-    if proc.returncode not in (0, 1):
-        raise RuntimeError(
-            _diag(
-                PYTHON_RATCHET_REL,
-                f"Ruff ratchet invocation failed (exit {proc.returncode}): {proc.stderr.strip()}",
-                "Fix the Ruff configuration or syntax error before re-running.",
-            )
-        )
-    payload = json.loads(proc.stdout or "[]")
-    resolved_root = repo_root.resolve()
-    counts: dict[str, dict[str, int]] = {}
-    for item in payload:
-        raw_code = item.get("code")
-        filename = str(item.get("filename") or "")
-        if not isinstance(raw_code, str) or not raw_code or not filename:
-            msg = str(item.get("message") or "uncoded Ruff diagnostic")
-            raise RuntimeError(
+            violations.append(
                 _diag(
-                    filename or PYTHON_RATCHET_REL,
-                    f"Ruff emitted an uncoded diagnostic during ratchet scan: {msg}",
-                    "Fix the underlying Python syntax or parse error.",
+                    f"{rel}:{lineno}",
+                    "Domain module calls raw `json.loads` / `json.dumps` (domain_raw_json).",
+                    "Use typed helpers from `sourdough.foundation.json_codec` or Pydantic "
+                    "`model_validate_json` / `model_dump_json`.",
                 )
             )
-        rel = pathlib.Path(filename).resolve().relative_to(resolved_root).as_posix()
-        file_counts = counts.setdefault(rel, {})
-        file_counts[raw_code] = file_counts.get(raw_code, 0) + 1
-    return counts
-
-
-def collect_domain_ast_ratchet_counts(
-    repo_root: pathlib.Path = REPO_ROOT,
-) -> dict[str, dict[str, int]]:
-    """Collect domain_any_dict and domain_raw_json counts under company/ and agent/."""
-    counts: dict[str, dict[str, int]] = {}
-    sourdough_dir = repo_root / "src" / "sourdough"
-    for pkg in ("company", "agent"):
-        pkg_dir = sourdough_dir / pkg
-        if not pkg_dir.is_dir():
-            continue
-        for path in sorted(pkg_dir.rglob("*.py")):
-            rel = path.relative_to(repo_root).as_posix()
-            file_counts = count_domain_ast_ratchet_in_source(rel, path.read_text(encoding="utf-8"))
-            if file_counts:
-                counts[rel] = file_counts
-    return counts
-
-
-def collect_python_ratchet_counts(
-    repo_root: pathlib.Path = REPO_ROOT,
-) -> dict[str, dict[str, int]]:
-    """Merge Ruff ratchet counts and domain AST ratchet counts into canonical sorted form."""
-    merged = collect_ruff_ratchet_counts(repo_root)
-    for rel, ast_counts in collect_domain_ast_ratchet_counts(repo_root).items():
-        bucket = merged.setdefault(rel, {})
-        for rule, count in ast_counts.items():
-            bucket[rule] = bucket.get(rule, 0) + count
-    return {rel: dict(sorted(rules.items())) for rel, rules in sorted(merged.items()) if rules}
-
-
-def build_python_ratchet_document(
-    counts: Mapping[str, Mapping[str, int]],
-) -> dict[str, object]:
-    """Serialize canonical python_ratchet.json payload with total_violations checksum."""
-    normalized: dict[str, dict[str, int]] = {
-        rel: {rule: int(n) for rule, n in sorted(rules.items()) if int(n) > 0}
-        for rel, rules in sorted(counts.items())
-    }
-    normalized = {rel: rules for rel, rules in normalized.items() if rules}
-    total = sum(n for rules in normalized.values() for n in rules.values())
-    return {
-        "schema_version": 1,
-        "rules": list(RATCHET_RULE_CODES),
-        "total_violations": total,
-        "files": normalized,
-    }
-
-
-_ALL_ZERO_SHA_RE = re.compile(r"^0+$")
-
-
-def _is_valid_ratchet_file_key(rel: str) -> bool:
-    if "\\" in rel or rel.startswith("/"):
-        return False
-    parts = pathlib.PurePosixPath(rel).parts
-    if not parts or ".." in parts:
-        return False
-    return rel.startswith(("src/", "external/")) and rel.endswith(".py")
-
-
-def _parse_ratchet_rules(
-    baseline: Mapping[str, object],
-    errors: list[str],
-    *,
-    enforce_exact_rules: bool,
-) -> set[str]:
-    rules = baseline.get("rules")
-    if enforce_exact_rules:
-        if rules != list(RATCHET_RULE_CODES):
-            errors.append(
-                _diag(
-                    PYTHON_RATCHET_REL,
-                    "Ratchet rule list does not match canonical RATCHET_RULE_CODES.",
-                    f"Set rules to {list(RATCHET_RULE_CODES)!r}.",
-                )
-            )
-        return set(RATCHET_RULE_CODES)
-    if (
-        not isinstance(rules, list)
-        or not rules
-        or not all(isinstance(r, str) and r for r in rules)
-        or len(set(rules)) != len(rules)
-    ):
-        errors.append(
-            _diag(
-                PYTHON_RATCHET_REL,
-                "Base ratchet 'rules' must be a non-empty list of unique rule codes.",
-                f"Repair 'rules' in {PYTHON_RATCHET_REL}.",
-            )
-        )
-        return set(RATCHET_RULE_CODES)
-    return set(rules)
-
-
-def _parse_ratchet_files(
-    baseline: object,
-    errors: list[str],
-    *,
-    enforce_exact_rules: bool = True,
-) -> dict[str, dict[str, int]]:
-    if not isinstance(baseline, Mapping):
-        errors.append(
-            _diag(
-                PYTHON_RATCHET_REL,
-                f"Ratchet document must be a JSON object, got {type(baseline).__name__}.",
-                f"Restore canonical JSON structure in {PYTHON_RATCHET_REL}.",
-            )
-        )
-        return {}
-    if baseline.get("schema_version") != 1:
-        errors.append(
-            _diag(
-                PYTHON_RATCHET_REL,
-                f"Unsupported schema_version: {baseline.get('schema_version')!r}.",
-                "Set schema_version to 1.",
-            )
-        )
-    allowed_rules = _parse_ratchet_rules(baseline, errors, enforce_exact_rules=enforce_exact_rules)
-    raw_files = baseline.get("files")
-    if not isinstance(raw_files, Mapping):
-        errors.append(
-            _diag(
-                PYTHON_RATCHET_REL,
-                "Missing or invalid 'files' mapping.",
-                "Record per-file rule violation counts under 'files'.",
-            )
-        )
-        return {}
-    parsed: dict[str, dict[str, int]] = {}
-    for rel, rule_map in raw_files.items():
-        if not isinstance(rel, str) or not isinstance(rule_map, Mapping):
-            errors.append(
-                _diag(
-                    PYTHON_RATCHET_REL,
-                    f"Malformed baseline entry for {rel!r}.",
-                    "Map POSIX file paths to {rule: positive_int}.",
-                )
-            )
-            continue
-        if not _is_valid_ratchet_file_key(rel):
-            errors.append(
-                _diag(
-                    f"{PYTHON_RATCHET_REL} ({rel})",
-                    f"Out-of-scope or non-POSIX file key '{rel}'.",
-                    "Restrict ratchet keys to POSIX .py paths under 'src/' or 'external/'.",
-                )
-            )
-        if not rule_map:
-            errors.append(
-                _diag(
-                    f"{PYTHON_RATCHET_REL} ({rel})",
-                    "Empty file entry is forbidden once all debt is zeroed.",
-                    f"Remove '{rel}' from 'files' in {PYTHON_RATCHET_REL}.",
-                )
-            )
-            continue
-        parsed[rel] = _parse_file_rule_counts(rel, rule_map, errors, allowed_rules=allowed_rules)
-    return parsed
-
-
-def _parse_file_rule_counts(
-    rel: str,
-    rule_map: Mapping[object, object],
-    errors: list[str],
-    *,
-    allowed_rules: set[str],
-) -> dict[str, int]:
-    out: dict[str, int] = {}
-    for rule, count in rule_map.items():
-        if (
-            not isinstance(rule, str)
-            or rule not in allowed_rules
-            or isinstance(count, bool)
-            or not isinstance(count, int)
-            or count <= 0
-        ):
-            errors.append(
-                _diag(
-                    f"{PYTHON_RATCHET_REL} ({rel})",
-                    f"Invalid ratchet count entry {rule!r}: {count!r}.",
-                    "Use known rule codes with positive integer counts (remove 0 entries).",
-                )
-            )
-            continue
-        out[rule] = count
-    return out
-
-
-def check_ratchet_parity(
-    baseline: object,
-    actual_files: Mapping[str, Mapping[str, int]],
-) -> list[str]:
-    """Enforce checksum integrity, zero unlisted debt, and exact working-tree ratchet parity."""
-    errors: list[str] = []
-    if not isinstance(baseline, Mapping):
-        _parse_ratchet_files(baseline, errors)
-        return errors
-    base_files = _parse_ratchet_files(baseline, errors, enforce_exact_rules=True)
-    computed_total = sum(n for rules in base_files.values() for n in rules.values())
-    declared_total = baseline.get("total_violations")
-    if isinstance(declared_total, bool) or declared_total != computed_total:
-        errors.append(
-            _diag(
-                PYTHON_RATCHET_REL,
-                f"total_violations checksum mismatch (declared={declared_total!r}, "
-                f"computed={computed_total}).",
-                f"Update total_violations in {PYTHON_RATCHET_REL} to {computed_total}.",
-            )
-        )
-
-    for rel in sorted(set(base_files) | set(actual_files)):
-        base_rules = base_files.get(rel, {})
-        act_rules = actual_files.get(rel, {})
-        unlisted = rel not in base_files
-        for rule in sorted(set(base_rules) | set(act_rules)):
-            base_n = base_rules.get(rule, 0)
-            act_n = act_rules.get(rule, 0)
-            if act_n > base_n:
-                scope_note = " (unlisted file MUST have 0 violations)" if unlisted else ""
-                rule_fix = _RATCHET_RULE_FIXES.get(rule, "Fix the ratchet violation.")
-                errors.append(
-                    _diag(
-                        f"{rel} [{rule}]",
-                        f"Ratchet regression{scope_note}: actual={act_n} > baseline={base_n}.",
-                        f"{rule_fix} Never inflate {PYTHON_RATCHET_REL}.",
-                    )
-                )
-            elif act_n < base_n:
-                action = (
-                    f"remove '{rule}' from '{rel}'"
-                    if act_n == 0
-                    else f"lower '{rel}' [{rule}] from {base_n} to {act_n}"
-                )
-                errors.append(
-                    _diag(
-                        f"{rel} [{rule}]",
-                        f"Ratchet improved: actual={act_n} < baseline={base_n}.",
-                        f"Tighten {PYTHON_RATCHET_REL} ({action}) and update total_violations "
-                        "to lock in the reduction.",
-                    )
-                )
-    return errors
-
-
-def check_ratchet_monotonicity(
-    base_baseline: object,
-    head_baseline: object,
-    *,
-    base_ref: str = "base",
-) -> list[str]:
-    """Enforce target-branch monotonicity: never add files/rules or inflate counts vs base."""
-    errors: list[str] = []
-    base_files = _parse_ratchet_files(base_baseline, errors, enforce_exact_rules=False)
-    head_files = _parse_ratchet_files(head_baseline, errors, enforce_exact_rules=True)
-    if not isinstance(base_baseline, Mapping) or not isinstance(head_baseline, Mapping):
-        return errors
-
-    base_rules_raw = base_baseline.get("rules")
-    head_rules_raw = head_baseline.get("rules")
-    if isinstance(base_rules_raw, list) and isinstance(head_rules_raw, list):
-        dropped = sorted(set(map(str, base_rules_raw)) - set(map(str, head_rules_raw)))
-        if dropped:
-            errors.append(
-                _diag(
-                    PYTHON_RATCHET_REL,
-                    f"Dropped ratchet rules vs '{base_ref}': {', '.join(dropped)}.",
-                    "Restore all base-branch ratchet rules; burn counts down to 0 instead.",
-                )
-            )
-
-    for rel, head_rules in sorted(head_files.items()):
-        if rel not in base_files:
-            errors.append(
-                _diag(
-                    f"{PYTHON_RATCHET_REL} ({rel})",
-                    f"Added new file '{rel}' to ratchet baseline (not present on '{base_ref}').",
-                    "New or moved files MUST have 0 ratchet violations; fix them instead of "
-                    f"adding '{rel}' to {PYTHON_RATCHET_REL}.",
-                )
-            )
-            continue
-        base_rules = base_files[rel]
-        for rule, head_n in sorted(head_rules.items()):
-            base_n = base_rules.get(rule, 0)
-            if head_n > base_n:
-                kind = (
-                    f"added new rule '{rule}' ({head_n})"
-                    if base_n == 0
-                    else f"inflated '{rule}' from {base_n} to {head_n}"
-                )
-                errors.append(
-                    _diag(
-                        f"{PYTHON_RATCHET_REL} ({rel} [{rule}])",
-                        f"Target-branch monotonicity violated vs '{base_ref}': {kind}.",
-                        f"Fix the new '{rule}' violation(s) in '{rel}' and keep "
-                        f"{PYTHON_RATCHET_REL} <= '{base_ref}'.",
-                    )
-                )
-    base_total = base_baseline.get("total_violations")
-    head_total = head_baseline.get("total_violations")
-    if (
-        isinstance(base_total, int)
-        and not isinstance(base_total, bool)
-        and isinstance(head_total, int)
-        and not isinstance(head_total, bool)
-        and head_total > base_total
-    ):
-        errors.append(
-            _diag(
-                PYTHON_RATCHET_REL,
-                f"total_violations increased vs '{base_ref}' ({base_total} -> {head_total}).",
-                "Ratchet totals may only decrease or stay flat.",
-            )
-        )
-    return errors
-
-
-def _resolve_commit_sha(repo_root: pathlib.Path, ref: str) -> str | None:
-    probe = subprocess.run(
-        ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
-        cwd=repo_root,
-        capture_output=True,
-        check=False,
-        text=True,
-        timeout=10.0,
-    )
-    if probe.returncode != 0:
-        return None
-    sha = probe.stdout.strip()
-    return sha or None
-
-
-def _ratchet_matches_head(repo_root: pathlib.Path, rel_path: str) -> bool:
-    diff = subprocess.run(
-        ["git", "diff", "--quiet", "HEAD", "--", rel_path],
-        cwd=repo_root,
-        capture_output=True,
-        check=False,
-        text=True,
-        timeout=10.0,
-    )
-    return diff.returncode == 0
-
-
-def _resolve_base_git_ref(
-    repo_root: pathlib.Path,
-    env: Mapping[str, str],
-) -> str | None:
-    explicit = env.get("SOURDOUGH_RATCHET_BASE_REF", "").strip()
-    if explicit:
-        if _resolve_commit_sha(repo_root, explicit) is None:
-            raise RuntimeError(
-                _diag(
-                    PYTHON_RATCHET_REL,
-                    f"Explicit SOURDOUGH_RATCHET_BASE_REF '{explicit}' could not be resolved.",
-                    "Pass a valid git commit or branch ref in SOURDOUGH_RATCHET_BASE_REF.",
-                )
-            )
-        return explicit
-
-    base_sha = env.get("BASE_SHA", "").strip()
-    if (
-        base_sha
-        and not _ALL_ZERO_SHA_RE.fullmatch(base_sha)
-        and _resolve_commit_sha(repo_root, base_sha) is not None
-    ):
-        return base_sha
-
-    head_sha = _resolve_commit_sha(repo_root, "HEAD")
-    clean_vs_head = head_sha is not None and _ratchet_matches_head(repo_root, PYTHON_RATCHET_REL)
-
-    raw_fallbacks: list[str] = []
-    base_ref = env.get("GITHUB_BASE_REF", "").strip()
-    if base_ref:
-        raw_fallbacks.extend((f"origin/{base_ref}", base_ref))
-    raw_fallbacks.extend(("origin/main", "main", "HEAD^1"))
-
-    for cand in dict.fromkeys(raw_fallbacks):
-        cand_sha = _resolve_commit_sha(repo_root, cand)
-        if cand_sha is None:
-            continue
-        if clean_vs_head and cand_sha == head_sha:
-            continue
-        return cand
-    return None
-
-
-def _load_base_branch_ratchet(
-    repo_root: pathlib.Path = REPO_ROOT,
-    env: Mapping[str, str] | None = None,
-) -> tuple[str, dict[str, object]] | None:
-    effective_env = os.environ if env is None else env
-    base_ref = _resolve_base_git_ref(repo_root, effective_env)
-    if base_ref is None:
-        return None
-    ls_tree = subprocess.run(
-        ["git", "ls-tree", "--name-only", base_ref, "--", PYTHON_RATCHET_REL],
-        cwd=repo_root,
-        capture_output=True,
-        check=False,
-        text=True,
-        timeout=10.0,
-    )
-    if ls_tree.returncode != 0:
-        raise RuntimeError(
-            _diag(
-                PYTHON_RATCHET_REL,
-                f"git ls-tree failed for '{base_ref}': {ls_tree.stderr.strip()}",
-                "Ensure the target base git ref is valid and readable.",
-            )
-        )
-    if not ls_tree.stdout.strip():
-        return None
-    proc = subprocess.run(
-        ["git", "show", f"{base_ref}:{PYTHON_RATCHET_REL}"],
-        cwd=repo_root,
-        capture_output=True,
-        check=False,
-        text=True,
-        timeout=10.0,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(
-            _diag(
-                PYTHON_RATCHET_REL,
-                f"Failed to read '{base_ref}:{PYTHON_RATCHET_REL}': {proc.stderr.strip()}",
-                "Verify git history integrity for the base ratchet baseline.",
-            )
-        )
-    try:
-        loaded = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(
-            _diag(
-                PYTHON_RATCHET_REL,
-                f"Corrupt JSON in '{base_ref}:{PYTHON_RATCHET_REL}': {exc}",
-                f"Fix the corrupted base baseline JSON in {PYTHON_RATCHET_REL}.",
-            )
-        ) from exc
-    if not isinstance(loaded, dict):
-        raise TypeError(
-            _diag(
-                PYTHON_RATCHET_REL,
-                f"Base baseline '{base_ref}:{PYTHON_RATCHET_REL}' must be a JSON object.",
-                f"Restore canonical JSON object structure in {PYTHON_RATCHET_REL}.",
-            )
-        )
-    return (base_ref, loaded)
+    return violations
 
 
 def test_src_architecture_boundaries() -> None:
@@ -1675,6 +1147,11 @@ def test_src_architecture_boundaries() -> None:
         "apps/client/src/external",
         "apps/client/src/external/ must be removed.",
         "Render external views through generic Plane 1 App Views instead of client plugins.",
+    )
+    assert not (REPO_ROOT / "tools" / "quality" / "python_ratchet.json").exists(), _diag(
+        "tools/quality/python_ratchet.json",
+        "Retired Python ratchet file must not be re-introduced.",
+        "Keep S101/BLE001/ANN401/FBT/PLR0913<=5 and domain typed boundaries at zero tolerance.",
     )
     all_violations: list[str] = []
     for path in sorted(SRC_ROOT.rglob("*.py")):
@@ -1705,25 +1182,6 @@ def test_top_level_external_architecture_boundaries() -> None:
     assert not all_violations, "Top-level external/ boundary violations:\n" + "\n".join(
         all_violations
     )
-
-
-def test_python_ratchet_parity_and_monotonicity() -> None:
-    """Enforce exact Python ratchet parity and target-branch monotonicity."""
-    assert PYTHON_RATCHET_PATH.is_file(), _diag(
-        PYTHON_RATCHET_REL,
-        "Python ratchet baseline file is missing.",
-        f"Commit a valid {PYTHON_RATCHET_REL} baseline matching current src/ and external/.",
-    )
-    baseline = json.loads(PYTHON_RATCHET_PATH.read_text(encoding="utf-8"))
-    actual = collect_python_ratchet_counts(REPO_ROOT)
-    parity_errors = check_ratchet_parity(baseline, actual)
-    assert not parity_errors, "Python ratchet parity violations:\n" + "\n".join(parity_errors)
-
-    base_info = _load_base_branch_ratchet(REPO_ROOT)
-    if base_info is not None:
-        base_ref, base_baseline = base_info
-        mono_errors = check_ratchet_monotonicity(base_baseline, baseline, base_ref=base_ref)
-        assert not mono_errors, "Python ratchet monotonicity violations:\n" + "\n".join(mono_errors)
 
 
 def test_evals_zero_src_imports() -> None:
@@ -1782,8 +1240,8 @@ def test_sandbox_dockerfile_bundles_all_sdk_modules() -> None:
     )
 
 
-def test_ratchet_and_shallow_shard_self_tests(tmp_path: pathlib.Path) -> None:
-    """Self-test shallow-shard ban, live ratchet detection, tightening, and base monotonicity."""
+def test_shallow_shard_and_domain_typed_boundary_self_tests() -> None:
+    """Self-test shallow-shard ban and zero-tolerance domain_any_dict / domain_raw_json guards."""
     # 1. Shallow shard filename ban (*_ops.py / *_inputs.py) fails with HOW TO FIX:
     ops_errs = check_source_violations("company/work_ops.py", "x = 1\n")
     inputs_errs = check_source_violations("company/shift_inputs.py", "x = 1\n")
@@ -1791,235 +1249,42 @@ def test_ratchet_and_shallow_shard_self_tests(tmp_path: pathlib.Path) -> None:
     assert inputs_errs and "HOW TO FIX:" in inputs_errs[0] and STANDARDS_DOC in inputs_errs[0]
     assert not check_source_violations("company/operations.py", "x = 1\n")
 
-    # 2. Live Ruff + AST ratchet detection catches BLE001, S101, domain_any_dict, domain_raw_json
-    mini_src = tmp_path / "src" / "sourdough" / "company"
-    mini_src.mkdir(parents=True)
-    (mini_src / "leaky.py").write_text(
-        "from typing import Any\n"
+    # 2. Zero-tolerance domain_any_dict (including aliased Any) and domain_raw_json in company/agent
+    leaky_src = (
+        "from typing import Any as AnyVal\n"
+        "from collections.abc import Mapping\n"
         "import json\n"
-        "def bad(payload: dict[str, Any]) -> object:\n"
-        "    assert payload\n"
-        "    try:\n"
-        "        return json.loads('{}')\n"
-        "    except Exception:\n"
-        "        return None\n",
-        encoding="utf-8",
+        "from json import dumps as dump_raw\n"
+        "def bad(a: dict[str, AnyVal], b: Mapping[str, AnyVal]) -> str:\n"
+        "    parsed = json.loads('{}')\n"
+        "    return dump_raw(parsed)\n"
     )
-    actual = collect_python_ratchet_counts(tmp_path)
-    rel = "src/sourdough/company/leaky.py"
-    assert actual[rel]["S101"] == 1
-    assert actual[rel]["BLE001"] == 1
-    assert actual[rel]["domain_any_dict"] == 1
-    assert actual[rel]["domain_raw_json"] == 1
-
-    empty_baseline = build_python_ratchet_document({})
-    reg_errors = check_ratchet_parity(empty_baseline, actual)
-    assert any("BLE001" in e and "HOW TO FIX:" in e and STANDARDS_DOC in e for e in reg_errors)
-    assert any("S101" in e and "HOW TO FIX:" in e and STANDARDS_DOC in e for e in reg_errors)
-    assert any("domain_any_dict" in e and "HOW TO FIX:" in e for e in reg_errors)
-    assert any("unlisted file MUST have 0 violations" in e for e in reg_errors)
-
-    # 3. Tightening below baseline fails and prompts to lower baseline
-    seeded = build_python_ratchet_document({rel: {"BLE001": 2, "S101": 1}})
-    tighter_actual = {rel: {"BLE001": 1}}
-    tighten_errors = check_ratchet_parity(seeded, tighter_actual)
-    assert len(tighten_errors) == 2
-    assert all("HOW TO FIX:" in e and "Tighten" in e for e in tighten_errors)
-
-    # 4. Checksum mismatch fails closed
-    tampered = dict(seeded)
-    tampered["total_violations"] = 999
-    checksum_errors = check_ratchet_parity(tampered, {rel: {"BLE001": 2, "S101": 1}})
-    assert any("checksum mismatch" in e and "HOW TO FIX:" in e for e in checksum_errors)
-
-    # 5. Target-branch monotonicity rejects inflated counts, new rules, new files, & dropped rules
-    base = build_python_ratchet_document({rel: {"BLE001": 2}})
-    inflated = build_python_ratchet_document({rel: {"BLE001": 3}})
-    new_rule = build_python_ratchet_document({rel: {"BLE001": 2, "S101": 1}})
-    new_file = build_python_ratchet_document(
-        {rel: {"BLE001": 2}, "src/sourdough/company/other.py": {"BLE001": 1}}
+    errs = check_source_violations("company/leaky.py", leaky_src)
+    assert (
+        sum("domain_any_dict" in e and "HOW TO FIX:" in e and STANDARDS_DOC in e for e in errs) == 2
     )
-    dropped_rule = dict(base)
-    dropped_rule["rules"] = [r for r in RATCHET_RULE_CODES if r != "BLE001"]
-    lowered = build_python_ratchet_document({rel: {"BLE001": 1}})
-    assert any("HOW TO FIX:" in e for e in check_ratchet_monotonicity(base, inflated))
-    assert any("HOW TO FIX:" in e for e in check_ratchet_monotonicity(base, new_rule))
-    assert any("HOW TO FIX:" in e for e in check_ratchet_monotonicity(base, new_file))
-    assert any("Dropped ratchet rules" in e for e in check_ratchet_monotonicity(base, dropped_rule))
-    assert not check_ratchet_monotonicity(base, lowered)
-    assert not check_ratchet_monotonicity(base, base)
-
-    # 6. End-to-end git base-branch resolution via git show <base>:tools/quality/python_ratchet.json
-    git_repo = tmp_path / "git_demo"
-    git_repo.mkdir()
-    git_env = {
-        **os.environ,
-        "GIT_AUTHOR_NAME": "test",
-        "GIT_AUTHOR_EMAIL": "test@example.com",
-        "GIT_COMMITTER_NAME": "test",
-        "GIT_COMMITTER_EMAIL": "test@example.com",
-    }
-    subprocess.run(["git", "init", "-q"], cwd=git_repo, env=git_env, check=True, timeout=10.0)
-    (git_repo / "README.md").write_text("seed\n", encoding="utf-8")
-    subprocess.run(["git", "add", "."], cwd=git_repo, env=git_env, check=True, timeout=10.0)
-    subprocess.run(
-        ["git", "commit", "-q", "-m", "initial"],
-        cwd=git_repo,
-        env=git_env,
-        check=True,
-        timeout=10.0,
-    )
-    pre_ratchet_sha = subprocess.check_output(
-        ["git", "rev-parse", "HEAD"], cwd=git_repo, env=git_env, text=True, timeout=10.0
-    ).strip()
-    assert _load_base_branch_ratchet(git_repo, env={"BASE_SHA": pre_ratchet_sha}) is None
-
-    ratchet_file = git_repo / PYTHON_RATCHET_REL
-    ratchet_file.parent.mkdir(parents=True)
-    ratchet_file.write_text(json.dumps(base) + "\n", encoding="utf-8")
-    subprocess.run(["git", "add", "."], cwd=git_repo, env=git_env, check=True, timeout=10.0)
-    subprocess.run(
-        ["git", "commit", "-q", "-m", "base"], cwd=git_repo, env=git_env, check=True, timeout=10.0
-    )
-    base_sha = subprocess.check_output(
-        ["git", "rev-parse", "HEAD"], cwd=git_repo, env=git_env, text=True, timeout=10.0
-    ).strip()
-    loaded_base = _load_base_branch_ratchet(git_repo, env={"BASE_SHA": base_sha})
-    assert loaded_base is not None
-    assert loaded_base[0] == base_sha
-    assert loaded_base[1] == base
-
-    # 7. Edge-case hardening proofs: empty file entry, non-dict JSON, out-of-scope keys,
-    #    forward-compatible rule addition, Any aliases, all-zero BASE_SHA, & corrupt base JSON.
-    empty_file_doc = build_python_ratchet_document({})
-    empty_file_doc["files"] = {"src/sourdough/company/empty.py": {}}
-    empty_errs = check_ratchet_parity(empty_file_doc, {})
-    assert any("Empty file entry" in e and "HOW TO FIX:" in e for e in empty_errs)
-
-    out_of_scope_doc = build_python_ratchet_document({})
-    out_of_scope_doc["files"] = {"tests/unit/fake.py": {"BLE001": 1}}
-    out_of_scope_doc["total_violations"] = 1
-    scope_errs = check_ratchet_parity(out_of_scope_doc, {})
-    assert any("Out-of-scope" in e and "HOW TO FIX:" in e for e in scope_errs)
-
-    non_dict_errs = check_ratchet_parity(["not", "a", "dict"], {})
-    assert any("JSON object" in e and "HOW TO FIX:" in e for e in non_dict_errs)
-
-    older_base = {
-        "schema_version": 1,
-        "rules": list(RATCHET_RULE_CODES[:-1]),
-        "total_violations": 1,
-        "files": {rel: {"BLE001": 1}},
-    }
-    stricter_head = build_python_ratchet_document({rel: {"BLE001": 1}})
-    assert not check_ratchet_monotonicity(older_base, stricter_head)
-
-    alias_counts = count_domain_ast_ratchet_in_source(
-        "src/sourdough/company/aliased.py",
-        "from typing import Any as AnyVal\ndef f(x: dict[str, AnyVal]) -> None:\n    return\n",
-    )
-    assert alias_counts == {"domain_any_dict": 1}
-
-    # Commit corrupt JSON to verify all-zero BASE_SHA fallback and fail-closed base loading
-    ratchet_file.write_text("{corrupt json", encoding="utf-8")
-    subprocess.run(["git", "add", "."], cwd=git_repo, env=git_env, check=True, timeout=10.0)
-    subprocess.run(
-        ["git", "commit", "-q", "-m", "corrupt-ratchet"],
-        cwd=git_repo,
-        env=git_env,
-        check=True,
-        timeout=10.0,
-    )
-    corrupt_sha = subprocess.check_output(
-        ["git", "rev-parse", "HEAD"], cwd=git_repo, env=git_env, text=True, timeout=10.0
-    ).strip()
-
-    # All-zero BASE_SHA + unresolvable GITHUB_BASE_REF falls back to HEAD^1 (which is valid base)
-    fallback_loaded = _load_base_branch_ratchet(
-        git_repo,
-        env={"BASE_SHA": "0" * 40, "GITHUB_BASE_REF": "nonexistent-branch"},
-    )
-    assert fallback_loaded is not None
-    assert fallback_loaded[1] == base
-
-    # Corrupt JSON on an existing base ratchet file MUST fail closed with HOW TO FIX:
-    corrupt_failed = False
-    try:
-        _load_base_branch_ratchet(git_repo, env={"BASE_SHA": corrupt_sha})
-    except RuntimeError as exc:
-        corrupt_failed = "Corrupt JSON" in str(exc) and "HOW TO FIX:" in str(exc)
-    assert corrupt_failed
-
-
-def test_ratchet_base_resolution_on_push_to_main(tmp_path: pathlib.Path) -> None:
-    """Verify push-to-main resolves pre-push BASE_SHA or HEAD^1 rather than HEAD itself."""
-    git_repo = tmp_path / "push_main_repo"
-    git_repo.mkdir()
-    git_env = {
-        **os.environ,
-        "GIT_AUTHOR_NAME": "test",
-        "GIT_AUTHOR_EMAIL": "test@example.com",
-        "GIT_COMMITTER_NAME": "test",
-        "GIT_COMMITTER_EMAIL": "test@example.com",
-    }
-    subprocess.run(
-        ["git", "init", "-q", "-b", "main"], cwd=git_repo, env=git_env, check=True, timeout=10.0
+    assert (
+        sum("domain_raw_json" in e and "HOW TO FIX:" in e and STANDARDS_DOC in e for e in errs) == 2
     )
 
-    rel = "src/sourdough/company/leaky.py"
-    base_doc = build_python_ratchet_document({rel: {"BLE001": 2}})
-    inflated_doc = build_python_ratchet_document({rel: {"BLE001": 3}})
-    ratchet_file = git_repo / PYTHON_RATCHET_REL
-    ratchet_file.parent.mkdir(parents=True)
-    ratchet_file.write_text(json.dumps(base_doc) + "\n", encoding="utf-8")
-    subprocess.run(["git", "add", "."], cwd=git_repo, env=git_env, check=True, timeout=10.0)
-    subprocess.run(
-        ["git", "commit", "-q", "-m", "base"], cwd=git_repo, env=git_env, check=True, timeout=10.0
+    agent_errs = check_source_violations(
+        "agent/leaky.py",
+        "from typing import Any\ndef f(x: dict[str, Any]) -> None:\n    return\n",
     )
-    pre_push_sha = subprocess.check_output(
-        ["git", "rev-parse", "HEAD"], cwd=git_repo, env=git_env, text=True, timeout=10.0
-    ).strip()
+    assert any("domain_any_dict" in e and "HOW TO FIX:" in e for e in agent_errs)
 
-    # Commit an inflated ratchet directly on main and point origin/main to HEAD (simulating push).
-    ratchet_file.write_text(json.dumps(inflated_doc) + "\n", encoding="utf-8")
-    subprocess.run(["git", "add", "."], cwd=git_repo, env=git_env, check=True, timeout=10.0)
-    subprocess.run(
-        ["git", "commit", "-q", "-m", "inflate"],
-        cwd=git_repo,
-        env=git_env,
-        check=True,
-        timeout=10.0,
+    # 3. Clean typed JSON codec and dict[str, object] pass cleanly in company/ & foundation/
+    clean_src = (
+        "from sourdough.foundation.json_codec import JsonObject, dump_json, parse_json_object\n"
+        "def ok(raw: str) -> tuple[JsonObject, str]:\n"
+        "    obj = parse_json_object(raw)\n"
+        "    return obj, dump_json(obj)\n"
     )
-    pushed_sha = subprocess.check_output(
-        ["git", "rev-parse", "HEAD"], cwd=git_repo, env=git_env, text=True, timeout=10.0
-    ).strip()
-    subprocess.run(
-        ["git", "update-ref", "refs/remotes/origin/main", pushed_sha],
-        cwd=git_repo,
-        env=git_env,
-        check=True,
-        timeout=10.0,
+    assert not check_source_violations("company/clean.py", clean_src)
+    assert not check_source_violations(
+        "foundation/json_codec.py",
+        "import json\ndef load(s: str) -> object:\n    return json.loads(s)\n",
     )
-
-    # 1. Push with BASE_SHA (= github.event.before) compares against pre_push_sha and fails.
-    via_base_sha = _load_base_branch_ratchet(git_repo, env={"BASE_SHA": pre_push_sha})
-    assert via_base_sha is not None
-    assert via_base_sha[0] == pre_push_sha
-    assert check_ratchet_monotonicity(via_base_sha[1], inflated_doc, base_ref=via_base_sha[0])
-
-    # 2. Push without BASE_SHA skips origin/main & main (equal to HEAD) and compares against HEAD^1.
-    via_fallback = _load_base_branch_ratchet(git_repo, env={})
-    assert via_fallback is not None
-    assert via_fallback[0] == "HEAD^1"
-    assert check_ratchet_monotonicity(via_fallback[1], inflated_doc, base_ref=via_fallback[0])
-
-    # 3. Uncommitted working-tree edit on main keeps origin/main (= HEAD) as prior baseline.
-    dirty_doc = build_python_ratchet_document({rel: {"BLE001": 4}})
-    ratchet_file.write_text(json.dumps(dirty_doc) + "\n", encoding="utf-8")
-    via_dirty = _load_base_branch_ratchet(git_repo, env={})
-    assert via_dirty is not None
-    assert via_dirty[0] == "origin/main"
-    assert check_ratchet_monotonicity(via_dirty[1], dirty_doc, base_ref=via_dirty[0])
 
 
 def test_guard_catches_cross_tier_and_sdk_and_pure_clock_violations() -> None:

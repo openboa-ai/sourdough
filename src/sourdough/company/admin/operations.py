@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-import json
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
 
 from sourdough.company.admin.oauth import ConnectorOAuthService
 from sourdough.company.admin.overview import BoardOverviewReadModel, is_board_escalated_work
 from sourdough.company.admin.production import AdminProductionDeps, CompanyAdminProductionOps
 from sourdough.company.admin.recovery import (
     MAX_REPO_TEXT_BYTES,
+    AdminRepoWriteInput,
     BoardRecoveryOps,
     RepoAdminContext,
 )
@@ -47,7 +46,7 @@ from sourdough.foundation.contracts.admin import (
     ShiftTranscriptDto,
 )
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
-from sourdough.foundation.contracts.execution import SessionStore
+from sourdough.foundation.contracts.execution import SessionRecord, SessionStore
 from sourdough.foundation.contracts.proxy import PauseGuard
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore
@@ -65,12 +64,11 @@ from sourdough.foundation.errors import (
     ValidationFailedError,
 )
 from sourdough.foundation.inbox_payload import InboxPayloadEnvelope, encode_inbox_payload
+from sourdough.foundation.json_codec import JsonMapping, JsonObject, json_dict, parse_json_object
 from sourdough.foundation.scrubbing import scrub_value
 
 
-def _serialize_shift(
-    shift: ShiftRecord, *, receipt: Mapping[str, Any] | None = None
-) -> dict[str, Any]:
+def _serialize_shift(shift: ShiftRecord, *, receipt: JsonMapping | None = None) -> JsonObject:
     return {
         "shift_id": shift.shift_id,
         "agent_id": shift.agent_id,
@@ -89,13 +87,12 @@ def _serialize_shift(
     }
 
 
-def _extract_receipt(session_rows: Any) -> dict[str, Any] | None:
+def _extract_receipt(session_rows: Sequence[SessionRecord]) -> JsonObject | None:
     for rec in reversed(session_rows):
         if rec.kind == "shift_end":
             raw = rec.data.get("receipt")
             if isinstance(raw, Mapping):
-                scrubbed = scrub_value(dict(raw))
-                return scrubbed if isinstance(scrubbed, dict) else dict(raw)
+                return scrub_value(json_dict(raw))
     return None
 
 
@@ -152,11 +149,13 @@ class CompanyAdminAuditOps:
     ) -> RepoFileWriteDto:
         return await _write_repo_file(
             self._repo_ctx(),
-            path,
-            content,
-            expected_blob_sha=expected_blob_sha,
-            message=message,
-            actor_id=actor_id,
+            AdminRepoWriteInput(
+                path=path,
+                content=content,
+                expected_blob_sha=expected_blob_sha,
+                message=message,
+                actor_id=actor_id,
+            ),
         )
 
     async def list_repo_log(
@@ -268,7 +267,7 @@ class CompanyAdminAuditOps:
                     "outcome": a.outcome,
                     "reason_code": a.reason_code,
                     "trace_id": a.trace_id,
-                    "metadata": json.loads(a.metadata_redacted_json or "{}"),
+                    "metadata": parse_json_object(a.metadata_redacted_json),
                 }
                 for a in audit_rows
             ),

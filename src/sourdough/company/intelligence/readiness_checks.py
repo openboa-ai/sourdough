@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 from sourdough.company.connectors.catalog import (
     deserialize_action_specs,
@@ -32,6 +32,7 @@ from sourdough.foundation.contracts.connector_manifest import parse_target_bindi
 from sourdough.foundation.contracts.state import DerivedAccountBalance
 from sourdough.foundation.contracts.state_models import ConnectorRecord
 from sourdough.foundation.errors import ValidationFailedError
+from sourdough.foundation.json_codec import parse_json_object
 from sourdough.foundation.protected_paths import (
     ORACLE_PATH_PREFIX,
     PROTECTED_PATHS_CONFIG_FILE,
@@ -39,28 +40,31 @@ from sourdough.foundation.protected_paths import (
 )
 
 
-def _det(
-    check_id: str,
-    pillar_id: str,
-    level: ReadinessLevel,
-    passed: bool,
-    title: str,
-    detail: str,
-    meta: tuple[CheckSeverity, CheckScope, str, str] = ("warning", "company", "", ""),
-) -> ReadinessCheckResult:
-    severity, scope, target_path, rem = meta
+@dataclass(frozen=True, slots=True)
+class _DetSpec:
+    check_id: str
+    pillar_id: str
+    level: ReadinessLevel
+    title: str
+    severity: CheckSeverity = "warning"
+    scope: CheckScope = "company"
+    target_path: str = ""
+    remediation_prompt: str = ""
+
+
+def _det(spec: _DetSpec, *, passed: bool, detail: str) -> ReadinessCheckResult:
     return ReadinessCheckResult(
-        check_id=check_id,
-        pillar_id=pillar_id,
-        level=level,
-        scope=scope,
+        check_id=spec.check_id,
+        pillar_id=spec.pillar_id,
+        level=spec.level,
+        scope=spec.scope,
         mode="deterministic",
         status="passed" if passed else "failed",
-        severity=severity,
-        title=title,
+        severity=spec.severity,
+        title=spec.title,
         detail=detail,
-        target_path=target_path,
-        remediation_prompt=rem,
+        target_path=spec.target_path,
+        remediation_prompt=spec.remediation_prompt,
     )
 
 
@@ -71,48 +75,60 @@ def _eval_l1_checks(ctx: ReadinessProbeContext) -> list[ReadinessCheckResult]:
     has_team = bool(ctx.active_agents) and exec_id in active_ids
     return [
         _det(
-            "charter_present",
-            "charter_authority",
-            "L1",
-            len(charter) >= 20,
-            "Company CHARTER.md authored",
-            f"CHARTER.md present ({len(charter)} chars)."
+            _DetSpec(
+                "charter_present",
+                "charter_authority",
+                "L1",
+                "Company CHARTER.md authored",
+                severity="danger",
+                target_path="CHARTER.md",
+                remediation_prompt="Author /repo/CHARTER.md with mission and scope.",
+            ),
+            passed=len(charter) >= 20,
+            detail=f"CHARTER.md present ({len(charter)} chars)."
             if len(charter) >= 20
             else "CHARTER.md is missing or shorter than 20 characters.",
-            ("danger", "company", "CHARTER.md", "Author /repo/CHARTER.md with mission and scope."),
         ),
         _det(
-            "active_team_present",
-            "work_discipline",
-            "L1",
-            has_team,
-            "Active executive and founding team staffed",
-            f"{len(ctx.active_agents)} active agent(s) including executive '{exec_id}'."
+            _DetSpec(
+                "active_team_present",
+                "work_discipline",
+                "L1",
+                "Active executive and founding team staffed",
+                severity="danger",
+                remediation_prompt=f"Bootstrap or hire active executive '{exec_id}'.",
+            ),
+            passed=has_team,
+            detail=f"{len(ctx.active_agents)} active agent(s) including executive '{exec_id}'."
             if has_team
             else f"Active executive '{exec_id}' missing ({len(ctx.active_agents)} active).",
-            ("danger", "company", "", f"Bootstrap or hire active executive '{exec_id}'."),
         ),
         _det(
-            "repo_available",
-            "runtime_portability",
-            "L1",
-            ctx.repo_available and ctx.has_commits,
-            "Authoritative Git repository initialized",
-            f"Repository available on '{ctx.default_branch}' with commits."
+            _DetSpec(
+                "repo_available",
+                "runtime_portability",
+                "L1",
+                "Authoritative Git repository initialized",
+                severity="danger",
+                remediation_prompt="Initialize company repository and commit initial layout.",
+            ),
+            passed=ctx.repo_available and ctx.has_commits,
+            detail=f"Repository available on '{ctx.default_branch}' with commits."
             if ctx.repo_available and ctx.has_commits
             else f"Repo unavailable or empty ({ctx.repo_error or 'no commits'}).",
-            ("danger", "company", "", "Initialize company repository and commit initial layout."),
         ),
         _det(
-            "state_and_audit_active",
-            "observability_health",
-            "L1",
-            len(ctx.policies) >= 1,
-            "Policy registry and audit trail seeded",
-            f"{len(ctx.policies)} policy document(s) registered."
+            _DetSpec(
+                "state_and_audit_active",
+                "observability_health",
+                "L1",
+                "Policy registry and audit trail seeded",
+                remediation_prompt="Seed least-privilege IAM policies for active employees.",
+            ),
+            passed=len(ctx.policies) >= 1,
+            detail=f"{len(ctx.policies)} policy document(s) registered."
             if ctx.policies
             else "No IAM policy documents exist yet.",
-            ("warning", "company", "", "Seed least-privilege IAM policies for active employees."),
         ),
     ]
 
@@ -121,13 +137,17 @@ def _check_protected_paths(ctx: ReadinessProbeContext) -> ReadinessCheckResult:
     raw = ctx.repo_texts.get(PROTECTED_PATHS_CONFIG_FILE)
     if raw is None:
         return _det(
-            "protected_paths_configured",
-            "charter_authority",
-            "L2",
-            True,
-            "Board-only protected paths valid",
-            "Built-in defaults active (CHARTER.md, .sourdough/checks.json, oracles).",
-            ("danger", "company", PROTECTED_PATHS_CONFIG_FILE, "Customize protected paths."),
+            _DetSpec(
+                "protected_paths_configured",
+                "charter_authority",
+                "L2",
+                "Board-only protected paths valid",
+                severity="danger",
+                target_path=PROTECTED_PATHS_CONFIG_FILE,
+                remediation_prompt="Customize protected paths.",
+            ),
+            passed=True,
+            detail="Built-in defaults active (CHARTER.md, .sourdough/checks.json, oracles).",
         )
     try:
         globs = parse_protected_paths_config(raw.encode())
@@ -137,13 +157,17 @@ def _check_protected_paths(ctx: ReadinessProbeContext) -> ReadinessCheckResult:
         ok = False
         detail = exc.message
     return _det(
-        "protected_paths_configured",
-        "charter_authority",
-        "L2",
-        ok,
-        "Board-only protected paths valid",
-        detail,
-        ("danger", "company", PROTECTED_PATHS_CONFIG_FILE, "Fix protected_paths.json syntax."),
+        _DetSpec(
+            "protected_paths_configured",
+            "charter_authority",
+            "L2",
+            "Board-only protected paths valid",
+            severity="danger",
+            target_path=PROTECTED_PATHS_CONFIG_FILE,
+            remediation_prompt="Fix protected_paths.json syntax.",
+        ),
+        passed=ok,
+        detail=detail,
     )
 
 
@@ -156,13 +180,13 @@ def _connector_requires_explicit_read_only(
         return True
     if conn.adapter_type == "composite":
         try:
-            raw = json.loads(conn.config_json or "{}")
-        except json.JSONDecodeError:
+            raw = parse_json_object(conn.config_json or "{}", strict=True)
+        except ValueError:
             return True
-        if isinstance(raw, dict):
-            outbound = (raw.get("channels") or {}).get("outbound")
-            if isinstance(outbound, dict) and outbound.get("driver") == "mcp":
-                return True
+        channels = raw.get("channels")
+        outbound = channels.get("outbound") if isinstance(channels, dict) else None
+        if isinstance(outbound, dict) and outbound.get("driver") == "mcp":
+            return True
     return False
 
 
@@ -194,9 +218,9 @@ def _check_connector_egress_l2(ctx: ReadinessProbeContext) -> ReadinessCheckResu
         if conn.status != "active":
             continue
         try:
-            pol = parse_call_policy(json.loads(conn.call_policy_json or "{}"))
+            pol = parse_call_policy(parse_json_object(conn.call_policy_json or "{}", strict=True))
             parse_target_binding(conn.target_binding_json)
-        except ValidationFailedError, json.JSONDecodeError, TypeError, ValueError:
+        except ValidationFailedError, TypeError, ValueError:
             issues.append(f"{conn.name}: invalid call_policy or target_binding")
             continue
         if not pol.allowed_hosts:
@@ -209,20 +233,21 @@ def _check_connector_egress_l2(ctx: ReadinessProbeContext) -> ReadinessCheckResu
             )
     active_cnt = len([c for c in ctx.connectors if c.status == "active"])
     return _det(
-        "connector_egress_safe",
-        "connector_egress",
-        "L2",
-        not issues,
-        "Active connector egress allowlists safe",
-        f"All {active_cnt} active connector(s) comply with egress hygiene."
+        _DetSpec(
+            "connector_egress_safe",
+            "connector_egress",
+            "L2",
+            "Active connector egress allowlists safe",
+            severity="danger",
+            remediation_prompt=(
+                "Set allowed_hosts and disable HTTP/private IPs "
+                "on authoritative/mutating connectors."
+            ),
+        ),
+        passed=not issues,
+        detail=f"All {active_cnt} active connector(s) comply with egress hygiene."
         if not issues
         else "; ".join(issues[:5]),
-        (
-            "danger",
-            "company",
-            "",
-            "Set allowed_hosts and disable HTTP/private IPs on authoritative/mutating connectors.",
-        ),
     )
 
 
@@ -234,41 +259,51 @@ def _eval_l2_checks(ctx: ReadinessProbeContext) -> list[ReadinessCheckResult]:
     secrets_ok = ctx.config.secrets.backend in {"file", "keychain"}
     return [
         _det(
-            "sandbox_isolation_hardened",
-            "runtime_portability",
-            "L2",
-            sbx_ok,
-            "Plane 2 sandbox network/filesystem isolation hardened",
-            "Sandbox available with read_only_root=true, allow_network=false, frozen=true."
+            _DetSpec(
+                "sandbox_isolation_hardened",
+                "runtime_portability",
+                "L2",
+                "Plane 2 sandbox network/filesystem isolation hardened",
+                severity="danger",
+                remediation_prompt="Enable read_only_root, allow_network=false, frozen=true.",
+            ),
+            passed=sbx_ok,
+            detail="Sandbox available with read_only_root=true, allow_network=false, frozen=true."
             if sbx_ok
             else (
                 f"Sandbox check failed (available={ctx.sandbox_available}, "
                 f"read_only_root={pol.read_only_root}, allow_network={pol.allow_network}, "
                 f"frozen={pol.frozen}, err={ctx.sandbox_error})."
             ),
-            ("danger", "company", "", "Enable read_only_root, allow_network=false, frozen=true."),
         ),
         _check_protected_paths(ctx),
         _det(
-            "budgets_enabled_and_bounded",
-            "economics_budgets",
-            "L2",
-            budgets_ok,
-            "Daily company USD and token budget ceilings active",
-            f"Budgets enabled (USD cap={b.company_daily_usd_minor}, "
-            f"token cap={b.company_daily_tokens})."
+            _DetSpec(
+                "budgets_enabled_and_bounded",
+                "economics_budgets",
+                "L2",
+                "Daily company USD and token budget ceilings active",
+                severity="danger",
+                remediation_prompt="Enable budgets in config.json with positive daily caps.",
+            ),
+            passed=budgets_ok,
+            detail=(
+                f"Budgets enabled (USD cap={b.company_daily_usd_minor}, "
+                f"token cap={b.company_daily_tokens})."
+            )
             if budgets_ok
             else "Enable budgets with positive daily USD and token caps.",
-            ("danger", "company", "", "Enable budgets in config.json with positive daily caps."),
         ),
         _det(
-            "non_ephemeral_secrets",
-            "runtime_portability",
-            "L2",
-            secrets_ok,
-            "Persistent SecretStore backend configured",
-            f"Secrets backend is '{ctx.config.secrets.backend}'.",
-            ("warning", "company", "", "Use 'file' or 'keychain' SecretStore backend."),
+            _DetSpec(
+                "non_ephemeral_secrets",
+                "runtime_portability",
+                "L2",
+                "Persistent SecretStore backend configured",
+                remediation_prompt="Use 'file' or 'keychain' SecretStore backend.",
+            ),
+            passed=secrets_ok,
+            detail=f"Secrets backend is '{ctx.config.secrets.backend}'.",
         ),
         _check_connector_egress_l2(ctx),
     ]
@@ -306,59 +341,74 @@ def _eval_l3_checks(ctx: ReadinessProbeContext) -> list[ReadinessCheckResult]:
     )
     return [
         _det(
-            "checks_manifest_present",
-            "verification_review",
-            "L3",
-            checks_ok and check_cnt >= 1,
-            "Repository verification manifest configured",
-            f".sourdough/checks.json defines {check_cnt} check(s)."
+            _DetSpec(
+                "checks_manifest_present",
+                "verification_review",
+                "L3",
+                "Repository verification manifest configured",
+                target_path=CHECKS_MANIFEST_FILE,
+                remediation_prompt="Add checks to .sourdough/checks.json.",
+            ),
+            passed=checks_ok and check_cnt >= 1,
+            detail=f".sourdough/checks.json defines {check_cnt} check(s)."
             if checks_ok and check_cnt >= 1
             else checks_msg,
-            ("warning", "company", CHECKS_MANIFEST_FILE, "Add checks to .sourdough/checks.json."),
         ),
         _det(
-            "agent_desks_standardized",
-            "memory_skills",
-            "L3",
-            bool(ctx.active_agents) and not missing_desks,
-            "Every active employee has an AGENTS.md desk manual",
-            f"All {len(ctx.active_agents)} active agent desk manuals present."
+            _DetSpec(
+                "agent_desks_standardized",
+                "memory_skills",
+                "L3",
+                "Every active employee has an AGENTS.md desk manual",
+                scope="entity",
+                remediation_prompt="Create /repo/agents/<id>/AGENTS.md for active employees.",
+            ),
+            passed=bool(ctx.active_agents) and not missing_desks,
+            detail=f"All {len(ctx.active_agents)} active agent desk manuals present."
             if ctx.active_agents and not missing_desks
             else f"Missing AGENTS.md for: {', '.join(missing_desks) or 'no active agents'}.",
-            ("warning", "entity", "", "Create /repo/agents/<id>/AGENTS.md for active employees."),
         ),
         _det(
-            "least_privilege_boundaries",
-            "charter_authority",
-            "L3",
-            bool(ctx.active_agents) and not unbounded_agents,
-            "Active employees carry scoped IAM policy bindings",
-            "Every active employee has active grant bindings."
+            _DetSpec(
+                "least_privilege_boundaries",
+                "charter_authority",
+                "L3",
+                "Active employees carry scoped IAM policy bindings",
+                scope="entity",
+                remediation_prompt="Bind scoped least-privilege policies to active employees.",
+            ),
+            passed=bool(ctx.active_agents) and not unbounded_agents,
+            detail="Every active employee has active grant bindings."
             if ctx.active_agents and not unbounded_agents
             else f"Missing grant bindings for: {', '.join(unbounded_agents) or 'none'}.",
-            ("warning", "entity", "", "Bind scoped least-privilege policies to active employees."),
         ),
         _det(
-            "zero_open_danger_signals",
-            "observability_health",
-            "L3",
-            danger_count == 0 and not ctx.dead_letters,
-            "Zero open danger signals or dead-letter inbox items",
-            "No open danger signals and no dead-lettered inbox items."
+            _DetSpec(
+                "zero_open_danger_signals",
+                "observability_health",
+                "L3",
+                "Zero open danger signals or dead-letter inbox items",
+                remediation_prompt="Resolve open danger signals and dead-letter inbox items.",
+            ),
+            passed=danger_count == 0 and not ctx.dead_letters,
+            detail="No open danger signals and no dead-lettered inbox items."
             if danger_count == 0 and not ctx.dead_letters
             else f"{danger_count} danger signal(s), {len(ctx.dead_letters)} dead-letter(s).",
-            ("warning", "company", "", "Resolve open danger signals and dead-letter inbox items."),
         ),
         _det(
-            "turn_and_loop_caps_bounded",
-            "economics_budgets",
-            "L3",
-            caps_ok,
-            "Shift turn, causal loop, and review round ceilings bounded",
-            f"max_llm_requests={ctx.config.sandbox.policy.max_llm_requests_per_shift}, "
-            f"max_loop_depth={ctx.config.company.max_loop_depth}, "
-            f"max_review_rounds={ctx.config.company.max_review_rounds}.",
-            ("warning", "company", "", "Bound shift request, loop depth, and review round caps."),
+            _DetSpec(
+                "turn_and_loop_caps_bounded",
+                "economics_budgets",
+                "L3",
+                "Shift turn, causal loop, and review round ceilings bounded",
+                remediation_prompt="Bound shift request, loop depth, and review round caps.",
+            ),
+            passed=caps_ok,
+            detail=(
+                f"max_llm_requests={ctx.config.sandbox.policy.max_llm_requests_per_shift}, "
+                f"max_loop_depth={ctx.config.company.max_loop_depth}, "
+                f"max_review_rounds={ctx.config.company.max_review_rounds}."
+            ),
         ),
     ]
 
@@ -372,15 +422,19 @@ def _check_ledger_balanced(balances: Sequence[DerivedAccountBalance]) -> Readine
     imbalanced = [cur for cur, (dr, cr) in by_cur.items() if dr != cr]
     ok = len(balances) >= 2 and not imbalanced
     return _det(
-        "ledger_chart_and_balanced",
-        "economics_budgets",
-        "L4",
-        ok,
-        "Double-entry ledger chart initialized and balanced",
-        f"{len(balances)} ledger account(s); trial balance zero across {len(by_cur)} currency."
+        _DetSpec(
+            "ledger_chart_and_balanced",
+            "economics_budgets",
+            "L4",
+            "Double-entry ledger chart initialized and balanced",
+            remediation_prompt="Initialize chart of accounts and verify trial balance.",
+        ),
+        passed=ok,
+        detail=(
+            f"{len(balances)} ledger account(s); trial balance zero across {len(by_cur)} currency."
+        )
         if ok
         else f"Ledger accounts={len(balances)}, imbalanced currencies={imbalanced}.",
-        ("warning", "company", "", "Initialize chart of accounts and verify trial balance."),
     )
 
 
@@ -404,49 +458,61 @@ def _eval_l4_checks(ctx: ReadinessProbeContext) -> list[ReadinessCheckResult]:
     outbox_clean = not ctx.unknown_outbox and not missing_auth_refs
     return [
         _det(
-            "verification_required_for_merge",
-            "verification_review",
-            "L4",
-            checks_ok and req_merge,
-            "Plane 1 branch verification required for merge",
-            ".sourdough/checks.json sets require_verification_for_merge=true."
+            _DetSpec(
+                "verification_required_for_merge",
+                "verification_review",
+                "L4",
+                "Plane 1 branch verification required for merge",
+                severity="danger",
+                target_path=CHECKS_MANIFEST_FILE,
+                remediation_prompt="Enable require_verification_for_merge.",
+            ),
+            passed=checks_ok and req_merge,
+            detail=".sourdough/checks.json sets require_verification_for_merge=true."
             if checks_ok and req_merge
             else f"Set require_verification_for_merge=true ({checks_msg}).",
-            ("danger", "company", CHECKS_MANIFEST_FILE, "Enable require_verification_for_merge."),
         ),
         _check_ledger_balanced(ctx.ledger_balances),
         _det(
-            "skills_or_memory_present",
-            "memory_skills",
-            "L4",
-            has_mem,
-            "Institutional memory or reusable skills committed",
-            "Found MEMORY.md or SKILL.md artifacts in repository."
+            _DetSpec(
+                "skills_or_memory_present",
+                "memory_skills",
+                "L4",
+                "Institutional memory or reusable skills committed",
+                remediation_prompt="Commit employee MEMORY.md or .agents/skills/*/SKILL.md.",
+            ),
+            passed=has_mem,
+            detail="Found MEMORY.md or SKILL.md artifacts in repository."
             if has_mem
             else "No MEMORY.md or SKILL.md found under repository.",
-            ("warning", "company", "", "Commit employee MEMORY.md or .agents/skills/*/SKILL.md."),
         ),
         _det(
-            "work_validation_or_outcomes_used",
-            "work_discipline",
-            "L4",
-            has_val or good_shifts,
-            "Work validation specs, outcomes, or reliable shift history active",
-            "Verified work validation specs, recorded outcomes, or >= 80% shift success rate."
+            _DetSpec(
+                "work_validation_or_outcomes_used",
+                "work_discipline",
+                "L4",
+                "Work validation specs, outcomes, or reliable shift history active",
+                remediation_prompt="Attach validation specs or record verified work outcomes.",
+            ),
+            passed=has_val or good_shifts,
+            detail=(
+                "Verified work validation specs, recorded outcomes, or >= 80% shift success rate."
+            )
             if has_val or good_shifts
             else "Attach validation specs, record outcomes, or achieve >= 80% shift success.",
-            ("warning", "company", "", "Attach validation specs or record verified work outcomes."),
         ),
         _det(
-            "connector_outbox_clean",
-            "connector_egress",
-            "L4",
-            outbox_clean,
-            "Zero unreconciled outbox items and authenticated connectors wired",
-            "Connector outbox clean and authenticated connectors carry secret_ref."
+            _DetSpec(
+                "connector_outbox_clean",
+                "connector_egress",
+                "L4",
+                "Zero unreconciled outbox items and authenticated connectors wired",
+                remediation_prompt="Reconcile outcome_unknown outbox rows and secret_refs.",
+            ),
+            passed=outbox_clean,
+            detail="Connector outbox clean and authenticated connectors carry secret_ref."
             if outbox_clean
             else f"outcome_unknown={len(ctx.unknown_outbox)}, missing_ref={missing_auth_refs}.",
-            ("warning", "company", "", "Reconcile outcome_unknown outbox rows and secret_refs."),
         ),
     ]
 
@@ -457,8 +523,8 @@ def _check_connector_rate_limits_l5(ctx: ReadinessProbeContext) -> ReadinessChec
         if conn.status != "active":
             continue
         try:
-            pol = parse_call_policy(json.loads(conn.call_policy_json or "{}"))
-        except ValidationFailedError, json.JSONDecodeError, TypeError, ValueError:
+            pol = parse_call_policy(parse_json_object(conn.call_policy_json or "{}", strict=True))
+        except ValidationFailedError, TypeError, ValueError:
             issues.append(f"{conn.name}: invalid call_policy")
             continue
         if not pol.allowed_hosts or pol.rate_limit_rpm <= 0:
@@ -470,15 +536,18 @@ def _check_connector_rate_limits_l5(ctx: ReadinessProbeContext) -> ReadinessChec
                 f"{conn.name}: authoritative/mutating connector permits HTTP or private IPs"
             )
     return _det(
-        "connector_rate_and_circuit_limits",
-        "connector_egress",
-        "L5",
-        not issues,
-        "Active connectors enforce rate limits, circuit breakers & strict egress",
-        "All active connectors satisfy L5 egress and pace controls."
+        _DetSpec(
+            "connector_rate_and_circuit_limits",
+            "connector_egress",
+            "L5",
+            "Active connectors enforce rate limits, circuit breakers & strict egress",
+            severity="danger",
+            remediation_prompt="Set allowed_hosts and rate_limit_rpm > 0 on active connectors.",
+        ),
+        passed=not issues,
+        detail="All active connectors satisfy L5 egress and pace controls."
         if not issues
         else "; ".join(issues[:5]),
-        ("danger", "company", "", "Set allowed_hosts and rate_limit_rpm > 0 on active connectors."),
     )
 
 
@@ -498,12 +567,16 @@ def _check_effect_policy_and_bindings_l5(ctx: ReadinessProbeContext) -> Readines
             )
     eff = ctx.config.company.external_effect_policy
     return _det(
-        "external_effect_policy_and_bindings_explicit",
-        "charter_authority",
-        "L5",
-        not issues,
-        "External effect policy & connector target bindings explicit",
-        (
+        _DetSpec(
+            "external_effect_policy_and_bindings_explicit",
+            "charter_authority",
+            "L5",
+            "External effect policy & connector target bindings explicit",
+            severity="danger",
+            remediation_prompt="Set target_binding.account_label on authoritative connectors.",
+        ),
+        passed=not issues,
+        detail=(
             f"external_effect_policy explicit (read={eff.read}, "
             f"internal_write={eff.internal_write}, "
             f"external_commit={eff.external_commit}, "
@@ -512,12 +585,6 @@ def _check_effect_policy_and_bindings_l5(ctx: ReadinessProbeContext) -> Readines
         )
         if not issues
         else "; ".join(issues[:5]),
-        (
-            "danger",
-            "company",
-            "",
-            "Set target_binding.account_label on authoritative connectors.",
-        ),
     )
 
 
@@ -539,41 +606,50 @@ def _eval_l5_checks(ctx: ReadinessProbeContext) -> list[ReadinessCheckResult]:
     return [
         _check_effect_policy_and_bindings_l5(ctx),
         _det(
-            "held_out_oracles_or_strict_validation",
-            "verification_review",
-            "L5",
-            has_oracle or has_passed_val,
-            "Held-out verification oracles or Plane 1 validation proven",
-            "Held-out .sourdough/oracles/** or passed Plane 1 validation receipt verified."
+            _DetSpec(
+                "held_out_oracles_or_strict_validation",
+                "verification_review",
+                "L5",
+                "Held-out verification oracles or Plane 1 validation proven",
+                severity="danger",
+                target_path=".sourdough/oracles/",
+                remediation_prompt="Author oracles or pass work.validate.",
+            ),
+            passed=has_oracle or has_passed_val,
+            detail="Held-out .sourdough/oracles/** or passed Plane 1 validation receipt verified."
             if has_oracle or has_passed_val
             else "Add a held-out oracle under .sourdough/oracles/ or pass work.validate.",
-            ("danger", "company", ".sourdough/oracles/", "Author oracles or pass work.validate."),
         ),
         _check_connector_rate_limits_l5(ctx),
         _det(
-            "zero_unresolved_friction_or_alerts",
-            "observability_health",
-            "L5",
-            zero_blockers,
-            "Zero open operational alerts, friction clusters, or company pause",
-            "Zero open alert/friction signals, zero unknown outbox, company unpaused."
+            _DetSpec(
+                "zero_unresolved_friction_or_alerts",
+                "observability_health",
+                "L5",
+                "Zero open operational alerts, friction clusters, or company pause",
+                severity="danger",
+                remediation_prompt="Resolve open alert/friction signals and resume pauses.",
+            ),
+            passed=zero_blockers,
+            detail="Zero open alert/friction signals, zero unknown outbox, company unpaused."
             if zero_blockers
             else (
                 f"open_alert_or_friction={open_blockers_count}, "
                 f"outcome_unknown={len(ctx.unknown_outbox)}, paused={company_paused}."
             ),
-            ("danger", "company", "", "Resolve open alert/friction signals and resume pauses."),
         ),
         _det(
-            "shift_reliability_and_rate_cards",
-            "economics_budgets",
-            "L5",
-            has_rates and rate_ok,
-            "Cost rate cards configured and shift reliability >= 80%",
-            "Rate cards/subscription billing configured and shift success rate >= 80%."
+            _DetSpec(
+                "shift_reliability_and_rate_cards",
+                "economics_budgets",
+                "L5",
+                "Cost rate cards configured and shift reliability >= 80%",
+                remediation_prompt="Configure llm.rate_cards and stabilize failing shifts.",
+            ),
+            passed=has_rates and rate_ok,
+            detail="Rate cards/subscription billing configured and shift success rate >= 80%."
             if has_rates and rate_ok
             else f"has_rates={has_rates}, shift_reliability_ok={rate_ok}.",
-            ("warning", "company", "", "Configure llm.rate_cards and stabilize failing shifts."),
         ),
     ]
 

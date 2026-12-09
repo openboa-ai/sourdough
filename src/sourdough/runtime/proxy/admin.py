@@ -83,7 +83,7 @@ def extract_admin_actor(request: Request, deps: AdminIngressDeps) -> str:
     return validate_admin_actor(request.headers.get("x-sourdough-actor"), deps.security)
 
 
-def dto_to_dict(payload: Any) -> dict[str, Any]:
+def dto_to_dict(payload: object) -> dict[str, Any]:
     """Convert a frozen admin DTO or mapping into a JSON-native dict for FastAPI validation."""
     converted = to_json_value(payload)
     if not isinstance(converted, dict):
@@ -137,6 +137,9 @@ def build_admin_exception_handlers() -> dict[Any, Any]:
     return handlers
 
 
+_SSE_CLEANUP_ERRORS = (SourdoughError, OSError, TimeoutError, RuntimeError, ValueError)
+
+
 async def _cleanup_sse_stream(
     pending: asyncio.Task[AdminSseEvent] | None, it: AsyncIterator[AdminSseEvent]
 ) -> None:
@@ -146,7 +149,7 @@ async def _cleanup_sse_stream(
             await pending
         except asyncio.CancelledError, StopAsyncIteration:
             pass
-        except Exception as exc:
+        except _SSE_CLEANUP_ERRORS as exc:
             get_logger("sourdough.runtime.proxy.admin").warning(
                 "sse_stream_pending_task_failed", error=str(exc)
             )
@@ -156,7 +159,7 @@ async def _cleanup_sse_stream(
             await aclose()
         except asyncio.CancelledError:
             pass
-        except Exception as exc:
+        except _SSE_CLEANUP_ERRORS as exc:
             get_logger("sourdough.runtime.proxy.admin").warning(
                 "sse_stream_aclose_failed", error=str(exc)
             )
@@ -361,6 +364,7 @@ def _register_runtime_routes(router: APIRouter, deps: AdminIngressDeps) -> None:
         name: str,
         view_id: str,
         request: Request,
+        *,
         refresh: Annotated[BoolFlagQuery, Query()] = False,
     ) -> dict[str, Any]:
         params = {k: v for k, v in request.query_params.items() if k != "refresh"}

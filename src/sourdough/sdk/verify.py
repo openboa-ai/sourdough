@@ -75,7 +75,7 @@ def _changed_files(repo_root: pathlib.Path, *, base: str, branch: str | None) ->
     return tuple(ln.strip() for ln in raw.splitlines() if ln.strip())
 
 
-def _parse_check_item(item: Any, idx: int) -> CheckSpec:
+def _parse_check_item(item: object, idx: int) -> CheckSpec:
     if not isinstance(item, dict):
         raise ActionClientError("validation_error", f"Check #{idx} must be a JSON object.")
     name = str(item.get("name") or "").strip()

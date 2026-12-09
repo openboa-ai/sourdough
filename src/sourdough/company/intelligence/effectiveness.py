@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import re
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import TypedDict
 
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import UnitOfWork
@@ -20,8 +19,9 @@ from sourdough.foundation.contracts.state_models import (
     WorkItemRecord,
 )
 from sourdough.foundation.contracts.types import is_board_principal, normalize_agent_id
-from sourdough.foundation.coverage import BoundedList, CoverageAccumulator
+from sourdough.foundation.coverage import BoundedList, CoverageAccumulator, CoverageStatus
 from sourdough.foundation.errors import NotFoundError, SourdoughError
+from sourdough.foundation.json_codec import parse_json_object
 
 _DAY_NS = 24 * 60 * 60 * 1_000_000_000
 _OUTCOME_KEYS: tuple[str, ...] = ("exceeded", "met", "missed", "mixed", "pending", "none")
@@ -105,6 +105,104 @@ _INTENT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+class CoveragePayload(TypedDict):
+    """Typed epistemic coverage summary emitted alongside scorecard & attribution views."""
+
+    status: CoverageStatus
+    reasons: list[str]
+    omitted_counts: dict[str, int]
+
+
+class ThroughputView(TypedDict):
+    """Throughput, autonomy, and deliverable shelf-life metrics."""
+
+    cycle_time_p50_s: float | None
+    cycle_time_p90_s: float | None
+    autonomy_ratio: float | None
+    board_elicitations: int
+    verified_outcomes: int
+    cost_per_verified_outcome_minor: float | None
+    deliverable_shelf_life_days: float | None
+
+
+class IntentBucket(TypedDict):
+    """Aggregated shift count, share, tokens, and API cost for one strategic intent."""
+
+    count: int
+    share: float
+    tokens: int
+    api_cost_minor: int
+
+
+class StrategicOutputView(TypedDict):
+    """Intent distribution, noise ratio, and charter alignment note."""
+
+    by_intent: dict[str, IntentBucket]
+    noise_ratio: float
+    charter_alignment_note: str
+
+
+class DailySpendRow(TypedDict):
+    """Per-day API cost and token total."""
+
+    day: str
+    api_cost_minor: int
+    tokens_total: int
+
+
+class InitiativeAttributionRow(TypedDict):
+    """Deduplicated initiative subtree spend and completion rollup."""
+
+    work_id: str
+    title: str
+    unique_shift_count: int
+    tokens_total: int
+    api_cost_minor: int
+    outcome_status: str
+    children_done: int
+    children_total: int
+
+
+class AttributionView(TypedDict):
+    """Daily spend, initiative rollups, outcome attribution, and coverage."""
+
+    daily_cash_spend_minor: int
+    daily_spend_by_day: list[DailySpendRow]
+    initiatives: list[InitiativeAttributionRow]
+    outcome_attribution: dict[str, dict[str, int]]
+    coverage: CoveragePayload
+
+
+class RouterReasonBucket(TypedDict):
+    """Usage and cache-hit totals grouped by model router_reason."""
+
+    records: int
+    requests: int
+    input_tokens: int
+    output_tokens: int
+    cached_tokens: int
+    api_cost_minor: int
+    cache_hit_ratio: float | None
+
+
+class RouterAndCacheView(TypedDict):
+    """Prompt-cache efficiency and router-reason breakdown."""
+
+    cache_hit_ratio: float | None
+    total_cached_tokens: int
+    total_input_tokens: int
+    by_router_reason: dict[str, RouterReasonBucket]
+
+
+class EffectivenessViews(TypedDict):
+    """All four pure-SQL ($0) Effectiveness v2 views."""
+
+    throughput: ThroughputView
+    strategic_output: StrategicOutputView
+    attribution: AttributionView
+    router_and_cache: RouterAndCacheView
+
+
 @dataclass(frozen=True, slots=True)
 class EffectivenessInput:
     """Windowed authoritative records already observed by CoverageAccumulator."""
@@ -116,7 +214,7 @@ class EffectivenessInput:
     entries: Sequence[WorkEntryRecord]
     since_ns: int
     until_ns: int
-    coverage: Mapping[str, Any]
+    coverage: CoveragePayload
     followup_hotfix_ns_by_work: Mapping[str, int]
     charter_text: str | None = None
     target_agent_id: str | None = None
@@ -184,11 +282,8 @@ def read_charter_text_safe(repo: RepoStore | None, *, default_branch: str) -> st
 def _is_board_elicitation(entry: WorkEntryRecord) -> bool:
     if entry.kind != "elicitation":
         return False
-    try:
-        meta = json.loads(entry.meta_json or "{}")
-    except json.JSONDecodeError:
-        meta = {}
-    target = str(meta.get("target_id") or "").strip() if isinstance(meta, dict) else ""
+    meta = parse_json_object(entry.meta_json)
+    target = str(meta.get("target_id") or "").strip()
     if not target:
         return entry.author_id.startswith("agent:")
     return is_board_principal(target)
@@ -210,14 +305,9 @@ def _find_missed_outcome_ts(
             continue
         if fallback_ts is None or e.created_at_ns < fallback_ts:
             fallback_ts = e.created_at_ns
-        try:
-            meta = json.loads(e.meta_json or "{}")
-        except json.JSONDecodeError:
-            meta = {}
-        if (
-            isinstance(meta, dict)
-            and (meta.get("verdict") == "missed" or meta.get("outcome_status") == "missed")
-            and (missed_ts is None or e.created_at_ns < missed_ts)
+        meta = parse_json_object(e.meta_json)
+        if (meta.get("verdict") == "missed" or meta.get("outcome_status") == "missed") and (
+            missed_ts is None or e.created_at_ns < missed_ts
         ):
             missed_ts = e.created_at_ns
     if missed_ts is not None:
@@ -225,7 +315,7 @@ def _find_missed_outcome_ts(
     return fallback_ts if fallback_ts is not None else done_ts
 
 
-def _compute_throughput(inp: EffectivenessInput) -> dict[str, Any]:
+def _compute_throughput(inp: EffectivenessInput) -> ThroughputView:
     completed = [
         w
         for w in inp.works
@@ -306,7 +396,7 @@ def _classify_shift_intent(
 def _charter_alignment_note(
     charter_text: str | None,
     completed_works: Sequence[WorkItemRecord],
-    by_intent: Mapping[str, Mapping[str, Any]],
+    by_intent: Mapping[str, IntentBucket],
 ) -> str:
     core_share = float(by_intent["core_value_delivery"]["share"]) + float(
         by_intent["research_and_experimentation"]["share"]
@@ -335,7 +425,7 @@ def _charter_alignment_note(
 
 def _compute_strategic_output(
     inp: EffectivenessInput, usage_by_shift: Mapping[str, list[UsageRecord]]
-) -> dict[str, Any]:
+) -> StrategicOutputView:
     work_by_id = {w.work_id: w for w in inp.works}
     thrashing_ids = {
         a.shift_id
@@ -343,7 +433,7 @@ def _compute_strategic_output(
         if a.shift_id and a.reason_code == "thrashing_detected"
     }
     settled = [s for s in inp.shifts if s.status != "running"]
-    buckets: dict[str, dict[str, Any]] = {
+    buckets: dict[str, IntentBucket] = {
         intent: {"count": 0, "share": 0.0, "tokens": 0, "api_cost_minor": 0}
         for intent in COMPANY_INTENTS
     }
@@ -400,7 +490,7 @@ def _sum_unique_shift_usage(
     return tokens, cost
 
 
-def _compute_daily_spend(usage: Sequence[UsageRecord]) -> tuple[int, list[dict[str, Any]]]:
+def _compute_daily_spend(usage: Sequence[UsageRecord]) -> tuple[int, list[DailySpendRow]]:
     daily_cash = 0
     by_day: dict[str, dict[str, int]] = {}
     for u in usage:
@@ -413,14 +503,22 @@ def _compute_daily_spend(usage: Sequence[UsageRecord]) -> tuple[int, list[dict[s
             cost = u.cost_minor or 0
             daily_cash += cost
             day_row["api_cost_minor"] += cost
-    return daily_cash, [{"day": day, **vals} for day, vals in sorted(by_day.items())]
+    rows: list[DailySpendRow] = [
+        {
+            "day": day,
+            "api_cost_minor": vals["api_cost_minor"],
+            "tokens_total": vals["tokens_total"],
+        }
+        for day, vals in sorted(by_day.items())
+    ]
+    return daily_cash, rows
 
 
 def _build_initiative_attribution(
     inp: EffectivenessInput,
     work_to_shifts: Mapping[str, set[str]],
     usage_by_shift: Mapping[str, list[UsageRecord]],
-) -> list[dict[str, Any]]:
+) -> list[InitiativeAttributionRow]:
     work_by_id = {w.work_id: w for w in inp.works}
     children_by_parent: dict[str, list[str]] = {}
     for w in inp.works:
@@ -431,7 +529,7 @@ def _build_initiative_attribution(
         for w in inp.works
         if w.kind == "initiative" or (w.parent_id is None and w.work_id in children_by_parent)
     ]
-    initiatives: list[dict[str, Any]] = []
+    initiatives: list[InitiativeAttributionRow] = []
     for root in roots:
         subtree = _collect_subtree_ids(root.work_id, children_by_parent)
         unique_sids: set[str] = set()
@@ -506,7 +604,7 @@ def _build_outcome_attribution(
 
 def _compute_attribution(
     inp: EffectivenessInput, usage_by_shift: Mapping[str, list[UsageRecord]]
-) -> dict[str, Any]:
+) -> AttributionView:
     daily_cash, daily_by_day = _compute_daily_spend(inp.usage)
     known_window_shifts = {s.shift_id for s in inp.shifts} | set(usage_by_shift.keys())
     work_to_shifts: dict[str, set[str]] = {}
@@ -516,19 +614,24 @@ def _compute_attribution(
     for e in inp.entries:
         if e.shift_id and e.shift_id in known_window_shifts:
             work_to_shifts.setdefault(e.work_id, set()).add(e.shift_id)
+    cov_copy: CoveragePayload = {
+        "status": inp.coverage["status"],
+        "reasons": list(inp.coverage["reasons"]),
+        "omitted_counts": dict(inp.coverage["omitted_counts"]),
+    }
     return {
         "daily_cash_spend_minor": daily_cash,
         "daily_spend_by_day": daily_by_day,
         "initiatives": _build_initiative_attribution(inp, work_to_shifts, usage_by_shift),
         "outcome_attribution": _build_outcome_attribution(inp, work_to_shifts, usage_by_shift),
-        "coverage": dict(inp.coverage),
+        "coverage": cov_copy,
     }
 
 
-def _compute_router_and_cache(usage: Sequence[UsageRecord]) -> dict[str, Any]:
+def _compute_router_and_cache(usage: Sequence[UsageRecord]) -> RouterAndCacheView:
     total_in = sum(u.input_tokens for u in usage)
     total_cached = sum(u.cached_tokens for u in usage)
-    grouped: dict[str, dict[str, Any]] = {}
+    grouped: dict[str, RouterReasonBucket] = {}
     for u in usage:
         reason = (u.router_reason or "").strip() or "default"
         row = grouped.setdefault(
@@ -540,6 +643,7 @@ def _compute_router_and_cache(usage: Sequence[UsageRecord]) -> dict[str, Any]:
                 "output_tokens": 0,
                 "cached_tokens": 0,
                 "api_cost_minor": 0,
+                "cache_hit_ratio": None,
             },
         )
         row["records"] += 1
@@ -559,7 +663,7 @@ def _compute_router_and_cache(usage: Sequence[UsageRecord]) -> dict[str, Any]:
     }
 
 
-def build_effectiveness_views(inp: EffectivenessInput) -> dict[str, Any]:
+def build_effectiveness_views(inp: EffectivenessInput) -> EffectivenessViews:
     """Compute all 4 pure-SQL ($0) Effectiveness v2 views from observed window records."""
     usage_by_shift: dict[str, list[UsageRecord]] = {}
     for u in inp.usage:
@@ -575,7 +679,17 @@ def build_effectiveness_views(inp: EffectivenessInput) -> dict[str, Any]:
 
 __all__ = [
     "COMPANY_INTENTS",
+    "AttributionView",
+    "CoveragePayload",
+    "DailySpendRow",
     "EffectivenessInput",
+    "EffectivenessViews",
+    "InitiativeAttributionRow",
+    "IntentBucket",
+    "RouterAndCacheView",
+    "RouterReasonBucket",
+    "StrategicOutputView",
+    "ThroughputView",
     "build_effectiveness_views",
     "load_shelf_life_followups",
     "read_charter_text_safe",

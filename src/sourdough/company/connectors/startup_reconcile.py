@@ -5,10 +5,13 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
+import httpx
+
 from sourdough.company.connectors.outbox import (
     INITIAL_OUTBOX_RECONCILE_DELAY_NS,
     MAX_OUTBOX_RECONCILE_ATTEMPTS,
     OutboxCallTarget,
+    OutboxReconcileDeps,
     next_outbox_reconcile_delay_ns,
     reconcile_outbox_record,
 )
@@ -18,10 +21,22 @@ from sourdough.foundation.contracts.proxy import PauseGuard
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import ConnectorOutboxRecord, ConnectorRecord
 from sourdough.foundation.contracts.types import Clock, IdGenerator
-from sourdough.foundation.errors import PreconditionFailedError
+from sourdough.foundation.errors import PreconditionFailedError, SourdoughError
 from sourdough.foundation.telemetry import get_logger
 
 _log = get_logger("sourdough.connectors.startup_reconcile")
+_PUBLISH_ERRORS = (SourdoughError, OSError, TimeoutError, RuntimeError, ValueError, TypeError)
+_RECONCILE_ERRORS = (
+    SourdoughError,
+    httpx.HTTPError,
+    OSError,
+    TimeoutError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+    KeyError,
+    AttributeError,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,7 +93,7 @@ async def _emit_outbox_health_alert(
                 },
             )
         )
-    except Exception as exc:
+    except _PUBLISH_ERRORS as exc:
         _log.warning(
             "outbox_health_alert_publish_failed",
             outbox_id=ob.outbox_id,
@@ -109,7 +124,7 @@ async def _publish_crashed_unknown_event(
                 },
             )
         )
-    except Exception as exc:
+    except _PUBLISH_ERRORS as exc:
         _log.warning(
             "startup_outbox_unknown_publish_failed",
             outbox_id=ob.outbox_id,
@@ -155,12 +170,10 @@ async def _reconcile_one_row(
     try:
         target = await deps.prepare_outbox_target(conn_name)
         res = await reconcile_outbox_record(
-            state=deps.state,
-            clock=deps.clock,
+            OutboxReconcileDeps(deps.state, deps.clock, deps.audit),
             target=target,
             idempotency_key=ob.idempotency_key,
             actor_id="system",
-            audit=deps.audit,
         )
     except PreconditionFailedError as exc:
         marked = (
@@ -177,7 +190,7 @@ async def _reconcile_one_row(
             summary=str(exc),
         )
         return (0, marked, 0)
-    except Exception as exc:
+    except _RECONCILE_ERRORS as exc:
         if ob.state == "pending":
             _log.warning(
                 "startup_outbox_reconcile_failed",
@@ -332,19 +345,17 @@ async def _reconcile_one_due(
         return 0
     try:
         target = await deps.prepare_outbox_target(conn.name)
-    except Exception as exc:
+    except _RECONCILE_ERRORS as exc:
         await _handle_due_row_error(deps, ob, conn.name, exc)
         return 1
     if target.in_flight_ids is not None and ob.outbox_id in target.in_flight_ids:
         return 0
     try:
         res = await reconcile_outbox_record(
-            state=deps.state,
-            clock=deps.clock,
+            OutboxReconcileDeps(deps.state, deps.clock, deps.audit),
             target=target,
             idempotency_key=ob.idempotency_key,
             actor_id="system",
-            audit=deps.audit,
         )
     except PreconditionFailedError as exc:
         await _emit_outbox_health_alert(
@@ -355,7 +366,7 @@ async def _reconcile_one_due(
             summary=str(exc),
         )
         return 1
-    except Exception as exc:
+    except _RECONCILE_ERRORS as exc:
         await _handle_due_row_error(deps, ob, conn.name, exc)
         return 1
     if res.get("exhausted"):

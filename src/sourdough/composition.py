@@ -48,6 +48,7 @@ from sourdough.foundation.contracts.proxy import BudgetGuard
 from sourdough.foundation.contracts.repos import BranchVerifier, RepoStore
 from sourdough.foundation.contracts.sandbox import RepoMountSpec, SandboxHandle, SandboxRuntime
 from sourdough.foundation.contracts.secrets import SecretStore
+from sourdough.foundation.contracts.state_models import ConnectorRecord
 from sourdough.foundation.deadline import Deadline
 from sourdough.foundation.errors import NotFoundError
 from sourdough.foundation.storage import SqlStateStore
@@ -167,14 +168,11 @@ def resolve_llm_endpoint(
     return None
 
 
-def git_pull_adapter(
-    rt: SandboxRuntime,
-    handle: SandboxHandle,
-    mount: RepoMountSpec,
-    token: str,
-    agent_id: str,
-    shift_id: str,
-) -> GitPullResult:
+type _GitSyncArgs = tuple[SandboxRuntime, SandboxHandle, RepoMountSpec, str, str, str]
+
+
+def git_pull_adapter(*args: *_GitSyncArgs) -> GitPullResult:
+    rt, handle, mount, token, agent_id, shift_id = args
     conflicts: list[str] = []
     sha = sync_repo_in_sandbox(
         rt,
@@ -187,15 +185,10 @@ def git_pull_adapter(
 
 
 def git_push_adapter(
-    rt: SandboxRuntime,
-    handle: SandboxHandle,
-    mount: RepoMountSpec,
-    token: str,
-    agent_id: str,
-    shift_id: str,
-    *,
+    *args: *_GitSyncArgs,
     deadline: Deadline | None = None,
 ) -> GitPushResult:
+    rt, handle, mount, token, agent_id, shift_id = args
     res = commit_and_push_safety_net(
         rt,
         handle,
@@ -366,7 +359,7 @@ class IntelligenceBuildInput:
     pause: OperationalPauseService
     sandbox: SandboxRuntime
     transport: EventTransport | None = None
-    connector_requires_explicit_read_only_fn: Callable[[Any], bool] | None = None
+    connector_requires_explicit_read_only_fn: Callable[[ConnectorRecord], bool] | None = None
 
 
 def build_intelligence_services(

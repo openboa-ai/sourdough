@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Literal
+from typing import Literal, Unpack
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection, RowMapping
 
+from sourdough.foundation.contracts.state import (
+    ApprovalConsumeOptions,
+    ApprovalDecisionOptions,
+    HumanGateQueryOptions,
+)
 from sourdough.foundation.contracts.state_models import ApprovalRequestRecord, ApprovalStatus
 from sourdough.foundation.errors import NotFoundError, PreconditionFailedError
 from sourdough.foundation.storage.dialect import MAX_STORAGE_ROWS
@@ -179,12 +184,13 @@ class SqlApprovalStore:
         work_id: str,
         *,
         now_ns: int,
-        action: str | None = None,
-        exclude_deciders: Sequence[str] = (),
-        allowed_deciders: Sequence[str] | None = None,
-        limit: int = 200,
+        **opts: Unpack[HumanGateQueryOptions],
     ) -> Sequence[ApprovalRequestRecord]:
         """Return executed or unexpired approved rows for work_id with SQL-pushed SoD filters."""
+        action = opts.get("action")
+        exclude_deciders = opts.get("exclude_deciders", ())
+        allowed_deciders = opts.get("allowed_deciders")
+        limit = opts.get("limit", 200)
         if allowed_deciders is not None and not allowed_deciders:
             return []
         t = approval_requests_table
@@ -219,10 +225,11 @@ class SqlApprovalStore:
         *,
         status: ApprovalStatus,
         decided_by: str,
-        decision_note: str = "",
-        consumed_at_ns: int | None = None,
-        executed_at_ns: int | None = None,
+        **opts: Unpack[ApprovalDecisionOptions],
     ) -> ApprovalRequestRecord:
+        decision_note = opts.get("decision_note", "")
+        consumed_at_ns = opts.get("consumed_at_ns")
+        executed_at_ns = opts.get("executed_at_ns")
         t = approval_requests_table
         res = self._conn.execute(
             sa.update(t)
@@ -250,13 +257,13 @@ class SqlApprovalStore:
     def consume(
         self,
         approval_id: str,
-        *,
-        requester_id: str,
-        action: str,
-        resource: str,
-        args_hash: str,
-        now_ns: int,
+        **opts: Unpack[ApprovalConsumeOptions],
     ) -> ApprovalRequestRecord | None:
+        requester_id = opts["requester_id"]
+        action = opts["action"]
+        resource = opts["resource"]
+        args_hash = opts["args_hash"]
+        now_ns = opts["now_ns"]
         t = approval_requests_table
         res = self._conn.execute(
             sa.update(t)

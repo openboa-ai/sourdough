@@ -51,10 +51,15 @@ def test_scrub_value_redacts_sensitive_keys_and_nested_structures() -> None:
     }
     scrubbed = scrub_value(payload)
     assert scrubbed["agent_id"] == "ceo"
-    assert scrubbed["headers"]["Authorization"] == REDACTED_SENTINEL
-    assert scrubbed["headers"]["Accept"] == "application/json"
-    assert scrubbed["nested"][0]["api_key"] == REDACTED_SENTINEL
-    assert scrubbed["nested"][0]["note"] == "ok"
+    headers = scrubbed["headers"]
+    assert isinstance(headers, dict)
+    assert headers["Authorization"] == REDACTED_SENTINEL
+    assert headers["Accept"] == "application/json"
+    nested = scrubbed["nested"]
+    assert isinstance(nested, list)
+    assert isinstance(nested[0], dict)
+    assert nested[0]["api_key"] == REDACTED_SENTINEL
+    assert nested[0]["note"] == "ok"
 
 
 def test_contains_redacted_sentinel_detects_nested_literal() -> None:

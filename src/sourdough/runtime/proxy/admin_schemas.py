@@ -17,15 +17,15 @@ from pydantic import (
 )
 
 
-def _blank_query_to_none(value: Any) -> Any:
+def _blank_query_to_none(value: object) -> object:
     if isinstance(value, str):
         stripped = value.strip()
         return stripped if stripped else None
     return value
 
 
-def _blank_query_to_default(default: int | bool) -> Callable[[Any], Any]:
-    def _coerce(value: Any) -> Any:
+def _blank_query_to_default(*, default: int | bool) -> Callable[[object], object]:
+    def _coerce(value: object) -> object:
         if isinstance(value, str):
             stripped = value.strip()
             return stripped if stripped else default
@@ -41,22 +41,22 @@ OptionalIntQuery = Annotated[
 ]
 Limit20Query = Annotated[
     int,
-    BeforeValidator(_blank_query_to_default(20)),
+    BeforeValidator(_blank_query_to_default(default=20)),
     WithJsonSchema({"type": "integer", "default": 20}),
 ]
 Limit30Query = Annotated[
     int,
-    BeforeValidator(_blank_query_to_default(30)),
+    BeforeValidator(_blank_query_to_default(default=30)),
     WithJsonSchema({"type": "integer", "default": 30}),
 ]
 Limit100Query = Annotated[
     int,
-    BeforeValidator(_blank_query_to_default(100)),
+    BeforeValidator(_blank_query_to_default(default=100)),
     WithJsonSchema({"type": "integer", "default": 100}),
 ]
 BoolFlagQuery = Annotated[
     bool,
-    BeforeValidator(_blank_query_to_default(False)),
+    BeforeValidator(_blank_query_to_default(default=False)),
     WithJsonSchema({"type": "boolean", "default": False}),
 ]
 

@@ -9,7 +9,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, TypedDict, Unpack
+from typing import Any, Literal, TypedDict, Unpack, overload
 
 RetryClass = Literal["same_call", "change_first", "never", "unknown_outcome"]
 
@@ -158,7 +158,7 @@ class ActionClientError(Exception):
 
 
 @dataclass(frozen=True, slots=True)
-class ActionResponse(Mapping[str, Any]):
+class ActionResponse(Mapping[str, object]):
     """Frozen typed envelope returned by SourdoughClient with dict-compatible access."""
 
     ok: bool
@@ -175,7 +175,25 @@ class ActionResponse(Mapping[str, Any]):
             out["dry_run"] = self.dry_run
         return out
 
-    def __getitem__(self, key: str) -> Any:
+    @overload
+    def __getitem__(self, key: Literal["ok"]) -> bool: ...
+
+    @overload
+    def __getitem__(self, key: Literal["data"]) -> dict[str, Any]: ...
+
+    @overload
+    def __getitem__(self, key: Literal["meta"]) -> dict[str, Any]: ...
+
+    @overload
+    def __getitem__(self, key: Literal["action"]) -> str: ...
+
+    @overload
+    def __getitem__(self, key: Literal["dry_run"]) -> bool: ...
+
+    @overload
+    def __getitem__(self, key: str) -> object: ...
+
+    def __getitem__(self, key: str) -> object:
         return self.to_dict()[key]
 
     def __iter__(self) -> Iterator[str]:
@@ -217,7 +235,7 @@ def _parse_action_response[RespT: ActionResponse](
     )
 
 
-def project_fields(payload: Any, fields: Sequence[str]) -> Any:
+def project_fields(payload: object, fields: Sequence[str]) -> object:
     """Return a projected copy keeping only requested top-level or dot-path keys."""
     if not fields:
         return payload
@@ -373,7 +391,7 @@ class SourdoughClient:
         return _parse_action_response(result, ActionCallResponse)
 
 
-def _is_delivery_spill_payload(data: Any) -> bool:
+def _is_delivery_spill_payload(data: object) -> bool:
     return (
         isinstance(data, Mapping)
         and isinstance(data.get("delivery"), Mapping)

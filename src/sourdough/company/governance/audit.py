@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
 
 from sourdough.foundation.contracts.state import StateStore, UnitOfWork
 from sourdough.foundation.contracts.state_models import AuditLogRecord, AuditOutcome
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
+from sourdough.foundation.json_codec import JsonMapping, dump_json
 from sourdough.foundation.scrubbing import scrub_value
 from sourdough.foundation.telemetry import current_trace_id
 
@@ -25,7 +24,7 @@ class AuditEventInput:
     reason_code: str = "ok"
     shift_id: str | None = None
     trace_id: str | None = None
-    metadata: Mapping[str, Any] | None = None
+    metadata: JsonMapping | None = None
 
 
 class AuditService:
@@ -53,7 +52,7 @@ class AuditService:
             outcome=entry.outcome,
             reason_code=entry.reason_code,
             trace_id=entry.trace_id or current_trace_id() or "0" * 32,
-            metadata_redacted_json=json.dumps(safe_meta, sort_keys=True, ensure_ascii=False),
+            metadata_redacted_json=dump_json(safe_meta, sort_keys=True, ensure_ascii=False),
             shift_id=entry.shift_id,
         )
 

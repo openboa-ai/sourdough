@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Annotated, Any, Literal, Protocol
+from typing import Annotated, Literal, Protocol, TypeGuard
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, model_validator
 
@@ -22,6 +21,7 @@ from sourdough.foundation.contracts.state import StateStore, UnitOfWork
 from sourdough.foundation.contracts.state_models import (
     ArtifactKind,
     ConnectorRecord,
+    WorkEntryRecord,
     WorkItemRecord,
 )
 from sourdough.foundation.errors import (
@@ -30,6 +30,12 @@ from sourdough.foundation.errors import (
     PolicyDeniedError,
     PreconditionFailedError,
     ValidationFailedError,
+)
+from sourdough.foundation.json_codec import (
+    JsonMapping,
+    JsonObject,
+    parse_json_object,
+    parse_json_value,
 )
 from sourdough.foundation.work_branches import resolve_work_branch
 
@@ -101,7 +107,7 @@ class ConnectorProbePredicate(_StrictAssertionModel):
 
     path: str = Field(min_length=1, max_length=256)
     op: PredicateOp
-    expected: Any = None
+    expected: object = None
 
 
 class ConnectorProbeAssertion(_StrictAssertionModel):
@@ -111,12 +117,12 @@ class ConnectorProbeAssertion(_StrictAssertionModel):
     connector_name: str = Field(min_length=1)
     action: str | None = None
     view_id: str | None = None
-    args: dict[str, Any] = Field(default_factory=dict)
+    args: JsonObject = Field(default_factory=dict)
     predicate: ConnectorProbePredicate | None = None
     predicates: tuple[ConnectorProbePredicate, ...] = ()
     path: str | None = None
     op: PredicateOp | None = None
-    expected: Any = None
+    expected: object = None
 
     @model_validator(mode="after")
     def _validate_probe_fields(self) -> ConnectorProbeAssertion:
@@ -167,13 +173,13 @@ class ValidationSpec(_StrictAssertionModel):
     assertions: tuple[ValidationAssertion, ...] = Field(min_length=1, max_length=32)
 
 
-def parse_validation_spec(raw: str | Mapping[str, Any]) -> ValidationSpec:
+def parse_validation_spec(raw: str | JsonMapping) -> ValidationSpec:
     """Parse and strictly validate a work_items.validation_spec_json payload."""
-    data: Any
+    data: object
     if isinstance(raw, str):
         try:
-            data = json.loads(raw)
-        except json.JSONDecodeError as exc:
+            data = parse_json_value(raw)
+        except ValueError as exc:
             raise ValidationFailedError(f"Invalid validation_spec JSON: {exc}") from None
     elif isinstance(raw, Mapping):
         data = dict(raw)
@@ -185,7 +191,7 @@ def parse_validation_spec(raw: str | Mapping[str, Any]) -> ValidationSpec:
         raise ValidationFailedError(f"Invalid validation_spec: {exc}") from None
 
 
-def canonical_validation_spec_json(raw: str | Mapping[str, Any]) -> tuple[str, str]:
+def canonical_validation_spec_json(raw: str | JsonMapping) -> tuple[str, str]:
     """Normalize a ValidationSpec into canonical JSON and return (canonical_json, sha256)."""
     spec = parse_validation_spec(raw)
     raw_bytes = canonical_json_bytes(spec.model_dump(mode="json"))
@@ -198,16 +204,16 @@ def compute_validation_spec_sha256(raw: str) -> str:
     return digest
 
 
-def _is_number(val: Any) -> bool:
+def _is_number(val: object) -> TypeGuard[int | float]:
     return isinstance(val, (int, float)) and not isinstance(val, bool)
 
 
-def resolve_dot_path(payload: Any, path: str) -> tuple[bool, Any]:
+def resolve_dot_path(payload: object, path: str) -> tuple[bool, object]:
     """Walk bounded O(N) dot-delimited dict/list path without eval or regex."""
     segments = [seg for seg in path.strip().split(".") if seg]
     if not segments or len(segments) > _MAX_PATH_DEPTH:
         return False, None
-    cur: Any = payload
+    cur: object = payload
     for seg in segments:
         if isinstance(cur, Mapping) and seg in cur:
             cur = cur[seg]
@@ -222,29 +228,32 @@ def resolve_dot_path(payload: Any, path: str) -> tuple[bool, Any]:
     return True, cur
 
 
-def evaluate_dot_path_predicate(payload: Any, pred: ConnectorProbePredicate) -> tuple[bool, Any]:
+def evaluate_dot_path_predicate(
+    payload: object, pred: ConnectorProbePredicate
+) -> tuple[bool, object]:
     """Evaluate one bounded O(N) dot-path predicate against a probe payload."""
     found, actual = resolve_dot_path(payload, pred.path)
+    expected = pred.expected
     if pred.op == "exists":
-        want = True if pred.expected is None else bool(pred.expected)
+        want = True if expected is None else bool(expected)
         return (found is want), actual
     if not found:
         return False, None
     if pred.op == "eq":
-        return bool(actual == pred.expected), actual
+        return bool(actual == expected), actual
     if pred.op == "neq":
-        return bool(actual != pred.expected), actual
+        return bool(actual != expected), actual
     if pred.op == "in":
-        return isinstance(pred.expected, (list, tuple)) and actual in pred.expected, actual
-    if not (_is_number(actual) and _is_number(pred.expected)):
+        return isinstance(expected, (list, tuple)) and actual in expected, actual
+    if not (_is_number(actual) and _is_number(expected)):
         return False, actual
     if pred.op == "gte":
-        return bool(actual >= pred.expected), actual
+        return bool(actual >= expected), actual
     if pred.op == "lte":
-        return bool(actual <= pred.expected), actual
+        return bool(actual <= expected), actual
     if pred.op == "gt":
-        return bool(actual > pred.expected), actual
-    return bool(actual < pred.expected), actual
+        return bool(actual > expected), actual
+    return bool(actual < expected), actual
 
 
 def _same_actor(target: str | None, actor_id: str, actor_clean: str | None) -> bool:
@@ -330,7 +339,7 @@ def snapshot_repo_for_validation(repo: RepoStore, *, default_branch: str) -> Rep
 
 
 def _receipt_matches_repo_assertions(
-    meta: Mapping[str, Any],
+    meta: JsonMapping,
     *,
     spec: ValidationSpec,
     work: WorkItemRecord,
@@ -382,8 +391,8 @@ def _receipt_matches_repo_assertions(
     return True
 
 
-def _iter_verification_entries(uow: UnitOfWork, work_id: str) -> list[Any]:
-    out: list[Any] = []
+def _iter_verification_entries(uow: UnitOfWork, work_id: str) -> list[WorkEntryRecord]:
+    out: list[WorkEntryRecord] = []
     cursor: int | None = None
     for _ in range(50):
         page = uow.collab.list_work_entries(
@@ -399,7 +408,7 @@ def _iter_verification_entries(uow: UnitOfWork, work_id: str) -> list[Any]:
 
 
 def _receipt_matches_human_gate_sod(
-    meta: Mapping[str, Any], *, spec: ValidationSpec, work: WorkItemRecord
+    meta: JsonMapping, *, spec: ValidationSpec, work: WorkItemRecord
 ) -> bool:
     hg_count = sum(1 for a in spec.assertions if isinstance(a, HumanGateAssertion))
     if not hg_count:
@@ -437,15 +446,8 @@ def has_current_validation_receipt(
     for entry in reversed(_iter_verification_entries(uow, work.work_id)):
         if entry.author_id != "system":
             continue
-        try:
-            meta = json.loads(entry.meta_json or "{}")
-        except json.JSONDecodeError:
-            continue
-        if (
-            not isinstance(meta, Mapping)
-            or meta.get("verified_by") != "plane1"
-            or meta.get("spec_sha256") != spec_sha
-        ):
+        meta = parse_json_object(entry.meta_json)
+        if meta.get("verified_by") != "plane1" or meta.get("spec_sha256") != spec_sha:
             continue
         return (
             meta.get("passed") is True
@@ -541,15 +543,15 @@ class ConnectorProbePort(Protocol):
         connector_name: str,
         view_id: str,
         *,
-        params: Mapping[str, Any],
+        params: JsonMapping,
         refresh: bool = False,
-    ) -> Mapping[str, Any]: ...
+    ) -> JsonMapping: ...
 
     def resolve_connector_action(
-        self, action: str, *, args: Mapping[str, Any] | None = None
-    ) -> tuple[ActionDescriptor, str, Mapping[str, Any]] | None: ...
+        self, action: str, *, args: JsonMapping | None = None
+    ) -> tuple[ActionDescriptor, str, JsonMapping] | None: ...
 
-    async def invoke_connector_action(self, request: ActionCallRequest) -> Mapping[str, Any]: ...
+    async def invoke_connector_action(self, request: ActionCallRequest) -> JsonMapping: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -559,7 +561,7 @@ class AssertionCheckResult:
     kind: AssertionKind
     passed: bool
     summary: str
-    details: Mapping[str, Any] = field(default_factory=dict)
+    details: JsonMapping = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -590,31 +592,36 @@ class AssertionVerifier(Protocol):
     ) -> AssertionCheckResult: ...
 
 
+def _resolve_probe_iam_target(
+    assertion: ConnectorProbeAssertion,
+    rec: ConnectorRecord | None,
+) -> tuple[str, str | None, JsonObject]:
+    base_ctx: JsonObject = {"effect_class": "read"}
+    if rec is not None:
+        base_ctx.update({"ledger_authority": rec.ledger_authority, "connector_name": rec.name})
+    if assertion.view_id is not None:
+        return "connector.view", None, base_ctx
+    if assertion.action is None:
+        raise ValidationFailedError("connector_probe requires 'action' when 'view_id' is not set.")
+    clean_act = assertion.action.strip().removeprefix(f"connector.{assertion.connector_name}.")
+    full_action = f"connector.{assertion.connector_name}.{clean_act}"
+    return full_action, full_action, {**assertion.args, **base_ctx}
+
+
 def authorize_connector_probe(
     assertion: ConnectorProbeAssertion,
     ctx: ValidationEvalContext,
 ) -> tuple[ConnectorRecord, str | None]:
     """Enforce caller IAM, pause guard, active status & effect policy before any probe call."""
-    assert ctx.connectors is not None
+    if ctx.connectors is None:
+        raise PreconditionFailedError("ConnectorService is not configured for probes.")
     cfg = ctx.config_provider()
     is_privileged = ctx.actor_id == "system" or is_board_actor(ctx.actor_id, cfg)
     try:
         rec: ConnectorRecord | None = ctx.connectors.get_connector(assertion.connector_name)
     except NotFoundError:
         rec = None
-    full_action: str | None = None
-    base_ctx: dict[str, Any] = {"effect_class": "read"}
-    if rec is not None:
-        base_ctx.update({"ledger_authority": rec.ledger_authority, "connector_name": rec.name})
-    if assertion.view_id is not None:
-        iam_action = "connector.view"
-        iam_ctx = base_ctx
-    else:
-        assert assertion.action is not None
-        clean_act = assertion.action.strip().removeprefix(f"connector.{assertion.connector_name}.")
-        full_action = f"connector.{assertion.connector_name}.{clean_act}"
-        iam_action = full_action
-        iam_ctx = {**assertion.args, **base_ctx}
+    iam_action, full_action, iam_ctx = _resolve_probe_iam_target(assertion, rec)
     if not is_privileged:
         if ctx.policies is None:
             raise PolicyDeniedError(

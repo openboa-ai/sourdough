@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
-import json
 import os
 import pathlib
 import re
@@ -13,7 +12,7 @@ import stat
 import tempfile
 import threading
 from collections.abc import Mapping, Sequence
-from typing import Any, TypedDict, Unpack
+from typing import Literal, NotRequired, TypedDict, Unpack
 
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import ArtifactKind, ArtifactRecord
@@ -23,6 +22,12 @@ from sourdough.foundation.errors import (
     PolicyDeniedError,
     PreconditionFailedError,
     teaching_refusal,
+)
+from sourdough.foundation.json_codec import (
+    JsonMapping,
+    JsonObject,
+    dump_json,
+    parse_json_object,
 )
 
 MAX_ARTIFACT_BLOB_BYTES = 16 * 1024 * 1024
@@ -34,13 +39,53 @@ _MAX_JSON_CONTENT_BYTES = 26 * 1024
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
+class ArtifactServiceOptions(TypedDict, total=False):
+    """Optional quota, blob limit, clock, and ID generator overrides for ArtifactService."""
+
+    max_blob_bytes: int
+    company_quota_bytes: int
+    clock: Clock | None
+    ids: IdGenerator | None
+
+
 class StoreBlobOptions(TypedDict, total=False):
     """Optional association & identity fields when persisting an artifact blob."""
 
     work_id: str | None
     shift_id: str | None
-    metadata: Mapping[str, Any] | None
+    metadata: JsonMapping | None
     artifact_id: str | None
+
+
+class _ArtifactChunkBase(TypedDict):
+    artifact_id: str
+    kind: ArtifactKind
+    title: str
+    sha256: str
+    media_type: str
+    offset_bytes: int
+    returned_bytes: int
+    total_bytes: int
+    encoding: str
+    content: str
+    provenance: NotRequired[JsonObject]
+
+
+class ArtifactChunkMore(_ArtifactChunkBase):
+    """Paginated artifact chunk indicating additional unread bytes remain."""
+
+    has_more: Literal[True]
+    next_offset_bytes: int
+
+
+class ArtifactChunkFinal(_ArtifactChunkBase):
+    """Terminal artifact chunk indicating the end of the blob was reached."""
+
+    has_more: Literal[False]
+    next_offset_bytes: None
+
+
+ArtifactChunkResult = ArtifactChunkMore | ArtifactChunkFinal
 
 
 def validate_sha256_hex(digest: str) -> str:
@@ -74,7 +119,7 @@ def _decode_chunk_safely(raw: bytes, *, has_trailing_bytes: bool) -> tuple[str, 
 
 def _fit_utf8_json_budget(raw: bytes, text: str) -> tuple[str, int, str]:
     """Shrink heavily-escaped UTF-8 chunks so serialized artifact.read always stays < 32 KiB."""
-    encoded_json = json.dumps(text, ensure_ascii=False).encode("utf-8")
+    encoded_json = dump_json(text, sort_keys=False, ensure_ascii=False).encode("utf-8")
     if len(encoded_json) <= _MAX_JSON_CONTENT_BYTES:
         return text, len(raw), "utf-8"
     lo, hi = 1, len(text)
@@ -83,7 +128,7 @@ def _fit_utf8_json_budget(raw: bytes, text: str) -> tuple[str, int, str]:
         mid = (lo + hi) // 2
         candidate = text[:mid]
         if (
-            len(json.dumps(candidate, ensure_ascii=False).encode("utf-8"))
+            len(dump_json(candidate, sort_keys=False, ensure_ascii=False).encode("utf-8"))
             <= _MAX_JSON_CONTENT_BYTES
         ):
             best = candidate
@@ -154,11 +199,12 @@ class ArtifactService:
         *,
         state: StateStore,
         data_dir: pathlib.Path,
-        max_blob_bytes: int = MAX_ARTIFACT_BLOB_BYTES,
-        company_quota_bytes: int = DEFAULT_COMPANY_ARTIFACT_QUOTA_BYTES,
-        clock: Clock | None = None,
-        ids: IdGenerator | None = None,
+        **opts: Unpack[ArtifactServiceOptions],
     ) -> None:
+        max_blob_bytes = opts.get("max_blob_bytes", MAX_ARTIFACT_BLOB_BYTES)
+        company_quota_bytes = opts.get("company_quota_bytes", DEFAULT_COMPANY_ARTIFACT_QUOTA_BYTES)
+        clock = opts.get("clock")
+        ids = opts.get("ids")
         self._state = state
         self._blobs_dir = data_dir / "artifacts"
         self._max_blob_bytes = max(1, int(max_blob_bytes))
@@ -273,7 +319,7 @@ class ArtifactService:
             artifact_id = f"art_{digest[:16]}_{short_uid}"
         metadata = opts.get("metadata")
         meta_json = (
-            json.dumps(dict(metadata), sort_keys=True, ensure_ascii=False) if metadata else "{}"
+            dump_json(dict(metadata), sort_keys=True, ensure_ascii=False) if metadata else "{}"
         )
         record = ArtifactRecord(
             artifact_id=artifact_id,
@@ -338,7 +384,7 @@ class ArtifactService:
         is_board: bool,
         offset_bytes: int = 0,
         max_bytes: int = MAX_ARTIFACT_READ_BYTES,
-    ) -> dict[str, Any]:
+    ) -> ArtifactChunkResult:
         """Read one bounded chunk of an artifact enforcing spill owner isolation & provenance."""
         if offset_bytes < 0:
             raise teaching_refusal("offset_bytes", "minimum bound (>= 0)", "a non-negative integer")
@@ -362,14 +408,28 @@ class ArtifactService:
         )
         next_offset = offset_bytes + returned_bytes
         has_more = next_offset < total_bytes
-        meta: dict[str, Any] = {}
-        try:
-            parsed_meta = json.loads(rec.metadata_json or "{}")
-            if isinstance(parsed_meta, dict):
-                meta = parsed_meta
-        except json.JSONDecodeError:
-            meta = {}
-        result: dict[str, Any] = {
+        meta = parse_json_object(rec.metadata_json)
+        raw_prov = meta.get("provenance")
+        prov = {str(k): v for k, v in raw_prov.items()} if isinstance(raw_prov, Mapping) else None
+        if has_more:
+            more_res: ArtifactChunkMore = {
+                "artifact_id": rec.artifact_id,
+                "kind": rec.kind,
+                "title": rec.title,
+                "sha256": rec.sha256,
+                "media_type": rec.media_type,
+                "offset_bytes": offset_bytes,
+                "returned_bytes": returned_bytes,
+                "total_bytes": total_bytes,
+                "has_more": True,
+                "next_offset_bytes": next_offset,
+                "encoding": encoding,
+                "content": content,
+            }
+            if prov is not None:
+                more_res["provenance"] = prov
+            return more_res
+        final_res: ArtifactChunkFinal = {
             "artifact_id": rec.artifact_id,
             "kind": rec.kind,
             "title": rec.title,
@@ -378,15 +438,14 @@ class ArtifactService:
             "offset_bytes": offset_bytes,
             "returned_bytes": returned_bytes,
             "total_bytes": total_bytes,
-            "has_more": has_more,
-            "next_offset_bytes": next_offset if has_more else None,
+            "has_more": False,
+            "next_offset_bytes": None,
             "encoding": encoding,
             "content": content,
         }
-        raw_prov = meta.get("provenance")
-        if isinstance(raw_prov, Mapping):
-            result["provenance"] = dict(raw_prov)
-        return result
+        if prov is not None:
+            final_res["provenance"] = prov
+        return final_res
 
 
 __all__ = [
@@ -394,7 +453,11 @@ __all__ = [
     "DEFAULT_SPILL_TTL_SECONDS",
     "MAX_ARTIFACT_BLOB_BYTES",
     "MAX_ARTIFACT_READ_BYTES",
+    "ArtifactChunkFinal",
+    "ArtifactChunkMore",
+    "ArtifactChunkResult",
     "ArtifactService",
+    "ArtifactServiceOptions",
     "StoreBlobOptions",
     "validate_sha256_hex",
 ]

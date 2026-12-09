@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import json
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
 
 from pydantic import BaseModel
 
@@ -62,6 +60,7 @@ from sourdough.foundation.errors import (
     SchemaDriftError,
     SourdoughError,
 )
+from sourdough.foundation.json_codec import JsonMapping, JsonObject, parse_json_object
 from sourdough.foundation.scrubbing import scrub_value
 
 
@@ -79,13 +78,37 @@ class ConnectorHttpTarget:
 
 
 @dataclass(frozen=True, slots=True)
+class OutboundSessionRequest:
+    """Resolved connector context needed to construct an OutboundSessionContext."""
+
+    rec: ConnectorRecord
+    adapter: ConnectorAdapter
+    cfg: BaseModel
+    action_name: str
+    accepts_idempotency_key: bool
+
+
+@dataclass(frozen=True, slots=True)
 class OutboundSessionCallbacks:
     """Runtime session_id & TTL pin-verification hooks supplied by ConnectorService."""
 
-    build_context: Callable[
-        [ConnectorRecord, ConnectorAdapter, BaseModel, str, bool], OutboundSessionContext
-    ]
+    build_context: Callable[[OutboundSessionRequest], OutboundSessionContext]
     record_update: Callable[[str, str | None], None]
+
+
+@dataclass(frozen=True, slots=True)
+class OutboundDispatchDeps:
+    """Collaborators required to resolve, authorize, and dispatch outbound connector actions."""
+
+    resolve_target: Callable[[str], tuple[ConnectorRecord, ConnectorAdapter, BaseModel]]
+    hydrate_actions: Callable[[ConnectorRecord], Sequence[ConnectorActionSpec]]
+    prepare_http_auth: Callable[
+        [ConnectorRecord, ConnectorAdapter, BaseModel],
+        Awaitable[tuple[HttpClient, AuthContext | None]],
+    ]
+    outbox_deps: OutboxDispatchDeps
+    in_flight_ids: set[str]
+    session_callbacks: OutboundSessionCallbacks | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,7 +160,7 @@ async def invoke_read_only_action(
     act_name: str,
     request: ActionCallRequest,
     on_schema_drift: Callable[[ConnectorRecord, str, str], Awaitable[None]],
-) -> dict[str, Any]:
+) -> JsonObject:
     """Execute a verified read-only connector action outside the outbox with untrusted framing."""
     invoke_req = ActionInvokeRequest(action_name=act_name, args=request.args)
     try:
@@ -184,9 +207,8 @@ async def dispatch_connector_action(
     act_name: str,
     read_only: bool,
     request: ActionCallRequest,
-    outbox_deps: OutboxDispatchDeps,
-    in_flight_ids: set[str],
-) -> Mapping[str, Any]:
+    deps: OutboundDispatchDeps,
+) -> JsonMapping:
     """Dispatch a resolved connector.<name>.<action> via read-only path or transactional outbox."""
     if request.dry_run:
         return {
@@ -203,7 +225,7 @@ async def dispatch_connector_action(
             target,
             act_name=act_name,
             request=request,
-            on_schema_drift=outbox_deps.on_schema_drift,
+            on_schema_drift=deps.outbox_deps.on_schema_drift,
         )
     outbox_target = OutboxCallTarget(
         target.rec,
@@ -212,36 +234,36 @@ async def dispatch_connector_action(
         target.http,
         target.auth,
         act_name,
-        in_flight_ids,
+        deps.in_flight_ids,
         session_ctx=target.session_ctx,
         on_session_update=target.on_session_update,
     )
-    return await invoke_via_outbox(deps=outbox_deps, target=outbox_target, request=request)
+    return await invoke_via_outbox(deps=deps.outbox_deps, target=outbox_target, request=request)
 
 
 async def invoke_outbound_connector_action(
     *,
     request: ActionCallRequest,
-    resolve_target: Callable[[str], tuple[ConnectorRecord, ConnectorAdapter, BaseModel]],
-    hydrate_actions: Callable[[ConnectorRecord], Sequence[ConnectorActionSpec]],
-    prepare_http_auth: Callable[
-        [ConnectorRecord, ConnectorAdapter, BaseModel],
-        Awaitable[tuple[HttpClient, AuthContext | None]],
-    ],
-    outbox_deps: OutboxDispatchDeps,
-    in_flight_ids: set[str],
-    session_callbacks: OutboundSessionCallbacks | None = None,
-) -> Mapping[str, Any]:
+    deps: OutboundDispatchDeps,
+) -> JsonMapping:
     """Resolve, classify read-only/dry-run, prepare auth, and dispatch connector.<name>.<act>."""
     _, conn_name, act_name = request.action.split(".", 2)
-    rec, adapter, cfg = resolve_target(conn_name)
-    spec = next((s for s in hydrate_actions(rec) if s.name == act_name), None)
+    rec, adapter, cfg = deps.resolve_target(conn_name)
+    spec = next((s for s in deps.hydrate_actions(rec) if s.name == act_name), None)
+    if spec is None:
+        raise NotFoundError(
+            f"Connector action 'connector.{conn_name}.{act_name}' is not registered.",
+            hint=(
+                f"Run sync on connector '{conn_name}' "
+                "or inspect available actions via 'sd actions'."
+            ),
+        )
     req_explicit_ro = (
         adapter.requires_explicit_read_only_for_config(cfg)
         if isinstance(adapter, CompositeConnectorAdapter)
         else adapter.capabilities.requires_explicit_read_only_policy
     )
-    call_policy = parse_call_policy(json.loads(rec.call_policy_json or "{}"))
+    call_policy = parse_call_policy(parse_json_object(rec.call_policy_json))
     read_only = is_read_only_action(
         spec,
         connector_name=conn_name,
@@ -250,7 +272,6 @@ async def invoke_outbound_connector_action(
         call_policy=call_policy,
     )
     if request.dry_run:
-        assert spec is not None
         eff_class = resolve_effective_effect_class(
             spec,
             requires_explicit_read_only=req_explicit_ro,
@@ -264,10 +285,19 @@ async def invoke_outbound_connector_action(
             "ledger_authority": rec.ledger_authority,
             "target_binding": parse_target_binding(rec.target_binding_json).model_dump(mode="json"),
         }
-    http, auth = await prepare_http_auth(rec, adapter, cfg)
+    http, auth = await deps.prepare_http_auth(rec, adapter, cfg)
     accepts_idem = action_accepts_idempotency_key(spec)
+    session_callbacks = deps.session_callbacks
     session_ctx = (
-        session_callbacks.build_context(rec, adapter, cfg, act_name, accepts_idem)
+        session_callbacks.build_context(
+            OutboundSessionRequest(
+                rec=rec,
+                adapter=adapter,
+                cfg=cfg,
+                action_name=act_name,
+                accepts_idempotency_key=accepts_idem,
+            )
+        )
         if session_callbacks is not None
         else OutboundSessionContext(accepts_idempotency_key=accepts_idem)
     )
@@ -289,8 +319,7 @@ async def invoke_outbound_connector_action(
         act_name=act_name,
         read_only=read_only,
         request=request,
-        outbox_deps=outbox_deps,
-        in_flight_ids=in_flight_ids,
+        deps=deps,
     )
 
 
@@ -403,10 +432,10 @@ async def fetch_connector_view(
     target: ConnectorHttpTarget,
     *,
     view_id: str,
-    params: Mapping[str, Any],
+    params: JsonMapping,
     refresh: bool,
     view_cache: BoundedViewCache,
-) -> Mapping[str, Any]:
+) -> JsonMapping:
     """Validate status & view_id, enforce auth_mode on Plane 1, and serve via BoundedViewCache."""
     if target.rec.status != "active":
         raise PreconditionFailedError(f"Connector '{target.rec.name}' is disabled.")
@@ -415,7 +444,7 @@ async def fetch_connector_view(
     )
     eff_auth = target.auth if spec.auth_mode == "shared" else None
 
-    async def _fetch() -> Mapping[str, Any]:
+    async def _fetch() -> JsonMapping:
         return await target.adapter.fetch_view(
             target.cfg, view_id, params, http=target.http, auth=eff_auth
         )

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic import Field, StrictBool, StrictInt
 
@@ -14,6 +14,7 @@ from sourdough.foundation.contracts.state_models import (
     WorkOutcomeStatus,
     WorkStatus,
 )
+from sourdough.foundation.json_codec import JsonObject
 
 
 class WorkListArgs(ActionArgsModel):
@@ -67,7 +68,7 @@ class WorkCreateArgs(ActionArgsModel):
     relates_to: tuple[str, ...] = Field(default=(), description="Cross-referenced work_ids.")
     links: tuple[str, ...] = Field(default=(), description="Branch names, file paths, or refs.")
     due_at_ns: StrictInt | None = None
-    validation_spec: dict[str, Any] | None = Field(
+    validation_spec: JsonObject | None = Field(
         default=None, description="Optional declarative Plane 1 ValidationSpec assertions."
     )
     budget_usd_minor: StrictInt | None = Field(
@@ -97,7 +98,7 @@ class WorkUpdateArgs(ActionArgsModel):
     outcome_review_at_ns: StrictInt | None = None
     outcome_review_after_seconds: StrictInt | None = Field(default=None, ge=1, le=31_536_000)
     due_at_ns: StrictInt | None = None
-    validation_spec: dict[str, Any] | None = Field(
+    validation_spec: JsonObject | None = Field(
         default=None, description="Declarative Plane 1 ValidationSpec (assignee cannot tamper)."
     )
     budget_usd_minor: StrictInt | None = Field(default=None, ge=0)
@@ -133,10 +134,10 @@ class WorkCommentArgs(ActionArgsModel):
     await_input: StrictBool = Field(
         default=True, description="For elicitation: pause in_progress -> needs_input."
     )
-    question_schema: dict[str, Any] | None = None
+    question_schema: JsonObject | None = None
     health: WorkHealth | None = None
     audience: Literal["board", "internal"] | None = None
-    verification: dict[str, Any] | None = None
+    verification: JsonObject | None = None
     mentions: tuple[str, ...] = ()
     links: tuple[str, ...] = ()
     idempotency_key: str | None = None
@@ -157,7 +158,7 @@ class WorkRecordOutcomeArgs(ActionArgsModel):
     summary: NonEmptyStr = Field(description="Concise 1-2 sentence observed business outcome.")
     details: str = Field(default="", description="Optional retrospective or root-cause analysis.")
     attribution: OutcomeAttribution | None = None
-    metrics: dict[str, Any] | None = None
+    metrics: JsonObject | None = None
     links: tuple[str, ...] = ()
     mentions: tuple[str, ...] = ()
     follow_ups: tuple[WorkFollowUpArg, ...] = ()

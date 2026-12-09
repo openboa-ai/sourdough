@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import json
 from dataclasses import dataclass
 from typing import Any
@@ -64,8 +65,8 @@ def extract_jwt_claims(token: str) -> dict[str, Any]:
     padding = "=" * (-len(segment) % 4)
     try:
         decoded = base64.urlsafe_b64decode((segment + padding).encode("ascii"))
-        claims: Any = json.loads(decoded.decode("utf-8"))
-    except Exception:
+        claims: object = json.loads(decoded.decode("utf-8"))
+    except ValueError, UnicodeError, binascii.Error, json.JSONDecodeError:
         return {}
     return claims if isinstance(claims, dict) else {}
 

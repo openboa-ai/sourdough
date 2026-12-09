@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import pathlib
 import threading
@@ -13,6 +12,7 @@ from sourdough.company.governance.audit import AuditEventInput, AuditService
 from sourdough.foundation.contracts.proxy import PauseState
 from sourdough.foundation.contracts.types import Clock, SystemClock
 from sourdough.foundation.errors import ValidationFailedError
+from sourdough.foundation.json_codec import dump_json, parse_json_value
 
 _VALID_PREFIXES = ("agent:", "connector:")
 
@@ -62,7 +62,7 @@ class OperationalPauseService:
     def _load(self) -> None:
         if self._state_path is None or not self._state_path.exists():
             return
-        raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+        raw = parse_json_value(self._state_path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return
         for scope, item in raw.items():
@@ -73,11 +73,17 @@ class OperationalPauseService:
                     if isinstance(raw_auto, int) and not isinstance(raw_auto, bool)
                     else None
                 )
+                raw_engaged = item.get("engaged_at_ns", 0)
+                engaged_ns = (
+                    int(raw_engaged)
+                    if isinstance(raw_engaged, (int, str)) and not isinstance(raw_engaged, bool)
+                    else 0
+                )
                 self._active[str(scope)] = PauseState(
                     scope=str(item.get("scope", scope)),
                     reason=str(item.get("reason", "")),
                     engaged_by=str(item.get("engaged_by", "board:owner")),
-                    engaged_at_ns=int(item.get("engaged_at_ns", 0)),
+                    engaged_at_ns=engaged_ns,
                     auto_resume_at_ns=auto_ns,
                 )
 
@@ -98,7 +104,7 @@ class OperationalPauseService:
         }
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            handle.write(dump_json(payload, indent=2, sort_keys=True) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
         tmp.replace(self._state_path)

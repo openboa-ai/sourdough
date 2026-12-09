@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TypedDict, Unpack
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from sourdough.company.connectors.app_views import (
     AppViewRegistry,
@@ -43,11 +42,33 @@ from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescri
 from sourdough.foundation.contracts.state_models import ConnectorRecord
 from sourdough.foundation.errors import (
     PreconditionFailedError,
+    SourdoughError,
     teaching_refusal,
 )
+from sourdough.foundation.json_codec import JsonMapping, JsonObject, parse_json_object
 from sourdough.foundation.scrubbing import scrub_text, scrub_value
 
 _ALLOWED_CONNECTOR_LIST_KEYS = frozenset({"name", "detail", "limit", "cursor"})
+_DISCOVERY_INTROSPECTION_ERRORS = (
+    SourdoughError,
+    ValidationError,
+    ValueError,
+    TypeError,
+    AttributeError,
+    KeyError,
+    RuntimeError,
+)
+
+
+class ConnectorListPayloadOptions(TypedDict, total=False):
+    """Optional detail, visibility, filtering, and pagination args for connector.list."""
+
+    detail: bool
+    deps: ConnectorDiscoveryDeps | None
+    visibility: Mapping[str, ConnectorVisibility] | None
+    name: str | None
+    limit: int | None
+    cursor: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,7 +99,7 @@ def _extract_adapter_guide(
         try:
             cfg = parse_config(rec, adapter)
             return adapter.describe_capabilities(cfg)
-        except Exception:
+        except _DISCOVERY_INTROSPECTION_ERRORS:
             return ConnectorCapabilityGuide()
     return ConnectorCapabilityGuide()
 
@@ -127,9 +148,9 @@ def build_connector_action_candidates(
     hydrate_actions: Callable[[ConnectorRecord], Sequence[ConnectorActionSpec]],
     adapters: Mapping[str, ConnectorAdapter] | None = None,
     app_views_enabled: bool = False,
-) -> list[tuple[ActionDescriptor, str | None, Mapping[str, Any]]]:
+) -> list[tuple[ActionDescriptor, str | None, JsonMapping]]:
     """Assemble (descriptor, resource, context) candidates for partial IAM evaluation."""
-    items: list[tuple[ActionDescriptor, str | None, Mapping[str, Any]]] = [
+    items: list[tuple[ActionDescriptor, str | None, JsonMapping]] = [
         (connector_list_descriptor(), "connector:*", {})
     ]
     if app_views_enabled:
@@ -142,12 +163,12 @@ def build_connector_action_candidates(
         return items
     for rec in active:
         res = f"connector:{rec.name}"
-        view_ctx: Mapping[str, Any] = {
+        view_ctx: JsonMapping = {
             "effect_class": "read",
             "ledger_authority": rec.ledger_authority,
         }
         items.append((view_desc, res, view_ctx))
-        pol = parse_call_policy(json.loads(rec.call_policy_json or "{}"))
+        pol = parse_call_policy(parse_json_object(rec.call_policy_json))
         req_ro = requires_explicit_read_only_for_record(adapters, rec)
         for spec in hydrate_actions(rec):
             eff_class = resolve_effective_effect_class(
@@ -193,7 +214,7 @@ def filter_connectors_for_actor(
             "connector_name": rec.name,
         }
         candidates.append(ActionCandidate(action="connector.view", resource=res, context=view_ctx))
-        pol = parse_call_policy(json.loads(rec.call_policy_json or "{}"))
+        pol = parse_call_policy(parse_json_object(rec.call_policy_json))
         req_ro = requires_explicit_read_only_for_record(adapters, rec)
         names: list[str] = []
         for spec in hydrate_actions(rec):
@@ -233,20 +254,18 @@ def filter_connectors_for_actor(
     return visible, visibility
 
 
-def _format_detail_entry(
+def _format_detail_entry_parts(
     rec: ConnectorRecord,
     deps: ConnectorDiscoveryDeps,
     *,
     visibility: ConnectorVisibility | None = None,
-) -> dict[str, Any]:
-    raw_cfg: Any = json.loads(rec.config_json or "{}")
-    adapter = resolve_effective_adapter(
-        deps.adapters, rec.adapter_type, raw_cfg if isinstance(raw_cfg, Mapping) else None
-    )
+) -> tuple[JsonObject, list[JsonObject]]:
+    raw_cfg = parse_json_object(rec.config_json)
+    adapter = resolve_effective_adapter(deps.adapters, rec.adapter_type, raw_cfg)
     preset = next((p for p in deps.presets if rec.preset_id and p.preset_id == rec.preset_id), None)
-    pol = parse_call_policy(json.loads(rec.call_policy_json or "{}"))
+    pol = parse_call_policy(parse_json_object(rec.call_policy_json))
     req_ro = requires_explicit_read_only_for_record(deps.adapters, rec)
-    actions = [
+    actions: list[JsonObject] = [
         {
             "action": f"connector.{rec.name}.{spec.name}",
             "name": spec.name,
@@ -266,7 +285,7 @@ def _format_detail_entry(
     if adapter is not None and (visibility is None or visibility.can_view):
         try:
             views = describe_adapter_views(adapter, deps.parse_config(rec, adapter))
-        except Exception:
+        except _DISCOVERY_INTROSPECTION_ERRORS:
             views = describe_adapter_views(adapter)
     inst_guide = _extract_adapter_guide(rec, adapter, deps.parse_config)
     guide_text = _resolve_agent_guide(adapter, preset, inst_guide)
@@ -283,7 +302,7 @@ def _format_detail_entry(
         if preset is not None
         else []
     )
-    entry: dict[str, Any] = {
+    entry: JsonObject = {
         "name": rec.name,
         "adapter_type": rec.adapter_type,
         "ledger_authority": rec.ledger_authority,
@@ -301,6 +320,16 @@ def _format_detail_entry(
     }
     if guide_text:
         entry["guide_trust"] = "untrusted_external"
+    return entry, actions
+
+
+def _format_detail_entry(
+    rec: ConnectorRecord,
+    deps: ConnectorDiscoveryDeps,
+    *,
+    visibility: ConnectorVisibility | None = None,
+) -> JsonObject:
+    entry, _ = _format_detail_entry_parts(rec, deps, visibility=visibility)
     return entry
 
 
@@ -317,7 +346,7 @@ def _summary_action_count(
 
 
 def _parse_connector_list_args(
-    args: Mapping[str, Any],
+    args: JsonMapping,
 ) -> tuple[str | None, bool, int | None, str | None]:
     unknown = sorted(set(args.keys()) - _ALLOWED_CONNECTOR_LIST_KEYS)
     if unknown:
@@ -352,49 +381,62 @@ def _parse_connector_list_args(
     return name, raw_detail, limit, cursor
 
 
+def _build_single_connector_detail_payload(
+    filtered: Sequence[ConnectorRecord],
+    deps: ConnectorDiscoveryDeps,
+    *,
+    visibility: Mapping[str, ConnectorVisibility] | None,
+    limit: int | None,
+    cursor: str | None,
+) -> JsonObject:
+    if not filtered:
+        return {
+            "connectors": [],
+            "items": [],
+            "total_count": 0,
+            "has_more": False,
+            "next_cursor": None,
+        }
+    empty_vis = ConnectorVisibility(allowed_actions=frozenset(), can_view=False)
+    rec = filtered[0]
+    vis = visibility.get(rec.name, empty_vis) if visibility is not None else None
+    entry, all_actions = _format_detail_entry_parts(rec, deps, visibility=vis)
+    paged_actions, next_cursor = paginate_items(all_actions, cursor=cursor, limit=limit)
+    entry["actions"] = paged_actions
+    entry["actions_total_count"] = len(all_actions)
+    entry["actions_has_more"] = next_cursor is not None
+    entry["actions_next_cursor"] = next_cursor
+    return {
+        "connectors": [entry],
+        "items": paged_actions,
+        "total_count": len(all_actions),
+        "has_more": next_cursor is not None,
+        "next_cursor": next_cursor,
+    }
+
+
 def build_connector_list_payload(
     connectors: Sequence[ConnectorRecord],
-    *,
-    detail: bool = False,
-    deps: ConnectorDiscoveryDeps | None = None,
-    visibility: Mapping[str, ConnectorVisibility] | None = None,
-    name: str | None = None,
-    limit: int | None = None,
-    cursor: str | None = None,
-) -> dict[str, Any]:
+    **opts: Unpack[ConnectorListPayloadOptions],
+) -> JsonObject:
     """Serialize connectors for connector.list with deterministic cursor pagination."""
+    detail = opts.get("detail", False)
+    deps = opts.get("deps")
+    visibility = opts.get("visibility")
+    name = opts.get("name")
+    limit = opts.get("limit")
+    cursor = opts.get("cursor")
     filtered = [c for c in connectors if name is None or c.name == name]
     empty_vis = ConnectorVisibility(allowed_actions=frozenset(), can_view=False)
 
     if detail and deps is not None and name is not None:
-        if not filtered:
-            return {
-                "connectors": [],
-                "items": [],
-                "total_count": 0,
-                "has_more": False,
-                "next_cursor": None,
-            }
-        rec = filtered[0]
-        vis = visibility.get(rec.name, empty_vis) if visibility is not None else None
-        entry = _format_detail_entry(rec, deps, visibility=vis)
-        all_actions: list[dict[str, Any]] = entry["actions"]
-        paged_actions, next_cursor = paginate_items(all_actions, cursor=cursor, limit=limit)
-        entry["actions"] = paged_actions
-        entry["actions_total_count"] = len(all_actions)
-        entry["actions_has_more"] = next_cursor is not None
-        entry["actions_next_cursor"] = next_cursor
-        return {
-            "connectors": [entry],
-            "items": paged_actions,
-            "total_count": len(all_actions),
-            "has_more": next_cursor is not None,
-            "next_cursor": next_cursor,
-        }
+        return _build_single_connector_detail_payload(
+            filtered, deps, visibility=visibility, limit=limit, cursor=cursor
+        )
 
     page, next_cursor = paginate_items(filtered, cursor=cursor, limit=limit)
     if not detail or deps is None:
-        entries: list[dict[str, Any]] = [
+        entries: list[JsonObject] = [
             {
                 "name": c.name,
                 "adapter_type": c.adapter_type,
@@ -436,7 +478,7 @@ def invoke_connector_list_action(
     connectors: Sequence[ConnectorRecord],
     policies: PolicyService | None,
     deps: ConnectorDiscoveryDeps,
-) -> dict[str, Any]:
+) -> JsonObject:
     """Filter connectors by actor policy and serialize compact or detailed paginated payload."""
     name, detail, limit, cursor = _parse_connector_list_args(request.args)
     visible, visibility = filter_connectors_for_actor(
@@ -461,8 +503,8 @@ async def invoke_connector_view_action(
     request: ActionCallRequest,
     *,
     get_connector: Callable[[str], ConnectorRecord],
-    fetch_view: Callable[..., Awaitable[Mapping[str, Any]]],
-) -> dict[str, Any]:
+    fetch_view: Callable[..., Awaitable[JsonMapping]],
+) -> JsonObject:
     """Validate connector.view arguments, enforce active status, fetch & frame untrusted output."""
     raw_name = request.args.get("connector_name")
     raw_view = request.args.get("view_id")
@@ -499,7 +541,7 @@ async def invoke_connector_view_action(
 
 async def invoke_app_view_action(
     request: ActionCallRequest, *, app_views: AppViewRegistry | None
-) -> Mapping[str, Any]:
+) -> JsonMapping:
     """Dispatch built-in read-only view.list and view.render actions on Plane 1."""
     if app_views is None:
         raise PreconditionFailedError("Plane 1 AppViewRegistry is not configured.")
@@ -539,6 +581,7 @@ async def invoke_app_view_action(
 
 __all__ = [
     "ConnectorDiscoveryDeps",
+    "ConnectorListPayloadOptions",
     "ConnectorVisibility",
     "build_connector_action_candidates",
     "build_connector_list_payload",

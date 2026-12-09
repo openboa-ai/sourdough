@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TypedDict
 
 from pydantic import ValidationError
 
@@ -23,6 +22,7 @@ from sourdough.foundation.config import AgentBudgetOverride, ConfigManager, Runt
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.proxy import BudgetCheckDecision, UsageRecordInput
 from sourdough.foundation.contracts.state import StateStore, UnitOfWork
+from sourdough.foundation.contracts.state_models import AgentRecord
 from sourdough.foundation.contracts.types import (
     Clock,
     IdGenerator,
@@ -34,11 +34,67 @@ from sourdough.foundation.contracts.types import (
 from sourdough.foundation.errors import (
     NotFoundError,
     PolicyDeniedError,
+    SourdoughError,
     ValidationFailedError,
 )
+from sourdough.foundation.json_codec import JsonMapping, JsonObject, dump_json, parse_json_object
 from sourdough.foundation.telemetry import get_logger
 
 _log = get_logger("sourdough.budgets")
+_PUBLISH_ERRORS = (SourdoughError, OSError, TimeoutError, RuntimeError, ValueError)
+
+
+class BudgetOverrideEntry(TypedDict):
+    """Persisted per-agent daily budget override metadata."""
+
+    daily_usd_minor: int | None
+    daily_tokens: int | None
+    updated_by: str
+    reason: str
+    work_id: str | None
+    updated_at_ns: int
+
+
+class AgentBudgetSnapshotRow(TypedDict):
+    """Per-agent daily budget usage and cap snapshot."""
+
+    agent_id: str
+    usd_used_minor: int
+    usd_limit_minor: int
+    tokens_used: int
+    tokens_limit: int
+    has_override: bool
+    override_reason: str
+    override_by: str
+    override_work_id: str | None
+    paused_until_ns: int | None
+
+
+class CompanyBudgetTotals(TypedDict):
+    """Company-wide daily budget usage and cap totals."""
+
+    usd_used_minor: int
+    usd_limit_minor: int
+    tokens_used: int
+    tokens_limit: int
+
+
+class AgentBudgetDefaults(TypedDict):
+    """Default per-agent daily budget limits."""
+
+    agent_daily_usd_minor: int
+    agent_daily_tokens: int
+
+
+class BudgetSnapshot(TypedDict):
+    """Authoritative daily budget status for Board overview and Finance views."""
+
+    enabled: bool
+    day_start_ns: int
+    resets_at_ns: int
+    company: CompanyBudgetTotals
+    defaults: AgentBudgetDefaults
+    by_agent: list[AgentBudgetSnapshotRow]
 
 
 def utc_day_window_ns(now_ns: int) -> tuple[int, int]:
@@ -54,9 +110,9 @@ def parse_agent_budget_override(raw_json: str | None) -> AgentBudgetOverride | N
     if not raw_json or not raw_json.strip():
         return None
     try:
-        parsed = json.loads(raw_json)
-        return AgentBudgetOverride.model_validate(parsed) if isinstance(parsed, dict) else None
-    except json.JSONDecodeError, ValidationError:
+        parsed = parse_json_object(raw_json, strict=True)
+        return AgentBudgetOverride.model_validate(parsed)
+    except ValueError, ValidationError:
         return None
 
 
@@ -188,7 +244,7 @@ class CompanyBudgetGuard:
         self,
         day_start_ns: int,
         settled_raw: Mapping[str, tuple[int, int]] | None,
-        agents_raw: Sequence[Any] | None,
+        agents_raw: Sequence[AgentRecord] | None,
         gens: tuple[int, int],
     ) -> bool:
         usage_gen, ov_gen = gens
@@ -281,7 +337,7 @@ class CompanyBudgetGuard:
                     payload={"kind": kind, "scope": scope, "summary": summary},
                 )
             )
-        except Exception as exc:
+        except _PUBLISH_ERRORS as exc:
             _log.warning("budget_alert_publish_failed", kind=kind, scope=scope, error=str(exc))
 
     async def check_turn(
@@ -314,7 +370,9 @@ class CompanyBudgetGuard:
                 targets=(),
                 now_ns=now_ns,
             )
-            return BudgetCheckDecision(False, "company:all", msg, None)
+            return BudgetCheckDecision(
+                allowed=False, scope="company:all", reason=msg, resets_at_ns=None
+            )
 
         clean_aid = normalize_agent_id(agent_id)
         lim_usd, lim_tok = _effective_agent_limits(cfg, self._cached_override(clean_aid))
@@ -341,7 +399,12 @@ class CompanyBudgetGuard:
                 targets=targets,
                 now_ns=now_ns,
             )
-            return BudgetCheckDecision(False, f"agent:{clean_aid}", msg, next_mid_ns)
+            return BudgetCheckDecision(
+                allowed=False,
+                scope=f"agent:{clean_aid}",
+                reason=msg,
+                resets_at_ns=next_mid_ns,
+            )
         return BudgetCheckDecision(allowed=True)
 
     def current_config(self) -> RuntimeConfig:
@@ -360,7 +423,7 @@ class CompanyBudgetGuard:
         *,
         inflight_usage: Sequence[UsageRecordInput] | None = None,
         soft_ratio: float = 0.80,
-    ) -> dict[str, Any] | None:
+    ) -> JsonObject | None:
         """Return a soft wrap-up notice dict when daily company or agent usage is in [80%, 100%)."""
         cfg = self._deps.config_mgr.current_config()
         if not cfg.budgets.enabled:
@@ -428,7 +491,7 @@ class CompanyBudgetGuard:
 
     def prepare_override_in_uow(
         self, uow: UnitOfWork, req: BudgetOverrideRequest, *, now_ns: int
-    ) -> tuple[str, dict[str, Any]]:
+    ) -> tuple[str, BudgetOverrideEntry]:
         """Validate & write agents.budget_override_json + audit inside an active write UoW."""
         cfg = self._deps.config_mgr.current_config()
         clean_aid = normalize_agent_id(req.agent_id)
@@ -438,7 +501,7 @@ class CompanyBudgetGuard:
         work = uow.collab.get_work_item(req.work_id) if req.work_id else None
         _validate_override_fields(req, cfg, clean_aid=clean_aid, has_work=work is not None)
         prev = parse_agent_budget_override(ag.budget_override_json)
-        entry: dict[str, Any] = {
+        entry: BudgetOverrideEntry = {
             "daily_usd_minor": (
                 req.daily_usd_minor
                 if req.daily_usd_minor is not None
@@ -454,7 +517,7 @@ class CompanyBudgetGuard:
             "work_id": req.work_id,
             "updated_at_ns": now_ns,
         }
-        uow.agents.set_budget_override(clean_aid, json.dumps(entry, sort_keys=True))
+        uow.agents.set_budget_override(clean_aid, dump_json(entry, sort_keys=True))
         if self._deps.audit is not None:
             self._deps.audit.record_in_uow(
                 uow,
@@ -471,7 +534,7 @@ class CompanyBudgetGuard:
         return clean_aid, entry
 
     def after_override_committed(
-        self, agent_id: str, entry: Mapping[str, Any], *, actor_id: str, now_ns: int
+        self, agent_id: str, entry: JsonMapping, *, actor_id: str, now_ns: int
     ) -> None:
         """Update RAM override cache and clear auto-pause when new ceiling restores headroom."""
         clean_aid = normalize_agent_id(agent_id)
@@ -499,7 +562,7 @@ class CompanyBudgetGuard:
                 actor_id=actor_id,
             )
 
-    def set_agent_override(self, req: BudgetOverrideRequest) -> dict[str, Any]:
+    def set_agent_override(self, req: BudgetOverrideRequest) -> BudgetOverrideEntry:
         """Persist audited per-agent budget override atomically in SQLite & refresh pause."""
         now_ns = self._clock.now_ns()
         with self._deps.state.begin_write() as uow:
@@ -512,7 +575,7 @@ class CompanyBudgetGuard:
         """Return live in-flight usage records from the LLM proxy tracker (zero I/O)."""
         return self._deps.inflight_provider() if self._deps.inflight_provider else ()
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(self) -> BudgetSnapshot:
         """Return authoritative daily budget status for :8080 Board overview & Finance UI."""
         cfg = self._deps.config_mgr.current_config()
         now_ns = self._clock.now_ns()
@@ -523,7 +586,7 @@ class CompanyBudgetGuard:
         )
         with self._deps.state.begin_read() as ro:
             agents = ro.agents.list(status="active")
-        by_agent = []
+        by_agent: list[AgentBudgetSnapshotRow] = []
         for ag in agents:
             ov = parse_agent_budget_override(ag.budget_override_json)
             lim_usd, lim_tok = _effective_agent_limits(cfg, ov)

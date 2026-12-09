@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 
 from sourdough.foundation.contracts.proxy import AdminProductionHandler, ConnectorAdminHandler
 from sourdough.foundation.errors import NotFoundError
@@ -31,6 +32,21 @@ from sourdough.runtime.proxy.admin_schemas_connectors import (
     SecretPutRequest,
     SecretPutResponse,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _OAuthCallbackQuery:
+    code: str
+    state: str
+    redirect_uri: str | None
+
+
+def _oauth_callback_query(
+    code: str = Query(default=""),
+    state: str = Query(default=""),
+    redirect_uri: str | None = Query(default=None),
+) -> _OAuthCallbackQuery:
+    return _OAuthCallbackQuery(code=code, state=state, redirect_uri=redirect_uri)
 
 
 def _require_connector_admin(
@@ -140,6 +156,7 @@ def _register_connector_lifecycle_routes(router: APIRouter, deps: AdminIngressDe
     async def sync_connector(
         name: str,
         request: Request,
+        *,
         preview: Annotated[BoolFlagQuery, Query()] = False,
         approve: Annotated[BoolFlagQuery, Query()] = False,
         body: ConnectorSyncRequest | None = None,
@@ -231,15 +248,15 @@ def _register_connector_oauth_and_secret_routes(router: APIRouter, deps: AdminIn
     async def callback_named_connector_oauth_post(
         name: str,
         request: Request,
-        code: str = Query(default=""),
-        state: str = Query(default=""),
-        redirect_uri: str | None = Query(default=None),
+        query: Annotated[_OAuthCallbackQuery, Depends(_oauth_callback_query)],
         body: OAuthCallbackRequest | None = None,
     ) -> dict[str, Any]:
         prod = _require_admin_prod(deps, "Connector OAuth callback")
-        eff_code = code or (body.code if body is not None else "")
-        eff_state = state or (body.state if body is not None else "")
-        eff_redir = (redirect_uri or None) or (body.redirect_uri if body is not None else None)
+        eff_code = query.code or (body.code if body is not None else "")
+        eff_state = query.state or (body.state if body is not None else "")
+        eff_redir = (query.redirect_uri or None) or (
+            body.redirect_uri if body is not None else None
+        )
         actor = extract_admin_actor(request, deps)
         return dto_to_dict(
             await prod.callback_connector_oauth(

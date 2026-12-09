@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TypedDict, Unpack
 
 from sourdough.company.intelligence.effectiveness import (
+    AttributionView,
+    CoveragePayload,
     EffectivenessInput,
+    RouterAndCacheView,
+    StrategicOutputView,
+    ThroughputView,
     build_effectiveness_views,
     load_shelf_life_followups,
     read_charter_text_safe,
@@ -17,6 +21,7 @@ from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore, UnitOfWork
 from sourdough.foundation.contracts.state_models import (
     AgentRecord,
+    AgentStatus,
     AuditLogRecord,
     ShiftRecord,
     UsageRecord,
@@ -25,6 +30,7 @@ from sourdough.foundation.contracts.state_models import (
 )
 from sourdough.foundation.contracts.types import Clock, SystemClock, normalize_agent_id
 from sourdough.foundation.coverage import BoundedList, CoverageAccumulator
+from sourdough.foundation.json_codec import JsonMapping, parse_json_object
 
 _DAY_NS = 24 * 60 * 60 * 1_000_000_000
 MAX_SCORECARD_WINDOW_DAYS = 90
@@ -38,6 +44,87 @@ _ELICIT_REPLY_LIMIT = 500
 _ELICIT_REPLIES_QUERY_LIMIT = 5000
 
 
+class ScorecardOptions(TypedDict, total=False):
+    """Optional scope, window, clock, and repository options for compute_scorecard."""
+
+    agent_id: str | None
+    window_days: int
+    clock: Clock | None
+    repo: RepoStore | None
+    default_branch: str
+
+
+class ShiftMetrics(TypedDict):
+    """Shift execution success and no-op summary."""
+
+    shifts_total: int
+    shifts_succeeded: int
+    shift_success_rate: float | None
+    error_counts_by_code: dict[str, int]
+    noop_shifts: int
+    noop_ratio: float | None
+
+
+class UsageMetrics(TypedDict):
+    """Token consumption, cache efficiency, and API cost summary."""
+
+    total_llm_requests: int
+    avg_llm_requests_per_shift: float | None
+    total_input_tokens: int
+    total_output_tokens: int
+    total_cached_tokens: int
+    cache_hit_ratio: float | None
+    api_cost_minor: int
+    direct_work_tokens: int
+    all_in_tokens_per_completed_work: float | None
+
+
+class WorkAndReviewMetrics(TypedDict):
+    """Completed work, review quality, and outcome verdict summary."""
+
+    works_completed: int
+    first_pass_review_rate: float | None
+    avg_review_rounds: float | None
+    escalation_rate: float | None
+    outcome_verdicts: dict[str, int]
+    reviews_completed: int
+    changes_requested_rate: float | None
+    post_merge_miss_rate: float | None
+
+
+class ScorecardMetricsRow(ShiftMetrics, UsageMetrics, WorkAndReviewMetrics):
+    """Unified execution, usage, audit, work, and elicitation metrics row."""
+
+    policy_denials: int
+    thrashing_count: int
+    elicitation_turnaround_s: float | None
+
+
+class AgentScorecardRow(ScorecardMetricsRow):
+    """Per-agent scorecard row extending ScorecardMetricsRow with employee identity."""
+
+    agent_id: str
+    name: str
+    role: str
+    status: AgentStatus
+
+
+class ScorecardPayload(TypedDict):
+    """Complete quantitative company or agent scorecard with Effectiveness v2 views."""
+
+    window_days: int
+    since_ns: int
+    until_ns: int
+    scope: str
+    coverage: CoveragePayload
+    company_totals: ScorecardMetricsRow
+    by_agent: list[AgentScorecardRow]
+    throughput: ThroughputView
+    strategic_output: StrategicOutputView
+    attribution: AttributionView
+    router_and_cache: RouterAndCacheView
+
+
 @dataclass(frozen=True, slots=True)
 class _ScorecardData:
     agents: Sequence[AgentRecord]
@@ -49,7 +136,7 @@ class _ScorecardData:
     replies_by_root: Mapping[int, list[WorkEntryRecord]]
     since_ns: int
     until_ns: int
-    coverage: dict[str, Any]
+    coverage: CoveragePayload
     followup_hotfix_ns_by_work: Mapping[str, int]
 
 
@@ -147,12 +234,16 @@ def _load_window_data(
         replies_by_root=replies_by_root,
         since_ns=since_ns,
         until_ns=until_ns,
-        coverage=cov.to_dict(),
+        coverage={
+            "status": cov.status,
+            "reasons": list(cov.reasons),
+            "omitted_counts": cov.omitted_counts,
+        },
         followup_hotfix_ns_by_work=followups,
     )
 
 
-def _compute_shift_metrics(shifts: Sequence[ShiftRecord]) -> dict[str, Any]:
+def _compute_shift_metrics(shifts: Sequence[ShiftRecord]) -> ShiftMetrics:
     settled = [s for s in shifts if s.status != "running"]
     succeeded = [s for s in settled if s.status == "succeeded"]
     noop_count = sum(1 for s in settled if s.no_op)
@@ -177,7 +268,7 @@ def _compute_usage_metrics(
     work_shift_ids: set[str],
     shifts_total: int,
     works_completed: int,
-) -> dict[str, Any]:
+) -> UsageMetrics:
     total_reqs = sum(u.request_count for u in usage)
     in_tok = sum(u.input_tokens for u in usage)
     out_tok = sum(u.output_tokens for u in usage)
@@ -206,7 +297,7 @@ def _compute_usage_metrics(
 
 def _compute_work_and_review_metrics(
     data: _ScorecardData, *, agent_id: str | None
-) -> dict[str, Any]:
+) -> WorkAndReviewMetrics:
     completed = [
         w
         for w in data.works
@@ -234,14 +325,11 @@ def _compute_work_and_review_metrics(
             reviewer_fb_works.setdefault(e.work_id, set()).add(_clean_id(e.author_id))
         elif e.kind == "escalation":
             esc_works.add(e.work_id)
-            try:
-                meta = json.loads(e.meta_json or "{}")
-            except json.JSONDecodeError:
-                meta = {}
-            if isinstance(meta, dict) and (
-                "review_round" in meta
-                or meta.get("reason") in {"review_round_exceeded", "repeated_review_feedback"}
-            ):
+            meta = parse_json_object(e.meta_json)
+            if "review_round" in meta or meta.get("reason") in {
+                "review_round_exceeded",
+                "repeated_review_feedback",
+            }:
                 fb_by_work[e.work_id] = fb_by_work.get(e.work_id, 0) + 1
                 reviewer_fb_works.setdefault(e.work_id, set()).add(_clean_id(e.author_id))
 
@@ -282,11 +370,8 @@ def _compute_elicitation_turnaround_s(
     for e in data.entries:
         if e.kind != "elicitation" or e.created_at_ns < data.since_ns:
             continue
-        try:
-            meta = json.loads(e.meta_json or "{}")
-        except json.JSONDecodeError:
-            meta = {}
-        target = _clean_id(str(meta.get("target_id") or "")) if isinstance(meta, dict) else ""
+        meta = parse_json_object(e.meta_json)
+        target = _clean_id(str(meta.get("target_id") or ""))
         if agent_id is not None and target != agent_id:
             continue
         replies = data.replies_by_root.get(e.entry_id) or []
@@ -303,67 +388,71 @@ def _compute_elicitation_turnaround_s(
 
 def _compute_audit_metrics(
     audits: Sequence[AuditLogRecord], *, agent_id: str | None
-) -> dict[str, int]:
+) -> tuple[int, int]:
     rows = (
         [a for a in audits if _clean_id(a.actor_id) == agent_id]
         if agent_id is not None
         else list(audits)
     )
     thrashing = sum(1 for a in rows if a.reason_code == "thrashing_detected")
-    return {"policy_denials": len(rows) - thrashing, "thrashing_count": thrashing}
+    return len(rows) - thrashing, thrashing
 
 
-def _build_metrics_row(data: _ScorecardData, *, agent: AgentRecord | None) -> dict[str, Any]:
-    aid = agent.agent_id if agent is not None else None
-    shifts = [s for s in data.shifts if aid is None or s.agent_id == aid]
-    usage = [u for u in data.usage if aid is None or _clean_id(u.agent_id) == aid]
+def _build_metrics_row(data: _ScorecardData, *, agent_id: str | None) -> ScorecardMetricsRow:
+    shifts = [s for s in data.shifts if agent_id is None or s.agent_id == agent_id]
+    usage = [u for u in data.usage if agent_id is None or _clean_id(u.agent_id) == agent_id]
     work_shift_ids = {s.shift_id for s in shifts if s.work_id}
     shift_m = _compute_shift_metrics(shifts)
-    work_m = _compute_work_and_review_metrics(data, agent_id=aid)
+    work_m = _compute_work_and_review_metrics(data, agent_id=agent_id)
     usage_m = _compute_usage_metrics(
         usage,
         work_shift_ids=work_shift_ids,
         shifts_total=shift_m["shifts_total"],
         works_completed=work_m["works_completed"],
     )
-    audit_m = _compute_audit_metrics(data.denied_audits, agent_id=aid)
-    row: dict[str, Any] = {
+    policy_denials, thrashing_count = _compute_audit_metrics(data.denied_audits, agent_id=agent_id)
+    return {
         **shift_m,
         **usage_m,
-        **audit_m,
         **work_m,
-        "elicitation_turnaround_s": _compute_elicitation_turnaround_s(data, agent_id=aid),
+        "policy_denials": policy_denials,
+        "thrashing_count": thrashing_count,
+        "elicitation_turnaround_s": _compute_elicitation_turnaround_s(data, agent_id=agent_id),
     }
-    if agent is not None:
-        return {
-            "agent_id": agent.agent_id,
-            "name": agent.name,
-            "role": agent.role,
-            "status": agent.status,
-            **row,
-        }
-    return row
+
+
+def _build_agent_metrics_row(data: _ScorecardData, *, agent: AgentRecord) -> AgentScorecardRow:
+    base = _build_metrics_row(data, agent_id=agent.agent_id)
+    return {
+        **base,
+        "agent_id": agent.agent_id,
+        "name": agent.name,
+        "role": agent.role,
+        "status": agent.status,
+    }
 
 
 def compute_scorecard(
     state: StateStore,
-    *,
-    agent_id: str | None = None,
-    window_days: int = 7,
-    clock: Clock | None = None,
-    repo: RepoStore | None = None,
-    default_branch: str = "main",
-) -> dict[str, Any]:
+    **opts: Unpack[ScorecardOptions],
+) -> ScorecardPayload:
     """Compute bounded quantitative scorecard + Effectiveness v2 views strictly from SQL tables."""
+    agent_id = opts.get("agent_id")
+    window_days = opts.get("window_days", 7)
+    clock = opts.get("clock")
+    repo = opts.get("repo")
+    default_branch = opts.get("default_branch", "main")
     days = max(1, min(int(window_days), MAX_SCORECARD_WINDOW_DAYS))
     until_ns = (clock or SystemClock()).now_ns()
     since_ns = max(0, until_ns - days * _DAY_NS)
     target = normalize_agent_id(agent_id) if agent_id and agent_id.strip() else None
     with state.begin_read() as ro:
         data = _load_window_data(ro, target_agent_id=target, since_ns=since_ns, until_ns=until_ns)
-    by_agent = [_build_metrics_row(data, agent=ag) for ag in data.agents]
-    company_totals = (
-        by_agent[0] if (target is not None and by_agent) else _build_metrics_row(data, agent=None)
+    by_agent = [_build_agent_metrics_row(data, agent=ag) for ag in data.agents]
+    company_totals: ScorecardMetricsRow = (
+        by_agent[0]
+        if (target is not None and by_agent)
+        else _build_metrics_row(data, agent_id=None)
     )
     eff_views = build_effectiveness_views(
         EffectivenessInput(
@@ -392,11 +481,13 @@ def compute_scorecard(
     }
 
 
-def _fmt_pct(val: Any) -> str:
-    return f"{round(float(val) * 100)}%" if isinstance(val, (int, float)) else "n/a"
+def _fmt_pct(val: object) -> str:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return f"{round(float(val) * 100)}%"
+    return "n/a"
 
 
-def format_scorecard_pulse(row: Mapping[str, Any], *, window_days: int = 7) -> str:
+def format_scorecard_pulse(row: JsonMapping, *, window_days: int = 7) -> str:
     """Format a compact 2-line quantitative self-scorecard summary for Dreaming/Pulse."""
     succ = row.get("shift_success_rate")
     cache = row.get("cache_hit_ratio")
@@ -416,4 +507,12 @@ def format_scorecard_pulse(row: Mapping[str, Any], *, window_days: int = 7) -> s
     return f"{line1}\n{line2}"
 
 
-__all__ = ["MAX_SCORECARD_WINDOW_DAYS", "compute_scorecard", "format_scorecard_pulse"]
+__all__ = [
+    "MAX_SCORECARD_WINDOW_DAYS",
+    "AgentScorecardRow",
+    "ScorecardMetricsRow",
+    "ScorecardOptions",
+    "ScorecardPayload",
+    "compute_scorecard",
+    "format_scorecard_pulse",
+]

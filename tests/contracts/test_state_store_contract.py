@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pathlib
+import sqlite3
 from collections.abc import Iterator
 
 import pytest
@@ -30,6 +31,7 @@ from sourdough.foundation.contracts.state_models import (
 from sourdough.foundation.errors import (
     DomainRefused,
     PreconditionFailedError,
+    StorageError,
     ValidationFailedError,
     VersionConflictError,
 )
@@ -454,10 +456,11 @@ def test_connectors_outbox_request_hash_and_ledger_conservation(state_store: Sql
         assert uow.scheduler.get_timer("tmr-missing") is None
         uow.commit()
 
-    # Read-only connection blocks writes.
-    with state_store.begin_read() as ro, pytest.raises(sa.exc.OperationalError):
+    # Read-only connection blocks writes and translates backend OperationalError to StorageError.
+    with state_store.begin_read() as ro, pytest.raises(StorageError) as ro_exc:
         ro.agents.insert(
             AgentRecord(
                 "ro-fail", "RO", "agents/ro", "", "acp", "openai_codex", "default", 1, "active", 1
             )
         )
+    assert isinstance(ro_exc.value.__cause__, (sqlite3.OperationalError, sa.exc.OperationalError))

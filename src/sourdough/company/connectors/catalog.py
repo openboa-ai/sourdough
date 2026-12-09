@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import json
-from collections.abc import Mapping, Sequence
-from dataclasses import asdict
-from typing import Any
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass
+from typing import TypedDict
 
 from pydantic import BaseModel, ValidationError
 
@@ -17,7 +16,7 @@ from sourdough.company.connectors.http_client import (
     ConnectorCallPolicyConfig,
     parse_call_policy,
 )
-from sourdough.company.connectors.oauth_tokens import oauth_config_to_dict
+from sourdough.company.connectors.oauth_tokens import OAuthConfigDict, oauth_config_to_dict
 from sourdough.foundation.contracts.connector import (
     ConnectorActionSpec,
     ConnectorAdapter,
@@ -36,6 +35,55 @@ from sourdough.foundation.contracts.state_models import (
     LedgerAuthority,
 )
 from sourdough.foundation.errors import ValidationFailedError
+from sourdough.foundation.json_codec import (
+    JsonMapping,
+    JsonObject,
+    dump_json,
+    json_dict,
+    parse_json_list,
+    parse_json_object,
+)
+
+
+class AdapterCatalogEntry(TypedDict):
+    """Discovery metadata entry for one installed ConnectorAdapter."""
+
+    adapter_type: str
+    capabilities: JsonObject
+    config_schema: JsonObject
+    oauth_config: OAuthConfigDict | None
+    views: list[dict[str, str]]
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectorCatalogContext:
+    """Hydration and capability context shared across connector descriptor resolution."""
+
+    hydrate_actions: Callable[[ConnectorRecord], Sequence[ConnectorActionSpec]]
+    adapters: Mapping[str, ConnectorAdapter] | None = None
+    app_views_enabled: bool = False
+
+
+_LEDGER_AUTHORITIES: Mapping[str, LedgerAuthority] = {
+    "none": "none",
+    "simulated": "simulated",
+    "authoritative": "authoritative",
+}
+_AUTH_KINDS: Mapping[str, ConnectorAuthKind] = {
+    "none": "none",
+    "bearer": "bearer",
+    "oauth2": "oauth2",
+}
+_INBOUND_MODES: Mapping[str, ConnectorInboundMode] = {
+    "none": "none",
+    "webhook": "webhook",
+    "transport": "transport",
+    "stream": "stream",
+}
+_CONNECTOR_STATUSES: Mapping[str, ConnectorStatus] = {
+    "active": "active",
+    "disabled": "disabled",
+}
 
 
 def describe_adapter_views(
@@ -49,9 +97,11 @@ def describe_adapter_views(
     return [{"view_id": spec.view_id, "title": spec.title, "layout": spec.layout} for spec in specs]
 
 
-def describe_adapter_catalog(adapters: Mapping[str, ConnectorAdapter]) -> list[dict[str, Any]]:
+def describe_adapter_catalog(
+    adapters: Mapping[str, ConnectorAdapter],
+) -> list[AdapterCatalogEntry]:
     """Return sorted discovery metadata for every installed ConnectorAdapter."""
-    catalog: list[dict[str, Any]] = []
+    catalog: list[AdapterCatalogEntry] = []
     for adapter_type in sorted(adapters):
         adapter = adapters[adapter_type]
         oauth = adapter.oauth_config()
@@ -59,7 +109,7 @@ def describe_adapter_catalog(adapters: Mapping[str, ConnectorAdapter]) -> list[d
             {
                 "adapter_type": adapter.adapter_type,
                 "capabilities": asdict(adapter.capabilities),
-                "config_schema": adapter.config_schema().model_json_schema(),
+                "config_schema": json_dict(adapter.config_schema().model_json_schema()),
                 "oauth_config": oauth_config_to_dict(oauth),
                 "views": describe_adapter_views(adapter),
             }
@@ -67,7 +117,7 @@ def describe_adapter_catalog(adapters: Mapping[str, ConnectorAdapter]) -> list[d
     return catalog
 
 
-def describe_preset_catalog(presets: Sequence[ConnectorPresetManifest]) -> list[dict[str, Any]]:
+def describe_preset_catalog(presets: Sequence[ConnectorPresetManifest]) -> list[JsonObject]:
     """Serialize static prebuilt ConnectorPresetManifests for Board Connect UI."""
     return [
         {
@@ -102,7 +152,7 @@ def describe_preset_catalog(presets: Sequence[ConnectorPresetManifest]) -> list[
 
 def serialize_action_specs(specs: Sequence[ConnectorActionSpec]) -> str:
     """Serialize verified ConnectorActionSpecs for durable restart hydration (mig 0006)."""
-    return json.dumps(
+    return dump_json(
         [
             {
                 "name": s.name,
@@ -113,34 +163,32 @@ def serialize_action_specs(specs: Sequence[ConnectorActionSpec]) -> str:
                 "idempotent_hint": s.idempotent_hint,
             }
             for s in specs
-        ],
-        sort_keys=True,
+        ]
     )
 
 
 def deserialize_action_specs(raw_json: str | None) -> list[ConnectorActionSpec]:
     """Hydrate persisted ConnectorActionSpecs from ConnectorRecord.cached_actions_json."""
-    if not raw_json:
-        return []
-    try:
-        items: Any = json.loads(raw_json)
-    except json.JSONDecodeError:
-        return []
-    if not isinstance(items, list):
-        return []
+    items = parse_json_list(raw_json)
     specs: list[ConnectorActionSpec] = []
     for item in items:
-        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+        if not isinstance(item, Mapping):
             continue
-        schema = item.get("input_schema")
+        obj = json_dict(item)
+        name = obj.get("name")
+        if not isinstance(name, str):
+            continue
+        schema = obj.get("input_schema")
         specs.append(
             ConnectorActionSpec(
-                name=item["name"],
-                summary=str(item.get("summary", "")),
-                input_schema=schema if isinstance(schema, Mapping) else {"type": "object"},
-                read_only_hint=bool(item.get("read_only_hint", False)),
-                destructive_hint=bool(item.get("destructive_hint", True)),
-                idempotent_hint=bool(item.get("idempotent_hint", False)),
+                name=name,
+                summary=str(obj.get("summary", "")),
+                input_schema=json_dict(schema)
+                if isinstance(schema, Mapping)
+                else {"type": "object"},
+                read_only_hint=bool(obj.get("read_only_hint", False)),
+                destructive_hint=bool(obj.get("destructive_hint", True)),
+                idempotent_hint=bool(obj.get("idempotent_hint", False)),
             )
         )
     return specs
@@ -194,7 +242,7 @@ def resolve_effective_effect_class(
 def resolve_effective_adapter(
     adapters: Mapping[str, ConnectorAdapter] | None,
     adapter_type: str,
-    raw_config: Mapping[str, Any] | None = None,
+    raw_config: JsonMapping | None = None,
 ) -> ConnectorAdapter | None:
     """Resolve v2 channel config to CompositeConnectorAdapter or v1 config to adapter_type."""
     if adapters is None:
@@ -212,7 +260,7 @@ def action_accepts_idempotency_key(spec: ConnectorActionSpec | None) -> bool:
     return isinstance(props, Mapping) and "idempotency_key" in props
 
 
-def validate_adapter_config(adapter: ConnectorAdapter, raw_config: Mapping[str, Any]) -> str:
+def validate_adapter_config(adapter: ConnectorAdapter, raw_config: JsonMapping) -> str:
     """Validate connector config against adapter Pydantic schema, returning canonical JSON."""
     if isinstance(adapter, CompositeConnectorAdapter):
         return adapter.validate_raw_config(raw_config)
@@ -239,30 +287,32 @@ _ALLOWED_PATCH_KEYS = frozenset(
 )
 
 
-def _deep_merge_mapping(base: Mapping[str, Any], patch: Mapping[str, Any]) -> dict[str, Any]:
+def _deep_merge_mapping(base: JsonMapping, patch: JsonMapping) -> JsonObject:
     """Recursively merge partial mapping patches; an explicit empty dict clears that sub-map."""
-    merged: dict[str, Any] = dict(base)
+    merged: JsonObject = dict(base)
     for key, patch_val in patch.items():
         base_val = merged.get(key)
         if isinstance(base_val, Mapping) and isinstance(patch_val, Mapping):
-            merged[key] = {} if not patch_val else _deep_merge_mapping(base_val, patch_val)
+            merged[key] = (
+                {}
+                if not patch_val
+                else _deep_merge_mapping(json_dict(base_val), json_dict(patch_val))
+            )
         else:
             merged[key] = patch_val
     return merged
 
 
-def _patch_enum(
-    payload: Mapping[str, Any], field: str, default: str, allowed: frozenset[str]
-) -> str:
+def _patch_enum[T](payload: JsonMapping, field: str, default: T, allowed: Mapping[str, T]) -> T:
     if field not in payload:
         return default
     raw = payload[field]
     if not isinstance(raw, str) or raw.strip() not in allowed:
         raise ValidationFailedError(f"Invalid connector {field} '{raw}'.")
-    return raw.strip()
+    return allowed[raw.strip()]
 
 
-def _patch_optional_str(payload: Mapping[str, Any], field: str, default: str | None) -> str | None:
+def _patch_optional_str(payload: JsonMapping, field: str, default: str | None) -> str | None:
     if field not in payload:
         return default
     raw = payload[field]
@@ -276,7 +326,7 @@ def _patch_optional_str(payload: Mapping[str, Any], field: str, default: str | N
 def reconcile_cached_actions_on_config_change(
     existing_cached: str,
     adapter: ConnectorAdapter,
-    merged_cfg: Mapping[str, Any],
+    merged_cfg: JsonMapping,
 ) -> str:
     """Keep cached_actions_json aligned whenever config changes outbound actions or pins."""
     if isinstance(adapter, CompositeConnectorAdapter):
@@ -303,7 +353,7 @@ def reconcile_cached_actions_on_config_change(
 
 def build_patched_connector_record(
     existing: ConnectorRecord,
-    payload: Mapping[str, Any],
+    payload: JsonMapping,
     *,
     adapter: ConnectorAdapter,
     now_ns: int,
@@ -315,47 +365,43 @@ def build_patched_connector_record(
             f"Unknown connector patch field(s): {', '.join(unknown)}.",
             hint=f"Allowed fields: {', '.join(sorted(_ALLOWED_PATCH_KEYS))}.",
         )
-    auth_ledge_raw = _patch_enum(
-        payload,
-        "ledger_authority",
-        existing.ledger_authority,
-        frozenset({"none", "simulated", "authoritative"}),
-    )
-    auth_raw = _patch_enum(
-        payload, "auth_kind", existing.auth_kind, frozenset({"none", "bearer", "oauth2"})
-    )
-    in_raw = _patch_enum(
-        payload,
-        "inbound_mode",
-        existing.inbound_mode,
-        frozenset({"none", "webhook", "transport", "stream"}),
-    )
-    status_raw = _patch_enum(payload, "status", existing.status, frozenset({"active", "disabled"}))
+    ledge = _patch_enum(payload, "ledger_authority", existing.ledger_authority, _LEDGER_AUTHORITIES)
+    auth = _patch_enum(payload, "auth_kind", existing.auth_kind, _AUTH_KINDS)
+    inb = _patch_enum(payload, "inbound_mode", existing.inbound_mode, _INBOUND_MODES)
+    st = _patch_enum(payload, "status", existing.status, _CONNECTOR_STATUSES)
     raw_tb = payload.get("target_binding")
     if raw_tb is not None and not isinstance(raw_tb, Mapping):
         raise ValidationFailedError("Connector 'target_binding' must be a JSON object.")
-    existing_tb = parse_target_binding(existing.target_binding_json).model_dump(mode="json")
-    merged_tb = _deep_merge_mapping(existing_tb, raw_tb) if raw_tb is not None else existing_tb
+    existing_tb = json_dict(
+        parse_target_binding(existing.target_binding_json).model_dump(mode="json")
+    )
+    merged_tb = (
+        _deep_merge_mapping(existing_tb, json_dict(raw_tb)) if raw_tb is not None else existing_tb
+    )
     tb_json = parse_target_binding(merged_tb).model_dump_json()
     raw_cfg = payload.get("config")
     if raw_cfg is not None and not isinstance(raw_cfg, Mapping):
         raise ValidationFailedError("Connector 'config' must be a JSON object.")
-    existing_cfg = json.loads(existing.config_json or "{}")
+    existing_cfg = parse_json_object(existing.config_json)
     merged_cfg = (
-        _deep_merge_mapping(existing_cfg, raw_cfg) if raw_cfg is not None else dict(existing_cfg)
+        _deep_merge_mapping(existing_cfg, json_dict(raw_cfg))
+        if raw_cfg is not None
+        else dict(existing_cfg)
     )
     raw_pol = payload.get("call_policy")
     if raw_pol is not None and not isinstance(raw_pol, Mapping):
         raise ValidationFailedError("Connector 'call_policy' must be a JSON object.")
-    existing_pol = json.loads(existing.call_policy_json or "{}")
+    existing_pol = parse_json_object(existing.call_policy_json)
     merged_pol = (
-        _deep_merge_mapping(existing_pol, raw_pol) if raw_pol is not None else dict(existing_pol)
+        _deep_merge_mapping(existing_pol, json_dict(raw_pol))
+        if raw_pol is not None
+        else dict(existing_pol)
     )
     cfg_json = validate_adapter_config(adapter, merged_cfg)
     pol_json = parse_call_policy(merged_pol).model_dump_json()
     next_cached_actions = (
         reconcile_cached_actions_on_config_change(
-            existing.cached_actions_json, adapter, json.loads(cfg_json)
+            existing.cached_actions_json, adapter, parse_json_object(cfg_json)
         )
         if raw_cfg is not None
         else existing.cached_actions_json
@@ -363,10 +409,6 @@ def build_patched_connector_record(
     secret_ref = _patch_optional_str(payload, "secret_ref", existing.secret_ref)
     wh_ref = _patch_optional_str(payload, "webhook_secret_ref", existing.webhook_secret_ref)
     preset_id = _patch_optional_str(payload, "preset_id", existing.preset_id)
-    ledge: LedgerAuthority = auth_ledge_raw  # type: ignore[assignment]
-    auth: ConnectorAuthKind = auth_raw  # type: ignore[assignment]
-    inb: ConnectorInboundMode = in_raw  # type: ignore[assignment]
-    st: ConnectorStatus = "disabled" if status_raw == "disabled" else "active"
     return ConnectorRecord(
         connector_id=existing.connector_id,
         name=existing.name,
@@ -494,7 +536,7 @@ def connector_action_descriptor(
     )
 
 
-def format_connector_list_payload(connectors: Sequence[ConnectorRecord]) -> dict[str, Any]:
+def format_connector_list_payload(connectors: Sequence[ConnectorRecord]) -> JsonObject:
     """Serialize active/disabled connectors for the built-in connector.list action."""
     return {
         "connectors": [
@@ -518,17 +560,13 @@ def requires_explicit_read_only_for_record(
     """Resolve instance-aware requires_explicit_read_only_policy for v1 & v2 connectors."""
     if adapters is None:
         return False
-    raw_cfg: Any = json.loads(rec.config_json or "{}")
-    adapter = resolve_effective_adapter(
-        adapters, rec.adapter_type, raw_cfg if isinstance(raw_cfg, Mapping) else None
-    )
+    raw_cfg = parse_json_object(rec.config_json)
+    adapter = resolve_effective_adapter(adapters, rec.adapter_type, raw_cfg)
     if adapter is None:
         return True
     if isinstance(adapter, CompositeConnectorAdapter):
         try:
-            cfg = adapter.config_schema().model_validate(
-                raw_cfg if isinstance(raw_cfg, Mapping) else {}
-            )
+            cfg = adapter.config_schema().model_validate(raw_cfg)
         except ValidationError:
             return True
         return adapter.requires_explicit_read_only_for_config(cfg)
@@ -538,16 +576,14 @@ def requires_explicit_read_only_for_record(
 def resolve_connector_action_spec(
     connectors: Sequence[ConnectorRecord],
     *,
-    hydrate_actions: Any,
     action: str,
-    adapters: Mapping[str, ConnectorAdapter] | None = None,
-    args: Mapping[str, Any] | None = None,
-    app_views_enabled: bool = False,
-) -> tuple[ActionDescriptor, str, Mapping[str, Any]] | None:
+    ctx: ConnectorCatalogContext,
+    args: JsonMapping | None = None,
+) -> tuple[ActionDescriptor, str, JsonMapping] | None:
     """Resolve view.list, view.render, connector.list, connector.view, or connector.<n>.<a>."""
-    if app_views_enabled and action == "view.list":
+    if ctx.app_views_enabled and action == "view.list":
         return view_list_descriptor(), "view:*", {}
-    if app_views_enabled and action == "view.render":
+    if ctx.app_views_enabled and action == "view.render":
         raw_vid = args.get("view_id") if isinstance(args, Mapping) else None
         res = (
             f"view:{raw_vid.strip()}" if isinstance(raw_vid, str) and raw_vid.strip() else "view:*"
@@ -560,7 +596,7 @@ def resolve_connector_action_spec(
         if isinstance(raw_name, str) and raw_name.strip():
             cname = raw_name.strip()
             rec = next((c for c in connectors if c.name == cname), None)
-            ctx: Mapping[str, Any] = (
+            view_ctx: JsonMapping = (
                 {
                     "effect_class": "read",
                     "ledger_authority": rec.ledger_authority,
@@ -569,7 +605,7 @@ def resolve_connector_action_spec(
                 if rec is not None
                 else {"effect_class": "read"}
             )
-            return connector_view_descriptor(), f"connector:{cname}", ctx
+            return connector_view_descriptor(), f"connector:{cname}", view_ctx
         return connector_view_descriptor(), "connector:*", {"effect_class": "read"}
     if not action.startswith("connector."):
         return None
@@ -580,11 +616,11 @@ def resolve_connector_action_spec(
     rec = next((c for c in connectors if c.name == conn_name and c.status == "active"), None)
     if rec is None:
         return None
-    spec = next((s for s in hydrate_actions(rec) if s.name == act_name), None)
+    spec = next((s for s in ctx.hydrate_actions(rec) if s.name == act_name), None)
     if spec is None:
         return None
-    pol = parse_call_policy(json.loads(rec.call_policy_json or "{}"))
-    req_ro = requires_explicit_read_only_for_record(adapters, rec)
+    pol = parse_call_policy(parse_json_object(rec.call_policy_json))
+    req_ro = requires_explicit_read_only_for_record(ctx.adapters, rec)
     eff_class = resolve_effective_effect_class(
         spec, requires_explicit_read_only=req_ro, call_policy=pol
     )
@@ -607,7 +643,7 @@ def resolve_connector_action_spec(
 def build_all_connector_descriptors(
     connectors: Sequence[ConnectorRecord],
     *,
-    hydrate_actions: Any,
+    hydrate_actions: Callable[[ConnectorRecord], Sequence[ConnectorActionSpec]],
     adapters: Mapping[str, ConnectorAdapter] | None = None,
     app_views_enabled: bool = False,
 ) -> list[ActionDescriptor]:
@@ -618,7 +654,7 @@ def build_all_connector_descriptors(
     for rec in connectors:
         if rec.status != "active":
             continue
-        pol = parse_call_policy(json.loads(rec.call_policy_json or "{}"))
+        pol = parse_call_policy(parse_json_object(rec.call_policy_json))
         req_ro = requires_explicit_read_only_for_record(adapters, rec)
         descs.extend(
             connector_action_descriptor(
@@ -639,7 +675,7 @@ def resolve_connector_action_effect_classes(
     adapters: Mapping[str, ConnectorAdapter] | None = None,
 ) -> dict[str, ConnectorEffectClass]:
     """Resolve server-authoritative effect_class map keyed by full connector.<name>.<action>."""
-    pol = parse_call_policy(json.loads(rec.call_policy_json or "{}"))
+    pol = parse_call_policy(parse_json_object(rec.call_policy_json))
     req_ro = requires_explicit_read_only_for_record(adapters, rec)
     return {
         f"connector.{rec.name}.{spec.name}": resolve_effective_effect_class(
@@ -650,6 +686,8 @@ def resolve_connector_action_effect_classes(
 
 
 __all__ = [
+    "AdapterCatalogEntry",
+    "ConnectorCatalogContext",
     "action_accepts_idempotency_key",
     "build_all_connector_descriptors",
     "build_patched_connector_record",

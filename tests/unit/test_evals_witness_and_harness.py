@@ -566,7 +566,7 @@ def _launch_twin_sleeper(url: str, name: str, pid_file: pathlib.Path) -> int:
                 ),
                 timeout=15.0,
             ).read()
-        except Exception:
+        except OSError, urllib.error.URLError:
             return
 
     threading.Thread(target=_run_exec, daemon=True).start()

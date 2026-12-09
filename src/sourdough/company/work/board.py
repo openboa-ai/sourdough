@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
@@ -37,6 +36,7 @@ from sourdough.company.work.models import (
 )
 from sourdough.company.work.outcomes import (
     OutcomeRecordResult,
+    OutcomeTimerContext,
     RecordOutcomeInput,
     execute_record_outcome,
     schedule_outcome_review_timer,
@@ -78,6 +78,15 @@ from sourdough.foundation.errors import (
     PreconditionFailedError,
     VersionConflictError,
 )
+from sourdough.foundation.json_codec import dump_json
+
+
+@dataclass(frozen=True, slots=True)
+class _TransitionSnapshots:
+    """Pre-fetched Git snapshots gathered outside begin_write()."""
+
+    branches: tuple[RepoBranch, ...] | None = None
+    validation: RepoValidationSnapshot | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -376,7 +385,7 @@ class WorkBoardService:
                     assignee_id=clean_agent_id(req.assignee_id),
                     reviewer_id=req.reviewer_id,
                     created_by=req.created_by,
-                    links_json=json.dumps(list(req.links)),
+                    links_json=dump_json(list(req.links), sort_keys=False),
                     expected_outcome=req.expected_outcome.strip(),
                     outcome_review_at_ns=resolve_outcome_review_at_ns(
                         req.outcome_review_at_ns, req.outcome_review_after_seconds, now_ns=now_ns
@@ -416,8 +425,7 @@ class WorkBoardService:
         resolved: ResolvedWorkUpdate,
         *,
         actor_id: str,
-        branch_snapshot: Sequence[RepoBranch] | None = None,
-        repo_validation_snapshot: RepoValidationSnapshot | None = None,
+        snapshots: _TransitionSnapshots,
     ) -> None:
         if (
             cur.status == "needs_input"
@@ -429,7 +437,7 @@ class WorkBoardService:
                 hint="Reply to the open elicitation via work.comment first.",
             )
         source: RepoStore | Sequence[RepoBranch] | None = (
-            branch_snapshot if branch_snapshot is not None else self._repo
+            snapshots.branches if snapshots.branches is not None else self._repo
         )
         if cur.status != "in_review" and resolved.status == "in_review":
             verify_linked_branches_pushed(
@@ -461,22 +469,24 @@ class WorkBoardService:
                         assignee_id=resolved.assignee_id,
                         validation_spec_json=eff_spec,
                     ),
-                    repo_snapshot=repo_validation_snapshot,
+                    repo_snapshot=snapshots.validation,
                 )
 
-    async def _prefetch_repo_snapshots(
-        self, req: UpdateWorkInput
-    ) -> tuple[list[RepoBranch] | None, RepoValidationSnapshot | None]:
+    async def _prefetch_repo_snapshots(self, req: UpdateWorkInput) -> _TransitionSnapshots:
         repo_val = req.repo_validation_snapshot
         if repo_val is None and req.status == "done" and self._repo is not None:
             repo_val = await asyncio.to_thread(
                 snapshot_repo_for_validation, self._repo, default_branch=self._default_branch()
             )
         if req.repo_validation_snapshot is None and repo_val is not None:
-            return [b for b in repo_val.branches if b.name.startswith("work/")], repo_val
+            return _TransitionSnapshots(
+                branches=tuple(b for b in repo_val.branches if b.name.startswith("work/")),
+                validation=repo_val,
+            )
         if self._repo is not None and req.status in {"in_review", "done"}:
-            return list(await asyncio.to_thread(self._repo.list_branches, prefix="work/")), repo_val
-        return None, repo_val
+            branches = tuple(await asyncio.to_thread(self._repo.list_branches, prefix="work/"))
+            return _TransitionSnapshots(branches=branches, validation=repo_val)
+        return _TransitionSnapshots(branches=None, validation=repo_val)
 
     def _build_governance_patch(self, req: UpdateWorkInput) -> WorkGovernancePatch:
         is_board = self._is_board(req.actor_id)
@@ -517,7 +527,7 @@ class WorkBoardService:
         now_ns = self._clock.now_ns()
         clean_fb = req.review_feedback.strip() if req.review_feedback else ""
         # Pre-fetch Git branch state & governance grants strictly outside begin_write().
-        branch_snapshot, repo_val_snapshot = await self._prefetch_repo_snapshots(req)
+        snapshots = await self._prefetch_repo_snapshots(req)
         gov_patch = self._build_governance_patch(req)
 
         with self._state.begin_write() as uow:
@@ -552,7 +562,9 @@ class WorkBoardService:
             if unblocked_self:
                 next_status = "open"
             next_links_json = (
-                json.dumps(list(req.links)) if req.links is not None else cur.links_json
+                dump_json(list(req.links), sort_keys=False)
+                if req.links is not None
+                else cur.links_json
             )
             next_reviewer = req.reviewer_id if req.reviewer_id is not None else cur.reviewer_id
             self._check_transition_guards(
@@ -569,8 +581,7 @@ class WorkBoardService:
                     candidate_commit_sha=req.candidate_commit_sha,
                 ),
                 actor_id=req.actor_id,
-                branch_snapshot=branch_snapshot,
-                repo_validation_snapshot=repo_val_snapshot,
+                snapshots=snapshots,
             )
             fb: FeedbackOutcome | None = None
             if clean_fb:
@@ -617,11 +628,13 @@ class WorkBoardService:
             if cur.status != "done" and saved.status == "done":
                 schedule_outcome_review_timer(
                     uow,
-                    work=saved,
-                    actor_id=req.actor_id,
-                    now_ns=now_ns,
-                    ids=self._ids,
-                    executive_agent_id=self._executive_id(),
+                    saved,
+                    OutcomeTimerContext(
+                        actor_id=req.actor_id,
+                        now_ns=now_ns,
+                        ids=self._ids,
+                        executive_agent_id=self._executive_id(),
+                    ),
                 )
             unblocked_ids, emitted_events = collect_work_transition_events(
                 uow,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Mapping
-from typing import Literal
+from typing import Literal, TypedDict, Unpack
 
 from sourdough.foundation.contracts.connector import AuthContext, RawWebhookRequest
 from sourdough.foundation.errors import UnauthorizedError
@@ -15,6 +15,14 @@ WebhookPreset = Literal[
     "github_sha256",
     "hmac_sha256_header",
 ]
+
+
+class WebhookSignatureOptions(TypedDict, total=False):
+    """Optional header and replay-window overrides for webhook signature checks."""
+
+    signature_header: str
+    timestamp_header: str
+    replay_window_seconds: int
 
 
 def header_get(headers: Mapping[str, str], name: str) -> str:
@@ -83,11 +91,13 @@ def verify_webhook_signature(
     preset: WebhookPreset,
     raw_request: RawWebhookRequest,
     auth: AuthContext,
-    signature_header: str = "x-signature-256",
-    timestamp_header: str = "x-timestamp",
-    replay_window_seconds: int = 300,
+    **options: Unpack[WebhookSignatureOptions],
 ) -> str:
     """Verify raw-body HMAC webhook signature and return a deterministic dedupe key."""
+    signature_header = options.get("signature_header", "x-signature-256")
+    timestamp_header = options.get("timestamp_header", "x-timestamp")
+    replay_window_seconds = options.get("replay_window_seconds", 300)
+
     if preset == "standard_webhooks":
         return _verify_standard_webhooks(raw_request, auth, replay_window_seconds)
 
@@ -117,6 +127,7 @@ def verify_webhook_signature(
 
 __all__ = [
     "WebhookPreset",
+    "WebhookSignatureOptions",
     "check_replay_window",
     "header_get",
     "verify_webhook_signature",

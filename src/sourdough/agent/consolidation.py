@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
-import json
 import os
 import pathlib
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Unpack
 
 from sourdough.agent.state_dir import AgentStateDir
 from sourdough.foundation.contracts.execution import (
     ConsolidationFeedbackInput,
     ConsolidationOutcomeInput,
     ConsolidationPlan,
+    CursorAdvanceOptions,
     SessionRecord,
 )
+from sourdough.foundation.json_codec import JsonObject, dump_json, parse_json_object
 from sourdough.foundation.scrubbing import scrub_value
 
 MAX_CONSOLIDATION_DIGEST_BYTES = 24 * 1024
@@ -34,7 +35,10 @@ def _pack_jsonl_lines_tail(lines: Sequence[str], max_bytes: int) -> bytes:
             if not kept:
                 # Truncate single oversized line gracefully into valid JSON summary.
                 fallback = (
-                    json.dumps({"truncated": True, "preview": line[: max(64, max_bytes // 2)]})
+                    dump_json(
+                        {"truncated": True, "preview": line[: max(64, max_bytes // 2)]},
+                        sort_keys=False,
+                    )
                     + "\n"
                 ).encode("utf-8")
                 if len(fallback) <= max_bytes:
@@ -63,12 +67,12 @@ def _is_consolidation_shift(recs: Sequence[SessionRecord]) -> bool:
     return False
 
 
-def _compact_shift_entry(recs: Sequence[SessionRecord]) -> dict[str, Any]:
+def _compact_shift_entry(recs: Sequence[SessionRecord]) -> JsonObject:
     """Emit compact structured ShiftReceipt data without 4 KiB raw stdout/stderr tails."""
     end_rec = next((r for r in reversed(recs) if r.kind == "shift_end"), recs[-1])
     receipt = end_rec.data.get("receipt")
     if isinstance(receipt, Mapping):
-        compact = {
+        compact: JsonObject = {
             "shift_id": end_rec.shift_id,
             "occurred_at_ns": end_rec.occurred_at_ns,
             "session_scope": receipt.get("session_scope", end_rec.data.get("session_scope", "")),
@@ -80,9 +84,10 @@ def _compact_shift_entry(recs: Sequence[SessionRecord]) -> dict[str, Any]:
             "branches_pushed": receipt.get("branches_pushed", []),
             "outcome_summary": receipt.get("outcome_summary", ""),
         }
-        scrubbed = scrub_value(compact)
-        return scrubbed if isinstance(scrubbed, dict) else compact
-    cleaned = {k: v for k, v in end_rec.data.items() if k not in {"stdout_tail", "stderr_tail"}}
+        return scrub_value(compact)
+    cleaned: JsonObject = {
+        k: v for k, v in end_rec.data.items() if k not in {"stdout_tail", "stderr_tail"}
+    }
     return {
         "shift_id": end_rec.shift_id,
         "kind": end_rec.kind,
@@ -97,21 +102,17 @@ class ConsolidationPlanner:
     def __init__(self, data_dir: pathlib.Path) -> None:
         self._data_dir = data_dir
 
-    def _read_cursor_doc(self, agent_id: str) -> dict[str, object]:
+    def _read_cursor_doc(self, agent_id: str) -> JsonObject:
         path = AgentStateDir(self._data_dir, agent_id).cursor_path
         if not path.exists():
             return {}
-        try:
-            parsed = json.loads(path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            return {}
-        return parsed if isinstance(parsed, dict) else {}
+        return parse_json_object(path.read_text(encoding="utf-8"))
 
     def _write_cursor_doc(self, agent_id: str, doc: Mapping[str, object]) -> None:
         state_dir = AgentStateDir(self._data_dir, agent_id)
         state_dir.ensure_dirs()
         tmp = state_dir.cursor_path.with_suffix(".json.tmp")
-        payload = json.dumps(dict(doc), sort_keys=True)
+        payload = dump_json(dict(doc), sort_keys=True)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(payload + "\n")
@@ -141,11 +142,12 @@ class ConsolidationPlanner:
         shift_id: str | None,
         *,
         updated_at_ns: int,
-        outcome_entry_id: int | None = None,
-        feedback_entry_id: int | None = None,
-        audit_denied_ns: int | None = None,
+        **opts: Unpack[CursorAdvanceOptions],
     ) -> None:
         """Advance cursors atomically STRICTLY after Git push succeeds; clears diversion hold."""
+        outcome_entry_id = opts.get("outcome_entry_id")
+        feedback_entry_id = opts.get("feedback_entry_id")
+        audit_denied_ns = opts.get("audit_denied_ns")
         prev = self._read_cursor_doc(agent_id)
         next_shift = shift_id or prev.get("last_consolidated_shift_id")
         prev_entry = prev.get("last_consolidated_entry_id")
@@ -214,7 +216,7 @@ class ConsolidationPlanner:
                 continue
             active_shifts.append(sid)
             digest_lines.append(
-                json.dumps(_compact_shift_entry(recs), sort_keys=True, ensure_ascii=False)
+                dump_json(_compact_shift_entry(recs), sort_keys=True, ensure_ascii=False)
             )
         return active_shifts, _pack_jsonl_lines_tail(digest_lines, MAX_CONSOLIDATION_DIGEST_BYTES)
 
@@ -226,7 +228,7 @@ class ConsolidationPlanner:
         if not fresh:
             return None, 0, b""
         lines = [
-            json.dumps(
+            dump_json(
                 {
                     "entry_id": o.entry_id,
                     "work_id": o.work_id,
@@ -260,7 +262,7 @@ class ConsolidationPlanner:
         if not fresh:
             return None, None, 0, b""
         lines = [
-            json.dumps(
+            dump_json(
                 {
                     "entry_id": f.entry_id,
                     "source_kind": f.source_kind,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from typing import TypedDict, Unpack
 
 import httpx
 from starlette.requests import Request
@@ -56,6 +57,16 @@ class LlmProxyOptions:
     usage_tracker: ShiftUsageTracker | None = None
 
 
+class LlmProxyInitOptions(TypedDict, total=False):
+    """Optional dependency overrides accepted by LlmProxyService.__init__."""
+
+    usage_sink: UsageSink | None
+    http_client: httpx.AsyncClient | None
+    oauth_refresher: Callable[[str], Awaitable[str]] | LlmCredentialManager | None
+    endpoint_resolver: Callable[..., ProviderEndpoint | None] | None
+    options: LlmProxyOptions | None
+
+
 class LlmProxyService:
     """Transparent Plane 1 LLM Proxy normalizing auth headers and serializing OAuth refreshes."""
 
@@ -64,13 +75,13 @@ class LlmProxyService:
         *,
         endpoints: Mapping[str, ProviderEndpoint],
         secret_store: SecretStore,
-        usage_sink: UsageSink | None = None,
-        http_client: httpx.AsyncClient | None = None,
-        oauth_refresher: Callable[[str], Awaitable[str]] | LlmCredentialManager | None = None,
-        endpoint_resolver: Callable[..., ProviderEndpoint | None] | None = None,
-        options: LlmProxyOptions | None = None,
+        **kwargs: Unpack[LlmProxyInitOptions],
     ) -> None:
-        opts = options or LlmProxyOptions()
+        usage_sink = kwargs.get("usage_sink")
+        http_client = kwargs.get("http_client")
+        oauth_refresher = kwargs.get("oauth_refresher")
+        endpoint_resolver = kwargs.get("endpoint_resolver")
+        opts = kwargs.get("options") or LlmProxyOptions()
         self._endpoints = dict(endpoints)
         self._endpoint_resolver = endpoint_resolver
         self._resolver_has_profile = resolver_accepts_profile(endpoint_resolver)

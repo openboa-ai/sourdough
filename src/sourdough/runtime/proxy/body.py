@@ -89,7 +89,7 @@ async def read_json_object(
     return parsed
 
 
-def to_json_value(value: Any) -> Any:
+def to_json_value(value: object) -> object:
     """Recursively convert frozen dataclasses, mappings, and sequences to JSON-native values."""
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return {f.name: to_json_value(getattr(value, f.name)) for f in dataclasses.fields(value)}
@@ -100,7 +100,7 @@ def to_json_value(value: Any) -> Any:
     return value
 
 
-def dataclass_to_json_response(payload: Any, *, status_code: int = 200) -> JSONResponse:
+def dataclass_to_json_response(payload: object, *, status_code: int = 200) -> JSONResponse:
     """Serialize a frozen admin DTO (or mapping) cleanly into a JSONResponse."""
     return JSONResponse(to_json_value(payload), status_code=status_code)
 

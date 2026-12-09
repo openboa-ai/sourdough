@@ -1096,14 +1096,20 @@ async def test_paginated_connector_list_summary_and_detail_cursors(
             )
             assert res["total_count"] == 25
             pages += 1
-            for entry in res["connectors"]:
-                assert entry["action_prefix"] == f"connector.{entry['name']}.*"
+            res_conns = res["connectors"]
+            assert isinstance(res_conns, list)
+            for entry in res_conns:
+                assert isinstance(entry, dict)
+                entry_name = str(entry["name"])
+                assert entry["action_prefix"] == f"connector.{entry_name}.*"
                 assert entry["action_count"] == 12
-                seen_names.append(entry["name"])
+                seen_names.append(entry_name)
             if not res["has_more"]:
                 assert res["next_cursor"] is None
                 break
-            cursor = res["next_cursor"]
+            next_cur = res["next_cursor"]
+            assert next_cur is None or isinstance(next_cur, str)
+            cursor = next_cur
         assert pages == 3 and len(seen_names) == 25 and len(set(seen_names)) == 25
 
         act_names: list[str] = []
@@ -1115,11 +1121,16 @@ async def test_paginated_connector_list_summary_and_detail_cursors(
             d_res = await svc.invoke_connector_action(
                 ActionCallRequest("board:owner", "connector.list", d_args)
             )
-            assert d_res["total_count"] == 12 and len(d_res["connectors"]) == 1
-            act_names.extend(a["name"] for a in d_res["connectors"][0]["actions"])
+            d_conns = d_res["connectors"]
+            assert d_res["total_count"] == 12 and isinstance(d_conns, list) and len(d_conns) == 1
+            first_conn = d_conns[0]
+            assert isinstance(first_conn, dict) and isinstance(first_conn["actions"], list)
+            act_names.extend(str(a["name"]) for a in first_conn["actions"] if isinstance(a, dict))
             if not d_res["has_more"]:
                 break
-            act_cursor = d_res["next_cursor"]
+            next_act_cur = d_res["next_cursor"]
+            assert next_act_cur is None or isinstance(next_act_cur, str)
+            act_cursor = next_act_cur
         assert len(act_names) == 12 and len(set(act_names)) == 12
     finally:
         state.close()

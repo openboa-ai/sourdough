@@ -17,6 +17,7 @@ from sourdough.foundation.contracts.proxy import (
     UsageSink,
 )
 from sourdough.foundation.contracts.state_models import BillingMode
+from sourdough.foundation.errors import SourdoughError
 from sourdough.runtime.proxy.body import MAX_LLM_BODY_BYTES
 from sourdough.runtime.proxy.llm_codec import ProviderEndpoint, extract_tokens_from_body
 
@@ -246,7 +247,14 @@ class ShiftUsageTracker:
         if self._on_turn_usage is not None:
             try:
                 self._on_turn_usage(agent_id, shift_id, model, turn_num, in_tok + out_tok)
-            except Exception as exc:
+            except (
+                SourdoughError,
+                OSError,
+                TimeoutError,
+                RuntimeError,
+                ValueError,
+                KeyError,
+            ) as exc:
                 structlog.get_logger().warning(
                     "shift_usage_observer_failed",
                     shift_id=shift_id,

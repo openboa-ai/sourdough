@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
 
 from sourdough.foundation.config import RuntimeConfig
+from sourdough.foundation.json_codec import JsonMapping, JsonObject, json_dict
 from sourdough.foundation.managed_controls import (
     HARD_CONTROL_KEYS,
     OPERATING_DEFAULT_KEYS,
@@ -22,7 +22,7 @@ from sourdough.foundation.managed_controls import (
 from sourdough.foundation.scrubbing import scrub_value
 
 
-def extract_hard_controls_from_config(cfg: RuntimeConfig) -> dict[str, Any]:
+def extract_hard_controls_from_config(cfg: RuntimeConfig) -> JsonObject:
     """Project live RuntimeConfig Top-Down Hard Controls into a flat canonical mapping."""
     return {
         "company.denied_actions": list(cfg.company.denied_actions),
@@ -40,23 +40,23 @@ def extract_hard_controls_from_config(cfg: RuntimeConfig) -> dict[str, Any]:
     }
 
 
-def clamp_agent_operating_defaults(
-    proposed: Mapping[str, Any], cfg: RuntimeConfig
-) -> dict[str, Any]:
+def clamp_agent_operating_defaults(proposed: JsonMapping, cfg: RuntimeConfig) -> JsonObject:
     """Clamp Bottom-Up Operating Defaults against live RuntimeConfig Hard Controls."""
-    return clamp_operating_defaults(
-        proposed,
-        max_turns_ceiling=cfg.sandbox.policy.max_llm_requests_per_shift,
-        allowed_profiles=tuple(sorted(cfg.execution_profiles.keys())),
+    return json_dict(
+        clamp_operating_defaults(
+            proposed,
+            max_turns_ceiling=cfg.sandbox.policy.max_llm_requests_per_shift,
+            allowed_profiles=tuple(sorted(cfg.execution_profiles.keys())),
+        )
     )
 
 
 def _diff_mappings(
-    before: Mapping[str, Any],
-    after: Mapping[str, Any],
+    before: JsonMapping,
+    after: JsonMapping,
     *,
     prefix: str,
-    changes: list[dict[str, Any]],
+    changes: list[JsonObject],
 ) -> None:
     keys = sorted(set(before.keys()) | set(after.keys()))
     for key in keys:
@@ -66,7 +66,7 @@ def _diff_mappings(
         b_val = before.get(key)
         a_val = after.get(key)
         if in_before and in_after and isinstance(b_val, Mapping) and isinstance(a_val, Mapping):
-            _diff_mappings(b_val, a_val, prefix=path, changes=changes)
+            _diff_mappings(json_dict(b_val), json_dict(a_val), prefix=path, changes=changes)
         elif b_val != a_val or in_before != in_after:
             changes.append(
                 {
@@ -79,13 +79,13 @@ def _diff_mappings(
 
 
 def build_config_patch_diff(
-    before: Mapping[str, Any],
-    after: Mapping[str, Any],
+    before: JsonMapping,
+    after: JsonMapping,
     *,
     reason: str = "",
-) -> dict[str, Any]:
+) -> JsonObject:
     """Build a scrubbed structured JSON diff preview for StageConfigChanges."""
-    changes: list[dict[str, Any]] = []
+    changes: list[JsonObject] = []
     _diff_mappings(before, after, prefix="", changes=changes)
     hard_touched = [c["path"] for c in changes if c["direction"] == "hard_control"]
     return {

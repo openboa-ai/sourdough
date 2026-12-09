@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal, TypedDict, Unpack
 
 from sourdough.company.events.causal import next_causal_fields
 from sourdough.company.governance.agents import resolve_active_executive_targets
@@ -46,8 +45,15 @@ from sourdough.foundation.errors import (
     NotFoundError,
     PolicyDeniedError,
     PreconditionFailedError,
+    SourdoughError,
     ValidationFailedError,
     VersionConflictError,
+)
+from sourdough.foundation.json_codec import (
+    JsonObject,
+    dump_json,
+    parse_json_list,
+    parse_json_object,
 )
 from sourdough.foundation.protected_paths import (
     PROTECTED_PATHS_CONFIG_FILE,
@@ -57,6 +63,25 @@ from sourdough.foundation.telemetry import get_logger
 from sourdough.foundation.work_branches import normalize_work_branch, work_branch_aliases
 
 _log = get_logger("sourdough.publish")
+
+
+class PublishCoordinatorOptions(TypedDict, total=False):
+    """Optional collaborators wired into PublishCoordinator."""
+
+    transport: EventTransport | None
+    clock: Clock | None
+    branch_verifier: BranchVerifier | None
+
+
+@dataclass(frozen=True, slots=True)
+class _VerificationReceipt:
+    """Authoritative Plane 1 verification receipt persisted as a system work_entry."""
+
+    work_id: str | None
+    report: BranchVerificationReport
+    manifest_sha256: str
+    now_ns: int
+    oracle_tree_sha256: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,13 +114,9 @@ def _has_authoritative_verification(
     for entry in reversed(entries):
         if entry.author_id != "system":
             continue
-        try:
-            meta = json.loads(entry.meta_json or "{}")
-        except json.JSONDecodeError:
-            continue
+        meta = parse_json_object(entry.meta_json)
         if (
-            isinstance(meta, dict)
-            and meta.get("verified_by") == "plane1"
+            meta.get("verified_by") == "plane1"
             and meta.get("commit_sha") == commit_sha
             and meta.get("checks_manifest_sha256") == manifest_sha256
             and (not oracle_tree_sha256 or meta.get("oracle_tree_sha256") == oracle_tree_sha256)
@@ -105,23 +126,16 @@ def _has_authoritative_verification(
     return False
 
 
-def _record_system_verification_entry(
-    state: StateStore,
-    *,
-    work_id: str | None,
-    report: BranchVerificationReport,
-    manifest_sha256: str,
-    now_ns: int,
-    oracle_tree_sha256: str = "",
-) -> None:
-    if not work_id:
+def _record_system_verification_entry(state: StateStore, receipt: _VerificationReceipt) -> None:
+    if not receipt.work_id:
         return
+    report = receipt.report
     meta = {
         "verified_by": "plane1",
         "branch": report.branch,
         "commit_sha": report.commit_sha,
-        "checks_manifest_sha256": manifest_sha256,
-        "oracle_tree_sha256": oracle_tree_sha256,
+        "checks_manifest_sha256": receipt.manifest_sha256,
+        "oracle_tree_sha256": receipt.oracle_tree_sha256,
         "passed": report.passed,
         "checks": [
             {
@@ -141,17 +155,19 @@ def _record_system_verification_entry(
         f"@ `{report.commit_sha[:12]}`: {report.summary}"
     )
     with state.begin_write() as uow:
-        if uow.collab.get_work_item(work_id) is not None:
+        if uow.collab.get_work_item(receipt.work_id) is not None:
             uow.collab.add_work_entry(
                 WorkEntryRecord(
                     entry_id=0,
-                    work_id=work_id,
+                    work_id=receipt.work_id,
                     author_id="system",
                     kind="verification",
                     body=body,
-                    links_json=json.dumps([report.branch, f"commit:{report.commit_sha}"]),
-                    meta_json=json.dumps(meta, sort_keys=True),
-                    created_at_ns=now_ns,
+                    links_json=dump_json(
+                        [report.branch, f"commit:{report.commit_sha}"], sort_keys=False
+                    ),
+                    meta_json=dump_json(meta, sort_keys=True),
+                    created_at_ns=receipt.now_ns,
                 )
             )
             uow.commit()
@@ -199,11 +215,13 @@ async def enforce_plane1_verification_gate(ctx: VerificationGateContext) -> str 
     )
     _record_system_verification_entry(
         ctx.state,
-        work_id=ctx.work_id,
-        report=report,
-        manifest_sha256=manifest_sha256,
-        now_ns=ctx.now_ns,
-        oracle_tree_sha256=oracle_tree_sha256,
+        _VerificationReceipt(
+            work_id=ctx.work_id,
+            report=report,
+            manifest_sha256=manifest_sha256,
+            now_ns=ctx.now_ns,
+            oracle_tree_sha256=oracle_tree_sha256,
+        ),
     )
     if not report.passed:
         raise PreconditionFailedError(
@@ -228,8 +246,8 @@ class PublishResult:
     work_version: int | None = None
     unblocked_work_ids: tuple[str, ...] = ()
 
-    def to_action_data(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
+    def to_action_data(self) -> JsonObject:
+        out: JsonObject = {
             "status": self.status,
             "branch": self.branch,
             "base_branch": self.base_branch,
@@ -316,26 +334,25 @@ class PublishCoordinator:
         config_provider: Callable[[], RuntimeConfig],
         repo: RepoStore,
         work_board: WorkBoardService,
-        transport: EventTransport | None = None,
-        clock: Clock | None = None,
-        branch_verifier: BranchVerifier | None = None,
+        **opts: Unpack[PublishCoordinatorOptions],
     ) -> None:
         self._state = state
         self._config_provider = config_provider
         self._repo = repo
         self._work_board = work_board
-        self._transport = transport
-        self._clock: Clock = clock or SystemClock()
+        self._transport = opts.get("transport")
+        self._clock: Clock = opts.get("clock") or SystemClock()
         self._ids: IdGenerator = UuidIdGenerator()
-        self._branch_verifier: BranchVerifier | None = branch_verifier
+        self._branch_verifier: BranchVerifier | None = opts.get("branch_verifier")
 
     async def _submit_branch_for_review(self, req: PublishFlowInput) -> WorkItemRecord:
-        assert req.work_id is not None
+        if req.work_id is None:
+            raise ValidationFailedError("Submitting a branch for review requires 'work_id'.")
         with self._state.begin_read() as ro:
             item = ro.collab.get_work_item(req.work_id)
         if item is None:
             raise NotFoundError(f"Work item '{req.work_id}' not found.")
-        links: list[str] = json.loads(item.links_json or "[]")
+        links = [str(x) for x in parse_json_list(item.links_json)]
         normalized = {
             normalize_work_branch(str(x)) or str(x).strip().removeprefix("branch:") for x in links
         }
@@ -542,7 +559,7 @@ class PublishCoordinator:
         current = target_work
         expected_ver = req.expected_work_version or current.version
         for attempt in range(3):
-            links: list[str] = json.loads(current.links_json or "[]")
+            links = [str(x) for x in parse_json_list(current.links_json)]
             if commit_sha and f"commit:{commit_sha}" not in links:
                 links.append(f"commit:{commit_sha}")
             try:
@@ -639,7 +656,7 @@ class PublishCoordinator:
                         },
                     )
                 )
-        except Exception as exc:
+        except (SourdoughError, OSError, RuntimeError, ValueError) as exc:
             _log.warning("publish_event_emit_failed", branch=branch, error=str(exc))
 
 

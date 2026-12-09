@@ -10,13 +10,22 @@ import socket
 import ssl
 import threading
 from collections import deque
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Mapping, Sequence
-from typing import Any, Literal, Protocol
+from collections.abc import (
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from typing import Literal, Protocol, TypedDict, Unpack
 
 import httpcore
 import httpx
 
-from sourdough.foundation.contracts.connector import HttpClient, HttpResponse
+from sourdough.foundation.contracts.connector import HttpClient, HttpRequestOptions, HttpResponse
 from sourdough.foundation.contracts.types import Clock, SystemClock
 from sourdough.foundation.errors import (
     CircuitBreakerOpenError,
@@ -139,7 +148,7 @@ def resolve_and_validate_ips(
 
 
 @contextlib.contextmanager
-def _map_httpcore_errors() -> Any:
+def _map_httpcore_errors() -> Iterator[None]:
     try:
         yield
     except Exception as exc:
@@ -219,21 +228,31 @@ class SsrfPinningNetworkBackend(httpcore.AsyncNetworkBackend):
         await self._inner.sleep(seconds)
 
 
+class SsrfPooledTransportOptions(TypedDict, total=False):
+    """Configuration options for SsrfPooledTransport connection pooling and SSRF pinning."""
+
+    allowed_hosts: tuple[str, ...]
+    allow_private_ips: bool
+    resolver: DnsResolver
+    ssl_context: ssl.SSLContext | None
+    max_connections: int
+    max_keepalive_connections: int
+    keepalive_expiry: float
+    network_backend: httpcore.AsyncNetworkBackend | None
+
+
 class SsrfPooledTransport(httpx.AsyncBaseTransport):
     """Pooled httpx transport preserving DNS pinning, TLS SNI/X.509 verification & Keep-Alive."""
 
-    def __init__(
-        self,
-        *,
-        allowed_hosts: tuple[str, ...] = (),
-        allow_private_ips: bool = False,
-        resolver: DnsResolver = default_dns_resolve,
-        ssl_context: ssl.SSLContext | None = None,
-        max_connections: int = 20,
-        max_keepalive_connections: int = 10,
-        keepalive_expiry: float = 30.0,
-        network_backend: httpcore.AsyncNetworkBackend | None = None,
-    ) -> None:
+    def __init__(self, **opts: Unpack[SsrfPooledTransportOptions]) -> None:
+        allowed_hosts = opts.get("allowed_hosts", ())
+        allow_private_ips = opts.get("allow_private_ips", False)
+        resolver = opts.get("resolver", default_dns_resolve)
+        ssl_context = opts.get("ssl_context")
+        max_connections = opts.get("max_connections", 20)
+        max_keepalive_connections = opts.get("max_keepalive_connections", 10)
+        keepalive_expiry = opts.get("keepalive_expiry", 30.0)
+        network_backend = opts.get("network_backend")
         self._backend = network_backend or SsrfPinningNetworkBackend(
             allowed_hosts=allowed_hosts,
             allow_private_ips=allow_private_ips,
@@ -253,7 +272,8 @@ class SsrfPooledTransport(httpx.AsyncBaseTransport):
         return self._pool
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        assert isinstance(request.stream, httpx.AsyncByteStream)
+        if not isinstance(request.stream, httpx.AsyncByteStream):
+            raise TypeError("Expected httpx.AsyncByteStream for async request stream.")
         core_req = httpcore.Request(
             method=request.method,
             url=httpcore.URL(
@@ -268,7 +288,8 @@ class SsrfPooledTransport(httpx.AsyncBaseTransport):
         )
         with _map_httpcore_errors():
             core_resp = await self._pool.handle_async_request(core_req)
-        assert isinstance(core_resp.stream, AsyncIterable)
+        if not isinstance(core_resp.stream, AsyncIterable):
+            raise TypeError("Expected AsyncIterable for httpcore async response stream.")
         return httpx.Response(
             status_code=core_resp.status,
             headers=core_resp.headers,
@@ -375,6 +396,16 @@ class ConnectorCircuitBreaker:
             self._half_open_in_flight = False
 
 
+class ResilienceGuardOptions(TypedDict, total=False):
+    """Optional concurrency, rate-limit, circuit-breaker, and clock tuning."""
+
+    max_concurrency: int
+    rate_limit_rpm: int
+    failure_threshold: int
+    recovery_seconds: int
+    clock: Clock | None
+
+
 class ConnectorResilienceGuard:
     """Bundles per-connector concurrency cap, RPM rate limit, and 3-state circuit breaker."""
 
@@ -382,12 +413,13 @@ class ConnectorResilienceGuard:
         self,
         *,
         connector_name: str,
-        max_concurrency: int = 8,
-        rate_limit_rpm: int = 120,
-        failure_threshold: int = 5,
-        recovery_seconds: int = 30,
-        clock: Clock | None = None,
+        **opts: Unpack[ResilienceGuardOptions],
     ) -> None:
+        max_concurrency = opts.get("max_concurrency", 8)
+        rate_limit_rpm = opts.get("rate_limit_rpm", 120)
+        failure_threshold = opts.get("failure_threshold", 5)
+        recovery_seconds = opts.get("recovery_seconds", 30)
+        clock = opts.get("clock")
         self._name = connector_name
         self._max_concurrency = max(1, max_concurrency)
         self._rate_limiter = SlidingWindowRateLimiter(max_rpm=rate_limit_rpm, clock=clock)
@@ -411,7 +443,7 @@ class ConnectorResilienceGuard:
             self._semaphore = asyncio.Semaphore(self._max_concurrency)
         return self._semaphore
 
-    async def execute(self, call: Callable[[], Any]) -> HttpResponse:
+    async def execute(self, call: Callable[[], Awaitable[HttpResponse]]) -> HttpResponse:
         sem = self._get_semaphore()
         async with sem:
             is_probe = self._breaker.before_call()
@@ -422,7 +454,7 @@ class ConnectorResilienceGuard:
                     self._breaker.release_probe_without_result()
                 raise
             try:
-                resp: HttpResponse = await call()
+                resp = await call()
             except TimeoutError, ExternalTransportError:
                 self._breaker.record_failure()
                 raise
@@ -450,15 +482,15 @@ class _StreamableHttpClient(HttpClient, Protocol):
     async def aclose(self) -> None: ...
 
 
-class ResilientHttpClient:
+class ResilientHttpClient[TClient: _StreamableHttpClient = _StreamableHttpClient]:
     """HttpClient decorator applying per-connector concurrency, RPM rate limit & breaker."""
 
-    def __init__(self, inner: _StreamableHttpClient, guard: ConnectorResilienceGuard) -> None:
-        self._inner = inner
+    def __init__(self, inner: TClient, guard: ConnectorResilienceGuard) -> None:
+        self._inner: TClient = inner
         self._guard = guard
 
     @property
-    def inner(self) -> Any:
+    def inner(self) -> TClient:
         return self._inner
 
     @property
@@ -469,22 +501,9 @@ class ResilientHttpClient:
         self,
         method: str,
         url: str,
-        *,
-        headers: Mapping[str, str] | None = None,
-        json_body: Any = None,
-        content: bytes | None = None,
-        timeout_seconds: float = 30.0,
+        **opts: Unpack[HttpRequestOptions],
     ) -> HttpResponse:
-        return await self._guard.execute(
-            lambda: self._inner.request(
-                method,
-                url,
-                headers=headers,
-                json_body=json_body,
-                content=content,
-                timeout_seconds=timeout_seconds,
-            )
-        )
+        return await self._guard.execute(lambda: self._inner.request(method, url, **opts))
 
     def stream_sse(
         self,
@@ -507,10 +526,12 @@ __all__ = [
     "ConnectorCircuitBreaker",
     "ConnectorResilienceGuard",
     "DnsResolver",
+    "ResilienceGuardOptions",
     "ResilientHttpClient",
     "SlidingWindowRateLimiter",
     "SsrfPinningNetworkBackend",
     "SsrfPooledTransport",
+    "SsrfPooledTransportOptions",
     "check_host_allowlist",
     "default_dns_resolve",
     "is_blocked_ip",

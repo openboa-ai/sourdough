@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
-from typing import Any, Protocol
+from typing import Protocol, TypedDict, Unpack
 
 from sourdough.company.artifacts import ArtifactService
 from sourdough.company.governance import (
@@ -50,7 +49,14 @@ from sourdough.foundation.errors import (
     NotFoundError,
     PolicyDeniedError,
     PreconditionFailedError,
+    SourdoughError,
     ValidationFailedError,
+)
+from sourdough.foundation.json_codec import (
+    JsonMapping,
+    JsonObject,
+    dump_json,
+    parse_json_object,
 )
 from sourdough.foundation.scrubbing import scrub_text
 from sourdough.foundation.telemetry import get_logger
@@ -59,6 +65,44 @@ _log = get_logger("sourdough.intelligence.readiness")
 LEVEL_UNLOCK_THRESHOLD = 0.80
 _PRIOR_REPORT_LIST_LIMIT = 20
 _MIN_OVERRIDE_REASON_LEN = 5
+_SEMANTIC_GRADER_ERRORS = (
+    SourdoughError,
+    OSError,
+    TimeoutError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+)
+
+
+class ReadinessFixAssignment(TypedDict):
+    """Idempotent remediation WorkItem summary returned by assign_readiness_fix."""
+
+    check_id: str
+    work_id: str
+    title: str
+    status: str
+    assignee_id: str | None
+    deduplicated: bool
+
+
+class AuthoritativeConnectorGateOptions(TypedDict, total=False):
+    """Optional prior-state, proposed connector, and Board override inputs for L5 gate."""
+
+    previous_ledger_authority: str | None
+    proposed_connector: ConnectorRecord | None
+    override_readiness_gate: bool
+    override_reason: str | None
+    actor_id: str | None
+
+
+class EffectPolicyGateOptions(TypedDict, total=False):
+    """Optional proposed config and Board override inputs for autonomous effect policy gate."""
+
+    proposed_config: RuntimeConfig | None
+    override_readiness_gate: bool
+    override_reason: str | None
+    actor_id: str | None
 
 
 class ReadinessSemanticGrader(Protocol):
@@ -68,8 +112,8 @@ class ReadinessSemanticGrader(Protocol):
         self,
         *,
         checks: Sequence[ReadinessCheckResult],
-        context: Mapping[str, Any],
-        prior_report: Mapping[str, Any] | None,
+        context: JsonMapping,
+        prior_report: JsonMapping | None,
     ) -> Mapping[str, tuple[CheckStatus, str]]: ...
 
 
@@ -124,11 +168,11 @@ class CompanyReadinessReport:
     checks: tuple[ReadinessCheckResult, ...]
     custom_criteria: tuple[ReadinessCheckResult, ...]
     custom_summary: ReadinessCustomSummary
-    coverage: Mapping[str, Any]
+    coverage: JsonMapping
     report_artifact_id: str | None = None
     prior_report_artifact_id: str | None = None
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         """Serialize to canonical JSON-compatible dictionary."""
         return {
             "level": self.level,
@@ -225,7 +269,7 @@ def _summarize_custom(custom: Sequence[ReadinessCheckResult]) -> ReadinessCustom
     )
 
 
-def _build_grader_context(ctx: ReadinessProbeContext) -> dict[str, Any]:
+def _build_grader_context(ctx: ReadinessProbeContext) -> JsonObject:
     return {
         "company_name": ctx.config.company.name,
         "default_branch": ctx.default_branch,
@@ -265,6 +309,11 @@ class _L5GateSpec:
     audit_action: str
     resource: str
     dedupe_key: str
+    proposed_connectors: tuple[ConnectorRecord, ...] = ()
+    proposed_config: RuntimeConfig | None = None
+    override_readiness_gate: bool = False
+    override_reason: str | None = None
+    actor_id: str | None = None
 
 
 class ReadinessService:
@@ -292,7 +341,7 @@ class ReadinessService:
         self._clock: Clock = h.clock or SystemClock()
         self._ids: IdGenerator = h.ids or UuidIdGenerator()
 
-    def _load_prior_report(self) -> tuple[str | None, dict[str, Any] | None]:
+    def _load_prior_report(self) -> tuple[str | None, JsonObject | None]:
         if self._artifacts is None:
             return None, None
         cov = CoverageAccumulator()
@@ -302,20 +351,19 @@ class ReadinessService:
         )
         for rec in rows:
             try:
-                meta = json.loads(rec.metadata_json or "{}")
-            except json.JSONDecodeError:
+                meta = parse_json_object(rec.metadata_json or "{}", strict=True)
+            except ValueError:
                 continue
-            if not isinstance(meta, dict) or meta.get("report_type") != "company_readiness":
+            if meta.get("report_type") != "company_readiness":
                 continue
             blob_path = self._artifacts.blob_path_for(rec.sha256)
             if not blob_path.is_file():
                 continue
             try:
-                loaded = json.loads(blob_path.read_text(encoding="utf-8"))
-            except OSError, json.JSONDecodeError:
+                loaded = parse_json_object(blob_path.read_text(encoding="utf-8"), strict=True)
+            except OSError, ValueError:
                 continue
-            if isinstance(loaded, dict):
-                return rec.artifact_id, loaded
+            return rec.artifact_id, loaded
         return None, None
 
     def _apply_semantic_grader(
@@ -323,7 +371,7 @@ class ReadinessService:
         checks: list[ReadinessCheckResult],
         *,
         ctx: ReadinessProbeContext,
-        prior_report: Mapping[str, Any] | None,
+        prior_report: JsonMapping | None,
     ) -> list[ReadinessCheckResult]:
         if self._semantic_grader is None:
             return checks
@@ -336,7 +384,7 @@ class ReadinessService:
                 context=_build_grader_context(ctx),
                 prior_report=prior_report,
             )
-        except Exception as exc:
+        except _SEMANTIC_GRADER_ERRORS as exc:
             _log.warning("readiness_semantic_grader_failed", error=str(exc))
             return checks
         out: list[ReadinessCheckResult] = []
@@ -401,7 +449,7 @@ class ReadinessService:
             prior_report_artifact_id=prior_id,
         )
         if persist_report and self._artifacts is not None:
-            payload = json.dumps(report.to_dict(), sort_keys=True, ensure_ascii=False).encode()
+            payload = dump_json(report.to_dict(), ensure_ascii=False).encode()
             art = self._artifacts.store_blob(
                 payload,
                 kind="report",
@@ -425,7 +473,8 @@ class ReadinessService:
         actor_id: str,
         assignee_id: str | None,
     ) -> tuple[WorkItemRecord, bool]:
-        assert self._work_board is not None
+        if self._work_board is None:
+            raise PreconditionFailedError("WorkBoardService is not configured for assign_fix.")
         base_key = f"readiness-fix:{target.check_id}"
         for gen in range(1, 1001):
             idem_key = base_key if gen == 1 else f"{base_key}:r{gen}"
@@ -458,7 +507,7 @@ class ReadinessService:
         *,
         actor_id: str = "board:owner",
         assignee_id: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> ReadinessFixAssignment:
         """Create an idempotent active remediation WorkItem for a currently failing check."""
         if self._work_board is None:
             raise PreconditionFailedError("WorkBoardService is not configured for assign_fix.")
@@ -520,26 +569,17 @@ class ReadinessService:
             "deduplicated": deduped,
         }
 
-    def _enforce_l5_gate(
-        self,
-        spec: _L5GateSpec,
-        *,
-        proposed_connectors: Sequence[ConnectorRecord] = (),
-        proposed_config: RuntimeConfig | None = None,
-        override_readiness_gate: bool = False,
-        override_reason: str | None = None,
-        actor_id: str | None = None,
-    ) -> None:
+    def _enforce_l5_gate(self, spec: _L5GateSpec) -> None:
         report = self.evaluate(
             include_custom=False,
             persist_report=False,
-            proposed_connectors=proposed_connectors,
-            proposed_config=proposed_config,
+            proposed_connectors=spec.proposed_connectors,
+            proposed_config=spec.proposed_config,
         )
         if report.level == "L5":
             return
         failing_ids = [c.check_id for c in report.checks if c.status == "failed"]
-        if not override_readiness_gate:
+        if not spec.override_readiness_gate:
             raise PreconditionFailedError(
                 f"Cannot {spec.subject_label} at Readiness {report.level} ({report.level_label}); "
                 "Readiness L5 (Live-Ready) is required. "
@@ -550,20 +590,21 @@ class ReadinessService:
                 ),
             )
         cfg = self._config_provider()
+        actor_id = spec.actor_id
         if not actor_id or not is_board_actor(actor_id, cfg):
             raise PolicyDeniedError(
                 f"Actor '{actor_id or 'unknown'}' is not authorized to override the "
                 "Readiness L5 gate.",
                 hint="Only an authorized Board principal may supply override_readiness_gate=true.",
             )
-        clean_reason = scrub_text((override_reason or "").strip())
+        clean_reason = scrub_text((spec.override_reason or "").strip())
         if len(clean_reason) < _MIN_OVERRIDE_REASON_LEN:
             raise ValidationFailedError(
                 "Overriding the Readiness L5 gate requires a non-empty "
                 f"'override_reason' (at least {_MIN_OVERRIDE_REASON_LEN} characters)."
             )
         now_ns = self._clock.now_ns()
-        meta = {
+        meta: JsonObject = {
             "readiness_level": report.level,
             "override_reason": clean_reason,
             "failing_check_ids": failing_ids,
@@ -594,7 +635,7 @@ class ReadinessService:
                         outcome="allowed",
                         reason_code="readiness_l5_override",
                         trace_id="",
-                        metadata_redacted_json=json.dumps(meta, sort_keys=True, ensure_ascii=False),
+                        metadata_redacted_json=dump_json(meta, ensure_ascii=False),
                     )
                 )
             uow.signals.upsert_active(
@@ -609,7 +650,7 @@ class ReadinessService:
                         f"Board ({actor_id}) overrode Readiness L5 gate to {spec.subject_label} "
                         f"at {report.level}: {clean_reason}"
                     ),
-                    details_json=json.dumps(meta, sort_keys=True, ensure_ascii=False),
+                    details_json=dump_json(meta, ensure_ascii=False),
                     detected_at_ns=now_ns,
                     updated_at_ns=now_ns,
                 )
@@ -621,18 +662,16 @@ class ReadinessService:
         *,
         connector_name: str,
         target_ledger_authority: str,
-        previous_ledger_authority: str | None = None,
-        proposed_connector: ConnectorRecord | None = None,
-        override_readiness_gate: bool = False,
-        override_reason: str | None = None,
-        actor_id: str | None = None,
+        **opts: Unpack[AuthoritativeConnectorGateOptions],
     ) -> None:
         """Fail closed (409) on ledger_authority='authoritative' below L5 unless Board overrides."""
+        previous_ledger_authority = opts.get("previous_ledger_authority")
         if (
             target_ledger_authority != "authoritative"
             or previous_ledger_authority == "authoritative"
         ):
             return
+        proposed_connector = opts.get("proposed_connector")
         self._enforce_l5_gate(
             _L5GateSpec(
                 subject_label=(
@@ -641,11 +680,13 @@ class ReadinessService:
                 audit_action="connector.authoritative_readiness_override",
                 resource=f"connector:{connector_name}",
                 dedupe_key=f"readiness:authoritative_override:{connector_name}",
-            ),
-            proposed_connectors=(proposed_connector,) if proposed_connector is not None else (),
-            override_readiness_gate=override_readiness_gate,
-            override_reason=override_reason,
-            actor_id=actor_id,
+                proposed_connectors=(
+                    (proposed_connector,) if proposed_connector is not None else ()
+                ),
+                override_readiness_gate=opts.get("override_readiness_gate", False),
+                override_reason=opts.get("override_reason"),
+                actor_id=opts.get("actor_id"),
+            )
         )
 
     def enforce_autonomous_effect_policy_gate(
@@ -653,10 +694,7 @@ class ReadinessService:
         *,
         previous_policy: Mapping[str, str],
         proposed_policy: Mapping[str, str],
-        proposed_config: RuntimeConfig | None = None,
-        override_readiness_gate: bool = False,
-        override_reason: str | None = None,
-        actor_id: str | None = None,
+        **opts: Unpack[EffectPolicyGateOptions],
     ) -> None:
         """Fail closed (409) when lifting external_commit/financial_commit to 'allow' below L5."""
         elevated = [
@@ -674,11 +712,11 @@ class ReadinessService:
                 audit_action="config.effect_policy_readiness_override",
                 resource="config:company.external_effect_policy",
                 dedupe_key="readiness:effect_policy_override:company",
-            ),
-            proposed_config=proposed_config,
-            override_readiness_gate=override_readiness_gate,
-            override_reason=override_reason,
-            actor_id=actor_id,
+                proposed_config=opts.get("proposed_config"),
+                override_readiness_gate=opts.get("override_readiness_gate", False),
+                override_reason=opts.get("override_reason"),
+                actor_id=opts.get("actor_id"),
+            )
         )
 
 

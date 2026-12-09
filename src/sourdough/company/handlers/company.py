@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from typing import Any, Literal
+from collections.abc import Callable
+from typing import Literal, NotRequired, TypedDict, Unpack
 
 from pydantic import Field, StrictBool, StrictInt
 
@@ -18,6 +18,19 @@ from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.types import Clock, normalize_agent_id
 from sourdough.foundation.errors import ValidationFailedError
+from sourdough.foundation.json_codec import JsonMapping
+
+
+class CompanyActionsDeps(TypedDict):
+    """Required and optional collaborators accepted by build_company_actions."""
+
+    state: StateStore
+    config_provider: Callable[[], RuntimeConfig]
+    repo: RepoStore
+    pause: OperationalPauseService
+    publish_coordinator: PublishCoordinator
+    readiness: NotRequired[ReadinessService | None]
+    clock: NotRequired[Clock | None]
 
 
 class CompanyStatusArgs(ActionArgsModel):
@@ -66,7 +79,7 @@ class CompanyReadinessArgs(ActionArgsModel):
     )
 
 
-def _scorecard_context(req: ActionCallRequest) -> Mapping[str, Any]:
+def _scorecard_context(req: ActionCallRequest) -> JsonMapping:
     caller = normalize_agent_id(req.actor_id) if req.actor_id.startswith("agent:") else ""
     raw = req.args.get("agent_id")
     target = ""
@@ -75,19 +88,15 @@ def _scorecard_context(req: ActionCallRequest) -> Mapping[str, Any]:
     return {"target_agent_id": target, "is_self": bool(caller and target and caller == target)}
 
 
-def build_company_actions(
-    *,
-    state: StateStore,
-    config_provider: Callable[[], RuntimeConfig],
-    repo: RepoStore,
-    pause: OperationalPauseService,
-    publish_coordinator: PublishCoordinator,
-    readiness: ReadinessService | None = None,
-    clock: Clock | None = None,
-) -> list[ActionSpec]:
+def build_company_actions(**deps: Unpack[CompanyActionsDeps]) -> list[ActionSpec]:
     """Build company.status, company.publish, company.scorecard & company.readiness (4 actions)."""
-    coordinator = publish_coordinator
-    readiness_svc = readiness or ReadinessService(
+    state = deps["state"]
+    config_provider = deps["config_provider"]
+    repo = deps["repo"]
+    pause = deps["pause"]
+    coordinator = deps["publish_coordinator"]
+    clock = deps.get("clock")
+    readiness_svc = deps.get("readiness") or ReadinessService(
         state=state,
         config_provider=config_provider,
         repo=repo,
@@ -97,7 +106,7 @@ def build_company_actions(
         ),
     )
 
-    async def _status(req: ActionCallRequest, args: CompanyStatusArgs) -> Mapping[str, Any]:
+    async def _status(req: ActionCallRequest, args: CompanyStatusArgs) -> JsonMapping:
         del req, args
         cfg = config_provider()
         with state.begin_read() as ro:
@@ -140,7 +149,7 @@ def build_company_actions(
             "repo_error": repo_err,
         }
 
-    async def _publish(req: ActionCallRequest, args: CompanyPublishArgs) -> Mapping[str, Any]:
+    async def _publish(req: ActionCallRequest, args: CompanyPublishArgs) -> JsonMapping:
         res = await coordinator.publish(
             PublishFlowInput(
                 mode=args.mode,
@@ -159,7 +168,7 @@ def build_company_actions(
         )
         return res.to_action_data()
 
-    async def _scorecard(req: ActionCallRequest, args: CompanyScorecardArgs) -> Mapping[str, Any]:
+    async def _scorecard(req: ActionCallRequest, args: CompanyScorecardArgs) -> JsonMapping:
         target = args.agent_id
         if target is not None and target.strip().lower() == "self":
             if not req.actor_id.startswith("agent:"):
@@ -175,7 +184,7 @@ def build_company_actions(
             default_branch=cfg.repo.default_branch,
         )
 
-    async def _readiness(req: ActionCallRequest, args: CompanyReadinessArgs) -> Mapping[str, Any]:
+    async def _readiness(req: ActionCallRequest, args: CompanyReadinessArgs) -> JsonMapping:
         report = readiness_svc.evaluate(
             include_custom=bool(args.include_custom),
             persist_report=bool(args.persist_report),

@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from functools import partial
-from typing import Any
 
 from pydantic import Field, StrictInt
 
@@ -18,6 +16,7 @@ from sourdough.company.handlers.common import (
 from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor
 from sourdough.foundation.contracts.state_models import ApprovalStatus
 from sourdough.foundation.errors import PreconditionFailedError
+from sourdough.foundation.json_codec import JsonMapping, JsonObject
 
 
 class ApprovalListArgs(ActionArgsModel):
@@ -31,7 +30,7 @@ class ApprovalListArgs(ActionArgsModel):
 
 
 class ConfigStagePatchArgs(ActionArgsModel):
-    patch: dict[str, Any] = Field(
+    patch: JsonObject = Field(
         description="RFC 7396 RuntimeConfig patch (secret-free; omit unchanged redacted fields)."
     )
     base_hash: str | None = Field(
@@ -52,7 +51,7 @@ async def _handle_approval_list(
     approvals: ApprovalService | None,
     req: ActionCallRequest,
     args: ApprovalListArgs,
-) -> Mapping[str, Any]:
+) -> JsonMapping:
     if approvals is None:
         raise PreconditionFailedError("ApprovalService is not configured on this instance.")
     rows = approvals.list_approvals(
@@ -73,7 +72,7 @@ async def _handle_config_stage_patch(
     approvals: ApprovalService | None,
     req: ActionCallRequest,
     args: ConfigStagePatchArgs,
-) -> Mapping[str, Any]:
+) -> JsonMapping:
     if approvals is None:
         raise PreconditionFailedError("ApprovalService is not configured on this instance.")
     if req.dry_run:

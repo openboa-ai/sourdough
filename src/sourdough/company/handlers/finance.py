@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import functools
-from collections.abc import Mapping
-from typing import Any, Literal
+from dataclasses import dataclass
+from typing import Literal
 
 from pydantic import Field, StrictInt, model_validator
 
@@ -27,6 +27,17 @@ from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import AccountType, EntryDirection, LedgerTxStatus
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
 from sourdough.foundation.errors import ValidationFailedError
+from sourdough.foundation.json_codec import JsonMapping, JsonObject
+
+
+@dataclass(frozen=True, slots=True)
+class _FinanceRuntime:
+    """Collaborators bound into mutating finance action handlers."""
+
+    ledger: LedgerService
+    clk: Clock
+    idg: IdGenerator
+    transport: EventTransport | None = None
 
 
 class LedgerAccountsArgs(ActionArgsModel):
@@ -67,7 +78,7 @@ class LedgerPostArgs(ActionArgsModel):
     reversal_of_tx_id: str | None = None
     idempotency_key: str | None = None
     outbox_id: str | None = None
-    metadata: dict[str, Any] = Field(default_factory=dict)
+    metadata: JsonObject = Field(default_factory=dict)
     entries: tuple[LedgerEntryArg, ...] = ()
 
     @model_validator(mode="after")
@@ -96,25 +107,23 @@ class LedgerReportArgs(ActionArgsModel):
 
 
 async def _emit_ledger(
-    transport: EventTransport | None,
+    rt: _FinanceRuntime,
     *,
     tx_id: str,
     status: str,
     actor_id: str,
-    clk: Clock,
-    idg: IdGenerator,
 ) -> None:
-    if transport is None:
+    if rt.transport is None:
         return
-    await transport.publish(
+    await rt.transport.publish(
         EventEnvelope(
-            event_id=idg.new_id("ev"),
+            event_id=rt.idg.new_id("ev"),
             topic="ledger.posted",
             source="core.finance",
             actor_id=actor_id,
             resource_ref=f"tx:{tx_id}",
             dedupe_key=f"ledger:{tx_id}:{status}",
-            occurred_at_ns=clk.now_ns(),
+            occurred_at_ns=rt.clk.now_ns(),
             payload={"tx_id": tx_id, "status": status},
         )
     )
@@ -125,9 +134,12 @@ async def _ledger_accounts(
     args: LedgerAccountsArgs,
     *,
     ledger: LedgerService,
-) -> Mapping[str, Any]:
+) -> JsonMapping:
     if args.mode == "create":
-        assert args.code is not None and args.name is not None and args.account_type is not None
+        if args.code is None or args.name is None or args.account_type is None:
+            raise ValidationFailedError(
+                "ledger.accounts mode='create' requires 'code', 'name', and 'account_type'."
+            )
         if req.dry_run:
             return {"dry_run": True, "code": args.code, "account_type": args.account_type}
         rec = ledger.create_account(
@@ -142,52 +154,60 @@ async def _ledger_accounts(
     return {"accounts": ledger.list_account_balances()}
 
 
+async def _ledger_post_finalize_or_void(
+    req: ActionCallRequest,
+    args: LedgerPostArgs,
+    rt: _FinanceRuntime,
+) -> JsonMapping:
+    if args.tx_id is None:
+        raise ValidationFailedError(f"ledger.post mode='{args.mode}' requires 'tx_id'.")
+    if req.dry_run:
+        return {"dry_run": True, "mode": args.mode, "tx_id": args.tx_id}
+    new_st: Literal["posted", "voided"] = "posted" if args.mode == "finalize" else "voided"
+    tx = rt.ledger.transition_pending_transaction(args.tx_id, new_status=new_st)
+    await _emit_ledger(rt, tx_id=tx.tx_id, status=tx.status, actor_id=req.actor_id)
+    return {"tx_id": tx.tx_id, "status": tx.status}
+
+
+async def _ledger_post_reverse(
+    req: ActionCallRequest,
+    args: LedgerPostArgs,
+    *,
+    idem: str,
+    rt: _FinanceRuntime,
+) -> JsonMapping:
+    if args.reversal_of_tx_id is None:
+        raise ValidationFailedError("ledger.post mode='reverse' requires 'reversal_of_tx_id'.")
+    if req.dry_run:
+        return {"dry_run": True, "mode": "reverse", "reversal_of_tx_id": args.reversal_of_tx_id}
+    saved = rt.ledger.reverse_transaction(
+        args.reversal_of_tx_id,
+        idempotency_key=idem,
+        description=args.description,
+        actor_id=req.actor_id,
+        shift_id=req.shift_id,
+    )
+    await _emit_ledger(rt, tx_id=saved.tx_id, status=saved.status, actor_id=req.actor_id)
+    return {
+        "tx_id": saved.tx_id,
+        "status": saved.status,
+        "reversal_of_tx_id": args.reversal_of_tx_id,
+    }
+
+
 async def _ledger_post(
     req: ActionCallRequest,
     args: LedgerPostArgs,
     *,
-    ledger: LedgerService,
-    clk: Clock,
-    idg: IdGenerator,
-    transport: EventTransport | None = None,
-) -> Mapping[str, Any]:
+    rt: _FinanceRuntime,
+) -> JsonMapping:
     if args.mode in {"finalize", "void"}:
-        assert args.tx_id is not None
-        if req.dry_run:
-            return {"dry_run": True, "mode": args.mode, "tx_id": args.tx_id}
-        new_st: Literal["posted", "voided"] = "posted" if args.mode == "finalize" else "voided"
-        tx = ledger.transition_pending_transaction(args.tx_id, new_status=new_st)
-        await _emit_ledger(
-            transport, tx_id=tx.tx_id, status=tx.status, actor_id=req.actor_id, clk=clk, idg=idg
-        )
-        return {"tx_id": tx.tx_id, "status": tx.status}
+        return await _ledger_post_finalize_or_void(req, args, rt)
     idem = req.idempotency_key or args.idempotency_key
     if not idem or not idem.strip():
         raise ValidationFailedError("ledger.post requires a deterministic 'idempotency_key'.")
     if args.mode == "reverse":
-        assert args.reversal_of_tx_id is not None
-        if req.dry_run:
-            return {"dry_run": True, "mode": "reverse", "reversal_of_tx_id": args.reversal_of_tx_id}
-        saved = ledger.reverse_transaction(
-            args.reversal_of_tx_id,
-            idempotency_key=idem,
-            description=args.description,
-            actor_id=req.actor_id,
-            shift_id=req.shift_id,
-        )
-        await _emit_ledger(
-            transport,
-            tx_id=saved.tx_id,
-            status=saved.status,
-            actor_id=req.actor_id,
-            clk=clk,
-            idg=idg,
-        )
-        return {
-            "tx_id": saved.tx_id,
-            "status": saved.status,
-            "reversal_of_tx_id": args.reversal_of_tx_id,
-        }
+        return await _ledger_post_reverse(req, args, idem=idem, rt=rt)
     if req.dry_run:
         return {"dry_run": True, "mode": args.mode, "entry_count": len(args.entries)}
     st_lit: Literal["posted", "pending"] = "posted" if args.mode == "posted" else "pending"
@@ -200,7 +220,7 @@ async def _ledger_post(
         )
         for e in args.entries
     ]
-    saved = ledger.post_manual_transaction(
+    saved = rt.ledger.post_manual_transaction(
         ManualTransactionInput(
             status=st_lit,
             idempotency_key=idem,
@@ -213,15 +233,13 @@ async def _ledger_post(
             outbox_id=args.outbox_id,
         )
     )
-    await _emit_ledger(
-        transport, tx_id=saved.tx_id, status=saved.status, actor_id=req.actor_id, clk=clk, idg=idg
-    )
+    await _emit_ledger(rt, tx_id=saved.tx_id, status=saved.status, actor_id=req.actor_id)
     return {"tx_id": saved.tx_id, "status": saved.status, "idempotency_key": saved.idempotency_key}
 
 
 async def _ledger_transactions(
     req: ActionCallRequest, args: LedgerTransactionsArgs, *, ledger: LedgerService
-) -> Mapping[str, Any]:
+) -> JsonMapping:
     del req
     page, nxt, entries_by_tx = ledger.list_transactions(
         status=args.status, cursor=args.cursor, limit=args.limit
@@ -252,12 +270,12 @@ async def _ledger_transactions(
 
 async def _ledger_report(
     req: ActionCallRequest, args: LedgerReportArgs, *, ledger: LedgerService
-) -> Mapping[str, Any]:
+) -> JsonMapping:
     del req
     return ledger.generate_report(args.kind)
 
 
-def _is_ledger_accounts_read_only(args: Mapping[str, Any]) -> bool:
+def _is_ledger_accounts_read_only(args: JsonMapping) -> bool:
     return str(args.get("mode") or "list").strip().lower() == "list"
 
 
@@ -273,6 +291,7 @@ def build_finance_and_oversight_actions(
     clk: Clock = clock or SystemClock()
     idg: IdGenerator = ids or UuidIdGenerator()
     svc = ledger or LedgerService(state=state, config_provider=RuntimeConfig, clock=clk, ids=idg)
+    rt = _FinanceRuntime(ledger=svc, clk=clk, idg=idg, transport=transport)
     return [
         typed_action(
             LedgerAccountsArgs,
@@ -289,7 +308,7 @@ def build_finance_and_oversight_actions(
         ),
         typed_action(
             LedgerPostArgs,
-            functools.partial(_ledger_post, ledger=svc, clk=clk, idg=idg, transport=transport),
+            functools.partial(_ledger_post, rt=rt),
             descriptor=ActionDescriptor(
                 "ledger.post",
                 "ledger",

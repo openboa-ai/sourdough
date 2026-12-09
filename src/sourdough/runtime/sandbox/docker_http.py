@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import Any, TypedDict, Unpack
 from urllib.parse import urlparse
 
 import httpx
@@ -13,6 +13,33 @@ from sourdough.foundation.errors import ValidationFailedError
 from sourdough.runtime.sandbox.docker_exec import demux_docker_stream
 
 DEFAULT_MAX_EXEC_OUTPUT_BYTES = 4 * 1024 * 1024
+
+
+class DockerExecCreateOptions(TypedDict, total=False):
+    """Optional working directory, environment, and TTY flags for Docker exec_create."""
+
+    workdir: str | None
+    environment: Mapping[str, str] | None
+    stdin: bool
+    tty: bool
+
+
+class DockerContainerRunOptions(TypedDict, total=False):
+    """Hardened OCI container creation parameters accepted by HttpDockerClient.containers.run."""
+
+    command: Sequence[str]
+    name: str | None
+    detach: bool
+    init: bool
+    network: str
+    read_only: bool
+    cap_drop: Sequence[str]
+    security_opt: Sequence[str]
+    pids_limit: int
+    mem_limit: str | int
+    nano_cpus: int
+    tmpfs: Mapping[str, str]
+    labels: Mapping[str, str]
 
 
 def validate_socket_proxy_url(socket_proxy_url: str) -> str:
@@ -32,7 +59,7 @@ def validate_socket_proxy_url(socket_proxy_url: str) -> str:
     return cleaned
 
 
-def _parse_mem_limit(value: Any) -> int | None:
+def _parse_mem_limit(value: object) -> int | None:
     if value is None:
         return None
     if isinstance(value, int):
@@ -74,6 +101,10 @@ class _HttpDockerApi:
         self._transport = transport
         self._exec_timeouts: dict[str, float] = {}
 
+    def new_client(self, *, timeout: float) -> httpx.Client:
+        """Create a bounded httpx.Client reusing any configured transport."""
+        return httpx.Client(base_url=self._base_url, timeout=timeout, transport=self._transport)
+
     def set_exec_timeout(self, exec_id: str, timeout_seconds: float) -> None:
         """Bind a dynamic per-exec HTTP read timeout derived from ExecRequest.timeout_seconds."""
         self._exec_timeouts[exec_id] = max(30.0, timeout_seconds)
@@ -83,11 +114,12 @@ class _HttpDockerApi:
         cid: str,
         *,
         cmd: list[str],
-        workdir: str | None = None,
-        environment: Mapping[str, str] | None = None,
-        stdin: bool = False,
-        tty: bool = False,
+        **options: Unpack[DockerExecCreateOptions],
     ) -> dict[str, Any]:
+        workdir = options.get("workdir")
+        environment = options.get("environment")
+        stdin = options.get("stdin", False)
+        tty = options.get("tty", False)
         env_list = [f"{k}={v}" for k, v in (environment or {}).items()]
         payload: dict[str, Any] = {
             "AttachStdout": True,
@@ -163,7 +195,7 @@ class _HttpContainer:
         self.labels = dict(labels)
 
     def remove(self, *, force: bool = False) -> None:
-        with httpx.Client(base_url=self._base_url, timeout=30.0) as client:
+        with self._api.new_client(timeout=30.0) as client:
             resp = client.delete(
                 f"/containers/{self.id}",
                 params={"force": "true" if force else "false"},
@@ -199,7 +231,7 @@ class _HttpContainers:
         norm = _normalize_filters(filters)
         if norm:
             params["filters"] = json.dumps(norm)
-        with httpx.Client(base_url=self._base_url, timeout=30.0) as client:
+        with self._api.new_client(timeout=30.0) as client:
             resp = client.get("/containers/json", params=params)
             resp.raise_for_status()
             rows = resp.json()
@@ -214,7 +246,7 @@ class _HttpContainers:
         return result
 
     def get(self, cid: str) -> _HttpContainer:
-        with httpx.Client(base_url=self._base_url, timeout=15.0) as client:
+        with self._api.new_client(timeout=15.0) as client:
             resp = client.get(f"/containers/{cid}/json")
             resp.raise_for_status()
             data = resp.json()
@@ -224,7 +256,7 @@ class _HttpContainers:
             self._base_url, self._api, cid=str(data.get("Id", cid)), status=state, labels=labels
         )
 
-    def run(self, image: str, **kwargs: Any) -> _HttpContainer:
+    def run(self, image: str, **kwargs: Unpack[DockerContainerRunOptions]) -> _HttpContainer:
         host_cfg: dict[str, Any] = {
             "NetworkMode": kwargs.get("network") or "bridge",
             "ReadonlyRootfs": bool(kwargs.get("read_only", True)),
@@ -248,7 +280,7 @@ class _HttpContainers:
         name = kwargs.get("name")
         if name:
             params["name"] = str(name)
-        with httpx.Client(base_url=self._base_url, timeout=60.0) as client:
+        with self._api.new_client(timeout=60.0) as client:
             created = client.post("/containers/create", params=params, json=body)
             created.raise_for_status()
             cid = str(created.json()["Id"])
@@ -281,7 +313,7 @@ class HttpDockerClient:
         self.containers = _HttpContainers(self._base_url, self.api)
 
     def ping(self) -> bool:
-        with httpx.Client(base_url=self._base_url, timeout=5.0) as client:
+        with self.api.new_client(timeout=5.0) as client:
             resp = client.get("/_ping")
             resp.raise_for_status()
         return True
@@ -289,6 +321,8 @@ class HttpDockerClient:
 
 __all__ = [
     "DEFAULT_MAX_EXEC_OUTPUT_BYTES",
+    "DockerContainerRunOptions",
+    "DockerExecCreateOptions",
     "HttpDockerClient",
     "demux_docker_stream",
     "validate_socket_proxy_url",

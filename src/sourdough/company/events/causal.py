@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import TypedDict, Unpack
 
 from sourdough.foundation.contracts.state_models import InboxItemRecord
 from sourdough.foundation.contracts.types import is_board_principal
@@ -10,6 +11,16 @@ from sourdough.foundation.inbox_payload import decode_inbox_payload
 
 _EXOGENOUS_TOPICS = frozenset({"board.steer", "timer.due", "memory.consolidation_due"})
 _EXOGENOUS_SOURCES = frozenset({"board", "admin", "core.scheduler"})
+
+
+class CausalFieldsOptions(TypedDict, total=False):
+    """Optional causal propagation inputs accepted by next_causal_fields."""
+
+    trigger_loop_depth: int
+    correlation_id: str
+    causation_id: str | None
+    fallback_correlation_id: str
+    admin_ids: Sequence[str] | None
 
 
 def is_exogenous_actor(actor_id: str | None, *, admin_ids: Sequence[str] | None = None) -> bool:
@@ -22,13 +33,14 @@ def is_exogenous_actor(actor_id: str | None, *, admin_ids: Sequence[str] | None 
 def next_causal_fields(
     *,
     actor_id: str,
-    trigger_loop_depth: int = 0,
-    correlation_id: str = "",
-    causation_id: str | None = None,
-    fallback_correlation_id: str = "",
-    admin_ids: Sequence[str] | None = None,
+    **opts: Unpack[CausalFieldsOptions],
 ) -> tuple[int, str, str | None]:
     """Compute (loop_depth, correlation_id, causation_id) for an emitted child EventEnvelope."""
+    trigger_loop_depth = opts.get("trigger_loop_depth", 0)
+    correlation_id = opts.get("correlation_id", "")
+    causation_id = opts.get("causation_id")
+    fallback_correlation_id = opts.get("fallback_correlation_id", "")
+    admin_ids = opts.get("admin_ids")
     corr = correlation_id.strip() or fallback_correlation_id
     if is_exogenous_actor(actor_id, admin_ids=admin_ids):
         return 0, corr, causation_id
