@@ -9,9 +9,9 @@
 
 ## 1. Zero Escape Hatches & Schema-Driven Types *(Principles 1, 2)*
 
-- **Maximum Compiler Strictness:** Enable full strict type checking including checked indexed access (`noUncheckedIndexedAccess`), exact optional properties (`exactOptionalPropertyTypes`), explicit type imports (`verbatimModuleSyntax`), erasable runtime syntax (`erasableSyntaxOnly`), and explicit method overrides (`noImplicitOverride`).
+- **Maximum Compiler Strictness:** Configure `tsconfig.json` for full strict type safety—covering checked indexed access, exact optional properties, explicit type-only imports, erasable runtime syntax, and explicit method overrides—keeping exact compiler options solely in `tsconfig.json`.
 - **No Unsound Shortcuts:** Forbid `any`, non-`const` type assertions (`as Type` / `<Type>expr`), non-null assertions (`!`) in production code, and untyped `Record<string, unknown>` bags. Parse untrusted external data once at the boundary via schema validators or explicit type guards.
-- **Plain Unions & Named Exports:** Use `as const` objects and discriminated string literal unions instead of `enum`. Use named exports exclusively (`noDefaultExport`) so symbols never drift across multi-file or multi-agent edits. Derive wire/API types directly from canonical schema generators rather than maintaining hand-written shadow DTOs.
+- **Plain Unions & Named Exports:** Use `as const` objects and discriminated string literal unions instead of `enum`. Use named exports exclusively (enforced in the linter config) so symbols never drift across multi-file or multi-agent edits. Derive wire/API types directly from canonical schema generators rather than maintaining hand-written shadow DTOs.
 
 ---
 
@@ -24,7 +24,7 @@
 
 ## 3. Explicit Async Safety, Bounds & Honest States *(Principles 4, 5, 7)*
 
-- **Zero Floating Promises:** Every async call MUST be awaited, returned, or explicitly handled (`noFloatingPromises`)—never silently dropping unhandled rejections.
+- **Zero Floating Promises:** Every async call MUST be awaited, returned, or explicitly handled—never silently dropping unhandled rejections.
 - **Explicit Bounds & Honest Missing Values:** Bound retries, buffers, and stream frames explicitly; render or propagate unavailable, partial, or unknown states honestly (`null` / explicit status discriminants)—never coercing missing values to synthetic `0` or swallowing errors in empty `catch` blocks. Log once at the owning boundary.
 - **Exact Money Math:** Represent monetary values as exact integer minor/micro units or exact decimal strings—never IEEE-754 floating-point arithmetic.
 
@@ -42,7 +42,7 @@ Repositories shipping interactive web UIs apply four additional structural guard
 ## 5. Mechanized Verification & Rejected Bureaucracy *(Principles 6, 7, 8)*
 
 Every TypeScript repository enforces this contract through one automated local/CI command combining:
-1. **Strict Type Check + Fast Lint/Format (`tsconfig.json`, linter config):** Zero warnings/errors, cognitive complexity ceiling (`<= 15`), exhaustive hook/switch checks, floating-promise detection, and accessibility enforcement.
+1. **Strict Type Check + Fast Lint/Format (`tsconfig.json`, linter config):** Zero warnings/errors, bounded cognitive complexity, exhaustive hook/switch checks, async safety, and accessibility enforcement—with exact rules and thresholds defined solely in executable config files.
 2. **Executable AST Architecture Fitness Suite (`architecture.test.ts`):** Enforces unidirectional import DAG, isolated transport/routing/effects, zero escape hatches, and zero permanent lint-debt ratchets. Every violation MUST emit a self-teaching diagnostic:
    `<file>:<line>: [Principle #N] <exact violation> -> HOW TO FIX: <concrete structural repair>`
 3. **Public-Boundary Tests:** Verify real routing, state isolation, resilience, accessibility, and domain behavior across public boundaries—never coupling tests to private helper internals.

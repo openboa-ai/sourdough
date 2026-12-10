@@ -1151,7 +1151,7 @@ def test_src_architecture_boundaries() -> None:
     assert not (REPO_ROOT / "tools" / "quality" / "python_ratchet.json").exists(), _diag(
         "tools/quality/python_ratchet.json",
         "Retired Python ratchet file must not be re-introduced.",
-        "Keep S101/BLE001/ANN401/FBT/PLR0913<=5 and domain typed boundaries at zero tolerance.",
+        "Keep S101/BLE001/ANN401/FBT/C901/PLR0912 and domain typed boundaries at zero tolerance.",
     )
     all_violations: list[str] = []
     for path in sorted(SRC_ROOT.rglob("*.py")):
