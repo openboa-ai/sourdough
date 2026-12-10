@@ -33,6 +33,17 @@ product, strategy, UX, scope, or structural fork.
   locking transient tech limits into durable foundations.
 <!-- taste:managed:end -->
 
+## Governing Hierarchy & Strict Precedence Order
+
+Every design, specification, code edit, and verification gate in this repository follows one strict top-down precedence order (higher layers always govern lower layers):
+
+1. **[TASTE.md](TASTE.md)** — *Operating Mental Model* (universal across OpenBoa: how we interrogate premises, cut to the atomic floor, and judge trade-offs).
+2. **[WHITEPAPER.md](WHITEPAPER.md)** — *Purpose & Vision* (Sourdough's permanent North Star: why Sourdough exists, five core laws, and explicit non-goals).
+3. **[PRINCIPLES.md](PRINCIPLES.md)** — *Universal System & Software Design Principles* (language- and stack-agnostic HLD, LLD, and AI-Native SDLC laws).
+4. **[Wiki Home](docs/README.md), Scoped Language Contracts & Executable Verification Gates** — *Concrete Specifications & Mechanized Enforcement* (single-owner subsystem contracts under `docs/`, directory-scoped language coding contracts in [`src/AGENTS.md`](src/AGENTS.md) for Python across `src/`, `external/`, `tests/`, `evals/`, and `scripts/`, and [`apps/client/AGENTS.md`](apps/client/AGENTS.md) for TypeScript/React, paired with executable configs and AST fitness guards).
+
+Quick navigation: [Whitepaper](WHITEPAPER.md) · [Design Principles](PRINCIPLES.md) · [Python Contract](src/AGENTS.md) · [TypeScript Contract](apps/client/AGENTS.md) · [Wiki Home](docs/README.md) · [Contributing](CONTRIBUTING.md)
+
 ## Documentation Map
 
 Start at the [Wiki Home](docs/README.md), then jump straight to the owning document:
@@ -48,6 +59,7 @@ Start at the [Wiki Home](docs/README.md), then jump straight to the owning docum
 ## Non-Negotiable Working Rules
 
 - **Spec first & 1:1 parity:** For non-trivial changes, write or align a scoped proposal under `docs/engineering/rfcs/` before mutating `src/`. When the implementation lands, fold the final contracts into the owning evergreen wiki pages and delete the RFC in the same PR.
+- **Single source of truth (zero prose-vs-config duplication):** Never copy linter flags, compiler options, schema tables, or internal counts across multiple files. Concrete language conventions and boundary rules live authoritatively in executable configs (`pyproject.toml`, `apps/client/tsconfig.json`, `apps/client/biome.json`) and AST fitness guards (`tests/unit/test_architecture.py`, `apps/client/src/__tests__/architecture.test.ts`).
 - **Evergreen docs only:** Never accumulate chronological milestone specs, versioned diaries, or requirement-tag clutter in `docs/`, `src/`, or test filenames. Git history preserves evolution; the wiki documents living truth.
 - **Strict 3-tier DIP & zero-secret boundaries:** Never import database drivers outside `foundation/storage/`, never cross-import among Tier 1 packages (`runtime/`, `agent/`, `company/`, `external/`), never open raw sockets or read secrets inside `external/`, and never mount raw credentials into Plane 2 sandboxes.
 - **Structural fixes & boundary tests:** Resolve failure classes at their owning architectural boundary rather than layering edge-case workarounds. Prioritize Port/Adapter contract tests (`tests/contracts/`), AST guards (`tests/unit/test_architecture.py`), and public-boundary flows (`tests/flows/`).

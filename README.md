@@ -27,6 +27,8 @@ See [Deployment & Runbooks](docs/security/deployment-and-runbooks.md) for local 
 
 ## Documentation Wiki
 
+Every specification and implementation follows one strict governing order: **[TASTE.md](TASTE.md)** (operating mental model) → **[WHITEPAPER.md](WHITEPAPER.md)** (purpose, five core principles, and non-goals) → **[PRINCIPLES.md](PRINCIPLES.md)** (universal system & software design principles) → **[AGENTS.md](AGENTS.md)** (navigation and directory-scoped language contracts in [`src/AGENTS.md`](src/AGENTS.md) and [`apps/client/AGENTS.md`](apps/client/AGENTS.md)).
+
 Sourdough's documentation is organized as an evergreen product, platform, and engineering wiki describing the live system as a single cohesive whole:
 
 | Section | What You Will Find |

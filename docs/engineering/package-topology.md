@@ -36,7 +36,7 @@ flowchart TB
 
 ## 2. Cohesive Bounded-Context Package Layout
 
-Every module is organized by bounded context under function-level complexity ceilings (`C901 <= 10`, `PLR0912 <= 12`, `PLR0915 <= 40`), a mechanical ban on shallow `*_ops.py` / `*_inputs.py` shard files, and zero post-construction `set_*` wiring hooks:
+Every module is organized by bounded context under branching/cyclomatic complexity ceilings (`C901 <= 10`, `PLR0912 <= 12`), a mechanical ban on shallow `*_ops.py` / `*_inputs.py` shard files, and zero post-construction `set_*` wiring hooks:
 
 | Cohesive Package | Modules | Owned Bounded Context |
 |---|---|---|

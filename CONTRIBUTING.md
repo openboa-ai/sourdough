@@ -1,6 +1,6 @@
 # Contributing
 
-Start a short-lived branch from `main` and open a pull request for one narrow, reviewable slice. Include the rationale, linked RFC (if applicable), and the checks you ran.
+Start a short-lived branch from `main` and open a pull request for one narrow, reviewable slice. Every change follows the strict governing order **[TASTE.md](TASTE.md) → [WHITEPAPER.md](WHITEPAPER.md) → [PRINCIPLES.md](PRINCIPLES.md) → [docs/README.md](docs/README.md)** (with directory-scoped coding contracts in [`src/AGENTS.md`](src/AGENTS.md) and [`apps/client/AGENTS.md`](apps/client/AGENTS.md)). Include the rationale, linked RFC (if applicable), and the checks you ran.
 
 | Item | Example | Rule |
 | --- | --- | --- |

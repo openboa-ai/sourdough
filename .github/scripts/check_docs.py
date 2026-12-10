@@ -10,11 +10,23 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 DOC_GLOBS: tuple[str, ...] = (
+    "TASTE.md",
+    "WHITEPAPER.md",
+    "PRINCIPLES.md",
     "README.md",
     "AGENTS.md",
     "CONTRIBUTING.md",
+    "src/AGENTS.md",
+    "apps/client/AGENTS.md",
     "apps/client/README.md",
     "apps/desktop/README.md",
+)
+
+REQUIRED_CANONICAL_DOCS: tuple[str, ...] = (
+    "TASTE.md",
+    "WHITEPAPER.md",
+    "PRINCIPLES.md",
+    "docs/README.md",
 )
 
 BANNED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -169,7 +181,12 @@ def check_repository_docs(repo_root: Path = ROOT) -> list[str]:
                 if fragment not in anchors:
                     problems.append(f"{rel}: broken anchor '#{fragment}' in '{raw_target}'")
 
-    # 4. Single-owner AST parity checks against live src/sourdough/
+    # 4. Required canonical anchor documents
+    for rel in REQUIRED_CANONICAL_DOCS:
+        if not (repo_root / rel).is_file():
+            problems.append(f"{rel}: missing required canonical documentation file.")
+
+    # 5. Single-owner AST parity checks against live src/sourdough/
     schema_ref = repo_root / "docs" / "reference" / "schema-and-config.md"
     if schema_ref.is_file():
         actual_tables = _count_core_tables(repo_root)
