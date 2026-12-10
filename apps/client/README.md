@@ -1,6 +1,6 @@
 # Sourdough Board Client (`apps/client`)
 
-Domain-neutral presentation tier for supervising an autonomous always-on Sourdough Control Plane over `:8080`. See [Board Client & Desktop Host](../../docs/platform/board-client.md) for the 6-Workspace Company Factory IA, generated OpenAPI typed client (`openapi-typescript` + `openapi-fetch`), `@tanstack/react-query` SSE projection, and desktop host architecture.
+Domain-neutral presentation tier for supervising an autonomous always-on Sourdough Control Plane over `:8080`. See [PRINCIPLES.md](../../PRINCIPLES.md), [TypeScript Contract](AGENTS.md), and [Board Client & Desktop Host](../../docs/platform/board-client.md) for the 6-Workspace Company Factory IA, generated OpenAPI typed client (`openapi-typescript` + `openapi-fetch`), `@tanstack/react-query` SSE projection, and desktop host architecture.
 
 ## Design System
 
