@@ -51,7 +51,7 @@ The **[Wiki Home](docs/README.md)** is the single authoritative index of all eve
 - **Architecture & Vocabulary:** [System Architecture](docs/architecture/system.md) · [Glossary & Naming Canon](docs/architecture/glossary.md)
 - **Sovereign Platform:** [Sovereign Company Isolation & Switching](docs/platform/sovereignty.md) · [Operational Storage & SQLite WAL Schema](docs/platform/storage.md) · [Git Workspace & Branches](docs/platform/workspace.md)
 - **Agent Runtime Engine:** [SessionRunner & Provider-Native LlmGateway](docs/agent-runtime/harness.md)
-- **Zero-Trust Security:** [Deterministic Policy, Human Stops & Audit](docs/security/policy-and-audit.md) · [Outbound Gateway & Connectors](docs/security/gateway.md)
+- **Zero-Trust Security:** [Sovereign Device Identity, E2EE Access & Secrets](docs/security/identity-and-secrets.md) · [Deterministic Policy, Human Stops & Audit](docs/security/policy-and-audit.md) · [Outbound Gateway & Connectors](docs/security/gateway.md)
 - **Sourdough Company OS:** [Company Operating Model](docs/company-os/operating-model.md) · [Always-On Orchestration, Merge Gate & OS Monitoring](docs/company-os/orchestration.md) · [Calm 99%-Absence Human Experience](docs/company-os/experience.md)
 - **Reference & Verification:** [Headless API, CLI & Tool Catalog](docs/reference/api-and-cli.md) · [Deployment Profiles, Repository Boundaries & Portability](docs/reference/deployment.md) · [Verification, CI/CD & Engineering Workflow](docs/reference/verification.md) · [Proposed RFCs](docs/rfcs/README.md)
 

@@ -16,22 +16,24 @@ Human Client (Web UI · Native App · CLI)  ← Holds 1 personal Ed25519 Device 
        └── Company C (/<slug-c>/*)  → Dedicated Single-Tenant Cloud Box (via E2EE Relay)
 ```
 
-Each `Company` occupies one self-contained directory (or dedicated single-company container/MicroVM):
+Each host mounts one lightweight host-level authorization file alongside one self-contained directory per `Company` (or one dedicated single-company container/MicroVM with `--single-company`):
 
 ```text
-<data_dir>/companies/<company_id>/
-├── node.lock         # Exclusive advisory OS lock preventing dual-process writes to state.db
-├── node.key          # Dedicated Ed25519 Node Identity keypair (mode 0600) for E2EE RemoteTransport
-├── state.db          # Dedicated SQLite 3.45+ WAL operational ledger (single-company, zero shared tables)
-├── workspace.git/    # Dedicated standard bare Git Workspace (COMPANY.md, .sourdough/**, memory/**, skills/**)
-├── blobs/            # Dedicated local BlobStore (or external per-company S3-compatible bucket via BlobStore port)
-└── vault.enc         # Dedicated local AEAD SecretStore (or OS keyring / KMS via SecretStore port)
+<data_dir>/
+├── host.json         # Host-operator Ed25519 public key list (mode 0600; auto-seeded by `sourdough up`)
+└── companies/<company_id>/
+    ├── node.lock     # Exclusive advisory OS lock preventing dual-process writes to state.db
+    ├── node.key      # Dedicated Ed25519 Node Identity keypair (mode 0600) for E2EE RemoteTransport
+    ├── state.db      # Dedicated SQLite 3.45+ WAL operational ledger (single-company, zero shared tables)
+    ├── workspace.git/# Dedicated standard bare Git Workspace (COMPANY.md, .sourdough/**, memory/**, skills/**)
+    ├── blobs/        # Dedicated local BlobStore (or external per-company S3-compatible bucket via BlobStore port)
+    └── vault.enc     # Dedicated local AEAD SecretStore (or OS keyring / KMS via SecretStore port)
 ```
 
-- **Zero Friction Creating Multiple Companies:** On any host where the human's Device Key is authorized (e.g., local `sourdough up` or a self-hosted multi-company host), creating a new `Company` (`POST /api/v1/companies`) allocates a fresh physically isolated company directory, generates its `node.key`, and automatically enrolls the caller's Device Public Key as initial `owner`—appearing immediately in the client's Company Switcher with zero re-pairing ceremony.
-- **Single-Active-Company Switch Invariant:** Every company workspace route operates strictly inside **one active `Company` at a time** (`/<company-slug>/*`)—never displaying two companies' queues or metrics side-by-side. This eliminates fragmented attention and prevents resolving a `Proposal` in the wrong company.
+- **Explicit Host-Operator Boundary & Zero Friction Creating Multiple Companies:** Host-scoped creation routes (`POST /api/v1/companies`, `POST /api/v1/companies/import`) verify caller keys strictly against `<data_dir>/host.json` (or `RuntimeConfig.host_operator_public_keys`; automatically seeded with the local CLI Device Key on `sourdough up` and rejected `403` when `--single-company` already mounts a company), so a `viewer` of Company A on a shared VPS can never create arbitrary companies. Creating a `Company` allocates a fresh physically isolated company directory, generates its `node.key`, enrolls the caller's Device Public Key as initial `owner`, and prints the one-time offline Owner Recovery Key—appearing immediately in the client's Company Switcher.
+- **Single-Active-Company Switch Invariant & Collision-Safe Node Routing:** Every client paired-company profile is keyed authoritatively by `node_id` (`sha256(node_public_key_ed25519)`), routing cleanly to `/<slug>/*` when unique or `/<slug>~<node_short>/*` whenever two paired nodes share a slug (such as a moved `moved_backup` local copy alongside its live 24/7 cloud box). Every company workspace operates strictly inside **one active `Company` at a time**—never displaying two companies' queues or metrics side-by-side.
 - **Synchronous Teardown on Switch:** Switching companies synchronously closes the prior company's SSE stream (or E2EE relay channel subscription), purges prior company client caches with zero grace window, and re-binds all subsequent API calls strictly to the newly selected Company Node endpoint and `company_id`.
-- **Race-Free Mandatory `owner` Invariant:** Every non-deleted `Company` MUST retain at least one active `Member` with `role = 'owner'` holding at least one unrevoked `Device` (or registered offline owner recovery key). Inside `BEGIN IMMEDIATE`, removing/demoting an `owner` or revoking their last active `Device` fails closed (`409 Conflict`) unless another active `owner` with an active `Device` remains—guaranteeing unbroken sovereign accountability.
+- **Race-Free Mandatory `owner` Invariant:** Every non-deleted `Company` MUST retain at least one active `Member` with `role = 'owner'` holding at least one unrevoked `Device`. Inside `BEGIN IMMEDIATE`, revoking/demoting an `owner` or revoking their last active `Device` fails closed (`409 Conflict`) unless another active `owner` with an unrevoked `Device` remains—guaranteeing unbroken sovereign accountability.
 
 ---
 
@@ -53,8 +55,8 @@ Because isolation is **physical** rather than shared-table logical filtering, an
 
 | State / Flag | Behavior | Transition Rules |
 |---|---|---|
-| **`active`** (`paused = false`) | Normal autonomous operation: `Triggers` fire, `Sessions` execute, `Gateway` dispatches allowed actions. | Created atomically by initializing `<company_dir>` (`node.lock`, `node.key`, migrated `state.db`, default `Policy` & `Budget`, initial `owner` `Member` & `Device`, and starter Git `Workspace`). |
-| **`Company Pause`** (`paused = true`) | **Instant (`0ms`) human emergency kill switch:** active `Sessions` abort their worker coroutines immediately, destroy attached `Sandboxes`, release leases (`lease_epoch + 1`), and park cleanly (`running -> queued` at `$0` idle, skipped by schedulers while paused); autonomous `Gateway` calls fail closed and `Triggers` stop firing. Lease-independent settlement still records in-flight receipts and partial spend; all durable data stays intact so work resumes cleanly via `start == recover`. *(Operating budget exhaustion uses `$0`-idle `not_before_at` deferral rather than flipping manual `Company Pause`.)* | May be activated by any `owner` or `operator`; may be resumed **only** by an `owner` with signed interactive step-up confirmation. |
+| **`active`** (`paused = 0`) | Normal autonomous operation: `Triggers` fire, `Sessions` execute, `Gateway` dispatches allowed actions. | Created atomically by initializing `<company_dir>` (`node.lock`, `node.key`, migrated `state.db`, default `Policy` & `Budget`, initial `owner` `Member` & `Device`, offline Owner Recovery Key, and starter Git `Workspace`). |
+| **`Company Pause`** (`paused = 1`) | **Instant (`0ms`) human emergency kill switch:** active `Sessions` abort their worker coroutines immediately, destroy attached `Sandboxes`, release leases (`lease_epoch + 1`), and park cleanly (`running -> queued` at `$0` idle, skipped by schedulers while paused); autonomous `Gateway` calls fail closed and `Triggers` stop firing. Lease-independent settlement still records in-flight receipts, landed `main` merges, and partial spend; all durable data stays intact so work resumes cleanly via `start == recover`. *(Operating budget exhaustion uses `$0`-idle `not_before_at` deferral rather than flipping manual `Company Pause`.)* | May be activated by any `owner` or `operator`; may be resumed **only** by an `owner` with signed interactive step-up confirmation. |
 | **`deleted`** | Terminal state. Fails closed (`409 active_external_actions_unresolved`) if any `external_actions` row has `status IN ('executing', 'unknown')`, preserving financial and audit evidence until settled/reconciled. Otherwise executes one synchronous `BEGIN IMMEDIATE` transaction flipping `paused = 1` and `status = 'deleted'`, revoking all `member_devices` and `pairing_invites`, cancelling active `Triggers`, `Sessions` (`lease_epoch + 1`), pending `Proposals`, pending merge fulfillments (`fulfillment_status = 'cancelled'`, `fulfillment_lease_epoch + 1`), and un-dispatched `External Actions` (`held -> cancelled`), disconnecting `RemoteTransport`, and returning `202 Accepted`. An idempotent background purge then destroys active `Sandboxes`, purges `Secrets`, `BlobStore` artifacts, Git `Workspace`, and deletes `<company_dir>`. | Executable **only** by an `owner` with signed interactive step-up confirmation and explicit slug confirmation (`X-Confirm-Company-Slug` header); irreversible and idempotent across retries. |
 
 ---

@@ -283,17 +283,40 @@ class CheckDocsTests(unittest.TestCase):
 
             (root / "docs" / "architecture" / "system.md").write_text(
                 "# System Architecture\n\n"
-                "See AuthProvider, HarnessProvider, StateStore, and 8 Swappable Ports.\n\n"
+                "See AuthProvider, HarnessProvider, StateStore, EventBus, and 8 Swappable Ports.\n\n"
                 "## 4. Open-Core Boundary & One Swappable Infrastructure Ports\n\n"
                 "| **`GitProvider`** | Git ODB |\n",
                 encoding="utf-8",
             )
             issues = check_docs.check_repository_docs(root)
-            self.assertEqual(len(issues), 4)
+            self.assertEqual(len(issues), 5)
             self.assertTrue(any("AuthProvider" in i for i in issues))
             self.assertTrue(any("HarnessProvider" in i for i in issues))
             self.assertTrue(any("StateStore" in i for i in issues))
+            self.assertTrue(any("EventBus" in i for i in issues))
             self.assertTrue(any("8 Swappable Ports" in i for i in issues))
+
+    def test_rejects_stale_sql_and_commercial_drift_tokens(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _scaffold_repo(root)
+            (root / "docs" / "drift.md").write_text(
+                "# Drift\n\n"
+                "Use now() - interval '60 seconds' in tenant-editable plan-configurable "
+                "sourdough dev nodes.\n",
+                encoding="utf-8",
+            )
+            (root / "docs" / "README.md").write_text(
+                "# Overview\n\n[System](architecture/system.md) · "
+                "[Glossary](architecture/glossary.md) · [Drift](drift.md)\n",
+                encoding="utf-8",
+            )
+            issues = check_docs.check_repository_docs(root)
+            self.assertEqual(len(issues), 4)
+            self.assertTrue(any("interval '60 seconds'" in i for i in issues))
+            self.assertTrue(any("tenant-editable" in i for i in issues))
+            self.assertTrue(any("plan-configurable" in i for i in issues))
+            self.assertTrue(any("sourdough dev" in i for i in issues))
 
     def test_port_table_parity_fails_closed_when_heading_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -55,8 +55,13 @@ FORBIDDEN_DRIFT_FK_RE = re.compile(
 )
 
 STALE_PORT_DRIFT_RE = re.compile(
-    r"\b(?:AuthProvider|HarnessProvider|StateStore"
+    r"\b(?:AuthProvider|HarnessProvider|StateStore|EventBus"
     r"|(?:7|Seven|8|Eight|9|Nine)\s+Swappable\s+(?:Infrastructure\s+)?Ports?)\b",
+    re.IGNORECASE,
+)
+
+STALE_SQL_OR_COMMERCIAL_DRIFT_RE = re.compile(
+    r"(?:\binterval\s+'[^']+'|\btenant-editable\b|\bplan-configurable\b|\bsourdough\s+dev\b)",
     re.IGNORECASE,
 )
 
@@ -324,6 +329,15 @@ def _check_doc_content(path: Path, rel: str, text: str) -> list[str]:
             "stale infrastructure port reference {repr_token} "
             "(Core defines Six Swappable Infrastructure Ports on embedded SQLite WAL "
             "and a single in-process SessionRunner).",
+        )
+    )
+    problems.extend(
+        _find_pattern_matches(
+            rel,
+            text,
+            STALE_SQL_OR_COMMERCIAL_DRIFT_RE,
+            "stale SQL/commercial drift token {repr_token} in Core documentation "
+            "(keep Core docs SQLite-native and free of commercial/tenant phrasing).",
         )
     )
     problems.extend(
