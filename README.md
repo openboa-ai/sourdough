@@ -2,14 +2,14 @@
 
 put the dough to work
 
-Sourdough is a domain-independent operating system for running an autonomous AI-native company built for 99% human absence. Founders set purpose, strategy, taste anchors, and hard financial and security boundaries in plain files and policies; persistent AI agents execute and exercise operational taste continuously for days at a time on isolated branches and air-gapped sandboxes, verify work through independent review and a deterministic merge gate, and interrupt humans strictly for the four irreducible sovereign stops and reality-backed findings. The exact same open-source Core runs locally on your machine, self-hosted on your own infrastructure, or inside a hosted cloud service.
+Sourdough is a domain-independent operating system for running an autonomous AI-native company built for 99% human absence. Founders set purpose, strategy, taste anchors, and hard financial and security boundaries in plain files and policies; persistent AI agents execute and exercise operational taste continuously for days at a time on isolated branches and air-gapped sandboxes, verify work through independent review and a deterministic merge gate, and interrupt humans strictly for the four irreducible sovereign stops and reality-backed findings. Every company runs as a physically isolated Sovereign Node (dedicated SQLite WAL ledger, standard Git workspace, server-only secrets, and cryptographic Ed25519 device auth—zero shared vendor database)—identical across your laptop, your own VPS/VPC, or a dedicated single-tenant 24/7 cloud box.
 
 ## Quickstart (Local)
 
 ```sh
-sourdough dev       # Boot local PostgreSQL 16+, migrate, and start Server + Web UI on http://127.0.0.1:4310
-sourdough login     # Authenticate via standard OIDC Device Flow
+sourdough up        # Start local Sovereign Node + Web UI on http://127.0.0.1:4310 (zero external login)
 sourdough company create --name "Acme"
+sourdough open      # Pair local browser via WebCrypto Ed25519 device key
 ```
 
 ## Governing Stack & Architecture Wiki

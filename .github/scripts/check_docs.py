@@ -322,7 +322,7 @@ def _check_doc_content(path: Path, rel: str, text: str) -> list[str]:
             text,
             STALE_PORT_DRIFT_RE,
             "stale infrastructure port reference {repr_token} "
-            "(Core defines Six Swappable Infrastructure Ports on PostgreSQL 16+ "
+            "(Core defines Six Swappable Infrastructure Ports on embedded SQLite WAL "
             "and a single in-process SessionRunner).",
         )
     )

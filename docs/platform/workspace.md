@@ -1,6 +1,6 @@
 # Git Workspace & Parallel Branch Custody
 
-Every `Company` owns **one authoritative standard Git repository**—its `Workspace`—managed through the `GitProvider` port. Sourdough borrows standard Git near the atomic floor rather than inventing custom file-versioning databases: all human-readable company truth (`Charter`, `.sourdough/**`, `Memory`, `agentskills.io` `Skills`, and project deliverables) stays inspectable, diffable, auditable, and portable via ordinary `git` commands across local, self-hosted, and hosted cloud deployments—while optimizing the agent-native seams (surgical server-side edits, lazy branches, disjoint-path CAS fast merges, and `BlobStore` bridges for external repos) so collaboration never becomes a bottleneck.
+Every `Company` owns **one authoritative standard Git repository**—its `Workspace`—managed through the `GitProvider` port. Sourdough borrows standard Git near the atomic floor rather than inventing custom file-versioning databases: all human-readable company truth (`Charter`, `.sourdough/**`, `Memory`, `agentskills.io` `Skills`, and project deliverables) stays inspectable, diffable, auditable, and portable via ordinary `git` commands across local machines, self-hosted VPS/VPCs, and dedicated single-tenant cloud boxes—while optimizing the agent-native seams (surgical server-side edits, lazy branches, disjoint-path CAS fast merges, and `BlobStore` bridges for external repos) so collaboration never becomes a bottleneck.
 
 ---
 
@@ -28,7 +28,7 @@ Every `Company` owns **one authoritative standard Git repository**—its `Worksp
 ```
 
 - **Two Clean Governance Roots (`TASTE.md` §II):** Core enforces exactly two governance roots—`COMPANY.md` (single `Charter` combining purpose, strategy, risk posture, and standing conventions) and `.sourdough/**` (deterministic `Merge Gate` checks). If a specific company wants a project-level conventions file (e.g., coding guidelines for a software repo), it lives as a normal project file (optionally added to `require_non_author_review_paths`) rather than a second hardcoded OS governance file.
-- **Single Truth for Prose, Checks & Code:** PostgreSQL never duplicates `Memory`, `Skills`, `.sourdough/**`, or derived search indexes—and Git never duplicates resolved `Proposals` (which live solely in PostgreSQL `proposals`). Live bounded lexical search executes directly over `GitProvider` with 100% freshness on both `main` and active `Task` branches.
+- **Single Truth for Prose, Checks & Code:** SQLite (`state.db`) never duplicates `Memory`, `Skills`, `.sourdough/**`, or derived search indexes—and Git never duplicates resolved `Proposals` (which live solely in `proposals`). Live bounded lexical search executes directly over `GitProvider` with 100% freshness on both `main` and active `Task` branches.
 - **External Repositories as `Connectors` (With Air-Gapped `Sandbox` Bridge):** Customer-owned external Git repositories attach cleanly as `Connectors` (`kind = 'git'`, HTTPS Smart HTTP only) mediated by `Gateway`—never duplicating or replacing the company's own `Workspace`. To let agents edit and test external repositories inside air-gapped `--network=none` `Sandboxes`, the `git` `Connector` fetches a `.git`-free snapshot of the target ref into `BlobStore` (mounted via `sandbox_exec.input_blob_ids`), and pushes validated patches exported via `sandbox_exec.export_paths` back as external branches/PRs through `Gateway` under `Policy`.
 - **Large Binary & Dataset Exclusion:** `workspace_write` and `capture_diff` enforce portable single-file and commit-diff size caps (`max_file_bytes` default `16 MiB`, `max_commit_diff_bytes` default `32 MiB`) so repos stay lean across all storage backends. Large datasets and bulky outputs live in `BlobStore` and move into/out of `Sandboxes` via explicit `input_blob_ids` / `export_paths` bridges ([`agent-runtime/sandbox.md`](../agent-runtime/sandbox.md)).
 
@@ -41,7 +41,7 @@ Concurrent `Agents` and `Tasks` NEVER mutate `main` directly or share a mutable 
 1. **Lazy Branch Materialization per `Task` & Surgical Server-Side Edits (Zero `.git` Metadata in `Sandbox`):**
    - At `Task` creation, the Server records `tasks.base_commit_sha` (live `main` head) and deterministic branch name `tasks.git_branch = 'task/<task_id>'`, **materializing the Git branch ref lazily on the first write** (`workspace_write` or non-empty `capture_diff`). Read-only research, peer-review (`tasks.review_branch`), and zero-diff tasks create **zero Git branches** (`0` ref RPCs, `0` branch cleanup).
    - **Zero-Container Surgical Patching (`workspace_write`):** Lightweight edits execute directly on the Server via `GitProvider.commit_tree` without booting a `Sandbox`, supporting **surgical exact-match patches (`edits: [{ old_text, new_text }]`, fail-closed on missing or ambiguous match)** alongside whole-file upsert and file deletion (`delete: true`)—matching the speed and token efficiency of local coding agents!
-   - Neither local nor hosted `Sandboxes` EVER receive `.git` metadata or Git write credentials. Server-side Git operations execute strictly against object storage / bare repos (using `Dulwich` in local Core with zero untrusted `.git/config` hook execution on the Server host). `sandbox_exec` syncs a clean `.git`-free snapshot into `/workspace` (ephemeral scratch belongs in `/tmp`) and commits `.gitignore`-filtered, scrubbed diffs onto `task/<task_id>` only when `/workspace` changed (preserving work across `$0`-idle pauses and crashes).
+   - Neither local nor remote `Sandboxes` EVER receive `.git` metadata or Git write credentials. Server-side Git operations execute strictly against local bare repositories (`Dulwich` with zero untrusted `.git/config` hook execution on the Server host). `sandbox_exec` syncs a clean `.git`-free snapshot into `/workspace` (ephemeral scratch belongs in `/tmp`) and commits `.gitignore`-filtered, scrubbed diffs onto `task/<task_id>` only when `/workspace` changed (preserving work across `$0`-idle pauses and crashes).
    - **Branch-Write Gate:** Every branch commit (`workspace_write` and `capture_diff`) runs synchronously through the Protected-Path Gate (immediately rejecting Hard-Denied paths in §3.1) and the central secret scrubber before writing to `GitProvider`.
 2. **Strict Non-Force Git Protocol & Mandatory Single-Commit Squash / `--no-ff` Merges:**
    - Force pushes and history rewrites on `main` are unconditionally forbidden.
@@ -54,7 +54,7 @@ Concurrent `Agents` and `Tasks` NEVER mutate `main` directly or share a mutable 
      4. Execute `GitProvider.merge_branch(company_id, branch, expected_main_sha, merge_id)` atomically (bounded by `max_cas_retries = 5` with short jittered backoff). **Disjoint-Path Anti-Livelock Fast-Path:** If a concurrent merge won first (`409 Conflict`), inspect the intervening `main` diff (`diff(expected_main_sha, new_main_sha)`):
         - If intervening `main` changes are **strictly disjoint** from `candidate changed_paths`, `.sourdough/**`, AND every executed check's watched `path_globs` (for example, another `Agent` merged `memory/**` or `agents/*/memory.md` while a code test ran), run a clean server-side 3-way merge onto `new_main_sha` and retry Step 4 directly **without re-running unaffected `.sourdough/checks.json`**!
         - Only if intervening `main` changes touch `.sourdough/**`, overlap `changed_paths`, or intersect an executed check's watched `path_globs` (including global checks with no `path_globs`), loop back to Step 2 and re-run affected checks so truth is never compromised.
-     5. Commit `tasks.status = 'done'`, `tasks.rollback_ref`, `tasks.completed_at`, `tasks.merge_receipt_json`, `proposals.fulfillment_status = 'completed'` (if gated), and `Audit` in PostgreSQL, publish an ephemeral `EventBus` invalidation hint, and delete the merged ephemeral branch asynchronously (backed by the pause-exempt stale-branch sweeper reaping any remaining `task/<task_id>` branches belonging to terminal `done | cancelled` tasks).
+     5. Commit `tasks.status = 'done'`, `tasks.rollback_ref`, `tasks.completed_at`, `tasks.merge_receipt_json`, `proposals.fulfillment_status = 'completed'` (if gated), and `Audit` in SQLite (`BEGIN IMMEDIATE`), publish an ephemeral in-process SSE invalidation hint, and delete the merged ephemeral branch asynchronously (backed by the pause-exempt stale-branch sweeper reaping any remaining `task/<task_id>` branches belonging to terminal `done | cancelled` tasks).
 
 ---
 
@@ -71,8 +71,8 @@ Modifications to institutional governance and control paths are enforced mechani
 ### 3.2 `Proposal`-Gated Governance Paths (Blocked From `main` Without `owner` `Proposal`)
 | Path Pattern (Case-Insensitive) | Who May Mutate Directly | Required Gate for Agent-Proposed Changes |
 |---|---|---|
-| **`COMPANY.md`** (`Charter`) | `owner` (`PUT /workspace/file` with `expected_head_sha` CAS + interactive auth + `Audit`) | Mandatory `owner` `Proposal` (`stop_kind = 'authority_expansion'`, `action_kind = 'gated_merge'`) bound to `(branch, base_main_sha, head_commit_sha, head_tree_sha, diff_digest_sha256, changed_paths)`. |
-| **`.sourdough/**`** *(entire directory: `checks.json` and all helper scripts)* | `owner` (`PUT`/`DELETE /workspace/file` with interactive auth) | Mandatory `owner` `Proposal` (`authority_expansion`, `gated_merge`). **Standing checks always execute strictly from pinned `main`** so no agent can weaken `checks.json` or any script it invokes on its own branch! |
+| **`COMPANY.md`** (`Charter`) | `owner` (`PUT /workspace/file` with `expected_head_sha` CAS + signed step-up + `Audit`) | Mandatory `owner` `Proposal` (`stop_kind = 'authority_expansion'`, `action_kind = 'gated_merge'`) bound to `(branch, base_main_sha, head_commit_sha, head_tree_sha, diff_digest_sha256, changed_paths)`. |
+| **`.sourdough/**`** *(entire directory: `checks.json` and all helper scripts)* | `owner` (`PUT`/`DELETE /workspace/file` with signed step-up) | Mandatory `owner` `Proposal` (`authority_expansion`, `gated_merge`). **Standing checks always execute strictly from pinned `main`** so no agent can weaken `checks.json` or any script it invokes on its own branch! |
 
 - **Anti-Starvation Disjoint 3-Way Merge for Gated Proposals:** When fulfilling an approved `gated_merge` `Proposal`, if `main` has advanced strictly on paths **disjoint** from `changed_paths` and `.sourdough/**`, `Merge Gate` executes a clean non-force 3-way merge onto live `main` and re-verifies `.sourdough/checks.json` rather than failing `409 proposal_stale_base`. Fulfillment fails closed (`409 proposal_stale_base`) ONLY if `main` modified any overlapping path in `changed_paths` or anything under `.sourdough/**`, or if standing checks fail.
 
@@ -83,9 +83,9 @@ Modifications to institutional governance and control paths are enforced mechani
 
 ---
 
-## 4. `GitProvider` Port Contract & Local-to-Cloud Portability
+## 4. `GitProvider` Port Contract & Lossless Portability
 
-`GitProvider` exposes a minimal, vendor-neutral contract runnable identically over local bare/ODB Git repositories on disk (`Dulwich`), self-hosted Git ODB/RPC services, and managed Hosted Cloud Git ODB/RPC services (or bounded warm-clone workers—Core never pretends raw Git Smart HTTP natively implements remote lexical search or server-side 3-way merges):
+`GitProvider` exposes a minimal, vendor-neutral contract runnable identically over local bare Git repositories (`Dulwich`) under `<company_dir>/workspace.git/` and optional encrypted remote Git/object-store mirror adapters:
 
 - `init_company_repo(company_id, empty: bool = false)` — Idempotently initializes a company `Workspace` with starter `COMPANY.md`, `.sourdough/checks.json`, and default shared `skills/learning/SKILL.md` & `skills/verification/SKILL.md` (or a zero-commit empty repo for bundle import).
 - `head_sha(company_id, ref)` & `tree_manifest(company_id, ref)` — Returns authoritative commit SHA, tree SHA, and file manifest directly from Git.
@@ -101,4 +101,4 @@ Modifications to institutional governance and control paths are enforced mechani
 - `export_archive(company_id, ref='main')` & `import_archive(company_id, archive_bytes)` — Exports/imports a portable standard Git bundle/archive for lossless company portability.
 - `delete_company_repo(company_id)` — Irreversible purge on company deletion.
 
-Because the repository format is 100% standard Git, moving a `Company` between local open-source Sourdough, Self-Hosted, and Hosted Cloud requires zero proprietary file formats.
+Because the repository format is 100% standard Git, moving a `Company` between local open-source Sourdough, a self-hosted VPS/VPC, and a dedicated single-tenant cloud box requires zero proprietary file formats.
