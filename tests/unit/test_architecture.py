@@ -15,7 +15,7 @@ CLIENT_EXTERNAL_ROOT = REPO_ROOT / "apps" / "client" / "src" / "external"
 EVALS_ROOT = REPO_ROOT / "evals"
 TESTS_ROOT = REPO_ROOT / "tests"
 TEMPLATES_ROOT = REPO_ROOT / "templates" / "founding"
-STANDARDS_DOC = "docs/engineering/standards.md"
+STANDARDS_DOC = "docs/reference/verification.md"
 _SHALLOW_SHARD_SUFFIXES: tuple[str, ...] = ("_ops.py", "_inputs.py")
 _ANY_DICT_BASES = frozenset({"dict", "Dict", "Mapping", "MutableMapping"})
 

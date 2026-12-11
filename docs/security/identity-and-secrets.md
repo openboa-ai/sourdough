@@ -1,0 +1,55 @@
+# Delegated Identity, Agent Attribution & Server-Only Secrets
+
+Sourdough enforces `WHITEPAPER.md` Law #2 (**Hard Boundaries, Never Good Intentions**) at the identity and credential layer: Core borrows standard OIDC delegated authentication near the atomic floor (zero custom auth-port indirection and zero password storage), gives every autonomous `Agent` an immutable ID and `slug`, and keeps 100% of company `Secrets` strictly server-side behind encrypted custody, versioned rotation, instant revocation, and full-payload scrubbing.
+
+---
+
+## 1. Standard OIDC Human Authentication (Zero Anonymous Mode)
+
+Core **never** stores passwords, password hashes, or custom MFA state (`TASTE.md` §II), and enforces **zero anonymous mode** across local, self-hosted, and hosted cloud deployments. Every deployment authenticates humans via standard **OpenID Connect (OIDC / OAuth 2.0 PKCE + RFC 8628 Device Flow)** against `OIDC_ISSUER_URL` directly inside `security/` via `Authlib`:
+
+| Mode | Availability | How It Works |
+|---|---|---|
+| **Standard OIDC / OAuth 2.0 PKCE & RFC 8628 Device Flow** *(Mandatory Everywhere)* | Local, Self-Hosted, Hosted Cloud | **Single required login path across local, self-hosted, and cloud.** Uses `Authlib` OIDC PKCE for browser login (official local CLI/server builds register a public loopback PKCE client on `http://127.0.0.1:<port>/api/v1/auth/callback` and default `OIDC_ISSUER_URL` to Sourdough OIDC; self-hosted/custom open-source builds configure their own `OIDC_ISSUER_URL` and `OIDC_CLIENT_ID`) and standard **RFC 8628 Device Flow** for `sourdough login`. Verifies asymmetric JWKS ID token signatures (`iss`, `aud`, `sub`, `exp`) and maps `(auth_provider, auth_subject)` to canonical `users.user_id` (`usr_<uuidv7>`). Locally issued `user_sessions` remain valid offline until `expires_at`. |
+| **Opt-In Loopback Dev-Login (`--dev-auth`)** | Offline contributor & CI test harness **only** *(disabled by default)* | Explicit opt-in flag (`sourdough dev --dev-auth`) creating a local test `User` and `user_sessions` cookie strictly for offline automated tests and local contributor hacking without network access. Fails closed off `127.0.0.1 / ::1` or in `ENV=production`, and enforces loopback `Host` header allowlisting. |
+| **Enterprise SSO Compatibility** | Standard OIDC Federation | Enterprises requiring SAML 2.0 or SCIM federate through any standard OIDC broker with zero Core changes. |
+
+### Cookie Hardening, CSRF Defense, Device Exchange & Personal API Keys (`sd_usr_`)
+- **Stateless OIDC Pre-Auth Cookie & Multi-Replica Key Rotation:** `/api/v1/auth/login` seals `(state, code_verifier, nonce, redirect_path, exp)` in a short-TTL (`600s`) AEAD-encrypted `HttpOnly; SameSite=Lax` cookie—zero DB auth-state table and multi-replica safe. Stateless replicas share `AUTH_COOKIE_AEAD_KEY` (32-byte key) with optional `AUTH_COOKIE_AEAD_PREVIOUS_KEY` for zero-downtime key rotation. `redirect_path` is strictly validated as a single-leading-slash relative path (rejecting `//`, backslashes, control characters, and URL schemes).
+- **Session Cookies & CSRF (`user_sessions` `FORCE RLS`):** Login rotates/revokes prior cookies and persists strictly `token_sha256` in `user_sessions` (protected by `FORCE RLS` on `app.user_id`, looked up on request entry via narrow `SECURITY DEFINER` `resolve_user_session(token_sha256)`). Production/non-loopback binds enforce TLS + `__Host-` + `Secure`. Every cookie-authenticated mutation (`POST`/`PUT`/`PATCH`/`DELETE`) enforces exact `Origin` match (`Sec-Fetch-Site: same-origin` fallback when `Origin` is absent), `X-Sourdough-CSRF: 1`, and `Content-Type: application/json` whenever a request body is present (bodyless `DELETE` requests omit `Content-Type`; Bearer requests and HMAC webhooks are exempt from cookie CSRF).
+- **Hardened Device Token Exchange (`POST /api/v1/auth/device-exchange`):** Accepts the OIDC `id_token` obtained via RFC 8628 Device Flow, verifies signature via issuer JWKS (`iss`, `aud`, `sub`, `exp`, `iat`), enforces single-use `jti` replay protection (bounded replay cache covering `exp - now()`), and mints a bounded-TTL personal `sd_usr_` CLI key (default `default_device_key_ttl_days = 30`).
+- **Personal User API Keys (`sd_usr_`) & Interactive Step-Up Boundary:** `api_keys` enforces `FORCE RLS` strictly on `app.user_id` and stores only `key_prefix`, optional `company_id` scope (`ON DELETE CASCADE`, never `SET NULL`), and `token_sha256` (plaintext shown once). Personal keys authenticate as that `User` inheriting their `Member` role (restricted to `api_keys.company_id` when scoped).
+  - Creating or revoking `sd_usr_` keys via `/account/api-keys` and listing or revoking browser `/account/sessions` require an interactive browser cookie—with two explicit carve-outs: `POST /api/v1/auth/device-exchange` (mints a CLI key from a verified OIDC `id_token`) and `POST /api/v1/auth/logout` (revokes the caller's own active cookie or Bearer `sd_usr_` key).
+  - **Consistent High-Privilege `owner` Interactive Guard (Zero 1-Request Escalation Bypass):** All privilege-elevating `owner` control-plane mutations—**`DELETE /companies/{id}`**, **`POST /companies/{id}/resume`**, **`POST`/`PATCH`/`DELETE /members`** (member/role changes), **`POST /agents`** and **`PATCH /agents/{id}`** (when widening narrowed `policy_json` or changing `sandbox_image`), **`PUT /policy`**, **`POST`/`PATCH /connectors`** (note: changing a secret-bearing connector's `endpoint` or `allowed_hosts` also requires revoking/re-binding attached `Secrets` so a repointed host cannot exfiltrate an existing credential), **`PUT`/`DELETE /workspace/file`** on governance paths (`COMPANY.md`, `.sourdough/**`), **`POST /workspace/restore`**, governance **`POST /tasks/{id}/undo`**, **`Secret` create/rotate/revoke**, **`financial` `POST /external-actions/{id}/reconcile`**, and **`owner`-scoped `financial_threshold` / `authority_expansion` / `strategic_choice` `Proposal` approvals**—require **interactive authentication**: EITHER an interactive browser cookie OR a **fresh, single-use OIDC RFC 8628 step-up `id_token`** (`X-Sourdough-Step-Up-Token`, verified via JWKS `iss`/`aud`/`sub` matching the authenticated `user_id`, `iat` within `120s`, single-use `jti` replay cache). Raw long-lived `sd_usr_` Bearer keys alone ALWAYS fail closed (`403 step_up_required`) on every one of these routes—preserving both tamper-proof least privilege and 100% headless CLI parity (`sourdough` CLI initiates the interactive RFC 8628 step-up flow automatically when needed).
+- **Auth Audit & OpenAPI:** Account-level auth events write immutably to `auth_audit_log` (`FORCE RLS` on `app.user_id`; pre-auth failures write via `SECURITY DEFINER` `append_auth_audit`). `/api/v1/openapi.json` requires authentication unconditionally (offline export uses `scripts/export_openapi.py`).
+
+---
+
+## 2. Immutable Agent Identity & Company-Level Owner Accountability
+
+Autonomous `Agents` never share a founder's personal login and never run as anonymous processes:
+
+1. **Immutable `agent_id` (`agt_<uuidv7>`) & Immutable `slug`:** Both `agent_id` and `agents.slug` (`^[a-z0-9][a-z0-9-]{0,62}$`) stay immutable after creation (display `name`, `role_summary`, `model_preference`, `sandbox_image`, and narrowed `policy_json` remain editable), guaranteeing stable `agents/<slug>/memory.md` ownership. Every `Session`, Git commit, `External Action`, `Finding`, and `Audit` entry attributes the exact acting `agent_id`.
+2. **Company-Level `owner` Accountability:** Every non-deleted `Company` retains at least one active `owner` (enforced via parent `companies FOR UPDATE`, [`platform/tenancy.md`](../platform/tenancy.md#1-account-to-company-hierarchy--switch-only-view)). Any `owner` may create, pause, resume, or retire any `Agent` cleanly—zero per-agent sponsor lock cascades. Retiring an `Agent` atomically pauses/cancels all its `active` `Triggers` so zero zombie triggers remain.
+
+---
+
+## 3. Server-Only Encrypted Secret Custody (`SecretStore`)
+
+`Secrets` (LLM BYOK keys, `Connector` API tokens, financial custodian credentials, external Git tokens, webhook signing keys) follow a strict zero-exposure lifecycle:
+
+1. **Zero Plaintext in SQL, Git, Prompts, or Sandboxes:**
+   - PostgreSQL `secrets` stores strictly metadata (`secret_id`, `company_id`, `name`, `connector_id`, `store_ref`, `superseded_refs_json`, `version`, `revoked_at`).
+   - Ciphertexts live strictly inside `SecretStore` (local OS keyring via `keyring` or local AES-256-GCM vault via `cryptography` locally; pluggable KMS/vault in Self-Hosted; KMS envelope encryption + encrypted persistent storage in Hosted Cloud), scoped strictly to `(company_id, secret_id)`.
+   - `GET /api/v1/companies/{company_id}/secrets` is strictly `owner`-only and returns metadata only (write-only semantics).
+2. **Just-In-Time Injection, Race-Safe Rotation & Crash-Safe Sweeping:**
+   - Only `Gateway` (and `LlmGateway`) resolves `SecretStore` values in memory right before dispatching an authorized outbound request.
+   - **Race-Safe Rotation (`POST /secrets/{secret_id}/rotate`):** Writes a **unique per-write handle** `<secret_id>@v<N+1>_<uuidv7>` to `SecretStore` (preventing concurrent rotators from overwriting each other's ciphertexts or deleting an active handle on `409`), atomically updates `secrets` via `version` CAS recording the prior handle inside `superseded_refs_json` with a short in-flight grace window (`delete_after_at = now() + 60s`) so concurrent in-flight `Gateway` calls do not fail `404`. On `409 version_conflict`, the losing caller safely deletes only its own unique `<uuidv7>` handle.
+   - **Revocation (`DELETE /secrets/{secret_id}`):** Sets `secrets.revoked_at = now()`, broadcasts `secret.revoked` on `EventBus`, and immediately deletes the active ciphertext from `SecretStore` (clearing `store_ref = NULL` on success). In-flight retries re-verify `revoked_at IS NULL` before sending.
+   - **Pause-Exempt Orphan & Revoked Sweeper:** Periodically sweeps `secrets` rows where `(revoked_at IS NOT NULL AND store_ref IS NOT NULL)` or `superseded_refs_json` entries have `delete_after_at <= now()`, deletes ciphertexts idempotently from `SecretStore`, and clears `store_ref` / prunes `superseded_refs_json`—preventing crash-orphaned ciphertexts.
+
+---
+
+## 4. Centralized Output & Stream Scrubbing
+
+External APIs occasionally echo credentials or signed URLs in error responses, and agents can accidentally copy values into files or logs. One canonical scrubber in `foundation/` runs **synchronously before persistence or emission** on all `session_events`, `workspace_write` and `capture_diff` Git commits, `BlobStore` uploads, `audit_log` / `auth_audit_log`, HTTP errors, `EventBus` SSE frames (using a bounded sliding-window overlap buffer so secrets split across streaming token chunks cannot bypass redaction), and OTLP telemetry—redacting injected request secrets (raw, URL-encoded, JSON-escaped, Basic/Base64 forms), bearer headers, PEM keys, and signed credential parameters (`[REDACTED:secret]`).

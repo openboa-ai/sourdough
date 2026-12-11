@@ -1,6 +1,6 @@
 # Sourdough Agent & Contributor Map
 
-Write all repository documentation, comments, and code in English. Use the [Glossary](docs/product/glossary.md) for canonical domain, systems, and module naming.
+Write all repository documentation, comments, and code in English. Use the [Glossary](docs/architecture/glossary.md) for canonical domain, systems, and module naming.
 
 <!-- taste:managed:start -->
 ## Operating Mental Model (`TASTE.md`)
@@ -40,27 +40,26 @@ Every design, specification, code edit, and verification gate in this repository
 1. **[TASTE.md](TASTE.md)** — *Operating Mental Model* (universal across OpenBoa: how we interrogate premises, cut to the atomic floor, and judge trade-offs).
 2. **[WHITEPAPER.md](WHITEPAPER.md)** — *Purpose & Vision* (Sourdough's permanent North Star: why Sourdough exists, five core laws, and explicit non-goals).
 3. **[PRINCIPLES.md](PRINCIPLES.md)** — *Universal System & Software Design Principles* (language- and stack-agnostic HLD, LLD, and AI-Native SDLC laws).
-4. **[Wiki Home](docs/README.md), Scoped Language Contracts & Executable Verification Gates** — *Concrete Specifications & Mechanized Enforcement* (single-owner subsystem contracts under `docs/`, directory-scoped language coding contracts in [`src/AGENTS.md`](src/AGENTS.md) for Python across `src/`, `external/`, `tests/`, `evals/`, and `scripts/`, and [`apps/client/AGENTS.md`](apps/client/AGENTS.md) for TypeScript/React, paired with executable configs and AST fitness guards).
+4. **[Wiki Home](docs/README.md), Scoped Language Contracts & Executable Verification Gates** — *Concrete Specifications & Mechanized Enforcement* (single-owner subsystem contracts under `docs/`, directory-scoped language coding contracts in [`src/AGENTS.md`](src/AGENTS.md) for Python across `src/`, L6 adapter/connector drivers in `external/`, `tests/`, `evals/`, and `scripts/`, and [`apps/client/AGENTS.md`](apps/client/AGENTS.md) for TypeScript/React, paired with executable configs and AST fitness guards).
 
 Quick navigation: [Whitepaper](WHITEPAPER.md) · [Design Principles](PRINCIPLES.md) · [Python Contract](src/AGENTS.md) · [TypeScript Contract](apps/client/AGENTS.md) · [Wiki Home](docs/README.md) · [Contributing](CONTRIBUTING.md)
 
 ## Documentation Map
 
-Start at the [Wiki Home](docs/README.md), then jump straight to the owning document:
+The **[Wiki Home](docs/README.md)** is the single authoritative index of all evergreen specs. Top-level domain entry points:
 
-1. **Product & Vocabulary:** [Overview](docs/product/overview.md) · [Company Model](docs/product/company-model.md) · [Glossary & Naming Canon](docs/product/glossary.md)
-2. **Capabilities:** [Company Readiness](docs/capabilities/company-readiness.md) · [Missions & Validation](docs/capabilities/missions-and-validation.md) · [Effectiveness & Signals](docs/capabilities/effectiveness-and-signals.md) · [Workstreams & Routines](docs/capabilities/workstreams-and-routines.md) · [Economics & Budgets](docs/capabilities/economics-and-budgets.md)
-3. **Platform:** [Architecture](docs/platform/architecture.md) · [Agent Harness](docs/platform/agent-harness.md) · [Tools & Gateway](docs/platform/tools-and-gateway.md) · [Custody & State](docs/platform/custody-and-state.md) · [Board Client](docs/platform/board-client.md)
-4. **Configure & Extend:** [Charter & Desks](docs/extend/charter-and-desks.md) · [Connectors](docs/extend/connectors.md) · [App Views](docs/extend/app-views.md) · [Model Providers](docs/extend/model-providers.md)
-5. **Security & Operations:** [Trust & Isolation](docs/security/trust-and-isolation.md) · [Governance & Policy](docs/security/governance-and-policy.md) · [Audit & Telemetry](docs/security/audit-and-telemetry.md) · [Deployment & Runbooks](docs/security/deployment-and-runbooks.md)
-6. **Exact Reference:** [Control Plane API](docs/reference/control-plane-api.md) · [CLI & Actions](docs/reference/cli-and-actions.md) · [Schema & Config](docs/reference/schema-and-config.md)
-7. **Engineering:** [Package Topology](docs/engineering/package-topology.md) · [Standards](docs/engineering/standards.md) · [Testing & Evals](docs/engineering/testing-and-evals.md) · [Active Decisions](docs/engineering/decisions/README.md) · [Proposed RFCs](docs/engineering/rfcs/README.md) · [Contributing](docs/engineering/contributing.md)
+- **Architecture & Vocabulary:** [System Architecture](docs/architecture/system.md) · [Glossary & Naming Canon](docs/architecture/glossary.md)
+- **Durable Platform:** [Operational Storage & Schema](docs/platform/storage.md) · [Git Workspace & Branches](docs/platform/workspace.md)
+- **Agent Runtime Engine:** [SessionRunner & Provider-Native LlmGateway](docs/agent-runtime/harness.md)
+- **Zero-Trust Security:** [Deterministic Policy, Human Stops & Audit](docs/security/policy-and-audit.md) · [Outbound Gateway & Connectors](docs/security/gateway.md)
+- **Sourdough Company OS:** [Company Operating Model](docs/company-os/operating-model.md) · [Always-On Orchestration, Merge Gate & OS Monitoring](docs/company-os/orchestration.md) · [Calm 99%-Absence Human Experience](docs/company-os/experience.md)
+- **Reference & Verification:** [Headless API, CLI & Tool Catalog](docs/reference/api-and-cli.md) · [Deployment Profiles, Repository Boundaries & Portability](docs/reference/deployment.md) · [Verification, CI/CD & Engineering Workflow](docs/reference/verification.md) · [Proposed RFCs](docs/rfcs/README.md)
 
 ## Non-Negotiable Working Rules
 
-- **Spec first & 1:1 parity:** For non-trivial changes, write or align a scoped proposal under `docs/engineering/rfcs/` before mutating `src/`. When the implementation lands, fold the final contracts into the owning evergreen wiki pages and delete the RFC in the same PR.
+- **Spec first & 1:1 parity:** For non-trivial changes, write or align a scoped RFC under `docs/rfcs/` before mutating `src/`. When the implementation lands, fold the final contracts into the owning evergreen wiki pages and delete the RFC in the same PR.
 - **Single source of truth (zero prose-vs-config duplication):** Never copy linter flags, compiler options, schema tables, or internal counts across multiple files. Concrete language conventions and boundary rules live authoritatively in executable configs (`pyproject.toml`, `apps/client/tsconfig.json`, `apps/client/biome.json`) and AST fitness guards (`tests/unit/test_architecture.py`, `apps/client/src/__tests__/architecture.test.ts`).
 - **Evergreen docs only:** Never accumulate chronological milestone specs, versioned diaries, or requirement-tag clutter in `docs/`, `src/`, or test filenames. Git history preserves evolution; the wiki documents living truth.
-- **Strict 3-tier DIP & zero-secret boundaries:** Never import database drivers outside `foundation/storage/`, never cross-import among Tier 1 packages (`runtime/`, `agent/`, `company/`, `external/`), never open raw sockets or read secrets inside `external/`, and never mount raw credentials into Plane 2 sandboxes.
-- **Structural fixes & boundary tests:** Resolve failure classes at their owning architectural boundary rather than layering edge-case workarounds. Prioritize Port/Adapter contract tests (`tests/contracts/`), AST guards (`tests/unit/test_architecture.py`), and public-boundary flows (`tests/flows/`).
-- **Evidence over assertion:** Treat model prose and exit code `0` as unverified until backed by authoritative state transitions (`StateStore`, `RepoStore`, Plane 1 verification receipts, or external receipts).
+- **Strict 6-layer acyclic DAG & zero-secret boundaries:** Maintain strictly downward imports (`api -> company -> runtime -> security -> platform -> foundation`), confine database drivers strictly to `platform/db` and concrete Git/object-store/container/KMS/provider-SDK/connector drivers (`external/`) strictly inside adapters behind the Six Swappable Infrastructure Ports and `Gateway`, keep zero cloud-vendor SDKs or billing logic in Core, and never mount raw `Secrets` into `Sandboxes`.
+- **Structural fixes & boundary tests:** Resolve failure classes at their owning architectural boundary rather than layering edge-case workarounds. Prioritize PostgreSQL & Six-Port contract tests (`tests/contracts/`), AST guards (`tests/unit/test_architecture.py`), and public-boundary flows (`tests/flows/`).
+- **Evidence over assertion:** Treat model prose and exit code `0` as unverified until backed by authoritative state transitions (PostgreSQL rows, `GitProvider` commits, deterministic `Merge Gate` receipts, or reconciled `External Action` receipts).
