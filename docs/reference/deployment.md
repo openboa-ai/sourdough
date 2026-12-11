@@ -81,7 +81,7 @@ A `Company` founded locally in `sourdough dev` moves losslessly to Self-Hosted o
    - Initializes an empty target Git repo (`init_company_repo(company_id, empty=true)`), imports the Git archive via `GitProvider.import_archive`, commits one founder-attributed `memory/imported-taste-precedents.md` file when `taste_precedents` is non-empty, and creates declarative policy, agents, triggers, and connectors atomically in **`paused = true`** state.
 3. **Split-Brain-Safe Guided Move (`sourdough company move --to <target-url>` / Web `"Move to Cloud"`):**
    - Built strictly on top of `/pause`, `/export`, `/import`, `/secrets`, and `/resume` (zero extra server state):
-     1. Checks for active `executing | unknown` `External Actions` on the source (blocking until settled/reconciled so nothing splits mid-flight) and **pauses the source `Company`** (`POST /pause`) to prevent split-brain double execution across local and cloud.
+     1. **Pause the source `Company` first (`POST /pause`)** to fence all new autonomous dispatches and prevent split-brain double execution across local and cloud; **then** wait for any in-flight `executing` `External Actions` to settle lease-independently and verify **zero** `executing | unknown` actions remain (blocking until reconciled so no unsettled source mutation escapes before export).
      2. Streams source `/export` directly into target `/import` (zero manual archive download/upload).
      3. Renders the exact checklist of missing `Secrets` (omitting LLM BYOK if the target host supplies managed LLM credits) and any external `channel` inbound webhook URLs to repoint.
      4. Resumes the target (`POST /resume` with `owner` interactive auth) while leaving the source safely `paused` as an intact local backup.

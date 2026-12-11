@@ -86,7 +86,7 @@ The `sourdough` CLI is a thin client over `/api/v1` (supporting `--json` structu
   - `sourdough migrate` — Runs additive PostgreSQL schema migrations under the migrator DB role.
   - `sourdough login` (RFC 8628 Device Flow -> OS keyring) · `sourdough logout` · `sourdough whoami`
 - **Full Company Operations (1:1 Parity With `/api/v1` — Automatic Interactive RFC 8628 Step-Up on High-Privilege `owner` Commands):**
-  - `sourdough company create|list|use|status|pause|resume|delete|export|import|move` *(where `move --to <url>` pauses source after verifying zero `executing | unknown` external actions, streams `/export -> /import`, prompts for missing `Secrets` / webhook URL updates, and resumes target while keeping source paused)*
+  - `sourdough company create|list|use|status|pause|resume|delete|export|import|move` *(where `move --to <url>` pauses source first to fence new dispatches, waits for/verifies zero remaining `executing | unknown` external actions, streams `/export -> /import`, prompts for missing `Secrets` / webhook URL updates, and resumes target while keeping source paused)*
   - `sourdough briefing [--since <rfc3339>] [--ack]`
   - `sourdough member list|add|role|remove`
   - `sourdough agent list|create|pause|resume|retire`
