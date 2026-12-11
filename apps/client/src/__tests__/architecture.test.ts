@@ -9,7 +9,7 @@ const CLIENT_DIR = path.resolve(THIS_DIR, "..", "..");
 const SRC_DIR = path.join(CLIENT_DIR, "src");
 const RETIRED_RATCHET_PATH = path.join(CLIENT_DIR, ".quality", "frontend_ratchet.json");
 const RETIRED_BIOME_STRICT_PATH = path.join(CLIENT_DIR, ".quality", "biome-strict.json");
-const STANDARDS_DOC = "docs/engineering/standards.md";
+const STANDARDS_DOC = "docs/reference/verification.md";
 
 const API_FORBIDDEN_LAYERS = new Set([
   "router",

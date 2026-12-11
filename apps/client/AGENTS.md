@@ -54,7 +54,7 @@ Every TypeScript repository enforces this contract through one automated local/C
 
 ## Scoped Verification (This Repository)
 
-This contract applies to all TypeScript and React code under `apps/client/`. See [PRINCIPLES.md](../../PRINCIPLES.md), [Board Client README](README.md), and [Engineering Standards](../../docs/engineering/standards.md) for repository bindings.
+This contract applies to all TypeScript and React code under `apps/client/`. See [PRINCIPLES.md](../../PRINCIPLES.md), [Web Client README](README.md), and [Verification & Engineering Workflow](../../docs/reference/verification.md) for repository bindings.
 
 ```sh
 npm --prefix apps/client run typecheck

@@ -53,11 +53,11 @@ To protect deep modules, cohesion, and high-velocity creative work, Python repos
 
 ## Scoped Verification (This Repository)
 
-This contract applies to all Python code under `src/`, `external/`, `tests/`, `evals/`, and `scripts/`. See [PRINCIPLES.md](../PRINCIPLES.md) and [Engineering Standards](../docs/engineering/standards.md) for repository bindings.
+This contract applies to all Python code under `src/`, `external/`, `tests/`, `evals/`, and `scripts/`. See [PRINCIPLES.md](../PRINCIPLES.md) and [Verification & Engineering Workflow](../docs/reference/verification.md) for repository bindings.
 
 ```sh
-python -m ruff format --check src external tests evals
-python -m ruff check src external tests evals
-python -m mypy --strict src external tests
+python -m ruff format --check src external tests evals scripts
+python -m ruff check src external tests evals scripts
+python -m mypy --strict src external tests scripts
 python -m pytest -q tests/unit/test_architecture.py
 ```

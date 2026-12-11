@@ -1,10 +1,10 @@
-# Sourdough Board Client (`apps/client`)
+# Sourdough Web Client (`apps/client`)
 
-Domain-neutral presentation tier for supervising an autonomous always-on Sourdough Control Plane over `:8080`. See [PRINCIPLES.md](../../PRINCIPLES.md), [TypeScript Contract](AGENTS.md), and [Board Client & Desktop Host](../../docs/platform/board-client.md) for the 6-Workspace Company Factory IA, generated OpenAPI typed client (`openapi-typescript` + `openapi-fetch`), `@tanstack/react-query` SSE projection, and desktop host architecture.
+Domain-neutral presentation tier for supervising an autonomous Sourdough Server over the headless `/api/v1` HTTP/SSE API. See [PRINCIPLES.md](../../PRINCIPLES.md), [TypeScript Contract](AGENTS.md), and [Calm 99%-Absence Human Experience](../../docs/company-os/experience.md) for the 99%-absence `Briefing` & `Company` primary surfaces, on-demand `Work` / `Audit` / `Settings` surfaces, 3-state `Presence` model, single-active-company switch, generated OpenAPI typed client (`schema.d.ts`), and live SSE architecture.
 
 ## Design System
 
-Built strictly on `@openboa/yogurt` (`1.0.0`) + `@ui-sdk/react` with semantic neutral surface tokens and automated Yogurt compliance (`npm run check:yogurt`).
+Built strictly on `@openboa/yogurt` + `@ui-sdk/react` with semantic neutral surface tokens and automated Yogurt compliance (`npm run check:yogurt`).
 
 ## Development
 
