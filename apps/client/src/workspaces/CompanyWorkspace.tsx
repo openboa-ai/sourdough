@@ -21,10 +21,75 @@ import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { useSovereignNode } from "../state/nodeStore";
 
+interface CharterDraftState {
+  readonly content: string;
+  readonly baseHead: string;
+}
+
+function CharterTab({
+  liveHead,
+  content,
+  draft,
+  isDisconnected,
+  onChange,
+  onReload,
+  onSave,
+}: {
+  readonly liveHead: string | null;
+  readonly content: string;
+  readonly draft: CharterDraftState | null;
+  readonly isDisconnected: boolean;
+  readonly onChange: (nextVal: string) => void;
+  readonly onReload: () => void;
+  readonly onSave: () => void;
+}) {
+  const isStale = draft !== null && liveHead !== null && draft.baseHead !== liveHead;
+  return (
+    <Surface variant="raised" className="sd-panel">
+      <Stack gap={12}>
+        <Inline justify="between" align="center" wrap gap={8}>
+          <Heading level={3}>COMPANY.md Charter</Heading>
+          <Text variant="meta" mono>
+            head: {liveHead?.slice(0, 10) ?? "—"}
+          </Text>
+        </Inline>
+        <Textarea
+          label="Charter markdown"
+          hiddenLabel
+          rows={14}
+          value={content}
+          onChange={(e) => onChange(e.target.value)}
+        />
+        {isStale ? (
+          <Notice title="Charter Changed on Main" tone="warning">
+            Another commit updated COMPANY.md since editing started. Saving will fail CAS until you
+            reload the latest revision.
+          </Notice>
+        ) : null}
+        <Inline justify="end" gap={8}>
+          {draft !== null ? (
+            <Button emphasis="quiet" size="compact" onClick={onReload}>
+              Reload Latest
+            </Button>
+          ) : null}
+          <Button
+            emphasis="filled"
+            tone="brand"
+            disabled={isDisconnected || draft === null || !draft.baseHead}
+            onClick={onSave}
+          >
+            Commit Charter
+          </Button>
+        </Inline>
+      </Stack>
+    </Surface>
+  );
+}
+
 export function CompanyWorkspace() {
   const { client, activeCompany, connectionStatus, refreshAll } = useSovereignNode();
   const [tab, setTab] = useState("charter");
-  const [charterDraft, setCharterDraft] = useState<string | null>(null);
+  const [charterDraft, setCharterDraft] = useState<CharterDraftState | null>(null);
   const [selectedPath, setSelectedPath] = useState("COMPANY.md");
   const [searchTerm, setSearchTerm] = useState("");
   const [agentSlug, setAgentSlug] = useState("");
@@ -85,19 +150,19 @@ export function CompanyWorkspace() {
     return <EmptyResult title="Select a company" description="No active company is selected." />;
   }
 
-  const charterContent = charterDraft ?? charterQuery.data?.content ?? "";
+  const liveCharterHead = charterQuery.data?.head_commit_sha ?? null;
+  const charterContent = charterDraft?.content ?? charterQuery.data?.content ?? "";
   const agents = agentsQuery.data ?? [];
   const treeEntries = treeQuery.data?.entries ?? [];
 
   const handleSaveCharter = async () => {
-    const head = charterQuery.data?.head_commit_sha;
-    if (!head) return;
+    if (charterDraft === null || !charterDraft.baseHead) return;
     setStatusNote(null);
     try {
       await client.putWorkspaceFile(activeCompany.company_id, {
         path: "COMPANY.md",
-        content: charterContent,
-        expected_head_sha: head,
+        content: charterDraft.content,
+        expected_head_sha: charterDraft.baseHead,
         message: "Refine COMPANY.md charter",
       });
       setCharterDraft(null);
@@ -145,33 +210,20 @@ export function CompanyWorkspace() {
             id: "charter",
             label: "Charter",
             panel: (
-              <Surface variant="raised" className="sd-panel">
-                <Stack gap={12}>
-                  <Inline justify="between" align="center" wrap gap={8}>
-                    <Heading level={3}>COMPANY.md Charter</Heading>
-                    <Text variant="meta" mono>
-                      head: {charterQuery.data?.head_commit_sha?.slice(0, 10) ?? "—"}
-                    </Text>
-                  </Inline>
-                  <Textarea
-                    label="Charter markdown"
-                    hiddenLabel
-                    rows={14}
-                    value={charterContent}
-                    onChange={(e) => setCharterDraft(e.target.value)}
-                  />
-                  <Inline justify="end" gap={8}>
-                    <Button
-                      emphasis="filled"
-                      tone="brand"
-                      disabled={isDisconnected || charterDraft === null}
-                      onClick={() => void handleSaveCharter()}
-                    >
-                      Commit Charter
-                    </Button>
-                  </Inline>
-                </Stack>
-              </Surface>
+              <CharterTab
+                liveHead={liveCharterHead}
+                content={charterContent}
+                draft={charterDraft}
+                isDisconnected={isDisconnected}
+                onChange={(nextVal) =>
+                  setCharterDraft((prev) => ({
+                    content: nextVal,
+                    baseHead: prev?.baseHead ?? liveCharterHead ?? "",
+                  }))
+                }
+                onReload={() => setCharterDraft(null)}
+                onSave={() => void handleSaveCharter()}
+              />
             ),
           },
           {

@@ -16,11 +16,75 @@ import {
   TextField,
 } from "@openboa/yogurt";
 import { QuantizedLedger } from "@openboa/yogurt/agent-kit";
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
-import { useState } from "react";
-import type { AuditItem, ExternalActionItem, ProposalItem, ProposalPage } from "../api/types";
+import { useInfiniteQuery } from "@tanstack/react-query";
+import { type ReactNode, useState } from "react";
+import type { CursorPage } from "../api/client";
+import type { AuditItem, ExternalActionItem, ProposalItem } from "../api/types";
 import { formatMicrosUsd, formatUtcShort } from "../state/format";
 import { useSovereignNode } from "../state/nodeStore";
+
+interface CursorListState<T> {
+  readonly items: readonly T[];
+  readonly isPending: boolean;
+  readonly isError: boolean;
+  readonly error: Error | null;
+  readonly hasMore: boolean;
+  readonly loadingMore: boolean;
+  readonly refetch: () => void;
+  readonly loadMore: () => void;
+}
+
+function AuditQueryGate<T>({
+  query,
+  label,
+  children,
+}: {
+  readonly query: CursorListState<T>;
+  readonly label: string;
+  readonly children: ReactNode;
+}) {
+  if (query.isError) {
+    return (
+      <Notice
+        title={`Unable to load ${label}`}
+        tone="danger"
+        action={
+          <Button emphasis="quiet" size="compact" onClick={query.refetch}>
+            Retry
+          </Button>
+        }
+      >
+        {query.error?.message ?? `Failed to load ${label} from Sovereign Node.`}
+      </Notice>
+    );
+  }
+  if (query.isPending) {
+    return (
+      <Surface variant="raised" className="sd-panel">
+        <Text variant="meta">{`Loading ${label}…`}</Text>
+      </Surface>
+    );
+  }
+  return <>{children}</>;
+}
+
+function PaginationFooter<T>({
+  query,
+  label,
+}: {
+  readonly query: CursorListState<T>;
+  readonly label: string;
+}) {
+  if (!query.hasMore) return null;
+  return (
+    <Inline justify="between" align="center" wrap gap={8}>
+      <Text variant="meta">{`Partial coverage: older ${label} have not been loaded.`}</Text>
+      <Button emphasis="quiet" size="compact" pending={query.loadingMore} onClick={query.loadMore}>
+        {`Load older ${label}`}
+      </Button>
+    </Inline>
+  );
+}
 
 function proposalTone(status: string): "success" | "warning" | "danger" | "neutral" {
   if (status === "approved") return "success";
@@ -44,20 +108,15 @@ function proposalLedgerStatus(status: string): "verified" | "pending" | "breach"
 }
 
 function ProposalsTab({
-  proposals,
-  hasMore,
-  loadingMore,
+  query,
   statusFilter,
   onStatusFilterChange,
-  onLoadMore,
 }: {
-  readonly proposals: readonly ProposalItem[];
-  readonly hasMore: boolean;
-  readonly loadingMore: boolean;
+  readonly query: CursorListState<ProposalItem>;
   readonly statusFilter: "all" | "pending";
   readonly onStatusFilterChange: (next: "all" | "pending") => void;
-  readonly onLoadMore: () => void;
 }) {
+  const proposals = query.items;
   return (
     <Stack gap={16}>
       <Inline justify="between" align="center" wrap gap={8}>
@@ -77,7 +136,7 @@ function ProposalsTab({
             Pending only
           </Button>
         </ButtonGroup>
-        {hasMore ? (
+        {query.hasMore ? (
           <Text variant="meta">
             {`Showing ${String(proposals.length)} newest records — older pages available`}
           </Text>
@@ -133,21 +192,7 @@ function ProposalsTab({
                   />
                 ))}
               </List>
-              {hasMore ? (
-                <Inline justify="between" align="center" wrap gap={8}>
-                  <Text variant="meta">
-                    Partial coverage: older proposals have not been loaded.
-                  </Text>
-                  <Button
-                    emphasis="quiet"
-                    size="compact"
-                    pending={loadingMore}
-                    onClick={onLoadMore}
-                  >
-                    Load older precedents
-                  </Button>
-                </Inline>
-              ) : null}
+              <PaginationFooter query={query} label="precedents" />
             </Stack>
           </Surface>
         </>
@@ -157,11 +202,11 @@ function ProposalsTab({
 }
 
 function ExternalActionsTab({
-  actions,
+  query,
   disconnected,
   onReconcile,
 }: {
-  readonly actions: readonly ExternalActionItem[];
+  readonly query: CursorListState<ExternalActionItem>;
   readonly disconnected: boolean;
   readonly onReconcile: (input: {
     readonly actionId: string;
@@ -170,6 +215,7 @@ function ExternalActionsTab({
     readonly note: string;
   }) => Promise<void>;
 }) {
+  const actions = query.items;
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [upstreamRef, setUpstreamRef] = useState("");
   const [note, setNote] = useState("");
@@ -244,42 +290,45 @@ function ExternalActionsTab({
             description="Every outbound side effect is journaled before dispatch to prevent silent double-execution."
           />
         ) : (
-          <List label="External action receipts" divided>
-            {actions.map((ea) => (
-              <ListRow
-                key={ea.external_action_id}
-                title={`${ea.action_risk} · ${ea.external_action_id.slice(0, 16)}`}
-                description={`${ea.amount_micros !== null ? `${formatMicrosUsd(ea.amount_micros)} · ` : ""}${ea.upstream_ref ? `ref: ${ea.upstream_ref} · ` : ""}${formatUtcShort(ea.created_at)}`}
-                inlineMeta={<Badge tone={actionTone(ea.status)}>{ea.status}</Badge>}
-                actions={
-                  ea.status === "unknown" ? (
-                    <Button
-                      emphasis="filled"
-                      tone="brand"
-                      size="compact"
-                      disabled={disconnected}
-                      onClick={() => setSelectedId(ea.external_action_id)}
-                    >
-                      Reconcile
-                    </Button>
-                  ) : null
-                }
-              />
-            ))}
-          </List>
+          <Stack gap={12}>
+            <List label="External action receipts" divided>
+              {actions.map((ea) => (
+                <ListRow
+                  key={ea.external_action_id}
+                  title={`${ea.action_risk} · ${ea.external_action_id.slice(0, 16)}`}
+                  description={`${ea.amount_micros !== null ? `${formatMicrosUsd(ea.amount_micros)} · ` : ""}${ea.upstream_ref ? `ref: ${ea.upstream_ref} · ` : ""}${formatUtcShort(ea.created_at)}`}
+                  inlineMeta={<Badge tone={actionTone(ea.status)}>{ea.status}</Badge>}
+                  actions={
+                    ea.status === "unknown" ? (
+                      <Button
+                        emphasis="filled"
+                        tone="brand"
+                        size="compact"
+                        disabled={disconnected}
+                        onClick={() => setSelectedId(ea.external_action_id)}
+                      >
+                        Reconcile
+                      </Button>
+                    ) : null
+                  }
+                />
+              ))}
+            </List>
+            <PaginationFooter query={query} label="external actions" />
+          </Stack>
         )}
       </Surface>
     </Stack>
   );
 }
 
-function AuditLogTab({ events }: { readonly events: readonly AuditItem[] }) {
+function AuditLogTab({ query }: { readonly query: CursorListState<AuditItem> }) {
   const [filter, setFilter] = useState("");
   const needle = filter.trim().toLowerCase();
   const visible =
     needle.length === 0
-      ? events
-      : events.filter(
+      ? query.items
+      : query.items.filter(
           (ev) =>
             ev.event_name.toLowerCase().includes(needle) ||
             ev.actor_id.toLowerCase().includes(needle) ||
@@ -305,32 +354,67 @@ function AuditLogTab({ events }: { readonly events: readonly AuditItem[] }) {
             description="All sensitive state transitions, approvals, and policy blocks are written to the append-only ledger."
           />
         ) : (
-          <List label="Append-only audit ledger" divided>
-            {visible.map((ev) => (
-              <ListRow
-                key={ev.audit_id}
-                title={ev.event_name}
-                description={`${ev.actor_type}:${ev.actor_id} · trace ${ev.trace_id.slice(0, 12)} · ${formatUtcShort(ev.created_at)}`}
-                inlineMeta={
-                  <Badge
-                    tone={
-                      ev.outcome === "denied"
-                        ? "danger"
-                        : ev.outcome === "succeeded"
-                          ? "success"
-                          : "neutral"
-                    }
-                  >
-                    {ev.outcome}
-                  </Badge>
-                }
-              />
-            ))}
-          </List>
+          <Stack gap={12}>
+            <List label="Append-only audit ledger" divided>
+              {visible.map((ev) => (
+                <ListRow
+                  key={ev.audit_id}
+                  title={ev.event_name}
+                  description={`${ev.actor_type}:${ev.actor_id} · trace ${ev.trace_id.slice(0, 12)} · ${formatUtcShort(ev.created_at)}`}
+                  inlineMeta={
+                    <Badge
+                      tone={
+                        ev.outcome === "denied"
+                          ? "danger"
+                          : ev.outcome === "succeeded"
+                            ? "success"
+                            : "neutral"
+                      }
+                    >
+                      {ev.outcome}
+                    </Badge>
+                  }
+                />
+              ))}
+            </List>
+            <PaginationFooter query={query} label="audit entries" />
+          </Stack>
         )}
       </Surface>
     </Stack>
   );
+}
+
+const EMPTY_CURSOR_PAGE = { items: [], next_cursor: null, has_more: false } as const;
+
+function useAuditCursorList<T>(
+  queryKey: readonly unknown[],
+  enabled: boolean,
+  fetcher: (cursor: string | null, signal: AbortSignal) => Promise<CursorPage<T>>,
+) {
+  const query = useInfiniteQuery<
+    CursorPage<T>,
+    Error,
+    { pages: CursorPage<T>[] },
+    readonly unknown[],
+    string | null
+  >({
+    queryKey,
+    enabled,
+    initialPageParam: null,
+    queryFn: ({ pageParam, signal }) => fetcher(pageParam, signal),
+    getNextPageParam: (lastPage) => (lastPage.has_more ? lastPage.next_cursor : undefined),
+  });
+  return {
+    items: (query.data?.pages ?? []).flatMap((pg) => pg.items),
+    isPending: query.isPending,
+    isError: query.isError,
+    error: query.error,
+    hasMore: query.hasNextPage,
+    loadingMore: query.isFetchingNextPage,
+    refetch: () => void query.refetch(),
+    loadMore: () => void query.fetchNextPage(),
+  };
 }
 
 export function AuditWorkspace() {
@@ -342,41 +426,35 @@ export function AuditWorkspace() {
   const companyId = activeCompany?.company_id ?? null;
   const isDisconnected = connectionStatus === "disconnected";
 
-  const proposalsQuery = useInfiniteQuery<
-    ProposalPage,
-    Error,
-    { pages: ProposalPage[] },
-    readonly unknown[],
-    string | null
-  >({
-    queryKey: ["company", companyId, "proposals", proposalFilter],
-    enabled: companyId !== null,
-    initialPageParam: null,
-    queryFn: ({ pageParam, signal }) =>
+  const proposalsQ = useAuditCursorList<ProposalItem>(
+    ["company", companyId, "proposals", proposalFilter],
+    companyId !== null,
+    (cursor, signal) =>
       companyId
         ? client.listProposalsPage(companyId, {
             ...(proposalFilter === "pending" ? { status: "pending" } : {}),
-            cursor: pageParam,
+            cursor,
             limit: 50,
             signal,
           })
-        : Promise.resolve({ items: [], next_cursor: null, has_more: false }),
-    getNextPageParam: (lastPage) => (lastPage.has_more ? lastPage.next_cursor : undefined),
-  });
-
-  const actionsQuery = useQuery({
-    queryKey: ["company", companyId, "external-actions"],
-    enabled: companyId !== null,
-    queryFn: async ({ signal }) =>
-      companyId ? (await client.listExternalActions(companyId, { signal })).items : [],
-  });
-
-  const auditQuery = useQuery({
-    queryKey: ["company", companyId, "audit"],
-    enabled: companyId !== null,
-    queryFn: async ({ signal }) =>
-      companyId ? (await client.listAudit(companyId, { signal })).items : [],
-  });
+        : Promise.resolve(EMPTY_CURSOR_PAGE),
+  );
+  const actionsQ = useAuditCursorList<ExternalActionItem>(
+    ["company", companyId, "external-actions"],
+    companyId !== null,
+    (cursor, signal) =>
+      companyId
+        ? client.listExternalActions(companyId, { cursor, limit: 50, signal })
+        : Promise.resolve(EMPTY_CURSOR_PAGE),
+  );
+  const auditQ = useAuditCursorList<AuditItem>(
+    ["company", companyId, "audit"],
+    companyId !== null,
+    (cursor, signal) =>
+      companyId
+        ? client.listAudit(companyId, { cursor, limit: 50, signal })
+        : Promise.resolve(EMPTY_CURSOR_PAGE),
+  );
 
   if (!activeCompany) {
     return (
@@ -387,11 +465,7 @@ export function AuditWorkspace() {
     );
   }
 
-  const proposals = (proposalsQuery.data?.pages ?? []).flatMap((pg) => pg.items);
-  const proposalsHasMore = proposalsQuery.hasNextPage;
-  const actions = actionsQuery.data ?? [];
-  const auditEvents = auditQuery.data ?? [];
-  const unknownCount = actions.filter((a) => a.status === "unknown").length;
+  const unknownCount = actionsQ.items.filter((a) => a.status === "unknown").length;
 
   return (
     <Stack gap={16} className="sd-surface-stack">
@@ -409,50 +483,55 @@ export function AuditWorkspace() {
           {
             id: "proposals",
             label: "Precedents",
-            count: proposals.length,
+            count: proposalsQ.items.length,
             panel: (
-              <ProposalsTab
-                proposals={proposals}
-                hasMore={proposalsHasMore}
-                loadingMore={proposalsQuery.isFetchingNextPage}
-                statusFilter={proposalFilter}
-                onStatusFilterChange={setProposalFilter}
-                onLoadMore={() => void proposalsQuery.fetchNextPage()}
-              />
+              <AuditQueryGate query={proposalsQ} label="precedents">
+                <ProposalsTab
+                  query={proposalsQ}
+                  statusFilter={proposalFilter}
+                  onStatusFilterChange={setProposalFilter}
+                />
+              </AuditQueryGate>
             ),
           },
           {
             id: "external",
             label: "External Actions",
-            count: unknownCount > 0 ? unknownCount : actions.length,
+            count: unknownCount > 0 ? unknownCount : actionsQ.items.length,
             panel: (
-              <ExternalActionsTab
-                actions={actions}
-                disconnected={isDisconnected}
-                onReconcile={async ({ actionId, outcome, upstreamRef, note }) => {
-                  setFeedback(null);
-                  try {
-                    await client.reconcileExternalAction(activeCompany.company_id, actionId, {
-                      manual_outcome: outcome,
-                      upstream_ref: upstreamRef.trim().length > 0 ? upstreamRef.trim() : null,
-                      evidence_note: note.trim().length > 0 ? note.trim() : null,
-                    });
-                    setFeedback(
-                      `External action ${actionId.slice(0, 12)} reconciled as ${outcome}.`,
-                    );
-                    await refreshAll();
-                  } catch (err: unknown) {
-                    setFeedback(err instanceof Error ? err.message : "Reconciliation failed.");
-                  }
-                }}
-              />
+              <AuditQueryGate query={actionsQ} label="external actions">
+                <ExternalActionsTab
+                  query={actionsQ}
+                  disconnected={isDisconnected}
+                  onReconcile={async ({ actionId, outcome, upstreamRef, note }) => {
+                    setFeedback(null);
+                    try {
+                      await client.reconcileExternalAction(activeCompany.company_id, actionId, {
+                        manual_outcome: outcome,
+                        upstream_ref: upstreamRef.trim().length > 0 ? upstreamRef.trim() : null,
+                        evidence_note: note.trim().length > 0 ? note.trim() : null,
+                      });
+                      setFeedback(
+                        `External action ${actionId.slice(0, 12)} reconciled as ${outcome}.`,
+                      );
+                      await refreshAll();
+                    } catch (err: unknown) {
+                      setFeedback(err instanceof Error ? err.message : "Reconciliation failed.");
+                    }
+                  }}
+                />
+              </AuditQueryGate>
             ),
           },
           {
             id: "ledger",
             label: "Audit Ledger",
-            count: auditEvents.length,
-            panel: <AuditLogTab events={auditEvents} />,
+            count: auditQ.items.length,
+            panel: (
+              <AuditQueryGate query={auditQ} label="audit ledger">
+                <AuditLogTab query={auditQ} />
+              </AuditQueryGate>
+            ),
           },
         ]}
       />
