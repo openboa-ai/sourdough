@@ -58,7 +58,17 @@ if TYPE_CHECKING:
 class SandboxExecTool(BaseCompanyTool):
     """Lazy air-gapped compute execution with `/blobs` bridge, metering, and CBSE `capture_diff`."""
 
+    def _untrusted_sbx_set(self) -> set[str]:
+        existing: set[str] | None = getattr(self, "_untrusted_sandbox_ids", None)
+        if existing is None:
+            existing = set()
+            self._untrusted_sandbox_ids = existing
+        return existing
+
     async def _destroy_sandboxes_best_effort(self, sandbox_ids: tuple[str, ...]) -> None:
+        untrusted_ids = self._untrusted_sbx_set()
+        for sbx_id in sandbox_ids:
+            untrusted_ids.discard(sbx_id)
         cache = self.deps.active_sandboxes
         if cache is not None:
             for sid, state in list(cache.items()):
@@ -333,6 +343,7 @@ class SandboxExecTool(BaseCompanyTool):
             if agent.status != "active":
                 raise ConflictError("agent_not_active", f"Agent '{agent.slug}' is not active.")
             task = get_task(ro, ctx.task_id)
+            session_untrusted = session_has_untrusted_external(ro, ctx.session_id)
 
         spec = SandboxSpec(
             image=agent.sandbox_image or company.policy.default_sandbox_image,
@@ -355,7 +366,7 @@ class SandboxExecTool(BaseCompanyTool):
             agent_policy=agent.policy,
         )
         try:
-            cached = await self._ensure_synced_sandbox(
+            cached, mounted_untrusted = await self._ensure_synced_sandbox(
                 ctx=ctx,
                 spec=spec,
                 task_branch=task.git_branch,
@@ -369,6 +380,15 @@ class SandboxExecTool(BaseCompanyTool):
                 ctx=ctx, call_id=call_id, window_date=window_date, reserved=reserved
             )
             raise
+
+        has_untrusted = (
+            session_untrusted
+            or mounted_untrusted
+            or cached.handle.sandbox_id in self._untrusted_sbx_set()
+        )
+        result_provenance: Provenance = (
+            "untrusted_external" if has_untrusted else "internal_workspace"
+        )
 
         rate_micros = self.deps.config.sandbox_compute_second_micros
         billed_micros: int | None = None
@@ -413,7 +433,7 @@ class SandboxExecTool(BaseCompanyTool):
                     "head_commit_sha": None,
                     "exported_blobs": [],
                 },
-                provenance="internal_workspace",
+                provenance=result_provenance,
             )
 
         changed_files, new_head, exported_refs = await self._capture_and_export_outputs(
@@ -427,6 +447,7 @@ class SandboxExecTool(BaseCompanyTool):
             has_review_branch=(task.review_branch is not None),
             argv0=argv[0],
             export_paths=export_paths,
+            has_untrusted_inputs=has_untrusted,
         )
         return ToolOutcome(
             payload={
@@ -439,8 +460,43 @@ class SandboxExecTool(BaseCompanyTool):
                 "head_commit_sha": new_head,
                 "exported_blobs": exported_refs,
             },
-            provenance="internal_workspace",
+            provenance=result_provenance,
         )
+
+    async def _resync_scrubbed_files(
+        self,
+        *,
+        ctx: ToolContext,
+        cached: CachedSandboxState,
+        raw_changes: tuple[FileChange, ...],
+        clean_changes: list[FileChange],
+        new_head: str,
+    ) -> None:
+        scrubbed_sync: dict[str, bytes] = {}
+        scrubbed_modes: dict[str, int] = {}
+        for raw_c, clean_c in zip(raw_changes, clean_changes, strict=True):
+            if (
+                not clean_c.delete
+                and raw_c.content is not None
+                and clean_c.content is not None
+                and clean_c.content != raw_c.content
+            ):
+                scrubbed_sync[clean_c.path] = clean_c.content
+                scrubbed_modes[clean_c.path] = 0o100755 if clean_c.executable else 0o100644
+        if not scrubbed_sync:
+            return
+        try:
+            await self.deps.sandbox.sync_in(
+                cached.handle,
+                scrubbed_sync,
+                (),
+                target_head_sha=new_head,
+                readonly_blobs=(),
+                file_modes=scrubbed_modes,
+            )
+        except BaseException:
+            await self._reset_session_sandbox(ctx, cached.handle.sandbox_id)
+            raise
 
     async def _capture_and_export_outputs(
         self,
@@ -455,6 +511,7 @@ class SandboxExecTool(BaseCompanyTool):
         has_review_branch: bool,
         argv0: str,
         export_paths: list[str],
+        has_untrusted_inputs: bool = False,
     ) -> tuple[list[str], str | None, list[JsonValue]]:
         """Atomically capture CBSE workspace diffs against `cached.synced_sha` & export blobs."""
         changed_files: list[str] = []
@@ -512,13 +569,20 @@ class SandboxExecTool(BaseCompanyTool):
                         changes,
                         author_name=agent_name,
                         author_email=f"{agent_slug}@sourdough.local",
-                        message=f"Sandbox exec changes ({argv0})",
+                        message=self.deps.scrubber.scrub_text(f"Sandbox exec changes ({argv0})"),
                         max_file_bytes=self.deps.config.max_file_bytes,
                         max_commit_diff_bytes=self.deps.config.max_commit_diff_bytes,
                     )
                 except ConflictError:
                     await self._reset_session_sandbox(ctx, cached.handle.sandbox_id)
                     raise
+                await self._resync_scrubbed_files(
+                    ctx=ctx,
+                    cached=cached,
+                    raw_changes=wdiff.changes,
+                    clean_changes=changes,
+                    new_head=new_head,
+                )
                 changed_files = [c.path for c in changes]
                 cached.synced_sha = new_head
                 manifest = self.deps.git.tree_manifest(self.deps.company_id, new_head)
@@ -534,7 +598,9 @@ class SandboxExecTool(BaseCompanyTool):
         exported_refs: list[JsonValue] = []
         if export_paths:
             with self.deps.db.read_conn() as ro:
-                has_untrusted = session_has_untrusted_external(ro, ctx.session_id)
+                has_untrusted = has_untrusted_inputs or session_has_untrusted_external(
+                    ro, ctx.session_id
+                )
             blob_prov: Provenance = "untrusted_external" if has_untrusted else "internal_workspace"
             files_out = await self.deps.sandbox.export_blobs(
                 cached.handle,
@@ -663,7 +729,7 @@ class SandboxExecTool(BaseCompanyTool):
         review_branch: str | None,
         fallback_sha: str,
         input_blob_ids: list[str],
-    ) -> CachedSandboxState:
+    ) -> tuple[CachedSandboxState, bool]:
         cache = self.deps.active_sandboxes
         if cache is None:
             cache = {}
@@ -674,8 +740,11 @@ class SandboxExecTool(BaseCompanyTool):
 
         mounts: list[BlobMount] = []
         total_in = 0
+        mounted_untrusted = False
         for bid in input_blob_ids:
-            bdata, _ = self.deps.blob_store.get(self.deps.company_id, bid)
+            bdata, bmeta = self.deps.blob_store.get(self.deps.company_id, bid)
+            if bmeta.provenance == "untrusted_external":
+                mounted_untrusted = True
             total_in += len(bdata)
             if total_in > self.deps.config.max_sandbox_input_bytes:
                 raise ValidationError("sandbox_inputs_too_large", "input_blob_ids exceed size cap.")
@@ -718,6 +787,8 @@ class SandboxExecTool(BaseCompanyTool):
                 await self._reset_session_sandbox(ctx, handle.sandbox_id)
                 raise
 
+        if mounted_untrusted:
+            self._untrusted_sbx_set().add(handle.sandbox_id)
         next_state = CachedSandboxState(
             handle=handle,
             synced_sha=hydrated_sha,
@@ -726,4 +797,4 @@ class SandboxExecTool(BaseCompanyTool):
             tree_blob_shas=next_blobs,
         )
         cache[ctx.session_id] = next_state
-        return next_state
+        return next_state, mounted_untrusted
