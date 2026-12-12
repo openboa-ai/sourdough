@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -61,21 +62,19 @@ from sourdough.security.gateway import (
     connector_destination_fingerprint,
     create_connector,
     get_connector,
-    list_connectors,
     update_connector,
 )
 from sourdough.security.idempotency import insert_idempotency_key_once
 from sourdough.security.secrets import get_secret
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from sourdough.api.context import MountedCompany
     from sourdough.foundation.types import CompanyPolicy, ConnectorKind, ConnectorStatus, MemberRole
     from sourdough.platform.db.runtime import SqlWriteHandle
 
 _OWNER_ONLY: frozenset[MemberRole] = frozenset({"owner"})
 _WEBHOOK_MAX_SKEW_SECONDS = 300
+_SAFE_HTTP_READ_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
 _RISK_RANK: dict[str, int] = {
     "read": 0,
     "internal_write": 1,
@@ -83,6 +82,15 @@ _RISK_RANK: dict[str, int] = {
     "irreversible": 3,
     "financial": 4,
 }
+
+
+def _parse_keyset_cursor(cursor: str | None) -> tuple[str, str] | None:
+    if cursor is None:
+        return None
+    left, sep, right = cursor.partition("|")
+    if not sep or not left or not right:
+        raise ValidationError("invalid_cursor", f"Malformed pagination cursor: {cursor!r}")
+    return left, right
 
 
 def _risk_map_non_widening(old_raw: object, new_raw: object) -> bool:
@@ -94,6 +102,39 @@ def _risk_map_non_widening(old_raw: object, new_raw: object) -> bool:
         if new_rank < old_rank:
             return False
     return True
+
+
+def _path_prefix_narrower(old_pref: str, new_pref: str) -> bool:
+    o_root = ("/" + old_pref.lstrip("/")).rstrip("/")
+    n_root = ("/" + new_pref.lstrip("/")).rstrip("/")
+    return not o_root or n_root == o_root or n_root.startswith(f"{o_root}/")
+
+
+def _effective_http_op(cfg: Mapping[str, object], op_name: str) -> tuple[int, str, str, bool]:
+    """Resolve effective `(risk_rank, method, path_prefix, allow_body)` matching gateway egress."""
+    raw_ops = cfg.get("operations")
+    op_spec = raw_ops.get(op_name) if isinstance(raw_ops, Mapping) else None
+    cfg_method = str(cfg.get("method") or "").strip().upper()
+    if isinstance(op_spec, Mapping):
+        method = str(op_spec.get("method") or cfg_method).strip().upper()
+        risk_rank = _RISK_RANK.get(str(op_spec.get("risk") or "external_write"), 2)
+        path_prefix = str(op_spec.get("path_prefix") or "").strip()
+        raw_allow = op_spec.get("allow_body")
+        allow_body = (
+            False
+            if risk_rank == 0
+            else (
+                raw_allow
+                if isinstance(raw_allow, bool)
+                else (method not in _SAFE_HTTP_READ_METHODS)
+            )
+        )
+        return risk_rank, method, path_prefix, allow_body
+    raw_risks = cfg.get("action_risks")
+    risk_raw = raw_risks.get(op_name) if isinstance(raw_risks, Mapping) else None
+    risk_rank = _RISK_RANK.get(str(risk_raw or "external_write"), 2)
+    allow_body = False if risk_rank == 0 else (cfg_method not in _SAFE_HTTP_READ_METHODS)
+    return risk_rank, cfg_method, "", allow_body
 
 
 def _http_ops_non_widening(
@@ -109,23 +150,18 @@ def _http_ops_non_widening(
     new_map = {str(k): v for k, v in new_ops.items()} if isinstance(new_ops, dict) else {}
     if not set(new_map).issubset(set(old_map)):
         return False
-    for op_name, new_spec in new_map.items():
-        old_spec = old_map.get(op_name)
-        if not isinstance(old_spec, dict) or not isinstance(new_spec, dict):
+    for op_name, old_spec in old_map.items():
+        if not isinstance(old_spec, Mapping):
             return False
-        o_rank = _RISK_RANK.get(str(old_spec.get("risk") or "external_write"), 2)
-        n_rank = _RISK_RANK.get(str(new_spec.get("risk") or "external_write"), 2)
-        if n_rank < o_rank:
+        if op_name in new_map and not isinstance(new_map[op_name], Mapping):
             return False
-        om = str(old_spec.get("method") or "").strip().upper()
-        nm = str(new_spec.get("method") or "").strip().upper()
-        if om and nm != om:
+        o_rank, o_method, o_pref, o_body = _effective_http_op(current_cfg, op_name)
+        n_rank, n_method, n_pref, n_body = _effective_http_op(new_cfg, op_name)
+        if n_rank < o_rank or (o_method and n_method != o_method):
             return False
-        opref = str(old_spec.get("path_prefix") or "").strip()
-        npref = str(new_spec.get("path_prefix") or "").strip()
-        if opref and (not npref or not npref.startswith(opref)):
+        if o_pref and (not n_pref or not _path_prefix_narrower(o_pref, n_pref)):
             return False
-        if old_spec.get("allow_body") is False and new_spec.get("allow_body") is not False:
+        if (not o_body) and n_body:
             return False
     return True
 
@@ -170,16 +206,33 @@ connectors_secrets_router = APIRouter(
 
 
 @connectors_secrets_router.get("/connectors", response_model=PagedListResponse)
-async def get_connectors_route(company_id: str, request: Request) -> PagedListResponse:
-    """List registered external Connectors."""
+async def get_connectors_route(
+    company_id: str,
+    request: Request,
+    cursor: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> PagedListResponse:
+    """List cursor-paginated registered external Connectors ordered by slug."""
     node = get_node(request)
     mounted = get_mounted_or_404(node, company_id)
     ctx = await read_verified_context(request)
+    cur = _parse_keyset_cursor(cursor)
+    where = "WHERE (slug > ? OR (slug = ? AND connector_id > ?)) " if cur else ""
+    params: tuple[str | int, ...] = (cur[0], cur[0], cur[1], limit + 1) if cur else (limit + 1,)
+    sql = (
+        f"SELECT connector_id, slug FROM connectors {where}"
+        "ORDER BY slug ASC, connector_id ASC LIMIT ?;"
+    )
     with mounted.db.write_tx() as tx:
         authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
-        page = list_connectors(tx)
-        items = [connector_to_dict(c) for c in page.items]
-    return PagedListResponse(items=items, has_more=page.has_more)
+        page = tx.fetch_bounded(sql, params, max_rows=limit)
+        items = [connector_to_dict(get_connector(tx, str(r["connector_id"]))) for r in page.items]
+    next_cursor = (
+        f"{page.items[-1]['slug']!s}|{page.items[-1]['connector_id']!s}"
+        if (page.has_more and page.items)
+        else None
+    )
+    return PagedListResponse(items=items, next_cursor=next_cursor, has_more=page.has_more)
 
 
 @connectors_secrets_router.post("/connectors", status_code=201)
@@ -566,6 +619,7 @@ async def post_connector_webhook(
         if not fresh:
             return JSONResponse(status_code=202, content={"accepted": True, "duplicate": True})
         trigs = _iter_active_connector_event_triggers(tx, connector_id=connector_id)
+        scrubbed_description = mounted.scrubber.scrub_text(raw_text)[:4000] if trigs else ""
         now_dt = node.clock.now_utc()
         now_iso = format_utc(now_dt)
         day_str = utc_date_str(now_dt)
@@ -611,7 +665,7 @@ async def post_connector_webhook(
                 tx,
                 git_context=git_ctx,
                 title=f"Inbound event from {conn_slug}",
-                description=mounted.scrubber.scrub_text(raw_text[:4000]),
+                description=scrubbed_description,
                 owner_agent_id=tr.owner_agent_id,
                 priority_lane=tr.priority_lane,
                 trigger_id=tr.trigger_id,
@@ -707,12 +761,7 @@ async def get_secrets_route(
     node = get_node(request)
     mounted = get_mounted_or_404(node, company_id)
     ctx = await read_verified_context(request)
-    cur_pair: tuple[str, str] | None = None
-    if cursor is not None:
-        ts, sep, sid = cursor.partition("|")
-        if not sep or not ts or not sid:
-            raise ValidationError("invalid_cursor", f"Malformed pagination cursor: {cursor!r}")
-        cur_pair = (ts, sid)
+    cur_pair = _parse_keyset_cursor(cursor)
     with mounted.db.write_tx() as tx:
         authenticate_company_in_tx(
             tx, mounted=mounted, node=node, ctx=ctx, required_roles=_OWNER_ONLY
