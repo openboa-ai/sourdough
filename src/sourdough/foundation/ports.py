@@ -274,6 +274,7 @@ class GitProvider(Protocol):
         author_email: str,
         message: str,
         parent_number: int = 1,
+        merge_id: str | None = None,
     ) -> str:
         """Non-destructively CAS-revert `commit_sha` on `main` (raising 409 on conflict)."""
 
@@ -286,6 +287,7 @@ class GitProvider(Protocol):
         author_name: str,
         author_email: str,
         message: str,
+        merge_id: str | None = None,
     ) -> str:
         """Create non-force atomic CAS commit on `main` restoring `target_commit_sha`'s tree."""
 
