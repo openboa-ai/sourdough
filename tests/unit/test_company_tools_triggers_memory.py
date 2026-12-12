@@ -1,0 +1,364 @@
+"""Unit tests for L4 trigger, trace-harvest, finding, and strategic proposal tools."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import TYPE_CHECKING
+
+import pytest
+
+from sourdough.adapters.blob_local import LocalBlobStore
+from sourdough.adapters.git_dulwich import DulwichGitProvider
+from sourdough.company.agents import create_agent
+from sourdough.company.merge_gate import MergeGateService
+from sourdough.company.tasks import create_task, get_task, prepare_task_creation_git_context
+from sourdough.company.tools.base import CompanyToolDependencies
+from sourdough.company.tools.triggers_and_memory import (
+    FindingRecordTool,
+    ProposalRequestTool,
+    TraceQueryTool,
+    TriggerCancelTool,
+    TriggerListTool,
+    TriggerScheduleTimerTool,
+    TriggerUpdateTool,
+)
+from sourdough.foundation.clock import FixedClock, format_utc
+from sourdough.foundation.config import RuntimeConfig
+from sourdough.foundation.errors import ConflictError, ValidationError
+from sourdough.foundation.ids import new_id
+from sourdough.foundation.ports import (
+    BlobMount,
+    ExecResult,
+    ExportedFile,
+    SandboxHandle,
+    SandboxSpec,
+    ToolContext,
+    WorkspaceDiff,
+)
+from sourdough.foundation.scrubbing import SecretScrubber
+from sourdough.foundation.types import (
+    AgentPolicy,
+    CancellationToken,
+    CompanyPolicy,
+    sha256_hex,
+)
+from sourdough.platform.db.runtime import CompanyDatabase
+from sourdough.platform.sovereignty import insert_company_bootstrap
+from sourdough.runtime.sessions import claim_next_runnable_session, get_session
+from sourdough.security.gateway import OutboundTrafficGuard
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+    from pathlib import Path
+
+
+class _StubSbx:
+    def __init__(self) -> None:
+        self.destroyed: list[str] = []
+
+    def profile_billing_factor(self, spec: SandboxSpec) -> Decimal:
+        _ = spec
+        return Decimal(1)
+
+    async def create(
+        self, sandbox_id: str, company_id: str, session_id: str, spec: SandboxSpec
+    ) -> SandboxHandle:
+        return SandboxHandle(sandbox_id, company_id, session_id, spec)
+
+    async def sync_in(
+        self,
+        handle: SandboxHandle,
+        files: Mapping[str, bytes],
+        deleted_paths: Sequence[str],
+        *,
+        target_head_sha: str,
+        readonly_blobs: Sequence[BlobMount] = (),
+        file_modes: Mapping[str, int] | None = None,
+    ) -> None:
+        _ = (handle, files, deleted_paths, target_head_sha, readonly_blobs, file_modes)
+
+    async def exec(
+        self,
+        handle: SandboxHandle,
+        argv: Sequence[str],
+        *,
+        cwd: str = "/workspace",
+        env_non_secret: Mapping[str, str] = {},
+        timeout_seconds: int = 120,
+        max_output_bytes: int = 1024 * 1024,
+        cancel_token: CancellationToken | None = None,
+    ) -> ExecResult:
+        _ = (handle, argv, cwd, env_non_secret, timeout_seconds, max_output_bytes, cancel_token)
+        return ExecResult(0, "ok", "", False, False, Decimal("0.1"))
+
+    async def capture_diff(
+        self,
+        handle: SandboxHandle,
+        baseline_files: Mapping[str, str],
+        *,
+        baseline_modes: Mapping[str, int] | None = None,
+        ignore_patterns: Sequence[str] = (),
+        max_file_bytes: int = 16 * 1024 * 1024,
+        max_commit_diff_bytes: int = 32 * 1024 * 1024,
+        max_diff_entries: int = 2048,
+        max_scan_entries: int = 10_000,
+    ) -> WorkspaceDiff:
+        _ = (
+            handle,
+            baseline_files,
+            baseline_modes,
+            ignore_patterns,
+            max_file_bytes,
+            max_commit_diff_bytes,
+            max_diff_entries,
+            max_scan_entries,
+        )
+        return WorkspaceDiff(changes=())
+
+    async def export_blobs(
+        self,
+        handle: SandboxHandle,
+        paths: Sequence[str],
+        *,
+        max_blob_bytes: int = 128 * 1024 * 1024,
+    ) -> tuple[ExportedFile, ...]:
+        _ = (handle, paths, max_blob_bytes)
+        return ()
+
+    async def destroy(self, sandbox_id: str) -> None:
+        self.destroyed.append(sandbox_id)
+
+    async def reap_orphans(
+        self,
+        *,
+        batch_limit: int = 100,
+        min_age_seconds: int = 60,
+        is_active_fn: object = None,
+        company_id: str | None = None,
+    ) -> int:
+        _ = (batch_limit, min_age_seconds, is_active_fn, company_id)
+        return 0
+
+
+def test_trigger_trace_finding_and_strategic_proposal_tools(tmp_path: Path) -> None:
+    """Verify timer schedule/list/cancel, learning update, trace harvest, finding, & proposal."""
+
+    async def _run() -> None:
+        cid = new_id("company")
+        clock = FixedClock(datetime(2026, 6, 1, 10, 0, tzinfo=UTC))
+        cfg = RuntimeConfig()
+        db = CompanyDatabase(tmp_path / "companies" / cid)
+        git = DulwichGitProvider(tmp_path / "git")
+        git.init_company_repo(cid)
+        blobs = LocalBlobStore(tmp_path / "blobs")
+        sbx = _StubSbx()
+        scrubber = SecretScrubber()
+        mg = MergeGateService(company_id=cid, db=db, git=git, sandbox=sbx, config=cfg, clock=clock)
+        deps = CompanyToolDependencies(
+            company_id=cid,
+            db=db,
+            git=git,
+            blob_store=blobs,
+            sandbox=sbx,
+            merge_gate=mg,
+            config=cfg,
+            clock=clock,
+            scrubber=scrubber,
+            traffic_guard=OutboundTrafficGuard(),
+        )
+        try:
+            with db.write_tx() as tx:
+                _, owner, dev = insert_company_bootstrap(
+                    tx,
+                    company_id=cid,
+                    slug="acme",
+                    name="Acme",
+                    policy=CompanyPolicy(),
+                    node_public_key_ed25519="node-pub",
+                    owner_recovery_key_sha256=sha256_hex("rec"),
+                    owner_display_name="Founder",
+                    owner_device_name="Mac",
+                    owner_device_kind="browser",
+                    owner_public_key_ed25519="owner-pub",
+                    relay_url=None,
+                    clock=clock,
+                )
+                agent, learn_trig_id = create_agent(
+                    tx,
+                    slug="eng",
+                    name="Eng",
+                    role_summary="Builds",
+                    model_preference="gpt-5",
+                    policy=AgentPolicy(),
+                    actor_id=owner.member_id,
+                    device_id=dev.device_id,
+                    trace_id="trc_boot",
+                    clock=clock,
+                )
+                gctx = prepare_task_creation_git_context(git, company_id=cid)
+                task, _ = create_task(
+                    tx,
+                    git_context=gctx,
+                    title="Learning harvest",
+                    description="Harvest",
+                    clock=clock,
+                    config=cfg,
+                    actor_type="member",
+                    actor_id=owner.member_id,
+                    trace_id="trc_t1",
+                    learning_context={"window_end_at": format_utc(clock.now_utc())},
+                )
+                ses = claim_next_runnable_session(
+                    tx,
+                    worker_id="w1",
+                    lease_ttl_seconds=120,
+                    max_concurrent_sessions=4,
+                    clock=clock,
+                )
+                assert ses is not None
+                tx.execute(
+                    "UPDATE sessions SET sandbox_id = 'sbx_prop_1' WHERE session_id = ?;",
+                    (ses.session_id,),
+                )
+
+            ctx = ToolContext(
+                company_id=cid,
+                task_id=task.task_id,
+                session_id=ses.session_id,
+                agent_id=agent.agent_id,
+                agent_slug=agent.slug,
+                lease_epoch=ses.lease_epoch,
+                isolation_scope="standard",
+                priority_lane=1,
+                llm_output_event_seq=1,
+                trace_id="trc_run",
+                tool_call_id="tc_1",
+                cancel_token=CancellationToken(),
+            )
+            t_sched = TriggerScheduleTimerTool(
+                name="trigger_schedule_timer",
+                description="sched",
+                input_schema={},
+                action_risk="internal_write",
+                provenance_output="internal_workspace",
+                allowed_scopes=frozenset({"standard"}),
+                stateful=True,
+                deps=deps,
+            )
+            t_list = TriggerListTool(
+                name="trigger_list",
+                description="list",
+                input_schema={},
+                action_risk="read",
+                provenance_output="internal_workspace",
+                allowed_scopes=frozenset({"standard", "read_only"}),
+                stateful=False,
+                deps=deps,
+            )
+            t_upd = TriggerUpdateTool(
+                name="trigger_update",
+                description="upd",
+                input_schema={},
+                action_risk="internal_write",
+                provenance_output="internal_workspace",
+                allowed_scopes=frozenset({"standard"}),
+                stateful=True,
+                deps=deps,
+            )
+            t_canc = TriggerCancelTool(
+                name="trigger_cancel",
+                description="canc",
+                input_schema={},
+                action_risk="internal_write",
+                provenance_output="internal_workspace",
+                allowed_scopes=frozenset({"standard"}),
+                stateful=True,
+                deps=deps,
+            )
+            trace_q = TraceQueryTool(
+                name="trace_query",
+                description="trace",
+                input_schema={},
+                action_risk="read",
+                provenance_output="internal_workspace",
+                allowed_scopes=frozenset({"standard", "read_only"}),
+                stateful=False,
+                deps=deps,
+            )
+            f_rec = FindingRecordTool(
+                name="finding_record",
+                description="finding",
+                input_schema={},
+                action_risk="internal_write",
+                provenance_output="internal_workspace",
+                allowed_scopes=frozenset({"standard", "read_only"}),
+                stateful=True,
+                deps=deps,
+            )
+            p_req = ProposalRequestTool(
+                name="proposal_request",
+                description="prop",
+                input_schema={},
+                action_risk="internal_write",
+                provenance_output="internal_workspace",
+                allowed_scopes=frozenset({"standard"}),
+                stateful=True,
+                deps=deps,
+            )
+
+            # 1. Schedule timer -> list -> update learning trigger -> cancel timer!
+            fire_at = format_utc(clock.now_utc() + timedelta(minutes=10))
+            sched = await t_sched.execute(ctx, {"fire_at": fire_at, "title": "Check back"})
+            timer_id = str(sched.payload["trigger_id"])
+            listed = await t_list.execute(ctx, {})
+            assert listed.payload["coverage_complete"] is True
+            assert len(listed.payload["triggers"]) == 2  # type: ignore[arg-type]
+            upd = await t_upd.execute(
+                ctx, {"trigger_id": learn_trig_id, "pace_limits": {"min_interval_seconds": 7200}}
+            )
+            assert int(upd.payload["version"]) >= 2  # type: ignore[arg-type]
+            canc = await t_canc.execute(ctx, {"trigger_id": timer_id})
+            assert canc.payload["status"] == "cancelled"
+
+            # 2. Trace query harvests and updates learning_context_json watermark cleanly!
+            tq = await trace_q.execute(ctx, {"limit": 10})
+            assert tq.payload["has_more"] is False
+            with db.read_conn() as ro:
+                t_live = get_task(ro, task.task_id)
+                lctx = json.loads(t_live.learning_context_json or "{}")
+                assert lctx["harvest_complete"] is True
+
+            # 3. Finding rejects invalid kind and records valid finding!
+            with pytest.raises(ValidationError):
+                await f_rec.execute(
+                    ctx, {"kind": "bogus", "title": "Bad", "summary": "No", "evidence_refs": []}
+                )
+            fnd = await f_rec.execute(
+                ctx,
+                {
+                    "kind": "risk",
+                    "title": "Latency spike",
+                    "summary": "p99 > 2s",
+                    "evidence_refs": [task.task_id],
+                },
+            )
+            assert fnd.payload["kind"] == "risk"
+
+            # 4. Strategic choice proposal parks session, bumps lease_epoch, and destroys sandbox!
+            pr = await p_req.execute(ctx, {"summary": "Choose pricing tier", "options": ["A", "B"]})
+            assert pr.yield_kind == "proposal"
+            assert "sbx_prop_1" in sbx.destroyed
+            with db.read_conn() as ro:
+                s_after = get_session(ro, ses.session_id)
+                assert s_after.status == "waiting_proposal"
+                assert s_after.lease_epoch == ses.lease_epoch + 1
+            # Re-calling with stale lease_epoch fails closed!
+            with pytest.raises(ConflictError):
+                await p_req.execute(ctx, {"summary": "Second choice", "options": ["X"]})
+        finally:
+            db.close()
+
+    asyncio.run(_run())
