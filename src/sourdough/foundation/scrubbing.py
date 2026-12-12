@@ -159,6 +159,30 @@ class SecretScrubber:
         scrubbed = self.scrub_text(decoded)
         return data if scrubbed == decoded else scrubbed.encode("utf-8")
 
+    def adjust_stream_boundary(self, text: str, boundary: int) -> int:
+        """Retract `boundary` before any dynamic or static secret match that straddles it."""
+        adjusted = boundary
+        while adjusted > 0:
+            prev = adjusted
+            for variant in self._variants:
+                vlen = len(variant)
+                search_start = max(0, adjusted - vlen + 1)
+                search_end = min(len(text), adjusted + vlen - 1)
+                pos = text.find(variant, search_start, search_end)
+                while pos != -1 and pos < adjusted:
+                    if pos + vlen > adjusted:
+                        adjusted = pos
+                        break
+                    pos = text.find(variant, pos + 1, search_end)
+            for pattern in _STATIC_PATTERNS:
+                for match in pattern.finditer(text):
+                    if match.start() < adjusted < match.end():
+                        adjusted = match.start()
+                        break
+            if adjusted == prev:
+                break
+        return adjusted
+
     def create_stream_scrubber(self, *, min_overlap: int = 128) -> StreamingScrubber:
         """Create a bounded sliding-window streaming scrubber for SSE/token chunks."""
         overlap = max(min_overlap, self.max_variant_length)
@@ -238,6 +262,7 @@ class StreamingScrubber:
         )
         if trailing_match is not None and trailing_match.start() < emit_end:
             emit_end = max(0, trailing_match.start())
+        emit_end = self._scrubber.adjust_stream_boundary(remaining, emit_end)
         if emit_end == 0:
             self._buffer = remaining
             return "".join(emitted_parts)

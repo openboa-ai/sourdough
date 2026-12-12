@@ -220,6 +220,38 @@ def test_secret_scrubber_covers_variants_binary_and_split_streams() -> None:
     assert long_sec[:50] not in out_long
     assert "[REDACTED:secret]" in out_long
 
+    # Dynamic & static secrets straddling `emit_end` followed by non-token whitespace must not leak
+    straddle_secret = "test-secret-12345"
+    st_dyn_straddle = SecretScrubber([straddle_secret]).create_stream_scrubber()
+    out_dyn_straddle = (
+        st_dyn_straddle.feed(f"prefix {straddle_secret}" + (" " * 120)) + st_dyn_straddle.flush()
+    )
+    assert out_dyn_straddle == "prefix [REDACTED:secret]" + (" " * 120)
+
+    # Secret at index 0 retracts to 0 safely and emits once subsequent data advances past it
+    st_zero = SecretScrubber([straddle_secret]).create_stream_scrubber()
+    first_chunk = st_zero.feed(straddle_secret + (" " * 120))
+    second_chunk = st_zero.feed(" tail-payload-after-secret")
+    final_out = first_chunk + second_chunk + st_zero.flush()
+    assert straddle_secret not in final_out
+    assert final_out == "[REDACTED:secret]" + (" " * 120) + " tail-payload-after-secret"
+
+    # Static credentials (Bearer / provider API key) straddling `emit_end` followed by spaces
+    api_prefix = "sk-" + "ant-"
+    static_api_key = f"{api_prefix}1234567890abcdef1234"
+    st_static = SecretScrubber().create_stream_scrubber()
+    out_static = st_static.feed(f"prefix {static_api_key}" + (" " * 120)) + st_static.flush()
+    assert static_api_key not in out_static
+    assert out_static == "prefix [REDACTED:secret]" + (" " * 120)
+
+    st_bearer_ws = SecretScrubber().create_stream_scrubber()
+    out_bearer_ws = (
+        st_bearer_ws.feed("prefix Bearer superSecretToken12345" + (" " * 120))
+        + st_bearer_ws.flush()
+    )
+    assert "superSecretToken12345" not in out_bearer_ws
+    assert out_bearer_ws == "prefix Bearer [REDACTED:secret]" + (" " * 120)
+
 
 def test_production_config_and_boundary_models_fail_closed() -> None:
     """Config, OCI grammar, canonical JSON, ArtifactRef, and MergeReceipt all fail closed."""

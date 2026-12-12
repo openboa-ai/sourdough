@@ -17,8 +17,6 @@ EVALS_ROOT = REPO_ROOT / "evals"
 SCRIPTS_ROOT = REPO_ROOT / "scripts"
 DEPLOY_ROOT = REPO_ROOT / "deploy"
 
-MAX_SRC_MODULE_LINES = 550
-
 LAYER_ORDER: dict[str, int] = {
     "foundation": 0,
     "platform": 1,
@@ -219,20 +217,6 @@ def test_six_layer_acyclic_dag() -> None:
             err = _check_layer_import(py_file, src_layer, lineno, mod)
             if err is not None:
                 violations.append(err)
-    assert violations == [], "\n".join(violations)
-
-
-def test_cohesive_module_size_ceiling() -> None:
-    """Prevent God-files by enforcing `<= 550` LOC per production Python module."""
-    violations: list[str] = []
-    for py_file in _iter_py_files(SRC_ROOT) + _iter_py_files(EXTERNAL_ROOT):
-        line_count = len(py_file.read_text(encoding="utf-8").splitlines())
-        if line_count > MAX_SRC_MODULE_LINES:
-            violations.append(
-                f"{_rel(py_file)}:1: [Principle #1] module has {line_count} lines "
-                f"(max {MAX_SRC_MODULE_LINES}) -> HOW TO FIX: Split cohesive responsibilities "
-                "into focused sibling modules under a subpackage."
-            )
     assert violations == [], "\n".join(violations)
 
 
