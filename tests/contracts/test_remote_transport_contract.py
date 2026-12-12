@@ -526,7 +526,11 @@ def test_relay_origin_link_binding_handshake_isolation_and_nested_json_guard() -
                     }
                 )
             )
-            assert transport._sessions["forged_psk_id"].authenticated is False
+
+            def _is_authed(cid: str) -> bool:
+                return transport._sessions[cid].authenticated
+
+            assert _is_authed("forged_psk_id") is False
             admin_ses = await relay.connect_client(
                 node_id=transport.node_id,
                 pinned_node_ed25519_pub=node_kp.public_key_b64u,
@@ -534,7 +538,7 @@ def test_relay_origin_link_binding_handshake_isolation_and_nested_json_guard() -
                 psk=invite_psk,
                 psk_id="admin_psk",
             )
-            assert transport._sessions["admin_client"].authenticated is False
+            assert _is_authed("admin_client") is False
             assert (
                 await relay.send_encrypted_request(
                     node_id=transport.node_id,
@@ -544,7 +548,7 @@ def test_relay_origin_link_binding_handshake_isolation_and_nested_json_guard() -
                 )
                 == b"OK:ADMIN"
             )
-            assert transport._sessions["admin_client"].authenticated is True
+            assert _is_authed("admin_client") is True
             for idx in range(2):
                 extra_ses = await relay.connect_client(
                     node_id=transport.node_id,
@@ -553,7 +557,7 @@ def test_relay_origin_link_binding_handshake_isolation_and_nested_json_guard() -
                     psk=invite_psk,
                     psk_id="admin_psk",
                 )
-                assert transport._sessions[f"auth_extra_{idx}"].authenticated is False
+                assert _is_authed(f"auth_extra_{idx}") is False
                 assert (
                     await relay.send_encrypted_request(
                         node_id=transport.node_id,
@@ -563,7 +567,7 @@ def test_relay_origin_link_binding_handshake_isolation_and_nested_json_guard() -
                     )
                     == b"OK:PING"
                 )
-                assert transport._sessions[f"auth_extra_{idx}"].authenticated is True
+                assert _is_authed(f"auth_extra_{idx}") is True
             # When all 4 slots are authenticated, unauth client gets session_capacity_exceeded!
             with pytest.raises(TimeoutError):
                 await relay.connect_client(
