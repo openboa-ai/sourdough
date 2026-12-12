@@ -65,6 +65,11 @@ class SqlWriteHandle:
         items = tuple(_row_to_dict(r) for r in rows[:max_rows])
         return CoverageResult(items=items, has_more=has_more, coverage_complete=not has_more)
 
+    @contextlib.contextmanager
+    def read_snapshot(self) -> Iterator[SqlWriteHandle]:
+        """Run reads inside the active write transaction snapshot (re-entrant no-op)."""
+        yield self
+
 
 class SqlReadHandle:
     """Read-only handle backed by SQLite `mode=ro` connection."""
@@ -74,6 +79,20 @@ class SqlReadHandle:
     def __init__(self, conn: sqlite3.Connection) -> None:
         """Bind read handle to a `mode=ro` SQLite connection."""
         self._conn = conn
+
+    @contextlib.contextmanager
+    def read_snapshot(self) -> Iterator[SqlReadHandle]:
+        """Pin all reads inside this block to one consistent SQLite WAL snapshot."""
+        already_in_tx: bool = self._conn.in_transaction
+        if already_in_tx:
+            yield self
+            return
+        self._conn.execute("BEGIN DEFERRED;")
+        try:
+            yield self
+        finally:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK;")
 
     def fetchone(
         self,
