@@ -405,22 +405,42 @@ class RelayLifecycleManager:
             return
         mounted = self._mounted.get(company_id)
         existing = self._relay_transports.pop(company_id, None)
+        deferred_source_stop: E2eeRelayTransport | None = None
         if existing is not None:
+            self._retiring_transports.add(existing)
             if _CURRENT_RELAY_TRANSPORT.get() is existing:
-                self._schedule_transport_stop(existing, drain_seconds=2.0)
+                deferred_source_stop = existing
             else:
-                self._retiring_transports.add(existing)
                 await self._stop_retiring_transport(existing, drain_seconds=2.0)
-        if mounted is not None:
-            mounted.supervisor.set_transport(None)
-        if self._relay_gen.get(company_id, 0) != expected_gen or self._stop_event.is_set():
-            return
-        if relay_url is None:
-            self._relay_urls.pop(company_id, None)
-            return
-        self._relay_urls[company_id] = relay_url
-        if mounted is None:
-            return
+        try:
+            if mounted is not None:
+                mounted.supervisor.set_transport(None)
+            if self._relay_gen.get(company_id, 0) != expected_gen or self._stop_event.is_set():
+                return
+            if relay_url is None:
+                self._relay_urls.pop(company_id, None)
+                return
+            self._relay_urls[company_id] = relay_url
+            if mounted is None:
+                return
+            await self._start_and_install_company_relay(
+                company_id=company_id,
+                mounted=mounted,
+                relay_url=relay_url,
+                expected_gen=expected_gen,
+            )
+        finally:
+            if deferred_source_stop is not None:
+                self._schedule_transport_stop(deferred_source_stop, drain_seconds=2.0)
+
+    async def _start_and_install_company_relay(
+        self,
+        *,
+        company_id: str,
+        mounted: MountedCompany,
+        relay_url: str,
+        expected_gen: int,
+    ) -> None:
         transport = self._build_company_transport(company_id, mounted, relay_url)
         await transport.start()
         if (
