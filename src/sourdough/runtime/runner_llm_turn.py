@@ -662,7 +662,8 @@ async def invoke_llm_for_turn(
             ServiceUnavailableError(
                 exc.code, exc.message, details={**exc.details, "usage_unknown": True}
             )
-            if exc.code == "llm_usage_missing" and not exc.details.get("usage_unknown")
+            if exc.code in {"llm_usage_missing", "llm_response_too_large", "llm_invalid_json"}
+            and not exc.details.get("usage_unknown")
             else exc
         )
         return _aborted_response(
