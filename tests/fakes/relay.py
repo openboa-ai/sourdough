@@ -181,6 +181,7 @@ class InMemoryBlindRelay:
         client_id: str = "cli_1",
         psk: bytes | None = None,
         psk_id: str | None = None,
+        extra_handshake_fields: Mapping[str, object] | None = None,
     ) -> NoiseTransportSession:
         """Establish pinned Noise_NK / Noise_NKpsk2 session from a remote client."""
         link, _pub, x25519_pub, cert_sig = self._nodes[node_id]
@@ -196,14 +197,15 @@ class InMemoryBlindRelay:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[bytes] = loop.create_future()
         self._pending_handshakes[client_id] = fut
-        link.deliver(
-            {
-                "type": "noise_handshake_1",
-                "client_id": client_id,
-                "msg1_b64": base64.b64encode(msg1).decode("ascii"),
-                "psk_id": psk_id,
-            },
-        )
+        frame: dict[str, object] = {
+            "type": "noise_handshake_1",
+            "client_id": client_id,
+            "msg1_b64": base64.b64encode(msg1).decode("ascii"),
+            "psk_id": psk_id,
+        }
+        if extra_handshake_fields:
+            frame.update(extra_handshake_fields)
+        link.deliver(frame)
         msg2 = await asyncio.wait_for(fut, timeout=2.0)
         _, session = initiator.read_message_2(msg2)
         return session

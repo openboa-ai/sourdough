@@ -103,6 +103,7 @@ class _TrackedNoiseSession:
     authenticated: bool = False
     in_flight_count: int = 0
     created_mono: float = 0.0
+    psk_bound: bool = False
 
 
 def noise_data_aad(
@@ -556,28 +557,23 @@ class E2eeRelayTransport:
 
     def _parse_handshake_inputs(
         self, frame: Mapping[str, object]
-    ) -> tuple[bytes, bytes | None, str | None] | None:
+    ) -> tuple[bytes, bytes | None] | None:
         raw_msg1, psk_id = frame.get("msg1_b64"), frame.get("psk_id")
-        if not isinstance(raw_msg1, str) or not (
-            0 < len(raw_msg1) <= MAX_NOISE_HANDSHAKE_B64_CHARS
-        ):
+        if not isinstance(raw_msg1, str) or not 0 < len(raw_msg1) <= MAX_NOISE_HANDSHAKE_B64_CHARS:
             return None
         try:
             msg1 = base64.b64decode(raw_msg1, validate=True)
         except ValueError, binascii.Error:
             return None
-        if not (MIN_NOISE_HANDSHAKE_MSG_BYTES <= len(msg1) <= MAX_NOISE_HANDSHAKE_MSG_BYTES):
+        if not MIN_NOISE_HANDSHAKE_MSG_BYTES <= len(msg1) <= MAX_NOISE_HANDSHAKE_MSG_BYTES:
             return None
         if psk_id is not None and (
             not isinstance(psk_id, str) or len(psk_id) > MAX_WEBHOOK_ID_CHARS
         ):
             return None
-        psk = (
-            self._psk_lookup(psk_id)
-            if (self._psk_lookup and isinstance(psk_id, str) and psk_id)
-            else None
-        )
-        return msg1, psk, (psk_id if psk is not None and isinstance(psk_id, str) else None)
+        lookup = self._psk_lookup
+        psk = lookup(psk_id) if (lookup and isinstance(psk_id, str) and psk_id) else None
+        return msg1, psk
 
     async def _handle_noise_handshake(self, frame: Mapping[str, object]) -> None:
         origin_link = self._link
@@ -591,19 +587,17 @@ class E2eeRelayTransport:
         if parsed is None:
             await self._send_noise_error(raw_cid, "invalid_handshake", expected_link=origin_link)
             return
-        msg1, psk, verified_psk_id = parsed
-        authenticated = psk is not None
+        msg1, psk = parsed
+        auth_p = self._principal_authenticator(frame) if self._principal_authenticator else None
+        principal = (
+            auth_p if isinstance(auth_p, str) and 0 < len(auth_p) <= MAX_CLIENT_ID_CHARS else None
+        )
+        authenticated = principal is not None
         if not self._has_session_capacity(client_id=raw_cid, authenticated=authenticated):
             await self._send_noise_error(
                 raw_cid, "session_capacity_exceeded", expected_link=origin_link
             )
             return
-        auth_p = self._principal_authenticator(frame) if self._principal_authenticator else None
-        principal = (
-            auth_p
-            if isinstance(auth_p, str) and 0 < len(auth_p) <= MAX_CLIENT_ID_CHARS
-            else (f"psk:{verified_psk_id}" if verified_psk_id is not None else None)
-        )
         if not self._allow_pre_crypto_handshake(
             authenticated=authenticated, verified_principal=principal
         ):
@@ -629,7 +623,7 @@ class E2eeRelayTransport:
             return
         now_m = time.monotonic()
         self._sessions[raw_cid] = _TrackedNoiseSession(
-            session, now_m, None, authenticated, 0, now_m
+            session, now_m, None, authenticated, 0, now_m, psk is not None
         )
         await self._send_json_bounded(
             {
@@ -722,6 +716,8 @@ class E2eeRelayTransport:
                         client_id, "invalid_noise_frame", expected_link=origin_link
                     )
                     return
+                if tracked.psk_bound and not tracked.authenticated:
+                    tracked.authenticated = True
                 try:
                     resp = await self._tunnel_handler(plaintext, session.handshake_hash_hex)
                     if not self._is_active_session(origin_link, client_id, tracked):

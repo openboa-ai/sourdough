@@ -22,7 +22,11 @@ from sourdough.adapters.transport_relay import (
 from sourdough.foundation.clock import FixedClock
 from sourdough.foundation.errors import AuthenticationError
 from sourdough.foundation.ports import PushWakeSignal, WebhookIngressFrame, WebhookResponseFrame
-from sourdough.security.crypto import NoiseNkResponder, generate_ed25519_keypair
+from sourdough.security.crypto import (
+    NoiseNkInitiator,
+    NoiseNkResponder,
+    generate_ed25519_keypair,
+)
 from tests.fakes.relay import InMemoryBlindRelay
 
 
@@ -459,7 +463,7 @@ def test_relay_origin_link_binding_handshake_isolation_and_nested_json_guard() -
             psk_lookup=lambda pid: invite_psk if pid == "admin_psk" else None,
             session_auth_predicate=lambda resp: resp.startswith(b"OK:FOUNDER"),
             max_sessions=4,
-            max_handshakes_per_minute=12,
+            max_handshakes_per_minute=16,
             provisional_session_ttl_seconds=1.0,
             reconnect_initial_delay_seconds=0.02,
         )
@@ -504,7 +508,25 @@ def test_relay_origin_link_binding_handshake_isolation_and_nested_json_guard() -
             assert "unauth_1" not in transport._sessions
             assert "founder_nk" in transport._sessions
 
-            # PSK clients still connect and fill remaining authenticated slots cleanly!
+            # PSK clients stay provisional until first decrypted Noise_NKpsk2 frame proves PSK!
+            wrong_psk_init = NoiseNkInitiator(
+                responder_static_pub=transport.x25519_keypair.public_bytes,
+                psk=b"\x00" * 32,
+            )
+            fake_psk_ses_msg1 = base64.b64encode(wrong_psk_init.write_message_1(b"")).decode(
+                "ascii"
+            )
+            await transport._dispatch_raw_frame(
+                json.dumps(
+                    {
+                        "type": "noise_handshake_1",
+                        "client_id": "forged_psk_id",
+                        "psk_id": "admin_psk",
+                        "msg1_b64": fake_psk_ses_msg1,
+                    }
+                )
+            )
+            assert transport._sessions["forged_psk_id"].authenticated is False
             admin_ses = await relay.connect_client(
                 node_id=transport.node_id,
                 pinned_node_ed25519_pub=node_kp.public_key_b64u,
@@ -512,22 +534,7 @@ def test_relay_origin_link_binding_handshake_isolation_and_nested_json_guard() -
                 psk=invite_psk,
                 psk_id="admin_psk",
             )
-            for idx in range(2):
-                await relay.connect_client(
-                    node_id=transport.node_id,
-                    pinned_node_ed25519_pub=node_kp.public_key_b64u,
-                    client_id=f"auth_extra_{idx}",
-                    psk=invite_psk,
-                    psk_id="admin_psk",
-                )
-            # When all 4 slots are authenticated, unauth client gets session_capacity_exceeded!
-            with pytest.raises(TimeoutError):
-                await relay.connect_client(
-                    node_id=transport.node_id,
-                    pinned_node_ed25519_pub=node_kp.public_key_b64u,
-                    client_id="unauth_when_all_auth",
-                )
-            assert any("session_capacity_exceeded" in f for f in relay.observed_wire_frames)
+            assert transport._sessions["admin_client"].authenticated is False
             assert (
                 await relay.send_encrypted_request(
                     node_id=transport.node_id,
@@ -537,6 +544,34 @@ def test_relay_origin_link_binding_handshake_isolation_and_nested_json_guard() -
                 )
                 == b"OK:ADMIN"
             )
+            assert transport._sessions["admin_client"].authenticated is True
+            for idx in range(2):
+                extra_ses = await relay.connect_client(
+                    node_id=transport.node_id,
+                    pinned_node_ed25519_pub=node_kp.public_key_b64u,
+                    client_id=f"auth_extra_{idx}",
+                    psk=invite_psk,
+                    psk_id="admin_psk",
+                )
+                assert transport._sessions[f"auth_extra_{idx}"].authenticated is False
+                assert (
+                    await relay.send_encrypted_request(
+                        node_id=transport.node_id,
+                        client_id=f"auth_extra_{idx}",
+                        session=extra_ses,
+                        plaintext=b"PING",
+                    )
+                    == b"OK:PING"
+                )
+                assert transport._sessions[f"auth_extra_{idx}"].authenticated is True
+            # When all 4 slots are authenticated, unauth client gets session_capacity_exceeded!
+            with pytest.raises(TimeoutError):
+                await relay.connect_client(
+                    node_id=transport.node_id,
+                    pinned_node_ed25519_pub=node_kp.public_key_b64u,
+                    client_id="unauth_when_all_auth",
+                )
+            assert any("session_capacity_exceeded" in f for f in relay.observed_wire_frames)
 
             # 3. Stale response from pre-reconnect handler is NOT sent over replacement link!
             stale_req = asyncio.create_task(
@@ -597,13 +632,16 @@ def test_relay_aad_binding_chunked_responses_active_eviction_and_pre_crypto_budg
             dialer=relay.dial,
             tunnel_handler=_tunnel,
             psk_lookup=lambda pid: invite_psk if pid == "admin_psk" else None,
+            principal_authenticator=lambda f: (
+                "verified_admin" if f.get("relay_auth_proof") == "sig_ok" else None
+            ),
             max_sessions=6,
             max_handshakes_per_minute=4,
             session_idle_ttl_seconds=1.0,
         )
         await transport.start()
         try:
-            # 1. Pre-crypto unauth budget blocks rotating client_id/relay_principal before crypto!
+            # 1. Pre-crypto unauth budget blocks rotating client_id/relay_principal/psk_id!
             read_calls = 0
             orig_read_msg1 = NoiseNkResponder.read_message_1
 
@@ -621,6 +659,7 @@ def test_relay_aad_binding_chunked_responses_active_eviction_and_pre_crypto_budg
                             "type": "noise_handshake_1",
                             "client_id": f"rot_cli_{idx}",
                             "relay_principal": f"spoofed_principal_{idx}",
+                            "psk_id": "admin_psk",
                             "msg1_b64": fake_msg1_b64,
                         }
                     )
@@ -628,13 +667,14 @@ def test_relay_aad_binding_chunked_responses_active_eviction_and_pre_crypto_budg
             assert read_calls == 2
             assert any("handshake_rate_limited" in f for f in relay.observed_wire_frames)
 
-            # Authenticated PSK client still connects via isolated auth pre-crypto bucket!
+            # Cryptographically verified principal connects via isolated auth pre-crypto bucket!
             ses = await relay.connect_client(
                 node_id=transport.node_id,
                 pinned_node_ed25519_pub=node_kp.public_key_b64u,
                 client_id="auth_cli",
                 psk=invite_psk,
                 psk_id="admin_psk",
+                extra_handshake_fields={"relay_auth_proof": "sig_ok"},
             )
 
             # 2. Oversized 220 KiB response is authenticated-chunked within 256 KiB wire limit!
@@ -709,6 +749,7 @@ def test_relay_aad_binding_chunked_responses_active_eviction_and_pre_crypto_budg
                 client_id="auth_cli_2",
                 psk=invite_psk,
                 psk_id="admin_psk",
+                extra_handshake_fields={"relay_auth_proof": "sig_ok"},
             )
             server_ct = transport._sessions["auth_cli_2"].session.encrypt_frame(
                 b"SECRET", aad=noise_data_aad("auth_cli_2", "req_a")
