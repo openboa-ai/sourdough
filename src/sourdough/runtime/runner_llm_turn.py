@@ -669,22 +669,19 @@ async def invoke_llm_for_turn(
             cost_micros=p_cost, input_tokens=p_in, output_tokens=p_out
         ), err_out
     else:
-        if usage_unknown:
-            return (
-                resp,
-                ServiceUnavailableError(
-                    "llm_cancel_usage_unknown",
-                    "Forced cancellation timed out before gateway returned authoritative usage.",
-                    details={"usage_unknown": True},
-                ),
+        missing_usage = resp.aborted and not (
+            resp.input_tokens or resp.output_tokens or resp.cost_micros or resp.native_search_calls
+        )
+        if usage_unknown or missing_usage:
+            err = ServiceUnavailableError(
+                "llm_cancel_usage_unknown",
+                "Aborted LLM request returned without authoritative usage.",
+                details={"usage_unknown": True},
             )
+            return resp, err
         return resp, None
     finally:
-        if (
-            stream_scrub is not None
-            and on_stream_delta is not None
-            and (tail := stream_scrub.flush())
-        ):
+        if stream_scrub and on_stream_delta and (tail := stream_scrub.flush()):
             await on_stream_delta(tail)
 
 
