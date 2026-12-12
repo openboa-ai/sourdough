@@ -311,6 +311,11 @@ def _resolve_updated_next_fire_at(
 ) -> str | None:
     if next_fire_at is not None:
         canonical_next = _canonicalize_trigger_timestamp(next_fire_at)
+        if current.kind == "timer" and (canonical_next is None or parse_utc(canonical_next) <= now):
+            raise ValidationError(
+                "timer_requires_future_fire_at",
+                "Timer triggers require a valid future next_fire_at timestamp.",
+            )
         if (
             enforce_learning
             and canonical_next is not None
