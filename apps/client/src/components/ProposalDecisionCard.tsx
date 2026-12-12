@@ -48,6 +48,13 @@ export function ProposalDecisionCard({
 
   const isDeadlockReconcile = proposal.action_kind === "deadlock_reconcile";
   const isDeadlockRetry = proposal.action_kind === "deadlock_retry";
+  const rawFinancialAmount = proposal.proposed_action.amount_micros;
+  const isUnknownFinancialAmount =
+    proposal.action_kind === "external_action" &&
+    proposal.proposed_action.action_risk === "financial" &&
+    (typeof rawFinancialAmount !== "number" ||
+      !Number.isFinite(rawFinancialAmount) ||
+      rawFinancialAmount < 0);
   const execBlocked = companyPaused || disconnected || pending;
 
   const submitDecision = async (decision: "approve" | "steer" | "reject") => {
@@ -89,6 +96,13 @@ export function ProposalDecisionCard({
             {proposal.summary}
           </Text>
 
+          {isUnknownFinancialAmount ? (
+            <Text as="p" variant="help">
+              Financial amount is unspecified; approval is disabled. Steer the agent to quote an
+              exact amount or reject this proposal.
+            </Text>
+          ) : null}
+
           {errMsg ? (
             <Text as="p" variant="help" className="sd-text-danger">
               {errMsg}
@@ -122,7 +136,7 @@ export function ProposalDecisionCard({
                   <Button
                     emphasis="filled"
                     tone="brand"
-                    disabled={execBlocked}
+                    disabled={execBlocked || isUnknownFinancialAmount}
                     pending={pending}
                     onClick={() => void submitDecision("approve")}
                   >

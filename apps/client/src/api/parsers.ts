@@ -149,6 +149,7 @@ export function parseBriefing(raw: JsonObject): BriefingResponse {
     presence: parsePresence(readString(raw, "presence", "quiet")),
     presence_reasons: readStringList(raw, "presence_reasons"),
     sovereign_queue: parseQueueItems(raw),
+    queue_truncated: readBool(raw, "queue_truncated", false),
     since: readString(raw, "since"),
     as_of: readString(raw, "as_of"),
     last_visited_at: readOptString(raw, "last_visited_at"),
@@ -156,7 +157,9 @@ export function parseBriefing(raw: JsonObject): BriefingResponse {
     unchecked_merges: parseOutcomeItems(raw, "unchecked_merges"),
     zero_diff_completions: parseOutcomeItems(raw, "zero_diff_completions"),
     learning_merges: parseOutcomeItems(raw, "learning_merges"),
+    done_tasks_truncated: readBool(raw, "done_tasks_truncated", false),
     open_findings: readObjectList(raw, "open_findings").map(parseFinding),
+    open_findings_truncated: readBool(raw, "open_findings_truncated", false),
     budget: parseBudget(budgetRaw),
     vital_signs: {
       window_start_at: readString(vitalsRaw, "window_start_at"),
