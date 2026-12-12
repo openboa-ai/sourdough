@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import urllib.parse
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
 
 from sourdough.foundation.clock import Clock, format_utc, utc_date_str, utc_month_start_str
 from sourdough.foundation.errors import AuthorizationError, SourdoughError
@@ -11,6 +11,7 @@ from sourdough.foundation.types import (
     ActionRisk,
     AgentPolicy,
     CompanyPolicy,
+    IsolationScope,
     JsonObject,
 )
 from sourdough.platform.sovereignty import get_company
@@ -363,6 +364,11 @@ def _resolve_active_connector_in_tx(
     return conn, conn.slug, secret_denial
 
 
+_CHILD_TOOL_ISOLATION_SCOPES: Final[frozenset[IsolationScope]] = frozenset(
+    {"standard", "read_only", "workspace_blind"}
+)
+
+
 def revalidate_approved_held_action_in_tx(
     tx: SqlWriteHandle,
     *,
@@ -391,7 +397,11 @@ def revalidate_approved_held_action_in_tx(
         child_denial = revalidate_approved_blind_child_in_tx(tx, ses=ses, call=call, config=config)
         if child_denial is not None:
             return child_denial, ""
-        child_intent = ActionIntent(action_risk=ea.action_risk, tool_name=call.name)
+        child_intent = ActionIntent(
+            action_risk=ea.action_risk,
+            tool_name=call.name,
+            allowed_isolation_scopes=_CHILD_TOOL_ISOLATION_SCOPES,
+        )
         return (
             _evaluate_live_policy_for_held_action(
                 tx,
@@ -431,10 +441,10 @@ def revalidate_approved_held_action_in_tx(
                 "action_risk_reclassified",
                 "Held action was reclassified to financial since approval; re-proposal required.",
             ), conn_slug
-        if ea.amount_micros is None or ea.amount_micros <= 0:
+        if ea.amount_micros is None or ea.amount_micros < 0:
             return (
                 "missing_financial_amount",
-                "Financial actions without positive amount_micros cannot promote to executing.",
+                "Financial actions without non-negative amount_micros cannot promote to executing.",
             ), conn_slug
 
     policy_denial = _evaluate_live_policy_for_held_action(
