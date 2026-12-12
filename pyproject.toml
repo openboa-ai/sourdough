@@ -43,14 +43,15 @@ dev = [
 
 [tool.setuptools]
 package-dir = {"" = "src"}
-packages = [
-    "sourdough",
-    "sourdough.foundation",
-]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["sourdough*"]
 
 [tool.setuptools.package-data]
 sourdough = [
     "py.typed",
+    "platform/db/migrations/*.sql",
 ]
 
 [tool.ruff]
