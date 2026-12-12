@@ -1,0 +1,371 @@
+"""L4 workspace Git ODB tools and company-scoped `BlobReadTool`."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Literal
+
+from sourdough.company.agents import get_agent
+from sourdough.company.tasks import get_task
+from sourdough.company.tools.base import (
+    BaseCompanyTool,
+    assert_live_session_lease,
+    assert_session_owns_blob_for_blind,
+    assert_workspace_readable,
+    int_arg,
+    opt_str_arg,
+    resolve_read_ref,
+    str_arg,
+)
+from sourdough.foundation.clock import format_utc
+from sourdough.foundation.errors import AuthorizationError, ConflictError, ValidationError
+from sourdough.foundation.ports import FileChange, SurgicalEdit, ToolContext, ToolOutcome
+from sourdough.platform.sovereignty import get_company
+from sourdough.runtime.sessions import append_session_event
+from sourdough.security.policy import classify_workspace_path
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from sourdough.foundation.scrubbing import SecretScrubber
+    from sourdough.foundation.types import JsonObject, JsonValue
+
+
+class WorkspaceListTool(BaseCompanyTool):
+    """List workspace tree files directly from Git ODB."""
+
+    async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
+        """List bounded tree entries under `path` at `ref`."""
+        assert_workspace_readable(ctx)
+        ref = resolve_read_ref(self.deps, ctx.task_id, opt_str_arg(arguments, "ref"))
+        path = str_arg(arguments, "path", "")
+        entries = self.deps.git.list_tree(self.deps.company_id, ref, path)
+        items: list[JsonValue] = [
+            {"path": e.path, "size_bytes": e.size_bytes, "blob_sha": e.blob_sha}
+            for e in entries[:500]
+        ]
+        return ToolOutcome(
+            payload={"ref": ref, "entries": items, "truncated": len(entries) > 500},
+            provenance="internal_workspace",
+        )
+
+
+class WorkspaceReadTool(BaseCompanyTool):
+    """Read file from Git ODB, stamping `[EXPIRED]` on stale memory and logging `skill_loaded`."""
+
+    async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
+        """Read one UTF-8 file from Git ODB and record `skill_loaded` for `skills/*/SKILL.md`."""
+        assert_workspace_readable(ctx)
+        path = str_arg(arguments, "path").strip()
+        if not path:
+            raise ValidationError("invalid_workspace_path", "workspace_read requires path.")
+        ref = resolve_read_ref(self.deps, ctx.task_id, opt_str_arg(arguments, "ref"))
+        now_iso = format_utc(self.deps.clock.now_utc())
+        raw = self.deps.git.read_file(self.deps.company_id, ref, path, now_utc_iso=now_iso)
+        text = raw.decode("utf-8", errors="replace")
+        norm_path = path.lstrip("/")
+        parts = norm_path.split("/")
+        if len(parts) == 3 and parts[0] == "skills" and parts[2] == "SKILL.md":
+            with self.deps.db.write_tx() as tx:
+                append_session_event(
+                    tx,
+                    session_id=ctx.session_id,
+                    event_type="skill_loaded",
+                    provenance="internal_workspace",
+                    payload={"skill_name": parts[1], "path": norm_path, "ref": ref},
+                    clock=self.deps.clock,
+                    expected_lease_epoch=ctx.lease_epoch,
+                    require_running=True,
+                )
+        with self.deps.db.read_conn() as ro:
+            task = get_task(ro, ctx.task_id)
+        is_pinned_main = ref == "main" or (
+            task.review_branch is None and ref == task.base_commit_sha
+        )
+        is_main_charter = is_pinned_main and norm_path == "COMPANY.md"
+        return ToolOutcome(
+            payload={"ref": ref, "path": norm_path, "content": text},
+            provenance="trusted_charter" if is_main_charter else "internal_workspace",
+        )
+
+
+def _parse_delete_flag(arguments: JsonObject) -> bool:
+    raw_delete = arguments.get("delete", False)
+    if not isinstance(raw_delete, bool):
+        raise ValidationError("invalid_workspace_write", "delete must be a boolean.")
+    return raw_delete
+
+
+def _build_file_change(
+    path: str,
+    arguments: JsonObject,
+    *,
+    delete: bool,
+    scrubber: SecretScrubber,
+) -> FileChange:
+    has_edits = arguments.get("edits") is not None
+    has_content = arguments.get("content") is not None
+    selected_ops = int(delete) + int(has_edits) + int(has_content)
+    if selected_ops != 1:
+        raise ValidationError(
+            "invalid_workspace_write",
+            "Provide exactly one of content, edits, or delete=true.",
+        )
+    if delete:
+        return FileChange(path=path, delete=True)
+    raw_edits = arguments.get("edits")
+    if raw_edits is not None:
+        if not isinstance(raw_edits, list) or not raw_edits:
+            raise ValidationError(
+                "invalid_workspace_write", "edits must be a non-empty list of objects."
+            )
+        edits: list[SurgicalEdit] = []
+        for item in raw_edits:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("old_text"), str)
+                or not isinstance(item.get("new_text"), str)
+            ):
+                raise ValidationError(
+                    "invalid_workspace_write",
+                    "Each edit requires string old_text and new_text fields.",
+                )
+            edits.append(
+                SurgicalEdit(
+                    old_text=str(item["old_text"]),
+                    new_text=scrubber.scrub_text(str(item["new_text"])),
+                )
+            )
+        return FileChange(path=path, edits=tuple(edits))
+    content = arguments.get("content")
+    if not isinstance(content, str):
+        raise ValidationError("invalid_workspace_write", "content must be a string.")
+    return FileChange(path=path, content=scrubber.scrub_text(content).encode("utf-8"))
+
+
+class WorkspaceWriteTool(BaseCompanyTool):
+    """Server-side surgical edit, upsert, or delete on `tasks.git_branch` with path gating."""
+
+    async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
+        """Apply lease-fenced write to `tasks.git_branch` enforcing Protected-Path gates."""
+        if ctx.isolation_scope != "standard":
+            raise AuthorizationError(
+                "workspace_write_scope_denied",
+                f"Isolation scope '{ctx.isolation_scope}' cannot mutate workspace files.",
+            )
+        path = str_arg(arguments, "path").strip()
+        if not path:
+            raise ValidationError("invalid_workspace_path", "workspace_write requires path.")
+        delete = _parse_delete_flag(arguments)
+        change = _build_file_change(path, arguments, delete=delete, scrubber=self.deps.scrubber)
+        with self.deps.db.read_conn() as ro:
+            assert_live_session_lease(ro, ctx, clock=self.deps.clock)
+            company = get_company(ro)
+            agent = get_agent(ro, ctx.agent_id)
+            if agent.status != "active":
+                raise ConflictError("agent_not_active", f"Agent '{agent.slug}' is not active.")
+            task = get_task(ro, ctx.task_id)
+        if task.review_branch is not None:
+            raise AuthorizationError(
+                "review_task_read_only",
+                "Peer-review tasks are check-only and cannot mutate workspace files.",
+            )
+        gate = classify_workspace_path(
+            normalized_path=path,
+            acting_agent_slug=ctx.agent_slug,
+            company_policy=company.policy,
+            agent_policy=agent.policy,
+            is_delete=delete,
+        )
+        if gate == "hard_denied":
+            raise AuthorizationError(
+                "hard_denied_path",
+                f"Write to '{path}' is unconditionally forbidden for agent '{ctx.agent_slug}'.",
+            )
+        branch_head = self.deps.git.head_sha(self.deps.company_id, task.git_branch)
+        expected = branch_head or task.base_commit_sha
+        with self.deps.db.read_conn() as ro:
+            assert_live_session_lease(ro, ctx, clock=self.deps.clock)
+        new_sha = self.deps.git.commit_tree(
+            self.deps.company_id,
+            task.git_branch,
+            expected,
+            [change],
+            author_name=agent.name,
+            author_email=f"{agent.slug}@sourdough.local",
+            message=str_arg(arguments, "message", f"Update {path}"),
+            max_file_bytes=self.deps.config.max_file_bytes,
+            max_commit_diff_bytes=self.deps.config.max_commit_diff_bytes,
+        )
+        return ToolOutcome(
+            payload={"branch": task.git_branch, "head_commit_sha": new_sha, "path": path},
+            provenance="internal_workspace",
+        )
+
+
+class WorkspaceDiffTool(BaseCompanyTool):
+    """Return canonical three-dot merge-base diff and `diff_digest_sha256`."""
+
+    async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
+        """Compute canonical three-dot diff between `base_ref` and `head_ref`."""
+        assert_workspace_readable(ctx)
+        base_ref = str_arg(arguments, "base_ref", "main")
+        head_ref = resolve_read_ref(self.deps, ctx.task_id, opt_str_arg(arguments, "head_ref"))
+        diff = self.deps.git.diff(self.deps.company_id, base_ref, head_ref)
+        return ToolOutcome(
+            payload={
+                "base_ref": base_ref,
+                "head_ref": head_ref,
+                "diff_digest_sha256": diff.diff_digest_sha256,
+                "changed_paths": list(diff.changed_paths),
+                "unified_diff": diff.unified_diff[:16_384],
+                "unified_diff_truncated": len(diff.unified_diff) > 16_384,
+            },
+            provenance="internal_workspace",
+        )
+
+
+class WorkspaceSearchTool(BaseCompanyTool):
+    """Execute bounded live ranked or exact search directly over Git ODB."""
+
+    async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
+        """Run bounded live search directly over Git tree at `ref`."""
+        assert_workspace_readable(ctx)
+        query = str_arg(arguments, "query")
+        ref = resolve_read_ref(self.deps, ctx.task_id, opt_str_arg(arguments, "ref"))
+        prefix = str_arg(arguments, "path_prefix", "")
+        mode: Literal["ranked", "exact"] = (
+            "exact" if str_arg(arguments, "mode", "ranked") == "exact" else "ranked"
+        )
+        limit = max(1, min(int_arg(arguments, "limit", 20), 100))
+        res = self.deps.git.search(
+            self.deps.company_id,
+            ref,
+            query,
+            path_prefix=prefix,
+            mode=mode,
+            limit=limit,
+            now_utc_iso=format_utc(self.deps.clock.now_utc()),
+        )
+        hits: list[JsonValue] = [
+            {
+                "path": h.path,
+                "line_number": h.line_number,
+                "snippet": h.snippet,
+                "score": h.score,
+                "expired": h.expired,
+            }
+            for h in res.results
+        ]
+        return ToolOutcome(
+            payload={
+                "ref": res.ref,
+                "head_commit_sha": res.head_commit_sha,
+                "results": hits,
+                "has_more": res.has_more,
+                "coverage_complete": res.coverage_complete,
+            },
+            provenance="internal_workspace",
+        )
+
+
+def _utf8_expected_seq_len(lead_byte: int) -> int:
+    if lead_byte < 0x80:
+        return 1
+    if 0xC2 <= lead_byte <= 0xDF:
+        return 2
+    if 0xE0 <= lead_byte <= 0xEF:
+        return 3
+    if 0xF0 <= lead_byte <= 0xF4:
+        return 4
+    return 1
+
+
+def _align_utf8_page(window: bytes, *, max_bytes: int, at_eof: bool, offset: int) -> bytes:
+    """Slice `window` to `<= max_bytes` without splitting a trailing valid UTF-8 character."""
+    chunk = window[:max_bytes]
+    if at_eof or not chunk or chunk[-1] < 0x80:
+        return chunk
+    scan_start = max(0, len(chunk) - 4)
+    idx = len(chunk) - 1
+    while idx > scan_start and (chunk[idx] & 0xC0) == 0x80:
+        idx -= 1
+    expected = _utf8_expected_seq_len(chunk[idx])
+    actual = len(chunk) - idx
+    if expected <= 1 or actual >= expected:
+        return chunk
+    if idx > 0:
+        return chunk[:idx]
+    if len(window) >= expected:
+        try:
+            window[:expected].decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            return chunk
+        raise ValidationError(
+            "max_bytes_too_small",
+            f"max_bytes ({max_bytes}) is smaller than the {expected}-byte UTF-8 character at "
+            f"offset {offset}; request at least 4 bytes.",
+        )
+    return chunk
+
+
+def _read_bounded_blob_window(
+    stream: Iterator[bytes],
+    *,
+    offset: int,
+    window_bytes: int,
+) -> bytes:
+    """Stream strictly `[offset, offset + window_bytes)` without buffering the full blob."""
+    out = bytearray()
+    pos = 0
+    end = offset + window_bytes
+    for piece in stream:
+        piece_len = len(piece)
+        piece_end = pos + piece_len
+        if piece_end > offset and pos < end:
+            s = max(0, offset - pos)
+            e = min(piece_len, end - pos)
+            out.extend(piece[s:e])
+        pos = piece_end
+        if pos >= end:
+            break
+    close_fn = getattr(stream, "close", None)
+    if callable(close_fn):
+        close_fn()
+    return bytes(out)
+
+
+class BlobReadTool(BaseCompanyTool):
+    """Read bounded company-scoped blob content (`workspace_blind` restricted to own blobs)."""
+
+    async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
+        """Stream a bounded UTF-8-aligned slice of a company blob while preserving provenance."""
+        blob_id = str_arg(arguments, "blob_id").strip()
+        if not blob_id:
+            raise ValidationError("invalid_blob_id", "blob_read requires blob_id.")
+        with self.deps.db.read_conn() as ro:
+            assert_session_owns_blob_for_blind(ro, ctx=ctx, blob_id=blob_id)
+        offset = max(0, int_arg(arguments, "offset", 0))
+        max_bytes = max(1, min(int_arg(arguments, "max_bytes", 16_384), 32_768))
+        stream, meta = self.deps.blob_store.open_verified_stream(
+            self.deps.company_id, blob_id, chunk_size=min(65_536, max(4096, max_bytes + 4))
+        )
+        window = _read_bounded_blob_window(stream, offset=offset, window_bytes=max_bytes + 4)
+        at_eof = (offset + len(window)) >= meta.size_bytes and len(window) <= max_bytes
+        chunk = _align_utf8_page(window, max_bytes=max_bytes, at_eof=at_eof, offset=offset)
+        next_pos = offset + len(chunk)
+        has_more = next_pos < meta.size_bytes
+        preview = self.deps.scrubber.scrub_text(chunk.decode("utf-8", errors="replace"))
+        return ToolOutcome(
+            payload={
+                "blob_id": meta.blob_id,
+                "size_bytes": meta.size_bytes,
+                "offset": offset,
+                "returned_bytes": len(chunk),
+                "next_offset": next_pos if has_more else None,
+                "has_more": has_more,
+                "content_type": meta.content_type,
+                "content": preview,
+                "truncated": has_more,
+            },
+            provenance=meta.provenance,
+        )
