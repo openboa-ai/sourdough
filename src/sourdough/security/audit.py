@@ -17,6 +17,30 @@ if TYPE_CHECKING:
     from sourdough.platform.db.runtime import SqlReadHandle, SqlWriteHandle
 
 
+def _scrub_json_value(value: object, scrubber: SecretScrubber) -> object:
+    if isinstance(value, str):
+        return scrubber.scrub_text(value)
+    if isinstance(value, dict):
+        return {
+            scrubber.scrub_text(str(k)): _scrub_json_value(v, scrubber) for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_scrub_json_value(item, scrubber) for item in value]
+    return value
+
+
+def serialize_scrubbed_json(
+    payload: Mapping[str, object] | None,
+    *,
+    scrubber: SecretScrubber,
+    separators: tuple[str, str] | None = None,
+) -> str:
+    """Scrub all structured string keys and values before JSON serialization."""
+    raw_dict = dict(payload) if payload is not None else {}
+    scrubbed = _scrub_json_value(raw_dict, scrubber)
+    return json.dumps(scrubbed, sort_keys=True, separators=separators)
+
+
 @dataclass(frozen=True, slots=True)
 class AuditEventRecord:
     """One immutable row from the company's append-only `audit_log`."""
@@ -58,8 +82,7 @@ def append_audit_event(
     audit_id = new_id("audit")
     now_iso = format_utc(clock.now_utc())
     active_scrubber = scrubber or _DEFAULT_STATIC_SCRUBBER
-    raw_json = json.dumps(dict(details) if details is not None else {}, sort_keys=True)
-    scrubbed_json = active_scrubber.scrub_text(raw_json)
+    scrubbed_json = serialize_scrubbed_json(details, scrubber=active_scrubber)
     scrubbed_target = active_scrubber.scrub_text(target_ref) if target_ref is not None else None
     tx.execute(
         "INSERT INTO audit_log ("

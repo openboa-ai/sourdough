@@ -287,5 +287,47 @@ def test_proposals_state_machine_taste_precedents_and_bounded_expiry(
             # Cancel remaining pending proposal for task.
             assert cancel_pending_proposals_for_task(tx, task_id=tsk_id, clock=clock) == 1
             assert p2.status == "pending"
+
+            # Truncated PEM blocks must scrub BEFORE JSON serialization so json_valid holds.
+            pem_header = f"{'-' * 5}BEGIN PRIVATE KEY{'-' * 5}"
+            pem_ev = append_audit_event(
+                tx,
+                actor_type="agent",
+                actor_id=agt_id,
+                event_name="pem.test",
+                outcome="succeeded",
+                trace_id="trc_pem",
+                clock=clock,
+                details={"raw": f"{pem_header}\nabc123truncated"},
+            )
+            assert "BEGIN PRIVATE KEY" not in pem_ev.details_json
+            pem_prop = create_proposal(
+                tx,
+                task_id=tsk_id,
+                session_id=ses_id,
+                stop_kind="irreversible_external",
+                action_kind="external_action",
+                required_role="owner",
+                summary="Short quote with truncated key",
+                proposed_action={"payload": f"{pem_header}\nxyz789"},
+                clock=clock,
+                ttl_seconds=10,
+            )
+            assert "BEGIN PRIVATE KEY" not in pem_prop.proposed_action_json
+            assert pem_prop.expires_at == format_utc(clock.now_utc() + timedelta(seconds=10))
+
+            with pytest.raises(ValidationError):
+                create_proposal(
+                    tx,
+                    task_id=tsk_id,
+                    session_id=ses_id,
+                    stop_kind="irreversible_external",
+                    action_kind="external_action",
+                    required_role="owner",
+                    summary="Invalid TTL",
+                    proposed_action={},
+                    clock=clock,
+                    ttl_seconds=0,
+                )
     finally:
         db.close()

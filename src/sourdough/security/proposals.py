@@ -26,6 +26,7 @@ from sourdough.foundation.types import (
     StopKind,
     sha256_hex,
 )
+from sourdough.security.audit import serialize_scrubbed_json
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -97,12 +98,23 @@ def create_proposal(
     now = clock.now_utc()
     now_iso = format_utc(now)
     default_ttl = _DEFAULT_TTL_BY_ACTION[action_kind]
-    effective_ttl = min(ttl_seconds, default_ttl) if ttl_seconds is not None else default_ttl
-    expires_iso = format_utc(now + timedelta(seconds=max(60, effective_ttl)))
+    if ttl_seconds is not None:
+        if ttl_seconds < 1:
+            raise ValidationError(
+                "invalid_proposal_ttl",
+                "Proposal ttl_seconds must be a positive integer.",
+            )
+        effective_ttl = min(ttl_seconds, default_ttl)
+    else:
+        effective_ttl = default_ttl
+    expires_iso = format_utc(now + timedelta(seconds=effective_ttl))
 
     active_scrubber = scrubber or SecretScrubber()
-    raw_json = json.dumps(dict(proposed_action), sort_keys=True, separators=(",", ":"))
-    scrubbed_json = active_scrubber.scrub_text(raw_json)
+    scrubbed_json = serialize_scrubbed_json(
+        proposed_action,
+        scrubber=active_scrubber,
+        separators=(",", ":"),
+    )
     scrubbed_summary = active_scrubber.scrub_text(summary.strip())
     digest = payload_sha256_override or sha256_hex(scrubbed_json.encode("utf-8"))
 
