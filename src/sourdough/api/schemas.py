@@ -9,7 +9,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sourdough.foundation.types import (
     AgentPolicy,
     CompanyPolicy,
+    CompanyStatus,
     ConnectorKind,
+    ConnectorStatus,
     DeviceKind,
     FindingKind,
     JsonObject,
@@ -95,7 +97,7 @@ class CompanySummaryDto(_StrictModel):
     company_id: str
     slug: str
     name: str
-    status: str
+    status: CompanyStatus
     paused: bool
     node_public_key_ed25519: str
     node_id: str
@@ -333,6 +335,12 @@ class CreateTriggerRequest(_StrictModel):
     pace_limits: dict[str, object] = Field(default_factory=dict)
     next_fire_at: str | None = None
 
+    @model_validator(mode="after")
+    def _validate_event_connector(self) -> Self:
+        if self.kind == "event" and (self.connector_id is None or not self.connector_id.strip()):
+            raise ValueError("Event triggers require a non-blank connector_id.")
+        return self
+
 
 class UpdateTriggerRequest(_StrictModel):
     """Update Trigger spec or pace limits with optimistic version CAS."""
@@ -409,7 +417,7 @@ class UpdateConnectorRequest(_StrictModel):
     """Update Connector config/status with optimistic version CAS."""
 
     config: dict[str, object] | None = None
-    status: str | None = None
+    status: ConnectorStatus | None = None
     version: int | None = None
 
 
