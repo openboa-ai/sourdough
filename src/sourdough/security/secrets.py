@@ -228,7 +228,7 @@ class SecretService:
                     on_pending_in_tx(tx, secret_id)
                 return None, secret_id, handle, existing.version
             was_created = tx.fetchone(
-                "SELECT 1 AS hit FROM audit_events "
+                "SELECT 1 AS hit FROM audit_log "
                 "WHERE event_name = 'secret.created' AND target_ref = ? LIMIT 1;",
                 (secret_id,),
             )
