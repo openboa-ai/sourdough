@@ -227,6 +227,16 @@ def list_connectors(
     )
 
 
+def _normalized_allowed_hosts(config: Mapping[str, object]) -> tuple[str, ...] | tuple[str, object]:
+    """Return canonical allowed_hosts fingerprint for connector secret-rebind guards."""
+    raw = config.get("allowed_hosts")
+    if raw is None:
+        return ()
+    if isinstance(raw, list | tuple) and all(isinstance(host, str) for host in raw):
+        return tuple(sorted({host.strip().lower().rstrip(".") for host in raw}))
+    return ("__non_string_list__", raw)
+
+
 def update_connector(
     tx: SqlWriteHandle,
     *,
@@ -244,9 +254,13 @@ def update_connector(
             f"Connector version mismatch: expected {expected_version}, got {current.version}.",
         )
     new_cfg = dict(config) if config is not None else current.config
-    if connector_destination_fingerprint(
+    destination_changed = connector_destination_fingerprint(
         current.kind, current.config
-    ) != connector_destination_fingerprint(current.kind, new_cfg):
+    ) != connector_destination_fingerprint(current.kind, new_cfg)
+    allowed_hosts_changed = _normalized_allowed_hosts(current.config) != _normalized_allowed_hosts(
+        new_cfg
+    )
+    if destination_changed or allowed_hosts_changed:
         bound_secret = tx.fetchone(
             "SELECT 1 AS hit FROM secrets "
             "WHERE connector_id = ? AND status IN ('active', 'pending') LIMIT 1;",
@@ -255,7 +269,8 @@ def update_connector(
         if bound_secret is not None:
             raise ConflictError(
                 "connector_secret_rebind_required",
-                "Cannot change connector destination while active or pending secrets are bound.",
+                "Cannot change connector destination or allowed_hosts while active or pending "
+                "secrets are bound.",
             )
     new_status = status if status is not None else current.status
     now_iso = format_utc(clock.now_utc())
@@ -271,7 +286,26 @@ def update_connector(
 
 
 def delete_connector(tx: SqlWriteHandle, *, connector_id: str) -> None:
-    """Delete a connector by ID, failing closed if active/paused event triggers reference it."""
+    """Delete a connector, blocking if bound secrets, active actions, or event triggers remain."""
+    unrevoked_secret = tx.fetchone(
+        "SELECT 1 AS hit FROM secrets WHERE connector_id = ? AND status <> 'revoked' LIMIT 1;",
+        (connector_id,),
+    )
+    if unrevoked_secret is not None:
+        raise ConflictError(
+            "connector_has_unrevoked_secrets",
+            "Cannot delete connector while unrevoked secrets reference it.",
+        )
+    unresolved_action = tx.fetchone(
+        "SELECT 1 AS hit FROM external_actions "
+        "WHERE connector_id = ? AND status IN ('held', 'executing', 'unknown') LIMIT 1;",
+        (connector_id,),
+    )
+    if unresolved_action is not None:
+        raise ConflictError(
+            "connector_has_unresolved_external_actions",
+            "Cannot delete connector while held, executing, or unknown actions reference it.",
+        )
     active_trig = tx.fetchone(
         "SELECT 1 AS hit FROM triggers "
         "WHERE connector_id = ? AND kind = 'event' AND status <> 'cancelled' LIMIT 1;",
