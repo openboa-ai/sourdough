@@ -85,7 +85,6 @@ interface SseLoopParams {
 
 async function runCompanyEventStreamLoop(params: SseLoopParams): Promise<void> {
   let attempt = 0;
-  let hasConnectedOnce = false;
   let authFailed = false;
 
   const handlers = {
@@ -93,10 +92,7 @@ async function runCompanyEventStreamLoop(params: SseLoopParams): Promise<void> {
       if (params.signal.aborted) return;
       attempt = 0;
       params.onLive();
-      if (hasConnectedOnce) {
-        invalidateCompanyQueries(params.queryClient, params.companyId, params.baseUrl);
-      }
-      hasConnectedOnce = true;
+      invalidateCompanyQueries(params.queryClient, params.companyId, params.baseUrl);
     },
     onEvent: () => {
       if (params.signal.aborted) return;
@@ -258,8 +254,7 @@ function NodeStateInner({
   const companies = companiesQuery.data ?? [];
   const activeCompany = useMemo(() => {
     if (route.slug !== null) {
-      const bySlug = companies.find((c) => c.slug === route.slug);
-      if (bySlug) return bySlug;
+      return companies.find((c) => c.slug === route.slug) ?? null;
     }
     if (selectedCompanyId !== null) {
       const match = companies.find((c) => c.company_id === selectedCompanyId);

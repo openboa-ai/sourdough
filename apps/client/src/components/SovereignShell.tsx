@@ -41,10 +41,41 @@ const SURFACE_META: readonly {
   { id: "settings", label: "Settings", icon: "settings" },
 ];
 
+interface RecoveryBannerState {
+  readonly companyId: string;
+  readonly companySlug: string;
+  readonly companyName: string;
+  readonly key: string;
+}
+
+function isRecoveryBannerOutOfScope(
+  banner: RecoveryBannerState,
+  activeCompanyId: string | null,
+  routeSlug: string | null,
+  authNotice: string | null,
+): boolean {
+  if (authNotice !== null) return true;
+  if (routeSlug !== null && routeSlug !== banner.companySlug) return true;
+  return activeCompanyId !== null && activeCompanyId !== banner.companyId;
+}
+
+function visibleRecoveryBannerFor(
+  banner: RecoveryBannerState | null,
+  activeCompanyId: string | null,
+  routeSlug: string | null,
+  authNotice: string | null,
+): RecoveryBannerState | null {
+  if (banner === null || authNotice !== null || activeCompanyId === null) return null;
+  if (banner.companyId !== activeCompanyId) return null;
+  if (routeSlug !== null && routeSlug !== banner.companySlug) return null;
+  return banner;
+}
+
 function ShellBanners({
   isDisconnected,
   lastSyncedAt,
   authNotice,
+  unresolvedSlug,
   shellError,
   recoveryKeyBanner,
   onRetryConnection,
@@ -54,8 +85,9 @@ function ShellBanners({
   readonly isDisconnected: boolean;
   readonly lastSyncedAt: string | null;
   readonly authNotice: string | null;
+  readonly unresolvedSlug: string | null;
   readonly shellError: string | null;
-  readonly recoveryKeyBanner: string | null;
+  readonly recoveryKeyBanner: RecoveryBannerState | null;
   readonly onRetryConnection: () => void;
   readonly onClearError: () => void;
   readonly onClearRecovery: () => void;
@@ -79,6 +111,12 @@ function ShellBanners({
         </Notice>
       ) : null}
 
+      {unresolvedSlug ? (
+        <Notice title="Company Not Found" tone="warning">
+          {`Company "${unresolvedSlug}" is not mounted on this node. Select an authorized company from the sidebar.`}
+        </Notice>
+      ) : null}
+
       {shellError ? (
         <Notice
           title="Action Rejected"
@@ -95,7 +133,7 @@ function ShellBanners({
 
       {recoveryKeyBanner ? (
         <Notice
-          title="Save Your One-Time Offline Owner Recovery Key"
+          title={`Save One-Time Owner Recovery Key (${recoveryKeyBanner.companyName})`}
           tone="warning"
           action={
             <Button emphasis="soft" size="compact" onClick={onClearRecovery}>
@@ -104,7 +142,7 @@ function ShellBanners({
           }
         >
           <Text as="code" variant="meta" mono>
-            {recoveryKeyBanner}
+            {recoveryKeyBanner.key}
           </Text>
         </Notice>
       ) : null}
@@ -230,7 +268,9 @@ export function SovereignShell({ children }: { readonly children: ReactNode }) {
   } = useSovereignNode();
 
   const [createOpen, setCreateOpen] = useState(false);
-  const [recoveryKeyBanner, setRecoveryKeyBanner] = useState<string | null>(null);
+  const [recoveryKeyBannerState, setRecoveryKeyBannerState] = useState<RecoveryBannerState | null>(
+    null,
+  );
   const [shellErrorState, setShellErrorState] = useState<{
     readonly companyId: string | null;
     readonly message: string;
@@ -238,6 +278,25 @@ export function SovereignShell({ children }: { readonly children: ReactNode }) {
   const [pauseBusy, setPauseBusy] = useState(false);
 
   const activeCompanyId = activeCompany?.company_id ?? null;
+
+  // Zero-grace purge of sensitive recovery-key state on company switch or auth revocation
+  if (
+    recoveryKeyBannerState !== null &&
+    isRecoveryBannerOutOfScope(recoveryKeyBannerState, activeCompanyId, route.slug, authNotice)
+  ) {
+    setRecoveryKeyBannerState(null);
+  }
+
+  const recoveryKeyBanner = visibleRecoveryBannerFor(
+    recoveryKeyBannerState,
+    activeCompanyId,
+    route.slug,
+    authNotice,
+  );
+
+  const unresolvedSlug =
+    route.slug !== null && activeCompany === null && companies.length > 0 ? route.slug : null;
+
   const shellError =
     shellErrorState !== null && shellErrorState.companyId === activeCompanyId
       ? shellErrorState.message
@@ -273,7 +332,12 @@ export function SovereignShell({ children }: { readonly children: ReactNode }) {
     setShellError(null);
     try {
       const created = await client.createCompany({ slug, name, ownerDisplayName: "Founder" });
-      setRecoveryKeyBanner(created.ownerRecoveryPrivateKey);
+      setRecoveryKeyBannerState({
+        companyId: created.company.company_id,
+        companySlug: created.company.slug,
+        companyName: created.company.name,
+        key: created.ownerRecoveryPrivateKey,
+      });
       setCreateOpen(false);
       await refreshAll();
       selectCompany(created.company);
@@ -368,11 +432,12 @@ export function SovereignShell({ children }: { readonly children: ReactNode }) {
                 isDisconnected={isDisconnected}
                 lastSyncedAt={lastSyncedAt}
                 authNotice={authNotice}
+                unresolvedSlug={unresolvedSlug}
                 shellError={shellError}
                 recoveryKeyBanner={recoveryKeyBanner}
                 onRetryConnection={() => void refreshAll()}
                 onClearError={() => setShellError(null)}
-                onClearRecovery={() => setRecoveryKeyBanner(null)}
+                onClearRecovery={() => setRecoveryKeyBannerState(null)}
               />
               {children}
             </Stack>
