@@ -116,7 +116,7 @@ def _hold_blind_child_egress_proposal_in_tx(
     updated = tx.execute(
         "UPDATE sessions SET status = 'waiting_proposal', lease_holder = NULL, "
         "lease_expires_at = NULL, sandbox_id = NULL, sandbox_created_at = NULL, "
-        "lease_epoch = lease_epoch + 1, updated_at = ? "
+        "updated_at = ? "
         "WHERE session_id = ? AND status = 'running' AND lease_epoch = ?;",
         (now_iso, ctx.session_id, ctx.lease_epoch),
     )
@@ -398,7 +398,7 @@ class SessionWaitTool(BaseCompanyTool):
             updated = tx.execute(
                 "UPDATE sessions SET status = 'waiting_async', lease_holder = NULL, "
                 "lease_expires_at = NULL, sandbox_id = NULL, sandbox_created_at = NULL, "
-                "lease_epoch = lease_epoch + 1, wait_spec_json = ?, wait_expires_at = ?, "
+                "wait_spec_json = ?, wait_expires_at = ?, "
                 "updated_at = ? WHERE session_id = ? AND status = 'running' AND lease_epoch = ?;",
                 (
                     json.dumps(spec, sort_keys=True),

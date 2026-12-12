@@ -486,7 +486,7 @@ def test_task_and_session_tools_lifecycle_attestation_wait_and_egress_lock(tmp_p
             with db.read_conn() as ro:
                 ses_after = get_session(ro, root_ses.session_id)
                 assert ses_after.status == "waiting_proposal"
-                assert ses_after.lease_epoch == root_ses.lease_epoch + 1
+                assert ses_after.lease_epoch == root_ses.lease_epoch
 
             # 4. Fresh task completes cleanly via TaskCompleteTool!
             with db.write_tx() as tx:
