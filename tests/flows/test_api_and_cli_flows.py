@@ -1002,6 +1002,31 @@ def test_cli_company_move_resumes_clean_target_and_blocks_pending_handoff(
         )
         assert st_d2 == 200
         assert dst2_state["paused"] is True
+
+        # 3. Truncated pagination fails closed (502) instead of silently resuming target!
+        from sourdough.cli import _fetch_all_items
+
+        page_num = 0
+
+        def _always_more(_req: httpx.Request) -> httpx.Response:
+            nonlocal page_num
+            page_num += 1
+            return httpx.Response(
+                200, json={"items": [], "has_more": True, "next_cursor": f"c_{page_num}"}
+            )
+
+        trunc_client = SignedApiClient(
+            base_url="http://127.0.0.1:4319",
+            identity=ident,
+            transport=httpx.MockTransport(_always_more),
+        )
+        try:
+            t_code, _t_items = _fetch_all_items(
+                trunc_client, "/api/v1/companies/cmp_1/secrets", scope="cmp_1", max_pages=2
+            )
+            assert t_code == 502
+        finally:
+            trunc_client.close()
     finally:
         for cl in (src_client, dst_client, dst2_client):
             cl.close()

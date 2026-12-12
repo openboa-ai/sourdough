@@ -54,10 +54,11 @@ __all__ = (
 
 
 def _print_result(data: object, *, as_json: bool) -> None:
-    if as_json or isinstance(data, dict):
-        print(json.dumps(data, indent=2, sort_keys=True))
-    else:
-        print(str(data))
+    print(
+        json.dumps(data, indent=2, sort_keys=True)
+        if (as_json or isinstance(data, dict))
+        else str(data)
+    )
 
 
 def _resolve_company_id(args: argparse.Namespace, data_dir: pathlib.Path) -> str:
@@ -292,24 +293,29 @@ def _cmd_company_instance(
 
 
 def _fetch_all_items(
-    client: SignedApiClient, base_path: str, *, scope: str
+    client: SignedApiClient, base_path: str, *, scope: str, max_pages: int = 50
 ) -> tuple[int, list[dict[str, object]]]:
-    """Fetch all cursor-paginated items from a `PagedListResponse` endpoint."""
+    """Fetch all cursor-paginated items, failing closed (`502`) if truncated or malformed."""
     out: list[dict[str, object]] = []
     cursor: str | None = None
-    for _ in range(50):
+    seen: set[str] = set()
+    for _ in range(max_pages):
         q = f"limit=200&cursor={urllib.parse.quote(cursor, safe='')}" if cursor else "limit=200"
         code, payload = client.request_json("GET", f"{base_path}?{q}", scope=scope)
         if code != 200:
             return code, out
         items = payload.get("items")
-        if isinstance(items, list):
-            out.extend(it for it in items if isinstance(it, dict))
-        nxt = payload.get("next_cursor")
-        if not payload.get("has_more") or not isinstance(nxt, str) or not nxt:
+        if not isinstance(items, list):
+            return 502, out
+        out.extend(it for it in items if isinstance(it, dict))
+        if not payload.get("has_more"):
             return 200, out
+        nxt = payload.get("next_cursor")
+        if not isinstance(nxt, str) or not nxt or nxt in seen:
+            return 502, out
+        seen.add(nxt)
         cursor = nxt
-    return 200, out
+    return 502, out
 
 
 def _inspect_target_handoff(
