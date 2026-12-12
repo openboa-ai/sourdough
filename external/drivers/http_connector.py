@@ -264,17 +264,16 @@ async def read_bounded_http_body(
     error_code: str = "response_too_large",
     skip_body: bool = False,
 ) -> bytes:
-    """Read raw wire bytes under strict cap and bounded incremental decompression (anti-OOM)."""
-    chunks = [
-        piece
-        async for piece in iter_bounded_http_chunks(
-            resp,
-            max_response_bytes=max_response_bytes,
-            error_code=error_code,
-            skip_body=skip_body,
-        )
-    ]
-    return b"".join(chunks)
+    """Read raw wire bytes into a single coalesced buffer under strict cap (anti-OOM)."""
+    buf = bytearray()
+    async for piece in iter_bounded_http_chunks(
+        resp,
+        max_response_bytes=max_response_bytes,
+        error_code=error_code,
+        skip_body=skip_body,
+    ):
+        buf.extend(piece)
+    return bytes(buf)
 
 
 def build_pinned_ip_request(

@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import tracemalloc
 from typing import TYPE_CHECKING
 
 import httpx
 import pytest
+from external.drivers.http_connector import read_bounded_http_body
 from external.drivers.mcp import IsolatedBrowserDriver, McpConnectorDriver
 
 from sourdough.foundation.config import RuntimeConfig
@@ -267,13 +269,18 @@ def test_mcp_non_retryable_post_dispatch_and_strict_result_validation() -> None:
         assert exc_info.value.retryable is False, f"mode={mode} must NOT be retryable!"
 
 
-def test_isolated_browser_denies_js_eval_and_shadowed_ssrf() -> None:
-    """IsolatedBrowserDriver rejects non-browser connectors, JS eval tools, & metadata SSRF."""
+def test_isolated_browser_denies_js_eval_unverified_egress_and_ssrf() -> None:
+    """IsolatedBrowserDriver fails closed without verified runtime egress, blocks JS & SSRF."""
     manifest = [
         {"name": "browser_navigate", "description": "Go", "inputSchema": {"type": "object"}}
     ]
     pin = compute_tool_manifest_sha256(manifest)
-    browser = IsolatedBrowserDriver(config=_cfg(), resolver=_public_dns)
+    unverified_browser = IsolatedBrowserDriver(config=_cfg(), resolver=_public_dns)
+    browser = IsolatedBrowserDriver(
+        config=_cfg(),
+        resolver=_public_dns,
+        verified_egress_endpoints=("https://browser.example.com/rpc",),
+    )
     non_browser = _make_connector(
         config={"endpoint": "https://mcp.example.com/rpc", "tool_manifest_sha256": pin}
     )
@@ -287,7 +294,8 @@ def test_isolated_browser_denies_js_eval_and_shadowed_ssrf() -> None:
         )
     assert non_br.value.code == "browser_connector_required"
 
-    browser_conn = _make_connector(
+    # Missing egress_isolation declaration fails closed.
+    no_mode_conn = _make_connector(
         slug="isolated-browser",
         config={
             "endpoint": "https://browser.example.com/rpc",
@@ -295,6 +303,49 @@ def test_isolated_browser_denies_js_eval_and_shadowed_ssrf() -> None:
             "driver": "browser",
         },
     )
+    with pytest.raises(AuthorizationError) as mode_err:
+        asyncio.run(
+            browser.invoke_tool(
+                connector=no_mode_conn,
+                tool_name="browser_navigate",
+                arguments={"url": "https://public.example.com"},
+            )
+        )
+    assert mode_err.value.code == "browser_egress_isolation_required"
+
+    browser_conn = _make_connector(
+        slug="isolated-browser",
+        config={
+            "endpoint": "https://browser.example.com/rpc",
+            "tool_manifest_sha256": pin,
+            "driver": "browser",
+            "egress_isolation": "l3_l4_egress_filter",
+        },
+    )
+    # Default IsolatedBrowserDriver without host-verified runtime egress FAILS CLOSED.
+    with pytest.raises(AuthorizationError) as unv_err:
+        asyncio.run(
+            unverified_browser.invoke_tool(
+                connector=browser_conn,
+                tool_name="browser_navigate",
+                arguments={"url": "https://public.example.com"},
+            )
+        )
+    assert unv_err.value.code == "browser_egress_isolation_unverified"
+
+    # Direct McpConnectorDriver call cannot bypass IsolatedBrowserDriver!
+    direct_mcp = McpConnectorDriver(config=_cfg(), resolver=_public_dns)
+    with pytest.raises(AuthorizationError) as bypass_err:
+        asyncio.run(
+            direct_mcp.invoke_tool(
+                connector=browser_conn,
+                tool_name="browser_navigate",
+                arguments={"url": "https://public.example.com"},
+                secret_headers={},
+            )
+        )
+    assert bypass_err.value.code == "browser_driver_required"
+
     with pytest.raises(AuthorizationError):
         asyncio.run(
             browser.invoke_tool(
@@ -392,13 +443,18 @@ def test_mcp_incremental_sse_non_retryable_corrupt_gzip_and_browser_prose() -> N
             "endpoint": "https://browser.example.com/rpc",
             "tool_manifest_sha256": pin,
             "driver": "browser",
+            "egress_isolation": "ssrf_pinning_proxy",
         },
     )
+
+    async def _always_verified(_c: ConnectorRecord, ep: str) -> bool:
+        return ep == "https://browser.example.com:443/rpc"
 
     browser = IsolatedBrowserDriver(
         config=_cfg(),
         transport=_make_stream_handler(manifest, corrupt_gzip=False),
         resolver=_public_dns,
+        egress_verifier=_always_verified,
     )
     res = asyncio.run(
         browser.invoke_tool(
@@ -410,6 +466,9 @@ def test_mcp_incremental_sse_non_retryable_corrupt_gzip_and_browser_prose() -> N
     assert res.is_error is False
     assert res.content["content"] == [{"type": "text", "text": "typed"}]
 
+    std_conn = _make_connector(
+        config={"endpoint": "https://mcp.example.com/rpc", "tool_manifest_sha256": pin}
+    )
     mcp_bad_gz = McpConnectorDriver(
         config=_cfg(),
         transport=_make_stream_handler(manifest, corrupt_gzip=True),
@@ -418,7 +477,7 @@ def test_mcp_incremental_sse_non_retryable_corrupt_gzip_and_browser_prose() -> N
     with pytest.raises(ServiceUnavailableError) as gz_exc:
         asyncio.run(
             mcp_bad_gz.invoke_tool(
-                connector=conn,
+                connector=std_conn,
                 tool_name="browser_type",
                 arguments={"text": "hi"},
                 secret_headers={},
@@ -512,3 +571,163 @@ def test_mcp_compressed_sse_cap_streaming_delete_and_init_notify_teardown() -> N
         )
     assert delete_sids == ["sid-clean-1"]
     assert delete_read[0] is False
+
+
+def test_mcp_bounds_json_structure_before_materialization() -> None:
+    """Reject sub-byte-cap JSON object-graph bombs, deep nesting, and oversized tool manifests."""
+    manifest = [{"name": "ping", "description": "Ping", "inputSchema": {"type": "object"}}]
+    pin = compute_tool_manifest_sha256(manifest)
+    conn = _make_connector(
+        config={"endpoint": "https://mcp.example.com/rpc", "tool_manifest_sha256": pin}
+    )
+    attack_mode = ["many_objects"]
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "DELETE":
+            return httpx.Response(204)
+        body = json.loads(req.content.decode("utf-8"))
+        m = body.get("method")
+        if m == "initialize":
+            return httpx.Response(
+                200,
+                json={"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-03-26"}},
+            )
+        if m == "notifications/initialized":
+            return httpx.Response(202)
+        if m == "tools/list":
+            if attack_mode[0] == "many_objects":
+                # 10,000 empty dicts = ~30 KB (well under 1 MiB byte cap), rejected pre-json.loads!
+                payload = (
+                    b'{"jsonrpc":"2.0","id":2,"result":{"tools":['
+                    + b",".join(b"{}" for _ in range(10_000))
+                    + b"]}}"
+                )
+                return httpx.Response(
+                    200, headers={"Content-Type": "application/json"}, content=payload
+                )
+            if attack_mode[0] == "deep_nest":
+                payload = (
+                    b'{"jsonrpc":"2.0","id":2,"result":{"tools":' + b"[" * 40 + b"]" * 40 + b"}}"
+                )
+                return httpx.Response(
+                    200, headers={"Content-Type": "application/json"}, content=payload
+                )
+            if attack_mode[0] == "unclosed_str":
+                payload = b'{"jsonrpc":"2.0","id":2,"result":"unclosed' + b"{}" * 10
+                return httpx.Response(
+                    200, headers={"Content-Type": "application/json"}, content=payload
+                )
+            # 600 minimal tool entries (> _MAX_MANIFEST_TOOLS=512).
+            too_many = [{"name": f"t{i}"} for i in range(600)]
+            return httpx.Response(
+                200, json={"jsonrpc": "2.0", "id": 2, "result": {"tools": too_many}}
+            )
+        return httpx.Response(400)
+
+    drv = McpConnectorDriver(
+        config=_cfg(max_response_bytes=1_048_576),
+        transport=httpx.MockTransport(_handler),
+        resolver=_public_dns,
+    )
+    for mode, expected_code in (
+        ("many_objects", "mcp_json_too_complex"),
+        ("deep_nest", "mcp_json_too_complex"),
+        ("too_many_tools", "mcp_manifest_too_large"),
+    ):
+        attack_mode[0] = mode
+        with pytest.raises(PayloadTooLargeError) as err:
+            asyncio.run(
+                drv.invoke_tool(connector=conn, tool_name="ping", arguments={}, secret_headers={})
+            )
+        assert err.value.code == expected_code
+
+    attack_mode[0] = "unclosed_str"
+    with pytest.raises(ServiceUnavailableError) as bad_json:
+        asyncio.run(
+            drv.invoke_tool(connector=conn, tool_name="ping", arguments={}, secret_headers={})
+        )
+    assert bad_json.value.code == "mcp_invalid_json"
+
+
+class _TinyFragmentStream(httpx.AsyncByteStream):
+    def __init__(self, *, count: int, unit: bytes, trailer: bytes = b"") -> None:
+        self._count = count
+        self._unit = unit
+        self._trailer = trailer
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for _ in range(self._count):
+            yield self._unit
+        if self._trailer:
+            yield self._trailer
+
+
+def test_http_and_sse_coalesce_tiny_fragments_bounded_memory() -> None:
+    """100,000 tiny 2-byte fragments coalesce into bytearrays without per-chunk RAM blowup."""
+
+    # 1. HTTP body coalescing via read_bounded_http_body.
+    async def _run_http() -> tuple[int, int]:
+        resp = httpx.Response(200, stream=_TinyFragmentStream(count=100_000, unit=b"ab"))
+        tracemalloc.start()
+        try:
+            body = await read_bounded_http_body(resp, max_response_bytes=256_000)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        return len(body), peak
+
+    body_len, http_peak = asyncio.run(_run_http())
+    assert body_len == 200_000
+    assert http_peak < 2_500_000  # ~200 KB payload stays far below uncoalesced ~5.5 MiB!
+
+    # 2. SSE newline-free tiny fragments coalesce inside bytearray line_buf.
+    manifest = [{"name": "ping", "description": "Ping", "inputSchema": {"type": "object"}}]
+    pin = compute_tool_manifest_sha256(manifest)
+    conn = _make_connector(
+        config={"endpoint": "https://mcp.example.com/rpc", "tool_manifest_sha256": pin}
+    )
+    ok_res = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "result": {"content": [{"type": "text", "text": "ok"}], "isError": False},
+        }
+    ).encode("utf-8")
+
+    def _sse_handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "DELETE":
+            return httpx.Response(204)
+        m = json.loads(req.content.decode("utf-8")).get("method")
+        if m == "initialize":
+            return httpx.Response(
+                200, json={"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-03-26"}}
+            )
+        if m == "notifications/initialized":
+            return httpx.Response(202)
+        if m == "tools/list":
+            return httpx.Response(
+                200, json={"jsonrpc": "2.0", "id": 2, "result": {"tools": manifest}}
+            )
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            stream=_TinyFragmentStream(
+                count=100_000, unit=b"x:", trailer=b"\ndata: " + ok_res + b"\n\n"
+            ),
+        )
+
+    drv = McpConnectorDriver(
+        config=_cfg(max_response_bytes=256_000),
+        transport=httpx.MockTransport(_sse_handler),
+        resolver=_public_dns,
+    )
+    tracemalloc.start()
+    try:
+        res = asyncio.run(
+            drv.invoke_tool(connector=conn, tool_name="ping", arguments={}, secret_headers={})
+        )
+        _, sse_peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert res.is_error is False
+    assert sse_peak < 3_500_000
