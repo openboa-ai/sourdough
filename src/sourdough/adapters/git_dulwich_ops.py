@@ -103,25 +103,24 @@ def normalize_workspace_path(raw_path: str, *, allow_empty: bool = False) -> str
             f"Invalid workspace path characters: {raw_path!r}",
             details={"path": raw_path},
         )
-    stripped = raw_path.strip()
-    if not stripped:
+    if not raw_path:
         if allow_empty:
             return ""
         raise ValidationError("invalid_workspace_path", "Workspace path must not be empty")
-    if stripped.startswith("/") or stripped.endswith("/"):
+    if raw_path.startswith("/") or raw_path.endswith("/"):
         raise ValidationError(
             "invalid_workspace_path",
             f"Workspace path must be relative without leading/trailing slash: {raw_path!r}",
             details={"path": raw_path},
         )
-    for part in stripped.split("/"):
+    for part in raw_path.split("/"):
         if not part or part in {".", ".."}:
             raise ValidationError(
                 "invalid_workspace_path",
                 f"Workspace path traversal segment rejected: {raw_path!r}",
                 details={"path": raw_path},
             )
-    normalized = posixpath.normpath(stripped)
+    normalized = posixpath.normpath(raw_path)
     if normalized in {"", "."} or normalized.startswith("../"):
         raise ValidationError(
             "invalid_workspace_path",
@@ -790,6 +789,11 @@ def _run_three_way(
     theirs_commit: Commit,
 ) -> tuple[ObjectID, tuple[str, ...]]:
     bases = find_merge_base(repo, [ours_commit.id, theirs_commit.id])
+    if len(bases) > 1:
+        raise ConflictError(
+            "criss_cross_merge_ambiguous",
+            "Multiple merge bases detected (criss-cross history); refusing ambiguous 3-way merge.",
+        )
     base_commit: Commit | None = None
     if bases:
         raw_base = repo.object_store[bases[0]]

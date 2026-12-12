@@ -16,9 +16,11 @@ from sourdough.adapters.git_dulwich_ops import (
     _is_expired_memory,
     _make_commit,
     _resolve_revert_parent,
+    _run_three_way,
     _scan_search_candidates,
     _store_nested_tree,
     _three_way_merge_bytes,
+    normalize_workspace_path,
     parse_markdown_frontmatter,
 )
 from sourdough.foundation.errors import ConflictError, ValidationError
@@ -135,3 +137,48 @@ def test_tree_unsupported_entry_surrogate_roundtrip_search_budget_and_revert_par
         ]
     )
     assert len(digest) == 64
+    # Significant trailing/leading filename whitespace MUST be preserved, not collapsed!
+    assert normalize_workspace_path("report ") == "report "
+    assert normalize_workspace_path("dir/report ") == "dir/report "
+
+    # Criss-cross history with multiple merge bases MUST fail closed with ConflictError!
+    b_a = Blob.from_string(b"a1\nb0\n")
+    b_b = Blob.from_string(b"a0\nb1\n")
+    b_ab = Blob.from_string(b"a1\nb1\n")
+    for bobj in (b_a, b_b, b_ab):
+        repo.object_store.add_object(bobj)
+    t_a, t_b, t_ab = Tree(), Tree(), Tree()
+    t_a.add(b"f.txt", 0o100644, b_a.id)
+    t_b.add(b"f.txt", 0o100644, b_b.id)
+    t_ab.add(b"f.txt", 0o100644, b_ab.id)
+    for tobj in (t_a, t_b, t_ab):
+        repo.object_store.add_object(tobj)
+    ca = _make_commit(
+        repo, t_a.id, [], author_name="A", author_email="a@e", message="A", timestamp=1
+    )
+    cb = _make_commit(
+        repo, t_b.id, [], author_name="A", author_email="a@e", message="B", timestamp=2
+    )
+    m1 = _make_commit(
+        repo,
+        t_ab.id,
+        [ca.id, cb.id],
+        author_name="A",
+        author_email="a@e",
+        message="M1",
+        timestamp=3,
+    )
+    m2 = _make_commit(
+        repo,
+        t_ab.id,
+        [cb.id, ca.id],
+        author_name="A",
+        author_email="a@e",
+        message="M2",
+        timestamp=4,
+    )
+    ours = _make_commit(
+        repo, t_a.id, [m1.id], author_name="A", author_email="a@e", message="O", timestamp=5
+    )
+    with pytest.raises(ConflictError, match="Multiple merge bases"):
+        _run_three_way(repo, ours, m2)
