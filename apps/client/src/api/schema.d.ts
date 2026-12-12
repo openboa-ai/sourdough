@@ -13,7 +13,7 @@ export interface paths {
         };
         /**
          * List Companies Route
-         * @description Return strictly mounted active companies where caller holds an active Device key.
+         * @description Return cursor-paginated mounted active companies where caller holds an active Device key.
          */
         get: operations["list_companies_route_api_v1_companies_get"];
         put?: never;
@@ -81,7 +81,7 @@ export interface paths {
         };
         /**
          * Get Agents Route
-         * @description List persistent company agents.
+         * @description List cursor-paginated persistent company agents.
          */
         get: operations["get_agents_route_api_v1_companies__company_id__agents_get"];
         put?: never;
@@ -309,7 +309,7 @@ export interface paths {
         };
         /**
          * Get Connectors Route
-         * @description List registered external Connectors.
+         * @description List cursor-paginated registered external Connectors ordered by slug.
          */
         get: operations["get_connectors_route_api_v1_companies__company_id__connectors_get"];
         put?: never;
@@ -397,7 +397,7 @@ export interface paths {
         };
         /**
          * Get Devices Route
-         * @description List paired Ed25519 devices inside the company.
+         * @description List cursor-paginated paired Ed25519 devices inside the company.
          */
         get: operations["get_devices_route_api_v1_companies__company_id__devices_get"];
         put?: never;
@@ -477,7 +477,7 @@ export interface paths {
         };
         /**
          * Get External Actions Route
-         * @description List External Actions newest-first.
+         * @description List cursor-paginated External Actions newest-first.
          */
         get: operations["get_external_actions_route_api_v1_companies__company_id__external_actions_get"];
         put?: never;
@@ -537,7 +537,7 @@ export interface paths {
         };
         /**
          * Get Findings Route
-         * @description List company Findings.
+         * @description List cursor-paginated company Findings newest-first.
          */
         get: operations["get_findings_route_api_v1_companies__company_id__findings_get"];
         put?: never;
@@ -601,7 +601,7 @@ export interface paths {
         };
         /**
          * Get Members Route
-         * @description List company members.
+         * @description List cursor-paginated company members.
          */
         get: operations["get_members_route_api_v1_companies__company_id__members_get"];
         put?: never;
@@ -685,7 +685,7 @@ export interface paths {
         };
         /**
          * Get Invites Route
-         * @description List pairing invites (metadata only; never exposing raw tokens).
+         * @description List cursor-paginated pairing invites (metadata only; never exposing raw tokens).
          */
         get: operations["get_invites_route_api_v1_companies__company_id__pairing_invites_get"];
         put?: never;
@@ -941,13 +941,13 @@ export interface paths {
         };
         /**
          * Get Secrets Route
-         * @description List metadata-only company Secrets (owner only; zero plaintext).
+         * @description List cursor-paginated metadata-only company Secrets (owner only; zero plaintext).
          */
         get: operations["get_secrets_route_api_v1_companies__company_id__secrets_get"];
         put?: never;
         /**
          * Post Secret Route
-         * @description Create write-only Secret in encrypted vault (owner step-up).
+         * @description Create write-only Secret in encrypted vault (owner step-up, Idempotency-Key safe).
          */
         post: operations["post_secret_route_api_v1_companies__company_id__secrets_post"];
         delete?: never;
@@ -1005,7 +1005,7 @@ export interface paths {
         };
         /**
          * Get Sessions Route
-         * @description List durable Sessions.
+         * @description List cursor-paginated durable Sessions newest-first.
          */
         get: operations["get_sessions_route_api_v1_companies__company_id__sessions_get"];
         put?: never;
@@ -1065,7 +1065,7 @@ export interface paths {
         };
         /**
          * Get Session Events Route
-         * @description Read bounded append-only `session_events` journal.
+         * @description Read bounded cursor-paginated append-only `session_events` journal.
          */
         get: operations["get_session_events_route_api_v1_companies__company_id__sessions__session_id__events_get"];
         put?: never;
@@ -1085,7 +1085,7 @@ export interface paths {
         };
         /**
          * Get Tasks Route
-         * @description List company tasks newest-first.
+         * @description List cursor-paginated company tasks newest-first.
          */
         get: operations["get_tasks_route_api_v1_companies__company_id__tasks_get"];
         put?: never;
@@ -1193,7 +1193,7 @@ export interface paths {
         };
         /**
          * Get Triggers Route
-         * @description List company Triggers.
+         * @description List cursor-paginated company Triggers newest-first.
          */
         get: operations["get_triggers_route_api_v1_companies__company_id__triggers_get"];
         put?: never;
@@ -1247,7 +1247,7 @@ export interface paths {
         put?: never;
         /**
          * Post Fire Trigger
-         * @description Manually fire an active Trigger spawning its Task immediately.
+         * @description Manually fire an active Trigger atomically with firing bookkeeping and idempotency.
          */
         post: operations["post_fire_trigger_api_v1_companies__company_id__triggers__trigger_id__fire_post"];
         delete?: never;
@@ -1641,6 +1641,8 @@ export interface components {
             monthly_financial_limit_micros?: number | null;
             review_policy?: components["schemas"]["ReviewPolicy"];
         };
+        /** @enum {string} */
+        CompanyStatus: "active" | "deleted";
         /**
          * CompanySummaryDto
          * @description Sovereign company summary + live 3-state Presence.
@@ -1665,8 +1667,7 @@ export interface components {
             relay_url: string | null;
             /** Slug */
             slug: string;
-            /** Status */
-            status: string;
+            status: components["schemas"]["CompanyStatus"];
             /** Updated At */
             updated_at: string;
             /** Version */
@@ -1682,6 +1683,8 @@ export interface components {
             /** Max Calls Per Minute */
             max_calls_per_minute: number;
         };
+        /** @enum {string} */
+        ConnectorStatus: "active" | "disabled";
         /**
          * CreateAgentRequest
          * @description Create a persistent Agent and its default P3 learning Trigger (owner step-up).
@@ -1835,8 +1838,6 @@ export interface components {
         };
         /** @enum {string} */
         DeviceKind: "browser" | "mobile" | "desktop" | "cli" | "loopback";
-        /** @enum {string} */
-        FindingStatus: "open" | "acknowledged" | "promoted" | "dismissed";
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
@@ -1967,13 +1968,13 @@ export interface components {
         };
         /**
          * ReconcileExternalActionRequest
-         * @description Manual reconciliation for an `unknown` External Action.
+         * @description Manual reconciliation or upstream status lookup for an `unknown` External Action.
          */
         ReconcileExternalActionRequest: {
             /** Evidence Note */
             evidence_note?: string | null;
             /** Manual Outcome */
-            manual_outcome: string;
+            manual_outcome?: ("confirmed" | "failed") | null;
             /** Upstream Ref */
             upstream_ref?: string | null;
         };
@@ -2053,7 +2054,7 @@ export interface components {
         };
         /**
          * ResolveProposalRequest
-         * @description Human decision (`approved | steered | rejected`) bound to `payload_sha256`.
+         * @description Human decision (`approve | steer | reject`) bound to `payload_sha256`.
          */
         ResolveProposalRequest: {
             /**
@@ -2061,8 +2062,11 @@ export interface components {
              * @default false
              */
             cancel_task: boolean;
-            /** Decision */
-            decision: string;
+            /**
+             * Decision
+             * @enum {string}
+             */
+            decision: "approve" | "steer" | "reject";
             /** Payload Sha256 */
             payload_sha256: string;
             /** Resolution Note */
@@ -2187,8 +2191,7 @@ export interface components {
             config?: {
                 [key: string]: unknown;
             } | null;
-            /** Status */
-            status?: string | null;
+            status?: components["schemas"]["ConnectorStatus"] | null;
             /** Version */
             version?: number | null;
         };
@@ -2199,7 +2202,11 @@ export interface components {
         UpdateFindingRequest: {
             /** Resolution Note */
             resolution_note?: string | null;
-            status: components["schemas"]["FindingStatus"];
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "acknowledged" | "dismissed";
         };
         /**
          * UpdateMemberRequest
@@ -2296,7 +2303,10 @@ export type $defs = Record<string, never>;
 export interface operations {
     list_companies_route_api_v1_companies_get: {
         parameters: {
-            query?: never;
+            query?: {
+                cursor?: string | null;
+                limit?: number;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -2310,6 +2320,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CompanyListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -2433,6 +2452,8 @@ export interface operations {
         parameters: {
             query?: {
                 include_retired?: boolean;
+                cursor?: string | null;
+                limit?: number;
             };
             header?: never;
             path: {
@@ -2864,7 +2885,10 @@ export interface operations {
     };
     get_connectors_route_api_v1_companies__company_id__connectors_get: {
         parameters: {
-            query?: never;
+            query?: {
+                cursor?: string | null;
+                limit?: number;
+            };
             header?: never;
             path: {
                 company_id: string;
@@ -3062,7 +3086,10 @@ export interface operations {
     };
     get_devices_route_api_v1_companies__company_id__devices_get: {
         parameters: {
-            query?: never;
+            query?: {
+                cursor?: string | null;
+                limit?: number;
+            };
             header?: never;
             path: {
                 company_id: string;
@@ -3191,6 +3218,7 @@ export interface operations {
         parameters: {
             query?: {
                 status?: string | null;
+                cursor?: string | null;
                 limit?: number;
             };
             header?: never;
@@ -3293,6 +3321,7 @@ export interface operations {
         parameters: {
             query?: {
                 status?: string | null;
+                cursor?: string | null;
                 limit?: number;
             };
             header?: never;
@@ -3429,7 +3458,10 @@ export interface operations {
     };
     get_members_route_api_v1_companies__company_id__members_get: {
         parameters: {
-            query?: never;
+            query?: {
+                cursor?: string | null;
+                limit?: number;
+            };
             header?: never;
             path: {
                 company_id: string;
@@ -3530,6 +3562,7 @@ export interface operations {
         parameters: {
             query?: {
                 window_start_at?: string | null;
+                window_end_at?: string | null;
             };
             header?: never;
             path: {
@@ -3596,7 +3629,10 @@ export interface operations {
     };
     get_invites_route_api_v1_companies__company_id__pairing_invites_get: {
         parameters: {
-            query?: never;
+            query?: {
+                cursor?: string | null;
+                limit?: number;
+            };
             header?: never;
             path: {
                 company_id: string;
@@ -4135,7 +4171,10 @@ export interface operations {
     };
     get_secrets_route_api_v1_companies__company_id__secrets_get: {
         parameters: {
-            query?: never;
+            query?: {
+                cursor?: string | null;
+                limit?: number;
+            };
             header?: never;
             path: {
                 company_id: string;
@@ -4271,6 +4310,7 @@ export interface operations {
         parameters: {
             query?: {
                 task_id?: string | null;
+                cursor?: string | null;
                 limit?: number;
             };
             header?: never;
@@ -4369,6 +4409,7 @@ export interface operations {
         parameters: {
             query?: {
                 after_seq?: number;
+                cursor?: string | null;
                 limit?: number;
             };
             header?: never;
@@ -4405,6 +4446,7 @@ export interface operations {
             query?: {
                 status?: string | null;
                 owner_agent_id?: string | null;
+                cursor?: string | null;
                 limit?: number;
             };
             header?: never;
@@ -4646,6 +4688,8 @@ export interface operations {
         parameters: {
             query?: {
                 owner_agent_id?: string | null;
+                cursor?: string | null;
+                limit?: number;
             };
             header?: never;
             path: {
