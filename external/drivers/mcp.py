@@ -15,6 +15,7 @@ import httpx
 
 from external.drivers.http_connector import (
     build_pinned_ip_request,
+    iter_bounded_http_chunks,
     read_bounded_http_body,
     sanitize_outbound_headers,
 )
@@ -135,47 +136,6 @@ def _decode_json_object(raw: bytes, *, retryable: bool) -> dict[str, object]:
     return parsed
 
 
-def _decode_sse_jsonrpc(
-    raw: bytes,
-    *,
-    expected_id: int,
-    retryable: bool,
-) -> dict[str, object]:
-    """Extract the matching JSON-RPC 2.0 response object from a bounded `text/event-stream` body."""
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise ServiceUnavailableError(
-            "mcp_invalid_sse",
-            "MCP server returned non-UTF-8 SSE stream.",
-            retryable=retryable,
-        ) from exc
-
-    data_lines: list[str] = []
-    matched: dict[str, object] | None = None
-    for line in [*text.splitlines(), ""]:
-        if line == "":
-            if not data_lines:
-                continue
-            payload_str = "\n".join(data_lines).strip()
-            data_lines.clear()
-            if not payload_str or payload_str == "[DONE]":
-                continue
-            obj = _decode_json_object(payload_str.encode("utf-8"), retryable=retryable)
-            if obj.get("jsonrpc") == "2.0" and obj.get("id") == expected_id:
-                matched = obj
-                break
-        elif line.startswith("data:"):
-            data_lines.append(line[5:].lstrip(" "))
-    if matched is None:
-        raise ServiceUnavailableError(
-            "mcp_sse_missing_response",
-            f"MCP SSE stream ended without a JSON-RPC response for id={expected_id}.",
-            retryable=retryable,
-        )
-    return matched
-
-
 def _unwrap_mcp_call_envelope(
     parsed: Mapping[str, object],
     *,
@@ -278,31 +238,17 @@ async def _read_sse_jsonrpc_incremental(
     max_response_bytes: int,
     retryable: bool,
 ) -> dict[str, object]:
-    """Incrementally read SSE events and stop immediately once `expected_id` arrives."""
-    if resp.is_stream_consumed:
-        raw_buf = resp.content
-        if len(raw_buf) > max_response_bytes:
-            raise ServiceUnavailableError(
-                "mcp_response_too_large",
-                f"MCP SSE response exceeded {max_response_bytes} bytes.",
-                retryable=retryable,
-            )
-        return _decode_sse_jsonrpc(raw_buf, expected_id=expected_id, retryable=retryable)
-
-    total_bytes = 0
+    """Incrementally read SSE events with bounded raw decompression, stopping at `expected_id`."""
     line_buf = ""
     data_lines: list[str] = []
     decoder = codecs.getincrementaldecoder("utf-8")()
     try:
-        async for raw_chunk in resp.aiter_bytes():
-            total_bytes += len(raw_chunk)
-            if total_bytes > max_response_bytes:
-                raise ServiceUnavailableError(
-                    "mcp_response_too_large",
-                    f"MCP SSE response exceeded {max_response_bytes} bytes.",
-                    retryable=retryable,
-                )
-            line_buf += decoder.decode(raw_chunk, final=False)
+        async for decoded_chunk in iter_bounded_http_chunks(
+            resp,
+            max_response_bytes=max_response_bytes,
+            error_code="mcp_response_too_large",
+        ):
+            line_buf += decoder.decode(decoded_chunk, final=False)
             line_buf, found = _drain_sse_line_buffer(
                 line_buf, data_lines, expected_id=expected_id, retryable=retryable
             )
@@ -398,7 +344,8 @@ async def _initialize_mcp_session(
     base_headers: Mapping[str, str],
     extensions: Mapping[str, object],
     max_response_bytes: int,
-) -> tuple[dict[str, str], str | None]:
+    session_teardown_slot: list[tuple[str, dict[str, str], dict[str, object]]],
+) -> dict[str, str]:
     """Execute Streamable HTTP `initialize` + `notifications/initialized` handshake."""
     init_resp, resp_headers = await _post_jsonrpc_bounded(
         client,
@@ -436,10 +383,9 @@ async def _initialize_mcp_session(
     session_headers["MCP-Protocol-Version"] = proto_ver
     session_id = resp_headers.get("mcp-session-id")
     if session_id and session_id.strip():
-        clean_sid = session_id.strip()
-        session_headers["Mcp-Session-Id"] = clean_sid
-    else:
-        clean_sid = None
+        session_headers["Mcp-Session-Id"] = session_id.strip()
+        # Register teardown BEFORE any further fallible network call (notifications/initialized).
+        session_teardown_slot.append((ip_url, dict(session_headers), dict(extensions)))
 
     async with client.stream(
         "POST",
@@ -449,7 +395,7 @@ async def _initialize_mcp_session(
         extensions=dict(extensions),
     ) as notify_resp:
         _raise_for_mcp_http_status(notify_resp.status_code, post_send_ambiguous=False)
-    return session_headers, clean_sid
+    return session_headers
 
 
 def _extract_mcp_tools_list(
@@ -581,15 +527,14 @@ class McpConnectorDriver:
         dispatched_flag: list[bool],
         session_teardown_slot: list[tuple[str, dict[str, str], dict[str, object]]],
     ) -> tuple[dict[str, object], str]:
-        session_headers, session_id = await _initialize_mcp_session(
+        session_headers = await _initialize_mcp_session(
             client,
             ip_url=ip_url,
             base_headers=base_headers,
             extensions=extensions,
             max_response_bytes=self._config.max_response_bytes,
+            session_teardown_slot=session_teardown_slot,
         )
-        if session_id is not None:
-            session_teardown_slot.append((ip_url, dict(session_headers), dict(extensions)))
         manifest_sha, tool_names = await self._verify_live_manifest(
             client,
             connector=connector,
@@ -702,14 +647,15 @@ class McpConnectorDriver:
                     retryable=not dispatched_flag[0],
                 ) from exc
             finally:
-                # Best-effort DELETE runs OUTSIDE outer total timeout so completed results survive!
+                # Best-effort streaming DELETE runs OUTSIDE outer timeout without buffering body!
                 if session_teardown_slot:
                     td_url, td_headers, td_ext = session_teardown_slot[0]
                     with contextlib.suppress(httpx.HTTPError, OSError, TimeoutError):
-                        async with asyncio.timeout(
-                            min(2.0, self._config.gateway_connect_timeout_seconds)
+                        async with (
+                            asyncio.timeout(min(2.0, self._config.gateway_connect_timeout_seconds)),
+                            client.stream("DELETE", td_url, headers=td_headers, extensions=td_ext),
                         ):
-                            await client.delete(td_url, headers=td_headers, extensions=td_ext)
+                            pass
 
         unwrapped_content, is_error, protocol_error = _unwrap_mcp_call_envelope(
             raw_envelope,

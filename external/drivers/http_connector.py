@@ -23,7 +23,7 @@ from sourdough.security.gateway import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import AsyncIterator, Mapping
 
     from sourdough.foundation.config import RuntimeConfig
     from sourdough.foundation.types import JsonObject
@@ -161,16 +161,16 @@ def _decompress_chunk_into(
     return decomp
 
 
-async def _read_decompressed_bounded(
+async def _iter_decompressed_bounded(
     resp: httpx.Response,
     *,
     encoding: str,
     max_response_bytes: int,
     error_code: str,
-) -> bytes:
+) -> AsyncIterator[bytes]:
     wbits = 16 + zlib.MAX_WBITS if encoding == "gzip" else zlib.MAX_WBITS
     decomp = zlib.decompressobj(wbits)
-    out = bytearray()
+    decoded_total = 0
     wire_total = 0
     max_wire_bytes = max_response_bytes * 2 + 4096
     try:
@@ -181,18 +181,21 @@ async def _read_decompressed_bounded(
                     error_code,
                     f"Compressed external response exceeded {max_wire_bytes} wire bytes.",
                 )
+            piece_out = bytearray()
             decomp = _decompress_chunk_into(
                 decomp,
                 raw_chunk,
-                out,
+                piece_out,
                 encoding=encoding,
                 wbits=wbits,
-                max_response_bytes=max_response_bytes,
+                max_response_bytes=max_response_bytes - decoded_total,
                 error_code=error_code,
             )
-        tail = decomp.flush(max_response_bytes - len(out) + 1)
-        out.extend(tail)
-        if len(out) > max_response_bytes:
+            if piece_out:
+                decoded_total += len(piece_out)
+                yield bytes(piece_out)
+        tail = decomp.flush(max_response_bytes - decoded_total + 1)
+        if decoded_total + len(tail) > max_response_bytes:
             raise PayloadTooLargeError(
                 error_code,
                 f"External response exceeded {max_response_bytes} bytes.",
@@ -202,12 +205,56 @@ async def _read_decompressed_bounded(
                 "invalid_compressed_response",
                 "External compressed response ended incomplete or with trailing bytes.",
             )
+        if tail:
+            yield bytes(tail)
     except zlib.error as exc:
         raise ServiceUnavailableError(
             "invalid_compressed_response",
             "External response contained malformed compressed payload.",
         ) from exc
-    return bytes(out)
+
+
+async def iter_bounded_http_chunks(
+    resp: httpx.Response,
+    *,
+    max_response_bytes: int,
+    error_code: str = "response_too_large",
+    skip_body: bool = False,
+) -> AsyncIterator[bytes]:
+    """Yield decoded HTTP chunks under strict byte caps and bounded incremental decompression."""
+    if skip_body or resp.status_code in {204, 304}:
+        return
+    encoding = _parse_single_content_encoding(resp.headers.get("content-encoding", ""))
+    if resp.is_stream_consumed:
+        # Pre-buffered in-memory responses (e.g., httpx.MockTransport with `json=`/`content=`).
+        raw_buffered = resp.content
+        if len(raw_buffered) > max_response_bytes:
+            raise PayloadTooLargeError(
+                error_code,
+                f"External response exceeded {max_response_bytes} bytes.",
+            )
+        if raw_buffered:
+            yield raw_buffered
+        return
+    if encoding != "identity":
+        async for piece in _iter_decompressed_bounded(
+            resp,
+            encoding=encoding,
+            max_response_bytes=max_response_bytes,
+            error_code=error_code,
+        ):
+            yield piece
+        return
+    total = 0
+    async for raw_chunk in resp.aiter_raw():
+        total += len(raw_chunk)
+        if total > max_response_bytes:
+            raise PayloadTooLargeError(
+                error_code,
+                f"External response exceeded {max_response_bytes} bytes.",
+            )
+        if raw_chunk:
+            yield raw_chunk
 
 
 async def read_bounded_http_body(
@@ -218,34 +265,16 @@ async def read_bounded_http_body(
     skip_body: bool = False,
 ) -> bytes:
     """Read raw wire bytes under strict cap and bounded incremental decompression (anti-OOM)."""
-    if skip_body or resp.status_code in {204, 304}:
-        return b""
-    encoding = _parse_single_content_encoding(resp.headers.get("content-encoding", ""))
-    if resp.is_stream_consumed:
-        # Pre-buffered in-memory responses (e.g., httpx.MockTransport with `json=`/`content=`).
-        raw_buffered = resp.content
-        if len(raw_buffered) > max_response_bytes:
-            raise PayloadTooLargeError(
-                error_code,
-                f"External response exceeded {max_response_bytes} bytes.",
-            )
-        return raw_buffered
-    if encoding != "identity":
-        return await _read_decompressed_bounded(
+    chunks = [
+        piece
+        async for piece in iter_bounded_http_chunks(
             resp,
-            encoding=encoding,
             max_response_bytes=max_response_bytes,
             error_code=error_code,
+            skip_body=skip_body,
         )
-    out = bytearray()
-    async for raw_chunk in resp.aiter_raw():
-        if len(out) + len(raw_chunk) > max_response_bytes:
-            raise PayloadTooLargeError(
-                error_code,
-                f"External response exceeded {max_response_bytes} bytes.",
-            )
-        out.extend(raw_chunk)
-    return bytes(out)
+    ]
+    return b"".join(chunks)
 
 
 def build_pinned_ip_request(

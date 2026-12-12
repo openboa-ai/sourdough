@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 from typing import TYPE_CHECKING
 
@@ -14,6 +15,7 @@ from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.errors import (
     AuthorizationError,
     ConflictError,
+    PayloadTooLargeError,
     ServiceUnavailableError,
     ValidationError,
 )
@@ -418,3 +420,90 @@ def test_mcp_incremental_sse_non_retryable_corrupt_gzip_and_browser_prose() -> N
             )
         )
     assert gz_exc.value.retryable is False
+
+
+class _GzipBombSseStream(httpx.AsyncByteStream):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield gzip.compress(b"data: " + b"A" * 64_000 + b"\n\n")
+
+
+class _UnreadDeleteStream(httpx.AsyncByteStream):
+    def __init__(self, read_flag: list[bool]) -> None:
+        self._read_flag = read_flag
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        self._read_flag[0] = True
+        yield b"X" * 100_000
+
+
+def test_mcp_compressed_sse_cap_streaming_delete_and_init_notify_teardown() -> None:
+    """Verify bounded SSE decompression, non-buffered DELETE, & teardown on notify failure."""
+    manifest: list[dict[str, object]] = [
+        {"name": "ping", "description": "Ping", "inputSchema": {"type": "object"}}
+    ]
+    pin = compute_tool_manifest_sha256(manifest)
+    conn = _make_connector(
+        config={"endpoint": "https://mcp.example.com/rpc", "tool_manifest_sha256": pin}
+    )
+
+    delete_read = [False]
+    delete_sids: list[str | None] = []
+    mode = ["sse_bomb"]
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "DELETE":
+            delete_sids.append(req.headers.get("mcp-session-id"))
+            return httpx.Response(200, stream=_UnreadDeleteStream(delete_read))
+        body = json.loads(req.content.decode("utf-8"))
+        m = body.get("method")
+        if m == "initialize":
+            return httpx.Response(
+                200,
+                headers={"Mcp-Session-Id": "sid-clean-1"},
+                json={"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-03-26"}},
+            )
+        if m == "notifications/initialized":
+            return httpx.Response(503 if mode[0] == "notify_fail" else 202)
+        if m == "tools/list":
+            return httpx.Response(
+                200, json={"jsonrpc": "2.0", "id": 2, "result": {"tools": manifest}}
+            )
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream", "Content-Encoding": "gzip"},
+            stream=_GzipBombSseStream(),
+        )
+
+    drv = McpConnectorDriver(
+        config=_cfg(max_response_bytes=1024),
+        transport=httpx.MockTransport(_handler),
+        resolver=_public_dns,
+    )
+    # 1. Compressed SSE gzip bomb fails closed with PayloadTooLargeError AND DELETE never buffers!
+    with pytest.raises(PayloadTooLargeError) as bomb_err:
+        asyncio.run(
+            drv.invoke_tool(
+                connector=conn,
+                tool_name="ping",
+                arguments={},
+                secret_headers={},
+            )
+        )
+    assert bomb_err.value.code == "mcp_response_too_large"
+    assert delete_sids == ["sid-clean-1"]
+    assert delete_read[0] is False
+
+    # 2. Failure during notifications/initialized STILL fires DELETE for the initialized session!
+    delete_sids.clear()
+    mode[0] = "notify_fail"
+    with pytest.raises(ServiceUnavailableError):
+        asyncio.run(
+            drv.invoke_tool(
+                connector=conn,
+                tool_name="ping",
+                arguments={},
+                secret_headers={},
+            )
+        )
+    assert delete_sids == ["sid-clean-1"]
+    assert delete_read[0] is False
