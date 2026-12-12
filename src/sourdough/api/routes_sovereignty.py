@@ -94,11 +94,37 @@ if TYPE_CHECKING:
 
     from sourdough.api.context import MountedCompany
     from sourdough.company.monitor import BusEvent
+    from sourdough.foundation.clock import Clock
+    from sourdough.platform.db.runtime import SqlWriteHandle
+    from sourdough.security.auth import AuthenticatedCaller
 
 _OWNER_ONLY: frozenset[MemberRole] = frozenset({"owner"})
 _OPERATOR_OR_OWNER: frozenset[MemberRole] = frozenset({"owner", "operator"})
 
 sovereignty_router = APIRouter(prefix="/api/v1/companies/{company_id}", tags=["sovereignty"])
+
+
+def _audit_member(
+    tx: SqlWriteHandle,
+    caller: AuthenticatedCaller,
+    event: str,
+    target: str,
+    trace_id: str,
+    clock: Clock,
+    details: dict[str, object] | None = None,
+) -> None:
+    append_audit_event(
+        tx,
+        actor_type="member",
+        actor_id=caller.member.member_id,
+        device_id=caller.device.device_id,
+        event_name=event,
+        target_ref=target,
+        outcome="succeeded",
+        trace_id=trace_id,
+        clock=clock,
+        details=details,
+    )
 
 
 @sovereignty_router.get("", response_model=CompanySummaryDto)
@@ -266,8 +292,8 @@ async def get_company_export(
         )
     tmp_dir = pathlib.Path(node.config.data_dir) / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        bundle_path = await asyncio.to_thread(
+    export_task = asyncio.create_task(
+        asyncio.to_thread(
             export_company_bundle_to_file,
             company_id=company_id,
             db=mounted.db,
@@ -278,6 +304,18 @@ async def get_company_export(
             blob_store=mounted.blob_store,
             max_bundle_bytes=node.config.max_import_bundle_bytes,
         )
+    )
+
+    def _cleanup_orphan(done_task: asyncio.Task[pathlib.Path]) -> None:
+        if not done_task.cancelled() and done_task.exception() is None:
+            done_task.result().unlink(missing_ok=True)
+        node.release_export_slot()
+
+    try:
+        bundle_path = await asyncio.shield(export_task)
+    except asyncio.CancelledError:
+        export_task.add_done_callback(_cleanup_orphan)
+        raise
     except BaseException:
         node.release_export_slot()
         raise
@@ -659,17 +697,14 @@ async def put_relay_config(
             "UPDATE company SET relay_url = ?, version = version + 1 WHERE singleton = 1;",
             (relay_url,),
         )
-        append_audit_event(
+        _audit_member(
             tx,
-            actor_type="member",
-            actor_id=caller.member.member_id,
-            device_id=caller.device.device_id,
-            event_name="relay.configured",
-            target_ref=company_id,
-            outcome="succeeded",
-            trace_id=ctx.trace_id,
-            clock=node.clock,
-            details={"relay_url": relay_url},
+            caller,
+            "relay.configured",
+            company_id,
+            ctx.trace_id,
+            node.clock,
+            {"relay_url": relay_url},
         )
         comp = get_company(tx)
     await node.configure_company_relay(company_id, comp.relay_url)
@@ -695,17 +730,7 @@ async def delete_relay_config(company_id: str, request: Request) -> JSONResponse
         tx.execute(
             "UPDATE company SET relay_url = NULL, version = version + 1 WHERE singleton = 1;"
         )
-        append_audit_event(
-            tx,
-            actor_type="member",
-            actor_id=caller.member.member_id,
-            device_id=caller.device.device_id,
-            event_name="relay.disconnected",
-            target_ref=company_id,
-            outcome="succeeded",
-            trace_id=ctx.trace_id,
-            clock=node.clock,
-        )
+        _audit_member(tx, caller, "relay.disconnected", company_id, ctx.trace_id, node.clock)
     await node.configure_company_relay(company_id, None)
     return JSONResponse(content={"company_id": company_id, "relay_url": None})
 
@@ -794,17 +819,7 @@ async def patch_member_route(
             if body.role is not None
             else get_member(tx, member_id)
         )
-        append_audit_event(
-            tx,
-            actor_type="member",
-            actor_id=caller.member.member_id,
-            device_id=caller.device.device_id,
-            event_name="member.updated",
-            target_ref=member_id,
-            outcome="succeeded",
-            trace_id=ctx.trace_id,
-            clock=node.clock,
-        )
+        _audit_member(tx, caller, "member.updated", member_id, ctx.trace_id, node.clock)
     return JSONResponse(content=member_to_dict(updated))
 
 
@@ -828,17 +843,7 @@ async def delete_member_route(
             require_step_up=True,
         )
         revoked = revoke_member(tx, member_id=member_id, clock=node.clock)
-        append_audit_event(
-            tx,
-            actor_type="member",
-            actor_id=caller.member.member_id,
-            device_id=caller.device.device_id,
-            event_name="member.revoked",
-            target_ref=member_id,
-            outcome="succeeded",
-            trace_id=ctx.trace_id,
-            clock=node.clock,
-        )
+        _audit_member(tx, caller, "member.revoked", member_id, ctx.trace_id, node.clock)
     return JSONResponse(content=member_to_dict(revoked))
 
 
@@ -881,17 +886,7 @@ async def delete_device_route(
                 )
             caller = upgrade_caller_step_up(tx, caller=caller, node=node, ctx=ctx)
         revoked = revoke_device(tx, device_id=device_id, clock=node.clock)
-        append_audit_event(
-            tx,
-            actor_type="member",
-            actor_id=caller.member.member_id,
-            device_id=caller.device.device_id,
-            event_name="device.revoked",
-            target_ref=device_id,
-            outcome="succeeded",
-            trace_id=ctx.trace_id,
-            clock=node.clock,
-        )
+        _audit_member(tx, caller, "device.revoked", device_id, ctx.trace_id, node.clock)
     return JSONResponse(content=device_to_dict(revoked))
 
 
@@ -909,15 +904,18 @@ async def get_invites_route(company_id: str, request: Request) -> PagedListRespo
         )
     items: list[dict[str, object]] = [
         {
-            "invite_id": str(r["invite_id"]),
-            "target_member_id": r["target_member_id"],
-            "invited_role": r["invited_role"],
-            "invited_display_name": r["invited_display_name"],
-            "created_by_member_id": str(r["created_by_member_id"]),
-            "expires_at": str(r["expires_at"]),
-            "consumed_at": r["consumed_at"],
-            "revoked_at": r["revoked_at"],
-            "created_at": str(r["created_at"]),
+            k: r[k]
+            for k in (
+                "invite_id",
+                "target_member_id",
+                "invited_role",
+                "invited_display_name",
+                "created_by_member_id",
+                "expires_at",
+                "consumed_at",
+                "revoked_at",
+                "created_at",
+            )
         }
         for r in page.items
     ]
@@ -959,17 +957,7 @@ async def post_invite_route(
             invited_role=body.invited_role,
             invited_display_name=body.invited_display_name,
         )
-        append_audit_event(
-            tx,
-            actor_type="member",
-            actor_id=caller.member.member_id,
-            device_id=caller.device.device_id,
-            event_name="pairing_invite.created",
-            target_ref=inv.invite_id,
-            outcome="succeeded",
-            trace_id=ctx.trace_id,
-            clock=node.clock,
-        )
+        _audit_member(tx, caller, "pairing_invite.created", inv.invite_id, ctx.trace_id, node.clock)
     out = invite_to_dict(inv)
     out["token"] = raw_token
     return JSONResponse(status_code=201, content=out)
