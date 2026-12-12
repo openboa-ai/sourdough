@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
+import fcntl
 import getpass
 import json
 import os
@@ -30,7 +32,7 @@ from sourdough.security.crypto import (
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
 _STEPUP_ENVELOPE_AAD = b"sourdough-cli-stepup-v1"
 _SCRYPT_N = 1 << 15
@@ -165,31 +167,48 @@ def _prompt_passphrase(prompt: str, *, confirm: bool = False) -> str:
     return pw
 
 
+@contextlib.contextmanager
+def _identity_dir_lock(data_dir: pathlib.Path) -> Iterator[None]:
+    """Acquire exclusive advisory lock serializing key file creation across CLI processes."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = data_dir / ".identity.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def ensure_encrypted_step_up_key(
     data_dir: pathlib.Path,
     *,
     passphrase_provider: Callable[[str], str] | None = None,
 ) -> tuple[pathlib.Path, str]:
-    """Load public key from `<data_dir>/stepup.key.enc`, or create it encrypted at rest."""
+    """Load public key from `<data_dir>/stepup.key.enc`, or create it atomically encrypted."""
     enc_path = data_dir / "stepup.key.enc"
-    if enc_path.is_file():
-        loaded = json.loads(enc_path.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict) and isinstance(loaded.get("public_key_ed25519"), str):
-            return enc_path, loaded["public_key_ed25519"]
-        raise SystemExit(f"Corrupted encrypted step-up key envelope at {enc_path}.")
-    kp = generate_ed25519_keypair()
-    pw = (
-        passphrase_provider("create")
-        if passphrase_provider is not None
-        else _prompt_passphrase("Set passphrase for local-dev step-up key: ", confirm=True)
-    )
-    envelope = encrypt_step_up_key_envelope(
-        private_key_b64u=kp.private_key_b64u,
-        public_key_b64u=kp.public_key_b64u,
-        passphrase=pw,
-    )
-    write_file_0600(enc_path, json.dumps(envelope, indent=2, sort_keys=True) + "\n")
-    return enc_path, kp.public_key_b64u
+    with _identity_dir_lock(data_dir):
+        if enc_path.is_file():
+            loaded = json.loads(enc_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and isinstance(loaded.get("public_key_ed25519"), str):
+                return enc_path, loaded["public_key_ed25519"]
+            raise SystemExit(f"Corrupted encrypted step-up key envelope at {enc_path}.")
+        kp = generate_ed25519_keypair()
+        pw = (
+            passphrase_provider("create")
+            if passphrase_provider is not None
+            else _prompt_passphrase("Set passphrase for local-dev step-up key: ", confirm=True)
+        )
+        envelope = encrypt_step_up_key_envelope(
+            private_key_b64u=kp.private_key_b64u,
+            public_key_b64u=kp.public_key_b64u,
+            passphrase=pw,
+        )
+        write_file_0600(enc_path, json.dumps(envelope, indent=2, sort_keys=True) + "\n")
+        return enc_path, kp.public_key_b64u
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,24 +228,25 @@ class CliIdentity:
 
 
 def load_or_create_cli_identity(data_dir: pathlib.Path) -> CliIdentity:
-    """Load/generate `device.key` (`0600`) and read only public metadata of `stepup.key.enc`."""
+    """Atomically load/create `device.key` (`0600`) and read `stepup.key.enc` metadata."""
     dev_path = data_dir / "device.key"
-    if dev_path.is_file():
-        priv = dev_path.read_text(encoding="utf-8").strip()
-        pub = ed25519_public_from_private(priv)
-    else:
-        kp = generate_ed25519_keypair()
-        write_file_0600(dev_path, kp.private_key_b64u + "\n")
-        priv, pub = kp.private_key_b64u, kp.public_key_b64u
-
     enc_path = data_dir / "stepup.key.enc"
-    su_pub: str | None = None
-    su_path: pathlib.Path | None = None
-    if enc_path.is_file():
-        loaded = json.loads(enc_path.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict) and isinstance(loaded.get("public_key_ed25519"), str):
-            su_pub = loaded["public_key_ed25519"]
-            su_path = enc_path
+    with _identity_dir_lock(data_dir):
+        if dev_path.is_file():
+            priv = dev_path.read_text(encoding="utf-8").strip()
+            pub = ed25519_public_from_private(priv)
+        else:
+            kp = generate_ed25519_keypair()
+            write_file_0600(dev_path, kp.private_key_b64u + "\n")
+            priv, pub = kp.private_key_b64u, kp.public_key_b64u
+
+        su_pub: str | None = None
+        su_path: pathlib.Path | None = None
+        if enc_path.is_file():
+            loaded = json.loads(enc_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and isinstance(loaded.get("public_key_ed25519"), str):
+                su_pub = loaded["public_key_ed25519"]
+                su_path = enc_path
     return CliIdentity(
         private_key_b64u=priv,
         public_key_b64u=pub,
@@ -375,24 +395,68 @@ class SignedApiClient:
             hdrs.update(extra)
         return hdrs
 
-    def _produce_step_up_assertion(self, challenge: dict[str, object], digest: str) -> str:
+    def _lookup_enrolled_step_up_kind(self, company_id: str) -> str | None:
+        """Query company devices to determine this CLI device's enrolled step-up kind."""
+        cursor: str | None = None
+        for _ in range(20):
+            params: dict[str, str] = {"limit": "200"}
+            if cursor:
+                params["cursor"] = cursor
+            path = f"/api/v1/companies/{company_id}/devices?{urllib.parse.urlencode(params)}"
+            status, payload = self.request_json("GET", path, scope=company_id)
+            if status != 200:
+                return None
+            items = payload.get("items")
+            if not isinstance(items, list):
+                return None
+            for item in items:
+                if (
+                    isinstance(item, dict)
+                    and item.get("key_fingerprint_sha256") == self.identity.fingerprint_sha256
+                    and item.get("revoked_at") is None
+                ):
+                    kind = item.get("step_up_credential_kind")
+                    return kind if isinstance(kind, str) else None
+            next_cur = payload.get("next_cursor")
+            if not payload.get("has_more") or not isinstance(next_cur, str) or not next_cur:
+                break
+            cursor = next_cur
+        return None
+
+    def _unlock_local_dev_step_up_key(self) -> str:
+        if self.identity.step_up_private_key_b64u is not None:
+            return self.identity.step_up_private_key_b64u
+        if not (is_loopback_url(self.base_url) and self.identity.step_up_key_path is not None):
+            raise SystemExit(
+                "This device is enrolled with local_dev_key, but no loopback encrypted "
+                "stepup.key.enc is available to unlock."
+            )
+        loaded = json.loads(self.identity.step_up_key_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise SystemExit("Corrupted encrypted step-up key envelope.")
+        pw = (
+            self._passphrase_provider("unlock")
+            if self._passphrase_provider is not None
+            else _prompt_passphrase("Unlock local-dev step-up key passphrase: ", confirm=False)
+        )
+        try:
+            return decrypt_step_up_key_envelope(loaded, pw)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+
+    def _produce_step_up_assertion(
+        self, challenge: dict[str, object], digest: str, *, company_id: str
+    ) -> str:
         if self._step_up_assertion_provider is not None:
             return self._step_up_assertion_provider(challenge)
-        if self.identity.step_up_private_key_b64u is not None:
-            return sign_ed25519(self.identity.step_up_private_key_b64u, digest.encode("ascii"))
-        if is_loopback_url(self.base_url) and self.identity.step_up_key_path is not None:
-            loaded = json.loads(self.identity.step_up_key_path.read_text(encoding="utf-8"))
-            if not isinstance(loaded, dict):
-                raise SystemExit("Corrupted encrypted step-up key envelope.")
-            pw = (
-                self._passphrase_provider("unlock")
-                if self._passphrase_provider is not None
-                else _prompt_passphrase("Unlock local-dev step-up key passphrase: ", confirm=False)
+        enrolled_kind = self._lookup_enrolled_step_up_kind(company_id)
+        if enrolled_kind == "none":
+            raise SystemExit(
+                "This CLI device is enrolled with step_up_credential_kind='none' and cannot "
+                "complete step-up verification; enroll a step-up capable owner device."
             )
-            try:
-                priv = decrypt_step_up_key_envelope(loaded, pw)
-            except ValueError as exc:
-                raise SystemExit(str(exc)) from exc
+        if enrolled_kind == "local_dev_key":
+            priv = self._unlock_local_dev_step_up_key()
             return sign_ed25519(priv, digest.encode("ascii"))
         if sys.stdin.isatty():
             sys.stderr.write(
@@ -432,6 +496,8 @@ class SignedApiClient:
                 else b""
             )
         )
+        req = self._client.build_request(method.upper(), path_and_query, content=body_bytes)
+        wire_target = req.url.raw_path.decode("ascii")
         hdrs_extra: dict[str, str] = dict(extra_headers or {})
         if json_body is not None:
             hdrs_extra.setdefault("Content-Type", "application/json")
@@ -444,7 +510,7 @@ class SignedApiClient:
                 scope=step_up_company_id,
                 json_body={
                     "method": method.upper(),
-                    "path_and_query": path_and_query,
+                    "path_and_query": wire_target,
                     "body_sha256": sha256_hex(body_bytes),
                     "confirm_slug_header": confirm_slug,
                 },
@@ -457,20 +523,21 @@ class SignedApiClient:
                 or not isinstance(digest, str)
             ):
                 return chg_status, chg_data
-            assertion = self._produce_step_up_assertion(chg_data, digest)
+            assertion = self._produce_step_up_assertion(
+                chg_data, digest, company_id=step_up_company_id
+            )
             hdrs_extra["X-Sourdough-Step-Up-Challenge"] = challenge_id
             hdrs_extra["X-Sourdough-Step-Up-Assertion"] = assertion
 
         hdrs = self.signed_headers(
             scope=scope,
             method=method,
-            path_and_query=path_and_query,
+            path_and_query=wire_target,
             body=body_bytes,
             extra=hdrs_extra,
         )
-        resp = self._client.request(
-            method.upper(), path_and_query, content=body_bytes, headers=hdrs
-        )
+        req.headers.update(hdrs)
+        resp = self._client.send(req)
         try:
             parsed = resp.json()
             data = parsed if isinstance(parsed, dict) else {"value": parsed}
@@ -486,13 +553,16 @@ class SignedApiClient:
         scope: str,
     ) -> tuple[int, bytes]:
         """Execute signed binary download (e.g. `/export` or `/blobs`)."""
+        req = self._client.build_request(method.upper(), path_and_query)
+        wire_target = req.url.raw_path.decode("ascii")
         hdrs = self.signed_headers(
             scope=scope,
             method=method,
-            path_and_query=path_and_query,
+            path_and_query=wire_target,
             body=b"",
         )
-        resp = self._client.request(method.upper(), path_and_query, headers=hdrs)
+        req.headers.update(hdrs)
+        resp = self._client.send(req)
         return resp.status_code, resp.content
 
     def post_unsigned(

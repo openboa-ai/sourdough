@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 from typing import TYPE_CHECKING
 
@@ -18,7 +19,12 @@ from sourdough.composition.cli_client import (
     load_or_create_cli_identity,
     resolve_step_up_enrollment,
 )
-from sourdough.security.crypto import generate_ed25519_keypair, verify_ed25519
+from sourdough.foundation.types import sha256_hex
+from sourdough.security.crypto import (
+    canonical_http_signing_payload,
+    generate_ed25519_keypair,
+    verify_ed25519,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -124,6 +130,21 @@ def test_signed_api_client_unlocks_encrypted_stepup_per_request_and_supports_web
     seen_assertions: list[str] = []
 
     def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/devices"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "key_fingerprint_sha256": ident.fingerprint_sha256,
+                            "step_up_credential_kind": "local_dev_key",
+                            "revoked_at": None,
+                        }
+                    ],
+                    "has_more": False,
+                    "next_cursor": None,
+                },
+            )
         if request.url.path.endswith("/auth/challenge"):
             return httpx.Response(
                 200,
@@ -175,3 +196,144 @@ def test_signed_api_client_unlocks_encrypted_stepup_per_request_and_supports_web
     assert body2["ok"] is True
     assert seen_assertions[-1] == "webauthn:chg_1"
     remote_client.close()
+
+    # Loopback device enrolled as webauthn_uv must NOT prompt for unrelated stepup.key.enc!
+    def _webauthn_loopback_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/devices"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "key_fingerprint_sha256": ident.fingerprint_sha256,
+                            "step_up_credential_kind": "webauthn_uv",
+                            "revoked_at": None,
+                        }
+                    ],
+                    "has_more": False,
+                    "next_cursor": None,
+                },
+            )
+        if request.url.path.endswith("/auth/challenge"):
+            return httpx.Response(
+                200,
+                json={"challenge_id": "chg_wa", "canonical_digest_sha256": "e" * 64},
+            )
+        return httpx.Response(200, json={"ok": True})
+
+    wa_loopback = SignedApiClient(
+        base_url="http://127.0.0.1:4310",
+        identity=ident,
+        transport=httpx.MockTransport(_webauthn_loopback_handler),
+        passphrase_provider=lambda _c: (_ for _ in ()).throw(AssertionError("should not unlock")),
+    )
+    with pytest.raises(SystemExit, match="webauthn_uv"):
+        wa_loopback.request_json(
+            "POST",
+            "/api/v1/companies/cmp_1/resume",
+            scope="cmp_1",
+            json_body={"reason": "go"},
+            step_up_company_id="cmp_1",
+        )
+    wa_loopback.close()
+
+
+def test_signed_api_client_signs_encoded_wire_target(tmp_path: Path) -> None:
+    """Verify HTTPX percent-encoded targets are signed in request_json, request_bytes & step-up."""
+    ensure_encrypted_step_up_key(tmp_path, passphrase_provider=lambda _c: "unlock-pw")
+    ident = load_or_create_cli_identity(tmp_path)
+    signed_targets: list[str] = []
+    challenge_targets: list[str] = []
+
+    def _space_handler(request: httpx.Request) -> httpx.Response:
+        raw_target = request.url.raw_path.decode("ascii")
+        payload = canonical_http_signing_payload(
+            scope="cmp_1",
+            method=request.method,
+            path_and_query=raw_target,
+            timestamp_s=request.headers["X-Sourdough-Timestamp"],
+            nonce=request.headers["X-Sourdough-Nonce"],
+            body_sha256=sha256_hex(request.content),
+        )
+        assert verify_ed25519(
+            ident.public_key_b64u, payload, request.headers["X-Sourdough-Signature"]
+        )
+        if request.url.path.endswith("/devices"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "key_fingerprint_sha256": ident.fingerprint_sha256,
+                            "step_up_credential_kind": "local_dev_key",
+                            "revoked_at": None,
+                        }
+                    ],
+                    "has_more": False,
+                    "next_cursor": None,
+                },
+            )
+        if request.url.path.endswith("/auth/challenge"):
+            chg_req = json.loads(request.content.decode("utf-8"))
+            challenge_targets.append(str(chg_req["path_and_query"]))
+            return httpx.Response(
+                200,
+                json={"challenge_id": "chg_sp", "canonical_digest_sha256": "f" * 64},
+            )
+        signed_targets.append(raw_target)
+        if request.url.path.endswith("/blobs"):
+            return httpx.Response(200, content=b"blob-bytes")
+        return httpx.Response(200, json={"target": raw_target})
+
+    space_client = SignedApiClient(
+        base_url="http://127.0.0.1:4310",
+        identity=ident,
+        transport=httpx.MockTransport(_space_handler),
+        passphrase_provider=lambda _c: "unlock-pw",
+    )
+    sc, _sb = space_client.request_json(
+        "GET",
+        "/api/v1/companies/cmp_1/workspace/file?path=notes/my file.md",
+        scope="cmp_1",
+    )
+    assert sc == 200
+    bc, raw_blob = space_client.request_bytes(
+        "GET",
+        "/api/v1/companies/cmp_1/blobs?name=report final.pdf",
+        scope="cmp_1",
+    )
+    assert bc == 200
+    assert raw_blob == b"blob-bytes"
+    sc2, _sb2 = space_client.request_json(
+        "POST",
+        "/api/v1/companies/cmp_1/workspace/file?path=notes/my file.md",
+        scope="cmp_1",
+        json_body={"body": "hi"},
+        step_up_company_id="cmp_1",
+    )
+    assert sc2 == 200
+    assert signed_targets == [
+        "/api/v1/companies/cmp_1/workspace/file?path=notes/my%20file.md",
+        "/api/v1/companies/cmp_1/blobs?name=report%20final.pdf",
+        "/api/v1/companies/cmp_1/workspace/file?path=notes/my%20file.md",
+    ]
+    assert challenge_targets == ["/api/v1/companies/cmp_1/workspace/file?path=notes/my%20file.md"]
+    space_client.close()
+
+
+def test_concurrent_identity_and_step_up_creation_is_atomic(tmp_path: Path) -> None:
+    """Verify concurrent CLI initializations converge on one persisted keypair without clobber."""
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        ident_futs = [pool.submit(load_or_create_cli_identity, tmp_path) for _ in range(4)]
+        idents = [f.result() for f in ident_futs]
+        stepup_futs = [
+            pool.submit(ensure_encrypted_step_up_key, tmp_path, passphrase_provider=lambda _c: "pw")
+            for _ in range(4)
+        ]
+        stepups = [f.result() for f in stepup_futs]
+
+    assert len({i.private_key_b64u for i in idents}) == 1
+    assert len({pub for _path, pub in stepups}) == 1
+    reloaded = load_or_create_cli_identity(tmp_path)
+    assert reloaded.private_key_b64u == idents[0].private_key_b64u
+    assert reloaded.step_up_public_key_b64u == stepups[0][1]
