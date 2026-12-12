@@ -5,10 +5,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import json
 import os
 import struct
 from dataclasses import dataclass
+from typing import Literal
 
 import cbor2
 from cryptography.exceptions import InvalidSignature, InvalidTag
@@ -17,6 +17,8 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519, x25519
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from pydantic import BaseModel, ConfigDict, Field
+from pydantic import ValidationError as PydanticValidationError
 
 from sourdough.foundation.errors import AuthenticationError, BadRequestError, ValidationError
 from sourdough.foundation.types import sha256_hex
@@ -288,6 +290,44 @@ def extract_cose_ed25519_public_key_b64u(cose_b64u: str) -> str | None:
     return None
 
 
+class WebAuthnAssertionInput(BaseModel):
+    """Typed boundary model for an incoming WebAuthn assertion payload."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True, populate_by_name=True)
+
+    authenticator_data: str = Field(alias="authenticatorData", min_length=1)
+    client_data_json: str = Field(alias="clientDataJSON", min_length=1)
+    signature: str = Field(min_length=1)
+
+
+class WebAuthnClientData(BaseModel):
+    """Typed boundary model for decoded WebAuthn `clientDataJSON`."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    type: Literal["webauthn.get"]
+    challenge: str = Field(min_length=1)
+    origin: str = Field(min_length=1)
+
+
+def parse_webauthn_assertion(assertion_json: str) -> WebAuthnAssertionInput:
+    """Parse untrusted WebAuthn assertion JSON at the boundary into a typed model."""
+    try:
+        return WebAuthnAssertionInput.model_validate_json(assertion_json)
+    except PydanticValidationError as exc:
+        raise AuthenticationError(
+            "step_up_invalid", "Malformed or incomplete WebAuthn step-up assertion."
+        ) from exc
+
+
+def parse_webauthn_client_data(client_data_raw: bytes) -> WebAuthnClientData:
+    """Parse raw `clientDataJSON` bytes into a typed model while keeping original bytes intact."""
+    try:
+        return WebAuthnClientData.model_validate_json(client_data_raw)
+    except PydanticValidationError as exc:
+        raise AuthenticationError("step_up_invalid", "Invalid WebAuthn clientDataJSON.") from exc
+
+
 @dataclass(frozen=True, slots=True)
 class WebAuthnVerificationResult:
     """Verified WebAuthn assertion metadata including updated monotonic sign count."""
@@ -300,7 +340,7 @@ class WebAuthnVerificationResult:
 def verify_webauthn_uv_assertion(
     *,
     cose_public_key_b64u: str,
-    assertion_json: str,
+    assertion_json: str | WebAuthnAssertionInput,
     expected_canonical_digest_sha256: str,
     prev_sign_count: int,
     expected_rp_id: str | None = None,
@@ -309,10 +349,14 @@ def verify_webauthn_uv_assertion(
     expected_origins: frozenset[str] | None = None,
 ) -> WebAuthnVerificationResult:
     """Verify WebAuthn assertion enforcing UP=1, UV=1, challenge binding, COSE sig, sign_count."""
-    parsed = _parse_webauthn_json(assertion_json)
-    auth_data = b64u_decode(parsed["authenticatorData"])
-    client_data_raw = b64u_decode(parsed["clientDataJSON"])
-    signature = b64u_decode(parsed["signature"])
+    parsed = (
+        assertion_json
+        if isinstance(assertion_json, WebAuthnAssertionInput)
+        else parse_webauthn_assertion(assertion_json)
+    )
+    auth_data = b64u_decode(parsed.authenticator_data)
+    client_data_raw = b64u_decode(parsed.client_data_json)
+    signature = b64u_decode(parsed.signature)
 
     if len(auth_data) < _MIN_AUTH_DATA_LEN:
         raise AuthenticationError("step_up_invalid", "WebAuthn authenticatorData too short.")
@@ -341,8 +385,9 @@ def verify_webauthn_uv_assertion(
             "WebAuthn authenticator sign_count did not advance monotonically.",
         )
 
+    client_data = parse_webauthn_client_data(client_data_raw)
     origin = _verify_client_data(
-        client_data_raw,
+        client_data,
         expected_canonical_digest_sha256=expected_canonical_digest_sha256,
         expected_origin=expected_origin,
         expected_origins=expected_origins,
@@ -356,64 +401,30 @@ def verify_webauthn_uv_assertion(
     )
 
 
-def _parse_webauthn_json(assertion_json: str) -> dict[str, str]:
-    try:
-        loaded = json.loads(assertion_json)
-    except json.JSONDecodeError as exc:
-        raise AuthenticationError("step_up_invalid", "Malformed step-up assertion JSON.") from exc
-    if not isinstance(loaded, dict):
-        raise AuthenticationError("step_up_invalid", "Step-up assertion must be a JSON object.")
-    out: dict[str, str] = {}
-    for key in ("authenticatorData", "clientDataJSON", "signature"):
-        val = loaded.get(key)
-        if not isinstance(val, str) or not val:
-            raise AuthenticationError(
-                "step_up_invalid",
-                f"Missing required WebAuthn assertion field '{key}'.",
-            )
-        out[key] = val
-    return out
-
-
 def _verify_client_data(
-    client_data_raw: bytes,
+    client_data: WebAuthnClientData,
     *,
     expected_canonical_digest_sha256: str,
     expected_origin: str | None,
     expected_origins: frozenset[str] | None = None,
 ) -> str:
-    try:
-        client_data = json.loads(client_data_raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise AuthenticationError("step_up_invalid", "Invalid WebAuthn clientDataJSON.") from exc
-    if not isinstance(client_data, dict):
-        raise AuthenticationError("step_up_invalid", "Malformed WebAuthn clientDataJSON.")
-    if client_data.get("type") != "webauthn.get":
-        raise AuthenticationError("step_up_invalid", "WebAuthn type must be 'webauthn.get'.")
-    challenge = client_data.get("challenge")
     expected_b64u = b64u_encode(expected_canonical_digest_sha256.encode("ascii"))
-    if not isinstance(challenge, str) or challenge not in {
-        expected_canonical_digest_sha256,
-        expected_b64u,
-    }:
+    if client_data.challenge not in {expected_canonical_digest_sha256, expected_b64u}:
         raise AuthenticationError("step_up_challenge_mismatch", "WebAuthn challenge mismatch.")
-    origin = client_data.get("origin")
-    if not isinstance(origin, str) or not origin:
-        raise AuthenticationError("step_up_invalid", "Missing WebAuthn origin.")
     allowed_origins: set[str] = set()
     if expected_origin is not None:
         allowed_origins.add(expected_origin.rstrip("/"))
     if expected_origins is not None:
         allowed_origins.update(o.rstrip("/") for o in expected_origins)
-    if allowed_origins and origin.rstrip("/") not in allowed_origins:
+    if allowed_origins and client_data.origin.rstrip("/") not in allowed_origins:
         raise AuthenticationError("step_up_origin_mismatch", "WebAuthn origin mismatch.")
-    return origin
+    return client_data.origin
 
 
 def _verify_cose_signature(cose_b64u: str, signed_data: bytes, signature: bytes) -> None:
     try:
         cose = cbor2.loads(b64u_decode(cose_b64u))
-    except Exception as exc:
+    except (ValueError, cbor2.CBORDecodeError) as exc:
         raise AuthenticationError("step_up_invalid", "Corrupt COSE public key.") from exc
     if not isinstance(cose, dict):
         raise AuthenticationError("step_up_invalid", "COSE public key must decode to a map.")
