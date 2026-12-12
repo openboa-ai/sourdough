@@ -57,24 +57,17 @@ function AuditQueryGate<T>(p: {
       {p.query.error?.message ?? `Failed to load ${p.label}.`}
     </Notice>
   ) : null;
-  return p.query.items.length > 0 ? (
-    err ? (
-      <Stack gap={12}>
-        {err}
-        {p.children}
-      </Stack>
-    ) : (
-      p.children
-    )
+  return p.query.hasData ? (
+    <Stack gap={12}>
+      {err}
+      {p.children}
+    </Stack>
   ) : (
-    (err ??
-      (p.query.isPending ? (
-        <Surface variant="raised" className="sd-panel">
-          <Text variant="meta">{`Loading ${p.label}…`}</Text>
-        </Surface>
-      ) : (
-        p.children
-      )))
+    (err ?? (
+      <Surface variant="raised" className="sd-panel">
+        <Text variant="meta">{`Loading ${p.label}…`}</Text>
+      </Surface>
+    ))
   );
 }
 
@@ -171,15 +164,17 @@ function ProposalsTab(p: {
   );
 }
 
+interface ReconcileInput {
+  readonly actionId: string;
+  readonly outcome: "confirmed" | "failed";
+  readonly upstreamRef: string;
+  readonly note: string;
+}
+
 function ExternalActionsTab(p: {
   readonly query: CursorListState<ExternalActionItem>;
   readonly disconnected: boolean;
-  readonly onReconcile: (input: {
-    readonly actionId: string;
-    readonly outcome: "confirmed" | "failed";
-    readonly upstreamRef: string;
-    readonly note: string;
-  }) => Promise<boolean>;
+  readonly onReconcile: (input: ReconcileInput) => Promise<boolean>;
 }) {
   const actions = p.query.items;
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -227,22 +222,22 @@ function ExternalActionsTab(p: {
               />
             </Inline>
             <ButtonGroup label="Reconcile decision">
-              {(
-                [
-                  ["confirmed", "filled", "brand", "Confirm Succeeded"],
-                  ["failed", "soft", "danger", "Confirm Failed"],
-                ] as const
-              ).map(([outcome, emphasis, tone, label]) => (
-                <Button
-                  key={outcome}
-                  emphasis={emphasis}
-                  tone={tone}
-                  disabled={p.disconnected || busy}
-                  onClick={() => void submit(outcome)}
-                >
-                  {label}
-                </Button>
-              ))}
+              <Button
+                emphasis="filled"
+                tone="brand"
+                disabled={p.disconnected || busy}
+                onClick={() => void submit("confirmed")}
+              >
+                Confirm Succeeded
+              </Button>
+              <Button
+                emphasis="soft"
+                tone="danger"
+                disabled={p.disconnected || busy}
+                onClick={() => void submit("failed")}
+              >
+                Confirm Failed
+              </Button>
               <Button emphasis="quiet" onClick={() => selectAction(null)}>
                 Cancel
               </Button>
@@ -340,9 +335,7 @@ function AuditLogTab({ query }: { readonly query: CursorListState<AuditItem> }) 
   );
 }
 
-const INITIAL_CURSOR: string | null = null;
-const EMPTY_CURSOR_PAGE = { items: [], next_cursor: null, has_more: false } as const;
-
+const NO_CURSOR: string | null = null;
 function useAuditCursorList<T>(
   cid: string | null,
   key: readonly unknown[],
@@ -354,16 +347,16 @@ function useAuditCursorList<T>(
   const q = useInfiniteQuery({
     queryKey: key,
     enabled: cid !== null,
-    initialPageParam: INITIAL_CURSOR,
+    initialPageParam: NO_CURSOR,
     queryFn: ({ pageParam, signal }) =>
       cid
         ? load(cid, { cursor: pageParam, limit: 50, signal })
-        : Promise.resolve(EMPTY_CURSOR_PAGE),
+        : Promise.reject(new Error("No company")),
     getNextPageParam: (pg) => (pg.has_more ? pg.next_cursor : undefined),
   });
   return {
     items: (q.data?.pages ?? []).flatMap((pg) => pg.items),
-    isPending: q.isPending,
+    hasData: q.data !== undefined,
     isError: q.isError,
     error: q.error,
     hasMore: q.hasNextPage,
@@ -403,12 +396,7 @@ export function AuditWorkspace() {
     );
   }
   const unknownCount = actionsQ.items.filter((a) => a.status === "unknown").length;
-  const reconcile = async (i: {
-    readonly actionId: string;
-    readonly outcome: "confirmed" | "failed";
-    readonly upstreamRef: string;
-    readonly note: string;
-  }): Promise<boolean> => {
+  const reconcile = async (i: ReconcileInput): Promise<boolean> => {
     setFeedback(null);
     try {
       await client.reconcileExternalAction(companyId, i.actionId, {

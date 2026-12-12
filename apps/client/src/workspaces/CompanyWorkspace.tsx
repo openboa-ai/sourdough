@@ -1,7 +1,6 @@
 import {
   Badge,
   Button,
-  ButtonGroup,
   EmptyResult,
   Heading,
   Inline,
@@ -17,7 +16,7 @@ import {
   TextField,
 } from "@openboa/yogurt";
 import { FreeCultureTray, LivingCultureAvatar } from "@openboa/yogurt/agent-kit";
-import { useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { type ReactNode, useState } from "react";
 import type { CursorPage } from "../api/client";
 import type {
@@ -30,7 +29,6 @@ import { useSovereignNode } from "../state/nodeStore";
 
 interface QueryLike<T = unknown> {
   readonly data: T | undefined;
-  readonly isPending: boolean;
   readonly isError: boolean;
   readonly error: Error | null;
   readonly refetch: () => unknown;
@@ -55,14 +53,10 @@ function QueryGate(p: {
     </Notice>
   ) : null;
   return p.query.data !== undefined ? (
-    err ? (
-      <Stack gap={12}>
-        {err}
-        {p.children}
-      </Stack>
-    ) : (
-      p.children
-    )
+    <Stack gap={12}>
+      {err}
+      {p.children}
+    </Stack>
   ) : (
     (err ?? (
       <Surface variant="raised" className="sd-panel">
@@ -170,16 +164,14 @@ function AgentRow(p: {
       inlineMeta={<Badge tone={active ? "success" : "warning"}>{a.status}</Badge>}
       actions={
         action ? (
-          <ButtonGroup label={`Controls for ${a.slug}`}>
-            <Button
-              emphasis="soft"
-              size="compact"
-              disabled={p.isDisconnected || (!active && p.isPaused)}
-              onClick={() => p.onMutate(a.agent_id, action)}
-            >
-              {active ? "Pause" : "Resume"}
-            </Button>
-          </ButtonGroup>
+          <Button
+            emphasis="soft"
+            size="compact"
+            disabled={p.isDisconnected || (!active && p.isPaused)}
+            onClick={() => p.onMutate(a.agent_id, action)}
+          >
+            {active ? "Pause" : "Resume"}
+          </Button>
         ) : null
       }
     />
@@ -189,7 +181,11 @@ function AgentRow(p: {
 function AgentsTab(p: {
   readonly isPaused: boolean;
   readonly isDisconnected: boolean;
-  readonly query: QueryLike<CursorPage<AgentItem>>;
+  readonly query: QueryLike<{ readonly pages: readonly CursorPage<AgentItem>[] }> & {
+    readonly hasNextPage: boolean;
+    readonly isFetchingNextPage: boolean;
+    readonly fetchNextPage: () => unknown;
+  };
   readonly onCreate: (input: {
     readonly slug: string;
     readonly name: string;
@@ -198,7 +194,7 @@ function AgentsTab(p: {
   }) => Promise<boolean>;
   readonly onMutate: (agentId: string, action: "pause" | "resume") => void;
 }) {
-  const agents = p.query.data?.items ?? [];
+  const agents = (p.query.data?.pages ?? []).flatMap((pg) => pg.items);
   const [slug, setSlug] = useState("");
   const [name, setName] = useState("");
   const [role, setRole] = useState("");
@@ -286,8 +282,18 @@ function AgentsTab(p: {
                   />
                 ))}
               </List>
-              {p.query.data?.has_more ? (
-                <Text variant="meta">Partial coverage: additional agents exist.</Text>
+              {p.query.hasNextPage ? (
+                <Inline justify="between" align="center" wrap gap={8}>
+                  <Text variant="meta">Partial coverage: more agents available.</Text>
+                  <Button
+                    emphasis="quiet"
+                    size="compact"
+                    pending={p.query.isFetchingNextPage}
+                    onClick={() => void p.query.fetchNextPage()}
+                  >
+                    Load more agents
+                  </Button>
+                </Inline>
               ) : null}
             </Stack>
           )}
@@ -377,6 +383,7 @@ function WorkspaceTab(p: {
   );
 }
 
+const NO_CURSOR: string | null = null;
 function useCompanyQuery<T>(
   cid: string | null,
   key: readonly unknown[],
@@ -407,9 +414,16 @@ export function CompanyWorkspace() {
     tab === "workspace",
     (id, s) => client.getWorkspaceFile(id, selectedPath, s),
   );
-  const agentsQuery = useCompanyQuery(cid, ["agents"], true, (id, s) =>
-    client.listAgents(id, { signal: s }),
-  );
+  const agentsQuery = useInfiniteQuery({
+    queryKey: ["company", cid, "agents"],
+    enabled: cid !== null,
+    initialPageParam: NO_CURSOR,
+    queryFn: ({ pageParam, signal }) =>
+      cid
+        ? client.listAgents(cid, { cursor: pageParam, limit: 50, signal })
+        : Promise.reject(new Error("No company")),
+    getNextPageParam: (pg) => (pg.has_more ? pg.next_cursor : undefined),
+  });
   const treeQuery = useCompanyQuery(cid, ["tree"], true, (id, s) => client.getWorkspaceTree(id, s));
   const searchQuery = useCompanyQuery(
     cid,
@@ -444,6 +458,65 @@ export function CompanyWorkspace() {
       "Charter committed atomically to main.",
       "Charter commit failed.",
     );
+  const items = [
+    {
+      id: "charter",
+      label: "Charter",
+      panel: (
+        <QueryGate query={charterQuery} label="charter">
+          <CharterTab
+            key={cid}
+            liveHead={charterQuery.data?.head_commit_sha ?? null}
+            serverContent={charterQuery.data?.content ?? ""}
+            isDisconnected={isDisconnected}
+            onSave={saveCharter}
+          />
+        </QueryGate>
+      ),
+    },
+    {
+      id: "agents",
+      label: "Agents",
+      count: (agentsQuery.data?.pages ?? []).reduce((n, pg) => n + pg.items.length, 0),
+      panel: (
+        <AgentsTab
+          isPaused={activeCompany.paused}
+          isDisconnected={isDisconnected}
+          query={agentsQuery}
+          onCreate={(input) =>
+            runMutation(
+              () => client.createAgent(cid, input),
+              "Agent created with default P3 self-evolution trigger.",
+              "Agent creation failed.",
+            )
+          }
+          onMutate={(id, action) =>
+            void runMutation(
+              () => client.mutateAgentLifecycle(cid, id, action),
+              `Agent ${action}d.`,
+              `Failed to ${action} agent.`,
+            )
+          }
+        />
+      ),
+    },
+    {
+      id: "workspace",
+      label: "Workspace & Skills",
+      count: treeQuery.data?.entries.length ?? 0,
+      panel: (
+        <WorkspaceTab
+          searchTerm={searchTerm}
+          onSearchChange={setSearchTerm}
+          selectedPath={selectedPath}
+          onSelectPath={setSelectedPath}
+          searchQuery={searchQuery}
+          treeQuery={treeQuery}
+          fileQuery={activeFileQuery}
+        />
+      ),
+    },
+  ];
   return (
     <Stack gap={16} className="sd-surface-stack">
       {statusNote ? (
@@ -451,70 +524,7 @@ export function CompanyWorkspace() {
           {statusNote}
         </Notice>
       ) : null}
-      <Tabs
-        label="Company sections"
-        value={tab}
-        onValueChange={setTab}
-        items={[
-          {
-            id: "charter",
-            label: "Charter",
-            panel: (
-              <QueryGate query={charterQuery} label="charter">
-                <CharterTab
-                  key={cid}
-                  liveHead={charterQuery.data?.head_commit_sha ?? null}
-                  serverContent={charterQuery.data?.content ?? ""}
-                  isDisconnected={isDisconnected}
-                  onSave={saveCharter}
-                />
-              </QueryGate>
-            ),
-          },
-          {
-            id: "agents",
-            label: "Agents",
-            count: agentsQuery.data?.items.length ?? 0,
-            panel: (
-              <AgentsTab
-                isPaused={activeCompany.paused}
-                isDisconnected={isDisconnected}
-                query={agentsQuery}
-                onCreate={(input) =>
-                  runMutation(
-                    () => client.createAgent(cid, input),
-                    "Agent created with default P3 self-evolution trigger.",
-                    "Agent creation failed.",
-                  )
-                }
-                onMutate={(id, action) =>
-                  void runMutation(
-                    () => client.mutateAgentLifecycle(cid, id, action),
-                    `Agent ${action}d.`,
-                    `Failed to ${action} agent.`,
-                  )
-                }
-              />
-            ),
-          },
-          {
-            id: "workspace",
-            label: "Workspace & Skills",
-            count: treeQuery.data?.entries.length ?? 0,
-            panel: (
-              <WorkspaceTab
-                searchTerm={searchTerm}
-                onSearchChange={setSearchTerm}
-                selectedPath={selectedPath}
-                onSelectPath={setSelectedPath}
-                searchQuery={searchQuery}
-                treeQuery={treeQuery}
-                fileQuery={activeFileQuery}
-              />
-            ),
-          },
-        ]}
-      />
+      <Tabs label="Company sections" value={tab} onValueChange={setTab} items={items} />
     </Stack>
   );
 }
