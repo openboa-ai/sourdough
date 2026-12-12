@@ -329,7 +329,7 @@ def _enforce_agent_pause_update_bounds(
     company_policy: CompanyPolicy,
     current: AgentRecord,
     next_sandbox_image: str | None,
-    new_policy: AgentPolicy,
+    supplied_policy: AgentPolicy | None,
 ) -> None:
     if not company_paused:
         return
@@ -338,7 +338,9 @@ def _enforce_agent_pause_update_bounds(
             "company_paused",
             "Cannot change agent sandbox_image while company is paused.",
         )
-    if not _is_agent_policy_non_widening(company_policy, current.policy, new_policy):
+    if supplied_policy is not None and not _is_agent_policy_non_widening(
+        company_policy, current.policy, supplied_policy
+    ):
         raise ConflictError(
             "company_paused",
             "Cannot widen agent policy while company is paused; only narrowing is permitted.",
@@ -376,14 +378,15 @@ def update_agent(
     if model_preference is not None and not model_preference.strip():
         raise BadRequestError("invalid_agent", "Agent model_preference must not be blank.")
     next_sandbox_image = _resolve_next_sandbox_image(sandbox_image, current.sandbox_image)
+    if policy is not None:
+        validate_agent_policy_narrowing(company.policy, policy)
     new_policy = policy if policy is not None else current.policy
-    validate_agent_policy_narrowing(company.policy, new_policy)
     _enforce_agent_pause_update_bounds(
         company_paused=company.paused,
         company_policy=company.policy,
         current=current,
         next_sandbox_image=next_sandbox_image,
-        new_policy=new_policy,
+        supplied_policy=policy,
     )
 
     now = clock.now_utc()
