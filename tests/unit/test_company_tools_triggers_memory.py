@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING
@@ -309,10 +310,14 @@ def test_trigger_trace_finding_and_strategic_proposal_tools(tmp_path: Path) -> N
                 deps=deps,
             )
 
-            # 1. Schedule timer -> list -> update learning trigger -> cancel timer!
+            # 1. Schedule timer (atomic + replay), list, update, cancel, and session cap.
             fire_at = format_utc(clock.now_utc() + timedelta(minutes=10))
             sched = await t_sched.execute(ctx, {"fire_at": fire_at, "title": "Check back"})
+            assert sched.status == "already_persisted"
             timer_id = str(sched.payload["trigger_id"])
+            # Crash-replay with same tool_call_id returns stored result without duplicate timer!
+            sched_replay = await t_sched.execute(ctx, {"fire_at": fire_at, "title": "Check back"})
+            assert sched_replay.payload["trigger_id"] == timer_id
             listed = await t_list.execute(ctx, {})
             assert listed.payload["coverage_complete"] is True
             assert len(listed.payload["triggers"]) == 2  # type: ignore[arg-type]
@@ -323,21 +328,59 @@ def test_trigger_trace_finding_and_strategic_proposal_tools(tmp_path: Path) -> N
             canc = await t_canc.execute(ctx, {"trigger_id": timer_id})
             assert canc.payload["status"] == "cancelled"
 
-            # 2. Trace query harvests and updates learning_context_json watermark cleanly!
+            # Per-session timer quota holds even after cancelling earlier timers!
+            for idx in range(2, cfg.max_timers_scheduled_per_session + 1):
+                await t_sched.execute(
+                    replace(ctx, tool_call_id=f"tc_sched_{idx}"),
+                    {"fire_at": fire_at, "title": f"Extra {idx}"},
+                )
+            with pytest.raises(ConflictError, match="Per-session timer"):
+                await t_sched.execute(
+                    replace(ctx, tool_call_id="tc_sched_over"),
+                    {"fire_at": fire_at, "title": "Over cap"},
+                )
+
+            # 2. Trace query validates windows, requires contiguity, and harvests all 5 sources!
+            with pytest.raises(ValidationError, match="until must be greater"):
+                await trace_q.execute(
+                    ctx,
+                    {
+                        "since": format_utc(clock.now_utc()),
+                        "until": format_utc(clock.now_utc() - timedelta(minutes=1)),
+                    },
+                )
+            # Non-contiguous gap query must NOT advance learning harvest_complete!
+            await trace_q.execute(
+                ctx,
+                {
+                    "since": format_utc(clock.now_utc() - timedelta(seconds=5)),
+                    "until": format_utc(clock.now_utc()),
+                    "limit": 10,
+                },
+            )
+            with db.read_conn() as ro:
+                t_gap = get_task(ro, task.task_id)
+                lctx_gap = json.loads(t_gap.learning_context_json or "{}")
+                assert lctx_gap.get("harvest_complete") is not True
+
             tq = await trace_q.execute(ctx, {"limit": 10})
             assert tq.payload["has_more"] is False
+            assert "external_actions" in tq.payload
+            assert "findings" in tq.payload
+            assert "steering_notes" in tq.payload
             with db.read_conn() as ro:
                 t_live = get_task(ro, task.task_id)
                 lctx = json.loads(t_live.learning_context_json or "{}")
                 assert lctx["harvest_complete"] is True
 
-            # 3. Finding rejects invalid kind and records valid finding!
+            # 3. Finding rejects invalid kind and records atomically with replay idempotency!
             with pytest.raises(ValidationError):
                 await f_rec.execute(
                     ctx, {"kind": "bogus", "title": "Bad", "summary": "No", "evidence_refs": []}
                 )
+            fnd_ctx = replace(ctx, tool_call_id="tc_fnd_1")
             fnd = await f_rec.execute(
-                ctx,
+                fnd_ctx,
                 {
                     "kind": "risk",
                     "title": "Latency spike",
@@ -345,19 +388,51 @@ def test_trigger_trace_finding_and_strategic_proposal_tools(tmp_path: Path) -> N
                     "evidence_refs": [task.task_id],
                 },
             )
+            assert fnd.status == "already_persisted"
             assert fnd.payload["kind"] == "risk"
+            fnd_replay = await f_rec.execute(
+                fnd_ctx,
+                {
+                    "kind": "risk",
+                    "title": "Latency spike",
+                    "summary": "p99 > 2s",
+                    "evidence_refs": [task.task_id],
+                },
+            )
+            assert fnd_replay.payload["finding_id"] == fnd.payload["finding_id"]
 
-            # 4. Strategic choice proposal parks session, bumps lease_epoch, and destroys sandbox!
-            pr = await p_req.execute(ctx, {"summary": "Choose pricing tier", "options": ["A", "B"]})
+            # 4. Strategic choice proposal validates fork fields, preserves payload & lease_epoch!
+            with pytest.raises(ValidationError):
+                await p_req.execute(ctx, {"summary": "Missing fields", "options": ["A", "B"]})
+            pr = await p_req.execute(
+                replace(ctx, tool_call_id="tc_prop_1"),
+                {
+                    "fork_kind": "charter_conflict",
+                    "summary": "Choose pricing tier",
+                    "options": ["A", "B"],
+                    "recommended_option": "A",
+                    "evidence_refs": [task.task_id],
+                },
+            )
             assert pr.yield_kind == "proposal"
+            assert pr.status == "already_persisted"
             assert "sbx_prop_1" in sbx.destroyed
             with db.read_conn() as ro:
                 s_after = get_session(ro, ses.session_id)
                 assert s_after.status == "waiting_proposal"
-                assert s_after.lease_epoch == ses.lease_epoch + 1
-            # Re-calling with stale lease_epoch fails closed!
+                assert s_after.lease_epoch == ses.lease_epoch
+            # Re-calling while parked fails closed!
             with pytest.raises(ConflictError):
-                await p_req.execute(ctx, {"summary": "Second choice", "options": ["X"]})
+                await p_req.execute(
+                    replace(ctx, tool_call_id="tc_prop_2"),
+                    {
+                        "fork_kind": "irreversible_commitment",
+                        "summary": "Second choice",
+                        "options": ["X", "Y"],
+                        "recommended_option": "X",
+                        "evidence_refs": [task.task_id],
+                    },
+                )
         finally:
             db.close()
 
