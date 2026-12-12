@@ -62,16 +62,19 @@ _CURSOR_PARAM_KEYS: dict[str, str] = {
     "findings": "findings_after",
     "steering_notes": "steering_after",
 }
-_TWO_KEY_SPECS: tuple[tuple[str, str, tuple[str, ...], str, str], ...] = (
+_TWO_KEY_SPECS: tuple[tuple[str, str, tuple[str, ...], str, str, str], ...] = (
     (
         "tasks",
         (
-            "SELECT task_id, title, status, rollback_ref, reverted_at, revert_reason, "
-            "human_interventions_count, completed_at, updated_at FROM tasks"
+            "SELECT t.task_id, t.title, t.status, t.rollback_ref, t.reverted_at, t.revert_reason, "
+            "t.human_interventions_count, t.completed_at, t.updated_at, "
+            "COALESCE(t.reverted_at, t.completed_at) AS outcome_at "
+            "FROM tasks t LEFT JOIN triggers tr ON tr.trigger_id = t.trigger_id"
         ),
-        ("title", "revert_reason"),
-        "updated_at",
-        "task_id",
+        ("t.title", "t.revert_reason"),
+        "COALESCE(t.reverted_at, t.completed_at)",
+        "outcome_at",
+        "t.task_id",
     ),
     (
         "proposals",
@@ -80,6 +83,7 @@ _TWO_KEY_SPECS: tuple[tuple[str, str, tuple[str, ...], str, str], ...] = (
             "resolved_at FROM proposals"
         ),
         ("summary", "resolution_note"),
+        "resolved_at",
         "resolved_at",
         "proposal_id",
     ),
@@ -92,12 +96,14 @@ _TWO_KEY_SPECS: tuple[tuple[str, str, tuple[str, ...], str, str], ...] = (
         ),
         ("ea.action_risk", "ea.status", "ea.upstream_ref"),
         "ea.reconciled_at",
+        "reconciled_at",
         "ea.external_action_id",
     ),
     (
         "findings",
         "SELECT finding_id, kind, title, status, resolution_note, resolved_at FROM findings",
         ("title", "resolution_note"),
+        "resolved_at",
         "resolved_at",
         "finding_id",
     ),
@@ -107,6 +113,11 @@ _TWO_KEY_SPECS: tuple[tuple[str, str, tuple[str, ...], str, str], ...] = (
 def _require_standard_scope(ctx: ToolContext, code: str, action: str) -> None:
     if ctx.isolation_scope != "standard":
         raise AuthorizationError(code, f"Isolation scope '{ctx.isolation_scope}' cannot {action}.")
+
+
+def _count_rows(tx: SqlWriteHandle, sql: str, params: tuple[str, ...] = ()) -> int:
+    row = tx.fetchone(sql, params)
+    return int(row["c"] or 0) if row is not None else 0
 
 
 def _escape_sql_like(needle: str) -> str:
@@ -123,12 +134,8 @@ class _TraceFilters:
 
     @property
     def is_active(self) -> bool:
-        return (
-            self.source is not None
-            or self.finding_kind is not None
-            or self.proposal_stop_kind is not None
-            or self.has_resolution_note is not None
-            or self.query_like is not None
+        return self.has_resolution_note is not None or any(
+            (self.source, self.finding_kind, self.proposal_stop_kind, self.query_like)
         )
 
     def includes_source(self, name: str) -> bool:
@@ -287,28 +294,22 @@ class TriggerScheduleTimerTool(BaseCompanyTool):
             replayed = _find_persisted_outcome_in_tx(tx, ctx=ctx, tool_name=self._name)
             if replayed is not None:
                 return replayed
-            cnt_row = tx.fetchone(
+            active_cnt = _count_rows(
+                tx,
                 "SELECT COUNT(*) AS c FROM triggers "
                 "WHERE owner_agent_id = ? AND kind = 'timer' AND status = 'active';",
                 (ctx.agent_id,),
             )
-            if (
-                cnt_row is not None
-                and int(cnt_row["c"] or 0) >= self.deps.config.max_active_timers_per_agent
-            ):
+            if active_cnt >= self.deps.config.max_active_timers_per_agent:
                 raise ConflictError("max_active_timers", "Active timer quota reached for agent.")
-            ses_row = tx.fetchone(
+            ses_cnt = _count_rows(
+                tx,
                 "SELECT COUNT(*) AS c FROM triggers WHERE kind = 'timer' "
                 "AND json_extract(spec_json, '$.scheduled_by_session_id') = ?;",
                 (ctx.session_id,),
             )
-            if (
-                ses_row is not None
-                and int(ses_row["c"] or 0) >= self.deps.config.max_timers_scheduled_per_session
-            ):
-                raise ConflictError(
-                    "max_session_timers", "Per-session timer scheduling quota reached."
-                )
+            if ses_cnt >= self.deps.config.max_timers_scheduled_per_session:
+                raise ConflictError("max_session_timers", "Per-session timer quota reached.")
             spec: dict[str, object] = {
                 "title": title,
                 "description": desc,
@@ -578,12 +579,22 @@ def _note_filter_clause(*, has_note: bool | None) -> list[str]:
     return []
 
 
+_TASK_OUTCOME_WHERE = (
+    "t.owner_agent_id = ? AND (t.completed_at IS NOT NULL OR t.reverted_at IS NOT NULL) "
+    "AND (t.reverted_at IS NOT NULL OR (t.learning_context_json IS NULL "
+    "AND (tr.trigger_id IS NULL OR tr.owner_agent_id <> ? "
+    "OR json_extract(tr.spec_json, '$.task_template') IS NOT 'learning')))"
+)
+
+
 class TraceQueryTool(BaseCompanyTool):
     """Lossless cursor-paginated outcome & precedent harvest across all 5 learning sources."""
 
     def _extra_filters_for(
         self, name: str, *, agent_id: str, filters: _TraceFilters
     ) -> tuple[list[str], list[str]]:
+        if name == "tasks":
+            return [_TASK_OUTCOME_WHERE], [agent_id, agent_id]
         if name == "external_actions":
             return ["s.agent_id = ?"], [agent_id]
         clauses: list[str] = []
@@ -613,7 +624,7 @@ class TraceQueryTool(BaseCompanyTool):
         steer_c = _split_steering_cursor(cursors["steering_notes"])
         slices: dict[str, _TraceSlice] = {}
         with self.deps.db.read_conn() as ro:
-            for name, select_from, q_cols, ts_col, id_col in _TWO_KEY_SPECS:
+            for name, select_from, q_cols, ts_col, ts_k, id_col in _TWO_KEY_SPECS:
                 cur = _split_composite_cursor(cursors[name])
                 base_c, base_p = self._extra_filters_for(
                     name, agent_id=ctx.agent_id, filters=filters
@@ -640,7 +651,7 @@ class TraceQueryTool(BaseCompanyTool):
                     if filters.includes_source(name)
                     else ()
                 )
-                ts_k, id_k = ts_col.split(".")[-1], id_col.split(".")[-1]
+                id_k = id_col.split(".")[-1]
                 slices[name] = _build_slice(
                     raw,
                     limit=limit,
@@ -693,19 +704,8 @@ class TraceQueryTool(BaseCompanyTool):
         )
         has_more = any(s.has_more for s in slices.values())
         wms = [s.watermark for s in slices.values()]
-        advance_wm: str | None = (
-            None
-            if filters.is_active
-            else (
-                until
-                if not has_more
-                else (
-                    min(w for w in wms if w is not None)
-                    if all(w is not None for w in wms)
-                    else None
-                )
-            )
-        )
+        min_wm = min(w for w in wms if w is not None) if all(w is not None for w in wms) else None
+        advance_wm = None if filters.is_active else (min_wm if has_more else until)
         next_cursors = {k: s.next_cursor for k, s in slices.items() if s.next_cursor is not None}
         result_payload: dict[str, JsonValue] = {
             **{k: [cast("JsonValue", r) for r in s.rows] for k, s in slices.items()},
@@ -863,6 +863,14 @@ class FindingRecordTool(BaseCompanyTool):
         )
 
 
+def _nonempty_str_list(arguments: JsonObject, key: str) -> list[str] | None:
+    raw = arguments.get(key)
+    if not isinstance(raw, list):
+        return None
+    items = [v.strip() for v in raw if isinstance(v, str) and v.strip()]
+    return items if len(items) == len(raw) else None
+
+
 def _validate_strategic_fork_args(
     arguments: JsonObject,
 ) -> tuple[str, str, list[str], str, list[str]]:
@@ -874,13 +882,8 @@ def _validate_strategic_fork_args(
         raise ValidationError(
             "invalid_fork_kind", f"fork_kind must be one of {sorted(_VALID_FORK_KINDS)}."
         )
-    raw_opts = arguments.get("options")
-    opts = (
-        [o.strip() for o in raw_opts if isinstance(o, str) and o.strip()]
-        if isinstance(raw_opts, list)
-        else []
-    )
-    if not isinstance(raw_opts, list) or len(opts) != len(raw_opts) or len(set(opts)) < 2:
+    opts = _nonempty_str_list(arguments, "options")
+    if opts is None or len(set(opts)) < 2:
         raise ValidationError(
             "invalid_proposal_options",
             "proposal_request requires at least 2 distinct non-empty string options.",
@@ -890,13 +893,8 @@ def _validate_strategic_fork_args(
         raise ValidationError(
             "invalid_recommended_option", "recommended_option must match one of options."
         )
-    raw_refs = arguments.get("evidence_refs")
-    refs = (
-        [r.strip() for r in raw_refs if isinstance(r, str) and r.strip()]
-        if isinstance(raw_refs, list)
-        else []
-    )
-    if not isinstance(raw_refs, list) or not refs or len(refs) != len(raw_refs):
+    refs = _nonempty_str_list(arguments, "evidence_refs")
+    if not refs:
         raise ValidationError(
             "invalid_evidence_refs", "proposal_request requires non-empty string evidence_refs."
         )
@@ -914,27 +912,22 @@ class ProposalRequestTool(BaseCompanyTool):
         cleared_sbx: str | None = None
         with self.deps.db.write_tx() as tx:
             assert_live_session_lease(tx, ctx, clock=self.deps.clock)
-            task_cnt = tx.fetchone(
+            task_cnt = _count_rows(
+                tx,
                 "SELECT COUNT(*) AS c FROM proposals "
                 "WHERE task_id = ? AND action_kind = 'strategic_choice';",
                 (ctx.task_id,),
             )
-            if (
-                task_cnt is not None
-                and int(task_cnt["c"] or 0) >= self.deps.config.max_strategic_choice_per_task
-            ):
+            if task_cnt >= self.deps.config.max_strategic_choice_per_task:
                 raise ConflictError(
                     "strategic_choice_limit", "Task strategic_choice limit reached."
                 )
-            pend_cnt = tx.fetchone(
+            pend_cnt = _count_rows(
+                tx,
                 "SELECT COUNT(*) AS c FROM proposals "
                 "WHERE status = 'pending' AND action_kind = 'strategic_choice';",
             )
-            if (
-                pend_cnt is not None
-                and int(pend_cnt["c"] or 0)
-                >= self.deps.config.max_pending_strategic_choices_per_company
-            ):
+            if pend_cnt >= self.deps.config.max_pending_strategic_choices_per_company:
                 raise ConflictError(
                     "company_strategic_choice_limit", "Company strategic_choice cap reached."
                 )

@@ -365,6 +365,7 @@ def test_trigger_trace_finding_and_strategic_proposal_tools(tmp_path: Path) -> N
 
             tq = await trace_q.execute(ctx, {"limit": 10})
             assert tq.payload["has_more"] is False
+            assert tq.payload["tasks"] == []
             assert "external_actions" in tq.payload
             assert "findings" in tq.payload
             assert "steering_notes" in tq.payload
@@ -372,6 +373,95 @@ def test_trigger_trace_finding_and_strategic_proposal_tools(tmp_path: Path) -> N
                 t_live = get_task(ro, task.task_id)
                 lctx = json.loads(t_live.learning_context_json or "{}")
                 assert lctx["harvest_complete"] is True
+
+            # Task harvest strictly filters to caller's completed/reverted non-self-learning tasks!
+            now_iso = format_utc(clock.now_utc())
+            with db.write_tx() as tx:
+                other_agent, _ = create_agent(
+                    tx,
+                    slug="ops",
+                    name="Ops",
+                    role_summary="Ops",
+                    model_preference="gpt-5",
+                    policy=AgentPolicy(),
+                    actor_id=owner.member_id,
+                    device_id=dev.device_id,
+                    trace_id="trc_other",
+                    clock=clock,
+                )
+                t_ok, _ = create_task(
+                    tx,
+                    git_context=gctx,
+                    title="Shipped feature",
+                    description="Done",
+                    owner_agent_id=agent.agent_id,
+                    clock=clock,
+                    config=cfg,
+                    actor_type="member",
+                    actor_id=owner.member_id,
+                    trace_id="trc_ok",
+                )
+                t_other, _ = create_task(
+                    tx,
+                    git_context=gctx,
+                    title="Other agent done",
+                    description="Other",
+                    owner_agent_id=other_agent.agent_id,
+                    clock=clock,
+                    config=cfg,
+                    actor_type="member",
+                    actor_id=owner.member_id,
+                    trace_id="trc_ot",
+                )
+                t_learn_done, _ = create_task(
+                    tx,
+                    git_context=gctx,
+                    title="Self learning done",
+                    description="Skip",
+                    owner_agent_id=agent.agent_id,
+                    trigger_id=learn_trig_id,
+                    clock=clock,
+                    config=cfg,
+                    actor_type="system",
+                    actor_id=learn_trig_id,
+                    trace_id="trc_ld",
+                )
+                tx.execute(
+                    "UPDATE tasks SET status = 'done', completed_at = ?, updated_at = ? "
+                    "WHERE task_id = ?;",
+                    (now_iso, now_iso, t_learn_done.task_id),
+                )
+                t_learn_rev, _ = create_task(
+                    tx,
+                    git_context=gctx,
+                    title="Self learning reverted",
+                    description="Keep",
+                    owner_agent_id=agent.agent_id,
+                    trigger_id=learn_trig_id,
+                    clock=clock,
+                    config=cfg,
+                    actor_type="system",
+                    actor_id=learn_trig_id,
+                    trace_id="trc_lr",
+                )
+                for tid in (t_ok.task_id, t_other.task_id, t_learn_rev.task_id):
+                    tx.execute(
+                        "UPDATE tasks SET status = 'done', completed_at = ?, updated_at = ? "
+                        "WHERE task_id = ?;",
+                        (now_iso, now_iso, tid),
+                    )
+                tx.execute(
+                    "UPDATE tasks SET reverted_at = ?, rollback_ref = 'refs/rollback/1', "
+                    "revert_commit_sha = 'abc123', revert_reason = 'bad' WHERE task_id = ?;",
+                    (now_iso, t_learn_rev.task_id),
+                )
+            tq_tasks = await trace_q.execute(ctx, {"kind": "tasks", "limit": 20})
+            task_rows = tq_tasks.payload["tasks"]
+            assert isinstance(task_rows, list)
+            returned_ids = {
+                str(r["task_id"]) for r in task_rows if isinstance(r, dict) and "task_id" in r
+            }
+            assert returned_ids == {t_ok.task_id, t_learn_rev.task_id}
 
             # 3. Finding rejects invalid kind and records atomically with replay idempotency!
             with pytest.raises(ValidationError):
