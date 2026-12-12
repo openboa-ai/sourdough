@@ -660,21 +660,25 @@ def list_external_actions(
     handle: SqlReadHandle | SqlWriteHandle,
     *,
     status: str | None = None,
+    after_cursor: tuple[str, str] | None = None,
     limit: int = 50,
 ) -> CoverageResult[ExternalActionRecord]:
-    """List external actions newest-first with optional status filter and honest coverage."""
+    """List external actions newest-first with optional status filter and keyset pagination."""
     bounded = max(1, min(limit, 500))
+    clauses: list[str] = []
+    params: list[str] = []
     if status is not None:
-        page = handle.fetch_bounded(
-            "SELECT * FROM external_actions WHERE status = ? ORDER BY created_at DESC;",
-            (status,),
-            max_rows=bounded,
-        )
-    else:
-        page = handle.fetch_bounded(
-            "SELECT * FROM external_actions ORDER BY created_at DESC;",
-            max_rows=bounded,
-        )
+        clauses.append("status = ?")
+        params.append(status)
+    if after_cursor is not None:
+        clauses.append("(created_at < ? OR (created_at = ? AND external_action_id < ?))")
+        params.extend((after_cursor[0], after_cursor[0], after_cursor[1]))
+    where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+    page = handle.fetch_bounded(
+        f"SELECT * FROM external_actions {where}ORDER BY created_at DESC, external_action_id DESC;",
+        tuple(params),
+        max_rows=bounded,
+    )
     return CoverageResult(
         items=tuple(_row_to_external_action(r) for r in page.items),
         has_more=page.has_more,

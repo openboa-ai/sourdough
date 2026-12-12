@@ -208,9 +208,12 @@ def list_triggers(
     *,
     owner_agent_id: str | None = None,
     kind: TriggerKind | None = None,
+    after_cursor: tuple[str, str] | None = None,
     limit: int = 200,
 ) -> CoverageResult[TriggerRecord]:
-    """List triggers ordered by `created_at DESC` within bounded `limit`."""
+    """List triggers ordered by `created_at DESC, trigger_id DESC` with optional keyset cursor."""
+    if limit < 1:
+        raise ValidationError("invalid_limit", "Trigger list limit must be >= 1.")
     clauses: list[str] = []
     params: list[str] = []
     if owner_agent_id is not None:
@@ -219,6 +222,9 @@ def list_triggers(
     if kind is not None:
         clauses.append("kind = ?")
         params.append(kind)
+    if after_cursor is not None:
+        clauses.append("(created_at < ? OR (created_at = ? AND trigger_id < ?))")
+        params.extend((after_cursor[0], after_cursor[0], after_cursor[1]))
     where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
     page = handle.fetch_bounded(
         f"SELECT * FROM triggers {where}ORDER BY created_at DESC, trigger_id DESC;",

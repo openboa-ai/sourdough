@@ -128,16 +128,25 @@ async def get_triggers_route(
     company_id: str,
     request: Request,
     owner_agent_id: str | None = Query(default=None),
+    cursor: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
 ) -> PagedListResponse:
-    """List company Triggers."""
+    """List cursor-paginated company Triggers newest-first."""
     node = get_node(request)
     mounted = get_mounted_or_404(node, company_id)
     ctx = await read_verified_context(request)
+    cur = _parse_keyset_cursor(cursor)
     with mounted.db.write_tx() as tx:
         authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
-        page = list_triggers(tx, owner_agent_id=owner_agent_id)
+        page = list_triggers(tx, owner_agent_id=owner_agent_id, after_cursor=cur, limit=limit)
+    next_cursor = (
+        f"{page.items[-1].created_at}|{page.items[-1].trigger_id}"
+        if (page.has_more and page.items)
+        else None
+    )
     return PagedListResponse(
         items=[trigger_to_dict(t) for t in page.items],
+        next_cursor=next_cursor,
         has_more=page.has_more,
     )
 
@@ -502,17 +511,25 @@ async def get_external_actions_route(
     company_id: str,
     request: Request,
     status: str | None = Query(default=None),
+    cursor: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
 ) -> PagedListResponse:
-    """List External Actions newest-first."""
+    """List cursor-paginated External Actions newest-first."""
     node = get_node(request)
     mounted = get_mounted_or_404(node, company_id)
     ctx = await read_verified_context(request)
+    cur = _parse_keyset_cursor(cursor)
     with mounted.db.write_tx() as tx:
         authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
-        page = list_external_actions(tx, status=status, limit=limit)
+        page = list_external_actions(tx, status=status, after_cursor=cur, limit=limit)
+    next_cursor = (
+        f"{page.items[-1].created_at}|{page.items[-1].external_action_id}"
+        if (page.has_more and page.items)
+        else None
+    )
     return PagedListResponse(
         items=[external_action_to_dict(ea) for ea in page.items],
+        next_cursor=next_cursor,
         has_more=page.has_more,
     )
 
