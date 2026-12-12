@@ -872,3 +872,139 @@ def test_cli_pair_keeps_invite_tokens_out_of_argv_and_enforces_0600_files(
         _read_private_secret(file_arg=None, from_stdin=True, label="Pairing invite token")
         == "tok_from_stdin"
     )
+
+
+def test_cli_company_move_resumes_clean_target_and_blocks_pending_handoff(
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify `company move` resumes clean targets and keeps secret-bearing targets paused."""
+    import argparse
+
+    from sourdough.cli import _cmd_company_move, load_cli_profile
+
+    op_kp = generate_ed25519_keypair()
+    stepup_kp = generate_ed25519_keypair()
+    ident = CliIdentity(
+        op_kp.private_key_b64u,
+        op_kp.public_key_b64u,
+        stepup_kp.private_key_b64u,
+        stepup_kp.public_key_b64u,
+    )
+
+    def _make_node(name: str) -> tuple[SourdoughNode, SignedApiClient]:
+        nd = SourdoughNode(
+            RuntimeConfig(
+                data_dir=tmp_path / name,
+                host="127.0.0.1",
+                allow_local_dev_stepup=True,
+                host_operator_public_keys=(op_kp.public_key_b64u,),
+            ),
+            sandbox_provider=InProcessSandboxProvider(tmp_path / f"sbx_{name}"),
+            llm_gateway=ScriptedLlmGateway([]),
+        )
+        tc = TestClient(create_app(nd))
+        cl = SignedApiClient(
+            base_url=f"http://127.0.0.1:431{0 if name == 'src' else 1}",
+            identity=ident,
+            transport=_AsgiTransportBridge(tc),
+        )
+        return nd, cl
+
+    src_node, src_client = _make_node("src")
+    dst_node, dst_client = _make_node("dst")
+    dst2_node, dst2_client = _make_node("dst2")
+    try:
+        # 1. Clean company (no secrets/webhooks) -> move resumes target & leaves source paused!
+        st, co = src_client.request_json(
+            "POST",
+            "/api/v1/companies",
+            scope="host",
+            json_body={
+                "slug": "clean-move",
+                "name": "Clean Move Co",
+                "step_up_credential_kind": "local_dev_key",
+                "step_up_public_key_cose": stepup_kp.public_key_b64u,
+            },
+        )
+        assert st == 201
+        comp = co["company"]
+        assert isinstance(comp, dict)
+        clean_cid = str(comp["company_id"])
+
+        prof_dir = tmp_path / "cli_prof"
+        ns = argparse.Namespace(to=dst_client.base_url, json=True)
+        rc = _cmd_company_move(ns, clean_cid, src_client, prof_dir, target_client=dst_client)
+        assert rc == 0
+        receipt = json.loads(capsys.readouterr().out)
+        assert receipt["status"] == "completed"
+        assert receipt["target_paused"] is False
+        assert load_cli_profile(prof_dir)["url"] == dst_client.base_url
+
+        st_s, src_state = src_client.request_json(
+            "GET", f"/api/v1/companies/{clean_cid}", scope=clean_cid
+        )
+        st_d, dst_state = dst_client.request_json(
+            "GET", f"/api/v1/companies/{clean_cid}", scope=clean_cid
+        )
+        assert st_s == 200
+        assert src_state["paused"] is True
+        assert st_d == 200
+        assert dst_state["paused"] is False
+
+        # 2. Company with channel connector + secret -> stays paused with awaiting_target_handoff!
+        st2, co2 = src_client.request_json(
+            "POST",
+            "/api/v1/companies",
+            scope="host",
+            json_body={
+                "slug": "secret-move",
+                "name": "Secret Move Co",
+                "step_up_credential_kind": "local_dev_key",
+                "step_up_public_key_cose": stepup_kp.public_key_b64u,
+            },
+        )
+        assert st2 == 201
+        comp2 = co2["company"]
+        assert isinstance(comp2, dict)
+        sec_cid = str(comp2["company_id"])
+        st_c, c_data = src_client.request_json(
+            "POST",
+            f"/api/v1/companies/{sec_cid}/connectors",
+            scope=sec_cid,
+            json_body={"slug": "alerts", "kind": "channel", "config": {}},
+            step_up_company_id=sec_cid,
+        )
+        assert st_c == 201
+        st_sec, _ = src_client.request_json(
+            "POST",
+            f"/api/v1/companies/{sec_cid}/secrets",
+            scope=sec_cid,
+            json_body={
+                "name": "HOOK_SECRET",
+                "value": "whsec_move_test_123456",
+                "connector_id": str(c_data["connector_id"]),
+            },
+            step_up_company_id=sec_cid,
+        )
+        assert st_sec == 201
+
+        ns2 = argparse.Namespace(to=dst2_client.base_url, json=True)
+        rc2 = _cmd_company_move(ns2, sec_cid, src_client, prof_dir, target_client=dst2_client)
+        assert rc2 == 2
+        handoff = json.loads(capsys.readouterr().out)
+        assert handoff["status"] == "awaiting_target_handoff"
+        assert handoff["target_paused"] is True
+        assert len(handoff["awaiting_rebind_secret_ids"]) == 1
+        assert len(handoff["webhook_urls_to_update"]) == 1
+        st_d2, dst2_state = dst2_client.request_json(
+            "GET", f"/api/v1/companies/{sec_cid}", scope=sec_cid
+        )
+        assert st_d2 == 200
+        assert dst2_state["paused"] is True
+    finally:
+        for cl in (src_client, dst_client, dst2_client):
+            cl.close()
+        for nd in (src_node, dst_node, dst2_node):
+            for m in list(nd.list_mounted_companies()):
+                m.db.close()
