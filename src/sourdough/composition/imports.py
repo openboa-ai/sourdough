@@ -89,22 +89,8 @@ class _BoundedDecompressedStream(io.RawIOBase):
     def readable(self) -> bool:
         return True
 
-    def read(self, size: int = -1) -> bytes:
-        if size is None or size < 0:
-            chunks: list[bytes] = []
-            while True:
-                piece = self._stream.read(min(_TAR_READ_CHUNK_BYTES, self._remaining + 1))
-                if not piece:
-                    break
-                if len(piece) > self._remaining:
-                    raise PayloadTooLargeError(
-                        "import_bundle_decompressed_too_large",
-                        "Decompressed import bundle exceeds maximum allowed size.",
-                    )
-                self._remaining -= len(piece)
-                chunks.append(piece)
-            return b"".join(chunks)
-        data = self._stream.read(min(size, self._remaining + 1))
+    def _take(self, n: int) -> bytes:
+        data = self._stream.read(min(n, self._remaining + 1))
         if not data:
             return b""
         if len(data) > self._remaining:
@@ -114,6 +100,14 @@ class _BoundedDecompressedStream(io.RawIOBase):
             )
         self._remaining -= len(data)
         return data
+
+    def read(self, size: int = -1) -> bytes:
+        if size is not None and size >= 0:
+            return self._take(size)
+        chunks: list[bytes] = []
+        while piece := self._take(_TAR_READ_CHUNK_BYTES):
+            chunks.append(piece)
+        return b"".join(chunks)
 
     def close(self) -> None:
         self._stream.close()
@@ -204,32 +198,18 @@ def _parse_exported_agent_policy(ag: Mapping[str, object]) -> AgentPolicy:
     return AgentPolicy()
 
 
+_CONNECTOR_KINDS: dict[str, ConnectorKind] = {
+    "mcp": "mcp",
+    "http": "http",
+    "git": "git",
+    "channel": "channel",
+}
+
+
 def _parse_exported_connector_kind(raw: object) -> ConnectorKind:
-    if raw == "mcp":
-        return "mcp"
-    if raw == "http":
-        return "http"
-    if raw == "git":
-        return "git"
-    if raw == "channel":
-        return "channel"
+    if isinstance(raw, str) and raw in _CONNECTOR_KINDS:
+        return _CONNECTOR_KINDS[raw]
     raise ValidationError("invalid_connector_kind", f"Unsupported connector kind: {raw!r}")
-
-
-def _parse_exported_connector_config(item: Mapping[str, object]) -> dict[str, object]:
-    raw_json = item.get("config_json")
-    if isinstance(raw_json, str) and raw_json.strip():
-        try:
-            parsed = json.loads(raw_json)
-        except json.JSONDecodeError as exc:
-            raise ValidationError(
-                "invalid_connector_config", f"Connector config_json is malformed JSON: {exc}"
-            ) from exc
-        if not isinstance(parsed, dict):
-            raise ValidationError("invalid_connector_config", "Connector config must be an object.")
-        return dict(parsed)
-    raw_cfg = item.get("config")
-    return dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
 
 
 def _restore_declarative_connectors(
@@ -250,7 +230,7 @@ def _restore_declarative_connectors(
             tx,
             slug=str(item["slug"]),
             kind=_parse_exported_connector_kind(item.get("kind")),
-            config=_parse_exported_connector_config(item),
+            config=_parse_json_obj_field(item, "config_json", "config"),
             clock=clock,
         )
         if str(item.get("status", "active")) == "disabled":
@@ -268,26 +248,66 @@ def _restore_declarative_connectors(
     return id_map, restored
 
 
-def _remap_agent_policy_connectors(
-    ag_policy: AgentPolicy,
-    connector_id_map: Mapping[str, str],
+_OVERRIDE_RANK: dict[str, int] = {"allow": 0, "require_proposal": 1, "deny": 2}
+
+
+def _clamp_opt(val: int | None, ceiling: int) -> int | None:
+    return min(val, ceiling) if val is not None else None
+
+
+def _reconcile_agent_policy(
+    ag: AgentPolicy, comp: CompanyPolicy, conn_map: Mapping[str, str]
 ) -> AgentPolicy:
-    updates: dict[str, object] = {}
-    if ag_policy.allowed_connectors is not None:
-        updates["allowed_connectors"] = tuple(
-            connector_id_map.get(c, c) for c in ag_policy.allowed_connectors
+    """Remap connector IDs and clamp widened fields to tightened company policy ceilings."""
+    c_hosts = {h.lower() for h in comp.allowed_hosts}
+    c_conns = set(comp.allowed_connectors)
+    r_conns = (
+        tuple(m for c in ag.allowed_connectors if (m := conn_map.get(c, c)) in c_conns)
+        if ag.allowed_connectors is not None
+        else None
+    )
+    overrides = {
+        k: (
+            v
+            if _OVERRIDE_RANK[v]
+            >= _OVERRIDE_RANK[comp.action_risk_overrides.get(k, "require_proposal")]
+            else comp.action_risk_overrides.get(k, "require_proposal")
         )
-    if ag_policy.connector_rate_limits:
+        for k, v in ag.action_risk_overrides.items()
+    }
+    updates: dict[str, object] = {
+        "financial_auto_limit_micros": _clamp_opt(
+            ag.financial_auto_limit_micros, comp.financial_auto_limit_micros
+        ),
+        "daily_financial_limit_micros": _clamp_opt(
+            ag.daily_financial_limit_micros, comp.daily_financial_limit_micros
+        ),
+        "daily_operating_budget_micros": _clamp_opt(
+            ag.daily_operating_budget_micros, comp.daily_budget_micros
+        ),
+        "max_concurrent_sessions": _clamp_opt(
+            ag.max_concurrent_sessions, comp.max_concurrent_sessions
+        ),
+        "allowed_hosts": (
+            tuple(h for h in ag.allowed_hosts if h.lower() in c_hosts)
+            if ag.allowed_hosts is not None
+            else None
+        ),
+        "allowed_connectors": r_conns,
+        "action_risk_overrides": overrides,
+    }
+    if ag.connector_rate_limits:
         updates["connector_rate_limits"] = {
-            connector_id_map.get(k, k): v for k, v in ag_policy.connector_rate_limits.items()
+            conn_map.get(k, k): v for k, v in ag.connector_rate_limits.items()
         }
-    return ag_policy.model_copy(update=updates) if updates else ag_policy
+    return ag.model_copy(update=updates)
 
 
 def _restore_declarative_agents(
     tx: SqlWriteHandle,
     *,
     raw_agents: object,
+    company_policy: CompanyPolicy,
     connector_id_map: Mapping[str, str],
     clock: Clock,
     actor_id: str,
@@ -306,8 +326,8 @@ def _restore_declarative_agents(
         status = str(ag.get("status", "active"))
         if status not in {"active", "paused"}:
             continue
-        ag_policy = _remap_agent_policy_connectors(
-            _parse_exported_agent_policy(ag), connector_id_map
+        ag_policy = _reconcile_agent_policy(
+            _parse_exported_agent_policy(ag), company_policy, connector_id_map
         )
         sbx_img_raw = ag.get("sandbox_image")
         sbx_img = str(sbx_img_raw) if isinstance(sbx_img_raw, str) and sbx_img_raw.strip() else None
@@ -351,22 +371,22 @@ def _parse_json_obj_field(
     return dict(raw_obj) if isinstance(raw_obj, dict) else {}
 
 
+_TRIGGER_KINDS: dict[str, TriggerKind] = {"cron": "cron", "timer": "timer", "event": "event"}
+_PROVENANCES: dict[str, Provenance] = {
+    "trusted_charter": "trusted_charter",
+    "human_judgment": "human_judgment",
+    "untrusted_external": "untrusted_external",
+}
+
+
 def _parse_trigger_kind(raw: object) -> TriggerKind:
-    if raw == "cron":
-        return "cron"
-    if raw == "timer":
-        return "timer"
-    if raw == "event":
-        return "event"
+    if isinstance(raw, str) and raw in _TRIGGER_KINDS:
+        return _TRIGGER_KINDS[raw]
     raise ValidationError("invalid_trigger_kind", f"Unsupported trigger kind: {raw!r}")
 
 
 def _parse_priority_lane(raw: object) -> PriorityLane:
-    if raw == 1:
-        return 1
-    if raw == 3:
-        return 3
-    return 2
+    return 1 if raw == 1 else (3 if raw == 3 else 2)
 
 
 def _resolve_imported_timer_deadline(
@@ -500,13 +520,7 @@ def _resolve_imported_default_agent_id(
 
 
 def _parse_blob_provenance(raw: str) -> Provenance:
-    if raw == "trusted_charter":
-        return "trusted_charter"
-    if raw == "human_judgment":
-        return "human_judgment"
-    if raw == "untrusted_external":
-        return "untrusted_external"
-    return "internal_workspace"
+    return _PROVENANCES.get(raw, "internal_workspace")
 
 
 def _restore_durable_blobs(
@@ -838,6 +852,7 @@ def _import_declarative(
             agent_id_map, agent_slug_map, paused_agent_ids = _restore_declarative_agents(
                 tx,
                 raw_agents=manifest.get("agents"),
+                company_policy=remapped_company_policy,
                 connector_id_map=conn_id_map,
                 clock=clock,
                 actor_id=owner_m.member_id,
@@ -903,6 +918,16 @@ def _import_declarative(
     }
 
 
+def _parse_bundle_v1_doc(raw: bytes, *, code: str, label: str) -> dict[str, object]:
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValidationError(code, f"{label} is not valid UTF-8 JSON: {exc}") from exc
+    if not isinstance(doc, dict) or doc.get("bundle_schema_version") != 1:
+        raise ValidationError("unsupported_bundle_format", f"Unsupported Sourdough {label}.")
+    return doc
+
+
 def import_company_bundle(
     *,
     bundle_bytes: bytes,
@@ -917,39 +942,24 @@ def import_company_bundle(
     build_mounted: MountBuilder,
 ) -> dict[str, object]:
     """Import a declarative or snapshot `.tar.gz` bundle in paused state with fresh `node.key`."""
-    members = safe_extract_tar_members(
-        bundle_bytes,
-        max_total_bytes=config.max_import_bundle_bytes,
-    )
+    members = safe_extract_tar_members(bundle_bytes, max_total_bytes=config.max_import_bundle_bytes)
     company_raw = members.get("company.json")
     git_archive = members.get("workspace.tar.gz")
     if company_raw is None or git_archive is None:
         raise ValidationError(
             "invalid_bundle", "Import bundle requires company.json and workspace.tar.gz."
         )
-    try:
-        manifest = json.loads(company_raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValidationError(
-            "invalid_bundle_manifest", f"company.json is not valid UTF-8 JSON: {exc}"
-        ) from exc
-    if not isinstance(manifest, dict) or manifest.get("bundle_schema_version") != 1:
-        raise ValidationError("unsupported_bundle_format", "Unsupported Sourdough bundle.")
-    artifacts_meta: object = []
+    manifest = _parse_bundle_v1_doc(
+        company_raw, code="invalid_bundle_manifest", label="company.json"
+    )
     artifacts_raw = members.get("artifacts_manifest.json")
-    if artifacts_raw is not None:
-        try:
-            artifacts_doc = json.loads(artifacts_raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValidationError(
-                "invalid_artifacts_manifest",
-                f"artifacts_manifest.json is not valid UTF-8 JSON: {exc}",
-            ) from exc
-        if not isinstance(artifacts_doc, dict) or artifacts_doc.get("bundle_schema_version") != 1:
-            raise ValidationError(
-                "unsupported_bundle_format", "Unsupported Sourdough artifacts manifest."
-            )
-        artifacts_meta = artifacts_doc.get("artifacts", [])
+    artifacts_meta: object = (
+        _parse_bundle_v1_doc(
+            artifacts_raw, code="invalid_artifacts_manifest", label="artifacts_manifest.json"
+        ).get("artifacts", [])
+        if artifacts_raw is not None
+        else []
+    )
     mode = str(manifest.get("mode") or "declarative")
     if mode not in {"snapshot", "declarative"}:
         raise ValidationError(
