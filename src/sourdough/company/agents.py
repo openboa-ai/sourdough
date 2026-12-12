@@ -284,15 +284,34 @@ def _is_agent_policy_non_widening(
     return _is_agent_overrides_and_paths_non_widening(company_policy, old, new)
 
 
+def _effective_override_for_key(
+    company_policy: CompanyPolicy,
+    agent_policy: AgentPolicy,
+    key: str,
+) -> PolicyDecisionKind:
+    default_rule: PolicyDecisionKind = (
+        "require_proposal" if key in {"external_write", "financial"} else "allow"
+    )
+    comp_rule = company_policy.action_risk_overrides.get(key)
+    eff_comp = comp_rule if comp_rule is not None else default_rule
+    agent_rule = agent_policy.action_risk_overrides.get(key)
+    if agent_rule is None:
+        return eff_comp
+    return (
+        agent_rule
+        if _DECISION_STRICTNESS[agent_rule] >= _DECISION_STRICTNESS[eff_comp]
+        else eff_comp
+    )
+
+
 def _is_agent_overrides_and_paths_non_widening(
     company_policy: CompanyPolicy,
     old: AgentPolicy,
     new: AgentPolicy,
 ) -> bool:
     for key in set(old.action_risk_overrides) | set(new.action_risk_overrides):
-        base = company_policy.action_risk_overrides.get(key, "allow")
-        old_eff = old.action_risk_overrides.get(key, base)
-        new_eff = new.action_risk_overrides.get(key, base)
+        old_eff = _effective_override_for_key(company_policy, old, key)
+        new_eff = _effective_override_for_key(company_policy, new, key)
         if _DECISION_STRICTNESS[new_eff] < _DECISION_STRICTNESS[old_eff]:
             return False
     for conn, old_rl in old.connector_rate_limits.items():
