@@ -425,3 +425,103 @@ def test_relay_send_failure_link_isolation_and_drain_cancel_propagation() -> Non
             await transport.stop(drain_seconds=0.2)
 
     asyncio.run(_run())
+
+
+def test_relay_origin_link_binding_handshake_isolation_and_nested_json_guard() -> None:
+    """Verify reconnect response isolation, PSK quota/capacity isolation, & nested JSON drop."""
+
+    async def _run() -> None:
+        clock = FixedClock(datetime(2026, 6, 1, 12, 0, tzinfo=UTC))
+        node_kp = generate_ed25519_keypair()
+        relay = InMemoryBlindRelay()
+        invite_psk = b"reserved-psk-32-bytes-for-admin!"
+        handler_started = asyncio.Event()
+        release_handler = asyncio.Event()
+
+        async def _tunnel(plain: bytes, _hh: str) -> bytes:
+            if plain == b"STALE":
+                handler_started.set()
+                await release_handler.wait()
+                return b"STALE_REPLY"
+            return b"OK:" + plain
+
+        transport = E2eeRelayTransport(
+            relay_url="wss://relay.sourdough.test/v1/node",
+            node_keypair=node_kp,
+            clock=clock,
+            dialer=relay.dial,
+            tunnel_handler=_tunnel,
+            psk_lookup=lambda pid: invite_psk if pid == "admin_psk" else None,
+            max_sessions=4,
+            max_handshakes_per_minute=4,
+            reconnect_initial_delay_seconds=0.02,
+        )
+        await transport.start()
+        try:
+            # 1. 50,000-deep nested array in `type` rejected before json.loads without stall!
+            nested = '{"type":' + ("[" * 50_000) + ("]" * 50_000) + "}"
+            await transport._dispatch_raw_frame(nested)
+            assert transport.is_connected
+
+            # 2. 20 invalid handshakes + filling unauthenticated slots cannot starve PSK client!
+            for idx in range(20):
+                await transport._dispatch_raw_frame(
+                    f'{{"type":"noise_handshake_1","client_id":"bad_{idx}","msg1_b64":"!!!"}}'
+                )
+            for idx in range(2):
+                await relay.connect_client(
+                    node_id=transport.node_id,
+                    pinned_node_ed25519_pub=node_kp.public_key_b64u,
+                    client_id=f"unauth_{idx}",
+                )
+            # 3rd unauthenticated client hits unauth cap (2/4 reserved for auth), while PSK works!
+            with pytest.raises(TimeoutError):
+                await relay.connect_client(
+                    node_id=transport.node_id,
+                    pinned_node_ed25519_pub=node_kp.public_key_b64u,
+                    client_id="unauth_overflow",
+                )
+            assert any("session_capacity_exceeded" in f for f in relay.observed_wire_frames)
+            admin_ses = await relay.connect_client(
+                node_id=transport.node_id,
+                pinned_node_ed25519_pub=node_kp.public_key_b64u,
+                client_id="admin_client",
+                psk=invite_psk,
+                psk_id="admin_psk",
+            )
+            assert (
+                await relay.send_encrypted_request(
+                    node_id=transport.node_id,
+                    client_id="admin_client",
+                    session=admin_ses,
+                    plaintext=b"ADMIN",
+                )
+                == b"OK:ADMIN"
+            )
+
+            # 3. Stale response from pre-reconnect handler is NOT sent over replacement link!
+            stale_req = asyncio.create_task(
+                relay.send_encrypted_request(
+                    node_id=transport.node_id,
+                    client_id="admin_client",
+                    session=admin_ses,
+                    plaintext=b"STALE",
+                )
+            )
+            await asyncio.wait_for(handler_started.wait(), timeout=2.0)
+            relay.drop_node_link(transport.node_id)
+            for _ in range(50):
+                if transport.is_connected and transport.node_id in relay._nodes:
+                    break
+                await asyncio.sleep(0.02)
+            assert transport.is_connected
+            frames_before = len(relay.observed_wire_frames)
+            release_handler.set()
+            await asyncio.sleep(0.05)
+            assert len(relay.observed_wire_frames) == frames_before
+            stale_req.cancel()
+            await asyncio.gather(stale_req, return_exceptions=True)
+        finally:
+            await transport.stop(drain_seconds=0.2)
+
+    asyncio.run(_run())

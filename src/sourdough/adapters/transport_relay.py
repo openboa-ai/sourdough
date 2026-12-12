@@ -8,6 +8,7 @@ import binascii
 import contextlib
 import json
 import logging
+import re
 import time
 import urllib.parse
 from collections import deque
@@ -63,6 +64,48 @@ DEFAULT_RELAY_SEND_TIMEOUT_SECONDS = 10.0
 DEFAULT_RELAY_CLOSE_TIMEOUT_SECONDS = 5.0
 DEFAULT_MAX_IN_FLIGHT_REQUESTS = 32
 MAX_CLIENT_ID_CHARS = 128
+MAX_RELAY_JSON_DEPTH = 8
+MAX_RELAY_JSON_CONTAINERS = 128
+MAX_TRACKED_HANDSHAKE_PRINCIPALS = 256
+
+
+_JSON_STRUCT_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|[][{}]')
+
+
+def _json_within_depth_limit(
+    raw: str,
+    *,
+    max_depth: int = MAX_RELAY_JSON_DEPTH,
+    max_containers: int = MAX_RELAY_JSON_CONTAINERS,
+) -> bool:
+    if raw.count("{") + raw.count("[") <= max_depth:
+        return True
+    depth = 0
+    containers = 0
+    for match in _JSON_STRUCT_TOKEN_RE.finditer(raw):
+        tok = match.group(0)
+        if tok in ("{", "["):
+            depth += 1
+            containers += 1
+            if depth > max_depth or containers > max_containers:
+                return False
+        elif tok in ("}", "]"):
+            depth -= 1
+            if depth < 0:
+                return False
+    return True
+
+
+def _parse_register_json(raw: str, label: str) -> Mapping[str, object]:
+    if not _json_within_depth_limit(raw):
+        raise ValidationError("relay_register_failed", f"Relay {label} frame exceeded depth cap.")
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError) as exc:
+        raise ValidationError("relay_register_failed", f"Relay {label} is not valid JSON.") from exc
+    if not isinstance(parsed, Mapping):
+        raise ValidationError("relay_register_failed", f"Relay {label} must be a JSON object.")
+    return parsed
 
 
 @dataclass(slots=True)
@@ -70,6 +113,7 @@ class _TrackedNoiseSession:
     session: NoiseTransportSession
     last_activity_mono: float
     last_task: asyncio.Task[None] | None = None
+    authenticated: bool = False
 
 
 type TunnelRequestHandler = Callable[[bytes, str], Awaitable[bytes]]
@@ -158,8 +202,15 @@ class E2eeRelayTransport:
         self._upgrade_auth = upgrade_auth_header_provider
         self._psk_lookup = psk_lookup
         self._max_sessions = max(1, max_sessions)
+        self._reserved_auth_sessions = self._max_sessions // 2 if self._max_sessions >= 4 else 0
         self._session_idle_ttl = max(1.0, session_idle_ttl_seconds)
         self._max_handshakes_per_minute = max(1, max_handshakes_per_minute)
+        self._max_unauth_handshakes_per_minute = (
+            max(1, self._max_handshakes_per_minute // 2)
+            if self._max_handshakes_per_minute >= 4
+            else self._max_handshakes_per_minute
+        )
+        self._max_principal_handshakes_per_minute = max(4, self._max_handshakes_per_minute // 4)
         self._max_pending_webhooks = max(1, max_pending_webhooks)
         self._webhook_idle_ttl = max(0.5, webhook_idle_ttl_seconds)
         self._max_total_webhook_bytes = max_total_webhook_bytes
@@ -170,15 +221,14 @@ class E2eeRelayTransport:
         self._max_in_flight = max(1, max_in_flight_requests)
         self._dispatch_sem = asyncio.Semaphore(self._max_in_flight)
         self._send_lock = asyncio.Lock()
-        self._handshake_timestamps: deque[float] = deque()
+        self._auth_handshake_timestamps: deque[float] = deque()
+        self._unauth_handshake_timestamps: deque[float] = deque()
+        self._principal_handshakes: dict[str, deque[float]] = {}
         self._link: RelayLink | None = None
-        self._running = False
-        self._accepting = False
-        self._connected = False
+        self._running = self._accepting = self._connected = False
         self._sessions: dict[str, _TrackedNoiseSession] = {}
         self._webhook_buffers: dict[str, _WebhookBuffer] = {}
-        self._in_flight_webhook_bytes = 0
-        self._in_flight_webhook_count = 0
+        self._in_flight_webhook_bytes = self._in_flight_webhook_count = 0
         self._in_flight_tasks: set[asyncio.Task[None]] = set()
         self._reader_task: asyncio.Task[None] | None = None
 
@@ -197,17 +247,7 @@ class E2eeRelayTransport:
         self._link = link
 
         # Step 1: Receive relay challenge nonce & prove node.key possession!
-        hello_raw = await link.recv_text()
-        try:
-            hello = json.loads(hello_raw)
-        except (ValueError, TypeError) as exc:
-            raise ValidationError(
-                "relay_register_failed", "Relay hello frame is not valid JSON."
-            ) from exc
-        if not isinstance(hello, Mapping):
-            raise ValidationError(
-                "relay_register_failed", "Relay hello frame must be a JSON object."
-            )
+        hello = _parse_register_json(await link.recv_text(), "hello")
         raw_nonce = hello.get("relay_nonce")
         if not isinstance(raw_nonce, str) or not raw_nonce.strip():
             raise ValidationError("relay_register_failed", "Relay hello frame missing relay_nonce.")
@@ -231,14 +271,8 @@ class E2eeRelayTransport:
             "signature_ed25519": sign_ed25519(self.node_keypair.private_key_b64u, sig_payload),
         }
         await link.send_text(json.dumps(reg_frame, sort_keys=True))
-        ack_raw = await link.recv_text()
-        try:
-            ack = json.loads(ack_raw)
-        except (ValueError, TypeError) as exc:
-            raise ValidationError(
-                "relay_register_failed", "Relay ack frame is not valid JSON."
-            ) from exc
-        if not isinstance(ack, Mapping) or ack.get("type") != "registered":
+        ack = _parse_register_json(await link.recv_text(), "ack")
+        if ack.get("type") != "registered":
             raise ValidationError("relay_register_failed", f"Relay rejected registration: {ack}")
 
     async def start(self) -> None:
@@ -258,9 +292,7 @@ class E2eeRelayTransport:
             self._link = None
             raise
 
-        self._running = True
-        self._accepting = True
-        self._connected = True
+        self._running = self._accepting = self._connected = True
         self._reader_task = asyncio.create_task(self._pump_loop())
 
     async def _close_link_bounded(self, link: RelayLink | None) -> None:
@@ -270,9 +302,11 @@ class E2eeRelayTransport:
             async with asyncio.timeout(self._close_timeout):
                 await link.close()
 
-    async def _send_json_bounded(self, payload: Mapping[str, object]) -> None:
-        link = self._link
-        if link is None:
+    async def _send_json_bounded(
+        self, payload: Mapping[str, object], *, expected_link: RelayLink | None = None
+    ) -> None:
+        link = expected_link if expected_link is not None else self._link
+        if link is None or self._link is not link:
             raise ConnectionError("Relay link is not active.")
         encoded = json.dumps(dict(payload), sort_keys=True)
         async with self._send_lock:
@@ -287,27 +321,23 @@ class E2eeRelayTransport:
 
     async def stop(self, *, drain_seconds: float = 30.0) -> None:
         """Stop accepting new work, drain in-flight responses within `drain_seconds`, then close."""
-        self._running = False
-        self._accepting = False
-        self._connected = False
+        self._running = self._accepting = self._connected = False
         deadline = time.monotonic() + max(0.05, drain_seconds)
         try:
             if self._reader_task is not None:
                 self._reader_task.cancel()
-                reader_wait = max(0.05, min(1.0, deadline - time.monotonic()))
+                wait = max(0.05, min(1.0, deadline - time.monotonic()))
                 with contextlib.suppress(
                     asyncio.CancelledError, TimeoutError, OSError, RuntimeError, ValueError
                 ):
-                    await asyncio.wait_for(self._reader_task, timeout=reader_wait)
+                    await asyncio.wait_for(self._reader_task, timeout=wait)
                 self._reader_task = None
-
-            pending_tasks = list(self._in_flight_tasks)
-            if pending_tasks:
-                remaining = max(0.01, deadline - time.monotonic())
+            pending = list(self._in_flight_tasks)
+            if pending:
                 try:
                     await asyncio.wait_for(
-                        asyncio.gather(*pending_tasks, return_exceptions=True),
-                        timeout=remaining,
+                        asyncio.gather(*pending, return_exceptions=True),
+                        timeout=max(0.01, deadline - time.monotonic()),
                     )
                 except TimeoutError:
                     for task in list(self._in_flight_tasks):
@@ -373,6 +403,9 @@ class E2eeRelayTransport:
         if len(raw.encode("utf-8")) > MAX_RELAY_WIRE_FRAME_BYTES:
             logging.getLogger(__name__).warning("Dropped relay frame exceeding 256 KiB wire cap.")
             return
+        if not _json_within_depth_limit(raw):
+            logging.getLogger(__name__).warning("Dropped overly nested relay JSON frame.")
+            return
         try:
             parsed = json.loads(raw)
         except ValueError, TypeError:
@@ -420,144 +453,231 @@ class E2eeRelayTransport:
             self._connected = False
 
     async def _handle_frame(self, frame: Mapping[str, object]) -> None:
-        self._evict_idle_sessions()
-        self._evict_idle_webhooks()
-        ftype = str(frame.get("type", ""))
-        if ftype == "noise_handshake_1":
+        self._evict_idle_state()
+        raw_type = frame.get("type")
+        if not isinstance(raw_type, str) or len(raw_type) > 64:
+            return
+        if raw_type == "noise_handshake_1":
             await self._handle_noise_handshake(frame)
-        elif ftype == "noise_data":
+        elif raw_type == "noise_data":
             await self._handle_noise_data(frame)
-        elif ftype == "noise_close":
-            cid = str(frame.get("client_id", ""))
-            self._sessions.pop(cid, None)
-        elif ftype in {"webhook_ingress_start", "webhook_ingress_chunk", "webhook_ingress_end"}:
-            await self._handle_webhook_frame(ftype, frame)
+        elif raw_type == "noise_close":
+            raw_cid = frame.get("client_id")
+            if isinstance(raw_cid, str) and len(raw_cid) <= MAX_CLIENT_ID_CHARS:
+                self._sessions.pop(raw_cid, None)
+        elif raw_type in {"webhook_ingress_start", "webhook_ingress_chunk", "webhook_ingress_end"}:
+            await self._handle_webhook_frame(raw_type, frame)
 
-    def _evict_idle_sessions(self) -> None:
-        now_mono = time.monotonic()
-        expired = [
-            cid
-            for cid, entry in self._sessions.items()
-            if (now_mono - entry.last_activity_mono) >= self._session_idle_ttl
-        ]
-        for cid in expired:
+    def _evict_idle_state(self) -> None:
+        now = time.monotonic()
+        for cid in [
+            k
+            for k, v in self._sessions.items()
+            if (now - v.last_activity_mono) >= self._session_idle_ttl
+        ]:
             self._sessions.pop(cid, None)
-
-    def _evict_idle_webhooks(self) -> None:
-        now_mono = time.monotonic()
-        expired = [
-            rid
-            for rid, entry in self._webhook_buffers.items()
-            if (now_mono - entry.last_activity_mono) >= self._webhook_idle_ttl
-        ]
-        for rid in expired:
+        for rid in [
+            k
+            for k, v in self._webhook_buffers.items()
+            if (now - v.last_activity_mono) >= self._webhook_idle_ttl
+        ]:
             self._webhook_buffers.pop(rid, None)
 
     def _total_pending_webhook_bytes(self) -> int:
         assembling = sum(b.total_bytes + b.header_bytes for b in self._webhook_buffers.values())
         return assembling + self._in_flight_webhook_bytes
 
-    def _allow_handshake_rate(self) -> bool:
+    def _allow_principal_handshake_attempt(self, principal: str) -> bool:
         now_mono = time.monotonic()
         cutoff = now_mono - 60.0
-        while self._handshake_timestamps and self._handshake_timestamps[0] <= cutoff:
-            self._handshake_timestamps.popleft()
-        if len(self._handshake_timestamps) >= self._max_handshakes_per_minute:
+        bucket = self._principal_handshakes.get(principal)
+        if bucket is None:
+            if len(self._principal_handshakes) >= MAX_TRACKED_HANDSHAKE_PRINCIPALS:
+                for k in [
+                    k for k, q in self._principal_handshakes.items() if not q or q[-1] <= cutoff
+                ]:
+                    self._principal_handshakes.pop(k, None)
+                if len(self._principal_handshakes) >= MAX_TRACKED_HANDSHAKE_PRINCIPALS:
+                    oldest = min(
+                        self._principal_handshakes,
+                        key=lambda k: (
+                            self._principal_handshakes[k][-1]
+                            if self._principal_handshakes[k]
+                            else 0.0
+                        ),
+                    )
+                    self._principal_handshakes.pop(oldest, None)
+            bucket = deque()
+            self._principal_handshakes[principal] = bucket
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if len(bucket) >= self._max_principal_handshakes_per_minute:
             return False
-        self._handshake_timestamps.append(now_mono)
+        bucket.append(now_mono)
         return True
 
-    async def _send_noise_error(self, client_id: str, code: str) -> None:
+    def _allow_valid_handshake_rate(self, *, authenticated: bool) -> bool:
+        now_mono = time.monotonic()
+        cutoff = now_mono - 60.0
+        bucket = (
+            self._auth_handshake_timestamps if authenticated else self._unauth_handshake_timestamps
+        )
+        cap = (
+            self._max_handshakes_per_minute
+            if authenticated
+            else self._max_unauth_handshakes_per_minute
+        )
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if len(bucket) >= cap:
+            return False
+        bucket.append(now_mono)
+        return True
+
+    def _has_session_capacity(self, *, client_id: str, authenticated: bool) -> bool:
+        if client_id in self._sessions:
+            return True
+        if len(self._sessions) >= self._max_sessions:
+            return False
+        if authenticated or self._reserved_auth_sessions <= 0:
+            return True
+        unauth_count = sum(1 for entry in self._sessions.values() if not entry.authenticated)
+        return unauth_count < (self._max_sessions - self._reserved_auth_sessions)
+
+    async def _send_noise_error(
+        self, client_id: str, code: str, *, expected_link: RelayLink | None = None
+    ) -> None:
         if self._link is None:
             return
         with contextlib.suppress(ConnectionError):
             await self._send_json_bounded(
-                {"type": "noise_error", "client_id": client_id[:MAX_CLIENT_ID_CHARS], "code": code}
+                {"type": "noise_error", "client_id": client_id[:MAX_CLIENT_ID_CHARS], "code": code},
+                expected_link=expected_link,
             )
 
+    def _parse_handshake_inputs(
+        self, frame: Mapping[str, object]
+    ) -> tuple[bytes, bytes | None] | None:
+        raw_msg1 = frame.get("msg1_b64")
+        if not isinstance(raw_msg1, str) or not (
+            0 < len(raw_msg1) <= MAX_NOISE_HANDSHAKE_B64_CHARS
+        ):
+            return None
+        try:
+            msg1 = base64.b64decode(raw_msg1, validate=True)
+        except ValueError, binascii.Error:
+            return None
+        psk_id = frame.get("psk_id")
+        if len(msg1) > MAX_NOISE_HANDSHAKE_MSG_BYTES or (
+            psk_id is not None
+            and (not isinstance(psk_id, str) or len(psk_id) > MAX_WEBHOOK_ID_CHARS)
+        ):
+            return None
+        psk = (
+            self._psk_lookup(psk_id)
+            if (self._psk_lookup and isinstance(psk_id, str) and psk_id)
+            else None
+        )
+        return msg1, psk
+
     async def _handle_noise_handshake(self, frame: Mapping[str, object]) -> None:
-        if self._link is None:
+        origin_link = self._link
+        if origin_link is None:
             return
         raw_cid = frame.get("client_id")
         if not isinstance(raw_cid, str) or not raw_cid or len(raw_cid) > MAX_CLIENT_ID_CHARS:
-            await self._send_noise_error("", "invalid_client_id")
+            await self._send_noise_error("", "invalid_client_id", expected_link=origin_link)
             return
         client_id = raw_cid
-        if not self._allow_handshake_rate():
-            await self._send_noise_error(client_id, "handshake_rate_limited")
+        raw_p = frame.get("relay_principal")
+        principal = (
+            raw_p if isinstance(raw_p, str) and 0 < len(raw_p) <= MAX_CLIENT_ID_CHARS else client_id
+        )
+        if not self._allow_principal_handshake_attempt(principal):
+            await self._send_noise_error(
+                client_id, "handshake_rate_limited", expected_link=origin_link
+            )
             return
-        if client_id not in self._sessions and len(self._sessions) >= self._max_sessions:
-            await self._send_noise_error(client_id, "session_capacity_exceeded")
+        parsed = self._parse_handshake_inputs(frame)
+        if parsed is None:
+            await self._send_noise_error(client_id, "invalid_handshake", expected_link=origin_link)
             return
-        raw_msg1 = frame.get("msg1_b64")
-        if (
-            not isinstance(raw_msg1, str)
-            or not raw_msg1
-            or len(raw_msg1) > MAX_NOISE_HANDSHAKE_B64_CHARS
-        ):
-            await self._send_noise_error(client_id, "invalid_handshake")
+        msg1, psk = parsed
+        authenticated = psk is not None
+        if not self._has_session_capacity(client_id=client_id, authenticated=authenticated):
+            await self._send_noise_error(
+                client_id, "session_capacity_exceeded", expected_link=origin_link
+            )
             return
         try:
-            msg1 = base64.b64decode(raw_msg1, validate=True)
-            if len(msg1) > MAX_NOISE_HANDSHAKE_MSG_BYTES:
-                await self._send_noise_error(client_id, "invalid_handshake")
-                return
-            psk_id = frame.get("psk_id")
-            psk = (
-                self._psk_lookup(str(psk_id))
-                if (self._psk_lookup is not None and isinstance(psk_id, str) and psk_id)
-                else None
-            )
             responder = NoiseNkResponder(static_keypair=self.x25519_keypair, psk=psk)
             _ = responder.read_message_1(msg1)
+            if not self._allow_valid_handshake_rate(authenticated=authenticated):
+                await self._send_noise_error(
+                    client_id, "handshake_rate_limited", expected_link=origin_link
+                )
+                return
             msg2, session = responder.write_message_2(b"")
         except ValueError, binascii.Error, SourdoughError:
-            await self._send_noise_error(client_id, "invalid_handshake")
+            await self._send_noise_error(client_id, "invalid_handshake", expected_link=origin_link)
+            return
+        if self._link is not origin_link:
             return
         self._sessions[client_id] = _TrackedNoiseSession(
-            session=session,
-            last_activity_mono=time.monotonic(),
+            session=session, last_activity_mono=time.monotonic(), authenticated=authenticated
         )
         await self._send_json_bounded(
             {
                 "type": "noise_handshake_2",
                 "client_id": client_id,
                 "msg2_b64": base64.b64encode(msg2).decode("ascii"),
-            }
+            },
+            expected_link=origin_link,
         )
+
+    async def _await_prev_noise_task(self, prev_task: asyncio.Task[None] | None) -> None:
+        if prev_task is None or prev_task.done():
+            return
+        try:
+            await asyncio.shield(prev_task)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling() > 0:
+                raise
+        except SourdoughError, RuntimeError, OSError:
+            pass
 
     async def _run_noise_data_task(
         self,
         *,
         prev_task: asyncio.Task[None] | None,
+        origin_link: RelayLink,
         client_id: str,
         req_id: str,
         tracked: _TrackedNoiseSession,
         raw_ct: str,
     ) -> None:
-        if prev_task is not None and not prev_task.done():
-            try:
-                await asyncio.shield(prev_task)
-            except asyncio.CancelledError:
-                current = asyncio.current_task()
-                if current is not None and current.cancelling() > 0:
-                    raise
-            except SourdoughError, RuntimeError, OSError:
-                pass
-        if self._sessions.get(client_id) is not tracked:
+        await self._await_prev_noise_task(prev_task)
+        if self._link is not origin_link or self._sessions.get(client_id) is not tracked:
             return
         async with self._dispatch_sem:
+            if self._link is not origin_link or self._sessions.get(client_id) is not tracked:
+                return
             tracked.last_activity_mono = time.monotonic()
             session = tracked.session
             try:
-                ciphertext = base64.b64decode(raw_ct, validate=True)
-                plaintext = session.decrypt_frame(ciphertext)
+                plaintext = session.decrypt_frame(base64.b64decode(raw_ct, validate=True))
             except ValueError, binascii.Error, SourdoughError:
-                self._sessions.pop(client_id, None)
-                await self._send_noise_error(client_id, "invalid_noise_frame")
+                if self._sessions.get(client_id) is tracked:
+                    self._sessions.pop(client_id, None)
+                await self._send_noise_error(
+                    client_id, "invalid_noise_frame", expected_link=origin_link
+                )
                 return
             try:
                 response_plain = await self._tunnel_handler(plaintext, session.handshake_hash_hex)
+                if self._link is not origin_link or self._sessions.get(client_id) is not tracked:
+                    return
                 response_ct = session.encrypt_frame(response_plain)
                 await self._send_json_bounded(
                     {
@@ -565,7 +685,8 @@ class E2eeRelayTransport:
                         "client_id": client_id,
                         "request_id": req_id,
                         "ciphertext_b64": base64.b64encode(response_ct).decode("ascii"),
-                    }
+                    },
+                    expected_link=origin_link,
                 )
             except asyncio.CancelledError:
                 raise
@@ -575,26 +696,40 @@ class E2eeRelayTransport:
                 )
 
     async def _handle_noise_data(self, frame: Mapping[str, object]) -> None:
-        if self._link is None:
+        origin_link = self._link
+        if origin_link is None:
             return
-        client_id = str(frame.get("client_id", ""))
-        req_id = str(frame.get("request_id", ""))
+        raw_cid = frame.get("client_id")
+        raw_req_id = frame.get("request_id")
+        if (
+            not isinstance(raw_cid, str)
+            or not raw_cid
+            or len(raw_cid) > MAX_CLIENT_ID_CHARS
+            or not isinstance(raw_req_id, str)
+            or len(raw_req_id) > MAX_WEBHOOK_ID_CHARS
+        ):
+            return
+        client_id = raw_cid
+        req_id = raw_req_id
         tracked = self._sessions.get(client_id)
         if tracked is None:
             return
         raw_ct = frame.get("ciphertext_b64")
         if not isinstance(raw_ct, str) or not raw_ct:
             self._sessions.pop(client_id, None)
-            await self._send_noise_error(client_id, "invalid_noise_frame")
+            await self._send_noise_error(
+                client_id, "invalid_noise_frame", expected_link=origin_link
+            )
             return
         if len(self._in_flight_tasks) >= self._max_in_flight:
             self._sessions.pop(client_id, None)
-            await self._send_noise_error(client_id, "relay_overloaded")
+            await self._send_noise_error(client_id, "relay_overloaded", expected_link=origin_link)
             return
         prev_task = tracked.last_task
         task = asyncio.create_task(
             self._run_noise_data_task(
                 prev_task=prev_task,
+                origin_link=origin_link,
                 client_id=client_id,
                 req_id=req_id,
                 tracked=tracked,
@@ -614,8 +749,10 @@ class E2eeRelayTransport:
         safe_headers: dict[str, str] = {}
         total_hdr_bytes = 0
         for raw_k, raw_v in raw_headers.items():
-            k = str(raw_k)
-            v = str(raw_v)
+            if not isinstance(raw_k, str) or not isinstance(raw_v, str):
+                return None
+            k = raw_k
+            v = raw_v
             if any(ch in k or ch in v for ch in ("\r", "\n", "\x00")):
                 return None
             trimmed_k = k.strip()
@@ -627,33 +764,36 @@ class E2eeRelayTransport:
             safe_headers[trimmed_k] = v
         return safe_headers, total_hdr_bytes
 
-    async def _handle_webhook_start(self, req_id: str, frame: Mapping[str, object]) -> None:
+    async def _send_wh_err(
+        self, req_id: str, status: int, body: bytes, origin_link: RelayLink
+    ) -> None:
+        await self._send_webhook_response(
+            WebhookResponseFrame(req_id, status, {}, body), expected_link=origin_link
+        )
+
+    async def _handle_webhook_start(
+        self, req_id: str, frame: Mapping[str, object], origin_link: RelayLink
+    ) -> None:
         raw_route = frame.get("webhook_route_id")
         if not isinstance(raw_route, str) or not raw_route or len(raw_route) > MAX_WEBHOOK_ID_CHARS:
-            await self._send_webhook_response(
-                WebhookResponseFrame(req_id, 400, {}, b"invalid webhook_route_id")
-            )
+            await self._send_wh_err(req_id, 400, b"invalid webhook_route_id", origin_link)
             return
         total_pending = len(self._webhook_buffers) + self._in_flight_webhook_count
         if req_id not in self._webhook_buffers and total_pending >= self._max_pending_webhooks:
-            await self._send_webhook_response(
-                WebhookResponseFrame(req_id, 429, {}, b"too many pending webhooks")
-            )
+            await self._send_wh_err(req_id, 429, b"too many pending webhooks", origin_link)
             return
         parsed_headers = self._parse_bounded_webhook_headers(frame.get("headers", {}))
         if parsed_headers is None:
-            await self._send_webhook_response(
-                WebhookResponseFrame(req_id, 431, {}, b"webhook headers too large")
-            )
+            await self._send_wh_err(req_id, 431, b"webhook headers too large", origin_link)
             return
         safe_headers, hdr_bytes = parsed_headers
         existing = self._webhook_buffers.get(req_id)
         existing_bytes = (existing.total_bytes + existing.header_bytes) if existing else 0
-        projected = self._total_pending_webhook_bytes() - existing_bytes + hdr_bytes
-        if projected > self._max_total_webhook_bytes:
-            await self._send_webhook_response(
-                WebhookResponseFrame(req_id, 429, {}, b"webhook buffer capacity exceeded")
-            )
+        if (
+            self._total_pending_webhook_bytes() - existing_bytes + hdr_bytes
+            > self._max_total_webhook_bytes
+        ):
+            await self._send_wh_err(req_id, 429, b"webhook buffer capacity exceeded", origin_link)
             return
         self._webhook_buffers[req_id] = _WebhookBuffer(
             request_id=req_id,
@@ -665,22 +805,16 @@ class E2eeRelayTransport:
         )
 
     async def _handle_webhook_chunk(
-        self, req_id: str, buf: _WebhookBuffer, frame: Mapping[str, object]
+        self, req_id: str, buf: _WebhookBuffer, frame: Mapping[str, object], origin_link: RelayLink
     ) -> None:
         raw_chunk = frame.get("chunk_b64")
-        if not isinstance(raw_chunk, str):
+        chunk: bytes | None = None
+        if isinstance(raw_chunk, str):
+            with contextlib.suppress(ValueError, binascii.Error):
+                chunk = base64.b64decode(raw_chunk, validate=True)
+        if chunk is None:
             self._webhook_buffers.pop(req_id, None)
-            await self._send_webhook_response(
-                WebhookResponseFrame(req_id, 400, {}, b"invalid base64 chunk")
-            )
-            return
-        try:
-            chunk = base64.b64decode(raw_chunk, validate=True)
-        except ValueError, binascii.Error:
-            self._webhook_buffers.pop(req_id, None)
-            await self._send_webhook_response(
-                WebhookResponseFrame(req_id, 400, {}, b"invalid base64 chunk")
-            )
+            await self._send_wh_err(req_id, 400, b"invalid base64 chunk", origin_link)
             return
         if not chunk:
             return
@@ -691,76 +825,74 @@ class E2eeRelayTransport:
             or self._total_pending_webhook_bytes() + len(chunk) > self._max_total_webhook_bytes
         ):
             self._webhook_buffers.pop(req_id, None)
-            await self._send_webhook_response(
-                WebhookResponseFrame(req_id, 413, {}, b"payload too large"),
-            )
+            await self._send_wh_err(req_id, 413, b"payload too large", origin_link)
             return
         buf.chunks.append(chunk)
         buf.total_bytes += len(chunk)
         buf.last_activity_mono = time.monotonic()
 
     async def _handle_webhook_frame(self, ftype: str, frame: Mapping[str, object]) -> None:
+        origin_link = self._link
         raw_req_id = frame.get("request_id")
         if (
-            not isinstance(raw_req_id, str)
+            origin_link is None
+            or not isinstance(raw_req_id, str)
             or not raw_req_id
             or len(raw_req_id) > MAX_WEBHOOK_ID_CHARS
         ):
             return
         req_id = raw_req_id
         if ftype == "webhook_ingress_start":
-            await self._handle_webhook_start(req_id, frame)
+            await self._handle_webhook_start(req_id, frame, origin_link)
             return
-
         buf = self._webhook_buffers.get(req_id)
         if buf is None:
             return
         if ftype == "webhook_ingress_chunk":
-            await self._handle_webhook_chunk(req_id, buf, frame)
+            await self._handle_webhook_chunk(req_id, buf, frame, origin_link)
             return
-
         if ftype == "webhook_ingress_end":
             self._webhook_buffers.pop(req_id, None)
             if self._webhook_handler is None:
-                await self._send_webhook_response(WebhookResponseFrame(req_id, 404, {}, b""))
+                await self._send_wh_err(req_id, 404, b"", origin_link)
                 return
             if len(self._in_flight_tasks) >= self._max_in_flight:
-                await self._send_webhook_response(
-                    WebhookResponseFrame(req_id, 429, {}, b"too many in-flight requests")
-                )
+                await self._send_wh_err(req_id, 429, b"too many in-flight requests", origin_link)
                 return
             entry_bytes = buf.total_bytes + buf.header_bytes
             full_frame = WebhookIngressFrame(
-                request_id=req_id,
-                webhook_route_id=buf.webhook_route_id,
-                headers=buf.headers,
-                body=b"".join(buf.chunks),
+                req_id, buf.webhook_route_id, buf.headers, b"".join(buf.chunks)
             )
             self._in_flight_webhook_bytes += entry_bytes
             self._in_flight_webhook_count += 1
-            task = asyncio.create_task(self._run_webhook_task(req_id, full_frame))
+            task = asyncio.create_task(self._run_webhook_task(req_id, full_frame, origin_link))
 
-            def _release_webhook_budget(
-                _done: asyncio.Task[None], reserved: int = entry_bytes
-            ) -> None:
+            def _release(_t: asyncio.Task[None], reserved: int = entry_bytes) -> None:
                 self._in_flight_webhook_bytes = max(0, self._in_flight_webhook_bytes - reserved)
                 self._in_flight_webhook_count = max(0, self._in_flight_webhook_count - 1)
 
-            task.add_done_callback(_release_webhook_budget)
+            task.add_done_callback(_release)
             self._track_in_flight(task)
 
-    async def _run_webhook_task(self, req_id: str, full_frame: WebhookIngressFrame) -> None:
-        if self._webhook_handler is None:
+    async def _run_webhook_task(
+        self, req_id: str, full_frame: WebhookIngressFrame, origin_link: RelayLink
+    ) -> None:
+        if self._webhook_handler is None or self._link is not origin_link:
             return
         async with self._dispatch_sem:
+            if self._link is not origin_link:
+                return
             try:
                 resp = await self._webhook_handler(full_frame)
+                if self._link is not origin_link:
+                    return
                 if len(resp.body) > MAX_WEBHOOK_RESPONSE_BYTES:
                     await self._send_webhook_response(
-                        WebhookResponseFrame(req_id, 502, {}, b"webhook response too large")
+                        WebhookResponseFrame(req_id, 502, {}, b"webhook response too large"),
+                        expected_link=origin_link,
                     )
                     return
-                await self._send_webhook_response(resp)
+                await self._send_webhook_response(resp, expected_link=origin_link)
             except asyncio.CancelledError:
                 raise
             except SourdoughError, ConnectionError, OSError, RuntimeError, ValueError:
@@ -768,7 +900,12 @@ class E2eeRelayTransport:
                     "Relay webhook handler failed for request '%s'", req_id, exc_info=True
                 )
 
-    async def _send_webhook_response(self, resp: WebhookResponseFrame) -> None:
+    async def _send_webhook_response(
+        self,
+        resp: WebhookResponseFrame,
+        *,
+        expected_link: RelayLink | None = None,
+    ) -> None:
         if self._link is None:
             return
         with contextlib.suppress(ConnectionError):
@@ -781,7 +918,8 @@ class E2eeRelayTransport:
                     "body_b64": base64.b64encode(resp.body[:MAX_WEBHOOK_RESPONSE_BYTES]).decode(
                         "ascii"
                     ),
-                }
+                },
+                expected_link=expected_link,
             )
 
 
@@ -791,48 +929,40 @@ class _WebsocketsRelayLink:
     def __init__(self, conn: object) -> None:
         self._conn = conn
 
+    async def _call(self, attr: str, *args: object) -> object:
+        fn = getattr(self._conn, attr, None)
+        if not callable(fn):
+            raise ConnectionError(f"Relay connection missing {attr} method.")
+        res = fn(*args)
+        return await res if (asyncio.isfuture(res) or asyncio.iscoroutine(res)) else res
+
     async def send_text(self, message: str) -> None:
         from websockets.exceptions import WebSocketException
 
-        send_fn = getattr(self._conn, "send", None)
-        if not callable(send_fn):
-            raise ConnectionError("Relay connection missing send method.")
         try:
-            res = send_fn(message)
-            if asyncio.isfuture(res) or asyncio.iscoroutine(res):
-                await res
+            await self._call("send", message)
         except WebSocketException as exc:
             raise ConnectionError(f"Relay WebSocket send closed: {exc}") from exc
 
     async def recv_text(self) -> str:
         from websockets.exceptions import WebSocketException
 
-        recv_fn = getattr(self._conn, "recv", None)
-        if not callable(recv_fn):
-            raise ConnectionError("Relay connection missing recv method.")
         try:
-            res = recv_fn()
-            raw = await res if (asyncio.isfuture(res) or asyncio.iscoroutine(res)) else res
+            raw = await self._call("recv")
         except WebSocketException as exc:
             raise ConnectionError(f"Relay WebSocket recv closed: {exc}") from exc
         if isinstance(raw, bytes):
             try:
                 return raw.decode("utf-8")
             except UnicodeDecodeError as exc:
-                raise ConnectionError(
-                    f"Relay WebSocket frame contained invalid UTF-8: {exc}"
-                ) from exc
+                raise ConnectionError(f"Invalid UTF-8 relay frame: {exc}") from exc
         return str(raw)
 
     async def close(self) -> None:
         from websockets.exceptions import WebSocketException
 
-        close_fn = getattr(self._conn, "close", None)
-        if callable(close_fn):
-            with contextlib.suppress(WebSocketException, OSError):
-                res = close_fn()
-                if asyncio.isfuture(res) or asyncio.iscoroutine(res):
-                    await res
+        with contextlib.suppress(WebSocketException, OSError, ConnectionError):
+            await self._call("close")
 
 
 def _normalize_relay_ws_url(relay_url: str) -> str:
