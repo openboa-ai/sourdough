@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import urllib.parse
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
@@ -59,6 +60,7 @@ from sourdough.security.gateway import (
     get_connector,
     update_connector,
 )
+from sourdough.security.gateway_egress import canonicalize_http_connector_path
 from sourdough.security.idempotency import (
     insert_idempotency_key_once,
 )
@@ -161,10 +163,32 @@ def _risk_map_non_widening(old_raw: object, new_raw: object) -> bool:
     return True
 
 
-def _path_prefix_narrower(old_pref: str, new_pref: str) -> bool:
-    o_root = ("/" + old_pref.lstrip("/")).rstrip("/")
-    n_root = ("/" + new_pref.lstrip("/")).rstrip("/")
-    return not o_root or n_root == o_root or n_root.startswith(f"{o_root}/")
+def _effective_http_path_prefix(cfg: Mapping[str, object], raw_pref: str) -> str:
+    """Resolve an operation `path_prefix` against `cfg['endpoint']` using gateway egress rules."""
+    raw_ep = str(cfg.get("endpoint") or "").strip()
+    canon_base = ""
+    if raw_ep:
+        base_path = urllib.parse.urlsplit(raw_ep).path.rstrip("/")
+        if base_path:
+            canon_base = canonicalize_http_connector_path(base_path)
+    pref = raw_pref.strip()
+    if not pref:
+        return canon_base.rstrip("/") or "/"
+    if not pref.startswith("/"):
+        pref = f"/{pref}"
+    canon_suf = canonicalize_http_connector_path(pref)
+    base_root = canon_base.rstrip("/")
+    if not base_root or canon_suf == base_root or canon_suf.startswith(f"{base_root}/"):
+        joined = canon_suf
+    elif canon_suf == "/":
+        joined = f"{base_root}/"
+    else:
+        joined = f"{base_root}{canon_suf}"
+    return joined.rstrip("/") or "/"
+
+
+def _path_prefix_narrower(old_root: str, new_root: str) -> bool:
+    return old_root == "/" or new_root == old_root or new_root.startswith(f"{old_root}/")
 
 
 def _allowed_http_methods(risk_rank: int, pinned_method: str) -> frozenset[str] | None:
@@ -178,14 +202,14 @@ def _allowed_http_methods(risk_rank: int, pinned_method: str) -> frozenset[str] 
 def _effective_http_op(
     cfg: Mapping[str, object], op_name: str
 ) -> tuple[int, frozenset[str] | None, str, bool]:
-    """Resolve `(risk_rank, allowed_methods, path_prefix, allow_body)` matching gateway egress."""
+    """Resolve `(risk_rank, allowed_methods, effective_prefix, allow_body)` matching egress."""
     raw_ops = cfg.get("operations")
     op_spec = raw_ops.get(op_name) if isinstance(raw_ops, Mapping) else None
     cfg_method = str(cfg.get("method") or "").strip().upper()
     if isinstance(op_spec, Mapping):
         method = str(op_spec.get("method") or cfg_method).strip().upper()
         risk_rank = _RISK_RANK.get(str(op_spec.get("risk") or "external_write"), 2)
-        path_prefix = str(op_spec.get("path_prefix") or "").strip()
+        eff_prefix = _effective_http_path_prefix(cfg, str(op_spec.get("path_prefix") or ""))
         raw_allow = op_spec.get("allow_body")
         allow_body = (
             False
@@ -196,12 +220,32 @@ def _effective_http_op(
                 else (method not in _SAFE_HTTP_READ_METHODS)
             )
         )
-        return risk_rank, _allowed_http_methods(risk_rank, method), path_prefix, allow_body
+        return risk_rank, _allowed_http_methods(risk_rank, method), eff_prefix, allow_body
     raw_risks = cfg.get("action_risks")
     risk_raw = raw_risks.get(op_name) if isinstance(raw_risks, Mapping) else None
     risk_rank = _RISK_RANK.get(str(risk_raw or "external_write"), 2)
     allow_body = False if risk_rank == 0 else (cfg_method not in _SAFE_HTTP_READ_METHODS)
-    return risk_rank, _allowed_http_methods(risk_rank, cfg_method), "", allow_body
+    eff_prefix = _effective_http_path_prefix(cfg, "")
+    return risk_rank, _allowed_http_methods(risk_rank, cfg_method), eff_prefix, allow_body
+
+
+def _http_single_op_non_widening(
+    current_cfg: Mapping[str, object],
+    new_cfg: Mapping[str, object],
+    op_name: str,
+) -> bool:
+    try:
+        o_rank, o_methods, o_pref, o_body = _effective_http_op(current_cfg, op_name)
+        n_rank, n_methods, n_pref, n_body = _effective_http_op(new_cfg, op_name)
+    except AuthorizationError:
+        return False
+    if n_rank < o_rank:
+        return False
+    if o_methods is not None and (n_methods is None or not n_methods.issubset(o_methods)):
+        return False
+    if not _path_prefix_narrower(o_pref, n_pref):
+        return False
+    return not ((not o_body) and n_body)
 
 
 def _http_ops_non_widening(
@@ -226,15 +270,7 @@ def _http_ops_non_widening(
             return False
         if op_name in new_map and not isinstance(new_map[op_name], Mapping):
             return False
-        o_rank, o_methods, o_pref, o_body = _effective_http_op(current_cfg, op_name)
-        n_rank, n_methods, n_pref, n_body = _effective_http_op(new_cfg, op_name)
-        if n_rank < o_rank:
-            return False
-        if o_methods is not None and (n_methods is None or not n_methods.issubset(o_methods)):
-            return False
-        if o_pref and (not n_pref or not _path_prefix_narrower(o_pref, n_pref)):
-            return False
-        if (not o_body) and n_body:
+        if not _http_single_op_non_widening(current_cfg, new_cfg, op_name):
             return False
     return True
 
