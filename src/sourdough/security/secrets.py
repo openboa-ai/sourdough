@@ -195,6 +195,7 @@ class SecretService:
         device_id: str | None,
         trace_id: str,
         connector_id: str | None = None,
+        authorize_in_tx: Callable[[SqlWriteHandle], None] | None = None,
     ) -> SecretRecord:
         """Write-ahead create secret (`pending -> SecretStore.put -> active`) crash-safely."""
         if not name.strip() or not plaintext:
@@ -208,6 +209,8 @@ class SecretService:
 
         # Tx 1: write-ahead pending metadata row before touching SecretStore.
         with self._db.write_tx() as tx:
+            if authorize_in_tx is not None:
+                authorize_in_tx(tx)
             tx.execute(
                 "INSERT INTO secrets ("
                 "secret_id, name, connector_id, status, store_ref, superseded_refs_json, "
@@ -230,6 +233,12 @@ class SecretService:
         raced = False
         created: SecretRecord | None = None
         with self._db.write_tx() as tx:
+            if authorize_in_tx is not None:
+                try:
+                    authorize_in_tx(tx)
+                except BaseException:
+                    self._store.delete(self._company_id, handle)
+                    raise
             now2 = format_utc(self._clock.now_utc())
             updated = tx.execute(
                 "UPDATE secrets SET status = 'active', store_ref = ?, "
@@ -268,6 +277,7 @@ class SecretService:
         actor_id: str,
         device_id: str | None,
         trace_id: str,
+        authorize_in_tx: Callable[[SqlWriteHandle], None] | None = None,
     ) -> SecretRecord:
         """Race-safe rotation supporting `active` & `awaiting_rebind` with 60s grace window."""
         if not plaintext:
@@ -275,6 +285,8 @@ class SecretService:
 
         # Tx 1: write-ahead register candidate handle inside superseded_refs_json.
         with self._db.write_tx() as tx:
+            if authorize_in_tx is not None:
+                authorize_in_tx(tx)
             current = get_secret(tx, secret_id)
             if current.status not in {"active", "awaiting_rebind"}:
                 raise ConflictError(
@@ -303,6 +315,12 @@ class SecretService:
         raced = False
         rotated: SecretRecord | None = None
         with self._db.write_tx() as tx:
+            if authorize_in_tx is not None:
+                try:
+                    authorize_in_tx(tx)
+                except BaseException:
+                    self._store.delete(self._company_id, new_handle)
+                    raise
             live = get_secret(tx, secret_id)
             if live.version != expected_version or live.status not in {"active", "awaiting_rebind"}:
                 # Keep new_handle tracked in superseded_refs_json until SecretStore.delete succeeds!
@@ -362,9 +380,12 @@ class SecretService:
         actor_id: str,
         device_id: str | None,
         trace_id: str,
+        authorize_in_tx: Callable[[SqlWriteHandle], None] | None = None,
     ) -> SecretRecord:
         """Immediately mark secret revoked and purge active + superseded ciphertext."""
         with self._db.write_tx() as tx:
+            if authorize_in_tx is not None:
+                authorize_in_tx(tx)
             current = get_secret(tx, secret_id)
             now_iso = format_utc(self._clock.now_utc())
             old_ref = current.store_ref

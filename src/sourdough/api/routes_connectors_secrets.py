@@ -68,11 +68,72 @@ from sourdough.security.idempotency import insert_idempotency_key_once
 from sourdough.security.secrets import get_secret
 
 if TYPE_CHECKING:
-    from sourdough.api.context import MountedCompany
+    from collections.abc import Callable
+
+    from sourdough.api.auth_deps import VerifiedRequestContext
+    from sourdough.api.context import MountedCompany, NodeRuntime
     from sourdough.foundation.types import CompanyPolicy, ConnectorKind, ConnectorStatus, MemberRole
     from sourdough.platform.db.runtime import SqlWriteHandle
+    from sourdough.security.auth import AuthenticatedCaller
 
 _OWNER_ONLY: frozenset[MemberRole] = frozenset({"owner"})
+
+
+def _auth_owner_step_up(
+    tx: SqlWriteHandle, mounted: MountedCompany, node: NodeRuntime, ctx: VerifiedRequestContext
+) -> AuthenticatedCaller:
+    return authenticate_company_in_tx(
+        tx, mounted=mounted, node=node, ctx=ctx, required_roles=_OWNER_ONLY, require_step_up=True
+    )
+
+
+def _make_owner_tx_guard(caller: AuthenticatedCaller) -> Callable[[SqlWriteHandle], None]:
+    def _guard(tx: SqlWriteHandle) -> None:
+        mem = tx.fetchone(
+            "SELECT role, status FROM members WHERE member_id = ?;", (caller.member.member_id,)
+        )
+        dev = tx.fetchone(
+            "SELECT revoked_at FROM member_devices WHERE device_id = ?;",
+            (caller.device.device_id,),
+        )
+        if (
+            mem is None
+            or str(mem["status"]) != "active"
+            or dev is None
+            or dev["revoked_at"] is not None
+        ):
+            raise AuthenticationError(
+                "device_revoked", "Authenticated member or device is inactive."
+            )
+        if str(mem["role"]) != "owner":
+            raise AuthorizationError("owner_required", "Owner role required for secret mutation.")
+
+    return _guard
+
+
+def _audit_connector(
+    tx: SqlWriteHandle,
+    caller: AuthenticatedCaller,
+    event_name: str,
+    target_ref: str,
+    ctx: VerifiedRequestContext,
+    node: NodeRuntime,
+    details: dict[str, object] | None = None,
+) -> None:
+    append_audit_event(
+        tx,
+        actor_type="member",
+        actor_id=caller.member.member_id,
+        device_id=caller.device.device_id,
+        event_name=event_name,
+        target_ref=target_ref,
+        outcome="succeeded",
+        trace_id=ctx.trace_id,
+        clock=node.clock,
+        details=details,
+    )
+
+
 _WEBHOOK_MAX_SKEW_SECONDS = 300
 _SAFE_HTTP_READ_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
 _RISK_RANK: dict[str, int] = {
@@ -246,14 +307,7 @@ async def post_connector_route(
     mounted = get_mounted_or_404(node, company_id)
     ctx = await read_verified_context(request)
     with mounted.db.write_tx() as tx:
-        caller = authenticate_company_in_tx(
-            tx,
-            mounted=mounted,
-            node=node,
-            ctx=ctx,
-            required_roles=_OWNER_ONLY,
-            require_step_up=True,
-        )
+        caller = _auth_owner_step_up(tx, mounted, node, ctx)
         if get_company(tx).paused:
             raise ConflictError("company_paused", "Cannot add connectors while paused.")
         cfg = dict(body.config)
@@ -264,17 +318,14 @@ async def post_connector_route(
             conn = create_connector(
                 tx, slug=body.slug, kind=body.kind, config=cfg, clock=node.clock
             )
-            append_audit_event(
+            _audit_connector(
                 tx,
-                actor_type="member",
-                actor_id=caller.member.member_id,
-                device_id=caller.device.device_id,
-                event_name="connector.created",
-                target_ref=conn.connector_id,
-                outcome="succeeded",
-                trace_id=ctx.trace_id,
-                clock=node.clock,
-                details={"slug": conn.slug, "kind": conn.kind},
+                caller,
+                "connector.created",
+                conn.connector_id,
+                ctx,
+                node,
+                {"slug": conn.slug, "kind": conn.kind},
             )
             return connector_to_dict(conn)
 
@@ -297,14 +348,7 @@ async def patch_connector_route(
     ctx = await read_verified_context(request)
     expected_ver = parse_if_match_version(request, body.version)
     with mounted.db.write_tx() as tx:
-        caller = authenticate_company_in_tx(
-            tx,
-            mounted=mounted,
-            node=node,
-            ctx=ctx,
-            required_roles=_OWNER_ONLY,
-            require_step_up=True,
-        )
+        caller = _auth_owner_step_up(tx, mounted, node, ctx)
         comp = get_company(tx)
         current = get_connector(tx, connector_id)
         if comp.paused:
@@ -349,17 +393,14 @@ async def patch_connector_route(
             status=st,
             clock=node.clock,
         )
-        append_audit_event(
+        _audit_connector(
             tx,
-            actor_type="member",
-            actor_id=caller.member.member_id,
-            device_id=caller.device.device_id,
-            event_name="connector.updated",
-            target_ref=connector_id,
-            outcome="succeeded",
-            trace_id=ctx.trace_id,
-            clock=node.clock,
-            details={"version": updated.version, "status": updated.status},
+            caller,
+            "connector.updated",
+            connector_id,
+            ctx,
+            node,
+            {"version": updated.version, "status": updated.status},
         )
     return JSONResponse(content=connector_to_dict(updated))
 
@@ -384,17 +425,7 @@ async def post_disable_connector(
             status="disabled",
             clock=node.clock,
         )
-        append_audit_event(
-            tx,
-            actor_type="member",
-            actor_id=caller.member.member_id,
-            device_id=caller.device.device_id,
-            event_name="connector.disabled",
-            target_ref=connector_id,
-            outcome="succeeded",
-            trace_id=ctx.trace_id,
-            clock=node.clock,
-        )
+        _audit_connector(tx, caller, "connector.disabled", connector_id, ctx, node)
     return JSONResponse(content=connector_to_dict(updated))
 
 
@@ -436,17 +467,7 @@ async def delete_connector_route(
             (now_iso, connector_id),
         )
         tx.execute("DELETE FROM connectors WHERE connector_id = ?;", (connector_id,))
-        append_audit_event(
-            tx,
-            actor_type="member",
-            actor_id=caller.member.member_id,
-            device_id=caller.device.device_id,
-            event_name="connector.deleted",
-            target_ref=connector_id,
-            outcome="succeeded",
-            trace_id=ctx.trace_id,
-            clock=node.clock,
-        )
+        _audit_connector(tx, caller, "connector.deleted", connector_id, ctx, node)
     return JSONResponse(content={"connector_id": connector_id, "deleted": True})
 
 
@@ -816,14 +837,7 @@ async def post_secret_route(
     mounted = get_mounted_or_404(node, company_id)
     ctx = await read_verified_context(request)
     with mounted.db.write_tx() as tx:
-        caller = authenticate_company_in_tx(
-            tx,
-            mounted=mounted,
-            node=node,
-            ctx=ctx,
-            required_roles=_OWNER_ONLY,
-            require_step_up=True,
-        )
+        caller = _auth_owner_step_up(tx, mounted, node, ctx)
     rec = mounted.secret_service.create_secret(
         name=body.name,
         plaintext=body.value,
@@ -831,6 +845,7 @@ async def post_secret_route(
         actor_id=caller.member.member_id,
         device_id=caller.device.device_id,
         trace_id=ctx.trace_id,
+        authorize_in_tx=_make_owner_tx_guard(caller),
     )
     mounted.scrubber.register(body.value)
     return JSONResponse(status_code=201, content=secret_to_dict(rec))
@@ -854,14 +869,7 @@ async def post_rotate_secret(
     ctx = await read_verified_context(request)
     expected_ver = parse_if_match_version(request, body.version)
     with mounted.db.write_tx() as tx:
-        caller = authenticate_company_in_tx(
-            tx,
-            mounted=mounted,
-            node=node,
-            ctx=ctx,
-            required_roles=_OWNER_ONLY,
-            require_step_up=True,
-        )
+        caller = _auth_owner_step_up(tx, mounted, node, ctx)
     rec = mounted.secret_service.rotate_secret(
         secret_id=secret_id,
         expected_version=expected_ver,
@@ -869,6 +877,7 @@ async def post_rotate_secret(
         actor_id=caller.member.member_id,
         device_id=caller.device.device_id,
         trace_id=ctx.trace_id,
+        authorize_in_tx=_make_owner_tx_guard(caller),
     )
     mounted.scrubber.register(body.value)
     return JSONResponse(content=secret_to_dict(rec))
@@ -881,19 +890,13 @@ async def delete_secret_route(company_id: str, secret_id: str, request: Request)
     mounted = get_mounted_or_404(node, company_id)
     ctx = await read_verified_context(request)
     with mounted.db.write_tx() as tx:
-        caller = authenticate_company_in_tx(
-            tx,
-            mounted=mounted,
-            node=node,
-            ctx=ctx,
-            required_roles=_OWNER_ONLY,
-            require_step_up=True,
-        )
+        caller = _auth_owner_step_up(tx, mounted, node, ctx)
     rec = mounted.secret_service.revoke_secret(
         secret_id=secret_id,
         actor_id=caller.member.member_id,
         device_id=caller.device.device_id,
         trace_id=ctx.trace_id,
+        authorize_in_tx=_make_owner_tx_guard(caller),
     )
     return JSONResponse(content=secret_to_dict(rec))
 
@@ -945,34 +948,26 @@ async def get_metrics_route(
         end_iso = str(briefing["as_of"])
         counts_row = tx.fetchone(
             "SELECT "
+            "  COALESCE(SUM(CASE WHEN rollback_ref IS NOT NULL THEN 1 ELSE 0 END), 0) AS m_cnt, "
             "  COALESCE(SUM(CASE "
             "    WHEN rollback_ref IS NOT NULL "
             "     AND json_valid(merge_receipt_json) = 1 "
             "     AND json_type(merge_receipt_json, '$.checks_executed') = 'integer' "
             "     AND CAST(json_extract(merge_receipt_json, '$.checks_executed') AS INTEGER) > 0 "
             "    THEN 1 ELSE 0 END), 0) AS verified_cnt, "
-            "  COALESCE(SUM(CASE "
-            "    WHEN rollback_ref IS NOT NULL AND NOT ("
-            "     json_valid(merge_receipt_json) = 1 "
-            "     AND json_type(merge_receipt_json, '$.checks_executed') = 'integer' "
-            "     AND CAST(json_extract(merge_receipt_json, '$.checks_executed') AS INTEGER) > 0) "
-            "    THEN 1 ELSE 0 END), 0) AS unchecked_cnt, "
             "  COALESCE(SUM(CASE WHEN rollback_ref IS NULL THEN 1 ELSE 0 END), 0) AS zero_diff_cnt "
             "FROM tasks WHERE status = 'done' AND completed_at > ? AND completed_at <= ?;",
             (since_iso, end_iso),
         )
+    merged_cnt = int(counts_row["m_cnt"] or 0) if counts_row is not None else 0
+    verified_cnt = int(counts_row["verified_cnt"] or 0) if counts_row is not None else 0
+    zero_diff_cnt = int(counts_row["zero_diff_cnt"] or 0) if counts_row is not None else 0
     return JSONResponse(
         content={
             "vital_signs": briefing["vital_signs"],
             "budget": briefing["budget"],
-            "check_verified_merges_count": int(counts_row["verified_cnt"] or 0)
-            if counts_row is not None
-            else 0,
-            "unchecked_merges_count": int(counts_row["unchecked_cnt"] or 0)
-            if counts_row is not None
-            else 0,
-            "zero_diff_completions_count": int(counts_row["zero_diff_cnt"] or 0)
-            if counts_row is not None
-            else 0,
+            "check_verified_merges_count": verified_cnt,
+            "unchecked_merges_count": max(0, merged_cnt - verified_cnt),
+            "zero_diff_completions_count": zero_diff_cnt,
         },
     )
