@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from sourdough.foundation.types import (
     AgentPolicy,
@@ -244,6 +244,27 @@ class CreatePairingInviteRequest(_StrictModel):
     invited_display_name: str | None = None
     ttl_seconds: int = Field(default=600, ge=60, le=3600)
 
+    @model_validator(mode="after")
+    def _validate_invite_shape(self) -> Self:
+        has_target = self.target_member_id is not None and bool(self.target_member_id.strip())
+        has_role = self.invited_role is not None
+        has_name = self.invited_display_name is not None and bool(self.invited_display_name.strip())
+        if has_target:
+            if has_role or self.invited_display_name is not None:
+                raise ValueError(
+                    "Device pairing invites with target_member_id must omit "
+                    "invited_role and invited_display_name."
+                )
+            return self
+        if self.target_member_id is not None:
+            raise ValueError("target_member_id must be non-blank when provided.")
+        if not (has_role and has_name):
+            raise ValueError(
+                "Pairing invite requires either target_member_id or both "
+                "invited_role and non-blank invited_display_name."
+            )
+        return self
+
 
 class CreateAgentRequest(_StrictModel):
     """Create a persistent Agent and its default P3 learning Trigger (owner step-up)."""
@@ -323,9 +344,9 @@ class UpdateTriggerRequest(_StrictModel):
 
 
 class ResolveProposalRequest(_StrictModel):
-    """Human decision (`approved | steered | rejected`) bound to `payload_sha256`."""
+    """Human decision (`approve | steer | reject`) bound to `payload_sha256`."""
 
-    decision: str
+    decision: Literal["approve", "steer", "reject"]
     payload_sha256: str
     resolution_note: str | None = None
     cancel_task: bool = False
