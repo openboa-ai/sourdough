@@ -137,8 +137,8 @@ def _add_tar_bytes(tar: tarfile.TarFile, name: str, data: bytes) -> None:
     tar.addfile(info, io.BytesIO(data))
 
 
-def _assert_snapshot_quiescent(ro: SqlReadHandle) -> int:
-    """Enforce paused company and zero executing/unknown actions; return audit watermark."""
+def _assert_snapshot_quiescent(ro: SqlReadHandle) -> tuple[int, str, str]:
+    """Enforce paused company and zero executing/unknown actions; return consistency watermark."""
     company = get_company(ro)
     if not company.paused:
         raise ConflictError(
@@ -153,12 +153,19 @@ def _assert_snapshot_quiescent(ro: SqlReadHandle) -> int:
             "snapshot_has_active_external_actions",
             "Snapshot export requires zero executing or unknown external actions.",
         )
-    wm_row = ro.fetchone("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM audit_log;")
-    return int(wm_row["max_seq"] or 0) if wm_row is not None else 0
+    wm_row = ro.fetchone(
+        "SELECT COUNT(*) AS cnt, COALESCE(MAX(audit_id), '') AS last_id FROM audit_log;"
+    )
+    cnt = int(wm_row["cnt"] or 0) if wm_row is not None else 0
+    last_id = str(wm_row["last_id"] or "") if wm_row is not None else ""
+    return (cnt, last_id, company.updated_at)
 
 
-def _assert_snapshot_unchanged(db: CompanyDatabase, expected_watermark: int | None) -> None:
-    with db.read_conn() as ro_after:
+def _assert_snapshot_unchanged(
+    db: CompanyDatabase,
+    expected_watermark: tuple[int, str, str] | None,
+) -> None:
+    with db.read_conn() as ro_after, ro_after.read_snapshot():
         after_wm = _assert_snapshot_quiescent(ro_after)
     if expected_watermark is not None and after_wm != expected_watermark:
         raise ConflictError(
@@ -189,8 +196,8 @@ def export_company_bundle_to_file(
     git_tmp = tmp_dir / f"git_{company_id}_{run_id}.tar.gz"
     snap_path = tmp_dir / f"snap_{company_id}_{run_id}.db"
 
-    snapshot_watermark: int | None = None
-    with db.read_conn() as ro:
+    snapshot_watermark: tuple[int, str, str] | None = None
+    with db.read_conn() as ro, ro.read_snapshot():
         company = get_company(ro)
         if mode == "snapshot":
             snapshot_watermark = _assert_snapshot_quiescent(ro)

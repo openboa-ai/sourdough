@@ -152,3 +152,75 @@ def test_cron_spec_helpers_respect_pace_learning_floor_and_utc_midnight() -> Non
     with pytest.raises(ValidationError) as naive_err:
         compute_next_cron_fire(datetime(2026, 12, 1, 12, 0), 60)  # noqa: DTZ001
     assert naive_err.value.code == "naive_datetime"
+
+
+def test_export_bundle_declarative_and_snapshot_quiescence(tmp_path: object) -> None:
+    """Verify portable v1 bundle schema, triggers export, and snapshot quiescence enforcement."""
+    import io
+    import json
+    import pathlib
+    import tarfile
+
+    from sourdough.adapters.git_dulwich import DulwichGitProvider
+    from sourdough.company.export_bundle import export_company_bundle
+    from sourdough.foundation.clock import FixedClock
+    from sourdough.foundation.errors import ConflictError
+    from sourdough.foundation.ids import new_id
+    from sourdough.foundation.types import CompanyPolicy
+    from sourdough.platform.db.runtime import CompanyDatabase
+    from sourdough.platform.sovereignty import insert_company_bootstrap
+
+    root = pathlib.Path(str(tmp_path))
+    clock = FixedClock(datetime(2026, 12, 1, 12, 0, tzinfo=UTC))
+    cid = new_id("company")
+    db = CompanyDatabase(root / "companies" / cid)
+    git = DulwichGitProvider(root / "git")
+    git.init_company_repo(cid)
+    with db.write_tx() as tx:
+        insert_company_bootstrap(
+            tx,
+            company_id=cid,
+            slug="acme",
+            name="Acme",
+            policy=CompanyPolicy(),
+            node_public_key_ed25519="a" * 64,
+            owner_public_key_ed25519="b" * 64,
+            owner_display_name="Owner",
+            owner_device_name="Mac",
+            owner_device_kind="desktop",
+            owner_recovery_key_sha256="c" * 64,
+            relay_url=None,
+            clock=clock,
+        )
+
+    # 1. Declarative export emits company.json (v1, with triggers) + artifacts_manifest.json.
+    decl_bytes = export_company_bundle(
+        company_id=cid, db=db, git=git, mode="declarative", tmp_dir=root / "tmp", clock=clock
+    )
+    with tarfile.open(fileobj=io.BytesIO(decl_bytes), mode="r:gz") as tar:
+        names = set(tar.getnames())
+        assert {"company.json", "artifacts_manifest.json", "workspace.tar.gz"} <= names
+        assert "state.db" not in names
+        member = tar.extractfile("company.json")
+        assert member is not None
+        company_doc = json.loads(member.read())
+        assert company_doc["bundle_schema_version"] == 1
+        assert company_doc["triggers"] == []
+
+    # 2. Snapshot export fails closed while company is unpaused, and succeeds once paused!
+    with pytest.raises(ConflictError) as unpaused_err:
+        export_company_bundle(
+            company_id=cid, db=db, git=git, mode="snapshot", tmp_dir=root / "tmp", clock=clock
+        )
+    assert unpaused_err.value.code == "snapshot_requires_paused_company"
+
+    with db.write_tx() as tx:
+        tx.execute("UPDATE company SET paused = 1 WHERE singleton = 1;")
+    snap_bytes = export_company_bundle(
+        company_id=cid, db=db, git=git, mode="snapshot", tmp_dir=root / "tmp", clock=clock
+    )
+    with tarfile.open(fileobj=io.BytesIO(snap_bytes), mode="r:gz") as tar:
+        assert {"company.json", "artifacts_manifest.json", "workspace.tar.gz", "state.db"} <= set(
+            tar.getnames()
+        )
+    db.close()
