@@ -11,7 +11,8 @@ import urllib.parse
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Final
 
-from sourdough.foundation.errors import ConflictError, InvariantViolationError
+from sourdough.foundation.errors import ConflictError, InvariantViolationError, ValidationError
+from sourdough.foundation.types import CoverageResult
 
 SqlParam = str | int | float | bytes | None
 SqlRow = Mapping[str, SqlParam]
@@ -48,14 +49,21 @@ class SqlWriteHandle:
         row = cur.fetchone()
         return _row_to_dict(row) if row is not None else None
 
-    def fetchall(
+    def fetch_bounded(
         self,
         sql: str,
         params: Sequence[SqlParam] | Mapping[str, SqlParam] = (),
-    ) -> list[dict[str, SqlParam]]:
-        """Execute a query inside the write transaction and return all row mappings."""
+        *,
+        max_rows: int,
+    ) -> CoverageResult[dict[str, SqlParam]]:
+        """Execute a bounded query inside the write transaction with honest truncation coverage."""
+        if max_rows < 1:
+            raise ValidationError("invalid_max_rows", "max_rows must be >= 1.")
         cur = self._conn.execute(sql, params)
-        return [_row_to_dict(r) for r in cur.fetchall()]
+        rows = cur.fetchmany(max_rows + 1)
+        has_more = len(rows) > max_rows
+        items = tuple(_row_to_dict(r) for r in rows[:max_rows])
+        return CoverageResult(items=items, has_more=has_more, coverage_complete=not has_more)
 
 
 class SqlReadHandle:
@@ -77,14 +85,21 @@ class SqlReadHandle:
         row = cur.fetchone()
         return _row_to_dict(row) if row is not None else None
 
-    def fetchall(
+    def fetch_bounded(
         self,
         sql: str,
         params: Sequence[SqlParam] | Mapping[str, SqlParam] = (),
-    ) -> list[dict[str, SqlParam]]:
-        """Run a read-only query and return all row mappings."""
+        *,
+        max_rows: int,
+    ) -> CoverageResult[dict[str, SqlParam]]:
+        """Run a bounded read-only query with explicit row cap and honest truncation coverage."""
+        if max_rows < 1:
+            raise ValidationError("invalid_max_rows", "max_rows must be >= 1.")
         cur = self._conn.execute(sql, params)
-        return [_row_to_dict(r) for r in cur.fetchall()]
+        rows = cur.fetchmany(max_rows + 1)
+        has_more = len(rows) > max_rows
+        items = tuple(_row_to_dict(r) for r in rows[:max_rows])
+        return CoverageResult(items=items, has_more=has_more, coverage_complete=not has_more)
 
 
 def _row_to_dict(row: sqlite3.Row) -> dict[str, SqlParam]:
@@ -100,7 +115,7 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, SqlParam]:
 
 
 def _apply_mandatory_pragmas(conn: sqlite3.Connection, *, read_only: bool) -> None:
-    """Enforce all six mandatory SQLite safety pragmas (platform/storage.md §2)."""
+    """Enforce mandatory SQLite safety pragmas (platform/storage.md §2)."""
     conn.execute("PRAGMA foreign_keys = ON;")
     conn.execute("PRAGMA busy_timeout = 5000;")
     conn.execute("PRAGMA temp_store = MEMORY;")
@@ -108,6 +123,7 @@ def _apply_mandatory_pragmas(conn: sqlite3.Connection, *, read_only: bool) -> No
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA synchronous = FULL;")
         conn.execute("PRAGMA wal_autocheckpoint = 1000;")
+        conn.execute("PRAGMA recursive_triggers = ON;")
 
 
 def _check_integrity(conn: sqlite3.Connection) -> None:
@@ -271,17 +287,20 @@ class CompanyDatabase:
             conn.close()
 
     def check_readiness(self) -> tuple[bool, int]:
-        """Verify WAL mode, `foreign_keys=ON`, integrity, and schema version."""
+        """Verify WAL mode, `foreign_keys=ON`, `recursive_triggers=ON`, integrity, and schema."""
         with self._write_mutex:
             _check_integrity(self._writer)
             jm = self._writer.execute("PRAGMA journal_mode;").fetchone()
             fk = self._writer.execute("PRAGMA foreign_keys;").fetchone()
+            rt = self._writer.execute("PRAGMA recursive_triggers;").fetchone()
             ver = self.schema_version
             ok = (
                 jm is not None
                 and str(jm[0]).lower() == "wal"
                 and fk is not None
                 and int(fk[0]) == 1
+                and rt is not None
+                and int(rt[0]) == 1
                 and ver >= LATEST_SCHEMA_VERSION
             )
             return ok, ver

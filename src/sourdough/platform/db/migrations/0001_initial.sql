@@ -288,6 +288,10 @@ BEFORE INSERT ON sessions
 FOR EACH ROW
 WHEN NEW.parent_session_id IS NOT NULL
 BEGIN
+    SELECT RAISE(ABORT, 'missing_parent_session')
+    WHERE NOT EXISTS (
+        SELECT 1 FROM sessions p WHERE p.session_id = NEW.parent_session_id
+    );
     SELECT RAISE(ABORT, 'monotonic_isolation_scope_violation')
     WHERE EXISTS (
         SELECT 1 FROM sessions p

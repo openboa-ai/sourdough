@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from sourdough.foundation.clock import FixedClock, format_utc
-from sourdough.foundation.errors import ConflictError
+from sourdough.foundation.errors import ConflictError, ValidationError
 from sourdough.foundation.ids import new_id
 from sourdough.platform.db.runtime import CompanyDatabase
 
@@ -45,10 +45,14 @@ def _open_company_db(tmp_path: pathlib.Path, company_id: str) -> CompanyDatabase
 
 
 def test_sqlite_schema_pragmas_strict_tables_and_acyclic_fks(tmp_path: pathlib.Path) -> None:
-    """Verify all 17 STRICT tables, 6 safety pragmas, and acyclic foreign-key graph."""
+    """Verify all 17 STRICT tables, mandatory safety pragmas, and acyclic foreign-key graph."""
     cid = new_id("company")
     db = _open_company_db(tmp_path, cid)
     try:
+        ready, version = db.check_readiness()
+        assert ready is True
+        assert version == 1
+
         with db.read_conn() as ro:
             mode = ro.fetchone("PRAGMA journal_mode;")
             fks = ro.fetchone("PRAGMA foreign_keys;")
@@ -60,11 +64,14 @@ def test_sqlite_schema_pragmas_strict_tables_and_acyclic_fks(tmp_path: pathlib.P
             assert busy is not None
             assert busy["timeout"] == 5000
 
-            rows = ro.fetchall(
+            tables_res = ro.fetch_bounded(
                 "SELECT name, sql FROM sqlite_master WHERE type = 'table' "
                 "AND name NOT LIKE 'sqlite_%';",
+                max_rows=50,
             )
-            found_tables = {str(r["name"]): str(r["sql"]) for r in rows}
+            assert tables_res.coverage_complete is True
+            assert tables_res.has_more is False
+            found_tables = {str(r["name"]): str(r["sql"]) for r in tables_res.items}
             assert set(found_tables) == EXPECTED_TABLES
             for table_name, ddl in found_tables.items():
                 assert "STRICT" in ddl.upper(), f"Table {table_name} missing STRICT"
@@ -72,17 +79,20 @@ def test_sqlite_schema_pragmas_strict_tables_and_acyclic_fks(tmp_path: pathlib.P
             # Prove FK graph is strictly acyclic (Kahn's topological sort).
             deps: dict[str, set[str]] = {t: set() for t in EXPECTED_TABLES}
             for table_name in EXPECTED_TABLES:
-                fk_rows = ro.fetchall(f"PRAGMA foreign_key_list({table_name});")
-                for fk in fk_rows:
+                fk_res = ro.fetch_bounded(f"PRAGMA foreign_key_list({table_name});", max_rows=50)
+                assert fk_res.coverage_complete is True
+                for fk in fk_res.items:
                     ref_table = str(fk["table"])
                     if ref_table != table_name:
                         deps[table_name].add(ref_table)
 
             resolved: set[str] = set()
             while len(resolved) < len(EXPECTED_TABLES):
-                ready = {t for t, req in deps.items() if t not in resolved and req <= resolved}
-                assert ready, f"Circular foreign key detected among {set(deps) - resolved}"
-                resolved.update(ready)
+                ready_tables = {
+                    t for t, req in deps.items() if t not in resolved and req <= resolved
+                }
+                assert ready_tables, f"Circular foreign key detected among {set(deps) - resolved}"
+                resolved.update(ready_tables)
     finally:
         db.close()
 
@@ -114,10 +124,8 @@ def test_node_lock_prevents_dual_mount_and_backup_verifies_integrity(
         db1.close()
 
 
-def test_read_conn_enforces_query_only_and_write_tx_rolls_back_on_error(
-    tmp_path: pathlib.Path,
-) -> None:
-    """`read_conn` rejects writes (`query_only=ON`) and failed `write_tx` rolls back atomically."""
+def test_bounded_reads_query_only_and_write_tx_rollback(tmp_path: pathlib.Path) -> None:
+    """Bounded reads report truncation, `read_conn` blocks writes, and `write_tx` rolls back."""
     clock = FixedClock(datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC))
     now_iso = format_utc(clock.now_utc())
     cid = new_id("company")
@@ -146,9 +154,37 @@ def test_read_conn_enforces_query_only_and_write_tx_rolls_back_on_error(
         with pytest.raises(RuntimeError, match="abort_tx"):
             _insert_and_abort()
 
+        with db.write_tx() as tx:
+            for idx in range(3):
+                tx.execute(
+                    "INSERT INTO audit_log (audit_id, actor_type, actor_id, event_name, "
+                    "target_ref, outcome, cost_micros, trace_id, details_json, created_at) "
+                    "VALUES (?, 'system', 'sys', ?, ?, 'succeeded', 0, 'trc_b', '{}', ?);",
+                    (new_id("audit"), f"ev_{idx}", cid, now_iso),
+                )
+            tx_partial = tx.fetch_bounded("SELECT audit_id FROM audit_log;", max_rows=2)
+            assert len(tx_partial.items) == 2
+            assert tx_partial.has_more is True
+            assert tx_partial.coverage_complete is False
+            with pytest.raises(ValidationError):
+                tx.fetch_bounded("SELECT audit_id FROM audit_log;", max_rows=0)
+
         with db.read_conn() as ro:
-            row = ro.fetchone("SELECT audit_id FROM audit_log WHERE audit_id = ?;", (audit_id,))
-            assert row is None
+            assert (
+                ro.fetchone("SELECT audit_id FROM audit_log WHERE audit_id = ?;", (audit_id,))
+                is None
+            )
+            ro_partial = ro.fetch_bounded("SELECT audit_id FROM audit_log;", max_rows=2)
+            assert len(ro_partial.items) == 2
+            assert ro_partial.has_more is True
+            assert ro_partial.coverage_complete is False
+
+            ro_full = ro.fetch_bounded("SELECT audit_id FROM audit_log;", max_rows=3)
+            assert len(ro_full.items) == 3
+            assert ro_full.has_more is False
+            assert ro_full.coverage_complete is True
+            with pytest.raises(ValidationError):
+                ro.fetch_bounded("SELECT audit_id FROM audit_log;", max_rows=0)
     finally:
         db.close()
 
@@ -156,13 +192,17 @@ def test_read_conn_enforces_query_only_and_write_tx_rolls_back_on_error(
 def test_append_only_triggers_and_monotonic_isolation_scope_triggers(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Triggers reject UPDATE/DELETE on audit_log & session_events and isolation escalation."""
+    """Triggers reject UPDATE/DELETE/REPLACE on append-only tables and isolation bypasses."""
     clock = FixedClock(datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC))
     now_iso = format_utc(clock.now_utc())
     cid = new_id("company")
     db = _open_company_db(tmp_path, cid)
     try:
         with db.write_tx() as tx:
+            rt = tx.fetchone("PRAGMA recursive_triggers;")
+            assert rt is not None
+            assert rt["recursive_triggers"] == 1
+
             audit_id = new_id("audit")
             tx.execute(
                 "INSERT INTO audit_log (audit_id, actor_type, actor_id, event_name, "
@@ -176,6 +216,13 @@ def test_append_only_triggers_and_monotonic_isolation_scope_triggers(
             tx.execute(
                 "UPDATE audit_log SET event_name = 'tampered' WHERE audit_id = ?;",
                 (audit_id,),
+            )
+        with pytest.raises(sqlite3.DatabaseError, match="append_only_table"), db.write_tx() as tx:
+            tx.execute(
+                "INSERT OR REPLACE INTO audit_log (audit_id, actor_type, actor_id, event_name, "
+                "target_ref, outcome, cost_micros, trace_id, details_json, created_at) "
+                "VALUES (?, 'system', 'sys', 'replaced', ?, 'succeeded', 0, 'trc_r', '{}', ?);",
+                (audit_id, cid, now_iso),
             )
 
         agent_id = new_id("agent")
@@ -209,6 +256,13 @@ def test_append_only_triggers_and_monotonic_isolation_scope_triggers(
 
         with pytest.raises(sqlite3.DatabaseError, match="append_only_table"), db.write_tx() as tx:
             tx.execute("DELETE FROM session_events WHERE session_id = ?;", (session_id,))
+        with pytest.raises(sqlite3.DatabaseError, match="append_only_table"), db.write_tx() as tx:
+            tx.execute(
+                "INSERT OR REPLACE INTO session_events "
+                "(session_id, event_seq, event_type, provenance, payload_json, created_at) "
+                "VALUES (?, 1, 'system_notice', 'human_judgment', '{}', ?);",
+                (session_id, now_iso),
+            )
 
         with (
             pytest.raises(sqlite3.DatabaseError, match="immutable_session_isolation_fields"),
@@ -225,6 +279,33 @@ def test_append_only_triggers_and_monotonic_isolation_scope_triggers(
                 "isolation_scope, priority_lane, depth, created_at, updated_at) "
                 "VALUES (?, ?, ?, ?, 'queued', 'standard', 2, 1, ?, ?);",
                 (new_id("session"), task_id, agent_id, session_id, now_iso, now_iso),
+            )
+
+        # Child-before-parent multi-row INSERT must fail closed rather than bypassing triggers!
+        parent_late = new_id("session")
+        child_early = new_id("session")
+        with (
+            pytest.raises(sqlite3.DatabaseError, match="missing_parent_session"),
+            db.write_tx() as tx,
+        ):
+            tx.execute(
+                "INSERT INTO sessions (session_id, task_id, agent_id, parent_session_id, status, "
+                "isolation_scope, priority_lane, depth, created_at, updated_at) VALUES "
+                "(?, ?, ?, ?, 'queued', 'read_only', 2, 1, ?, ?), "
+                "(?, ?, ?, NULL, 'completed', 'workspace_blind', 2, 0, ?, ?);",
+                (
+                    child_early,
+                    task_id,
+                    agent_id,
+                    parent_late,
+                    now_iso,
+                    now_iso,
+                    parent_late,
+                    task_id,
+                    agent_id,
+                    now_iso,
+                    now_iso,
+                ),
             )
 
         with pytest.raises(sqlite3.DatabaseError), db.write_tx() as tx:
