@@ -3,21 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
+import json
 from datetime import UTC, datetime
 
 import pytest
 
 from sourdough.adapters.transport_relay import (
+    MAX_NOISE_RESPONSE_BYTES,
     MAX_RELAY_WIRE_FRAME_BYTES,
     MAX_WEBHOOK_CHUNK_BYTES,
     MAX_WEBHOOK_ID_CHARS,
     E2eeRelayTransport,
     build_oauth_ws_subprotocols,
+    noise_data_aad,
 )
 from sourdough.foundation.clock import FixedClock
+from sourdough.foundation.errors import AuthenticationError
 from sourdough.foundation.ports import PushWakeSignal, WebhookIngressFrame, WebhookResponseFrame
-from sourdough.security.crypto import generate_ed25519_keypair
+from sourdough.security.crypto import NoiseNkResponder, generate_ed25519_keypair
 from tests.fakes.relay import InMemoryBlindRelay
 
 
@@ -521,6 +526,161 @@ def test_relay_origin_link_binding_handshake_isolation_and_nested_json_guard() -
             assert len(relay.observed_wire_frames) == frames_before
             stale_req.cancel()
             await asyncio.gather(stale_req, return_exceptions=True)
+        finally:
+            await transport.stop(drain_seconds=0.2)
+
+    asyncio.run(_run())
+
+
+def test_relay_aad_binding_chunked_responses_active_eviction_and_pre_crypto_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify AAD request_id binding, <=256 KiB chunked replies, active TTL, & pre-crypto cap."""
+
+    async def _run() -> None:
+        clock = FixedClock(datetime(2026, 6, 1, 12, 0, tzinfo=UTC))
+        node_kp = generate_ed25519_keypair()
+        relay = InMemoryBlindRelay()
+        invite_psk = b"pre-crypto-psk-32-bytes-isolated"
+        slow_started = asyncio.Event()
+        release_slow = asyncio.Event()
+
+        async def _tunnel(plain: bytes, _hh: str) -> bytes:
+            if plain == b"BIG_OK":
+                return b"B" * (220 * 1024)
+            if plain == b"TOO_BIG":
+                return b"X" * (MAX_NOISE_RESPONSE_BYTES + 1)
+            if plain == b"LONG_RUNNING":
+                slow_started.set()
+                await release_slow.wait()
+                return b"LONG_DONE"
+            return b"ECHO:" + plain
+
+        transport = E2eeRelayTransport(
+            relay_url="wss://relay.sourdough.test/v1/node",
+            node_keypair=node_kp,
+            clock=clock,
+            dialer=relay.dial,
+            tunnel_handler=_tunnel,
+            psk_lookup=lambda pid: invite_psk if pid == "admin_psk" else None,
+            max_sessions=6,
+            max_handshakes_per_minute=4,
+            session_idle_ttl_seconds=1.0,
+        )
+        await transport.start()
+        try:
+            # 1. Pre-crypto unauth budget blocks rotating client_id/relay_principal before crypto!
+            read_calls = 0
+            orig_read_msg1 = NoiseNkResponder.read_message_1
+
+            def _counting_read_msg1(self: NoiseNkResponder, message: bytes) -> bytes:
+                nonlocal read_calls
+                read_calls += 1
+                return orig_read_msg1(self, message)
+
+            monkeypatch.setattr(NoiseNkResponder, "read_message_1", _counting_read_msg1)
+            fake_msg1_b64 = base64.b64encode(b"\x01" * 48).decode("ascii")
+            for idx in range(10):
+                await transport._dispatch_raw_frame(
+                    json.dumps(
+                        {
+                            "type": "noise_handshake_1",
+                            "client_id": f"rot_cli_{idx}",
+                            "relay_principal": f"spoofed_principal_{idx}",
+                            "msg1_b64": fake_msg1_b64,
+                        }
+                    )
+                )
+            assert read_calls == 2
+            assert any("handshake_rate_limited" in f for f in relay.observed_wire_frames)
+
+            # Authenticated PSK client still connects via isolated auth pre-crypto bucket!
+            ses = await relay.connect_client(
+                node_id=transport.node_id,
+                pinned_node_ed25519_pub=node_kp.public_key_b64u,
+                client_id="auth_cli",
+                psk=invite_psk,
+                psk_id="admin_psk",
+            )
+
+            # 2. Oversized 220 KiB response is authenticated-chunked within 256 KiB wire limit!
+            big_resp = await relay.send_encrypted_request(
+                node_id=transport.node_id,
+                client_id="auth_cli",
+                session=ses,
+                plaintext=b"BIG_OK",
+            )
+            assert big_resp == b"B" * (220 * 1024)
+            assert all(
+                len(f.encode("utf-8")) <= MAX_RELAY_WIRE_FRAME_BYTES
+                for f in relay.observed_wire_frames
+            )
+
+            # Oversized response (>4 MiB) returns structured error without breaking session!
+            with pytest.raises(RuntimeError, match="response_too_large"):
+                await relay.send_encrypted_request(
+                    node_id=transport.node_id,
+                    client_id="auth_cli",
+                    session=ses,
+                    plaintext=b"TOO_BIG",
+                )
+            assert (
+                await relay.send_encrypted_request(
+                    node_id=transport.node_id,
+                    client_id="auth_cli",
+                    session=ses,
+                    plaintext=b"STILL_ALIVE",
+                )
+                == b"ECHO:STILL_ALIVE"
+            )
+
+            # 3. Active Noise request is excluded from idle-session eviction and refreshes TTL!
+            slow_task = asyncio.create_task(
+                relay.send_encrypted_request(
+                    node_id=transport.node_id,
+                    client_id="auth_cli",
+                    session=ses,
+                    plaintext=b"LONG_RUNNING",
+                )
+            )
+            await asyncio.wait_for(slow_started.wait(), timeout=2.0)
+            tracked = transport._sessions["auth_cli"]
+            tracked.last_activity_mono -= 600.0
+            await transport._dispatch_raw_frame('{"type":"noop"}')
+            assert "auth_cli" in transport._sessions
+            release_slow.set()
+            assert await asyncio.wait_for(slow_task, timeout=2.0) == b"LONG_DONE"
+            assert tracked.in_flight_count == 0
+            assert "auth_cli" in transport._sessions
+
+            # 4. Tampering request_id fails AAD authentication in BOTH directions!
+            tamper_ct = ses.encrypt_frame(b"PAY", aad=noise_data_aad("auth_cli", "req_real"))
+            link = relay._nodes[transport.node_id][0]
+            link.deliver(
+                {
+                    "type": "noise_data",
+                    "client_id": "auth_cli",
+                    "request_id": "req_swapped",
+                    "ciphertext_b64": base64.b64encode(tamper_ct).decode("ascii"),
+                }
+            )
+            await asyncio.sleep(0.05)
+            assert "auth_cli" not in transport._sessions
+            assert any("invalid_noise_frame" in f for f in relay.observed_wire_frames)
+
+            # Also verify client-side decryption rejects response delivered under wrong request_id!
+            ses2 = await relay.connect_client(
+                node_id=transport.node_id,
+                pinned_node_ed25519_pub=node_kp.public_key_b64u,
+                client_id="auth_cli_2",
+                psk=invite_psk,
+                psk_id="admin_psk",
+            )
+            server_ct = transport._sessions["auth_cli_2"].session.encrypt_frame(
+                b"SECRET", aad=noise_data_aad("auth_cli_2", "req_a")
+            )
+            with pytest.raises(AuthenticationError):
+                ses2.decrypt_frame(server_ct, aad=noise_data_aad("auth_cli_2", "req_b"))
         finally:
             await transport.stop(drain_seconds=0.2)
 

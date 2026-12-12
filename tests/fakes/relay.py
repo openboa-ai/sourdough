@@ -8,6 +8,10 @@ import json
 import urllib.parse
 from typing import TYPE_CHECKING
 
+from sourdough.adapters.transport_relay import (
+    MAX_RELAY_WIRE_FRAME_BYTES,
+    noise_data_aad,
+)
 from sourdough.foundation.types import sha256_hex
 from sourdough.security.crypto import (
     NoiseNkInitiator,
@@ -42,7 +46,35 @@ class _QueueRelayLink:
         self._node_id: str | None = None
         self._incoming.put_nowait(json.dumps({"type": "hello", "relay_nonce": self._nonce}))
 
+    def _handle_noise_data_frame(self, frame: Mapping[str, object]) -> None:
+        req_id = str(frame["request_id"])
+        raw_ct = base64.b64decode(str(frame["ciphertext_b64"]))
+        if "chunk_total" in frame:
+            idx, total = int(str(frame["chunk_index"])), int(str(frame["chunk_total"]))
+            bucket = self._relay._pending_chunks.setdefault(req_id, [])
+            bucket.append((idx, total, raw_ct))
+            if len(bucket) < total:
+                return
+            self._relay._pending_chunks.pop(req_id, None)
+            fut = self._relay._pending_data.pop(req_id, None)
+            if fut is not None and not fut.done():
+                fut.set_result(tuple(bucket))
+            return
+        fut = self._relay._pending_data.pop(req_id, None)
+        if fut is not None and not fut.done():
+            fut.set_result(((None, None, raw_ct),))
+
+    def _handle_noise_error_frame(self, frame: Mapping[str, object]) -> None:
+        req_id = frame.get("request_id")
+        if isinstance(req_id, str):
+            fut = self._relay._pending_data.pop(req_id, None)
+            self._relay._pending_chunks.pop(req_id, None)
+            if fut is not None and not fut.done():
+                fut.set_exception(RuntimeError(f"noise_error:{frame.get('code')}"))
+
     async def send_text(self, message: str) -> None:
+        if len(message.encode("utf-8")) > MAX_RELAY_WIRE_FRAME_BYTES:
+            raise ConnectionError("Relay rejected outbound frame exceeding 256 KiB wire limit")
         self._relay.observed_wire_frames.append(message)
         frame = json.loads(message)
         ftype = frame.get("type")
@@ -51,18 +83,15 @@ class _QueueRelayLink:
         elif ftype == "push_wake":
             self._relay.push_wakes.append(frame)
         elif ftype == "noise_handshake_2":
-            cid = str(frame["client_id"])
-            fut = self._relay._pending_handshakes.pop(cid, None)
+            fut = self._relay._pending_handshakes.pop(str(frame["client_id"]), None)
             if fut is not None and not fut.done():
                 fut.set_result(base64.b64decode(str(frame["msg2_b64"])))
+        elif ftype == "noise_error":
+            self._handle_noise_error_frame(frame)
         elif ftype == "noise_data":
-            req_id = str(frame["request_id"])
-            fut = self._relay._pending_data.pop(req_id, None)
-            if fut is not None and not fut.done():
-                fut.set_result(base64.b64decode(str(frame["ciphertext_b64"])))
+            self._handle_noise_data_frame(frame)
         elif ftype == "webhook_response":
-            req_id = str(frame["request_id"])
-            wh_fut = self._relay._pending_webhooks.pop(req_id, None)
+            wh_fut = self._relay._pending_webhooks.pop(str(frame["request_id"]), None)
             if wh_fut is not None and not wh_fut.done():
                 wh_fut.set_result(frame)
 
@@ -133,7 +162,10 @@ class InMemoryBlindRelay:
         self.dial_headers: list[dict[str, str]] = []
         self._nodes: dict[str, tuple[_QueueRelayLink, str, bytes, str]] = {}
         self._pending_handshakes: dict[str, asyncio.Future[bytes]] = {}
-        self._pending_data: dict[str, asyncio.Future[bytes]] = {}
+        self._pending_data: dict[
+            str, asyncio.Future[tuple[tuple[int | None, int | None, bytes], ...]]
+        ] = {}
+        self._pending_chunks: dict[str, list[tuple[int | None, int | None, bytes]]] = {}
         self._pending_webhooks: dict[str, asyncio.Future[dict[str, object]]] = {}
 
     async def dial(self, url: str, headers: Mapping[str, str]) -> RelayLink:
@@ -183,13 +215,14 @@ class InMemoryBlindRelay:
         client_id: str,
         session: NoiseTransportSession,
         plaintext: bytes,
+        request_id: str | None = None,
     ) -> bytes:
-        """Send E2EE request ciphertext through relay and decrypt response."""
+        """Send E2EE request ciphertext through relay and decrypt authenticated response."""
         link = self._nodes[node_id][0]
-        req_id = random_token_b64u(8)
-        ct = session.encrypt_frame(plaintext)
+        req_id = request_id if request_id is not None else random_token_b64u(8)
+        ct = session.encrypt_frame(plaintext, aad=noise_data_aad(client_id, req_id))
         loop = asyncio.get_running_loop()
-        fut: asyncio.Future[bytes] = loop.create_future()
+        fut: asyncio.Future[tuple[tuple[int | None, int | None, bytes], ...]] = loop.create_future()
         self._pending_data[req_id] = fut
         link.deliver(
             {
@@ -199,8 +232,20 @@ class InMemoryBlindRelay:
                 "ciphertext_b64": base64.b64encode(ct).decode("ascii"),
             },
         )
-        resp_ct = await asyncio.wait_for(fut, timeout=2.0)
-        return session.decrypt_frame(resp_ct)
+        chunks = await asyncio.wait_for(fut, timeout=2.0)
+        parts: list[bytes] = []
+        for expected_idx, (idx, total, chunk_ct) in enumerate(chunks):
+            if idx is not None and (idx != expected_idx or total != len(chunks)):
+                raise RuntimeError("Corrupted chunk ordering on relay response")
+            aad = (
+                noise_data_aad(client_id, req_id)
+                if idx is None
+                else noise_data_aad(
+                    client_id, req_id, chunk_index=expected_idx, chunk_total=len(chunks)
+                )
+            )
+            parts.append(session.decrypt_frame(chunk_ct, aad=aad))
+        return b"".join(parts)
 
     def drop_node_link(self, node_id: str) -> None:
         """Simulate an abrupt Blind Relay link drop for `node_id` to test reconnect cleanup."""
