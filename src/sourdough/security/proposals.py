@@ -31,8 +31,9 @@ from sourdough.foundation.types import (
 from sourdough.security.audit import serialize_scrubbed_json
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
+    from sourdough.foundation.ids import EntityKind
     from sourdough.platform.db.runtime import SqlReadHandle, SqlWriteHandle
 
 _DEFAULT_TTL_BY_ACTION: dict[ProposalActionKind, int] = {
@@ -88,6 +89,7 @@ def create_proposal(
     ttl_seconds: int | None = None,
     payload_sha256_override: str | None = None,
     scrubber: SecretScrubber | None = None,
+    id_generator: Callable[[EntityKind], str] = new_id,
 ) -> ProposalRecord:
     """Insert a new `pending` `Proposal` with canonical `payload_sha256` and TTL."""
     if required_role == "viewer":
@@ -96,7 +98,7 @@ def create_proposal(
         )
     if not summary.strip():
         raise ValidationError("invalid_proposal_summary", "Proposal summary must not be empty.")
-    proposal_id = new_id("proposal")
+    proposal_id = id_generator("proposal")
     now = clock.now_utc()
     now_iso = format_utc(now)
     default_ttl = _DEFAULT_TTL_BY_ACTION[action_kind]
@@ -293,7 +295,14 @@ def transition_proposal_reconciled(
     scrubber: SecretScrubber | None = None,
 ) -> ProposalRecord:
     """Close a `pending` `deadlock_reconcile` proposal strictly via `/reconcile`."""
+    current = get_proposal(tx, proposal_id)
     now_iso = format_utc(clock.now_utc())
+    if current.status != "pending" or current.action_kind != "deadlock_reconcile":
+        raise ConflictError(
+            "proposal_not_reconcilable", f"Proposal '{proposal_id}' is not pending reconcile."
+        )
+    if current.expires_at <= now_iso:
+        raise ConflictError("proposal_expired", f"Proposal '{proposal_id}' has expired.")
     active_scrubber = scrubber or SecretScrubber()
     clean_note = (
         active_scrubber.scrub_text(resolution_note) if resolution_note is not None else None
@@ -304,7 +313,7 @@ def transition_proposal_reconciled(
         "resolution_signed_envelope_json = ?, resolution_signature_ed25519 = ?, "
         "consumed_at = ?, resolved_at = ? "
         "WHERE proposal_id = ? AND status = 'pending' AND action_kind = 'deadlock_reconcile' "
-        "AND consumed_at IS NULL;",
+        "AND consumed_at IS NULL AND expires_at > ?;",
         (
             clean_note,
             member_id,
@@ -314,6 +323,7 @@ def transition_proposal_reconciled(
             now_iso,
             now_iso,
             proposal_id,
+            now_iso,
         ),
     )
     if updated != 1:

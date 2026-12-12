@@ -12,8 +12,9 @@ from sourdough.foundation.scrubbing import SecretScrubber
 from sourdough.foundation.types import ActionRisk, CursorPage
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
+    from sourdough.foundation.ids import EntityKind
     from sourdough.platform.db.runtime import SqlReadHandle, SqlWriteHandle
 
 
@@ -52,11 +53,12 @@ def serialize_scrubbed_json(
     *,
     scrubber: SecretScrubber,
     separators: tuple[str, str] | None = None,
+    ensure_ascii: bool = False,
 ) -> str:
-    """Scrub all structured string keys and values before JSON serialization."""
+    """Scrub all structured string keys and values before canonical JSON serialization."""
     raw_dict = dict(payload) if payload is not None else {}
     scrubbed = _scrub_json_value(raw_dict, scrubber)
-    return json.dumps(scrubbed, sort_keys=True, separators=separators)
+    return json.dumps(scrubbed, sort_keys=True, separators=separators, ensure_ascii=ensure_ascii)
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,9 +97,10 @@ def append_audit_event(
     cost_micros: int = 0,
     details: Mapping[str, object] | None = None,
     scrubber: SecretScrubber | None = None,
+    id_generator: Callable[[EntityKind], str] = new_id,
 ) -> AuditEventRecord:
     """Scrub details centrally and append one immutable `audit_log` entry inside `tx`."""
-    audit_id = new_id("audit")
+    audit_id = id_generator("audit")
     now_iso = format_utc(clock.now_utc())
     active_scrubber = scrubber or _DEFAULT_STATIC_SCRUBBER
     scrubbed_json = serialize_scrubbed_json(details, scrubber=active_scrubber)

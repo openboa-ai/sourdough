@@ -11,7 +11,7 @@ from sourdough.foundation.clock import FixedClock, format_utc
 from sourdough.foundation.errors import ConflictError, ValidationError
 from sourdough.foundation.ids import new_id
 from sourdough.foundation.scrubbing import SecretScrubber
-from sourdough.foundation.types import sha256_hex
+from sourdough.foundation.types import canonical_json_sha256, sha256_hex
 from sourdough.platform.db.runtime import CompanyDatabase
 from sourdough.security.audit import append_audit_event, list_audit_events
 from sourdough.security.idempotency import (
@@ -27,6 +27,7 @@ from sourdough.security.proposals import (
     list_recent_taste_precedents,
     mark_expired_proposals,
     transition_proposal_human_decision,
+    transition_proposal_reconciled,
 )
 
 if TYPE_CHECKING:
@@ -399,5 +400,46 @@ def test_proposals_state_machine_taste_precedents_and_bounded_expiry(
                 clock=clock,
             )
             assert approved_zero.status == "approved"
+
+            # Injected ID generator, canonical UTF-8 payload hash, and expired reconcile guard.
+            det_ev = append_audit_event(
+                tx,
+                actor_type="member",
+                actor_id=mem_id,
+                event_name="det.test",
+                outcome="succeeded",
+                trace_id="trc_det",
+                clock=clock,
+                id_generator=lambda _k: "aud_fixed_001",
+            )
+            assert det_ev.audit_id == "aud_fixed_001"
+            utf8_prop = create_proposal(
+                tx,
+                task_id=tsk_id,
+                session_id=ses_id,
+                stop_kind="unresolvable_deadlock",
+                action_kind="deadlock_reconcile",
+                required_role="owner",
+                summary="Reconcile café",
+                proposed_action={"target": "café"},
+                clock=clock,
+                ttl_seconds=10,
+                id_generator=lambda _k: "prp_fixed_001",
+            )
+            assert utf8_prop.proposal_id == "prp_fixed_001"
+            assert utf8_prop.payload_sha256 == canonical_json_sha256({"target": "café"})
+            clock.advance(timedelta(seconds=15))
+            with pytest.raises(ConflictError) as exp_rec:
+                transition_proposal_reconciled(
+                    tx,
+                    proposal_id=utf8_prop.proposal_id,
+                    member_id=mem_id,
+                    device_id=dev_id,
+                    signed_envelope_json='{"decision":"reconciled"}',
+                    signature_ed25519="sig_test_b64u",
+                    resolution_note=None,
+                    clock=clock,
+                )
+            assert exp_rec.value.code == "proposal_expired"
     finally:
         db.close()
