@@ -69,9 +69,9 @@ async def get_workspace_tree(
     ctx = await read_verified_context(request)
     with mounted.db.write_tx() as tx:
         authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
-    head_sha = mounted.git.head_sha(company_id, ref)
+    head_sha = await asyncio.to_thread(mounted.git.head_sha, company_id, ref)
     target_ref = head_sha if head_sha is not None else ref
-    entries = mounted.git.list_tree(company_id, target_ref, prefix)
+    entries = await asyncio.to_thread(mounted.git.list_tree, company_id, target_ref, prefix)
     return JSONResponse(
         content={
             "ref": ref,
@@ -102,9 +102,9 @@ async def get_workspace_file(
     ctx = await read_verified_context(request)
     with mounted.db.write_tx() as tx:
         authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
-    head_sha = mounted.git.head_sha(company_id, ref)
+    head_sha = await asyncio.to_thread(mounted.git.head_sha, company_id, ref)
     target_ref = head_sha if head_sha is not None else ref
-    raw = mounted.git.read_file(company_id, target_ref, path)
+    raw = await asyncio.to_thread(mounted.git.read_file, company_id, target_ref, path)
     return JSONResponse(
         content={
             "ref": ref,
@@ -181,8 +181,9 @@ async def put_workspace_file(
         if norm_path.startswith("skills/") and norm_path.endswith("/SKILL.md"):
             validate_skill_markdown(norm_path, raw_content)
 
-    # Git I/O strictly outside SQLite write transaction.
-    new_sha = mounted.git.commit_tree(
+    # Git I/O strictly outside SQLite write transaction and off the event loop.
+    new_sha = await asyncio.to_thread(
+        mounted.git.commit_tree,
         company_id,
         "main",
         body.expected_head_sha,
@@ -228,7 +229,8 @@ async def delete_workspace_file(
         if needs_step_up:
             caller = upgrade_caller_step_up(tx, caller=caller, node=node, ctx=ctx)
 
-    new_sha = mounted.git.commit_tree(
+    new_sha = await asyncio.to_thread(
+        mounted.git.commit_tree,
         company_id,
         "main",
         expected_head_sha,
@@ -267,7 +269,7 @@ async def get_workspace_diff(
     ctx = await read_verified_context(request)
     with mounted.db.write_tx() as tx:
         authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
-    diff = mounted.git.diff(company_id, base_ref, head_ref)
+    diff = await asyncio.to_thread(mounted.git.diff, company_id, base_ref, head_ref)
     return JSONResponse(
         content={
             "base_ref": diff.base_ref,
@@ -356,7 +358,8 @@ async def post_workspace_restore(
             require_step_up=True,
         )
     scrubbed_reason = mounted.scrubber.scrub_text(body.reason)
-    new_sha = mounted.merge_gate.restore_workspace_tree(
+    new_sha = await asyncio.to_thread(
+        mounted.merge_gate.restore_workspace_tree,
         target_commit_sha=body.target_commit_sha,
         expected_main_sha=body.expected_head_sha,
         caller_role=caller.member.role,
