@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import ipaddress
 import posixpath
 import socket
@@ -93,6 +94,14 @@ def is_globally_routable_ip(ip_str: str) -> bool:
     )
 
 
+_DEFAULT_DNS_TIMEOUT_SECONDS = 5.0
+_DNS_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=8,
+    thread_name_prefix="sourdough-dns",
+)
+_HTTP_WIRE_PATH_SAFE = "/:@!$&'()*+,;=-._~"
+
+
 def _default_dns_resolver(host: str, port: int) -> list[str]:
     infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     ips: list[str] = []
@@ -112,9 +121,24 @@ def _is_raw_ip_literal(host: str) -> bool:
     return True
 
 
-def _resolve_public_ip(host: str, port: int, resolver: DnsResolver) -> str:
+def _resolve_public_ip(
+    host: str,
+    port: int,
+    resolver: DnsResolver,
+    *,
+    timeout_seconds: float,
+) -> str:
+    if timeout_seconds <= 0:
+        raise ValidationError("invalid_dns_timeout", "DNS timeout must be > 0 seconds.")
+    future = _DNS_EXECUTOR.submit(resolver, host, port)
     try:
-        resolved_ips = resolver(host, port)
+        resolved_ips = future.result(timeout=timeout_seconds)
+    except concurrent.futures.TimeoutError as exc:
+        future.cancel()
+        raise ServiceUnavailableError(
+            "dns_resolution_timeout",
+            f"DNS lookup timed out for {host} after {timeout_seconds:.2f}s.",
+        ) from exc
     except OSError as exc:
         raise ServiceUnavailableError(
             "dns_resolution_failed", f"DNS lookup failed for {host}."
@@ -183,8 +207,9 @@ def validate_and_resolve_outbound_url(
     allow_loopback_http: bool = False,
     reject_ip_literals: bool = True,
     resolver: DnsResolver = _default_dns_resolver,
+    dns_timeout_seconds: float = _DEFAULT_DNS_TIMEOUT_SECONDS,
 ) -> PinnedEndpoint:
-    """Validate URL scheme/userinfo/host, resolve DNS once, and reject non-public IPs."""
+    """Validate URL, resolve DNS once with explicit timeout, and reject non-public IPs."""
     scheme, host, port, is_dev_loopback = validate_outbound_url_syntax(
         url,
         config=config,
@@ -192,8 +217,15 @@ def validate_and_resolve_outbound_url(
         reject_ip_literals=reject_ip_literals,
     )
     if is_dev_loopback:
-        return PinnedEndpoint(url=url, scheme=scheme, host=host, port=port, pinned_ip="127.0.0.1")
-    pinned_ip = _resolve_public_ip(host, port, resolver)
+        pinned_loopback = "::1" if host == "::1" else "127.0.0.1"
+        return PinnedEndpoint(
+            url=url,
+            scheme=scheme,
+            host=host,
+            port=port,
+            pinned_ip=pinned_loopback,
+        )
+    pinned_ip = _resolve_public_ip(host, port, resolver, timeout_seconds=dns_timeout_seconds)
     return PinnedEndpoint(url=url, scheme=scheme, host=host, port=port, pinned_ip=pinned_ip)
 
 
@@ -272,12 +304,30 @@ def _project_string_field(
         raise ValidationError("projection_type_error", f"Field '{name}' must be string.")
     raw_max = spec.get("maxLength")
     max_len = raw_max if isinstance(raw_max, int) and not isinstance(raw_max, bool) else 512
-    cleaned = _strip_invisible_and_control(val)[:max_len]
-    cleaned = scrubber.scrub_text(cleaned) if scrubber is not None else cleaned
+    cleaned = _strip_invisible_and_control(val)
+    if scrubber is not None:
+        cleaned = scrubber.scrub_text(cleaned)
+    cleaned = cleaned[:max_len]
     enum_vals = spec.get("enum")
     if isinstance(enum_vals, list) and cleaned not in enum_vals:
         raise ValidationError("projection_enum_error", f"Field '{name}' not in allowed enum.")
     return cleaned
+
+
+def _field_allows_null(spec: Mapping[str, object]) -> bool:
+    if spec.get("nullable") is True:
+        return True
+    ftype = spec.get("type")
+    if ftype == "null":
+        return True
+    return isinstance(ftype, list) and "null" in ftype
+
+
+def _resolve_non_null_field_type(raw_type: object) -> object:
+    if isinstance(raw_type, list):
+        non_null = [t for t in raw_type if t != "null"]
+        return non_null[0] if len(non_null) == 1 else raw_type
+    return raw_type
 
 
 def _validate_projected_field(
@@ -287,9 +337,11 @@ def _validate_projected_field(
     *,
     scrubber: SecretScrubber | None,
 ) -> JsonValue:
-    ftype = spec.get("type")
     if val is None:
-        return None
+        if _field_allows_null(spec):
+            return None
+        raise ValidationError("projection_null_not_allowed", f"Field '{name}' cannot be null.")
+    ftype = _resolve_non_null_field_type(spec.get("type"))
     if ftype == "string":
         return _project_string_field(name, val, spec, scrubber=scrubber)
     if ftype == "integer":
@@ -325,13 +377,16 @@ def _project_citation_tuples(
     for item in items_raw[:max_citations]:
         if not isinstance(item, Mapping):
             continue
-        title = _strip_invisible_and_control(str(item.get("title", "")))[:200]
-        url = _strip_invisible_and_control(str(item.get("url", "")))[:1024]
-        snippet = _strip_invisible_and_control(str(item.get("snippet", "")))[:max_snippet_chars]
+        title = _strip_invisible_and_control(str(item.get("title", "")))
+        url = _strip_invisible_and_control(str(item.get("url", "")))
+        snippet = _strip_invisible_and_control(str(item.get("snippet", "")))
         if scrubber is not None:
             title = scrubber.scrub_text(title)
             url = scrubber.scrub_text(url)
             snippet = scrubber.scrub_text(snippet)
+        title = title[:200]
+        url = url[:1024]
+        snippet = snippet[:max_snippet_chars]
         if url:
             citations.append({"title": title, "url": url, "snippet": snippet})
     out_list: list[JsonValue] = [dict(c) for c in citations]
@@ -355,31 +410,46 @@ class OutboundTrafficGuard:
         self._cooldown_seconds = cooldown_seconds
         self._failures: dict[str, int] = {}
         self._open_until: dict[str, float] = {}
+        self._half_open_probe_until: dict[str, float] = {}
         self._agent_calls: dict[tuple[str, str], list[float]] = {}
 
     def check_circuit(self, connector_id: str) -> None:
-        """Fail fast (`503`) while a degraded connector's circuit breaker is open."""
+        """Fail fast (`503`) while open or while a half-open recovery probe is already in flight."""
         with self._lock:
-            until = self._open_until.get(connector_id, 0.0)
-            if self._clock.monotonic() < until:
+            until = self._open_until.get(connector_id)
+            if until is None:
+                return
+            now = self._clock.monotonic()
+            if now < until:
                 raise ServiceUnavailableError(
                     "connector_circuit_open",
                     f"Connector '{connector_id}' circuit breaker is temporarily open.",
                 )
+            probe_until = self._half_open_probe_until.get(connector_id, 0.0)
+            if now < probe_until:
+                raise ServiceUnavailableError(
+                    "connector_circuit_half_open_busy",
+                    f"Connector '{connector_id}' recovery probe is already in flight.",
+                )
+            self._half_open_probe_until[connector_id] = now + self._cooldown_seconds
 
     def record_success(self, connector_id: str) -> None:
-        """Reset consecutive transport failure count on successful upstream call."""
+        """Reset consecutive transport failure count and close circuit on successful call."""
         with self._lock:
             self._failures.pop(connector_id, None)
             self._open_until.pop(connector_id, None)
+            self._half_open_probe_until.pop(connector_id, None)
 
     def record_transport_failure(self, connector_id: str) -> int:
-        """Increment consecutive transport/`5xx` failures and trip breaker at threshold."""
+        """Increment consecutive transport/`5xx` failures and trip or re-open breaker."""
         with self._lock:
+            now = self._clock.monotonic()
+            was_half_open = connector_id in self._open_until
+            self._half_open_probe_until.pop(connector_id, None)
             count = self._failures.get(connector_id, 0) + 1
             self._failures[connector_id] = count
-            if count >= self._failure_threshold:
-                self._open_until[connector_id] = self._clock.monotonic() + self._cooldown_seconds
+            if was_half_open or count >= self._failure_threshold:
+                self._open_until[connector_id] = now + self._cooldown_seconds
             return count
 
     def check_agent_rate_limit(
@@ -672,7 +742,8 @@ def resolve_canonical_http_connector_target(
                 "connector_endpoint_mismatch",
                 "External call URL cannot escape the connector's configured endpoint.",
             )
-        full_url = urllib.parse.urlunsplit((base_scheme, base.netloc, full_path, cand.query, ""))
+        wire_path = urllib.parse.quote(full_path, safe=_HTTP_WIRE_PATH_SAFE)
+        full_url = urllib.parse.urlunsplit((base_scheme, base.netloc, wire_path, cand.query, ""))
         return full_url, full_path, canon_base
 
     if has_path and isinstance(raw_path, str):
@@ -685,8 +756,9 @@ def resolve_canonical_http_connector_target(
         suf_parts = urllib.parse.urlsplit(suffix)
         canon_suffix = canonicalize_http_connector_path(suf_parts.path)
         full_path = _join_http_base_and_suffix(canon_base, canon_suffix)
+        wire_path = urllib.parse.quote(full_path, safe=_HTTP_WIRE_PATH_SAFE)
         full_url = urllib.parse.urlunsplit(
-            (base_scheme, base.netloc, full_path, suf_parts.query, "")
+            (base_scheme, base.netloc, wire_path, suf_parts.query, "")
         )
         return full_url, full_path, canon_base
 

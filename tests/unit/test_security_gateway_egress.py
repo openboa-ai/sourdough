@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import threading
 from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -12,7 +14,9 @@ from sourdough.foundation.errors import (
     AuthorizationError,
     RateLimitError,
     ServiceUnavailableError,
+    ValidationError,
 )
+from sourdough.foundation.scrubbing import SecretScrubber
 from sourdough.security.gateway_egress import (
     ConnectorRecord,
     OutboundTrafficGuard,
@@ -21,6 +25,9 @@ from sourdough.security.gateway_egress import (
     project_workspace_blind_output,
     validate_and_resolve_outbound_url,
 )
+
+if TYPE_CHECKING:
+    from sourdough.foundation.types import JsonObject
 
 
 def test_ssrf_pinning_projection_and_deterministic_traffic_guard() -> None:
@@ -104,3 +111,86 @@ def test_http_operation_binding_enforces_prefix_and_method() -> None:
             action_name="create_lead",
             arguments={"method": "POST", "path": "/v2/admin"},
         )
+
+    # Percent-encoded '#' must remain '%23' on the wire so it cannot become a fragment!
+    encoded = bind_http_connector_operation(
+        connector=http_connector,
+        action_name="create_lead",
+        arguments={"method": "POST", "path": "/v1/leads/a%23b"},
+    )
+    assert encoded.canonical_url == "https://api.crm.example/v1/leads/a%23b"
+
+
+def test_dns_timeout_ipv6_loopback_null_projection_scrub_order_and_half_open_probe() -> None:
+    """Verify DNS timeout, IPv6 loopback pin, strict null check, scrub-before-truncate, probe."""
+    cfg = RuntimeConfig(env="development", allow_plain_http_loopback_connectors=True)
+
+    # 1. IPv6 loopback preserves '::1' instead of rewriting to IPv4.
+    ipv6_pin = validate_and_resolve_outbound_url(
+        "http://[::1]:8080/health",
+        config=cfg,
+        allow_loopback_http=True,
+    )
+    assert ipv6_pin.pinned_ip == "::1"
+
+    # 2. Stalled DNS lookup fails fast with ServiceUnavailableError on explicit timeout.
+    gate = threading.Event()
+    try:
+        with pytest.raises(ServiceUnavailableError) as timeout_err:
+            validate_and_resolve_outbound_url(
+                "https://slow.example.com/v1",
+                config=cfg,
+                resolver=lambda _h, _p: ["93.184.216.34"] if gate.wait(5.0) else [],
+                dns_timeout_seconds=0.05,
+            )
+        assert timeout_err.value.code == "dns_resolution_timeout"
+    finally:
+        gate.set()
+
+    # 3. Non-nullable schema fields reject null; nullable fields accept null.
+    schema: JsonObject = {
+        "properties": {
+            "count": {"type": "integer"},
+            "note": {"type": "string", "nullable": True, "maxLength": 10},
+        },
+        "required": ["count"],
+    }
+    with pytest.raises(ValidationError):
+        project_workspace_blind_output({"count": None}, output_schema=schema)
+    ok_null = project_workspace_blind_output({"count": 3, "note": None}, output_schema=schema)
+    assert ok_null == {"count": 3, "note": None}
+
+    # 4. Secrets crossing truncation boundary are scrubbed BEFORE truncating!
+    scrubber = SecretScrubber(["supersecret_token_999999"])
+    proj_str = project_workspace_blind_output(
+        {"count": 1, "note": "xx_supersecret_token_999999"},
+        output_schema=schema,
+        scrubber=scrubber,
+    )
+    assert "supersec" not in str(proj_str["note"])
+    proj_cit = project_workspace_blind_output(
+        {
+            "citations": [
+                {
+                    "title": "T",
+                    "url": "https://example.com",
+                    "snippet": "prefix_supersecret_token_999999",
+                }
+            ]
+        },
+        max_snippet_chars=15,
+        scrubber=scrubber,
+    )
+    assert "supersec" not in str(proj_cit["citations"])
+
+    # 5. Half-open circuit reserves strictly ONE probe after cooldown until settled.
+    clock = FixedClock(datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC))
+    guard = OutboundTrafficGuard(failure_threshold=1, cooldown_seconds=30.0, clock=clock)
+    guard.record_transport_failure("con_probe")
+    clock.advance(timedelta(seconds=31))
+    guard.check_circuit("con_probe")  # Probe #1 reserved!
+    with pytest.raises(ServiceUnavailableError) as busy_err:
+        guard.check_circuit("con_probe")  # Concurrent caller #2 blocked!
+    assert busy_err.value.code == "connector_circuit_half_open_busy"
+    guard.record_success("con_probe")
+    guard.check_circuit("con_probe")  # Closed cleanly after success!
