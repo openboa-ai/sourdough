@@ -248,7 +248,11 @@ def _extract_prior_handoff_state(
 
 
 def _extract_applicable_handoff_schedule(
-    tx: SqlReadHandle | SqlWriteHandle, *, task_id: str, eff_lane: PriorityLane
+    tx: SqlReadHandle | SqlWriteHandle,
+    *,
+    task_id: str,
+    prior_task_lane: PriorityLane,
+    eff_lane: PriorityLane,
 ) -> tuple[PriorityLane, str | None, str | None]:
     """Preserve company-level deferrals and anti-starvation priority promotions across handoff."""
     row = tx.fetchone(
@@ -262,7 +266,10 @@ def _extract_applicable_handoff_schedule(
         return eff_lane, None, None
     old_lane_raw = int(row["priority_lane"] or eff_lane)
     old_lane: PriorityLane = 1 if old_lane_raw == 1 else (3 if old_lane_raw == 3 else 2)
-    preserved_lane: PriorityLane = eff_lane if eff_lane <= old_lane else old_lane
+    was_promoted = old_lane < prior_task_lane
+    preserved_lane: PriorityLane = (
+        old_lane if (was_promoted and eff_lane == prior_task_lane) else eff_lane
+    )
     raw_nb = str(row["not_before_at"]) if row["not_before_at"] is not None else None
     raw_ws = str(row["wait_spec_json"]) if row["wait_spec_json"] is not None else None
     if raw_ws:
@@ -283,6 +290,7 @@ def _seed_handoff_session_events_in_tx(
     new_agent_slug: str,
     eff_title: str,
     eff_description: str,
+    branch_head_sha: str | None,
     has_untrusted: bool,
     prior_progress: str,
     prior_checkpoint: Mapping[str, JsonValue],
@@ -291,7 +299,8 @@ def _seed_handoff_session_events_in_tx(
     scrubber: SecretScrubber | None,
 ) -> None:
     carry_prov: Provenance = "untrusted_external" if has_untrusted else "internal_workspace"
-    if has_untrusted or prior_progress or prior_checkpoint or pending_inputs:
+    has_branch_commits = branch_head_sha is not None and branch_head_sha != task.base_commit_sha
+    if has_untrusted or prior_progress or prior_checkpoint or pending_inputs or has_branch_commits:
         carryover_payload: dict[str, JsonValue] = {
             "kind": "shift_handoff",
             "handoff_reason": "owner_handoff",
@@ -299,6 +308,8 @@ def _seed_handoff_session_events_in_tx(
             "task_title": eff_title[:512],
             "task_description": eff_description[:4096],
             "acceptance_criteria": (task.acceptance_criteria or "")[:2048],
+            "git_branch": task.git_branch,
+            "head_commit_sha": branch_head_sha or task.base_commit_sha,
             "prior_progress": prior_progress,
             **prior_checkpoint,
         }
@@ -434,7 +445,7 @@ def _perform_owner_handoff(
         return []
 
     preserved_lane, preserved_nb, preserved_ws = _extract_applicable_handoff_schedule(
-        tx, task_id=task.task_id, eff_lane=eff_lane
+        tx, task_id=task.task_id, prior_task_lane=task.priority_lane, eff_lane=eff_lane
     )
     has_untrusted = task_has_untrusted_external(tx, task.task_id)
     prior_progress, prior_checkpoint, pending_inputs = _extract_prior_handoff_state(
@@ -480,6 +491,7 @@ def _perform_owner_handoff(
         new_agent_slug=new_agent.slug,
         eff_title=eff_title,
         eff_description=eff_description,
+        branch_head_sha=handoff_snapshot.branch_head_sha,
         has_untrusted=has_untrusted,
         prior_progress=prior_progress,
         prior_checkpoint=prior_checkpoint,
