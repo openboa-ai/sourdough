@@ -16,21 +16,17 @@ from sourdough.api.auth_deps import (
     authenticate_company_in_tx,
     get_mounted_or_404,
     get_node,
-    is_confidential_transport,
     parse_if_match_version,
     read_verified_context,
     run_idempotent_post,
 )
 from sourdough.api.schemas import (
     CreateConnectorRequest,
-    CreateSecretRequest,
     PagedListResponse,
-    RotateSecretRequest,
     UpdateConnectorRequest,
 )
-from sourdough.api.serializers import connector_to_dict, secret_to_dict
+from sourdough.api.serializers import connector_to_dict
 from sourdough.company.agents import get_agent
-from sourdough.company.presence import compute_briefing
 from sourdough.company.tasks import create_task, prepare_task_creation_git_context
 from sourdough.company.triggers import (
     TriggerRecord,
@@ -40,7 +36,6 @@ from sourdough.company.triggers import (
     resolve_min_interval_seconds,
 )
 from sourdough.foundation.clock import (
-    FixedClock,
     format_utc,
     parse_utc,
     utc_date_str,
@@ -64,8 +59,9 @@ from sourdough.security.gateway import (
     get_connector,
     update_connector,
 )
-from sourdough.security.idempotency import insert_idempotency_key_once
-from sourdough.security.secrets import get_secret
+from sourdough.security.idempotency import (
+    insert_idempotency_key_once,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -171,8 +167,18 @@ def _path_prefix_narrower(old_pref: str, new_pref: str) -> bool:
     return not o_root or n_root == o_root or n_root.startswith(f"{o_root}/")
 
 
-def _effective_http_op(cfg: Mapping[str, object], op_name: str) -> tuple[int, str, str, bool]:
-    """Resolve effective `(risk_rank, method, path_prefix, allow_body)` matching gateway egress."""
+def _allowed_http_methods(risk_rank: int, pinned_method: str) -> frozenset[str] | None:
+    if pinned_method:
+        if risk_rank == 0 and pinned_method not in _SAFE_HTTP_READ_METHODS:
+            return frozenset()
+        return frozenset({pinned_method})
+    return _SAFE_HTTP_READ_METHODS if risk_rank == 0 else None
+
+
+def _effective_http_op(
+    cfg: Mapping[str, object], op_name: str
+) -> tuple[int, frozenset[str] | None, str, bool]:
+    """Resolve `(risk_rank, allowed_methods, path_prefix, allow_body)` matching gateway egress."""
     raw_ops = cfg.get("operations")
     op_spec = raw_ops.get(op_name) if isinstance(raw_ops, Mapping) else None
     cfg_method = str(cfg.get("method") or "").strip().upper()
@@ -190,12 +196,12 @@ def _effective_http_op(cfg: Mapping[str, object], op_name: str) -> tuple[int, st
                 else (method not in _SAFE_HTTP_READ_METHODS)
             )
         )
-        return risk_rank, method, path_prefix, allow_body
+        return risk_rank, _allowed_http_methods(risk_rank, method), path_prefix, allow_body
     raw_risks = cfg.get("action_risks")
     risk_raw = raw_risks.get(op_name) if isinstance(raw_risks, Mapping) else None
     risk_rank = _RISK_RANK.get(str(risk_raw or "external_write"), 2)
     allow_body = False if risk_rank == 0 else (cfg_method not in _SAFE_HTTP_READ_METHODS)
-    return risk_rank, cfg_method, "", allow_body
+    return risk_rank, _allowed_http_methods(risk_rank, cfg_method), "", allow_body
 
 
 def _http_ops_non_widening(
@@ -211,14 +217,20 @@ def _http_ops_non_widening(
     new_map = {str(k): v for k, v in new_ops.items()} if isinstance(new_ops, dict) else {}
     if not set(new_map).issubset(set(old_map)):
         return False
-    for op_name, old_spec in old_map.items():
-        if not isinstance(old_spec, Mapping):
+    old_risks = current_cfg.get("action_risks")
+    action_names = set(old_map) | (
+        {str(k) for k in old_risks} if isinstance(old_risks, Mapping) else set()
+    )
+    for op_name in action_names:
+        if op_name in old_map and not isinstance(old_map[op_name], Mapping):
             return False
         if op_name in new_map and not isinstance(new_map[op_name], Mapping):
             return False
-        o_rank, o_method, o_pref, o_body = _effective_http_op(current_cfg, op_name)
-        n_rank, n_method, n_pref, n_body = _effective_http_op(new_cfg, op_name)
-        if n_rank < o_rank or (o_method and n_method != o_method):
+        o_rank, o_methods, o_pref, o_body = _effective_http_op(current_cfg, op_name)
+        n_rank, n_methods, n_pref, n_body = _effective_http_op(new_cfg, op_name)
+        if n_rank < o_rank:
+            return False
+        if o_methods is not None and (n_methods is None or not n_methods.issubset(o_methods)):
             return False
         if o_pref and (not n_pref or not _path_prefix_narrower(o_pref, n_pref)):
             return False
@@ -473,7 +485,7 @@ async def delete_connector_route(
 
 def _load_webhook_channel_secret(
     mounted: MountedCompany, *, company_id: str, connector_id: str
-) -> tuple[str, str]:
+) -> tuple[str, str, str, str]:
     with mounted.db.read_conn() as ro:
         try:
             conn = get_connector(ro, connector_id)
@@ -484,17 +496,40 @@ def _load_webhook_channel_secret(
         if conn.kind != "channel" or conn.status != "active":
             raise AuthenticationError("invalid_webhook_auth", "Webhook authentication failed.")
         sec_row = ro.fetchone(
-            "SELECT store_ref FROM secrets WHERE connector_id = ? AND status = 'active' "
+            "SELECT secret_id, store_ref FROM secrets WHERE connector_id = ? AND status = 'active' "
             "ORDER BY created_at DESC LIMIT 1;",
             (connector_id,),
         )
     if sec_row is None or sec_row["store_ref"] is None:
         raise AuthenticationError("invalid_webhook_auth", "Webhook authentication failed.")
+    store_ref = str(sec_row["store_ref"])
     try:
-        secret_val = mounted.secret_store.get(company_id, str(sec_row["store_ref"]))
+        secret_val = mounted.secret_store.get(company_id, store_ref)
     except NotFoundError as exc:
         raise AuthenticationError("invalid_webhook_auth", "Webhook authentication failed.") from exc
-    return conn.slug, secret_val
+    return conn.slug, str(sec_row["secret_id"]), store_ref, secret_val
+
+
+def _revalidate_webhook_auth_in_tx(
+    tx: SqlWriteHandle, *, connector_id: str, secret_id: str, store_ref: str
+) -> None:
+    try:
+        live_conn = get_connector(tx, connector_id)
+    except NotFoundError as exc:
+        raise AuthenticationError("invalid_webhook_auth", "Webhook authentication failed.") from exc
+    live_sec = tx.fetchone(
+        "SELECT status, store_ref, revoked_at FROM secrets WHERE secret_id = ?;",
+        (secret_id,),
+    )
+    if (
+        live_conn.kind != "channel"
+        or live_conn.status != "active"
+        or live_sec is None
+        or str(live_sec["status"]) != "active"
+        or live_sec["revoked_at"] is not None
+        or str(live_sec["store_ref"] or "") != store_ref
+    ):
+        raise AuthenticationError("invalid_webhook_auth", "Webhook authentication failed.")
 
 
 def _webhook_matches_trigger(
@@ -612,7 +647,7 @@ async def post_connector_webhook(
     )
     ts_hdr = (request.headers.get("x-sourdough-webhook-timestamp") or "").strip()
     sig_hdr = (request.headers.get("x-sourdough-webhook-signature") or "").strip()
-    conn_slug, secret_val = _load_webhook_channel_secret(
+    conn_slug, secret_id, secret_store_ref, secret_val = _load_webhook_channel_secret(
         mounted, company_id=company_id, connector_id=connector_id
     )
     verified_ts = _verify_hmac_timestamp(
@@ -627,6 +662,9 @@ async def post_connector_webhook(
     parsed_payload = _parse_json_payload(raw_body)
     git_ctx = prepare_task_creation_git_context(mounted.git, company_id=company_id)
     with mounted.db.write_tx() as tx:
+        _revalidate_webhook_auth_in_tx(
+            tx, connector_id=connector_id, secret_id=secret_id, store_ref=secret_store_ref
+        )
         comp = get_company(tx)
         if comp.paused:
             return JSONResponse(status_code=202, content={"accepted": True, "paused": True})
@@ -775,199 +813,3 @@ def _verify_hmac_timestamp(
     ):
         raise AuthenticationError("invalid_webhook_auth", "Webhook authentication failed.")
     return ts_val
-
-
-# ---------------------------------------------------------------------------
-# Secrets, Audit & Metrics
-# ---------------------------------------------------------------------------
-
-
-@connectors_secrets_router.get("/secrets", response_model=PagedListResponse)
-async def get_secrets_route(
-    company_id: str,
-    request: Request,
-    cursor: str | None = Query(default=None),
-    limit: int = Query(default=50, ge=1, le=200),
-) -> PagedListResponse:
-    """List cursor-paginated metadata-only company Secrets (owner only; zero plaintext)."""
-    node = get_node(request)
-    mounted = get_mounted_or_404(node, company_id)
-    ctx = await read_verified_context(request)
-    cur_pair = _parse_keyset_cursor(cursor)
-    with mounted.db.write_tx() as tx:
-        authenticate_company_in_tx(
-            tx, mounted=mounted, node=node, ctx=ctx, required_roles=_OWNER_ONLY
-        )
-        if cur_pair is not None:
-            page = tx.fetch_bounded(
-                "SELECT secret_id, created_at FROM secrets "
-                "WHERE created_at < ? OR (created_at = ? AND secret_id < ?) "
-                "ORDER BY created_at DESC, secret_id DESC;",
-                (cur_pair[0], cur_pair[0], cur_pair[1]),
-                max_rows=limit,
-            )
-        else:
-            page = tx.fetch_bounded(
-                "SELECT secret_id, created_at FROM secrets "
-                "ORDER BY created_at DESC, secret_id DESC;",
-                max_rows=limit,
-            )
-        items = [secret_to_dict(get_secret(tx, str(r["secret_id"]))) for r in page.items]
-    next_cursor = (
-        f"{page.items[-1]['created_at']!s}|{page.items[-1]['secret_id']!s}"
-        if (page.has_more and page.items)
-        else None
-    )
-    return PagedListResponse(items=items, next_cursor=next_cursor, has_more=page.has_more)
-
-
-@connectors_secrets_router.post("/secrets", status_code=201)
-async def post_secret_route(
-    company_id: str,
-    request: Request,
-    body: CreateSecretRequest,
-) -> JSONResponse:
-    """Create write-only Secret in encrypted vault (owner step-up)."""
-    node = get_node(request)
-    if not is_confidential_transport(request, node.config):
-        raise AuthorizationError(
-            "tls_required_for_secrets",
-            "Secret creation transmits plaintext credentials and requires confidential transport.",
-        )
-    mounted = get_mounted_or_404(node, company_id)
-    ctx = await read_verified_context(request)
-    with mounted.db.write_tx() as tx:
-        caller = _auth_owner_step_up(tx, mounted, node, ctx)
-    rec = mounted.secret_service.create_secret(
-        name=body.name,
-        plaintext=body.value,
-        connector_id=body.connector_id,
-        actor_id=caller.member.member_id,
-        device_id=caller.device.device_id,
-        trace_id=ctx.trace_id,
-        authorize_in_tx=_make_owner_tx_guard(caller),
-    )
-    mounted.scrubber.register(body.value)
-    return JSONResponse(status_code=201, content=secret_to_dict(rec))
-
-
-@connectors_secrets_router.post("/secrets/{secret_id}/rotate")
-async def post_rotate_secret(
-    company_id: str,
-    secret_id: str,
-    request: Request,
-    body: RotateSecretRequest,
-) -> JSONResponse:
-    """Rotate Secret or rebind `awaiting_rebind -> active` with version CAS (owner step-up)."""
-    node = get_node(request)
-    if not is_confidential_transport(request, node.config):
-        raise AuthorizationError(
-            "tls_required_for_secrets",
-            "Secret rotation transmits plaintext credentials and requires confidential transport.",
-        )
-    mounted = get_mounted_or_404(node, company_id)
-    ctx = await read_verified_context(request)
-    expected_ver = parse_if_match_version(request, body.version)
-    with mounted.db.write_tx() as tx:
-        caller = _auth_owner_step_up(tx, mounted, node, ctx)
-    rec = mounted.secret_service.rotate_secret(
-        secret_id=secret_id,
-        expected_version=expected_ver,
-        plaintext=body.value,
-        actor_id=caller.member.member_id,
-        device_id=caller.device.device_id,
-        trace_id=ctx.trace_id,
-        authorize_in_tx=_make_owner_tx_guard(caller),
-    )
-    mounted.scrubber.register(body.value)
-    return JSONResponse(content=secret_to_dict(rec))
-
-
-@connectors_secrets_router.delete("/secrets/{secret_id}")
-async def delete_secret_route(company_id: str, secret_id: str, request: Request) -> JSONResponse:
-    """Revoke Secret immediately (owner step-up; permitted while paused)."""
-    node = get_node(request)
-    mounted = get_mounted_or_404(node, company_id)
-    ctx = await read_verified_context(request)
-    with mounted.db.write_tx() as tx:
-        caller = _auth_owner_step_up(tx, mounted, node, ctx)
-    rec = mounted.secret_service.revoke_secret(
-        secret_id=secret_id,
-        actor_id=caller.member.member_id,
-        device_id=caller.device.device_id,
-        trace_id=ctx.trace_id,
-        authorize_in_tx=_make_owner_tx_guard(caller),
-    )
-    return JSONResponse(content=secret_to_dict(rec))
-
-
-@connectors_secrets_router.get("/metrics")
-async def get_metrics_route(
-    company_id: str,
-    request: Request,
-    window_start_at: str | None = Query(default=None),
-    window_end_at: str | None = Query(default=None),
-) -> JSONResponse:
-    """Return honest time-windowed autonomy, outcome breakout, and spend metrics."""
-    node = get_node(request)
-    mounted = get_mounted_or_404(node, company_id)
-    ctx = await read_verified_context(request)
-    eff_clock = node.clock
-    eff_since = window_start_at
-    if window_end_at is not None:
-        try:
-            end_dt = parse_utc(window_end_at)
-        except ValueError as exc:
-            raise ValidationError(
-                "invalid_metrics_window", f"Invalid window_end_at timestamp: {window_end_at!r}"
-            ) from exc
-        if window_start_at is not None:
-            try:
-                start_dt = parse_utc(window_start_at)
-            except ValueError as exc:
-                raise ValidationError(
-                    "invalid_metrics_window",
-                    f"Invalid window_start_at timestamp: {window_start_at!r}",
-                ) from exc
-            if end_dt < start_dt:
-                raise ValidationError(
-                    "invalid_metrics_window", "window_end_at must be >= window_start_at."
-                )
-        else:
-            eff_since = format_utc(end_dt - timedelta(days=7))
-        eff_clock = FixedClock(end_dt)
-    with mounted.db.write_tx() as tx:
-        caller = authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
-        briefing = compute_briefing(
-            tx,
-            member_id=caller.member.member_id,
-            clock=eff_clock,
-            since_override=eff_since,
-        )
-        since_iso = str(briefing["since"])
-        end_iso = str(briefing["as_of"])
-        counts_row = tx.fetchone(
-            "SELECT "
-            "  COALESCE(SUM(CASE WHEN rollback_ref IS NOT NULL THEN 1 ELSE 0 END), 0) AS m_cnt, "
-            "  COALESCE(SUM(CASE "
-            "    WHEN rollback_ref IS NOT NULL "
-            "     AND json_valid(merge_receipt_json) = 1 "
-            "     AND json_type(merge_receipt_json, '$.checks_executed') = 'integer' "
-            "     AND CAST(json_extract(merge_receipt_json, '$.checks_executed') AS INTEGER) > 0 "
-            "    THEN 1 ELSE 0 END), 0) AS verified_cnt, "
-            "  COALESCE(SUM(CASE WHEN rollback_ref IS NULL THEN 1 ELSE 0 END), 0) AS zero_diff_cnt "
-            "FROM tasks WHERE status = 'done' AND completed_at > ? AND completed_at <= ?;",
-            (since_iso, end_iso),
-        )
-    merged_cnt = int(counts_row["m_cnt"] or 0) if counts_row is not None else 0
-    verified_cnt = int(counts_row["verified_cnt"] or 0) if counts_row is not None else 0
-    zero_diff_cnt = int(counts_row["zero_diff_cnt"] or 0) if counts_row is not None else 0
-    return JSONResponse(
-        content={
-            "vital_signs": briefing["vital_signs"],
-            "budget": briefing["budget"],
-            "check_verified_merges_count": verified_cnt,
-            "unchecked_merges_count": max(0, merged_cnt - verified_cnt),
-            "zero_diff_completions_count": zero_diff_cnt,
-        },
-    )
