@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from sourdough.company.export_bundle import (
@@ -16,13 +17,21 @@ from sourdough.company.export_bundle import (
     purge_deleted_company_storage as purge_deleted_company_storage,
 )
 from sourdough.company.task_control import (
+    _CANCEL_FENCE_TTL_SECONDS,
+    _MAX_COORDINATED_CANCEL_RETRIES,
     LandedMergeProbe,
+    TaskMergeProbeTarget,
+    _assert_cancel_fence_intact_in_tx,
+    _collect_cancel_subtree_tasks,
+    _fence_subtree_for_cancel_in_tx,
+    _probe_merges_or_release_fence,
+    _release_cancel_fence_in_tx,
+    _snapshot_subtree_session_epochs_in_tx,
     cancel_task_cascade,
     collect_cancel_merge_targets,
-    probe_landed_merges,
 )
 from sourdough.company.tasks import TaskRecord, get_task
-from sourdough.company.triggers import compute_next_cron_fire_for_trigger, list_triggers
+from sourdough.company.triggers import compute_next_cron_fire_for_trigger, get_trigger
 from sourdough.foundation.clock import Clock, format_utc
 from sourdough.foundation.errors import (
     AuthorizationError,
@@ -157,6 +166,130 @@ def resolve_proposal_use_case(
     return resolved
 
 
+def _fence_proposal_cancel_in_tx(
+    tx: SqlWriteHandle,
+    *,
+    proposal_id: str,
+    cancel_task: bool,
+    fence_holder: str,
+    now_iso: str,
+    fence_until_iso: str,
+    sandboxes_to_destroy: list[str],
+) -> tuple[str | None, dict[str, int], tuple[TaskMergeProbeTarget, ...]]:
+    prop = get_proposal(tx, proposal_id)
+    will_cancel = prop.action_kind == "deadlock_retry" or cancel_task
+    if not will_cancel or prop.status != "pending":
+        return None, {}, ()
+    root = get_task(tx, prop.task_id)
+    if root.status == "done":
+        return None, {}, ()
+    subtree = _collect_cancel_subtree_tasks(tx, prop.task_id)
+    newly_fenced = _fence_subtree_for_cancel_in_tx(
+        tx,
+        tasks=subtree,
+        fence_holder=fence_holder,
+        now_iso=now_iso,
+        fence_until_iso=fence_until_iso,
+    )
+    sandboxes_to_destroy.extend(newly_fenced)
+    fenced_epochs = _snapshot_subtree_session_epochs_in_tx(tx, tasks=subtree)
+    targets = collect_cancel_merge_targets(tx, task_id=prop.task_id)
+    return prop.task_id, fenced_epochs, targets
+
+
+def _resolve_rejected_proposal_fenced(
+    db: CompanyDatabase,
+    *,
+    company_id: str,
+    git: GitProvider,
+    proposal_id: str,
+    expected_payload_sha256: str,
+    caller: AuthenticatedCaller,
+    signature_ed25519: str,
+    signed_envelope_json: str,
+    resolution_note: str | None,
+    cancel_task: bool,
+    trace_id: str,
+    clock: Clock,
+    scrubber: SecretScrubber | None,
+    branches_to_delete: list[str],
+    sandboxes_to_destroy: list[str],
+) -> ProposalRecord:
+    for attempt in range(_MAX_COORDINATED_CANCEL_RETRIES):
+        fence_holder = f"proposal_cancel_fence:{trace_id}:{attempt}"
+        now = clock.now_utc()
+        now_iso = format_utc(now)
+        fence_until_iso = format_utc(now + timedelta(seconds=_CANCEL_FENCE_TTL_SECONDS))
+        with db.write_tx() as tx:
+            fenced_task_id, fenced_epochs, targets = _fence_proposal_cancel_in_tx(
+                tx,
+                proposal_id=proposal_id,
+                cancel_task=cancel_task,
+                fence_holder=fence_holder,
+                now_iso=now_iso,
+                fence_until_iso=fence_until_iso,
+                sandboxes_to_destroy=sandboxes_to_destroy,
+            )
+        probes = (
+            _probe_merges_or_release_fence(
+                db,
+                company_id=company_id,
+                git=git,
+                targets=targets,
+                fence_holder=fence_holder,
+                fenced_sandboxes=sandboxes_to_destroy,
+            )
+            if fenced_task_id is not None
+            else None
+        )
+        try:
+            with db.write_tx() as tx:
+                if fenced_task_id is not None:
+                    _assert_cancel_fence_intact_in_tx(
+                        tx,
+                        task_id=fenced_task_id,
+                        fenced_epochs=fenced_epochs,
+                        fence_holder=fence_holder,
+                        fence_until_iso=fence_until_iso,
+                        clock=clock,
+                    )
+                return resolve_proposal_use_case(
+                    tx,
+                    proposal_id=proposal_id,
+                    decision="rejected",
+                    expected_payload_sha256=expected_payload_sha256,
+                    caller=caller,
+                    signature_ed25519=signature_ed25519,
+                    signed_envelope_json=signed_envelope_json,
+                    resolution_note=resolution_note,
+                    cancel_task=cancel_task,
+                    trace_id=trace_id,
+                    clock=clock,
+                    scrubber=scrubber,
+                    landed_merge_probes=probes,
+                    branches_to_delete=branches_to_delete,
+                    sandboxes_to_destroy=sandboxes_to_destroy,
+                )
+        except ConflictError as exc:
+            if fenced_task_id is not None:
+                with db.write_tx() as cleanup_tx:
+                    _release_cancel_fence_in_tx(cleanup_tx, fence_holder=fence_holder)
+            if exc.code == "merge_reconciliation_required" and (
+                attempt + 1 < _MAX_COORDINATED_CANCEL_RETRIES
+            ):
+                continue
+            raise
+        except Exception:
+            if fenced_task_id is not None:
+                with db.write_tx() as cleanup_tx:
+                    _release_cancel_fence_in_tx(cleanup_tx, fence_holder=fence_holder)
+            raise
+    raise ConflictError(
+        "merge_reconciliation_required",
+        f"Proposal '{proposal_id}' task subtree changed concurrently during cancellation.",
+    )
+
+
 async def resolve_proposal_coordinated(
     db: CompanyDatabase,
     *,
@@ -175,44 +308,54 @@ async def resolve_proposal_coordinated(
     scrubber: SecretScrubber | None = None,
     sandbox: SandboxProvider | None = None,
 ) -> ProposalRecord:
-    """Resolve a proposal with pre-tx landed-merge probes and post-tx branch/sandbox cleanup."""
-    probes: dict[str, LandedMergeProbe] | None = None
-    if decision == "rejected":
-        with db.read_conn() as ro:
-            prop = get_proposal(ro, proposal_id)
-            will_cancel = prop.action_kind == "deadlock_retry" or cancel_task
-            targets = collect_cancel_merge_targets(ro, task_id=prop.task_id) if will_cancel else ()
-        if targets:
-            probes = probe_landed_merges(git, company_id=company_id, targets=targets)
-
+    """Resolve a proposal with three-phase fenced cancel probes and guaranteed sandbox cleanup."""
     branches_to_delete: list[str] = []
     sandboxes_to_destroy: list[str] = []
-    with db.write_tx() as tx:
-        resolved = resolve_proposal_use_case(
-            tx,
-            proposal_id=proposal_id,
-            decision=decision,
-            expected_payload_sha256=expected_payload_sha256,
-            caller=caller,
-            signature_ed25519=signature_ed25519,
-            signed_envelope_json=signed_envelope_json,
-            resolution_note=resolution_note,
-            cancel_task=cancel_task,
-            trace_id=trace_id,
-            clock=clock,
-            scrubber=scrubber,
-            landed_merge_probes=probes,
-            branches_to_delete=branches_to_delete,
-            sandboxes_to_destroy=sandboxes_to_destroy,
-        )
-
-    for branch in dict.fromkeys(branches_to_delete):
-        with contextlib.suppress(SourdoughError, OSError, RuntimeError):
-            git.delete_branch(company_id, branch)
-    if sandbox is not None:
-        for sbx_id in dict.fromkeys(sandboxes_to_destroy):
+    try:
+        if decision == "rejected":
+            resolved = _resolve_rejected_proposal_fenced(
+                db,
+                company_id=company_id,
+                git=git,
+                proposal_id=proposal_id,
+                expected_payload_sha256=expected_payload_sha256,
+                caller=caller,
+                signature_ed25519=signature_ed25519,
+                signed_envelope_json=signed_envelope_json,
+                resolution_note=resolution_note,
+                cancel_task=cancel_task,
+                trace_id=trace_id,
+                clock=clock,
+                scrubber=scrubber,
+                branches_to_delete=branches_to_delete,
+                sandboxes_to_destroy=sandboxes_to_destroy,
+            )
+        else:
+            with db.write_tx() as tx:
+                resolved = resolve_proposal_use_case(
+                    tx,
+                    proposal_id=proposal_id,
+                    decision=decision,
+                    expected_payload_sha256=expected_payload_sha256,
+                    caller=caller,
+                    signature_ed25519=signature_ed25519,
+                    signed_envelope_json=signed_envelope_json,
+                    resolution_note=resolution_note,
+                    cancel_task=cancel_task,
+                    trace_id=trace_id,
+                    clock=clock,
+                    scrubber=scrubber,
+                    branches_to_delete=branches_to_delete,
+                    sandboxes_to_destroy=sandboxes_to_destroy,
+                )
+    finally:
+        for branch in dict.fromkeys(branches_to_delete):
             with contextlib.suppress(SourdoughError, OSError, RuntimeError):
-                await sandbox.destroy(sbx_id)
+                git.delete_branch(company_id, branch)
+        if sandbox is not None:
+            for sbx_id in dict.fromkeys(sandboxes_to_destroy):
+                with contextlib.suppress(SourdoughError, OSError, RuntimeError):
+                    await sandbox.destroy(sbx_id)
     return resolved
 
 
@@ -698,17 +841,28 @@ def resume_company_use_case(
     now = clock.now_utc()
     now_iso = format_utc(now)
     updated = set_company_paused(tx, paused=False, clock=clock)
-    for trig in list_triggers(tx, kind="cron", limit=500).items:
-        if (
-            trig.status == "active"
-            and trig.next_fire_at is not None
-            and trig.next_fire_at <= now_iso
-        ):
+    last_rowid = 0
+    while True:
+        page = tx.fetch_bounded(
+            "SELECT rowid, trigger_id FROM triggers "
+            "WHERE kind = 'cron' AND status = 'active' "
+            "AND next_fire_at IS NOT NULL AND next_fire_at <= ? "
+            "AND rowid > ? ORDER BY rowid ASC LIMIT ?;",
+            (now_iso, last_rowid, _DELETE_SESSION_BATCH + 1),
+            max_rows=_DELETE_SESSION_BATCH,
+        )
+        if not page.items:
+            break
+        for row in page.items:
+            last_rowid = int(row["rowid"] or last_rowid)
+            trig = get_trigger(tx, str(row["trigger_id"]))
             next_fire = compute_next_cron_fire_for_trigger(trig, now)
             tx.execute(
                 "UPDATE triggers SET next_fire_at = ?, updated_at = ? WHERE trigger_id = ?;",
                 (next_fire, now_iso, trig.trigger_id),
             )
+        if not page.has_more:
+            break
     append_audit_event(
         tx,
         actor_type="member",
@@ -772,6 +926,26 @@ def delete_company_use_case(
             )
             if sandboxes_to_destroy is not None:
                 sandboxes_to_destroy.extend(sbx_ids)
+    now_iso = format_utc(clock.now_utc())
+    tx.execute(
+        "UPDATE triggers SET status = 'cancelled', next_fire_at = NULL, "
+        "version = version + 1, updated_at = ? WHERE status NOT IN ('cancelled', 'fired');",
+        (now_iso,),
+    )
+    tx.execute(
+        "UPDATE proposals SET status = 'cancelled', resolved_at = ? WHERE status = 'pending';",
+        (now_iso,),
+    )
+    tx.execute(
+        "UPDATE proposals SET fulfillment_status = 'cancelled', "
+        "fulfillment_lease_holder = NULL, fulfillment_lease_expires_at = NULL, "
+        "fulfillment_lease_epoch = fulfillment_lease_epoch + 1 "
+        "WHERE fulfillment_status = 'pending';",
+    )
+    tx.execute(
+        "UPDATE external_actions SET status = 'cancelled', updated_at = ? WHERE status = 'held';",
+        (now_iso,),
+    )
     deleted = mark_company_deleted_and_revoke_all(tx, clock=clock)
     append_audit_event(
         tx,
