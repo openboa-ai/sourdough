@@ -186,6 +186,79 @@ class SecretService:
             return self._id_generator("secret").split("_", 1)[-1]
         return generate_uuidv7_str()
 
+    def _prepare_pending_secret_tx(
+        self,
+        tx: SqlWriteHandle,
+        *,
+        name: str,
+        connector_id: str | None,
+        authorize_in_tx: Callable[[SqlWriteHandle], None] | None,
+        resolve_resume_id_in_tx: Callable[[SqlWriteHandle], str | None] | None,
+        on_pending_in_tx: Callable[[SqlWriteHandle, str], None] | None,
+        on_committed_in_tx: Callable[[SqlWriteHandle, SecretRecord], None] | None,
+    ) -> tuple[SecretRecord | None, str, str, int]:
+        if authorize_in_tx is not None:
+            authorize_in_tx(tx)
+        resume_id = resolve_resume_id_in_tx(tx) if resolve_resume_id_in_tx is not None else None
+        secret_id = resume_id or self._new_secret_id()
+        handle = f"{secret_id}@v1_{self._new_handle_suffix()}"
+        now = self._clock.now_utc()
+        now_iso = format_utc(now)
+        delete_after = format_utc(now + timedelta(seconds=_PENDING_HANDLE_TTL_SECONDS))
+        pending_entry = SupersededRefEntry(handle, "pending", delete_after)
+        existing_row = (
+            tx.fetchone("SELECT * FROM secrets WHERE secret_id = ?;", (secret_id,))
+            if resume_id is not None
+            else None
+        )
+        if existing_row is not None:
+            existing = _row_to_secret(existing_row)
+            if existing.status == "active":
+                if on_committed_in_tx is not None:
+                    on_committed_in_tx(tx, existing)
+                return existing, secret_id, handle, existing.version
+            if existing.status == "pending":
+                next_sup = (*existing.superseded_refs, pending_entry)
+                tx.execute(
+                    "UPDATE secrets SET superseded_refs_json = ?, updated_at = ? "
+                    "WHERE secret_id = ?;",
+                    (_dump_superseded(next_sup), now_iso, secret_id),
+                )
+                if on_pending_in_tx is not None:
+                    on_pending_in_tx(tx, secret_id)
+                return None, secret_id, handle, existing.version
+            was_created = tx.fetchone(
+                "SELECT 1 AS hit FROM audit_log "
+                "WHERE event_name = 'secret.created' AND target_ref = ? LIMIT 1;",
+                (secret_id,),
+            )
+            if existing.status != "revoked" or was_created is not None:
+                raise ConflictError(
+                    "secret_version_conflict",
+                    f"In-flight secret '{secret_id}' transitioned to '{existing.status}'.",
+                )
+            # Abandoned pending row was swept before creation ever completed; start fresh attempt.
+            secret_id = self._new_secret_id()
+            handle = f"{secret_id}@v1_{self._new_handle_suffix()}"
+            pending_entry = SupersededRefEntry(handle, "pending", delete_after)
+        tx.execute(
+            "INSERT INTO secrets ("
+            "secret_id, name, connector_id, status, store_ref, superseded_refs_json, "
+            "version, revoked_at, created_at, updated_at"
+            ") VALUES (?, ?, ?, 'pending', NULL, ?, 1, NULL, ?, ?);",
+            (
+                secret_id,
+                name.strip(),
+                connector_id,
+                _dump_superseded((pending_entry,)),
+                now_iso,
+                now_iso,
+            ),
+        )
+        if on_pending_in_tx is not None:
+            on_pending_in_tx(tx, secret_id)
+        return None, secret_id, handle, 1
+
     def create_secret(
         self,
         *,
@@ -195,51 +268,62 @@ class SecretService:
         device_id: str | None,
         trace_id: str,
         connector_id: str | None = None,
+        authorize_in_tx: Callable[[SqlWriteHandle], None] | None = None,
+        resolve_resume_id_in_tx: Callable[[SqlWriteHandle], str | None] | None = None,
+        on_pending_in_tx: Callable[[SqlWriteHandle, str], None] | None = None,
+        on_committed_in_tx: Callable[[SqlWriteHandle, SecretRecord], None] | None = None,
     ) -> SecretRecord:
         """Write-ahead create secret (`pending -> SecretStore.put -> active`) crash-safely."""
         if not name.strip() or not plaintext:
             raise ValidationError("invalid_secret", "Secret name and value must be non-empty.")
-        secret_id = self._new_secret_id()
-        handle = f"{secret_id}@v1_{self._new_handle_suffix()}"
-        now = self._clock.now_utc()
-        now_iso = format_utc(now)
-        delete_after = format_utc(now + timedelta(seconds=_PENDING_HANDLE_TTL_SECONDS))
-        pending_entry = (SupersededRefEntry(handle, "pending", delete_after),)
 
-        # Tx 1: write-ahead pending metadata row before touching SecretStore.
+        # Tx 1: write-ahead pending metadata row (or resume an in-flight pending row) before put().
         with self._db.write_tx() as tx:
-            tx.execute(
-                "INSERT INTO secrets ("
-                "secret_id, name, connector_id, status, store_ref, superseded_refs_json, "
-                "version, revoked_at, created_at, updated_at"
-                ") VALUES (?, ?, ?, 'pending', NULL, ?, 1, NULL, ?, ?);",
-                (
-                    secret_id,
-                    name.strip(),
-                    connector_id,
-                    _dump_superseded(pending_entry),
-                    now_iso,
-                    now_iso,
-                ),
+            already_active, secret_id, handle, expected_pending_version = (
+                self._prepare_pending_secret_tx(
+                    tx,
+                    name=name,
+                    connector_id=connector_id,
+                    authorize_in_tx=authorize_in_tx,
+                    resolve_resume_id_in_tx=resolve_resume_id_in_tx,
+                    on_pending_in_tx=on_pending_in_tx,
+                    on_committed_in_tx=on_committed_in_tx,
+                )
             )
+            if already_active is not None:
+                return already_active
 
         # External vault write outside SQLite Tx.
         self._store.put(self._company_id, handle, plaintext)
 
-        # Tx 2: promote pending -> active, removing pending handle from superseded_refs_json.
+        # Tx 2: promote pending -> active, preserving any earlier pending handles for sweep.
         raced = False
         created: SecretRecord | None = None
         with self._db.write_tx() as tx:
-            now2 = format_utc(self._clock.now_utc())
-            updated = tx.execute(
-                "UPDATE secrets SET status = 'active', store_ref = ?, "
-                "superseded_refs_json = '[]', version = version + 1, updated_at = ? "
-                "WHERE secret_id = ? AND status = 'pending' AND version = 1;",
-                (handle, now2, secret_id),
-            )
-            if updated != 1:
+            if authorize_in_tx is not None:
+                try:
+                    authorize_in_tx(tx)
+                except BaseException:
+                    self._store.delete(self._company_id, handle)
+                    raise
+            live = get_secret(tx, secret_id)
+            if live.status != "pending" or live.version != expected_pending_version:
                 raced = True
             else:
+                remaining = tuple(e for e in live.superseded_refs if e.store_ref != handle)
+                now2 = format_utc(self._clock.now_utc())
+                tx.execute(
+                    "UPDATE secrets SET status = 'active', store_ref = ?, "
+                    "superseded_refs_json = ?, version = version + 1, updated_at = ? "
+                    "WHERE secret_id = ? AND status = 'pending' AND version = ?;",
+                    (
+                        handle,
+                        _dump_superseded(remaining),
+                        now2,
+                        secret_id,
+                        expected_pending_version,
+                    ),
+                )
                 append_audit_event(
                     tx,
                     actor_type="member",
@@ -254,6 +338,8 @@ class SecretService:
                     details={"name": name.strip(), "connector_id": connector_id},
                 )
                 created = get_secret(tx, secret_id)
+                if on_committed_in_tx is not None:
+                    on_committed_in_tx(tx, created)
         if raced or created is None:
             self._store.delete(self._company_id, handle)
             raise ConflictError("secret_version_conflict", "Secret creation raced concurrently.")
@@ -268,6 +354,7 @@ class SecretService:
         actor_id: str,
         device_id: str | None,
         trace_id: str,
+        authorize_in_tx: Callable[[SqlWriteHandle], None] | None = None,
     ) -> SecretRecord:
         """Race-safe rotation supporting `active` & `awaiting_rebind` with 60s grace window."""
         if not plaintext:
@@ -275,6 +362,8 @@ class SecretService:
 
         # Tx 1: write-ahead register candidate handle inside superseded_refs_json.
         with self._db.write_tx() as tx:
+            if authorize_in_tx is not None:
+                authorize_in_tx(tx)
             current = get_secret(tx, secret_id)
             if current.status not in {"active", "awaiting_rebind"}:
                 raise ConflictError(
@@ -303,6 +392,12 @@ class SecretService:
         raced = False
         rotated: SecretRecord | None = None
         with self._db.write_tx() as tx:
+            if authorize_in_tx is not None:
+                try:
+                    authorize_in_tx(tx)
+                except BaseException:
+                    self._store.delete(self._company_id, new_handle)
+                    raise
             live = get_secret(tx, secret_id)
             if live.version != expected_version or live.status not in {"active", "awaiting_rebind"}:
                 # Keep new_handle tracked in superseded_refs_json until SecretStore.delete succeeds!
@@ -362,9 +457,12 @@ class SecretService:
         actor_id: str,
         device_id: str | None,
         trace_id: str,
+        authorize_in_tx: Callable[[SqlWriteHandle], None] | None = None,
     ) -> SecretRecord:
         """Immediately mark secret revoked and purge active + superseded ciphertext."""
         with self._db.write_tx() as tx:
+            if authorize_in_tx is not None:
+                authorize_in_tx(tx)
             current = get_secret(tx, secret_id)
             now_iso = format_utc(self._clock.now_utc())
             old_ref = current.store_ref
