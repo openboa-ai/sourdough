@@ -46,3 +46,10 @@ class ConventionsTest(unittest.TestCase):
         self.assertTrue(errors("push", push))
         push["head_commit"] = {"id": "b", "message": "fix: retry"}
         self.assertTrue(errors("push", push))
+
+    def test_merge_group_event(self):
+        mg = {"merge_group": {"base_ref": "refs/heads/main", "base_sha": "a" * 40, "head_sha": "b" * 40}}
+        self.assertEqual(errors("merge_group", mg), [])
+        self.assertTrue(errors("merge_group", {"merge_group": {"base_ref": "refs/heads/other", "base_sha": "a", "head_sha": "b"}}))
+        self.assertTrue(errors("merge_group", {"merge_group": {"base_ref": "refs/heads/main", "base_sha": "", "head_sha": "b"}}))
+        self.assertTrue(errors("workflow_dispatch", {}))
