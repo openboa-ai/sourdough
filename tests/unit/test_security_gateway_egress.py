@@ -253,3 +253,23 @@ def test_dns_timeout_ipv6_loopback_null_projection_scrub_order_and_half_open_pro
         )
         == 1_000_001
     )
+
+    # 9. Root schema constraints, Unicode format/C1 stripping, and '@' / '://' in query params.
+    with pytest.raises(ValidationError):
+        project_workspace_blind_output(
+            {"qty": 1},
+            output_schema={"properties": {"qty": {"type": "integer"}}, "oneOf": []},
+        )
+    stripped = project_workspace_blind_output(
+        {"text": "hi\u200b\u202e\u0085there\tok\n"},
+        output_schema={"properties": {"text": {"type": "string"}}},
+    )
+    assert stripped == {"text": "hithere\tok\n"}
+    q_url, _, _ = resolve_canonical_http_connector_target(
+        {"endpoint": "https://api.example.com/v1"},
+        {"path": "/contacts?email=alice@example.com&cb=https://cb.example/hook"},
+    )
+    assert (
+        q_url
+        == "https://api.example.com/v1/contacts?email=alice@example.com&cb=https://cb.example/hook"
+    )

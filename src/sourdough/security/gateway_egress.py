@@ -8,6 +8,7 @@ import math
 import posixpath
 import socket
 import threading
+import unicodedata
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -235,8 +236,18 @@ def validate_and_resolve_outbound_url(
 # ---------------------------------------------------------------------------
 
 
+_STRIPPED_UNICODE_CATEGORIES: frozenset[str] = frozenset({"Cc", "Cf", "Cs", "Co", "Cn"})
+_ALLOWED_ROOT_SCHEMA_KEYS: frozenset[str] = frozenset(
+    {"type", "properties", "required", "additionalProperties", "description", "title"}
+)
+
+
 def _strip_invisible_and_control(text: str) -> str:
-    return "".join(ch for ch in text if (ch in "\n\t" or (ord(ch) >= 0x20 and ord(ch) != 0x7F)))
+    return "".join(
+        ch
+        for ch in text
+        if ch in "\n\t" or unicodedata.category(ch) not in _STRIPPED_UNICODE_CATEGORIES
+    )
 
 
 def project_workspace_blind_output(
@@ -258,12 +269,20 @@ def project_workspace_blind_output(
     )
 
 
-def _project_typed_schema(
+def _validate_root_output_schema(
     raw_output: object,
     schema: JsonObject,
-    *,
-    scrubber: SecretScrubber | None,
-) -> JsonObject:
+) -> tuple[Mapping[str, object], Mapping[str, object]]:
+    _reject_unsupported_constraints("$root", schema, _ALLOWED_ROOT_SCHEMA_KEYS)
+    root_type = schema.get("type")
+    if root_type is not None and root_type != "object":
+        raise ValidationError("invalid_output_schema", "output_schema root type must be 'object'.")
+    addl = schema.get("additionalProperties")
+    if addl is not None and not isinstance(addl, bool):
+        raise ValidationError(
+            "projection_unsupported_constraint",
+            "output_schema additionalProperties only supports boolean values.",
+        )
     if not isinstance(raw_output, Mapping):
         raise ValidationError(
             "projection_schema_mismatch",
@@ -272,13 +291,30 @@ def _project_typed_schema(
     props = schema.get("properties")
     if not isinstance(props, Mapping):
         raise ValidationError("invalid_output_schema", "output_schema requires a 'properties' map.")
+    if addl is False:
+        extra_keys = sorted(str(k) for k in raw_output if k not in props)
+        if extra_keys:
+            raise ValidationError(
+                "projection_extra_fields",
+                f"Unexpected fields not allowed by output_schema: {extra_keys}",
+            )
+    return raw_output, props
+
+
+def _project_typed_schema(
+    raw_output: object,
+    schema: JsonObject,
+    *,
+    scrubber: SecretScrubber | None,
+) -> JsonObject:
+    raw_map, props = _validate_root_output_schema(raw_output, schema)
     required = schema.get("required")
     req_set = {str(r) for r in required} if isinstance(required, list) else set()
     projected: dict[str, JsonValue] = {}
     for field_name, field_spec in props.items():
         if not isinstance(field_spec, Mapping):
             continue
-        if field_name not in raw_output:
+        if field_name not in raw_map:
             if field_name in req_set:
                 raise ValidationError(
                     "projection_missing_field",
@@ -287,7 +323,7 @@ def _project_typed_schema(
             continue
         projected[str(field_name)] = _validate_projected_field(
             str(field_name),
-            raw_output[field_name],
+            raw_map[field_name],
             field_spec,
             scrubber=scrubber,
         )
@@ -812,12 +848,18 @@ def resolve_canonical_http_connector_target(
 
     if has_path and isinstance(raw_path, str):
         suffix = raw_path.strip()
-        if "://" in suffix or "@" in suffix:
+        suf_parts = urllib.parse.urlsplit(suffix)
+        if (
+            suf_parts.scheme
+            or suf_parts.netloc
+            or suf_parts.username is not None
+            or suf_parts.password is not None
+            or not suf_parts.path.startswith("/")
+        ):
             raise AuthorizationError(
                 "connector_path_invalid",
                 "Connector path suffix must be a clean relative '/...' path.",
             )
-        suf_parts = urllib.parse.urlsplit(suffix)
         canon_suffix = canonicalize_http_connector_path(suf_parts.path)
         full_path = _join_http_base_and_suffix(canon_base, canon_suffix)
         wire_path = urllib.parse.quote(full_path, safe=_HTTP_WIRE_PATH_SAFE)
