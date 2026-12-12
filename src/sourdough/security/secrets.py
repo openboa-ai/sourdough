@@ -217,19 +217,30 @@ class SecretService:
                 if on_committed_in_tx is not None:
                     on_committed_in_tx(tx, existing)
                 return existing, secret_id, handle, existing.version
-            if existing.status != "pending":
+            if existing.status == "pending":
+                next_sup = (*existing.superseded_refs, pending_entry)
+                tx.execute(
+                    "UPDATE secrets SET superseded_refs_json = ?, updated_at = ? "
+                    "WHERE secret_id = ?;",
+                    (_dump_superseded(next_sup), now_iso, secret_id),
+                )
+                if on_pending_in_tx is not None:
+                    on_pending_in_tx(tx, secret_id)
+                return None, secret_id, handle, existing.version
+            was_created = tx.fetchone(
+                "SELECT 1 AS hit FROM audit_events "
+                "WHERE event_name = 'secret.created' AND target_ref = ? LIMIT 1;",
+                (secret_id,),
+            )
+            if existing.status != "revoked" or was_created is not None:
                 raise ConflictError(
                     "secret_version_conflict",
                     f"In-flight secret '{secret_id}' transitioned to '{existing.status}'.",
                 )
-            next_sup = (*existing.superseded_refs, pending_entry)
-            tx.execute(
-                "UPDATE secrets SET superseded_refs_json = ?, updated_at = ? WHERE secret_id = ?;",
-                (_dump_superseded(next_sup), now_iso, secret_id),
-            )
-            if on_pending_in_tx is not None:
-                on_pending_in_tx(tx, secret_id)
-            return None, secret_id, handle, existing.version
+            # Abandoned pending row was swept before creation ever completed; start fresh attempt.
+            secret_id = self._new_secret_id()
+            handle = f"{secret_id}@v1_{self._new_handle_suffix()}"
+            pending_entry = SupersededRefEntry(handle, "pending", delete_after)
         tx.execute(
             "INSERT INTO secrets ("
             "secret_id, name, connector_id, status, store_ref, superseded_refs_json, "
@@ -285,7 +296,7 @@ class SecretService:
         # External vault write outside SQLite Tx.
         self._store.put(self._company_id, handle, plaintext)
 
-        # Tx 2: promote pending -> active, removing pending handle from superseded_refs_json.
+        # Tx 2: promote pending -> active, preserving any earlier pending handles for sweep.
         raced = False
         created: SecretRecord | None = None
         with self._db.write_tx() as tx:
@@ -295,16 +306,24 @@ class SecretService:
                 except BaseException:
                     self._store.delete(self._company_id, handle)
                     raise
-            now2 = format_utc(self._clock.now_utc())
-            updated = tx.execute(
-                "UPDATE secrets SET status = 'active', store_ref = ?, "
-                "superseded_refs_json = '[]', version = version + 1, updated_at = ? "
-                "WHERE secret_id = ? AND status = 'pending' AND version = ?;",
-                (handle, now2, secret_id, expected_pending_version),
-            )
-            if updated != 1:
+            live = get_secret(tx, secret_id)
+            if live.status != "pending" or live.version != expected_pending_version:
                 raced = True
             else:
+                remaining = tuple(e for e in live.superseded_refs if e.store_ref != handle)
+                now2 = format_utc(self._clock.now_utc())
+                tx.execute(
+                    "UPDATE secrets SET status = 'active', store_ref = ?, "
+                    "superseded_refs_json = ?, version = version + 1, updated_at = ? "
+                    "WHERE secret_id = ? AND status = 'pending' AND version = ?;",
+                    (
+                        handle,
+                        _dump_superseded(remaining),
+                        now2,
+                        secret_id,
+                        expected_pending_version,
+                    ),
+                )
                 append_audit_event(
                     tx,
                     actor_type="member",
