@@ -503,8 +503,8 @@ def complete_gated_merge_db(
     scrubber: SecretScrubber | None = None,
     blob_store: BlobStore | None = None,
     company_id: str | None = None,
-) -> TaskRecord:
-    """Lease-independently finalize a landed `gated_merge`, validating updated check counts."""
+) -> tuple[TaskRecord, tuple[str, ...]]:
+    """Lease-independently finalize a landed `gated_merge`, returning retired sandbox IDs."""
     now_iso = format_utc(clock.now_utc())
     with db.write_tx() as tx:
         live_task = get_task(tx, task.task_id)
@@ -524,7 +524,7 @@ def complete_gated_merge_db(
             updates["coverage_complete"] = True
         receipt = _validate_updated_receipt(base_receipt, updates)
 
-        _retire_task_sessions_on_landed_merge_in_tx(
+        sandboxes = _retire_task_sessions_on_landed_merge_in_tx(
             tx,
             task_id=task.task_id,
             trace_id=trace_id,
@@ -540,7 +540,7 @@ def complete_gated_merge_db(
             (prop.proposal_id,),
         )
         if live_task.status == "done" and live_task.rollback_ref == commit_sha:
-            return live_task
+            return live_task, sandboxes
         tx.execute(
             "UPDATE tasks SET status = 'done', rollback_ref = COALESCE(rollback_ref, ?), "
             "merge_receipt_json = ?, completed_at = COALESCE(completed_at, ?), "
@@ -568,7 +568,7 @@ def complete_gated_merge_db(
             clock=clock,
             details={"task_id": task.task_id, "commit_sha": commit_sha},
         )
-        return get_task(tx, task.task_id)
+        return get_task(tx, task.task_id), sandboxes
 
 
 def fail_gated_merge_deadlock_in_tx(
@@ -808,13 +808,13 @@ def _revert_commit_with_cas(
     member_id: str,
     reason: str | None,
 ) -> str:
-    existing = find_merge_commit_complete(git, company_id, undo_merge_id, rollback_ref)
-    if existing is not None:
-        return existing
     for attempt in range(_MAX_UNDO_CAS_RETRIES):
         main_sha = git.head_sha(company_id, "main")
         if main_sha is None:
             raise ConflictError("workspace_uninitialized", "main branch is missing.")
+        existing = find_merge_commit_complete(git, company_id, undo_merge_id, rollback_ref)
+        if existing is not None:
+            return existing
         try:
             return git.revert_commit(
                 company_id,
@@ -840,9 +840,6 @@ def _revert_commit_with_cas(
                 details["later_task_ids_complete"] = complete
                 raise ConflictError(exc.code, exc.message, details=details) from exc
             if exc.code == "git_cas_conflict" and attempt + 1 < _MAX_UNDO_CAS_RETRIES:
-                landed = find_merge_commit_complete(git, company_id, undo_merge_id, rollback_ref)
-                if landed is not None:
-                    return landed
                 continue
             raise
     raise ConflictError("git_cas_conflict", "Unable to land revert commit after CAS retries.")

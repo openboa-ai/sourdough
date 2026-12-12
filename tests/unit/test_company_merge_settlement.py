@@ -382,7 +382,7 @@ def test_complete_gated_merge_honest_coverage_undo_rbac_and_restore(tmp_path: Pa
             message="feat: update charter",
         )
         # Converge without checks_executed -> MUST preserve coverage_complete=False (no fake green)!
-        done_task = complete_gated_merge_db(
+        done_task, _sbx = complete_gated_merge_db(
             db,
             prop=prop,
             task=t_gov,
