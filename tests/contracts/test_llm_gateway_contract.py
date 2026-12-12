@@ -1361,3 +1361,107 @@ def test_sse_transport_disconnect_preserves_usage_and_openai_refusals_preserved(
         srv.shutdown()
         srv.server_close()
         th.join(timeout=3.0)
+
+
+def test_incomplete_non_streaming_tool_calls_aborted_and_aborted_sse_keeps_search_fees() -> None:
+    """Verify non-streaming incomplete Responses abort tool calls & SSE abort keeps search fees."""
+    from sourdough.adapters.llm_gateway import DEFAULT_RATE_CARDS
+
+    mode_q: list[str] = ["non_stream_incomplete", "sse_incomplete_after_search"]
+
+    class _IncompleteResponsesHandler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            mode = mode_q.pop(0)
+            if mode == "non_stream_incomplete":
+                payload = json.dumps(
+                    {
+                        "status": "incomplete",
+                        "output": [
+                            {
+                                "type": "function_call",
+                                "call_id": "fc_1",
+                                "name": "delete_all",
+                                "arguments": '{"force":true}',
+                                "status": "incomplete",
+                            }
+                        ],
+                        "usage": {"input_tokens": 200, "output_tokens": 50},
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            stream = (
+                b'data: {"type":"response.output_item.done",'
+                b'"item":{"type":"web_search_call","id":"ws_1"}}\n\n'
+                b'data: {"type":"response.incomplete",'
+                b'"response":{"status":"incomplete","usage":{"input_tokens":100,"output_tokens":20}}}\n\n'
+            )
+            self.wfile.write(stream)
+            self.wfile.flush()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _IncompleteResponsesHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        gw = ProviderNativeLlmGateway(timeout_seconds=10.0)
+        r1 = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="gpt-6-luna",
+                    messages=(LlmMessage(role="user", content="go"),),
+                    adapter_kind="openai-native",
+                    api_key="k",
+                    base_url=f"http://127.0.0.1:{port}/v1",
+                )
+            )
+        )
+        assert r1.aborted is True
+        assert r1.tool_calls == ()
+        assert r1.input_tokens == 200
+        assert r1.output_tokens == 50
+        assert r1.cost_micros > 0
+
+        async def _noop(_chunk: str) -> None:
+            return
+
+        r2 = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="gpt-6-luna",
+                    messages=(LlmMessage(role="user", content="research"),),
+                    adapter_kind="openai-native",
+                    api_key="k",
+                    base_url=f"http://127.0.0.1:{port}/v1",
+                    enable_native_web_search=True,
+                    max_native_search_calls=2,
+                ),
+                on_delta=_noop,
+            )
+        )
+        assert r2.aborted is True
+        assert r2.tool_calls == ()
+        assert r2.native_search_calls == 1
+        assert r2.cost_micros == calculate_exact_cost_micros(
+            rate=DEFAULT_RATE_CARDS["gpt-6-luna"],
+            input_tokens=100,
+            output_tokens=20,
+            native_search_calls=1,
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=3.0)

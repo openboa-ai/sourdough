@@ -231,6 +231,26 @@ async def consume_provider_sse_stream(
     )
 
 
+def _count_responses_search_items(raw_output: object) -> int:
+    if not isinstance(raw_output, list):
+        return 0
+    return sum(
+        1 for it in raw_output if isinstance(it, dict) and it.get("type") == "web_search_call"
+    )
+
+
+def _extract_responses_abort_details(
+    ev: dict[str, object],
+    seen_search_calls: int,
+) -> tuple[dict[str, object], int]:
+    inner = ev.get("response")
+    if not isinstance(inner, dict):
+        return {}, seen_search_calls
+    raw_u = inner.get("usage")
+    usage = dict(raw_u) if isinstance(raw_u, dict) else {}
+    return usage, max(seen_search_calls, _count_responses_search_items(inner.get("output")))
+
+
 async def _consume_openai_responses_sse(
     resp: httpx.Response,
     *,
@@ -260,32 +280,21 @@ async def _consume_openai_responses_sse(
             inner_done = ev.get("response")
             if isinstance(inner_done, dict):
                 completed = dict(inner_done)
-                out_items = completed.get("output")
-                done_searches = (
-                    sum(
-                        1
-                        for it in out_items
-                        if isinstance(it, dict) and it.get("type") == "web_search_call"
-                    )
-                    if isinstance(out_items, list)
-                    else 0
-                )
-                raw_u = completed.get("usage")
-                _sync_openai_usage(
-                    partial_usage,
-                    dict(raw_u) if isinstance(raw_u, dict) else {},
-                    max(seen_search_calls, done_searches),
-                )
+                usage, seen_search_calls = _extract_responses_abort_details(ev, seen_search_calls)
+                _sync_openai_usage(partial_usage, usage, seen_search_calls)
         elif ev_type in {"error", "response.failed", "response.incomplete"}:
-            inner = ev.get("response")
-            raw_u = inner.get("usage") if isinstance(inner, dict) else None
-            aborted_usage = dict(raw_u) if isinstance(raw_u, dict) else {}
+            aborted_usage, seen_search_calls = _extract_responses_abort_details(
+                ev, seen_search_calls
+            )
             _sync_openai_usage(partial_usage, aborted_usage, seen_search_calls)
             break
-    if aborted_usage is not None:
-        return {"output": [], "usage": aborted_usage, "_stream_aborted": True}
-    if completed is None:
-        return {"output": [], "usage": {}, "_stream_aborted": True}
+    if aborted_usage is not None or completed is None:
+        return {
+            "output": [],
+            "usage": aborted_usage if aborted_usage is not None else {},
+            "_observed_search_calls": seen_search_calls,
+            "_stream_aborted": True,
+        }
     return completed
 
 
@@ -476,7 +485,17 @@ async def _consume_anthropic_sse(
         if chunk:
             await _emit_delta(chunk, on_delta=on_delta, cancel_token=cancel_token)
     if saw_error or not saw_message_stop:
-        return {"content": [], "usage": usage, "_stream_aborted": True}
+        search_blocks = sum(
+            1
+            for blk in blocks.values()
+            if blk.get("type") == "server_tool_use" and blk.get("name") == "web_search"
+        )
+        return {
+            "content": [],
+            "usage": usage,
+            "_observed_search_calls": search_blocks,
+            "_stream_aborted": True,
+        }
     ordered: list[dict[str, object]] = []
     for idx, blk in sorted(blocks.items()):
         if idx in tool_json_buf:
@@ -542,7 +561,12 @@ async def _consume_google_sse(
         for chunk in deltas:
             await _emit_delta(chunk, on_delta=on_delta, cancel_token=cancel_token)
     if saw_error or not saw_finish:
-        return {"candidates": [], "usageMetadata": usage_meta, "_stream_aborted": True}
+        return {
+            "candidates": [],
+            "usageMetadata": usage_meta,
+            "_observed_search_calls": len(queries),
+            "_stream_aborted": True,
+        }
     cand_out: dict[str, object] = {"content": {"parts": parts}}
     if queries:
         cand_out["groundingMetadata"] = {"webSearchQueries": queries}

@@ -380,7 +380,7 @@ class ProviderNativeLlmGateway:
             native_search_calls=search_calls,
             cached_input_tokens=cached_tok,
         )
-        if data.get("_stream_aborted") is True:
+        if data.get("_stream_aborted") is True or _is_openai_response_incomplete(data):
             return LlmResponse(
                 text="",
                 tool_calls=(),
@@ -459,7 +459,7 @@ class ProviderNativeLlmGateway:
             native_search_calls=search_calls,
             cached_input_tokens=cached_tok,
         )
-        if data.get("_stream_aborted") is True:
+        if data.get("_stream_aborted") is True or _is_anthropic_response_incomplete(data):
             return LlmResponse(
                 text="",
                 tool_calls=(),
@@ -540,7 +540,7 @@ class ProviderNativeLlmGateway:
             native_search_calls=search_calls,
             cached_input_tokens=cached_tok,
         )
-        if data.get("_stream_aborted") is True:
+        if data.get("_stream_aborted") is True or _is_google_response_incomplete(data):
             return LlmResponse(
                 text="",
                 tool_calls=(),
@@ -1219,41 +1219,112 @@ def _parse_openai_output(
     return _parse_responses_items(data)
 
 
-def _count_openai_native_search_calls(data: Mapping[str, object]) -> int:
-    output_items = data.get("output")
+def _observed_search_floor(data: Mapping[str, object]) -> int:
+    raw = data.get("_observed_search_calls")
+    observed = max(0, raw) if isinstance(raw, int) and not isinstance(raw, bool) else 0
+    active = _ACTIVE_PARTIAL_USAGE.get()
+    return max(observed, active.native_search_calls if active is not None else 0)
+
+
+def _has_incomplete_openai_function_call(output_items: object) -> bool:
     if not isinstance(output_items, list):
-        return 0
-    return sum(
-        1
+        return False
+    return any(
+        isinstance(item, dict)
+        and item.get("type") == "function_call"
+        and isinstance(item.get("status"), str)
+        and item["status"] != "completed"
         for item in output_items
-        if isinstance(item, dict) and item.get("type") == "web_search_call"
     )
 
 
+def _is_openai_response_incomplete(data: Mapping[str, object]) -> bool:
+    """Return True if OpenAI Responses or Chat Completions indicates an incomplete generation."""
+    status = data.get("status")
+    if isinstance(status, str) and status in {"incomplete", "failed", "cancelled"}:
+        return True
+    if _has_incomplete_openai_function_call(data.get("output")):
+        return True
+    choices = data.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        msg = choices[0].get("message")
+        if (
+            choices[0].get("finish_reason") == "length"
+            and isinstance(msg, dict)
+            and msg.get("tool_calls")
+        ):
+            return True
+    return False
+
+
+def _is_anthropic_response_incomplete(data: Mapping[str, object]) -> bool:
+    """Return True if Anthropic stopped due to max_tokens while emitting tool_use blocks."""
+    if data.get("stop_reason") != "max_tokens":
+        return False
+    blocks = data.get("content")
+    return isinstance(blocks, list) and any(
+        isinstance(b, dict) and b.get("type") == "tool_use" for b in blocks
+    )
+
+
+def _is_google_response_incomplete(data: Mapping[str, object]) -> bool:
+    """Return True if Google stopped with a truncated/malformed tool-call finishReason."""
+    cands = data.get("candidates")
+    if not isinstance(cands, list) or not cands or not isinstance(cands[0], dict):
+        return False
+    reason = cands[0].get("finishReason")
+    if reason in {"MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL"}:
+        return True
+    if reason != "MAX_TOKENS":
+        return False
+    content = cands[0].get("content")
+    parts = content.get("parts") if isinstance(content, dict) else None
+    return isinstance(parts, list) and any(
+        isinstance(p, dict) and p.get("functionCall") is not None for p in parts
+    )
+
+
+def _count_openai_native_search_calls(data: Mapping[str, object]) -> int:
+    output_items = data.get("output")
+    counted = (
+        sum(
+            1
+            for item in output_items
+            if isinstance(item, dict) and item.get("type") == "web_search_call"
+        )
+        if isinstance(output_items, list)
+        else 0
+    )
+    return max(counted, _observed_search_floor(data))
+
+
 def _count_anthropic_native_search_calls(data: Mapping[str, object]) -> int:
+    floor = _observed_search_floor(data)
     usage = data.get("usage")
     if isinstance(usage, dict):
         srv = usage.get("server_tool_use")
         if isinstance(srv, dict) and isinstance(srv.get("web_search_requests"), int):
-            return max(0, int(srv["web_search_requests"]))
+            return max(floor, 0, int(srv["web_search_requests"]))
     blocks = data.get("content")
     if not isinstance(blocks, list):
-        return 0
-    return sum(
+        return floor
+    counted = sum(
         1
         for b in blocks
         if isinstance(b, dict)
         and b.get("type") == "server_tool_use"
         and b.get("name") == "web_search"
     )
+    return max(counted, floor)
 
 
 def _count_google_native_search_calls(data: Mapping[str, object]) -> int:
+    floor = _observed_search_floor(data)
     candidates = data.get("candidates")
     if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
-        return 0
+        return floor
     grounding = candidates[0].get("groundingMetadata")
     if not isinstance(grounding, dict):
-        return 0
+        return floor
     queries = grounding.get("webSearchQueries")
-    return len(queries) if isinstance(queries, list) else 0
+    return max(len(queries) if isinstance(queries, list) else 0, floor)
