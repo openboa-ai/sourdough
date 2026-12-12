@@ -1,5 +1,17 @@
-"""External L6 protocol connector package root (isolated from Sourdough L0-L5 core)."""
+"""L6 external connector protocol drivers package for Sourdough."""
 
 from __future__ import annotations
 
-__all__: tuple[str, ...] = ()
+from external.drivers import (
+    ChannelConnectorDriver,
+    GitHttpsDriver,
+    HttpConnectorDriver,
+    verify_channel_webhook_signature,
+)
+
+__all__ = (
+    "ChannelConnectorDriver",
+    "GitHttpsDriver",
+    "HttpConnectorDriver",
+    "verify_channel_webhook_signature",
+)
