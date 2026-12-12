@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field
 
 from sourdough.foundation.types import (
@@ -10,7 +12,6 @@ from sourdough.foundation.types import (
     ConnectorKind,
     DeviceKind,
     FindingKind,
-    FindingStatus,
     JsonObject,
     MemberRole,
     PresenceState,
@@ -331,9 +332,9 @@ class ResolveProposalRequest(_StrictModel):
 
 
 class ReconcileExternalActionRequest(_StrictModel):
-    """Manual reconciliation for an `unknown` External Action."""
+    """Manual reconciliation or upstream status lookup for an `unknown` External Action."""
 
-    manual_outcome: str
+    manual_outcome: Literal["succeeded", "failed"] | None = None
     upstream_ref: str | None = None
     evidence_note: str | None = None
 
@@ -341,7 +342,7 @@ class ReconcileExternalActionRequest(_StrictModel):
 class UpdateFindingRequest(_StrictModel):
     """Acknowledge or dismiss a Finding."""
 
-    status: FindingStatus
+    status: Literal["acknowledged", "dismissed"]
     resolution_note: str | None = None
 
 
