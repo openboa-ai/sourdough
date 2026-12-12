@@ -98,11 +98,16 @@ function normalizeSseChunk(
   return { normalized: base.replace(/\r\n/g, "\n").replace(/\r/g, "\n"), pendingCr: endsCr };
 }
 
-function dispatchSseFrames(frames: readonly string[], onEvent: (eventName: string) => void): void {
+function dispatchSseFrames(
+  frames: readonly string[],
+  onEvent: (eventName: string) => void,
+): boolean {
   for (const frame of frames) {
+    if (frame.length > MAX_SSE_BUFFER_CHARS) return false;
     const evLine = frame.split("\n").find((l) => l.startsWith("event:"));
     if (evLine) onEvent(evLine.slice("event:".length).trim());
   }
+  return true;
 }
 
 interface JsonRequestParams {
@@ -936,13 +941,12 @@ export class SovereignApiClient {
       const step = normalizeSseChunk(decoder.decode(chunk.value, { stream: true }), pendingCr);
       pendingCr = step.pendingCr;
       buf += step.normalized;
-      if (buf.length > MAX_SSE_BUFFER_CHARS) {
-        await reader.cancel("sse_buffer_limit_exceeded");
-        return;
-      }
       const frames = buf.split("\n\n");
       buf = frames.pop() ?? "";
-      dispatchSseFrames(frames, onEvent);
+      if (!dispatchSseFrames(frames, onEvent) || buf.length > MAX_SSE_BUFFER_CHARS) {
+        await reader.cancel("sse_frame_limit_exceeded");
+        return;
+      }
     }
   }
 
