@@ -1,6 +1,21 @@
-# Sourdough Deployment Assets (`deploy/`)
+# Deploying a Sourdough Sovereign Node
 
-This directory holds container packaging and self-hosted deployment assets for Sourdough Core.
+Every deployment profile—local laptop (`sourdough up`), self-hosted 24/7 VPS/BYOC (`docker compose up -d`), and dedicated single-tenant cloud boxes—runs the **exact same `sourdough-server` binary** over per-company embedded SQLite 3.45+ WAL (`state.db`), bare Git (`workspace.git/`), content-addressed `blobs/`, and AES-256-GCM encrypted `vault` storage.
 
-- **Authoritative Deployment & Portability Specification:** See [Deployment Profiles, Repository Boundaries & Portability](../docs/reference/deployment.md) for the single `sourdough-server` Sovereign Node artifact, local (`sourdough up`) and self-hosted VPS/BYOC embedded SQLite WAL profiles, Six Swappable Infrastructure Ports (including `RemoteTransport` outbound `E2EE` Relay), and the vendor-neutral Dedicated Box & Relay Integration Contract.
-- **Migration Note:** Existing manifests in this directory reflect the prior runtime generation and are scheduled for replacement alongside the Core runtime implementation while keeping Core 100% free of cloud-vendor SDKs, commercial login/billing, and multi-tenant SaaS infrastructure.
+See [`docs/reference/deployment.md`](../docs/reference/deployment.md) for the authoritative Three Deployment Profiles, continuous WAL PITR backup guidance, MicroVM sandbox isolation requirements for `ENV=production`, and split-brain-safe `export` / `import` / `move` runbooks.
+
+## Local-First Quick Start (`< 1s`)
+
+```bash
+sourdough up --port 4310
+sourdough open
+```
+
+## Self-Hosted 24/7 Container
+
+```bash
+cp deploy/.env.example deploy/.env
+docker compose -f deploy/docker-compose.yml up -d --build
+```
+
+> **Security invariant:** Never mount `/var/run/docker.sock` inside the secret-holding `sourdough-server` container. In `ENV=production`, configure an isolated MicroVM or user-space-kernel `SandboxProvider`.

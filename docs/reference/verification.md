@@ -30,12 +30,11 @@ Code and documentation flow strictly in **one direction (`Core -> Downstream Hos
 
 ---
 
-## 3. Deliberately Rejected Verification Bureaucracy (*Tight Rails, High Creative Freedom*)
+## 3. Tight Rails, High Creative Freedom (No Bureaucracy, No God-Files)
 
-Aligned with [`src/AGENTS.md`](../../src/AGENTS.md) and [`apps/client/AGENTS.md`](../../apps/client/AGENTS.md), Sourdough enforces load-bearing structural invariants tightly while explicitly **refusing**:
-- Arbitrary per-file line caps or tight argument/statement quotas that punish explicit dependency injection and fracture cohesive deep modules.
-- Shallow pass-through shard files (`*_ops.py`, `*_inputs.py`) and permanent lint-debt ratchets (`*_ratchet.json`).
-- Brittle unit tests mocking private helper internals or weakening assertions to turn broken behavior green.
+Aligned with [`PRINCIPLES.md`](../../PRINCIPLES.md), [`src/AGENTS.md`](../../src/AGENTS.md), and [`apps/client/AGENTS.md`](../../apps/client/AGENTS.md), Sourdough locks load-bearing invariants tightly while refusing dogmatic ceremony:
+- **Enforced mechanically:** Focused functions (`PLR0915 <= 40` / `C901 <= 10` in Python; cognitive complexity `<= 15` in TypeScript), cohesive anti-God-file module ceilings (`<= 550` LOC per production file), small reviewable PR batches, mandatory structured docstrings, and zero inline lint/type suppressions.
+- **Refused explicitly:** Arbitrary low line quotas (`< 200` LOC) that shatter cohesive invariants, shallow pass-through shard files (`*_ops.py`, `*_inputs.py`), permanent lint-debt ratchets (`*_ratchet.json`), and brittle unit tests mocking private helper internals or weakening assertions.
 
 ---
 

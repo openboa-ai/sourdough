@@ -1,1 +1,3 @@
-"""Sourdough external black-box evals package (zero src/sourdough imports)."""
+"""Black-box deterministic `$0` evaluation harness for Sourdough."""
+
+from __future__ import annotations

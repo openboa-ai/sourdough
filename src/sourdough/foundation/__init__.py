@@ -1,1 +1,3 @@
-"""Tier 0 foundation layer: pure contracts, config, errors, scrubbing, and telemetry."""
+"""L0 foundation package: pure types, prefixed IDs, clock, errors, scrubbing, config, and ports."""
+
+from __future__ import annotations

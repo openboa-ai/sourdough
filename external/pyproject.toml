@@ -4,30 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sourdough-external-connectors"
-version = "0.1.0"
-description = "External connector protocol drivers and declarative service manifests for Sourdough."
+version = "0.2.0"
+description = "External L6 connector protocol drivers for Sourdough."
 requires-python = ">=3.14"
 dependencies = [
     "pydantic>=2.10,<3",
 ]
 
-[project.entry-points."sourdough.connectors"]
-http_webhook = "external.drivers.http_webhook.plugin:HttpWebhookPlugin"
-mcp = "external.drivers.mcp.plugin:McpPlugin"
-manifests = "external.connectors.loader:DeclarativeManifestsPlugin"
-
 [tool.setuptools]
 include-package-data = false
 packages = [
     "external",
-    "external.sdk",
-    "external.drivers",
-    "external.drivers.http_webhook",
-    "external.drivers.mcp",
-    "external.connectors",
-    "external.connectors.github",
-    "external.connectors.http_webhook",
-    "external.connectors.mcp",
 ]
 
 [tool.setuptools.package-dir]
@@ -35,4 +22,3 @@ external = "."
 
 [tool.setuptools.package-data]
 external = ["py.typed"]
-"*" = ["manifest.json"]

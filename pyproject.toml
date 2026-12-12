@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sourdough"
-version = "0.1.0"
-description = "Autonomous operating system for AI-staffed organizations."
+version = "0.2.0"
+description = "put the dough to work"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
@@ -14,58 +14,54 @@ dependencies = [
     "pydantic>=2.10,<3",
     "httpx>=0.28,<1",
     "httpcore>=1.0,<2",
-    "uvicorn>=0.55.0,<1",
-    "sqlalchemy>=2.0,<3",
-    "alembic>=1.14,<2",
+    "uvicorn>=0.34,<1",
     "croniter>=6.0,<8",
     "structlog>=25.1,<27",
     "opentelemetry-api>=1.30,<2",
+    "cryptography>=44.0,<48",
+    "dulwich>=0.22,<2",
+    "cbor2>=5.6,<6",
+    "websockets>=14.0,<17",
+    "PyYAML>=6.0,<7",
 ]
 
 [project.optional-dependencies]
-openshell = ["openshell>=0.1.11,<1"]
-postgres = ["psycopg[binary]>=3.2,<4"]
-nats = ["nats-py>=2.9,<3"]
 otel = [
     "opentelemetry-sdk>=1.30,<2",
     "opentelemetry-exporter-otlp-proto-http>=1.30,<2",
 ]
-all = [
-    "sourdough[openshell,postgres,nats,otel]",
-]
 dev = [
-    "ruff>=0.17.0,<1",
-    "mypy>=2.0,<3",
-    "pytest>=9.0,<10",
-    "pytest-asyncio>=1.0,<2",
+    "setuptools==80.9.0",
+    "ruff>=0.14.0,<1",
+    "mypy>=1.14,<3",
+    "pytest>=8.3,<10",
+    "pytest-asyncio>=0.25,<2",
     "hypothesis>=6.100,<7",
     "types-croniter>=6.0",
+    "types-PyYAML>=6.0",
 ]
 
-[project.scripts]
-sd = "sourdough.sdk.cli:main"
-sourdough = "sourdough.cli:main"
-sourdough-server = "sourdough.server:main"
-
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.setuptools]
+package-dir = {"" = "src"}
+packages = [
+    "sourdough",
+    "sourdough.foundation",
+]
 
 [tool.setuptools.package-data]
 sourdough = [
     "py.typed",
-    "company/governance/identity_catalog_data.json",
-    "foundation/storage/alembic/*.py",
-    "foundation/storage/alembic/versions/*.py",
 ]
 
 [tool.ruff]
 target-version = "py314"
 line-length = 100
-src = ["src", "external", "tests"]
+src = ["src", "external", "tests", "evals", "scripts"]
 
 [tool.ruff.lint]
 select = [
     "E",
+    "W",
     "F",
     "I",
     "UP",
@@ -76,6 +72,8 @@ select = [
     "T20",
     "C901",
     "PLR0912",
+    "ARG",
+    "TC",
     "TID252",
     "DTZ",
     "S101",
@@ -93,6 +91,9 @@ select = [
     "RSE",
     "TD",
     "D100",
+    "D101",
+    "D102",
+    "D103",
     "D2",
     "D3",
     "D4",
@@ -101,12 +102,18 @@ select = [
     "RET",
     "C4",
     "PERF",
+    "PGH003",
+    "PGH004",
     "PLW",
+    "PT",
     "PTH",
 ]
 ignore = [
     "TRY003",
 ]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
@@ -117,11 +124,13 @@ max-complexity = 10
 [tool.ruff.lint.pylint]
 max-branches = 12
 
+[tool.ruff.lint.flake8-type-checking]
+runtime-evaluated-base-classes = ["pydantic.BaseModel"]
+
 [tool.ruff.lint.per-file-ignores]
-"src/sourdough/sdk/cli.py" = ["T20"]
 "src/sourdough/cli.py" = ["T20"]
-"tests/**/*.py" = ["SLF001", "S101", "ANN401", "FBT"]
-"evals/**/*.py" = ["S101", "BLE001", "ANN401", "FBT"]
+"tests/**/*.py" = ["SLF001", "S101", "ANN401", "FBT", "D101", "D102", "D103"]
+"evals/**/*.py" = ["S101", "BLE001", "FBT", "D101", "D102", "D103"]
 
 [tool.mypy]
 python_version = "3.14"
