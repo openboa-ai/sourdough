@@ -499,6 +499,7 @@ class ExternalGatewayTool(BaseCompanyTool):
 
         return await self._dispatch_allowed_external(
             ctx=ctx,
+            conn=conn,
             conn_id=conn_id,
             conn_slug=conn_slug or "",
             risk=risk,
@@ -558,6 +559,7 @@ class ExternalGatewayTool(BaseCompanyTool):
         self,
         *,
         ctx: ToolContext,
+        conn: ConnectorRecord | None,
         conn_id: str | None,
         conn_slug: str,
         risk: ActionRisk,
@@ -589,9 +591,32 @@ class ExternalGatewayTool(BaseCompanyTool):
             if prep_outcome is not None:
                 return prep_outcome
 
+        dispatch_args: JsonObject = (
+            {
+                **arguments,
+                "__authorized_connector_id": conn.connector_id,
+                "__authorized_connector_version": conn.version,
+            }
+            if conn is not None
+            else arguments
+        )
         try:
-            res = await executor(ctx, self._name, conn_slug, arguments)
+            res = await executor(ctx, self._name, conn_slug, dispatch_args)
         except (SourdoughError, httpx.HTTPError, OSError, RuntimeError) as exc:
+            if (
+                ea_id is not None
+                and isinstance(exc, ConflictError)
+                and exc.code == "connector_config_changed"
+            ):
+                with self.deps.db.write_tx() as tx:
+                    settle_executing_external_action(
+                        tx,
+                        external_action_id=ea_id,
+                        dispatched_lease_epoch=ctx.lease_epoch,
+                        new_status="failed",
+                        clock=self.deps.clock,
+                    )
+                raise
             if ea_id is not None:
                 return await self._park_unknown_external_outcome(
                     ctx=ctx,
@@ -708,6 +733,7 @@ class ExternalGatewayTool(BaseCompanyTool):
     ) -> ToolOutcome:
         now_iso = format_utc(self.deps.clock.now_utc())
         cleared_sbx: str | None = None
+        rec_prop_id: str | None = None
         with self.deps.db.write_tx() as tx:
             settled = settle_executing_external_action(
                 tx,
@@ -722,41 +748,53 @@ class ExternalGatewayTool(BaseCompanyTool):
                     provenance="internal_workspace",
                     status="already_persisted",
                 )
-            rec_prop = create_proposal(
-                tx,
-                task_id=ctx.task_id,
-                session_id=ctx.session_id,
-                stop_kind="unresolvable_deadlock",
-                action_kind="deadlock_reconcile",
-                required_role="owner" if risk == "financial" else "operator",
-                summary=f"Reconcile unknown {risk} external action '{ea_id}' after error.",
-                proposed_action={
-                    "external_action_id": ea_id,
-                    "action_risk": risk,
-                    "error": detail,
-                },
-                clock=self.deps.clock,
-                scrubber=self.deps.scrubber,
-            )
-            tx.execute(
-                "UPDATE external_actions SET reconcile_proposal_id = ?, updated_at = ? "
-                "WHERE external_action_id = ?;",
-                (rec_prop.proposal_id, now_iso, ea_id),
-            )
-            _, cleared_sbx = _park_session_waiting_proposal_in_tx(
+            parked, cleared_sbx = _park_session_waiting_proposal_in_tx(
                 tx, ctx=ctx, now_iso=now_iso, require_running_lease=False
             )
+            if parked:
+                rec_prop = create_proposal(
+                    tx,
+                    task_id=ctx.task_id,
+                    session_id=ctx.session_id,
+                    stop_kind="unresolvable_deadlock",
+                    action_kind="deadlock_reconcile",
+                    required_role="owner" if risk == "financial" else "operator",
+                    summary=f"Reconcile unknown {risk} external action '{ea_id}' after error.",
+                    proposed_action={
+                        "external_action_id": ea_id,
+                        "action_risk": risk,
+                        "error": detail,
+                    },
+                    clock=self.deps.clock,
+                    scrubber=self.deps.scrubber,
+                )
+                rec_prop_id = rec_prop.proposal_id
+                tx.execute(
+                    "UPDATE external_actions SET reconcile_proposal_id = ?, updated_at = ? "
+                    "WHERE external_action_id = ?;",
+                    (rec_prop_id, now_iso, ea_id),
+                )
         await self._teardown_sandbox(ctx.session_id, cleared_sbx)
+        if rec_prop_id is None:
+            return ToolOutcome(
+                payload={
+                    "status": "unknown",
+                    "external_action_id": ea_id,
+                    "lease_lost": True,
+                },
+                provenance="internal_workspace",
+                status="already_persisted",
+            )
         return ToolOutcome(
             payload={
                 "status": "unknown",
                 "external_action_id": ea_id,
-                "proposal_id": rec_prop.proposal_id,
+                "proposal_id": rec_prop_id,
             },
             provenance="internal_workspace",
             status="already_persisted",
             yield_kind="proposal",
-            yield_proposal_id=rec_prop.proposal_id,
+            yield_proposal_id=rec_prop_id,
         )
 
     async def _settle_dispatched_external_outcome(
