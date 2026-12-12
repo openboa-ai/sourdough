@@ -163,6 +163,16 @@ class SessionRunner:
             on_sandbox_teardown=self._on_sandbox_teardown,
         )
 
+    def _load_grace_turns_used(self, session_id: str) -> int:
+        with self._db.read_conn() as ro:
+            row = ro.fetchone(
+                "SELECT COUNT(*) AS cnt FROM session_events "
+                "WHERE session_id = ? AND event_type = 'system_notice' "
+                "AND payload_json LIKE '%Turn ceiling reached with %active children%';",
+                (session_id,),
+            )
+            return int(row["cnt"] or 0) if row is not None else 0
+
     async def run_until_yield(
         self,
         *,
@@ -245,7 +255,7 @@ class SessionRunner:
         trace_id = new_trace_id()
         recent_fail_sigs: list[str] = []
         consecutive_prose_only = 0
-        grace_turns_used = 0
+        grace_turns_used = self._load_grace_turns_used(session_id)
 
         conv_yield = await self._preflight_and_converge(
             session_id=session_id, lease_epoch=lease_epoch, trace_id=trace_id, token=token
