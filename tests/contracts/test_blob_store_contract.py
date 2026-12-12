@@ -72,8 +72,11 @@ def test_blob_store_put_get_quota_reap_and_integrity(tmp_path: pathlib.Path) -> 
     assert store.get(cid, meta.blob_id)[0] == b"artifact-bytes"
 
     # Tampered blob bytes fail closed with integrity error.
-    bin_file = tmp_path / "companies" / cid / "blobs" / "artifacts" / f"{meta.blob_id}.bin"
-    bin_file.write_bytes(b"tampered-bytes")
+    bin_files = list(
+        (tmp_path / "companies" / cid / "blobs" / "artifacts").glob(f"{meta.blob_id}*.bin")
+    )
+    assert len(bin_files) == 1
+    bin_files[0].write_bytes(b"tampered-bytes")
     with pytest.raises(InvariantViolationError):
         store.get(cid, meta.blob_id)
 
@@ -82,6 +85,82 @@ def test_blob_store_put_get_quota_reap_and_integrity(tmp_path: pathlib.Path) -> 
     assert empty_page.items == ()
     assert empty_page.has_more is False
     assert empty_page.next_cursor is None
+
+
+def test_blob_store_failed_replace_preserves_prior_commit_and_bounded_reads(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failed metadata commit preserves prior committed blob; `list_blobs` reads only page files."""
+    import sourdough.adapters.blob_local as blob_mod
+
+    store = LocalBlobStore(tmp_path)
+    cid = new_id("company")
+    v1 = store.put(
+        cid,
+        b"committed-v1",
+        tier="artifacts",
+        content_type="text/plain",
+        provenance="internal_workspace",
+        blob_id="blb_atomic",
+        created_at="2026-12-01T10:00:00.000000Z",
+        max_blob_bytes=1024,
+        max_company_blob_bytes=8192,
+    )
+
+    real_atomic_write = blob_mod._atomic_write_bytes
+
+    def _fail_on_meta(path: pathlib.Path, data: bytes) -> None:
+        if path.name.endswith(".meta.json"):
+            raise OSError("simulated_crash_during_meta_commit")
+        real_atomic_write(path, data)
+
+    monkeypatch.setattr(blob_mod, "_atomic_write_bytes", _fail_on_meta)
+    with pytest.raises(OSError, match="simulated_crash_during_meta_commit"):
+        store.put(
+            cid,
+            b"uncommitted-v2-bytes",
+            tier="ephemeral",
+            content_type="text/plain",
+            provenance="internal_workspace",
+            blob_id="blb_atomic",
+            created_at="2026-12-01T10:01:00.000000Z",
+            max_blob_bytes=1024,
+            max_company_blob_bytes=8192,
+        )
+    monkeypatch.setattr(blob_mod, "_atomic_write_bytes", real_atomic_write)
+
+    # Prior committed generation must still pass integrity verification untouched!
+    data_after, meta_after = store.get(cid, "blb_atomic")
+    assert data_after == b"committed-v1"
+    assert meta_after == v1
+
+    # Add 8 more blobs and prove `list_blobs(limit=2)` parses strictly 2 metadata files (not 9!).
+    for idx in range(1, 9):
+        store.put(
+            cid,
+            f"item-{idx}".encode(),
+            tier="artifacts",
+            content_type="text/plain",
+            provenance="internal_workspace",
+            created_at=f"2026-12-01T10:00:0{idx}.000000Z",
+            max_blob_bytes=1024,
+            max_company_blob_bytes=65536,
+        )
+
+    parsed_count = 0
+    real_parse = blob_mod._meta_from_json
+
+    def _counting_parse(raw: bytes) -> tuple[object, str, str]:
+        nonlocal parsed_count
+        parsed_count += 1
+        return real_parse(raw)
+
+    monkeypatch.setattr(blob_mod, "_meta_from_json", _counting_parse)
+    page = store.list_blobs(cid, tier="artifacts", limit=2)
+    assert len(page.items) == 2
+    assert page.has_more is True
+    assert parsed_count == 2
 
 
 def test_blob_store_list_blobs_cursor_pagination_and_honest_truncation(

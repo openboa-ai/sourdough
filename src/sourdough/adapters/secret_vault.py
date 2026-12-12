@@ -77,16 +77,29 @@ class LocalAesGcmSecretStore:
     def _load_map(self, enc_path: pathlib.Path) -> dict[str, dict[str, str]]:
         if not enc_path.is_file():
             return {}
-        loaded = json.loads(enc_path.read_text(encoding="utf-8"))
+        try:
+            loaded = json.loads(enc_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise InvariantViolationError(
+                "corrupt_vault_file", "Vault file could not be parsed as JSON."
+            ) from exc
         if not isinstance(loaded, dict):
             raise InvariantViolationError("corrupt_vault_file", "Vault file is not a JSON object.")
         out: dict[str, dict[str, str]] = {}
         for k, v in loaded.items():
-            if isinstance(k, str) and isinstance(v, dict):
-                nonce = v.get("n")
-                ct = v.get("c")
-                if isinstance(nonce, str) and isinstance(ct, str):
-                    out[k] = {"n": nonce, "c": ct}
+            if not isinstance(k, str) or not k or not isinstance(v, dict):
+                raise InvariantViolationError(
+                    "corrupt_vault_record",
+                    f"Malformed secret record for key {k!r} in vault.enc.",
+                )
+            nonce = v.get("n")
+            ct = v.get("c")
+            if not isinstance(nonce, str) or not nonce or not isinstance(ct, str) or not ct:
+                raise InvariantViolationError(
+                    "corrupt_vault_record",
+                    f"Missing or invalid nonce/ciphertext for key {k!r} in vault.enc.",
+                )
+            out[k] = {"n": nonce, "c": ct}
         return out
 
     def put(self, company_id: str, store_ref: str, plaintext: str) -> None:

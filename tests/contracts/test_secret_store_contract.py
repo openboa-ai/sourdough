@@ -48,6 +48,18 @@ def test_secret_vault_encryption_aad_binding_tamper_and_purge(tmp_path: pathlib.
     with pytest.raises(InvariantViolationError):
         vault.get(cid, "ref_primary")
 
+    # Malformed vault record must fail closed rather than being silently dropped on read/write.
+    corrupt_cid = new_id("company")
+    vault.put(corrupt_cid, "good_ref", "good-secret")
+    corrupt_enc = tmp_path / "companies" / corrupt_cid / "vault.enc"
+    corrupt_map = json.loads(corrupt_enc.read_text(encoding="utf-8"))
+    corrupt_map["broken_ref"] = {"n": 123, "c": None}
+    corrupt_enc.write_text(json.dumps(corrupt_map), encoding="utf-8")
+    with pytest.raises(InvariantViolationError):
+        vault.get(corrupt_cid, "broken_ref")
+    with pytest.raises(InvariantViolationError):
+        vault.put(corrupt_cid, "other_ref", "should-not-rewrite-corrupt-vault")
+
     assert vault.delete(cid, "ref_primary") is True
     assert vault.delete(cid, "ref_primary") is False
     with pytest.raises(NotFoundError):

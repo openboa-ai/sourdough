@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import threading
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from sourdough.foundation.errors import (
@@ -27,6 +28,14 @@ if TYPE_CHECKING:
 _VALID_TIERS: tuple[BlobTier, ...] = ("artifacts", "ephemeral")
 
 
+@dataclass(frozen=True, slots=True)
+class _IndexEntry:
+    created_at: str
+    blob_id: str
+    tier: BlobTier
+    size_bytes: int
+
+
 def _safe_segment(value: str, label: str) -> str:
     """Reject empty or traversal-bearing path segments."""
     if not value or "/" in value or "\\" in value or ".." in value or "\x00" in value:
@@ -36,7 +45,12 @@ def _safe_segment(value: str, label: str) -> str:
     return value
 
 
-def _meta_to_dict(meta: BlobMetadata) -> dict[str, str | int]:
+def _meta_to_dict(
+    meta: BlobMetadata,
+    *,
+    bin_name: str,
+    generation: str,
+) -> dict[str, str | int]:
     return {
         "blob_id": meta.blob_id,
         "tier": meta.tier,
@@ -45,6 +59,8 @@ def _meta_to_dict(meta: BlobMetadata) -> dict[str, str | int]:
         "content_type": meta.content_type,
         "provenance": meta.provenance,
         "created_at": meta.created_at,
+        "bin_name": bin_name,
+        "generation": generation,
     }
 
 
@@ -68,10 +84,15 @@ def _parse_provenance(raw: object) -> Provenance:
     raise InvariantViolationError("corrupt_blob_metadata", f"Invalid blob provenance: {raw!r}")
 
 
-def _meta_from_json(raw: bytes) -> BlobMetadata:
-    parsed = json.loads(raw.decode("utf-8"))
+def _meta_from_json(raw: bytes) -> tuple[BlobMetadata, str, str]:
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise InvariantViolationError(
+            "corrupt_blob_metadata", "Blob metadata JSON is corrupt."
+        ) from exc
     if not isinstance(parsed, dict):
-        raise InvariantViolationError("corrupt_blob_metadata", "Corrupt blob metadata JSON")
+        raise InvariantViolationError("corrupt_blob_metadata", "Blob metadata is not a JSON object")
     blob_id = parsed.get("blob_id")
     size_bytes = parsed.get("size_bytes")
     digest = parsed.get("sha256")
@@ -84,8 +105,12 @@ def _meta_from_json(raw: bytes) -> BlobMetadata:
         or not isinstance(content_type, str)
         or not isinstance(created_at, str)
     ):
-        raise InvariantViolationError("corrupt_blob_metadata", "Malformed blob metadata fields")
-    return BlobMetadata(
+        raise InvariantViolationError("corrupt_blob_metadata", "Blob metadata fields are invalid")
+    bin_raw = parsed.get("bin_name")
+    bin_name = _safe_segment(bin_raw, "bin_name") if isinstance(bin_raw, str) else f"{blob_id}.bin"
+    gen_raw = parsed.get("generation")
+    generation = gen_raw if isinstance(gen_raw, str) else ""
+    meta = BlobMetadata(
         blob_id=blob_id,
         tier=_parse_tier(parsed.get("tier")),
         size_bytes=size_bytes,
@@ -94,52 +119,105 @@ def _meta_from_json(raw: bytes) -> BlobMetadata:
         provenance=_parse_provenance(parsed.get("provenance")),
         created_at=created_at,
     )
+    return meta, bin_name, generation
 
 
 class LocalBlobStore:
-    """Content-addressed local filesystem implementation of `BlobStore`."""
+    """Crash-atomic, per-company locked filesystem implementation of `BlobStore`."""
 
     def __init__(self, data_dir: pathlib.Path) -> None:
         """Initialize local blob store anchored at `data_dir`."""
         self._data_dir = data_dir
-        self._lock = threading.RLock()
+        self._locks_guard = threading.Lock()
+        self._company_locks: dict[str, threading.RLock] = {}
+
+    def _lock_for(self, company_id: str) -> threading.RLock:
+        safe_cid = _safe_segment(company_id, "company_id")
+        with self._locks_guard:
+            lock = self._company_locks.get(safe_cid)
+            if lock is None:
+                lock = threading.RLock()
+                self._company_locks[safe_cid] = lock
+            return lock
 
     def _company_blobs_dir(self, company_id: str) -> pathlib.Path:
         safe_cid = _safe_segment(company_id, "company_id")
         return self._data_dir / "companies" / safe_cid / "blobs"
 
-    def _blob_paths(
-        self,
-        company_id: str,
-        tier: BlobTier,
-        blob_id: str,
-    ) -> tuple[pathlib.Path, pathlib.Path]:
-        safe_bid = _safe_segment(blob_id, "blob_id")
-        tier_dir = self._company_blobs_dir(company_id) / tier
-        return tier_dir / f"{safe_bid}.bin", tier_dir / f"{safe_bid}.meta.json"
+    def _index_path(self, company_id: str) -> pathlib.Path:
+        return self._company_blobs_dir(company_id) / "index.json"
 
-    def _total_company_bytes(self, company_id: str) -> int:
+    def _load_or_rebuild_index(self, company_id: str) -> list[_IndexEntry]:
+        idx_path = self._index_path(company_id)
+        if idx_path.is_file():
+            try:
+                loaded = json.loads(idx_path.read_text(encoding="utf-8"))
+            except OSError, UnicodeDecodeError, json.JSONDecodeError:
+                loaded = None
+            if isinstance(loaded, list):
+                parsed = _parse_index_entries(loaded)
+                if parsed is not None:
+                    return parsed
+        entries = self._rebuild_index_from_disk(company_id)
+        if entries or idx_path.parent.exists():
+            self._save_index(company_id, entries)
+        return entries
+
+    def _rebuild_index_from_disk(self, company_id: str) -> list[_IndexEntry]:
         root = self._company_blobs_dir(company_id)
-        if not root.exists():
-            return 0
-        total = 0
+        by_id: dict[str, tuple[str, _IndexEntry]] = {}
         for tier_name in _VALID_TIERS:
             tier_dir = root / tier_name
             if not tier_dir.exists():
                 continue
-            for entry in tier_dir.glob("*.bin"):
-                total += entry.stat().st_size
-        return total
+            for meta_path in sorted(tier_dir.glob("*.meta.json")):
+                meta, bin_name, generation = _meta_from_json(meta_path.read_bytes())
+                if not (tier_dir / bin_name).is_file():
+                    continue
+                entry = _IndexEntry(
+                    created_at=meta.created_at,
+                    blob_id=meta.blob_id,
+                    tier=tier_name,
+                    size_bytes=meta.size_bytes,
+                )
+                prev = by_id.get(meta.blob_id)
+                if prev is None or generation > prev[0]:
+                    by_id[meta.blob_id] = (generation, entry)
+        entries = [item[1] for item in by_id.values()]
+        entries.sort(key=lambda e: (e.created_at, e.blob_id), reverse=True)
+        return entries
 
-    def _locate(self, company_id: str, blob_id: str) -> tuple[pathlib.Path, pathlib.Path] | None:
+    def _save_index(self, company_id: str, entries: list[_IndexEntry]) -> None:
+        idx_path = self._index_path(company_id)
+        idx_path.parent.mkdir(parents=True, exist_ok=True)
+        raw = json.dumps(
+            [[e.created_at, e.blob_id, e.tier, e.size_bytes] for e in entries],
+            separators=(",", ":"),
+        ).encode("utf-8")
+        _atomic_write_bytes(idx_path, raw)
+
+    def _locate(
+        self,
+        company_id: str,
+        blob_id: str,
+    ) -> tuple[pathlib.Path, pathlib.Path, BlobMetadata, str] | None:
         safe_bid = _safe_segment(blob_id, "blob_id")
         root = self._company_blobs_dir(company_id)
+        best: tuple[str, pathlib.Path, pathlib.Path, BlobMetadata] | None = None
         for tier_name in _VALID_TIERS:
-            bin_path = root / tier_name / f"{safe_bid}.bin"
-            meta_path = root / tier_name / f"{safe_bid}.meta.json"
-            if bin_path.exists() and meta_path.exists():
-                return bin_path, meta_path
-        return None
+            tier_dir = root / tier_name
+            meta_path = tier_dir / f"{safe_bid}.meta.json"
+            if not meta_path.is_file():
+                continue
+            meta, bin_name, generation = _meta_from_json(meta_path.read_bytes())
+            bin_path = tier_dir / bin_name
+            if not bin_path.is_file():
+                continue
+            if best is None or generation > best[0]:
+                best = (generation, bin_path, meta_path, meta)
+        if best is None:
+            return None
+        return best[1], best[2], best[3], best[0]
 
     def put(
         self,
@@ -154,7 +232,7 @@ class LocalBlobStore:
         max_blob_bytes: int,
         max_company_blob_bytes: int,
     ) -> BlobMetadata:
-        """Store a bounded company-scoped blob atomically and return metadata."""
+        """Store a bounded company-scoped blob via staged generation + atomic metadata commit."""
         if len(data) > max_blob_bytes:
             raise PayloadTooLargeError(
                 "blob_too_large",
@@ -167,21 +245,24 @@ class LocalBlobStore:
             if blob_id is not None
             else f"blb_{generate_uuidv7_str()}"
         )
-        digest = sha256_hex(data)
+        generation = generate_uuidv7_str()
+        bin_name = f"{chosen_id}.{generation}.bin"
         meta = BlobMetadata(
             blob_id=chosen_id,
             tier=tier,
             size_bytes=len(data),
-            sha256=digest,
+            sha256=sha256_hex(data),
             content_type=content_type,
             provenance=provenance,
             created_at=created_at,
         )
 
-        with self._lock:
+        with self._lock_for(company_id):
+            index = self._load_or_rebuild_index(company_id)
             existing = self._locate(company_id, chosen_id)
-            existing_bytes = existing[0].stat().st_size if existing is not None else 0
-            projected = self._total_company_bytes(company_id) - existing_bytes + len(data)
+            existing_bytes = existing[2].size_bytes if existing is not None else 0
+            total_bytes = sum(e.size_bytes for e in index)
+            projected = total_bytes - existing_bytes + len(data)
             if projected > max_company_blob_bytes:
                 raise PayloadTooLargeError(
                     "blob_quota_exceeded",
@@ -189,22 +270,49 @@ class LocalBlobStore:
                     details={"projected_bytes": projected},
                 )
 
-            bin_path, meta_path = self._blob_paths(company_id, tier, chosen_id)
-            bin_path.parent.mkdir(parents=True, exist_ok=True)
-            if existing is not None and existing[0] != bin_path:
-                existing[0].unlink(missing_ok=True)
-                existing[1].unlink(missing_ok=True)
+            tier_dir = self._company_blobs_dir(company_id) / tier
+            tier_dir.mkdir(parents=True, exist_ok=True)
+            staged_bin = tier_dir / bin_name
+            meta_path = tier_dir / f"{chosen_id}.meta.json"
 
-            _atomic_write_bytes(bin_path, data)
-            _atomic_write_bytes(
-                meta_path,
-                json.dumps(_meta_to_dict(meta), sort_keys=True).encode("utf-8"),
+            # Stage new generation bytes first without disturbing any prior committed pair.
+            _atomic_write_bytes(staged_bin, data)
+            try:
+                _atomic_write_bytes(
+                    meta_path,
+                    json.dumps(
+                        _meta_to_dict(meta, bin_name=bin_name, generation=generation),
+                        sort_keys=True,
+                    ).encode("utf-8"),
+                )
+            except BaseException:
+                staged_bin.unlink(missing_ok=True)
+                raise
+
+            # Clean up superseded files only after new metadata is durably committed.
+            if existing is not None:
+                old_bin, old_meta, _, _ = existing
+                if old_bin != staged_bin:
+                    old_bin.unlink(missing_ok=True)
+                if old_meta != meta_path:
+                    old_meta.unlink(missing_ok=True)
+
+            updated_index = [e for e in index if e.blob_id != chosen_id]
+            updated_index.append(
+                _IndexEntry(
+                    created_at=meta.created_at,
+                    blob_id=meta.blob_id,
+                    tier=tier,
+                    size_bytes=meta.size_bytes,
+                )
             )
+            updated_index.sort(key=lambda e: (e.created_at, e.blob_id), reverse=True)
+            self._save_index(company_id, updated_index)
             return meta
 
     def get(self, company_id: str, blob_id: str) -> tuple[bytes, BlobMetadata]:
         """Retrieve exact bytes and verified metadata for a company-scoped blob."""
-        with self._lock:
+        with self._lock_for(company_id):
             located = self._locate(company_id, blob_id)
             if located is None:
                 raise NotFoundError(
@@ -212,9 +320,8 @@ class LocalBlobStore:
                     f"Blob not found: {blob_id}",
                     details={"blob_id": blob_id},
                 )
-            bin_path, meta_path = located
+            bin_path, _meta_path, meta, _gen = located
             data = bin_path.read_bytes()
-            meta = _meta_from_json(meta_path.read_bytes())
             if sha256_hex(data) != meta.sha256 or len(data) != meta.size_bytes:
                 raise InvariantViolationError(
                     "blob_integrity_mismatch",
@@ -232,7 +339,7 @@ class LocalBlobStore:
     ) -> tuple[Iterator[bytes], BlobMetadata]:
         """Verify blob SHA-256 in bounded chunks and stream from the same open file descriptor."""
         step = max(4096, chunk_size)
-        with self._lock:
+        with self._lock_for(company_id):
             located = self._locate(company_id, blob_id)
             if located is None:
                 raise NotFoundError(
@@ -240,8 +347,7 @@ class LocalBlobStore:
                     f"Blob not found: {blob_id}",
                     details={"blob_id": blob_id},
                 )
-            bin_path, meta_path = located
-            meta = _meta_from_json(meta_path.read_bytes())
+            bin_path, _meta_path, meta, _gen = located
             fh = bin_path.open("rb")
         try:
             _verify_stream_checksum(fh, meta=meta, blob_id=blob_id, step=step)
@@ -261,12 +367,16 @@ class LocalBlobStore:
 
     def delete(self, company_id: str, blob_id: str) -> bool:
         """Delete a blob idempotently."""
-        with self._lock:
+        with self._lock_for(company_id):
             located = self._locate(company_id, blob_id)
             if located is None:
                 return False
-            located[0].unlink(missing_ok=True)
-            located[1].unlink(missing_ok=True)
+            bin_path, meta_path, _, _ = located
+            meta_path.unlink(missing_ok=True)
+            bin_path.unlink(missing_ok=True)
+            index = self._load_or_rebuild_index(company_id)
+            updated = [e for e in index if e.blob_id != blob_id]
+            self._save_index(company_id, updated)
             return True
 
     def list_blobs(
@@ -277,52 +387,84 @@ class LocalBlobStore:
         limit: int = 200,
         cursor: str | None = None,
     ) -> CursorPage[BlobMetadata]:
-        """List stored blobs for a company within `limit` with honest cursor pagination."""
+        """List stored blobs within `limit` by reading only the requested page's metadata files."""
         if limit < 1:
             raise ValidationError("invalid_limit", "Blob list limit must be >= 1.")
         cursor_key = _decode_blob_cursor(cursor) if cursor is not None else None
-        tiers: tuple[BlobTier, ...] = (tier,) if tier is not None else _VALID_TIERS
-        with self._lock:
+        with self._lock_for(company_id):
+            index = self._load_or_rebuild_index(company_id)
             root = self._company_blobs_dir(company_id)
-            metas: list[BlobMetadata] = []
-            for tier_name in tiers:
-                tier_dir = root / tier_name
-                if not tier_dir.exists():
+            selected: list[BlobMetadata] = []
+            has_more = False
+            for entry in index:
+                if tier is not None and entry.tier != tier:
                     continue
-                metas.extend(
-                    _meta_from_json(meta_path.read_bytes())
-                    for meta_path in sorted(tier_dir.glob("*.meta.json"))
-                )
-            metas.sort(key=lambda m: (m.created_at, m.blob_id), reverse=True)
-            if cursor_key is not None:
-                metas = [m for m in metas if (m.created_at, m.blob_id) < cursor_key]
-            page_items = tuple(metas[:limit])
-            has_more = len(metas) > limit
+                if cursor_key is not None and (entry.created_at, entry.blob_id) >= cursor_key:
+                    continue
+                meta_path = root / entry.tier / f"{entry.blob_id}.meta.json"
+                if not meta_path.is_file():
+                    continue
+                if len(selected) == limit:
+                    has_more = True
+                    break
+                meta, _, _ = _meta_from_json(meta_path.read_bytes())
+                selected.append(meta)
+            page_items = tuple(selected)
             next_cursor = _encode_blob_cursor(page_items[-1]) if has_more and page_items else None
             return CursorPage(items=page_items, next_cursor=next_cursor, has_more=has_more)
 
     def reap_ephemeral(self, company_id: str, *, cutoff_utc_iso: str) -> int:
         """Delete ephemeral blobs older than `cutoff_utc_iso` and return count deleted."""
         deleted = 0
-        with self._lock:
-            eph_dir = self._company_blobs_dir(company_id) / "ephemeral"
-            if not eph_dir.exists():
-                return 0
-            for meta_path in list(eph_dir.glob("*.meta.json")):
-                meta = _meta_from_json(meta_path.read_bytes())
-                if meta.created_at < cutoff_utc_iso:
-                    bin_path = eph_dir / f"{meta.blob_id}.bin"
-                    bin_path.unlink(missing_ok=True)
-                    meta_path.unlink(missing_ok=True)
-                    deleted += 1
+        with self._lock_for(company_id):
+            index = self._load_or_rebuild_index(company_id)
+            root = self._company_blobs_dir(company_id)
+            remaining: list[_IndexEntry] = []
+            for entry in index:
+                if entry.tier == "ephemeral" and entry.created_at < cutoff_utc_iso:
+                    meta_path = root / "ephemeral" / f"{entry.blob_id}.meta.json"
+                    if meta_path.is_file():
+                        _, bin_name, _ = _meta_from_json(meta_path.read_bytes())
+                        meta_path.unlink(missing_ok=True)
+                        (root / "ephemeral" / bin_name).unlink(missing_ok=True)
+                        deleted += 1
+                else:
+                    remaining.append(entry)
+            if deleted > 0:
+                self._save_index(company_id, remaining)
         return deleted
 
     def delete_company_blobs(self, company_id: str) -> None:
         """Irreversibly purge all blobs belonging to `company_id`."""
-        with self._lock:
+        with self._lock_for(company_id):
             root = self._company_blobs_dir(company_id)
             if root.exists():
                 shutil.rmtree(root)
+
+
+def _parse_index_entries(loaded: list[object]) -> list[_IndexEntry] | None:
+    entries: list[_IndexEntry] = []
+    for item in loaded:
+        if not isinstance(item, list) or len(item) != 4:
+            return None
+        created_at, blob_id, tier_raw, size_bytes = item
+        if (
+            not isinstance(created_at, str)
+            or not isinstance(blob_id, str)
+            or tier_raw not in _VALID_TIERS
+            or not isinstance(size_bytes, int)
+        ):
+            return None
+        tier_val: BlobTier = "artifacts" if tier_raw == "artifacts" else "ephemeral"
+        entries.append(
+            _IndexEntry(
+                created_at=created_at,
+                blob_id=blob_id,
+                tier=tier_val,
+                size_bytes=size_bytes,
+            )
+        )
+    return entries
 
 
 def _verify_stream_checksum(
