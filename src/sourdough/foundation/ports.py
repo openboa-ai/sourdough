@@ -109,6 +109,25 @@ class GitSearchResult:
 
 
 @dataclass(frozen=True, slots=True)
+class GitTreeFileSummary:
+    """Bounded file excerpt and optional Git last-commit UTC timestamp under a prefix."""
+
+    path: str
+    content_excerpt: bytes
+    last_commit_at: str | None = None
+    truncated: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class GitPrefixReadResult:
+    """Bounded bulk prefix read carrying pinned `commit_sha` and honest `coverage_complete`."""
+
+    commit_sha: str
+    items: tuple[GitTreeFileSummary, ...]
+    coverage_complete: bool
+
+
+@dataclass(frozen=True, slots=True)
 class MergeCommitScan:
     """Paginated result from `GitProvider.find_merge_commit`."""
 
@@ -154,6 +173,20 @@ class GitProvider(Protocol):
 
     def list_tree(self, company_id: str, ref: str, path: str = "") -> tuple[TreeEntry, ...]:
         """List tree entries under `path` prefix at `ref`."""
+
+    def read_prefix_summaries(
+        self,
+        company_id: str,
+        ref: str,
+        path_prefix: str,
+        *,
+        suffix: str = ".md",
+        max_files: int = 200,
+        max_bytes_per_file: int = 4096,
+        include_last_commit_at: bool = False,
+        max_commit_scan: int = 200,
+    ) -> GitPrefixReadResult:
+        """Read bounded file excerpts (and optional last-commit UTC timestamps) under a prefix."""
 
     def search(
         self,

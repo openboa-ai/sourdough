@@ -1,0 +1,438 @@
+"""Unit tests for L3 scope-isolated, cache-stable context assembly (`harness.md` §2.2)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+from sourdough.adapters.git_dulwich import DulwichGitProvider
+from sourdough.foundation.config import RuntimeConfig
+from sourdough.foundation.errors import NotFoundError
+from sourdough.foundation.ports import (
+    FileChange,
+    GitPrefixReadResult,
+    GitTreeFileSummary,
+    TreeEntry,
+)
+from sourdough.runtime.context import (
+    assemble_session_messages,
+    build_memory_topic_index,
+    build_skills_prompt_index,
+    build_taste_proposals_section,
+)
+from sourdough.runtime.session_store import SessionEventRecord, SessionRecord
+from sourdough.security.gateway import ConnectorRecord
+from sourdough.security.proposals import ProposalRecord
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from sourdough.foundation.types import IsolationScope
+
+
+@dataclass
+class _StubGit:
+    files: dict[str, bytes]
+    head_commit: str = "a" * 40
+    snapshots: dict[str, dict[str, bytes]] = field(default_factory=dict)
+    commit_times: dict[str, str] = field(default_factory=dict)
+    seen_refs: list[str] = field(default_factory=list)
+
+    def _files_for_ref(self, ref: str) -> dict[str, bytes]:
+        if ref in self.snapshots:
+            return self.snapshots[ref]
+        return self.files
+
+    def head_sha(self, company_id: str, ref: str = "main") -> str | None:
+        _ = (company_id, ref)
+        return self.head_commit
+
+    def list_tree(self, company_id: str, ref: str, path: str = "") -> tuple[TreeEntry, ...]:
+        _ = company_id
+        self.seen_refs.append(ref)
+        prefix = f"{path.rstrip('/')}/" if path else ""
+        return tuple(
+            TreeEntry(path=p, mode=0o100644, blob_sha="a" * 40, size_bytes=len(data))
+            for p, data in self._files_for_ref(ref).items()
+            if not prefix or p.startswith(prefix)
+        )
+
+    def read_file(
+        self,
+        company_id: str,
+        ref: str,
+        path: str,
+        *,
+        now_utc_iso: str | None = None,
+    ) -> bytes:
+        _ = (company_id, now_utc_iso)
+        self.seen_refs.append(ref)
+        files = self._files_for_ref(ref)
+        if path not in files:
+            raise NotFoundError("git_path_not_found", f"Missing: {path}")
+        return files[path]
+
+    def read_prefix_summaries(
+        self,
+        company_id: str,
+        ref: str,
+        path_prefix: str,
+        *,
+        suffix: str = ".md",
+        max_files: int = 200,
+        max_bytes_per_file: int = 4096,
+        include_last_commit_at: bool = False,
+        max_commit_scan: int = 200,
+    ) -> GitPrefixReadResult:
+        _ = (company_id, max_commit_scan)
+        self.seen_refs.append(ref)
+        prefix = f"{path_prefix.rstrip('/')}/" if path_prefix else ""
+        files = self._files_for_ref(ref)
+        matching = sorted(
+            p for p in files if (not prefix or p.startswith(prefix)) and p.endswith(suffix)
+        )
+        selected = matching[:max_files]
+        return GitPrefixReadResult(
+            commit_sha=ref,
+            items=tuple(
+                GitTreeFileSummary(
+                    path=p,
+                    content_excerpt=files[p][:max_bytes_per_file],
+                    last_commit_at=self.commit_times.get(p) if include_last_commit_at else None,
+                    truncated=len(files[p]) > max_bytes_per_file,
+                )
+                for p in selected
+            ),
+            coverage_complete=len(matching) <= max_files,
+        )
+
+
+def _make_session(
+    *,
+    scope: IsolationScope = "standard",
+    fresh_context: bool = False,
+    limits_json: str = "{}",
+) -> SessionRecord:
+    return SessionRecord(
+        session_id="ses_01test",
+        task_id="tsk_01test",
+        agent_id="agt_01test",
+        parent_session_id=None,
+        priority_lane=2,
+        depth=0,
+        isolation_scope=scope,
+        fresh_context=fresh_context,
+        model_override=None,
+        limits_json=limits_json,
+        status="running",
+        wait_spec_json=None,
+        wait_expires_at=None,
+        not_before_at=None,
+        sandbox_id=None,
+        sandbox_created_at=None,
+        lease_holder="worker-1",
+        lease_epoch=1,
+        lease_expires_at=None,
+        last_event_seq=2,
+        turn_count=3,
+        active_duration_ms=4500,
+        input_tokens=100,
+        output_tokens=50,
+        cost_micros=250,
+        active_reservation_micros=0,
+        active_reservation_window_date=None,
+        active_reservation_call_id=None,
+        created_at="2026-12-01T00:00:00.000000Z",
+        updated_at="2026-12-01T00:00:00.000000Z",
+        ended_at=None,
+    )
+
+
+def _make_proposal(
+    *,
+    pid: str,
+    status: str,
+    stop_kind: str = "financial_threshold",
+    note: str | None = "Keep costs low",
+    resolved_at: str = "2026-12-01T10:00:00.000000Z",
+) -> ProposalRecord:
+    return ProposalRecord(
+        proposal_id=pid,
+        task_id="tsk_01",
+        session_id="ses_01",
+        stop_kind=stop_kind,  # type: ignore[arg-type]
+        action_kind="external_action",
+        required_role="operator",
+        summary=f"Summary {pid}",
+        proposed_action_json="{}",
+        payload_sha256="a" * 64,
+        status=status,  # type: ignore[arg-type]
+        fulfillment_status="not_applicable",
+        fulfillment_lease_holder=None,
+        fulfillment_lease_epoch=0,
+        fulfillment_lease_expires_at=None,
+        fulfillment_error=None,
+        resolution_note=note,
+        resolved_by_member_id="mem_01",
+        resolved_by_device_id="dev_01",
+        resolution_signed_envelope_json=None,
+        resolution_signature_ed25519=None,
+        expires_at="2026-12-02T00:00:00.000000Z",
+        consumed_at=None,
+        created_at="2026-12-01T09:00:00.000000Z",
+        resolved_at=resolved_at,
+    )
+
+
+def test_memory_index_skills_taste_priority_and_byte_caps() -> None:
+    """Verify memory ordering with timezone-aware expiry, fresh_context skills, and taste filter."""
+    git = _StubGit(
+        files={
+            "memory/z-old.md": (b"---\nsummary: Old active\nupdated_at: 2026-11-01\n---\nBody\n"),
+            "memory/a-new.md": (
+                b"---\nsummary: New active\nupdated_at: 2026-12-01T08:00:00+02:00\n---\nBody\n"
+            ),
+            "memory/exp.md": (
+                b"---\nsummary: Stale note\nupdated_at: 2026-12-01T09:00:00Z\n"
+                b"expires_at: 2026-12-01T13:00:00+02:00\n---\nBody\n"
+            ),
+            "skills/deploy/SKILL.md": b"---\nname: deploy\ndescription: Ship code\n---\n",
+            "skills/verification/SKILL.md": (
+                b"---\nname: verification\ndescription: Clean-room QA\n---\n"
+            ),
+        }
+    )
+    # 13:00+02:00 == 11:00Z < 12:00Z -> memory/exp.md MUST be marked [EXPIRED] at tail!
+    idx = build_memory_topic_index(
+        company_id="cmp_1",
+        git=git,  # type: ignore[arg-type]
+        now_utc_iso="2026-12-01T12:00:00.000000Z",
+        max_bytes=2048,
+    )
+    assert idx.index("memory/a-new.md") < idx.index("memory/z-old.md") < idx.index("memory/exp.md")
+    assert "[EXPIRED as of 2026-12-01" in idx
+
+    # Strict byte cap respected even for tiny max_bytes.
+    tiny = build_memory_topic_index(
+        company_id="cmp_1",
+        git=git,  # type: ignore[arg-type]
+        now_utc_iso="2026-12-01T12:00:00.000000Z",
+        max_bytes=24,
+    )
+    assert len(tiny.encode("utf-8")) <= 24
+
+    # fresh_context=True keeps ONLY skills/verification/SKILL.md.
+    fresh_skills = build_skills_prompt_index(
+        company_id="cmp_1",
+        git=git,  # type: ignore[arg-type]
+        fresh_context=True,
+    )
+    assert "skills/verification/SKILL.md" in fresh_skills
+    assert "skills/deploy/SKILL.md" not in fresh_skills
+
+    # Taste proposals ignore empty notes/pending status and prioritize steered/rejected/authority.
+    proposals = [
+        _make_proposal(pid="prp_pending", status="pending", note="ignore me"),
+        _make_proposal(pid="prp_empty", status="approved", note="   "),
+        _make_proposal(
+            pid="prp_routine",
+            status="approved",
+            stop_kind="financial_threshold",
+            note="Routine spend OK",
+            resolved_at="2026-12-01T11:59:00.000000Z",
+        ),
+        _make_proposal(
+            pid="prp_steered",
+            status="steered",
+            stop_kind="financial_threshold",
+            note="Prefer terse replies",
+            resolved_at="2026-12-01T08:00:00.000000Z",
+        ),
+    ]
+    taste = build_taste_proposals_section(proposals, max_proposals=1)
+    assert "Prefer terse replies" in taste
+    assert "Routine spend OK" not in taste
+    assert "ignore me" not in taste
+
+
+def test_workspace_blind_isolation_fresh_context_and_cross_provider_opaque_stripping() -> None:
+    """Verify blind isolation leaks zero workspace data and opaque state strips across providers."""
+    git = _StubGit(
+        files={
+            "COMPANY.md": b"TOP SECRET CHARTER",
+            "agents/ops/memory.md": b"PRIVATE AGENT MEMORY",
+            "memory/topic.md": b"---\nsummary: Internal metric\n---\n",
+            "skills/verification/SKILL.md": b"---\nname: verification\ndescription: Verify\n---\n",
+            "skills/deploy/SKILL.md": b"---\nname: deploy\ndescription: Deploy\n---\n",
+        }
+    )
+    conn = ConnectorRecord(
+        connector_id="con_1",
+        slug="stripe",
+        kind="http",
+        config={},
+        status="active",
+        version=1,
+        created_at="2026-12-01T00:00:00.000000Z",
+        updated_at="2026-12-01T00:00:00.000000Z",
+    )
+    prop = _make_proposal(pid="prp_1", status="rejected", note="Never expose keys")
+    events = [
+        SessionEventRecord(
+            session_id="ses_01test",
+            event_seq=1,
+            event_type="turn_input",
+            provenance="human_judgment",
+            payload_json='{"text":"Research topic"}',
+            provider_opaque_json=None,
+            blob_ref=None,
+            cost_micros=0,
+            created_at="2026-12-01T00:00:01.000000Z",
+        ),
+        SessionEventRecord(
+            session_id="ses_01test",
+            event_seq=2,
+            event_type="llm_output",
+            provenance="internal_workspace",
+            payload_json='{"text":"Checking","adapter_kind":"openai-native","tool_calls":[]}',
+            provider_opaque_json='{"items":[{"type":"reasoning"}]}',
+            blob_ref=None,
+            cost_micros=0,
+            created_at="2026-12-01T00:00:02.000000Z",
+        ),
+    ]
+    cfg = RuntimeConfig(env="development")
+
+    # 1. workspace_blind MUST exclude charter, agent memory, memory/, skills, connectors, proposals.
+    blind_msgs = assemble_session_messages(
+        company_id="cmp_1",
+        session=_make_session(
+            scope="workspace_blind",
+            limits_json='{"output_schema":{"type":"object"}}',
+        ),
+        agent_slug="ops",
+        agent_role_summary="Ops",
+        events=events,
+        git=git,  # type: ignore[arg-type]
+        connectors=[conn],
+        recent_proposals=[prop],
+        config=cfg,
+        now_utc_iso="2026-12-01T12:00:00.000000Z",
+        active_adapter_kind="anthropic-native",
+    )
+    joined_blind = "\n".join(m.content for m in blind_msgs)
+    for forbidden in (
+        "TOP SECRET CHARTER",
+        "PRIVATE AGENT MEMORY",
+        "Internal metric",
+        "stripe",
+        "Never expose keys",
+    ):
+        assert forbidden not in joined_blind
+    assert "output_schema" in blind_msgs[0].content
+    # Cross-provider switch (openai-native -> anthropic-native) MUST strip provider_opaque_json!
+    assistant_blind = next(m for m in blind_msgs if m.role == "assistant")
+    assert assistant_blind.provider_opaque_json is None
+
+    # 2. Same provider keeps opaque state; fresh_context strips agent/topic memory & connectors.
+    fresh_msgs = assemble_session_messages(
+        company_id="cmp_1",
+        session=_make_session(scope="read_only", fresh_context=True),
+        agent_slug="ops",
+        agent_role_summary="Ops",
+        events=events,
+        git=git,  # type: ignore[arg-type]
+        connectors=[conn],
+        recent_proposals=[prop],
+        config=cfg,
+        now_utc_iso="2026-12-01T12:00:00.000000Z",
+        active_adapter_kind="openai-native",
+    )
+    sys_fresh = fresh_msgs[0].content
+    assert "TOP SECRET CHARTER" in sys_fresh
+    assert "Never expose keys" in sys_fresh
+    assert "skills/verification/SKILL.md" in sys_fresh
+    assert "PRIVATE AGENT MEMORY" not in sys_fresh
+    assert "Internal metric" not in sys_fresh
+    assert "skills/deploy/SKILL.md" not in sys_fresh
+    assert "stripe" not in sys_fresh
+    assistant_same = next(m for m in fresh_msgs if m.role == "assistant")
+    assert assistant_same.provider_opaque_json == '{"items":[{"type":"reasoning"}]}'
+    assert fresh_msgs[-1].content.startswith("[Resource Meter]")
+
+    # 3. Unknown active_adapter_kind=None MUST drop opaque provider state (portable replay).
+    unknown_msgs = assemble_session_messages(
+        company_id="cmp_1",
+        session=_make_session(scope="standard"),
+        agent_slug="ops",
+        agent_role_summary="Ops",
+        events=events,
+        git=git,  # type: ignore[arg-type]
+        connectors=[conn],
+        recent_proposals=[prop],
+        config=cfg,
+        now_utc_iso="2026-12-01T12:00:00.000000Z",
+        active_adapter_kind=None,
+    )
+    assistant_unknown = next(m for m in unknown_msgs if m.role == "assistant")
+    assert assistant_unknown.provider_opaque_json is None
+    # Every Git read during assembly MUST use the single pinned commit SHA, never mutable "main".
+    assert git.seen_refs
+    assert set(git.seen_refs) == {"a" * 40}
+
+
+def test_context_pinned_snapshot_invalid_yaml_date_partial_scan_and_dulwich_mtime(
+    tmp_path: Path,
+) -> None:
+    """Verify invalid YAML dates survive, partial scan reports honestly, & undated uses Git time."""
+    stub = _StubGit(
+        files={
+            "memory/bad-date.md": (
+                b"---\nsummary: Malformed date\nupdated_at: 2026-02-30\n---\nFallback headline\n"
+            ),
+            "memory/ok-1.md": b"---\nsummary: First\nupdated_at: 2026-12-01\n---\nBody\n",
+            "memory/ok-2.md": b"---\nsummary: Second\nupdated_at: 2026-12-02\n---\nBody\n",
+        },
+        commit_times={"memory/bad-date.md": "2026-12-03T10:00:00.000000Z"},
+    )
+    # Malformed YAML date (2026-02-30 raises ValueError in PyYAML) does not crash & uses Git mtime.
+    idx = build_memory_topic_index(
+        company_id="cmp_1",
+        git=stub,  # type: ignore[arg-type]
+        now_utc_iso="2026-12-05T00:00:00.000000Z",
+        max_files=2,
+    )
+    assert "memory/bad-date.md (updated 2026-12-03)" in idx
+    assert "partial memory scan" in idx
+
+    # Real DulwichGitProvider populates Git last-commit timestamp for undated memory topics.
+    real_git = DulwichGitProvider(tmp_path / "git")
+    cid = "cmp_01realmtime"
+    sha0 = real_git.init_company_repo(cid)
+    assert sha0 is not None
+    sha1 = real_git.commit_tree(
+        cid,
+        "main",
+        sha0,
+        (
+            FileChange(
+                path="memory/undated.md",
+                content=b"# Real Git Timestamp Topic\nNo frontmatter updated_at.\n",
+            ),
+            FileChange(
+                path="memory/dated-old.md",
+                content=b"---\nsummary: Dated older\nupdated_at: 2020-01-01\n---\nBody\n",
+            ),
+        ),
+        author_name="Ops",
+        author_email="ops@acme.test",
+        message="Add undated and dated memory topics",
+    )
+    real_idx = build_memory_topic_index(
+        company_id=cid,
+        git=real_git,
+        ref=sha1,
+        now_utc_iso="2026-12-12T00:00:00.000000Z",
+    )
+    assert "1970-01-01" not in real_idx
+    assert real_idx.index("memory/undated.md") < real_idx.index("memory/dated-old.md")

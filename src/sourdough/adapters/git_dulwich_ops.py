@@ -17,6 +17,7 @@ from dulwich.graph import find_merge_base
 from dulwich.objects import Blob, Commit, ObjectID, Tree
 from dulwich.refs import Ref
 
+from sourdough.foundation.clock import format_utc
 from sourdough.foundation.errors import (
     AuthorizationError,
     ConflictError,
@@ -269,6 +270,79 @@ def _apply_surgical_edits(path: str, original: bytes, edits: Sequence[SurgicalEd
             )
         text = text[:first] + edit.new_text + text[first + len(edit.old_text) :]
     return text.encode("utf-8")
+
+
+def _lookup_tree_entry(
+    repo: Repo,
+    tree_id: ObjectID,
+    normalized_path: str,
+) -> tuple[int, ObjectID] | None:
+    """Resolve a single normalized POSIX path directly down Git trees in O(depth)."""
+    parts = [p for p in normalized_path.split("/") if p]
+    if not parts:
+        return None
+    cur_tree_id = tree_id
+    for idx, seg in enumerate(parts):
+        tree_obj = repo.object_store[cur_tree_id]
+        if not isinstance(tree_obj, Tree):
+            return None
+        try:
+            mode, sha = tree_obj[seg.encode("utf-8")]
+        except KeyError:
+            return None
+        if idx == len(parts) - 1:
+            return (mode, sha)
+        if not stat.S_ISDIR(mode):
+            return None
+        cur_tree_id = sha
+    return None
+
+
+def _blob_oid_in_commit(repo: Repo, commit: Commit | None, path: str) -> ObjectID | None:
+    if commit is None:
+        return None
+    entry = _lookup_tree_entry(repo, commit.tree, path)
+    if entry is not None and stat.S_ISREG(entry[0]):
+        return entry[1]
+    return None
+
+
+def _first_parent_commit(repo: Repo, commit: Commit) -> Commit | None:
+    if not commit.parents:
+        return None
+    parent_obj = repo.object_store[commit.parents[0]]
+    return parent_obj if isinstance(parent_obj, Commit) else None
+
+
+def _resolve_last_commit_times(
+    repo: Repo,
+    head_commit: Commit,
+    target_paths: Sequence[str],
+    *,
+    max_commit_scan: int,
+) -> dict[str, str]:
+    """Walk bounded first-parent history to find last-modifying commit UTC timestamp per path."""
+    if not target_paths or max_commit_scan <= 0:
+        return {}
+    remaining: dict[str, ObjectID] = {}
+    for path in target_paths:
+        oid = _blob_oid_in_commit(repo, head_commit, path)
+        if oid is not None:
+            remaining[path] = oid
+    resolved: dict[str, str] = {}
+    cur: Commit | None = head_commit
+    scanned = 0
+    while cur is not None and remaining and scanned < max_commit_scan:
+        scanned += 1
+        cur_iso = format_utc(datetime.fromtimestamp(cur.commit_time, tz=UTC))
+        parent_commit = _first_parent_commit(repo, cur)
+        for path in list(remaining):
+            parent_oid = _blob_oid_in_commit(repo, parent_commit, path)
+            if parent_oid != remaining[path]:
+                resolved[path] = cur_iso
+                del remaining[path]
+        cur = parent_commit
+    return resolved
 
 
 def _collect_tree_files(
