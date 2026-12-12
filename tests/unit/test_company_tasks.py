@@ -412,3 +412,112 @@ def test_owner_handoff_preserves_structured_shift_rollover_checkpoint(
             assert "prp_1" in payload
     finally:
         db.close()
+
+
+def test_owner_handoff_preserves_consumed_human_steering_after_llm_output(
+    tmp_path: Path,
+) -> None:
+    """Human steering predating an llm_output survives owner handoff into steering_notes."""
+    cid = new_id("company")
+    clock = FixedClock(datetime(2026, 6, 1, 13, 0, 0, tzinfo=UTC))
+    db = CompanyDatabase(tmp_path / "companies" / cid)
+    git = DulwichGitProvider(tmp_path / "git")
+    main0 = git.init_company_repo(cid)
+    assert main0 is not None
+    git_ctx = prepare_task_creation_git_context(git, company_id=cid)
+    try:
+        with db.write_tx() as tx:
+            insert_company_bootstrap(
+                tx,
+                company_id=cid,
+                slug="acme",
+                name="Acme",
+                policy=CompanyPolicy(),
+                node_public_key_ed25519="node-pub",
+                owner_recovery_key_sha256=sha256_hex("rec"),
+                owner_display_name="Founder",
+                owner_device_name="Mac",
+                owner_device_kind="browser",
+                owner_public_key_ed25519="owner-pub",
+                relay_url=None,
+                clock=clock,
+            )
+            a1, _ = create_agent(
+                tx,
+                slug="builder",
+                name="Builder",
+                role_summary="Builds",
+                model_preference="m",
+                policy=AgentPolicy(writable_path_globs=("apps/**",)),
+                clock=clock,
+                actor_id="mem_1",
+                device_id="dev_1",
+                trace_id="trc_s1",
+            )
+            a2, _ = create_agent(
+                tx,
+                slug="builder2",
+                name="Builder Two",
+                role_summary="Builds",
+                model_preference="m",
+                policy=AgentPolicy(writable_path_globs=("apps/**",)),
+                clock=clock,
+                actor_id="mem_1",
+                device_id="dev_1",
+                trace_id="trc_s2",
+            )
+            t1, s1 = create_task(
+                tx,
+                git_context=git_ctx,
+                title="Steered task",
+                description="Implement endpoint",
+                owner_agent_id=a1.agent_id,
+                clock=clock,
+                config=RuntimeConfig(),
+                actor_type="member",
+                actor_id="mem_1",
+                device_id="dev_1",
+                trace_id="trc_s3",
+            )
+            append_session_event(
+                tx,
+                session_id=s1.session_id,
+                event_type="turn_input",
+                provenance="human_judgment",
+                payload={"text": "Must keep v1 wire compatibility"},
+                clock=clock,
+            )
+            append_session_event(
+                tx,
+                session_id=s1.session_id,
+                event_type="llm_output",
+                provenance="internal_workspace",
+                payload={"text": "Working on handler"},
+                clock=clock,
+            )
+
+        handoff_task_coordinated(
+            db,
+            company_id=cid,
+            git=git,
+            task_id=t1.task_id,
+            expected_version=t1.version,
+            actor_id="mem_1",
+            device_id="dev_1",
+            trace_id="trc_s4",
+            clock=clock,
+            new_owner_agent_id=a2.agent_id,
+        )
+        with db.read_conn() as ro:
+            new_row = ro.fetchone(
+                "SELECT session_id FROM sessions WHERE task_id = ? AND status = 'queued';",
+                (t1.task_id,),
+            )
+            assert new_row is not None
+            evs = list_all_session_events(ro, session_id=str(new_row["session_id"]))
+            comp = [e for e in evs if e.event_type == "compaction"]
+            assert len(comp) == 1
+            assert "Must keep v1 wire compatibility" in comp[0].payload_json
+            assert "Working on handler" in comp[0].payload_json
+    finally:
+        db.close()

@@ -145,12 +145,70 @@ def _extract_latest_compaction_checkpoint(
     return carried
 
 
+def _collect_durable_human_steering(
+    tx: SqlReadHandle | SqlWriteHandle, *, task_id: str
+) -> list[str]:
+    """Collect durable human steering & proposal resolutions across top-level sessions."""
+    notes: list[str] = []
+    seen: set[str] = set()
+    cursor_rowid = 0
+    while True:
+        page = tx.fetch_bounded(
+            "SELECT se.rowid, se.payload_json FROM session_events se "
+            "JOIN sessions s ON s.session_id = se.session_id "
+            "WHERE s.task_id = ? AND s.parent_session_id IS NULL "
+            "AND ((se.event_type = 'turn_input' AND se.provenance = 'human_judgment') "
+            "     OR se.event_type = 'proposal_resolution') "
+            "AND se.rowid > ? ORDER BY se.rowid ASC;",
+            (task_id, cursor_rowid),
+            max_rows=_PENDING_INPUT_PAGE_SIZE,
+        )
+        if not page.items:
+            break
+        for row in page.items:
+            cursor_rowid = int(row["rowid"] or cursor_rowid)
+            raw = row["payload_json"]
+            if not isinstance(raw, str):
+                continue
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                continue
+            note = str(parsed.get("text") or parsed.get("resolution_note") or "").strip()
+            if note:
+                clipped = note[:512]
+                if clipped not in seen:
+                    seen.add(clipped)
+                    notes.append(clipped)
+        if not page.has_more:
+            break
+    return notes[-10:]
+
+
+def _merge_steering_notes(checkpoint: dict[str, JsonValue], durable_steering: list[str]) -> None:
+    if not durable_steering:
+        return
+    existing_raw = checkpoint.get("steering_notes")
+    merged: list[JsonValue] = []
+    seen: set[str] = set()
+    if isinstance(existing_raw, list):
+        for item in existing_raw:
+            if isinstance(item, str) and item.strip() and item not in seen:
+                seen.add(item)
+                merged.append(item)
+    for note in durable_steering:
+        if note not in seen:
+            seen.add(note)
+            merged.append(note)
+    checkpoint["steering_notes"] = merged[-10:]
+
+
 def _extract_prior_handoff_state(
     tx: SqlReadHandle | SqlWriteHandle, *, task_id: str
 ) -> tuple[str, dict[str, JsonValue], list[tuple[Provenance, dict[str, JsonValue]]]]:
     """Extract prior progress, structured compaction checkpoint, and pending `turn_input`s."""
     progress = _extract_latest_progress(tx, task_id=task_id)
     checkpoint = _extract_latest_compaction_checkpoint(tx, task_id=task_id)
+    _merge_steering_notes(checkpoint, _collect_durable_human_steering(tx, task_id=task_id))
     pending_inputs: list[tuple[Provenance, dict[str, JsonValue]]] = []
     latest_ses = tx.fetchone(
         "SELECT session_id FROM sessions WHERE task_id = ? AND parent_session_id IS NULL "
