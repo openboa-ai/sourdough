@@ -235,3 +235,115 @@ def test_briefing_timestamp_validation_crash_spend_and_large_window_accuracy(
             assert acked == "2026-12-01T12:00:00.000000Z"
     finally:
         db.close()
+
+
+def test_first_time_briefing_7d_default_deadlock_stability_and_agent_budget_windows(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify 7-day default window, deadlock_retry stability impact, and per-agent daily budgets."""
+    cid = new_id("company")
+    clock = FixedClock(datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC))
+    now_iso = format_utc(clock.now_utc())
+    db = CompanyDatabase(tmp_path / "companies" / cid)
+    try:
+        with db.write_tx() as tx:
+            _, owner, _ = insert_company_bootstrap(
+                tx,
+                company_id=cid,
+                slug="acme",
+                name="Acme",
+                policy=CompanyPolicy(),
+                node_public_key_ed25519="node-pub",
+                owner_recovery_key_sha256=sha256_hex("rec-pub"),
+                owner_display_name="Founder",
+                owner_device_name="Laptop",
+                owner_device_kind="browser",
+                owner_public_key_ed25519="owner-pub",
+                relay_url=None,
+                clock=clock,
+            )
+            agt_id = new_id("agent")
+            tx.execute(
+                "INSERT INTO agents (agent_id, slug, name, role_summary, status, model_preference, "
+                "policy_json, version, created_at, updated_at) "
+                "VALUES (?, 'ops', 'Ops', '', 'active', 'm1', "
+                "'{\"daily_operating_budget_micros\": 500000}', 1, ?, ?);",
+                (agt_id, now_iso, now_iso),
+            )
+            # Record per-agent daily operating spend.
+            tx.execute(
+                "INSERT INTO budget_windows (period_kind, window_date, scope_kind, scope_ref, "
+                "spent_micros, reserved_micros, updated_at) "
+                "VALUES ('daily', '2026-12-10', 'operating', ?, 450000, 10000, ?);",
+                (agt_id, now_iso),
+            )
+            # Insert 1 old done task (8 days ago, excluded by 7d default) + 2 recent done tasks.
+            old_iso = format_utc(clock.now_utc() - timedelta(days=8))
+            recent_iso = format_utc(clock.now_utc() - timedelta(hours=2))
+            old_t = new_id("task")
+            t_clean = new_id("task")
+            t_retry = new_id("task")
+            for tid, branch, ts in (
+                (old_t, "task/old", old_iso),
+                (t_clean, "task/clean", recent_iso),
+                (t_retry, "task/retry", recent_iso),
+            ):
+                tx.execute(
+                    "INSERT INTO tasks (task_id, title, description, status, priority_lane, "
+                    "owner_agent_id, git_branch, base_commit_sha, rollback_ref, "
+                    "merge_receipt_json, human_interventions_count, completed_at, "
+                    "version, created_at, updated_at) "
+                    "VALUES (?, 'T', '', 'done', 2, ?, ?, ?, ?, "
+                    '\'{"checks_executed": 1, "checks_passed": 1}\', 0, ?, 1, ?, ?);',
+                    (tid, agt_id, branch, "a" * 40, "b" * 40, ts, ts, ts),
+                )
+            # Attach a deadlock_retry proposal to t_retry within the window.
+            ses_id = new_id("session")
+            tx.execute(
+                "INSERT INTO sessions (session_id, task_id, agent_id, status, isolation_scope, "
+                "priority_lane, depth, created_at, updated_at) "
+                "VALUES (?, ?, ?, 'completed', 'standard', 2, 0, ?, ?);",
+                (ses_id, t_retry, agt_id, recent_iso, recent_iso),
+            )
+            tx.execute(
+                "INSERT INTO proposals (proposal_id, task_id, session_id, stop_kind, action_kind, "
+                "required_role, summary, proposed_action_json, payload_sha256, status, "
+                "expires_at, created_at, resolved_at) "
+                "VALUES (?, ?, ?, 'unresolvable_deadlock', 'deadlock_retry', 'operator', "
+                "'Retry stalled task', '{}', ?, 'expired', ?, ?, ?);",
+                (
+                    new_id("proposal"),
+                    t_retry,
+                    ses_id,
+                    "c" * 64,
+                    now_iso,
+                    recent_iso,
+                    now_iso,
+                ),
+            )
+
+            briefing = compute_briefing(tx, member_id=owner.member_id, clock=clock)
+            assert briefing["since"] == format_utc(clock.now_utc() - timedelta(days=7))
+            vitals = briefing["vital_signs"]
+            assert isinstance(vitals, dict)
+            stab = vitals["stability_rate"]
+            assert isinstance(stab, dict)
+            assert stab["sample_size"] == 2
+            assert stab["value"] == 0.5
+            assert stab["revert_rate"] == 0.0
+            assert stab["deadlock_retry_rate"] == 0.5
+            assert stab["deadlock_retry_count"] == 1
+
+            budget = briefing["budget"]
+            assert isinstance(budget, dict)
+            assert budget["agent_daily_windows_coverage_complete"] is True
+            assert budget["agent_daily_windows_truncated"] is False
+            agent_wins = budget["agent_daily_windows"]
+            assert isinstance(agent_wins, list)
+            assert len(agent_wins) == 1
+            assert agent_wins[0]["agent_id"] == agt_id
+            assert agent_wins[0]["daily_operating_budget_micros"] == 500_000
+            assert agent_wins[0]["daily_operating_spent_micros"] == 450_000
+            assert agent_wins[0]["daily_operating_reserved_micros"] == 10_000
+    finally:
+        db.close()

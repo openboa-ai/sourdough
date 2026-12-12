@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import TYPE_CHECKING, Final
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, TypeAdapter
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
     from sourdough.platform.db.runtime import SqlReadHandle, SqlWriteHandle
 
 _PRESENCE_QUERY_LIMIT = 200
+_DEFAULT_BRIEFING_LOOKBACK_DAYS = 7
 
 
 class _MergeReceiptCodec(BaseModel):
@@ -33,8 +35,29 @@ class _MergeReceiptCodec(BaseModel):
     artifact_refs: list[object] = Field(default_factory=list)
 
 
+class _AgentBudgetPolicyCodec(BaseModel):
+    model_config = ConfigDict(extra="allow", frozen=True)
+    daily_operating_budget_micros: StrictInt | None = None
+    daily_financial_limit_micros: StrictInt | None = None
+
+
 _MERGE_RECEIPT_ADAPTER: Final[TypeAdapter[_MergeReceiptCodec]] = TypeAdapter(_MergeReceiptCodec)
+_AGENT_BUDGET_POLICY_ADAPTER: Final[TypeAdapter[_AgentBudgetPolicyCodec]] = TypeAdapter(
+    _AgentBudgetPolicyCodec
+)
 _EVIDENCE_REFS_ADAPTER: Final[TypeAdapter[list[object]]] = TypeAdapter(list[object])
+
+
+def _parse_agent_budget_policy(raw: object) -> _AgentBudgetPolicyCodec:
+    if raw is None:
+        return _AgentBudgetPolicyCodec()
+    text = str(raw).strip()
+    if not text:
+        return _AgentBudgetPolicyCodec()
+    try:
+        return _AGENT_BUDGET_POLICY_ADAPTER.validate_json(text)
+    except PydanticValidationError:
+        return _AgentBudgetPolicyCodec()
 
 
 def _canonicalize_utc_input(raw: str, *, field_name: str) -> str:
@@ -385,6 +408,41 @@ def compute_budget_summary(
         scope_kind="approved_financial",
         scope_ref="",
     )
+    agents_page = handle.fetch_bounded(
+        "SELECT agent_id, slug, status, policy_json FROM agents ORDER BY slug ASC;",
+        max_rows=_PRESENCE_QUERY_LIMIT,
+    )
+    agent_daily_windows: list[dict[str, object]] = []
+    for row in agents_page.items:
+        agent_id = str(row["agent_id"])
+        agent_policy = _parse_agent_budget_policy(row["policy_json"])
+        ag_op = get_budget_window(
+            handle,
+            period_kind="daily",
+            window_date=day_str,
+            scope_kind="operating",
+            scope_ref=agent_id,
+        )
+        ag_fin = get_budget_window(
+            handle,
+            period_kind="daily",
+            window_date=day_str,
+            scope_kind="autonomous_financial",
+            scope_ref=agent_id,
+        )
+        agent_daily_windows.append(
+            {
+                "agent_id": agent_id,
+                "slug": str(row["slug"]),
+                "status": str(row["status"]),
+                "daily_operating_budget_micros": agent_policy.daily_operating_budget_micros,
+                "daily_operating_spent_micros": ag_op.spent_micros,
+                "daily_operating_reserved_micros": ag_op.reserved_micros,
+                "daily_financial_limit_micros": agent_policy.daily_financial_limit_micros,
+                "daily_autonomous_financial_spent_micros": ag_fin.spent_micros,
+                "daily_autonomous_financial_reserved_micros": ag_fin.reserved_micros,
+            }
+        )
     return {
         "utc_date": day_str,
         "utc_month": month_str[:7],
@@ -399,6 +457,9 @@ def compute_budget_summary(
         "monthly_financial_limit_micros": company.policy.monthly_financial_limit_micros,
         "monthly_autonomous_financial_spent_micros": fin_auto_monthly.spent_micros,
         "daily_approved_financial_spent_micros": fin_appr_daily.spent_micros,
+        "agent_daily_windows": agent_daily_windows,
+        "agent_daily_windows_truncated": agents_page.has_more,
+        "agent_daily_windows_coverage_complete": agents_page.coverage_complete,
     }
 
 
@@ -411,11 +472,13 @@ def compute_briefing(
 ) -> dict[str, object]:
     """Compute `$0`-LLM deterministic structural delta & 4 honest vital signs (`GET /briefing`)."""
     member = get_member(handle, member_id)
-    now_iso = format_utc(clock.now_utc())
+    now = clock.now_utc()
+    now_iso = format_utc(now)
+    default_since = format_utc(now - timedelta(days=_DEFAULT_BRIEFING_LOOKBACK_DAYS))
     since_iso = (
         _canonicalize_utc_input(since_override, field_name="since_override")
         if since_override is not None
-        else (member.last_visited_at or "1970-01-01T00:00:00.000000Z")
+        else (member.last_visited_at or default_since)
     )
 
     presence = compute_presence(handle, clock=clock)
@@ -485,6 +548,14 @@ def compute_briefing(
         "  COALESCE(SUM(CASE WHEN reverted_at IS NOT NULL THEN 1 ELSE 0 END), 0) "
         "    AS reverted_count, "
         "  COALESCE(SUM(CASE "
+        "    WHEN reverted_at IS NOT NULL OR EXISTS ("
+        "      SELECT 1 FROM proposals p "
+        "      WHERE p.task_id = tasks.task_id "
+        "        AND p.action_kind = 'deadlock_retry' "
+        "        AND p.created_at > ? AND p.created_at <= ?"
+        "    ) "
+        "    THEN 1 ELSE 0 END), 0) AS unstable_done, "
+        "  COALESCE(SUM(CASE "
         "    WHEN rollback_ref IS NOT NULL "
         "     AND json_valid(merge_receipt_json) = 1 "
         "     AND json_type(merge_receipt_json, '$.checks_executed') = 'integer' "
@@ -492,20 +563,28 @@ def compute_briefing(
         "    THEN 1 ELSE 0 END), 0) AS verified_count "
         "FROM tasks "
         "WHERE status = 'done' AND completed_at > ? AND completed_at <= ?;",
-        (since_iso, now_iso),
+        (since_iso, now_iso, since_iso, now_iso),
     )
     total_done = int(done_stats_row["total_done"] or 0) if done_stats_row is not None else 0
     autonomous_done = (
         int(done_stats_row["autonomous_done"] or 0) if done_stats_row is not None else 0
     )
     reverted_count = int(done_stats_row["reverted_count"] or 0) if done_stats_row is not None else 0
+    unstable_done = int(done_stats_row["unstable_done"] or 0) if done_stats_row is not None else 0
     verified_count = int(done_stats_row["verified_count"] or 0) if done_stats_row is not None else 0
 
     prop_count_row = handle.fetchone(
-        "SELECT COUNT(*) AS c FROM proposals WHERE created_at > ? AND created_at <= ?;",
+        "SELECT "
+        "  COUNT(*) AS c, "
+        "  COALESCE(SUM(CASE WHEN action_kind = 'deadlock_retry' THEN 1 ELSE 0 END), 0) "
+        "    AS deadlock_retries "
+        "FROM proposals WHERE created_at > ? AND created_at <= ?;",
         (since_iso, now_iso),
     )
     proposals_in_window = int(prop_count_row["c"] or 0) if prop_count_row is not None else 0
+    deadlock_retry_count = (
+        int(prop_count_row["deadlock_retries"] or 0) if prop_count_row is not None else 0
+    )
     spend_row = handle.fetchone(
         "SELECT COALESCE(SUM(cost_micros), 0) AS s FROM audit_log "
         "WHERE event_name IN ("
@@ -532,9 +611,21 @@ def compute_briefing(
             else {"value": None, "sample_size": 0}
         ),
         "stability_rate": (
-            {"value": round(1.0 - (reverted_count / total_done), 4), "sample_size": total_done}
+            {
+                "value": round(1.0 - (unstable_done / total_done), 4),
+                "revert_rate": round(reverted_count / total_done, 4),
+                "deadlock_retry_rate": round(deadlock_retry_count / total_done, 4),
+                "deadlock_retry_count": deadlock_retry_count,
+                "sample_size": total_done,
+            }
             if total_done > 0
-            else {"value": None, "sample_size": 0}
+            else {
+                "value": None,
+                "revert_rate": None,
+                "deadlock_retry_rate": None,
+                "deadlock_retry_count": deadlock_retry_count,
+                "sample_size": 0,
+            }
         ),
         "verified_outcomes_per_usd": (
             {
