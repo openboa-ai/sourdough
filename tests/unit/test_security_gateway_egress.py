@@ -303,3 +303,14 @@ def test_dns_timeout_ipv6_loopback_null_projection_scrub_order_and_half_open_pro
             {"ok": True},
             output_schema={"properties": {"ok": {"type": "boolean", "enum": [1]}}},
         )
+    # Control chars (\r, \n, \t) MUST be rejected before urlsplit strips them!
+    with pytest.raises(AuthorizationError, match="forbidden control characters"):
+        resolve_canonical_http_connector_target(
+            {"endpoint": "https://api.example.com/v1"},
+            {"path": "/files/a\nb"},
+        )
+    with pytest.raises(AuthorizationError, match="forbidden control characters"):
+        resolve_canonical_http_connector_target(
+            {"endpoint": "https://api.example.com/v1"},
+            {"url": "https://api.example.com/v1/files/a\rb"},
+        )

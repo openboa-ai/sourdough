@@ -846,6 +846,14 @@ def _join_http_base_and_suffix(canon_base: str, canon_suffix: str) -> str:
     return f"{base_root}{canon_suffix}"
 
 
+def _reject_raw_url_control_chars(raw: str) -> None:
+    if any(ch in raw for ch in ("\r", "\n", "\t", "\x00")):
+        raise AuthorizationError(
+            "http_path_invalid",
+            "HTTP destination contains forbidden control characters.",
+        )
+
+
 def resolve_canonical_http_connector_target(
     config: Mapping[str, object],
     arguments: Mapping[str, object],
@@ -860,7 +868,9 @@ def resolve_canonical_http_connector_target(
             "http_destination_ambiguous",
             "HTTP connector calls cannot specify both 'path' and 'url'.",
         )
-    base_raw = str(config.get("endpoint") or "").strip()
+    raw_endpoint = str(config.get("endpoint") or "")
+    _reject_raw_url_control_chars(raw_endpoint)
+    base_raw = raw_endpoint.strip()
     if not base_raw:
         raise ValidationError(
             "connector_missing_endpoint",
@@ -874,6 +884,7 @@ def resolve_canonical_http_connector_target(
     canon_base = canonicalize_http_connector_path(base_path_prefix) if base_path_prefix else ""
 
     if has_url and isinstance(raw_url, str):
+        _reject_raw_url_control_chars(raw_url)
         cand = urllib.parse.urlsplit(raw_url.strip())
         cand_port = cand.port or (443 if cand.scheme.lower() == "https" else 80)
         full_path = canonicalize_http_connector_path(cand.path or "/")
@@ -897,6 +908,7 @@ def resolve_canonical_http_connector_target(
         return full_url, full_path, canon_base
 
     if has_path and isinstance(raw_path, str):
+        _reject_raw_url_control_chars(raw_path)
         suffix = raw_path.strip()
         suf_parts = urllib.parse.urlsplit(suffix)
         if (
@@ -948,8 +960,10 @@ def _resolve_and_validate_http_path(
             arguments,
         )
     elif has_path and isinstance(raw_path, str):
+        _reject_raw_url_control_chars(raw_path)
         candidate = canonicalize_http_connector_path(urllib.parse.urlsplit(raw_path.strip()).path)
     elif has_url and isinstance(raw_url, str):
+        _reject_raw_url_control_chars(raw_url)
         candidate = canonicalize_http_connector_path(
             urllib.parse.urlsplit(raw_url.strip()).path or "/"
         )
