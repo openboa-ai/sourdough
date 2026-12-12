@@ -4,6 +4,8 @@ on:
   pull_request:
     branches: [main]
     types: [opened, reopened, synchronize, edited, ready_for_review, labeled, unlabeled]
+  merge_group:
+    types: [checks_requested]
   push:
     branches: [main]
 
@@ -11,7 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: repository-${{ github.event.pull_request.number || github.run_id }}
+  group: repository-${{ github.event.pull_request.number || github.event.merge_group.head_sha || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -25,7 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
       - name: Run repository script tests
         run: python3 -I -m unittest discover -s .github/scripts -p 'test_*.py' -v
@@ -35,6 +37,10 @@ jobs:
         run: python3 -I .github/scripts/check_docs.py
       - name: Select per-stack checks
         id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
         shell: bash
         run: |
           set -euo pipefail
@@ -52,17 +58,44 @@ jobs:
                   p.suffix == ".md" or p.name in {".editorconfig", ".gitattributes", ".gitignore", "LICENSE"}
               )
 
-          has_parent = subprocess.run(
-              ["git", "rev-parse", "--verify", "--quiet", "HEAD^1"],
-              stdout=subprocess.DEVNULL,
-              stderr=subprocess.DEVNULL,
-          ).returncode == 0
-          if not has_parent:
+          event_name = os.environ.get("EVENT_NAME", "")
+          base_sha = os.environ.get("BASE_SHA", "")
+          head_sha = os.environ.get("HEAD_SHA", "") or "HEAD"
+          diff_base = None
+          if (
+              event_name != "pull_request"
+              and base_sha
+              and base_sha != "0" * 40
+              and subprocess.run(
+                  ["git", "rev-parse", "--verify", "--quiet", f"{base_sha}^{{commit}}"],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+              ).returncode
+              == 0
+          ):
+              mb = subprocess.run(
+                  ["git", "merge-base", base_sha, head_sha],
+                  capture_output=True,
+                  text=True,
+              )
+              if mb.returncode == 0 and mb.stdout.strip():
+                  diff_base = mb.stdout.strip()
+          if diff_base is None:
+              has_parent = subprocess.run(
+                  ["git", "rev-parse", "--verify", "--quiet", "HEAD^1"],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+              ).returncode == 0
+              if has_parent:
+                  diff_base = "HEAD^1"
+                  head_sha = "HEAD"
+
+          if diff_base is None:
               print("run_python=true")
               print("run_client=true")
           else:
               raw = subprocess.check_output(
-                  ["git", "diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD", "--"]
+                  ["git", "diff", "--name-only", "--no-renames", "-z", diff_base, head_sha, "--"]
               )
               paths = [os.fsdecode(v) for v in raw.split(b"\0") if v]
               code_paths = [p for p in paths if not docs_or_meta_only(p)]
@@ -78,8 +111,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     env:
-      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
     steps:
       - name: Get verified tool installers
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -176,7 +209,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -218,7 +251,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
-      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

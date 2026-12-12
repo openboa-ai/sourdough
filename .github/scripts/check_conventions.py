@@ -21,8 +21,18 @@ def errors(event_name, event):
             return ["The main commit subject must follow Conventional Commits, e.g. fix(queue): retry jobs."]
         return []
 
+    if event_name == "merge_group":
+        mg = event.get("merge_group") or {}
+        if (
+            mg.get("base_ref") != "refs/heads/main"
+            or not mg.get("head_sha")
+            or not mg.get("base_sha")
+        ):
+            return ["Expected a merge_group event targeting refs/heads/main with base_sha and head_sha."]
+        return []
+
     if event_name != "pull_request":
-        return ["Expected a pull_request or main push event."]
+        return ["Expected a pull_request, merge_group, or main push event."]
 
     pr = event["pull_request"]
     head = pr["head"]
