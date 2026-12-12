@@ -42,6 +42,7 @@ dev = [
 ]
 
 [project.scripts]
+sourdough = "sourdough.cli:main"
 sourdough-server = "sourdough.server:main"
 
 [tool.setuptools]
