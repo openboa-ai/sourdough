@@ -715,7 +715,7 @@ def test_monitor_budget_gates_pagination_blank_title_and_monthly_dedupe(
                 "INSERT INTO budget_windows ("
                 "period_kind, window_date, scope_kind, scope_ref, "
                 "spent_micros, reserved_micros, updated_at"
-                ") VALUES ('monthly', ?, 'operating', '', 999_999_999, 0, ?);",
+                ") VALUES ('monthly', ?, 'operating', '', 999999999, 0, ?);",
                 (month_str, now_iso),
             )
             peer, _peer_trig = create_agent(
