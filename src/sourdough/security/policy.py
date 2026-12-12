@@ -71,6 +71,7 @@ class ActionIntent:
     is_unclassified_connector_tool: bool = False
     has_dynamic_freeform_args: bool = False
     has_distinct_peer_agent: bool = False
+    is_delete: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -317,6 +318,50 @@ def validate_skill_markdown(normalized_path: str, raw_bytes: bytes) -> None:
         raise ValidationError("empty_skill_body", f"{normalized_path} must have a non-empty body.")
 
 
+def _has_connector_ref(action: ActionIntent) -> bool:
+    return action.connector_id is not None or action.connector_slug is not None
+
+
+def _override_key(action: ActionIntent) -> str:
+    return (
+        f"{action.connector_slug}:{action.tool_name}"
+        if action.connector_slug is not None
+        else action.tool_name
+    )
+
+
+def _narrow_verdict_by_override(
+    verdict: PolicyVerdict,
+    action: ActionIntent,
+    override: PolicyDecisionKind | None,
+) -> PolicyVerdict:
+    if override != "require_proposal" or verdict.decision != "allow":
+        return verdict
+    if action.action_risk == "financial":
+        return PolicyVerdict(
+            decision="require_proposal",
+            reason_code="action_override_requires_proposal",
+            stop_kind="financial_threshold",
+            action_kind="external_action",
+            required_role="owner",
+        )
+    if action.action_risk == "internal_write":
+        return PolicyVerdict(
+            decision="require_proposal",
+            reason_code="action_override_requires_proposal",
+            stop_kind="authority_expansion",
+            action_kind="gated_merge",
+            required_role="owner",
+        )
+    return PolicyVerdict(
+        decision="require_proposal",
+        reason_code="action_override_requires_proposal",
+        stop_kind="irreversible_external",
+        action_kind="external_action",
+        required_role="operator",
+    )
+
+
 def evaluate_policy(
     company_policy: CompanyPolicy,
     agent_policy: AgentPolicy,
@@ -333,7 +378,7 @@ def evaluate_policy(
             remediation="Browser script evaluation tools are unconditionally forbidden.",
         )
 
-    if action.connector_id is not None and not _is_connector_allowed(
+    if _has_connector_ref(action) and not _is_connector_allowed(
         company_policy,
         agent_policy,
         action,
@@ -347,18 +392,24 @@ def evaluate_policy(
             remediation="Spawn a workspace_blind child session for open-web access.",
         )
 
+    override = _effective_action_override(company_policy, agent_policy, _override_key(action))
+    if override == "deny":
+        return PolicyVerdict(decision="deny", reason_code="action_override_denied")
+
     if action.action_risk == "read":
-        return _evaluate_read(company_policy, agent_policy, actor, action)
-    if action.action_risk == "internal_write":
-        return _evaluate_internal_write(company_policy, agent_policy, actor, action)
-    if action.action_risk == "external_write":
-        return _evaluate_external_write(company_policy, agent_policy, action)
-    return _evaluate_financial(
-        company_policy,
-        agent_policy,
-        action,
-        budget_state or BudgetSnapshot(),
-    )
+        verdict = _evaluate_read(company_policy, agent_policy, actor, action)
+    elif action.action_risk == "internal_write":
+        verdict = _evaluate_internal_write(company_policy, agent_policy, actor, action)
+    elif action.action_risk == "external_write":
+        verdict = _evaluate_external_write(company_policy, agent_policy, action, override=override)
+    else:
+        verdict = _evaluate_financial(
+            company_policy,
+            agent_policy,
+            action,
+            budget_state,
+        )
+    return _narrow_verdict_by_override(verdict, action, override)
 
 
 def _evaluate_read(
@@ -376,7 +427,7 @@ def _evaluate_read(
             )
         return PolicyVerdict(decision="allow", reason_code="open_web_workspace_blind_allowed")
 
-    if action.connector_id is not None and not _is_connector_allowed(
+    if _has_connector_ref(action) and not _is_connector_allowed(
         company_policy,
         agent_policy,
         action,
@@ -398,7 +449,7 @@ def _evaluate_read(
         and actor.has_private_workspace_context
         and actor.has_ingested_untrusted_external
         and action.has_dynamic_freeform_args
-        and (action.target_host is not None or action.connector_id is not None)
+        and (action.target_host is not None or _has_connector_ref(action))
     ):
         return PolicyVerdict(
             decision="require_proposal",
@@ -425,6 +476,7 @@ def _evaluate_internal_write(
         acting_agent_slug=actor.agent_slug,
         company_policy=company_policy,
         agent_policy=agent_policy,
+        is_delete=action.is_delete,
     )
     if gate == "hard_denied":
         return PolicyVerdict(
@@ -455,24 +507,25 @@ def _evaluate_external_write(
     company_policy: CompanyPolicy,
     agent_policy: AgentPolicy,
     action: ActionIntent,
+    *,
+    override: PolicyDecisionKind | None = None,
 ) -> PolicyVerdict:
     connector_allowed = _is_connector_allowed(company_policy, agent_policy, action)
-    if action.connector_id is not None and not connector_allowed:
+    if _has_connector_ref(action) and not connector_allowed:
         return PolicyVerdict(decision="deny", reason_code="connector_not_allowed")
     if action.is_unclassified_connector_tool and not connector_allowed:
         return PolicyVerdict(
             decision="deny", reason_code="unclassified_tool_non_allowlisted_connector"
         )
 
-    override_key = (
-        f"{action.connector_slug}:{action.tool_name}"
-        if action.connector_slug is not None
-        else action.tool_name
+    effective_override = (
+        override
+        if override is not None
+        else _effective_action_override(company_policy, agent_policy, _override_key(action))
     )
-    override = _effective_action_override(company_policy, agent_policy, override_key)
-    if override == "deny":
+    if effective_override == "deny":
         return PolicyVerdict(decision="deny", reason_code="action_override_denied")
-    if override == "allow" and not action.is_unclassified_connector_tool:
+    if effective_override == "allow" and not action.is_unclassified_connector_tool:
         return PolicyVerdict(decision="allow", reason_code="action_override_autonomous")
     return PolicyVerdict(
         decision="require_proposal",
@@ -487,14 +540,26 @@ def _evaluate_financial(
     company_policy: CompanyPolicy,
     agent_policy: AgentPolicy,
     action: ActionIntent,
-    budget: BudgetSnapshot,
+    budget: BudgetSnapshot | None,
 ) -> PolicyVerdict:
-    if action.connector_id is not None and not _is_connector_allowed(
+    if _has_connector_ref(action) and not _is_connector_allowed(
         company_policy,
         agent_policy,
         action,
     ):
         return PolicyVerdict(decision="deny", reason_code="connector_not_allowed")
+
+    if budget is None:
+        return PolicyVerdict(
+            decision="require_proposal",
+            reason_code="financial_budget_evidence_missing",
+            stop_kind="financial_threshold",
+            action_kind="external_action",
+            required_role="owner",
+            remediation=(
+                "Supply verified BudgetSnapshot evidence before authorizing financial spend."
+            ),
+        )
 
     if action.amount_micros is None or action.amount_micros <= 0:
         return PolicyVerdict(

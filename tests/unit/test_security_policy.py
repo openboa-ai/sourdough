@@ -156,3 +156,89 @@ def test_policy_verdicts_isolation_egress_lock_and_protected_paths() -> None:
             "skills/sql-audit/SKILL.md",
             b"---\nname: wrong-slug\ndescription: Bad.\n---\nBody\n",
         )
+
+
+def test_policy_fail_closed_financial_evidence_overrides_slug_allowlist_and_delete() -> None:
+    """Verify missing budget evidence, global narrowing overrides, slug-only checks, and delete."""
+    comp = CompanyPolicy(
+        allowed_connectors=("stripe",),
+        financial_auto_limit_micros=500_000,
+        daily_financial_limit_micros=1_000_000,
+        action_risk_overrides={
+            "stripe:read_balance": "deny",
+            "stripe:charge": "deny",
+        },
+    )
+    agent_pol = AgentPolicy()
+    actor = ActorContext(
+        agent_id="agt_1",
+        agent_slug="builder",
+        isolation_scope="standard",
+        task_id="tsk_1",
+    )
+
+    # 1. Omitting budget_state for financial actions MUST fail closed to owner proposal.
+    v_missing_budget = evaluate_policy(
+        comp,
+        agent_pol,
+        actor,
+        ActionIntent(
+            action_risk="financial",
+            tool_name="payout",
+            connector_slug="stripe",
+            amount_micros=100_000,
+        ),
+        budget_state=None,
+    )
+    assert v_missing_budget.decision == "require_proposal"
+    assert v_missing_budget.reason_code == "financial_budget_evidence_missing"
+
+    # 2. Narrowing deny overrides apply across read and financial actions.
+    v_read_denied = evaluate_policy(
+        comp,
+        agent_pol,
+        actor,
+        ActionIntent(action_risk="read", tool_name="read_balance", connector_slug="stripe"),
+    )
+    assert v_read_denied.decision == "deny"
+    assert v_read_denied.reason_code == "action_override_denied"
+
+    v_fin_denied = evaluate_policy(
+        comp,
+        agent_pol,
+        actor,
+        ActionIntent(
+            action_risk="financial",
+            tool_name="charge",
+            connector_slug="stripe",
+            amount_micros=10_000,
+        ),
+        budget_state=BudgetSnapshot(),
+    )
+    assert v_fin_denied.decision == "deny"
+    assert v_fin_denied.reason_code == "action_override_denied"
+
+    # 3. Slug-only unallowlisted connector is rejected for read & financial actions.
+    v_slug_denied = evaluate_policy(
+        comp,
+        agent_pol,
+        actor,
+        ActionIntent(action_risk="read", tool_name="fetch", connector_slug="unlisted_crm"),
+    )
+    assert v_slug_denied.decision == "deny"
+    assert v_slug_denied.reason_code == "connector_not_allowed"
+
+    # 4. Deletion of built-in meta-skill returns unconditional deny via evaluate_policy.
+    v_meta_del = evaluate_policy(
+        comp,
+        agent_pol,
+        actor,
+        ActionIntent(
+            action_risk="internal_write",
+            tool_name="delete_file",
+            target_path="skills/learning/SKILL.md",
+            is_delete=True,
+        ),
+    )
+    assert v_meta_del.decision == "deny"
+    assert v_meta_del.reason_code == "hard_denied_path"
