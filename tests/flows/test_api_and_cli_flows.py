@@ -804,8 +804,9 @@ def test_cli_open_keeps_bootstrap_token_out_of_argv_and_stdout(
         return True
 
     monkeypatch.setattr(webbrowser, "open", _fake_open)
+    monkeypatch.chdir(tmp_path)
 
-    rc = cli_main(["--data-dir", str(tmp_path), "open", "--url", "http://127.0.0.1:4310"])
+    rc = cli_main(["--data-dir", "./rel-state", "open", "--url", "http://127.0.0.1:4310"])
     assert rc == 0
     out = capsys.readouterr().out
     assert "bootstrap-token=" not in out
@@ -813,7 +814,8 @@ def test_cli_open_keeps_bootstrap_token_out_of_argv_and_stdout(
     assert opened_uris[0].startswith("file://")
     assert "bootstrap-token=" not in opened_uris[0]
 
-    launch_dir = tmp_path / "launch"
+    state_dir = tmp_path / "rel-state"
+    launch_dir = state_dir / "launch"
     assert stat.S_IMODE(launch_dir.stat().st_mode) == 0o700
     launch_files = list(launch_dir.glob("open-*.html"))
     assert len(launch_files) == 1
@@ -827,7 +829,7 @@ def test_cli_open_keeps_bootstrap_token_out_of_argv_and_stdout(
     assert token not in opened_uris[0]
 
     # Verify the minted token is genuinely stored (hashed) and single-use consumable!
-    store = HostOperatorStore(tmp_path)
+    store = HostOperatorStore(state_dir)
     now_iso = format_utc(SystemClock().now_utc())
     assert store.consume_bootstrap_token(sha256_hex(token), now_iso=now_iso) is True
     assert store.consume_bootstrap_token(sha256_hex(token), now_iso=now_iso) is False

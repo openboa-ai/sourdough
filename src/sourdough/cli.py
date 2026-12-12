@@ -139,7 +139,7 @@ def _write_private_open_launcher(data_dir: pathlib.Path, target_url: str) -> pat
         "</html>\n"
     )
     write_file_0600(launch_file, launcher_html)
-    return launch_file
+    return launch_file.resolve()
 
 
 def _cmd_open(args: argparse.Namespace, data_dir: pathlib.Path) -> int:
