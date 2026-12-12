@@ -437,3 +437,103 @@ def test_git_import_rejects_dangling_refs_and_search_bounds_traversal(
         git.import_archive(cid_sym, bad_buf.getvalue())
     assert sym_err.value.code == "git_unsupported_tree_entry"
     assert git.import_archive(cid_sym, valid_archive) == sha0
+
+
+def test_git_import_bounds_pax_header_stream_and_validates_edge_types(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify PAX header bombs fail pre-parse byte cap and wrong Git edge types fail closed."""
+    import io
+    import tarfile
+
+    from dulwich.objects import Blob, Commit, Tree
+    from dulwich.refs import Ref
+    from dulwich.repo import Repo as DulwichRepo
+
+    from sourdough.foundation.errors import ValidationError
+
+    # 1. Oversized PAX extended header must fail stream cap before tar metadata parsing.
+    tight_git = DulwichGitProvider(tmp_path / "pax_cap", max_import_bytes=4096)
+    pax_buf = io.BytesIO()
+    with tarfile.open(fileobj=pax_buf, mode="w:gz", format=tarfile.PAX_FORMAT) as tar:
+        info = tarfile.TarInfo(name="workspace.git/HEAD")
+        info.pax_headers = {"comment": "X" * 32_768}
+        payload = b"ref: refs/heads/main\n"
+        info.size = len(payload)
+        tar.addfile(info, io.BytesIO(payload))
+    with pytest.raises(PayloadTooLargeError) as pax_err:
+        tight_git.import_archive(new_id("company"), pax_buf.getvalue())
+    assert pax_err.value.code == "workspace_archive_too_large"
+
+    # 2. Commit whose tree points to a Blob (instead of Tree) must be rejected on import.
+    git = DulwichGitProvider(tmp_path / "edge_types")
+    bad_tree_dir = tmp_path / "commit_blob_tree" / "workspace.git"
+    bad_tree_dir.mkdir(parents=True)
+    r1 = DulwichRepo.init_bare(str(bad_tree_dir))
+    try:
+        blob = Blob.from_string(b"not a tree")
+        r1.object_store.add_object(blob)
+        commit = Commit()
+        commit.tree = blob.id
+        commit.parents = []
+        commit.author = commit.committer = b"Test <t@local>"
+        commit.author_time = commit.commit_time = 1_700_000_000
+        commit.author_timezone = commit.commit_timezone = 0
+        commit.encoding = b"UTF-8"
+        commit.message = b"bad tree pointer\n"
+        r1.object_store.add_object(commit)
+        r1.refs[Ref(b"refs/heads/main")] = commit.id
+    finally:
+        r1.close()
+    buf1 = io.BytesIO()
+    with tarfile.open(fileobj=buf1, mode="w:gz") as tar:
+        tar.add(bad_tree_dir, arcname="workspace.git")
+    with pytest.raises(ValidationError) as err1:
+        git.import_archive(new_id("company"), buf1.getvalue())
+    assert err1.value.code == "invalid_workspace_archive"
+
+    # 3. Branch ref pointing directly to a Blob (instead of Commit) must be rejected on import.
+    bad_ref_dir = tmp_path / "branch_blob" / "workspace.git"
+    bad_ref_dir.mkdir(parents=True)
+    r2 = DulwichRepo.init_bare(str(bad_ref_dir))
+    try:
+        blob2 = Blob.from_string(b"not a commit")
+        r2.object_store.add_object(blob2)
+        r2.refs[Ref(b"refs/heads/main")] = blob2.id
+    finally:
+        r2.close()
+    buf2 = io.BytesIO()
+    with tarfile.open(fileobj=buf2, mode="w:gz") as tar:
+        tar.add(bad_ref_dir, arcname="workspace.git")
+    with pytest.raises(ValidationError) as err2:
+        git.import_archive(new_id("company"), buf2.getvalue())
+    assert err2.value.code == "invalid_workspace_archive"
+
+    # 4. Tree regular-file entry pointing to a Tree (instead of Blob) must be rejected on import.
+    bad_entry_dir = tmp_path / "reg_points_to_tree" / "workspace.git"
+    bad_entry_dir.mkdir(parents=True)
+    r3 = DulwichRepo.init_bare(str(bad_entry_dir))
+    try:
+        sub_tree = Tree()
+        r3.object_store.add_object(sub_tree)
+        root_tree = Tree()
+        root_tree.add(b"file.txt", 0o100644, sub_tree.id)
+        r3.object_store.add_object(root_tree)
+        commit3 = Commit()
+        commit3.tree = root_tree.id
+        commit3.parents = []
+        commit3.author = commit3.committer = b"Test <t@local>"
+        commit3.author_time = commit3.commit_time = 1_700_000_000
+        commit3.author_timezone = commit3.commit_timezone = 0
+        commit3.encoding = b"UTF-8"
+        commit3.message = b"reg to tree\n"
+        r3.object_store.add_object(commit3)
+        r3.refs[Ref(b"refs/heads/main")] = commit3.id
+    finally:
+        r3.close()
+    buf3 = io.BytesIO()
+    with tarfile.open(fileobj=buf3, mode="w:gz") as tar:
+        tar.add(bad_entry_dir, arcname="workspace.git")
+    with pytest.raises(ValidationError) as err3:
+        git.import_archive(new_id("company"), buf3.getvalue())
+    assert err3.value.code == "invalid_workspace_archive"

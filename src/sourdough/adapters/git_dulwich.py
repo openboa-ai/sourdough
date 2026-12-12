@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import bz2
+import gzip
 import io
 import lzma
 import pathlib
@@ -17,7 +19,7 @@ from typing import TYPE_CHECKING
 
 from dulwich.errors import FileFormatException, NotGitRepository, ObjectFormatException
 from dulwich.graph import find_merge_base
-from dulwich.objects import Blob, Commit, ObjectID, Tag, Tree
+from dulwich.objects import Blob, Commit, ObjectID, ShaFile, Tag, Tree
 from dulwich.refs import Ref, check_ref_format
 from dulwich.repo import Repo
 
@@ -945,6 +947,70 @@ def _write_archive_member_bounded(
     return written
 
 
+class _BoundedReadStream(io.BufferedIOBase):
+    """Decompressed byte-budget stream wrapper enforced underneath `tarfile` metadata parsing."""
+
+    def __init__(
+        self,
+        stream: io.BufferedIOBase | io.RawIOBase | io.BytesIO,
+        *,
+        max_bytes: int,
+    ) -> None:
+        self._stream = stream
+        self._remaining = max_bytes
+
+    def readable(self) -> bool:
+        return True
+
+    def read(self, size: int | None = -1) -> bytes:
+        if size == 0:
+            return b""
+        if size is None or size < 0:
+            chunks: list[bytes] = []
+            while True:
+                to_read = min(_GIT_ARCHIVE_CHUNK_BYTES, self._remaining + 1)
+                piece = self._stream.read(to_read)
+                if not piece:
+                    break
+                if len(piece) > self._remaining:
+                    raise PayloadTooLargeError(
+                        "workspace_archive_too_large",
+                        "Decompressed workspace Git archive exceeds maximum allowed size.",
+                    )
+                self._remaining -= len(piece)
+                chunks.append(piece)
+            return b"".join(chunks)
+        to_read = min(size, self._remaining + 1)
+        data = self._stream.read(to_read)
+        if not data:
+            return b""
+        if len(data) > self._remaining:
+            raise PayloadTooLargeError(
+                "workspace_archive_too_large",
+                "Decompressed workspace Git archive exceeds maximum allowed size.",
+            )
+        self._remaining -= len(data)
+        return data
+
+    def close(self) -> None:
+        self._stream.close()
+        super().close()
+
+
+def _open_decompressed_archive_stream(
+    archive_bytes: bytes,
+) -> io.BufferedIOBase | io.RawIOBase | io.BytesIO:
+    """Wrap compressed archive bytes in an incremental decompressor matching its magic header."""
+    raw = io.BytesIO(archive_bytes)
+    if archive_bytes.startswith(b"\x1f\x8b"):
+        return gzip.GzipFile(fileobj=raw, mode="rb")
+    if archive_bytes.startswith(b"BZh"):
+        return bz2.BZ2File(raw, mode="rb")
+    if archive_bytes.startswith(b"\xfd7zXZ\x00"):
+        return lzma.LZMAFile(raw, mode="rb")
+    return raw
+
+
 def _extract_bare_repo_archive(
     archive_bytes: bytes,
     dest_parent: pathlib.Path,
@@ -952,53 +1018,60 @@ def _extract_bare_repo_archive(
     max_total_bytes: int,
     max_git_objects: int,
 ) -> None:
-    """Stream-extract bare Git archive enforcing cumulative byte, member, and path caps."""
+    """Stream-extract bare Git archive enforcing decompressed-stream, member, and path caps."""
     max_members = max_git_objects + _GIT_ARCHIVE_METADATA_ENTRY_OVERHEAD
     member_count = 0
     total_bytes = 0
     try:
-        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:*") as tar:
-            while (member := tar.next()) is not None:
-                member_count += 1
-                if member_count > max_members:
-                    raise PayloadTooLargeError(
-                        "workspace_archive_too_many_members",
-                        f"Workspace Git archive exceeds {max_members} entries.",
-                    )
-                if member.issym() or member.islnk() or member.isdev() or member.isfifo():
-                    raise ValidationError(
-                        "unsafe_archive_entry", f"Unsafe archive entry: {member.name!r}"
-                    )
-                target, rel = _validate_archive_member_path(
-                    member.name, dest_parent, is_dir=member.isdir()
-                )
-                if member.isdir():
-                    target.mkdir(parents=True, exist_ok=True)
-                    continue
-                if not member.isreg():
-                    raise ValidationError(
-                        "unsafe_archive_entry",
-                        f"Unsupported archive entry type: {member.name!r}",
-                    )
-                remaining = max_total_bytes - total_bytes
-                if member.size < 0 or member.size > remaining:
-                    raise PayloadTooLargeError(
-                        "workspace_archive_too_large",
-                        "Decompressed workspace Git archive exceeds maximum allowed size.",
-                    )
-                fh = tar.extractfile(member)
-                if fh is None:
-                    raise ValidationError(
-                        "unsafe_archive_entry", f"Unreadable archive member: {member.name!r}"
-                    )
-                with fh:
-                    if rel.lower() == "config":
-                        # Drain untrusted config under byte cap; safe bare config replaces it.
-                        total_bytes += _drain_archive_member_bounded(fh, remaining_bytes=remaining)
-                    else:
-                        total_bytes += _write_archive_member_bounded(
-                            fh, target, remaining_bytes=remaining
+        raw_stream = _open_decompressed_archive_stream(archive_bytes)
+        bounded_stream = _BoundedReadStream(raw_stream, max_bytes=max_total_bytes)
+        try:
+            with tarfile.open(fileobj=bounded_stream, mode="r|") as tar:
+                while (member := tar.next()) is not None:
+                    member_count += 1
+                    if member_count > max_members:
+                        raise PayloadTooLargeError(
+                            "workspace_archive_too_many_members",
+                            f"Workspace Git archive exceeds {max_members} entries.",
                         )
+                    if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                        raise ValidationError(
+                            "unsafe_archive_entry", f"Unsafe archive entry: {member.name!r}"
+                        )
+                    target, rel = _validate_archive_member_path(
+                        member.name, dest_parent, is_dir=member.isdir()
+                    )
+                    if member.isdir():
+                        target.mkdir(parents=True, exist_ok=True)
+                        continue
+                    if not member.isreg():
+                        raise ValidationError(
+                            "unsafe_archive_entry",
+                            f"Unsupported archive entry type: {member.name!r}",
+                        )
+                    remaining = max_total_bytes - total_bytes
+                    if member.size < 0 or member.size > remaining:
+                        raise PayloadTooLargeError(
+                            "workspace_archive_too_large",
+                            "Decompressed workspace Git archive exceeds maximum allowed size.",
+                        )
+                    fh = tar.extractfile(member)
+                    if fh is None:
+                        raise ValidationError(
+                            "unsafe_archive_entry", f"Unreadable archive member: {member.name!r}"
+                        )
+                    with fh:
+                        if rel.lower() == "config":
+                            # Drain untrusted config under byte cap; safe bare config replaces it.
+                            total_bytes += _drain_archive_member_bounded(
+                                fh, remaining_bytes=remaining
+                            )
+                        else:
+                            total_bytes += _write_archive_member_bounded(
+                                fh, target, remaining_bytes=remaining
+                            )
+        finally:
+            bounded_stream.close()
     except (tarfile.TarError, EOFError, OSError, zlib.error, lzma.LZMAError, ValueError) as exc:
         raise ValidationError(
             "invalid_workspace_archive", f"Malformed workspace Git archive: {exc}"
@@ -1105,39 +1178,98 @@ def _collect_search_candidates_bounded(
     )
 
 
+def _expected_ref_object_types(ref_name: bytes) -> tuple[type[ShaFile], ...]:
+    if ref_name == b"HEAD" or ref_name.startswith(b"refs/heads/"):
+        return (Commit,)
+    return (Commit, Tag)
+
+
+def _assert_expected_git_type(
+    oid: ObjectID,
+    actual_type: type[ShaFile],
+    expected_types: tuple[type[ShaFile], ...],
+) -> None:
+    if not issubclass(actual_type, expected_types):
+        expected_names = "/".join(t.__name__ for t in expected_types)
+        raise ValidationError(
+            "invalid_workspace_archive",
+            f"Git object {oid.decode('ascii', errors='replace')} has type "
+            f"{actual_type.__name__}, expected {expected_names}.",
+        )
+
+
+def _enqueue_tree_edges(
+    tree_obj: Tree,
+    pending: list[tuple[ObjectID, tuple[type[ShaFile], ...]]],
+) -> None:
+    for entry in tree_obj.items():
+        if (
+            not entry.path
+            or entry.path in {b".", b".."}
+            or b"/" in entry.path
+            or b"\x00" in entry.path
+        ):
+            raise ValidationError(
+                "invalid_workspace_archive",
+                f"Unsafe Git tree entry name in imported archive: {entry.path!r}",
+            )
+        if stat.S_ISDIR(entry.mode):
+            pending.append((entry.sha, (Tree,)))
+        elif stat.S_ISREG(entry.mode):
+            pending.append((entry.sha, (Blob,)))
+        else:
+            raise ValidationError(
+                "git_unsupported_tree_entry",
+                f"Unsupported Git tree entry mode {oct(entry.mode)} in imported archive.",
+            )
+
+
+def _enqueue_git_object_edges(
+    obj: ShaFile,
+    pending: list[tuple[ObjectID, tuple[type[ShaFile], ...]]],
+) -> None:
+    if isinstance(obj, Commit):
+        pending.append((obj.tree, (Tree,)))
+        pending.extend((parent_oid, (Commit,)) for parent_oid in obj.parents)
+    elif isinstance(obj, Tree):
+        _enqueue_tree_edges(obj, pending)
+    elif isinstance(obj, Tag):
+        target_cls, target_oid = obj.object
+        if target_cls not in {Commit, Tag, Tree, Blob}:
+            raise ValidationError(
+                "invalid_workspace_archive",
+                f"Unsupported Git tag target type: {target_cls!r}",
+            )
+        pending.append((target_oid, (target_cls,)))
+    elif not isinstance(obj, Blob):
+        raise ValidationError(
+            "invalid_workspace_archive",
+            f"Unsupported Git object type in imported archive: {type(obj).__name__}",
+        )
+
+
 def _verify_reachable_git_objects(repo: Repo, *, max_git_objects: int) -> None:
-    """Walk all refs in `repo` and verify every reachable commit/tree/tag/blob exists and loads."""
-    visited: set[ObjectID] = set()
-    pending: list[ObjectID] = list(repo.refs.as_dict().values())
+    """Walk all refs in `repo` and validate every reachable edge's expected Git object type."""
+    verified_types: dict[ObjectID, type[ShaFile]] = {}
+    pending: list[tuple[ObjectID, tuple[type[ShaFile], ...]]] = [
+        (oid, _expected_ref_object_types(bytes(ref_name)))
+        for ref_name, oid in repo.refs.as_dict().items()
+    ]
     while pending:
-        oid = pending.pop()
-        if oid in visited:
+        oid, expected_types = pending.pop()
+        existing_type = verified_types.get(oid)
+        if existing_type is not None:
+            _assert_expected_git_type(oid, existing_type, expected_types)
             continue
-        visited.add(oid)
-        if len(visited) > max_git_objects:
+        obj = repo.object_store[oid]
+        _assert_expected_git_type(oid, type(obj), expected_types)
+        verified_types[oid] = type(obj)
+        if len(verified_types) > max_git_objects:
             raise PayloadTooLargeError(
                 "import_git_objects_exceeded",
                 f"Imported Git repository exceeds {max_git_objects} Git objects.",
             )
-        obj = repo.object_store[oid]
-        if isinstance(obj, Commit):
-            pending.append(obj.tree)
-            pending.extend(obj.parents)
-        elif isinstance(obj, Tree):
-            for entry in obj.items():
-                if not (stat.S_ISDIR(entry.mode) or stat.S_ISREG(entry.mode)):
-                    raise ValidationError(
-                        "git_unsupported_tree_entry",
-                        f"Unsupported Git tree entry mode {oct(entry.mode)} in imported archive.",
-                    )
-                pending.append(entry.sha)
-        elif isinstance(obj, Tag):
-            pending.append(obj.object[1])
-        elif not isinstance(obj, Blob):
-            raise ValidationError(
-                "invalid_workspace_archive",
-                f"Unsupported Git object type in imported archive: {type(obj).__name__}",
-            )
+        _enqueue_git_object_edges(obj, pending)
 
 
 def _verify_git_object_count_bounded(repo_path: pathlib.Path, *, max_git_objects: int) -> None:
