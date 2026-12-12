@@ -12,7 +12,7 @@ import signal
 import stat
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING, Final, NoReturn
 
 from sourdough.foundation.errors import (
     PayloadTooLargeError,
@@ -79,8 +79,39 @@ def _strip_unescaped_trailing_spaces(line: str) -> str:
     return line[:end]
 
 
+_POSIX_CHAR_CLASSES: Final[dict[str, str]] = {
+    "alnum": "0-9A-Za-z",
+    "alpha": "A-Za-z",
+    "ascii": r"\x00-\x7f",
+    "blank": " \t",
+    "cntrl": r"\x00-\x1f\x7f",
+    "digit": "0-9",
+    "graph": r"\x21-\x7e",
+    "lower": "a-z",
+    "print": r"\x20-\x7e",
+    "punct": r"!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~",
+    "space": r" \t\n\r\f\v",
+    "upper": "A-Z",
+    "word": "0-9A-Za-z_",
+    "xdigit": "0-9A-Fa-f",
+}
+
+
+def _match_posix_char_class(pattern: str, pos: int) -> tuple[str, int] | None:
+    """Match a POSIX character class `[:name:]` at `pos`, returning `(regex_chars, next_pos)`."""
+    if not pattern.startswith("[:", pos):
+        return None
+    close = pattern.find(":]", pos + 2)
+    if close == -1:
+        return None
+    chars = _POSIX_CHAR_CLASSES.get(pattern[pos + 2 : close])
+    if chars is None:
+        return None
+    return chars, close + 2
+
+
 def _compile_bracket_class(pattern: str, idx: int) -> tuple[str, int]:
-    """Compile one Git bracket class `[...]` honoring leading `]` and backslash escapes."""
+    """Compile one Git bracket class `[...]` honoring leading `]`, POSIX classes, and escapes."""
     length = len(pattern)
     cls_start = idx + 1
     neg = cls_start < length and pattern[cls_start] in {"!", "^"}
@@ -92,7 +123,11 @@ def _compile_bracket_class(pattern: str, idx: int) -> tuple[str, int]:
         if ch == "]" and not first:
             prefix = "^" if neg else ""
             return f"[{prefix}{''.join(chars)}]", pos + 1
-        if ch == "\\" and pos + 1 < length:
+        posix = _match_posix_char_class(pattern, pos)
+        if posix is not None:
+            chars.append(posix[0])
+            pos = posix[1]
+        elif ch == "\\" and pos + 1 < length:
             nxt = pattern[pos + 1]
             chars.append(f"\\{nxt}" if nxt in {"\\", "-", "[", "]", "^"} else nxt)
             pos += 2
@@ -109,19 +144,20 @@ def _glob_to_git_regex(pattern: str) -> re.Pattern[str]:
     idx = 0
     length = len(pattern)
     while idx < length:
+        at_seg_start = idx == 0 or pattern[idx - 1] == "/"
         if pattern[idx] == "\\":
             if idx + 1 < length:
                 out.append(re.escape(pattern[idx + 1]))
                 idx += 2
             else:
                 idx += 1
-        elif pattern.startswith("**/", idx):
+        elif at_seg_start and pattern.startswith("**/", idx):
             out.append("(?:.+/)?")
             idx += 3
         elif pattern.startswith("/**", idx) and idx + 3 == length:
-            out.append("(?:/.*)?")
+            out.append("/.+")
             idx += 3
-        elif pattern.startswith("**", idx):
+        elif at_seg_start and pattern.startswith("**", idx) and idx + 2 == length:
             out.append(".*")
             idx += 2
         elif pattern[idx] == "*":

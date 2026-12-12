@@ -206,9 +206,20 @@ def test_sandbox_fs_dir_symlink_descendants_backslash_brackets_gitignore_caps_an
         "trailing\\ \n"
         "[a\\-z].cfg\n"
         "\\#neg*\n"
-        "!\\#negkeep.txt\n",
+        "!\\#negkeep.txt\n"
+        "foo/**\n"
+        "!foo/keep.txt\n"
+        "[[:digit:]].num\n"
+        "[^[:digit:]].alpha\n",
         encoding="utf-8",
     )
+    (ws_br / "foo").mkdir()
+    (ws_br / "foo" / "drop.txt").write_bytes(b"ignored-foo-child")
+    (ws_br / "foo" / "keep.txt").write_bytes(b"kept-foo-negation")
+    (ws_br / "1.num").write_bytes(b"ignored-digit")
+    (ws_br / "a.num").write_bytes(b"kept-non-digit")
+    (ws_br / "x.alpha").write_bytes(b"ignored-neg-digit")
+    (ws_br / "9.alpha").write_bytes(b"kept-digit")
     (ws_br / "].txt").write_bytes(b"ignored-bracket")
     (ws_br / "a.txt").write_bytes(b"kept-txt")
     (ws_br / "a.log").write_bytes(b"ignored-neg-bracket")
@@ -236,6 +247,9 @@ def test_sandbox_fs_dir_symlink_descendants_backslash_brackets_gitignore_caps_an
         "trailing ",
         "-.cfg",
         "#negdrop.txt",
+        "foo/drop.txt",
+        "1.num",
+        "x.alpha",
     ):
         assert ignored_path not in paths_br
     assert {
@@ -245,6 +259,9 @@ def test_sandbox_fs_dir_symlink_descendants_backslash_brackets_gitignore_caps_an
         "trailing",
         "b.cfg",
         "#negkeep.txt",
+        "foo/keep.txt",
+        "a.num",
+        "9.alpha",
     } <= paths_br
 
     # 4. Oversized (>64 KiB) or >1024-line `.gitignore` aborts capture explicitly!
