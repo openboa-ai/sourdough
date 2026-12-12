@@ -150,7 +150,7 @@ def _build_oci_run_command(
         "-v",
         f"{rec.tmp_dir}:/tmp:rw",
     ]
-    if not argv or not argv[0]:
+    if not argv or not argv[0] or any("\x00" in arg for arg in argv):
         raise ValidationError("invalid_sandbox_argv", "Sandbox command argv must be non-empty.")
     for k, v in (env_non_secret or {}).items():
         if _ENV_KEY_RE.fullmatch(k) is None or "\x00" in v:
@@ -189,6 +189,21 @@ def _rmtree_force_writable(root: pathlib.Path) -> None:
 
     with contextlib.suppress(OSError):
         shutil.rmtree(root, onexc=_onexc)
+
+
+def _remove_sandbox_dir(root: pathlib.Path) -> None:
+    if root.is_symlink():
+        root.unlink(missing_ok=True)
+        return
+    if not root.exists():
+        return
+    blobs_dir = root / "blobs"
+    if blobs_dir.exists() and not blobs_dir.is_symlink():
+        for child in blobs_dir.iterdir():
+            with contextlib.suppress(OSError):
+                if not child.is_symlink():
+                    child.chmod(0o644)
+    _rmtree_force_writable(root)
 
 
 def _validate_sandbox_id(sandbox_id: str, work_root: pathlib.Path) -> pathlib.Path:
@@ -453,9 +468,9 @@ class LocalOciSandboxProvider:
                 remediation="Install/start the configured runtime, runsc, and XFS project quotas.",
             )
         root = _validate_sandbox_id(sandbox_id, self._work_root)
-        if sandbox_id in self._sandboxes or root.exists():
+        if sandbox_id in self._sandboxes or root.exists() or root.is_symlink():
             await self.destroy(sandbox_id)
-            if root.exists():
+            if root.exists() or root.is_symlink():
                 raise ConflictError(
                     "sandbox_already_exists",
                     f"Existing sandbox '{sandbox_id}' could not be cleaned up before re-creation.",
@@ -618,6 +633,7 @@ class LocalOciSandboxProvider:
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
             )
             exec_started = time.monotonic()
             bridge_task = (
@@ -641,7 +657,8 @@ class LocalOciSandboxProvider:
             raw_elapsed = min(float(timeout_seconds), max(0.01, time.monotonic() - exec_started))
             completed_normally = not timed_out and not cancelled
         finally:
-            exec_token.cancel("exec_finished")
+            if not exec_token.is_cancelled:
+                exec_token.cancel("exec_finished")
             if proc is not None and proc.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
                     proc.kill()
@@ -655,7 +672,7 @@ class LocalOciSandboxProvider:
                     with contextlib.suppress(asyncio.CancelledError, OSError, RuntimeError):
                         await bg
             confirmed_gone = True
-            if not completed_normally:
+            if proc is not None and not completed_normally:
                 confirmed_gone = await self._terminate_container(container_name)
             if confirmed_gone:
                 rec.active_container_names.discard(container_name)
@@ -665,8 +682,9 @@ class LocalOciSandboxProvider:
         stderr_text = err_b.decode("utf-8", errors="replace")
         if exec_token.reason == "sandbox_disk_quota_exceeded":
             stderr_text = f"{stderr_text}\nsandbox_disk_quota_exceeded".strip()
+        exit_code = -1 if proc is None or proc.returncode is None else int(proc.returncode)
         return ExecResult(
-            exit_code=int(proc.returncode or 0),
+            exit_code=exit_code,
             stdout=out_b.decode("utf-8", errors="replace"),
             stderr=stderr_text,
             timed_out=timed_out,
@@ -749,7 +767,7 @@ class LocalOciSandboxProvider:
         if not self._work_root.is_dir():
             return candidates
         for entry in sorted(self._work_root.iterdir(), key=lambda p: p.name):
-            if not entry.is_dir() or entry.name in candidates:
+            if entry.is_symlink() or not entry.is_dir() or entry.name in candidates:
                 continue
             if not _SANDBOX_ID_RE.fullmatch(entry.name):
                 continue
@@ -793,13 +811,7 @@ class LocalOciSandboxProvider:
             )
 
         self._sandboxes.pop(sandbox_id, None)
-        if root.exists():
-            blobs_dir = root / "blobs"
-            if blobs_dir.exists():
-                for child in blobs_dir.iterdir():
-                    with contextlib.suppress(OSError):
-                        child.chmod(0o644)
-            _rmtree_force_writable(root)
+        _remove_sandbox_dir(root)
 
     async def reap_orphans(
         self,
