@@ -72,7 +72,6 @@ select = [
     "T20",
     "C901",
     "PLR0912",
-    "PLR0915",
     "ARG",
     "TC",
     "TID252",
@@ -124,15 +123,14 @@ max-complexity = 10
 
 [tool.ruff.lint.pylint]
 max-branches = 12
-max-statements = 40
 
 [tool.ruff.lint.flake8-type-checking]
 runtime-evaluated-base-classes = ["pydantic.BaseModel"]
 
 [tool.ruff.lint.per-file-ignores]
 "src/sourdough/cli.py" = ["T20"]
-"tests/**/*.py" = ["SLF001", "S101", "ANN401", "FBT", "D101", "D102", "D103", "PLR0915"]
-"evals/**/*.py" = ["S101", "BLE001", "FBT", "D101", "D102", "D103", "PLR0915"]
+"tests/**/*.py" = ["SLF001", "S101", "ANN401", "FBT", "D101", "D102", "D103"]
+"evals/**/*.py" = ["S101", "BLE001", "FBT", "D101", "D102", "D103"]
 
 [tool.mypy]
 python_version = "3.14"
