@@ -32,7 +32,7 @@ from sourdough.security.budget import get_budget_window
 if TYPE_CHECKING:
     from sourdough.foundation.ports import BlobStore
     from sourdough.foundation.scrubbing import SecretScrubber
-    from sourdough.foundation.types import AgentPolicy, CompanyPolicy
+    from sourdough.foundation.types import AgentPolicy, CompanyPolicy, Provenance
     from sourdough.platform.db.runtime import SqlReadHandle, SqlWriteHandle
 
 _JSON_OBJECT_ADAPTER: Final[TypeAdapter[dict[str, JsonValue]]] = TypeAdapter(dict[str, JsonValue])
@@ -212,7 +212,7 @@ def _reconcile_stranded_waiting_proposal_session(
     trace_id: str,
     clock: Clock,
     scrubber: SecretScrubber | None,
-) -> None:
+) -> tuple[str, ...]:
     held_approved = tx.fetchone(
         "SELECT 1 AS hit FROM external_actions ea "
         "JOIN proposals p ON p.proposal_id = ea.proposal_id "
@@ -225,7 +225,7 @@ def _reconcile_stranded_waiting_proposal_session(
             f"Session '{ses.session_id}' is parked in waiting_proposal with an approved held "
             "external action; resolve or dispatch before steering.",
         )
-    transition_session_terminal(
+    _, sandboxes = transition_session_terminal(
         tx,
         session_id=ses.session_id,
         target_status="cancelled",
@@ -233,6 +233,7 @@ def _reconcile_stranded_waiting_proposal_session(
         clock=clock,
         scrubber=scrubber,
     )
+    return sandboxes
 
 
 def _create_steered_session_in_tx(
@@ -254,20 +255,24 @@ def _create_steered_session_in_tx(
         clock=clock,
     )
     sid = new_ses.session_id
-    if has_untrusted:
-        append_session_event(
-            tx,
-            session_id=sid,
-            event_type="compaction",
-            provenance="untrusted_external",
-            payload={
-                "kind": "task_provenance_carryover",
-                "task_id": task.task_id,
-                "task_description": task.description[:4096],
-            },
-            clock=clock,
-            scrubber=scrubber,
-        )
+    carry_prov: Provenance = "untrusted_external" if has_untrusted else "internal_workspace"
+    append_session_event(
+        tx,
+        session_id=sid,
+        event_type="compaction",
+        provenance=carry_prov,
+        payload={
+            "kind": "task_steer_carryover",
+            "task_id": task.task_id,
+            "task_title": task.title[:512],
+            "task_description": task.description[:4096],
+            "acceptance_criteria": (task.acceptance_criteria or "")[:2048],
+            "git_branch": task.git_branch,
+            "review_branch": task.review_branch,
+        },
+        clock=clock,
+        scrubber=scrubber,
+    )
     append_session_event(
         tx,
         session_id=sid,
@@ -293,6 +298,7 @@ def steer_task(
     max_child_result_bytes: int = 8192,
     blob_store: BlobStore | None = None,
     company_id: str | None = None,
+    sandboxes_to_destroy: list[str] | None = None,
 ) -> tuple[TaskRecord, str]:
     """Canonical human steer: fail closed on blockers/inactive owner, wake async or blocked."""
     clean_msg = message.strip()
@@ -327,13 +333,15 @@ def steer_task(
         (task_id,),
     )
     if active_row is not None and str(active_row["status"]) == "waiting_proposal":
-        _reconcile_stranded_waiting_proposal_session(
+        cancelled_sbx = _reconcile_stranded_waiting_proposal_session(
             tx,
             ses=get_session(tx, str(active_row["session_id"])),
             trace_id=trace_id,
             clock=clock,
             scrubber=scrubber,
         )
+        if sandboxes_to_destroy is not None and cancelled_sbx:
+            sandboxes_to_destroy.extend(cancelled_sbx)
         active_row = None
 
     if active_row is not None:
