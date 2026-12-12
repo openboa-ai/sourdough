@@ -746,6 +746,134 @@ def test_llm_gateway_cancellation_thinking_tokens_signatures_effort_and_permanen
         aborted = asyncio.run(_run_cancel())
         assert aborted.aborted is True
         assert deltas == []
+
+        # Cached input tokens priced separately (gpt-4o-mini: 200@150k + 1800@75k = 165).
+        responses_q.append(
+            (
+                200,
+                0.0,
+                {
+                    "output_text": "cached",
+                    "usage": {
+                        "input_tokens": 2000,
+                        "output_tokens": 0,
+                        "input_tokens_details": {"cached_tokens": 1800},
+                    },
+                },
+            )
+        )
+        r_cached = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="gpt-4o-mini",
+                    messages=(LlmMessage(role="user", content="hi"),),
+                    adapter_kind="openai-native",
+                    api_key="k",
+                    base_url=f"{base}/v1",
+                )
+            )
+        )
+        assert r_cached.cost_micros == 165
+
+        # Malformed/truncated tool arguments fail closed (aborted=True) while retaining usage!
+        responses_q.append(
+            (
+                200,
+                0.0,
+                {
+                    "choices": [
+                        {
+                            "finish_reason": "length",
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_trunc",
+                                        "function": {"name": "write", "arguments": '{"path": "a'},
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 1000, "completion_tokens": 500},
+                },
+            )
+        )
+        r_trunc = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="test-model",
+                    messages=(LlmMessage(role="user", content="write"),),
+                    adapter_kind="openai-compat",
+                    api_key="k",
+                    base_url=f"{base}/v1",
+                )
+            )
+        )
+        assert r_trunc.aborted is True
+        assert r_trunc.tool_calls == ()
+        assert r_trunc.input_tokens == 1000
+        assert r_trunc.output_tokens == 500
+        assert r_trunc.cost_micros == 200
+
+        # OpenAI Responses preserves encrypted reasoning items and replays them on next turn!
+        responses_q.append(
+            (
+                200,
+                0.0,
+                {
+                    "output": [
+                        {"type": "reasoning", "id": "rs_1", "encrypted_content": "enc_blob_123"},
+                        {
+                            "type": "function_call",
+                            "call_id": "fc_1",
+                            "name": "ping",
+                            "arguments": "{}",
+                        },
+                    ],
+                    "usage": {"input_tokens": 10, "output_tokens": 10},
+                },
+            )
+        )
+        r_rs = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="gpt-6-luna",
+                    messages=(LlmMessage(role="user", content="think"),),
+                    adapter_kind="openai-native",
+                    reasoning_effort="medium",
+                    api_key="k",
+                    base_url=f"{base}/v1",
+                )
+            )
+        )
+        assert r_rs.provider_opaque_json is not None
+        assert "enc_blob_123" in r_rs.provider_opaque_json
+        assert captured_bodies[-1].get("include") == ["reasoning.encrypted_content"]
+
+        # Nested MappingProxyType schemas normalize cleanly in estimate_max_cost_micros & payload!
+        from types import MappingProxyType
+
+        nested_schema = LlmToolSchema(
+            name="nested",
+            description="Nested immutable schema",
+            input_schema=MappingProxyType(
+                {
+                    "type": "object",
+                    "properties": MappingProxyType({"x": MappingProxyType({"type": "string"})}),
+                }
+            ),
+        )
+        assert (
+            gw.estimate_max_cost_micros(
+                LlmRequest(
+                    model="test-model",
+                    messages=(LlmMessage(role="user", content="hi"),),
+                    tools=(nested_schema,),
+                )
+            )
+            >= 1
+        )
     finally:
         srv.shutdown()
         srv.server_close()

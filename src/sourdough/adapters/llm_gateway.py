@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal
 from typing import TYPE_CHECKING
@@ -23,31 +24,55 @@ from sourdough.foundation.ports import (
     LlmToolCall,
     StreamDeltaCallback,
 )
+from sourdough.foundation.types import canonical_json_dumps
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine, Mapping, Sequence
+    from collections.abc import Coroutine, Sequence
 
     from sourdough.foundation.types import CancellationToken, JsonValue
 
 
 @dataclass(frozen=True, slots=True)
 class ModelRateCard:
-    """Exact USD micro-units per 1M tokens and per native search call."""
+    """Exact USD micro-units per 1M tokens (uncached/cached/output) and per native search call."""
 
     input_micros_per_1m: int
     output_micros_per_1m: int
     native_search_micros: int = 10_000
+    cached_input_micros_per_1m: int | None = None
 
 
 DEFAULT_RATE_CARDS: dict[str, ModelRateCard] = {
-    "gpt-6-luna": ModelRateCard(input_micros_per_1m=250_000, output_micros_per_1m=2_000_000),
-    "gpt-6.2-sol": ModelRateCard(input_micros_per_1m=2_500_000, output_micros_per_1m=15_000_000),
-    "gpt-4o-mini": ModelRateCard(input_micros_per_1m=150_000, output_micros_per_1m=600_000),
-    "claude-sonnet-4": ModelRateCard(
-        input_micros_per_1m=3_000_000, output_micros_per_1m=15_000_000
+    "gpt-6-luna": ModelRateCard(
+        input_micros_per_1m=250_000,
+        output_micros_per_1m=2_000_000,
+        cached_input_micros_per_1m=125_000,
     ),
-    "gemini-2.5-flash": ModelRateCard(input_micros_per_1m=150_000, output_micros_per_1m=600_000),
-    "test-model": ModelRateCard(input_micros_per_1m=100_000, output_micros_per_1m=200_000),
+    "gpt-6.2-sol": ModelRateCard(
+        input_micros_per_1m=2_500_000,
+        output_micros_per_1m=15_000_000,
+        cached_input_micros_per_1m=1_250_000,
+    ),
+    "gpt-4o-mini": ModelRateCard(
+        input_micros_per_1m=150_000,
+        output_micros_per_1m=600_000,
+        cached_input_micros_per_1m=75_000,
+    ),
+    "claude-sonnet-4": ModelRateCard(
+        input_micros_per_1m=3_000_000,
+        output_micros_per_1m=15_000_000,
+        cached_input_micros_per_1m=300_000,
+    ),
+    "gemini-2.5-flash": ModelRateCard(
+        input_micros_per_1m=150_000,
+        output_micros_per_1m=600_000,
+        cached_input_micros_per_1m=37_500,
+    ),
+    "test-model": ModelRateCard(
+        input_micros_per_1m=100_000,
+        output_micros_per_1m=200_000,
+        cached_input_micros_per_1m=50_000,
+    ),
 }
 
 
@@ -57,11 +82,21 @@ def calculate_exact_cost_micros(
     input_tokens: int,
     output_tokens: int,
     native_search_calls: int = 0,
+    cached_input_tokens: int = 0,
 ) -> int:
     """Compute exact integer USD micro-units using `Decimal` `ROUND_CEILING` (`>= 1` if > 0)."""
-    in_cost = (Decimal(max(0, input_tokens)) * Decimal(rate.input_micros_per_1m)) / Decimal(
-        1_000_000
+    total_in = max(0, input_tokens)
+    cached_in = max(0, min(cached_input_tokens, total_in))
+    uncached_in = total_in - cached_in
+    cached_rate = (
+        rate.cached_input_micros_per_1m
+        if rate.cached_input_micros_per_1m is not None
+        else rate.input_micros_per_1m
     )
+    in_cost = (
+        Decimal(uncached_in) * Decimal(rate.input_micros_per_1m)
+        + Decimal(cached_in) * Decimal(cached_rate)
+    ) / Decimal(1_000_000)
     out_cost = (Decimal(max(0, output_tokens)) * Decimal(rate.output_micros_per_1m)) / Decimal(
         1_000_000,
     )
@@ -114,7 +149,7 @@ class ProviderNativeLlmGateway:
                 24
                 + len(tc.tool_call_id.encode("utf-8"))
                 + len(tc.name.encode("utf-8"))
-                + len(json.dumps(dict(tc.arguments), sort_keys=True).encode("utf-8"))
+                + len(canonical_json_dumps(tc.arguments).encode("utf-8"))
                 for tc in m.tool_calls
             )
             for m in request.messages
@@ -123,7 +158,7 @@ class ProviderNativeLlmGateway:
             64
             + len(t.name.encode("utf-8"))
             + len(t.description.encode("utf-8"))
-            + len(json.dumps(dict(t.input_schema), sort_keys=True).encode("utf-8"))
+            + len(canonical_json_dumps(t.input_schema).encode("utf-8"))
             for t in request.tools
         )
         bounded_native = (
@@ -167,7 +202,9 @@ class ProviderNativeLlmGateway:
         else:
             coro = self._call_openai(request, rate, cancel_token=cancel_token)
         resp = await _await_with_cancellation(coro, cancel_token=cancel_token)
-        if resp.aborted or (cancel_token is not None and cancel_token.is_cancelled):
+        if resp.aborted:
+            return resp
+        if cancel_token is not None and cancel_token.is_cancelled:
             return _aborted_response()
         if on_delta is not None and resp.text:
             await on_delta(resp.text)
@@ -262,19 +299,37 @@ class ProviderNativeLlmGateway:
         usage = raw_usage if isinstance(raw_usage, dict) else {}
         in_tok = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
         out_tok = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
-        text, calls = _parse_openai_output(data)
+        in_details = usage.get("input_tokens_details") or usage.get("prompt_tokens_details")
+        cached_tok = (
+            int(in_details.get("cached_tokens") or 0) if isinstance(in_details, dict) else 0
+        )
         search_calls = _count_openai_native_search_calls(data)
+        cost_micros = calculate_exact_cost_micros(
+            rate=rate,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            native_search_calls=search_calls,
+            cached_input_tokens=cached_tok,
+        )
+        try:
+            text, calls, opaque_json = _parse_openai_output(data)
+        except _MalformedToolArgumentsError:
+            return LlmResponse(
+                text="",
+                tool_calls=(),
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cost_micros=cost_micros,
+                aborted=True,
+                native_search_calls=search_calls,
+            )
         return LlmResponse(
             text=text,
             tool_calls=calls,
             input_tokens=in_tok,
             output_tokens=out_tok,
-            cost_micros=calculate_exact_cost_micros(
-                rate=rate,
-                input_tokens=in_tok,
-                output_tokens=out_tok,
-                native_search_calls=search_calls,
-            ),
+            cost_micros=cost_micros,
+            provider_opaque_json=opaque_json,
             native_search_calls=search_calls,
         )
 
@@ -301,21 +356,36 @@ class ProviderNativeLlmGateway:
         )
         raw_usage = data.get("usage")
         usage = raw_usage if isinstance(raw_usage, dict) else {}
-        in_tok = int(usage.get("input_tokens") or 0)
+        uncached_in = int(usage.get("input_tokens") or 0)
+        cached_tok = int(usage.get("cache_read_input_tokens") or 0)
+        in_tok = uncached_in + cached_tok
         out_tok = int(usage.get("output_tokens") or 0)
-        text, calls = _parse_anthropic_output(data)
         search_calls = _count_anthropic_native_search_calls(data)
+        cost_micros = calculate_exact_cost_micros(
+            rate=rate,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            native_search_calls=search_calls,
+            cached_input_tokens=cached_tok,
+        )
+        try:
+            text, calls = _parse_anthropic_output(data)
+        except _MalformedToolArgumentsError:
+            return LlmResponse(
+                text="",
+                tool_calls=(),
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cost_micros=cost_micros,
+                aborted=True,
+                native_search_calls=search_calls,
+            )
         return LlmResponse(
             text=text,
             tool_calls=calls,
             input_tokens=in_tok,
             output_tokens=out_tok,
-            cost_micros=calculate_exact_cost_micros(
-                rate=rate,
-                input_tokens=in_tok,
-                output_tokens=out_tok,
-                native_search_calls=search_calls,
-            ),
+            cost_micros=cost_micros,
             native_search_calls=search_calls,
         )
 
@@ -343,22 +413,36 @@ class ProviderNativeLlmGateway:
         raw_meta = data.get("usageMetadata")
         meta = raw_meta if isinstance(raw_meta, dict) else {}
         in_tok = int(meta.get("promptTokenCount") or 0)
+        cached_tok = int(meta.get("cachedContentTokenCount") or 0)
         out_tok = int(meta.get("candidatesTokenCount") or 0) + int(
             meta.get("thoughtsTokenCount") or 0
         )
-        text, calls, opaque_json = _parse_google_output(data)
         search_calls = _count_google_native_search_calls(data)
+        cost_micros = calculate_exact_cost_micros(
+            rate=rate,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            native_search_calls=search_calls,
+            cached_input_tokens=cached_tok,
+        )
+        try:
+            text, calls, opaque_json = _parse_google_output(data)
+        except _MalformedToolArgumentsError:
+            return LlmResponse(
+                text="",
+                tool_calls=(),
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cost_micros=cost_micros,
+                aborted=True,
+                native_search_calls=search_calls,
+            )
         return LlmResponse(
             text=text,
             tool_calls=calls,
             input_tokens=in_tok,
             output_tokens=out_tok,
-            cost_micros=calculate_exact_cost_micros(
-                rate=rate,
-                input_tokens=in_tok,
-                output_tokens=out_tok,
-                native_search_calls=search_calls,
-            ),
+            cost_micros=cost_micros,
             provider_opaque_json=opaque_json,
             native_search_calls=search_calls,
         )
@@ -431,27 +515,67 @@ async def _await_with_cancellation(
             await asyncio.gather(cancel_task, return_exceptions=True)
 
 
+class _MalformedToolArgumentsError(Exception):
+    """Raised when an upstream provider emits truncated or non-object tool arguments."""
+
+
 def _to_json_value(val: object) -> JsonValue:
     if val is None or isinstance(val, (bool, int, float, str)):
         return val
-    if isinstance(val, list):
+    if isinstance(val, (list, tuple)):
         return [_to_json_value(item) for item in val]
-    if isinstance(val, dict):
+    if isinstance(val, Mapping):
         return {str(k): _to_json_value(v) for k, v in val.items()}
     return str(val)
 
 
+def _normalize_json_mapping(raw: Mapping[str, object]) -> dict[str, JsonValue]:
+    return {str(k): _to_json_value(v) for k, v in raw.items()}
+
+
 def _safe_json_object(raw: object) -> dict[str, JsonValue]:
-    if isinstance(raw, dict):
-        return {str(k): _to_json_value(v) for k, v in raw.items()}
+    if isinstance(raw, Mapping):
+        return _normalize_json_mapping(raw)
     if isinstance(raw, str):
         try:
             parsed = json.loads(raw)
         except json.JSONDecodeError:
             return {}
         if isinstance(parsed, dict):
-            return {str(k): _to_json_value(v) for k, v in parsed.items()}
+            return _normalize_json_mapping(parsed)
     return {}
+
+
+def _parse_tool_arguments(raw: object) -> dict[str, JsonValue]:
+    """Strictly parse tool-call arguments as a JSON object; fail closed on truncation."""
+    if isinstance(raw, Mapping):
+        return _normalize_json_mapping(raw)
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise _MalformedToolArgumentsError("Malformed JSON in tool arguments.") from exc
+        if isinstance(parsed, dict):
+            return _normalize_json_mapping(parsed)
+    raise _MalformedToolArgumentsError("Tool arguments must be a JSON object.")
+
+
+def _extract_openai_opaque_output(raw_opaque: str | None) -> list[dict[str, object]] | None:
+    if not raw_opaque:
+        return None
+    try:
+        opaque = json.loads(raw_opaque)
+    except json.JSONDecodeError:
+        return None
+    if (
+        isinstance(opaque, dict)
+        and opaque.get("adapter") == "openai-native"
+        and isinstance(opaque.get("output"), list)
+        and opaque["output"]
+    ):
+        items = [dict(item) for item in opaque["output"] if isinstance(item, dict)]
+        return items or None
+    return None
 
 
 def _serialize_openai_responses_input(
@@ -460,6 +584,10 @@ def _serialize_openai_responses_input(
     items: list[dict[str, object]] = []
     for m in messages:
         if m.role == "assistant":
+            replayed = _extract_openai_opaque_output(m.provider_opaque_json)
+            if replayed is not None:
+                items.extend(replayed)
+                continue
             if m.content:
                 items.append({"role": "assistant", "content": m.content})
             items.extend(
@@ -467,7 +595,7 @@ def _serialize_openai_responses_input(
                     "type": "function_call",
                     "call_id": tc.tool_call_id,
                     "name": tc.name,
-                    "arguments": json.dumps(dict(tc.arguments), sort_keys=True),
+                    "arguments": canonical_json_dumps(tc.arguments),
                 }
                 for tc in m.tool_calls
             )
@@ -491,7 +619,7 @@ def _build_openai_responses_payload(request: LlmRequest) -> dict[str, object]:
             "type": "function",
             "name": t.name,
             "description": t.description,
-            "parameters": dict(t.input_schema),
+            "parameters": _normalize_json_mapping(t.input_schema),
         }
         for t in request.tools
         if not (use_native_search and t.name == "web_search")
@@ -509,6 +637,7 @@ def _build_openai_responses_payload(request: LlmRequest) -> dict[str, object]:
     effort = _validate_reasoning_effort(request.reasoning_effort)
     if effort is not None and effort != "none":
         payload["reasoning"] = {"effort": effort}
+        payload["include"] = ["reasoning.encrypted_content"]
     return payload
 
 
@@ -529,7 +658,7 @@ def _serialize_openai_chat_messages(
                         "type": "function",
                         "function": {
                             "name": tc.name,
-                            "arguments": json.dumps(dict(tc.arguments), sort_keys=True),
+                            "arguments": canonical_json_dumps(tc.arguments),
                         },
                     }
                     for tc in m.tool_calls
@@ -559,7 +688,7 @@ def _build_openai_chat_payload(request: LlmRequest) -> dict[str, object]:
                 "function": {
                     "name": t.name,
                     "description": t.description,
-                    "parameters": dict(t.input_schema),
+                    "parameters": _normalize_json_mapping(t.input_schema),
                 },
             }
             for t in request.tools
@@ -601,7 +730,7 @@ def _build_anthropic_payload(request: LlmRequest) -> dict[str, object]:
                     "type": "tool_use",
                     "id": tc.tool_call_id,
                     "name": tc.name,
-                    "input": dict(tc.arguments),
+                    "input": _normalize_json_mapping(tc.arguments),
                 }
                 for tc in m.tool_calls
             )
@@ -634,7 +763,7 @@ def _build_anthropic_payload(request: LlmRequest) -> dict[str, object]:
         {
             "name": t.name,
             "description": t.description,
-            "input_schema": dict(t.input_schema),
+            "input_schema": _normalize_json_mapping(t.input_schema),
         }
         for t in request.tools
         if not (use_native_search and t.name == "web_search")
@@ -671,7 +800,7 @@ def _parse_anthropic_output(data: Mapping[str, object]) -> tuple[str, tuple[LlmT
                     LlmToolCall(
                         tool_call_id=str(block.get("id", "")),
                         name=str(block.get("name", "")),
-                        arguments=_safe_json_object(block.get("input")),
+                        arguments=_parse_tool_arguments(block.get("input")),
                     )
                 )
     return "".join(text_parts), tuple(calls)
@@ -731,7 +860,10 @@ def _google_assistant_parts(
         parts.append({"text": m.content})
     for tc in m.tool_calls:
         call_id_to_name[tc.tool_call_id] = tc.name
-        fc_obj: dict[str, object] = {"name": tc.name, "args": dict(tc.arguments)}
+        fc_obj: dict[str, object] = {
+            "name": tc.name,
+            "args": _normalize_json_mapping(tc.arguments),
+        }
         if tc.tool_call_id:
             fc_obj["id"] = tc.tool_call_id
         parts.append({"functionCall": fc_obj})
@@ -788,7 +920,7 @@ def _build_google_payload(request: LlmRequest) -> dict[str, object]:
                     {
                         "name": t.name,
                         "description": t.description,
-                        "parameters": dict(t.input_schema),
+                        "parameters": _normalize_json_mapping(t.input_schema),
                     }
                     for t in request.tools
                 ]
@@ -824,7 +956,7 @@ def _parse_google_output(
                         LlmToolCall(
                             tool_call_id=str(fc.get("id") or f"google_call_{idx}"),
                             name=str(fc.get("name", "")),
-                            arguments=_safe_json_object(fc.get("args")),
+                            arguments=_parse_tool_arguments(fc.get("args")),
                         )
                     )
     opaque_json = (
@@ -835,48 +967,59 @@ def _parse_google_output(
     return "".join(text_parts), tuple(calls), opaque_json
 
 
-def _parse_chat_choices(choices: list[object]) -> tuple[str, tuple[LlmToolCall, ...]]:
+def _parse_chat_choices(
+    choices: list[object],
+) -> tuple[str, tuple[LlmToolCall, ...], str | None]:
     text_parts: list[str] = []
     calls: list[LlmToolCall] = []
     first = choices[0]
     msg = first.get("message", {}) if isinstance(first, dict) else {}
     if not isinstance(msg, dict):
-        return "", ()
+        return "", (), None
     if isinstance(msg.get("content"), str):
         text_parts.append(msg["content"])
     for tc in msg.get("tool_calls") or ():
         if not isinstance(tc, dict):
             continue
         fn = tc.get("function", {})
-        args_raw = fn.get("arguments", "{}") if isinstance(fn, dict) else "{}"
+        args_raw = fn.get("arguments") if isinstance(fn, dict) else None
         calls.append(
             LlmToolCall(
                 tool_call_id=str(tc.get("id", "")),
                 name=str(fn.get("name", "")) if isinstance(fn, dict) else "",
-                arguments=_safe_json_object(args_raw),
+                arguments=_parse_tool_arguments(args_raw),
             ),
         )
-    return "".join(text_parts), tuple(calls)
+    return "".join(text_parts), tuple(calls), None
 
 
-def _parse_responses_items(data: Mapping[str, object]) -> tuple[str, tuple[LlmToolCall, ...]]:
+def _parse_responses_items(
+    data: Mapping[str, object],
+) -> tuple[str, tuple[LlmToolCall, ...], str | None]:
     text_parts: list[str] = []
     calls: list[LlmToolCall] = []
+    opaque_items: list[dict[str, object]] = []
+    has_reasoning = False
     output_items = data.get("output")
     if isinstance(output_items, list):
         for item in output_items:
             if not isinstance(item, dict):
                 continue
             item_type = item.get("type")
-            if item_type == "function_call":
+            if item_type == "reasoning":
+                has_reasoning = True
+                opaque_items.append(item)
+            elif item_type == "function_call":
+                opaque_items.append(item)
                 calls.append(
                     LlmToolCall(
                         tool_call_id=str(item.get("call_id") or item.get("id") or ""),
                         name=str(item.get("name", "")),
-                        arguments=_safe_json_object(item.get("arguments")),
+                        arguments=_parse_tool_arguments(item.get("arguments")),
                     ),
                 )
             elif item_type == "message":
+                opaque_items.append(item)
                 text_parts.extend(
                     part["text"]
                     for part in (item.get("content") or ())
@@ -884,10 +1027,17 @@ def _parse_responses_items(data: Mapping[str, object]) -> tuple[str, tuple[LlmTo
                 )
     if not text_parts and isinstance(data.get("output_text"), str):
         text_parts.append(str(data["output_text"]))
-    return "".join(text_parts), tuple(calls)
+    opaque_json = (
+        json.dumps({"adapter": "openai-native", "output": opaque_items}, separators=(",", ":"))
+        if has_reasoning and opaque_items
+        else None
+    )
+    return "".join(text_parts), tuple(calls), opaque_json
 
 
-def _parse_openai_output(data: Mapping[str, object]) -> tuple[str, tuple[LlmToolCall, ...]]:
+def _parse_openai_output(
+    data: Mapping[str, object],
+) -> tuple[str, tuple[LlmToolCall, ...], str | None]:
     choices = data.get("choices")
     if isinstance(choices, list) and choices:
         return _parse_chat_choices(choices)
