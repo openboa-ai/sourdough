@@ -1241,3 +1241,123 @@ def test_partial_stream_usage_preserved_on_cancel_and_native_search_pricing_rese
         srv.shutdown()
         srv.server_close()
         th.join(timeout=3.0)
+
+
+def test_sse_transport_disconnect_preserves_usage_and_openai_refusals_preserved() -> None:
+    """Verify mid-stream transport failure keeps measured spend and OpenAI refusals survive."""
+    from sourdough.adapters.llm_gateway import DEFAULT_RATE_CARDS, _parse_openai_output
+
+    # 1. OpenAI Responses & Chat Completions refusal payloads preserve refusal text canonically.
+    resp_text, resp_calls, _ = _parse_openai_output(
+        {
+            "output": [
+                {
+                    "type": "message",
+                    "content": [{"type": "refusal", "refusal": "Cannot fulfill unsafe request."}],
+                }
+            ]
+        }
+    )
+    assert resp_text == "Cannot fulfill unsafe request."
+    assert resp_calls == ()
+
+    chat_text, chat_calls, _ = _parse_openai_output(
+        {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "refusal": "Policy refusal explanation.",
+                    }
+                }
+            ]
+        }
+    )
+    assert chat_text == "Policy refusal explanation."
+    assert chat_calls == ()
+
+    # 2. Anthropic SSE read timeout after message_start returns aborted=True preserving spend.
+    release_hang = threading.Event()
+
+    class _TimeoutAfterUsageHandler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            if self.path.endswith("/chat/completions"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(
+                    b'data: {"choices":[{"delta":{"refusal":"Refused via SSE."}}]}\n\n'
+                    b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],'
+                    b'"usage":{"prompt_tokens":10,"completion_tokens":5}}\n\n'
+                    b"data: [DONE]\n\n"
+                )
+                self.wfile.flush()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(
+                b'data: {"type":"message_start","message":{"usage":{"input_tokens":1000}}}\n\n'
+            )
+            self.wfile.flush()
+            release_hang.wait(timeout=5.0)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _TimeoutAfterUsageHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        deltas: list[str] = []
+
+        async def _collect(chunk: str) -> None:
+            deltas.append(chunk)
+
+        gw_chat = ProviderNativeLlmGateway(timeout_seconds=5.0)
+        res_refusal = asyncio.run(
+            gw_chat.complete(
+                LlmRequest(
+                    model="gpt-4o-mini",
+                    messages=(LlmMessage(role="user", content="nope"),),
+                    adapter_kind="openai-compat",
+                    api_key="k",
+                    base_url=f"http://127.0.0.1:{port}/v1",
+                ),
+                on_delta=_collect,
+            )
+        )
+        assert res_refusal.aborted is False
+        assert res_refusal.text == "Refused via SSE."
+        assert "".join(deltas) == "Refused via SSE."
+
+        gw_short = ProviderNativeLlmGateway(timeout_seconds=0.3)
+        res_drop = asyncio.run(
+            gw_short.complete(
+                LlmRequest(
+                    model="claude-sonnet-4",
+                    messages=(LlmMessage(role="user", content="hi"),),
+                    adapter_kind="anthropic-native",
+                    api_key="k",
+                    base_url=f"http://127.0.0.1:{port}/v1",
+                ),
+                on_delta=_collect,
+            )
+        )
+        assert res_drop.aborted is True
+        assert res_drop.tool_calls == ()
+        assert res_drop.input_tokens == 1000
+        assert res_drop.cost_micros == calculate_exact_cost_micros(
+            rate=DEFAULT_RATE_CARDS["claude-sonnet-4"],
+            input_tokens=1000,
+            output_tokens=0,
+        )
+    finally:
+        release_hang.set()
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=3.0)

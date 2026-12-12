@@ -26,6 +26,10 @@ class PartialStreamUsage:
     cached_input_tokens: int = 0
     native_search_calls: int = 0
 
+    def has_usage(self) -> bool:
+        """Return True once authoritative billed tokens or native searches were observed."""
+        return self.input_tokens > 0 or self.output_tokens > 0 or self.native_search_calls > 0
+
 
 def _nonneg_int(val: object) -> int:
     return max(0, val) if isinstance(val, int) and not isinstance(val, bool) else 0
@@ -243,7 +247,9 @@ async def _consume_openai_responses_sse(
         resp, max_bytes=max_bytes, error_prefix=error_prefix, cancel_token=cancel_token
     ):
         ev_type = ev.get("type")
-        if ev_type == "response.output_text.delta" and isinstance(ev.get("delta"), str):
+        if ev_type in {"response.output_text.delta", "response.refusal.delta"} and isinstance(
+            ev.get("delta"), str
+        ):
             await _emit_delta(str(ev["delta"]), on_delta=on_delta, cancel_token=cancel_token)
         elif ev_type == "response.output_item.done":
             item = ev.get("item")
@@ -308,6 +314,47 @@ def _accumulate_chat_tool_deltas(
                 slot["arguments"] += fn_args
 
 
+def _extract_chat_delta_chunks(
+    delta: dict[str, object],
+    text_parts: list[str],
+    refusal_parts: list[str],
+    tool_acc: dict[int, dict[str, str]],
+) -> list[str]:
+    chunks: list[str] = []
+    content = delta.get("content")
+    if isinstance(content, str) and content:
+        text_parts.append(content)
+        chunks.append(content)
+    refusal = delta.get("refusal")
+    if isinstance(refusal, str) and refusal:
+        refusal_parts.append(refusal)
+        chunks.append(refusal)
+    _accumulate_chat_tool_deltas(tool_acc, delta.get("tool_calls"))
+    return chunks
+
+
+def _finalize_chat_sse_payload(
+    text_parts: list[str],
+    refusal_parts: list[str],
+    tool_acc: dict[int, dict[str, str]],
+    usage: dict[str, object],
+) -> dict[str, object]:
+    tool_calls = [
+        {
+            "id": slot["id"],
+            "type": "function",
+            "function": {"name": slot["name"], "arguments": slot["arguments"]},
+        }
+        for _, slot in sorted(tool_acc.items())
+    ]
+    msg: dict[str, object] = {"role": "assistant", "content": "".join(text_parts)}
+    if refusal_parts:
+        msg["refusal"] = "".join(refusal_parts)
+    if tool_calls:
+        msg["tool_calls"] = tool_calls
+    return {"choices": [{"message": msg}], "usage": usage}
+
+
 async def _consume_openai_chat_sse(
     resp: httpx.Response,
     *,
@@ -318,6 +365,7 @@ async def _consume_openai_chat_sse(
     partial_usage: PartialStreamUsage | None = None,
 ) -> dict[str, object]:
     text_parts: list[str] = []
+    refusal_parts: list[str] = []
     tool_acc: dict[int, dict[str, str]] = {}
     usage: dict[str, object] = {}
     saw_finish = False
@@ -338,27 +386,12 @@ async def _consume_openai_chat_sse(
         if choices[0].get("finish_reason") is not None:
             saw_finish = True
         delta = choices[0].get("delta")
-        if not isinstance(delta, dict):
-            continue
-        content = delta.get("content")
-        if isinstance(content, str) and content:
-            text_parts.append(content)
-            await _emit_delta(content, on_delta=on_delta, cancel_token=cancel_token)
-        _accumulate_chat_tool_deltas(tool_acc, delta.get("tool_calls"))
+        if isinstance(delta, dict):
+            for chunk in _extract_chat_delta_chunks(delta, text_parts, refusal_parts, tool_acc):
+                await _emit_delta(chunk, on_delta=on_delta, cancel_token=cancel_token)
     if saw_error or not saw_finish:
         return {"choices": [], "usage": usage, "_stream_aborted": True}
-    tool_calls = [
-        {
-            "id": slot["id"],
-            "type": "function",
-            "function": {"name": slot["name"], "arguments": slot["arguments"]},
-        }
-        for _, slot in sorted(tool_acc.items())
-    ]
-    msg: dict[str, object] = {"role": "assistant", "content": "".join(text_parts)}
-    if tool_calls:
-        msg["tool_calls"] = tool_calls
-    return {"choices": [{"message": msg}], "usage": usage}
+    return _finalize_chat_sse_payload(text_parts, refusal_parts, tool_acc, usage)
 
 
 def _safe_block_index(ev: dict[str, object]) -> int:

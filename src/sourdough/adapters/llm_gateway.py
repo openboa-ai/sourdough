@@ -226,12 +226,17 @@ class ProviderNativeLlmGateway:
                 coro = self._call_openai(
                     request, rate, cancel_token=cancel_token, on_delta=on_delta
                 )
-            resp = await _await_with_cancellation(
-                coro,
-                cancel_token=cancel_token,
-                rate=rate,
-                partial_usage=partial_usage,
-            )
+            try:
+                resp = await _await_with_cancellation(
+                    coro,
+                    cancel_token=cancel_token,
+                    rate=rate,
+                    partial_usage=partial_usage,
+                )
+            except httpx.HTTPError, OSError, TimeoutError:
+                if partial_usage.has_usage():
+                    return _aborted_response(rate=rate, partial_usage=partial_usage)
+                raise
         finally:
             _ACTIVE_PARTIAL_USAGE.reset(usage_token)
         if resp.aborted:
@@ -1133,8 +1138,10 @@ def _parse_chat_choices(
     msg = first.get("message", {}) if isinstance(first, dict) else {}
     if not isinstance(msg, dict):
         return "", (), None
-    if isinstance(msg.get("content"), str):
+    if isinstance(msg.get("content"), str) and msg["content"]:
         text_parts.append(msg["content"])
+    if isinstance(msg.get("refusal"), str) and msg["refusal"]:
+        text_parts.append(msg["refusal"])
     for tc in msg.get("tool_calls") or ():
         if not isinstance(tc, dict):
             continue
@@ -1148,6 +1155,21 @@ def _parse_chat_choices(
             ),
         )
     return "".join(text_parts), tuple(calls), None
+
+
+def _extract_responses_message_parts(item: Mapping[str, object]) -> list[str]:
+    parts: list[str] = []
+    raw_content = item.get("content")
+    if not isinstance(raw_content, list):
+        return parts
+    for part in raw_content:
+        if not isinstance(part, dict):
+            continue
+        if isinstance(part.get("text"), str) and part["text"]:
+            parts.append(part["text"])
+        elif isinstance(part.get("refusal"), str) and part["refusal"]:
+            parts.append(part["refusal"])
+    return parts
 
 
 def _parse_responses_items(
@@ -1177,11 +1199,7 @@ def _parse_responses_items(
                 )
             elif item_type == "message":
                 opaque_items.append(item)
-                text_parts.extend(
-                    part["text"]
-                    for part in (item.get("content") or ())
-                    if isinstance(part, dict) and isinstance(part.get("text"), str)
-                )
+                text_parts.extend(_extract_responses_message_parts(item))
     if not text_parts and isinstance(data.get("output_text"), str):
         text_parts.append(str(data["output_text"]))
     opaque_json = (
