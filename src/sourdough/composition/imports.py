@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from pydantic import ValidationError as PydanticValidationError
 
 from sourdough.company.agents import create_agent, pause_agent
+from sourdough.company.export_bundle import MAX_BUNDLE_DECOMPRESSED_RATIO
 from sourdough.company.triggers import (
     create_trigger,
     pause_trigger,
@@ -916,7 +917,16 @@ def import_company_bundle(
     build_mounted: MountBuilder,
 ) -> dict[str, object]:
     """Import a declarative or snapshot `.tar.gz` bundle in paused state with fresh `node.key`."""
-    members = safe_extract_tar_members(bundle_bytes, max_total_bytes=config.max_import_bundle_bytes)
+    if len(bundle_bytes) > config.max_import_bundle_bytes:
+        raise PayloadTooLargeError(
+            "import_bundle_too_large",
+            f"Compressed import bundle exceeds maximum allowed "
+            f"{config.max_import_bundle_bytes} bytes.",
+        )
+    members = safe_extract_tar_members(
+        bundle_bytes,
+        max_total_bytes=config.max_import_bundle_bytes * MAX_BUNDLE_DECOMPRESSED_RATIO,
+    )
     company_raw = members.get("company.json")
     git_archive = members.get("workspace.tar.gz")
     if company_raw is None or git_archive is None:

@@ -23,6 +23,7 @@ _BUNDLE_SCHEMA_VERSION = 1
 _EXPORT_QUERY_LIMIT = 5_000
 _EXPORT_PRECEDENTS_LIMIT = 200
 _EXPORT_BLOB_PAGE_LIMIT = 200
+MAX_BUNDLE_DECOMPRESSED_RATIO = 7
 
 
 class _BoundedExportWriter:
@@ -174,6 +175,14 @@ def _assert_snapshot_unchanged(
         )
 
 
+def _assert_snapshot_size(snap_path: pathlib.Path, max_bundle_bytes: int) -> None:
+    if snap_path.stat().st_size > max_bundle_bytes:
+        raise PayloadTooLargeError(
+            "export_bundle_too_large",
+            f"SQLite snapshot exceeded maximum allowed {max_bundle_bytes} bytes.",
+        )
+
+
 def export_company_bundle_to_file(
     *,
     company_id: str,
@@ -260,6 +269,7 @@ def export_company_bundle_to_file(
                 )
                 if mode == "snapshot":
                     db.online_backup(snap_path)
+                    _assert_snapshot_size(snap_path, max_bundle_bytes)
                     CompanyDatabase.verify_snapshot_integrity(snap_path)
                     _assert_snapshot_unchanged(db, snapshot_watermark)
                     tar.add(str(snap_path), arcname="state.db")
