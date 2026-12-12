@@ -537,3 +537,43 @@ def test_git_import_bounds_pax_header_stream_and_validates_edge_types(
     with pytest.raises(ValidationError) as err3:
         git.import_archive(new_id("company"), buf3.getvalue())
     assert err3.value.code == "invalid_workspace_archive"
+
+
+def test_git_export_filters_hooks_rejects_unrelated_diff_and_sha_branch_names(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify export omits hooks, unrelated diff conflicts, and 40-hex branch names fail."""
+    from sourdough.foundation.errors import ConflictError, ValidationError
+
+    git = DulwichGitProvider(tmp_path / "hardened")
+    cid = new_id("company")
+    sha0 = git.init_company_repo(cid)
+    assert sha0 is not None
+
+    # 1. Sample hooks inside workspace.git/hooks MUST be excluded on export so round-trip succeeds!
+    hooks_dir = tmp_path / "hardened" / "companies" / cid / "workspace.git" / "hooks"
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    (hooks_dir / "pre-receive.sample").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exported = git.export_archive(cid)
+    cid_rt = new_id("company")
+    assert git.import_archive(cid_rt, exported) == sha0
+
+    # 2. Unrelated histories (orphan branch with expected_head_sha=None) MUST conflict on diff().
+    orphan_sha = git.commit_tree(
+        cid,
+        "orphan/root",
+        None,
+        (FileChange(path="ORPHAN.md", content=b"isolated\n"),),
+        author_name="Owner",
+        author_email="o@local",
+        message="orphan root",
+    )
+    assert orphan_sha != sha0
+    with pytest.raises(ConflictError) as diff_err:
+        git.diff(cid, "main", "orphan/root")
+    assert diff_err.value.code == "git_unrelated_histories"
+
+    # 3. 40-hex branch names ambiguous with commit SHAs MUST be rejected cleanly.
+    with pytest.raises(ValidationError) as branch_err:
+        git.create_branch(cid, "a" * 40, sha0)
+    assert branch_err.value.code == "invalid_git_ref"

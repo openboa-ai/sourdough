@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import bz2
+import fcntl
 import gzip
 import io
 import lzma
+import os
 import pathlib
 import posixpath
 import shutil
@@ -105,12 +107,73 @@ class _BoundedDiskWriter:
         self._inner.flush()
 
 
+class _CrossProcessRepoLock:
+    """Re-entrant in-process + exclusive `fcntl.flock` cross-process repository lock."""
+
+    def __init__(self, lock_file: pathlib.Path) -> None:
+        self._lock_file = lock_file
+        self._rlock = threading.RLock()
+        self._depth = 0
+        self._fd: int | None = None
+
+    def __enter__(self) -> _CrossProcessRepoLock:
+        self._rlock.acquire()
+        if self._depth == 0:
+            try:
+                self._lock_file.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(str(self._lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                except BaseException:
+                    os.close(fd)
+                    raise
+                self._fd = fd
+            except BaseException:
+                self._rlock.release()
+                raise
+        self._depth += 1
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._depth -= 1
+        try:
+            if self._depth == 0 and self._fd is not None:
+                fd = self._fd
+                self._fd = None
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+        finally:
+            self._rlock.release()
+
+
 _GLOBAL_REPO_LOCKS_GUARD = threading.Lock()
-_GLOBAL_REPO_LOCKS: dict[pathlib.Path, threading.RLock] = {}
+_GLOBAL_REPO_LOCKS: dict[pathlib.Path, _CrossProcessRepoLock] = {}
+
+
+def _add_portable_entry(
+    tar: tarfile.TarFile,
+    path: pathlib.Path,
+    *,
+    rel: str,
+) -> None:
+    """Recursively add portable bare-Git files/dirs, excluding symlinks and forbidden metadata."""
+    if path.is_symlink():
+        return
+    is_dir = path.is_dir()
+    if rel.lower() == "hooks" or _is_forbidden_bare_archive_rel(rel, is_dir=is_dir):
+        return
+    if not (is_dir or path.is_file()):
+        return
+    tar.add(path, arcname=f"workspace.git/{rel}", recursive=False)
+    if is_dir:
+        for sub in sorted(path.iterdir(), key=lambda p: p.name):
+            _add_portable_entry(tar, sub, rel=f"{rel}/{sub.name}")
 
 
 def _add_bare_repo_consistent_snapshot(tar: tarfile.TarFile, repo_path: pathlib.Path) -> None:
-    """Archive `HEAD`/`refs`/`packed-refs` BEFORE `objects/` so every archived ref is complete."""
+    """Archive `HEAD`/`refs`/`packed-refs` BEFORE `objects/` while filtering nonportable paths."""
     tar.add(repo_path, arcname="workspace.git", recursive=False)
     entries = {child.name: child for child in sorted(repo_path.iterdir(), key=lambda p: p.name)}
     # Git writes objects before updating refs; archiving refs first prevents dangling exports.
@@ -118,11 +181,11 @@ def _add_bare_repo_consistent_snapshot(tar: tarfile.TarFile, repo_path: pathlib.
     emitted: set[str] = set()
     for name in priority_order:
         if name in entries:
-            tar.add(entries[name], arcname=f"workspace.git/{name}")
+            _add_portable_entry(tar, entries[name], rel=name)
             emitted.add(name)
     for name, child in entries.items():
         if name not in emitted:
-            tar.add(child, arcname=f"workspace.git/{name}")
+            _add_portable_entry(tar, child, rel=name)
 
 
 class DulwichGitProvider:
@@ -140,12 +203,13 @@ class DulwichGitProvider:
         self._max_import_bytes = max(1024, max_import_bytes)
         self._max_import_git_objects = max(100, max_import_git_objects)
 
-    def _lock_for(self, company_id: str) -> threading.RLock:
-        key = self._repo_dir(company_id).resolve()
+    def _lock_for(self, company_id: str) -> _CrossProcessRepoLock:
+        repo_dir = self._repo_dir(company_id)
+        key = repo_dir.resolve()
         with _GLOBAL_REPO_LOCKS_GUARD:
             lock = _GLOBAL_REPO_LOCKS.get(key)
             if lock is None:
-                lock = threading.RLock()
+                lock = _CrossProcessRepoLock(repo_dir.parent / ".workspace.git.lock")
                 _GLOBAL_REPO_LOCKS[key] = lock
             return lock
 
@@ -412,17 +476,22 @@ class DulwichGitProvider:
                 base_commit = self._require_commit(repo, base_ref)
                 head_commit = self._require_commit(repo, head_ref)
                 bases = find_merge_base(repo, [base_commit.id, head_commit.id])
+                if not bases:
+                    raise ConflictError(
+                        "git_unrelated_histories",
+                        f"No common ancestor between '{base_ref}' and '{head_ref}'; "
+                        "refusing invalid three-dot diff.",
+                    )
                 if len(bases) > 1:
                     raise ConflictError(
                         "criss_cross_merge_ambiguous",
                         "Multiple merge bases detected; refusing ambiguous three-dot diff.",
                     )
-                merge_base_oid = bases[0] if bases else None
+                merge_base_oid = bases[0]
                 base_files: dict[str, tuple[int, ObjectID]] = {}
-                if merge_base_oid is not None:
-                    mb_obj = repo.object_store[merge_base_oid]
-                    if isinstance(mb_obj, Commit):
-                        base_files = _collect_tree_files(repo, mb_obj.tree)
+                mb_obj = repo.object_store[merge_base_oid]
+                if isinstance(mb_obj, Commit):
+                    base_files = _collect_tree_files(repo, mb_obj.tree)
                 head_files = _collect_tree_files(repo, head_commit.tree)
                 entries = _build_diff_entries(base_files, head_files)
                 unified = "".join(_unified_diff_for_entry(repo, e) for e in entries)
@@ -799,9 +868,20 @@ class DulwichGitProvider:
                 _verify_git_object_count_bounded(
                     staged_repo, max_git_objects=self._max_import_git_objects
                 )
+                if repo_path.exists() and _is_populated_company_repo(repo_path):
+                    raise ConflictError(
+                        "workspace_already_populated",
+                        f"Cannot import archive into populated company repository: {company_id}",
+                    )
+                replaced_empty = staging / ".replaced_empty"
                 if repo_path.exists():
-                    shutil.rmtree(repo_path)
-                staged_repo.rename(repo_path)
+                    repo_path.rename(replaced_empty)
+                try:
+                    staged_repo.rename(repo_path)
+                except BaseException:
+                    if replaced_empty.exists() and not repo_path.exists():
+                        replaced_empty.rename(repo_path)
+                    raise
             finally:
                 shutil.rmtree(staging, ignore_errors=True)
             return self.head_sha(company_id, "main")
@@ -837,6 +917,7 @@ def _validated_branch_ref(branch: str) -> Ref:
         or "//" in branch
         or "\x00" in branch
         or "\\" in branch
+        or (len(branch) == 40 and all(ch in "0123456789abcdefABCDEF" for ch in branch))
     ):
         raise ValidationError("invalid_git_ref", f"Invalid Git ref name: {branch!r}")
     ref_bytes = _ref_bytes(branch)
