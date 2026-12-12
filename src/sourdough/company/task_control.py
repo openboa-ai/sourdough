@@ -724,6 +724,64 @@ def _release_cancel_fence_in_tx(tx: SqlWriteHandle, *, fence_holder: str) -> Non
     )
 
 
+def _snapshot_subtree_session_epochs_in_tx(
+    tx: SqlWriteHandle, *, tasks: Sequence[TaskRecord]
+) -> dict[str, int]:
+    epochs: dict[str, int] = {}
+    for task in tasks:
+        last_rowid = 0
+        while True:
+            rows = tx.fetch_bounded(
+                "SELECT rowid, session_id, lease_epoch FROM sessions "
+                "WHERE task_id = ? AND rowid > ? ORDER BY rowid ASC LIMIT ?;",
+                (task.task_id, last_rowid, _PAGE_BATCH_SIZE + 1),
+                max_rows=_PAGE_BATCH_SIZE,
+            ).items
+            if not rows:
+                break
+            for row in rows:
+                last_rowid = int(row["rowid"] or last_rowid)
+                epochs[str(row["session_id"])] = int(row["lease_epoch"] or 0)
+            if len(rows) < _PAGE_BATCH_SIZE:
+                break
+    return epochs
+
+
+def _assert_cancel_fence_intact_in_tx(
+    tx: SqlWriteHandle,
+    *,
+    task_id: str,
+    fenced_epochs: Mapping[str, int],
+    fence_holder: str,
+    fence_until_iso: str,
+    clock: Clock,
+) -> None:
+    if format_utc(clock.now_utc()) >= fence_until_iso:
+        raise ConflictError(
+            "merge_reconciliation_required",
+            "Cancellation fence expired during Git probing; retry reconciliation.",
+        )
+    live_subtree = _collect_cancel_subtree_tasks(tx, task_id)
+    if _snapshot_subtree_session_epochs_in_tx(tx, tasks=live_subtree) != dict(fenced_epochs):
+        raise ConflictError(
+            "merge_reconciliation_required",
+            "Task subtree sessions changed while probing Git; retry cancellation reconciliation.",
+        )
+    for task in live_subtree:
+        if task.status in {"done", "cancelled"}:
+            continue
+        stolen = tx.fetchone(
+            "SELECT 1 FROM proposals WHERE task_id = ? AND fulfillment_status = 'pending' "
+            "AND (fulfillment_lease_holder IS NULL OR fulfillment_lease_holder != ?) LIMIT 1;",
+            (task.task_id, fence_holder),
+        )
+        if stolen is not None:
+            raise ConflictError(
+                "merge_reconciliation_required",
+                "Pending fulfillment lease changed during cancellation probe; retry.",
+            )
+
+
 def _probe_merges_or_release_fence(
     db: CompanyDatabase,
     *,
@@ -791,6 +849,7 @@ def cancel_task_coordinated(
             fenced_sandboxes.extend(newly_fenced)
             if sandboxes_to_destroy is not None:
                 sandboxes_to_destroy.extend(newly_fenced)
+            fenced_epochs = _snapshot_subtree_session_epochs_in_tx(tx, tasks=subtree)
             targets = collect_cancel_merge_targets(tx, task_id=task_id)
 
         probes = _probe_merges_or_release_fence(
@@ -804,6 +863,14 @@ def cancel_task_coordinated(
 
         try:
             with db.write_tx() as tx:
+                _assert_cancel_fence_intact_in_tx(
+                    tx,
+                    task_id=task_id,
+                    fenced_epochs=fenced_epochs,
+                    fence_holder=fence_holder,
+                    fence_until_iso=fence_until_iso,
+                    clock=clock,
+                )
                 result, phase3_sbx = cancel_task_cascade(
                     tx,
                     task_id=task_id,
