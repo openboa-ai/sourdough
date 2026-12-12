@@ -21,6 +21,7 @@ from sourdough.foundation.errors import (
     AuthorizationError,
     ConflictError,
     NotFoundError,
+    ServiceUnavailableError,
     SourdoughError,
     ValidationError,
 )
@@ -223,7 +224,7 @@ def _park_session_waiting_proposal_in_tx(
     updated = tx.execute(
         "UPDATE sessions SET status = 'waiting_proposal', lease_holder = NULL, "
         "lease_expires_at = NULL, sandbox_id = NULL, sandbox_created_at = NULL, "
-        "lease_epoch = lease_epoch + 1, updated_at = ? "
+        "updated_at = ? "
         "WHERE session_id = ? AND status = 'running' AND lease_epoch = ?;",
         (now_iso, ctx.session_id, ctx.lease_epoch),
     )
@@ -333,13 +334,16 @@ class ExternalGatewayTool(BaseCompanyTool):
         eff_allowed_hosts: frozenset[str],
     ) -> tuple[str | None, bool]:
         if is_browser_mcp_connector(conn):
-            return resolve_browser_navigation_policy_target(
+            host, is_open = resolve_browser_navigation_policy_target(
                 isolation_scope=ctx.isolation_scope,
                 action_name=action_name,
                 arguments=arguments,
                 effective_hosts=eff_allowed_hosts,
                 config=self.deps.config,
             )
+            if ctx.isolation_scope == "workspace_blind":
+                return host, True
+            return host, is_open
         if self._name == "web_search":
             return conn_host, True
         if self._name == "web_fetch":
@@ -461,6 +465,7 @@ class ExternalGatewayTool(BaseCompanyTool):
                     arguments=arguments,
                     target_url=target_url,
                 ),
+                allowed_isolation_scopes=self._scopes,
             )
             verdict, agent_policy = self._evaluate_policy_on_handle(
                 ro, ctx=ctx, conn_id=conn_id, intent=intent
@@ -498,7 +503,6 @@ class ExternalGatewayTool(BaseCompanyTool):
             conn_slug=conn_slug or "",
             risk=risk,
             amount_micros=amount_micros,
-            target_host=target_host,
             intent=intent,
             arguments=arguments,
         )
@@ -558,10 +562,19 @@ class ExternalGatewayTool(BaseCompanyTool):
         conn_slug: str,
         risk: ActionRisk,
         amount_micros: int | None,
-        target_host: str | None,
         intent: ActionIntent,
         arguments: JsonObject,
     ) -> ToolOutcome:
+        executor = self.deps.external_executor
+        if executor is None:
+            raise ServiceUnavailableError(
+                "external_executor_unconfigured",
+                f"External executor is not configured for '{self._name}'.",
+                remediation=(
+                    "Configure CompanyToolDependencies.external_executor before dispatching "
+                    "external calls."
+                ),
+            )
         ea_id: str | None = None
         if risk in {"external_write", "financial"}:
             prep_outcome, ea_id = await self._register_executing_action(
@@ -577,10 +590,7 @@ class ExternalGatewayTool(BaseCompanyTool):
                 return prep_outcome
 
         try:
-            if self.deps.external_executor is not None:
-                res = await self.deps.external_executor(ctx, self._name, conn_slug, arguments)
-            else:
-                res = {"status": "ok", "tool": self._name, "target_host": target_host}
+            res = await executor(ctx, self._name, conn_slug, arguments)
         except (SourdoughError, httpx.HTTPError, OSError, RuntimeError) as exc:
             if ea_id is not None:
                 return await self._park_unknown_external_outcome(
