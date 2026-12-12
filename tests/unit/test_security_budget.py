@@ -5,11 +5,15 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+import pytest
+
 from sourdough.foundation.clock import FixedClock, format_utc
+from sourdough.foundation.errors import ValidationError
 from sourdough.foundation.ids import new_id
 from sourdough.foundation.types import AgentPolicy, CompanyPolicy
 from sourdough.platform.db.runtime import CompanyDatabase
 from sourdough.security.budget import (
+    CONTENTION_DEFERRAL_WAIT_SPEC_JSON,
     conservatively_settle_session_reservation,
     get_budget_window,
     reserve_operating_budget,
@@ -280,5 +284,100 @@ def test_budget_contention_vs_exhaustion_settlement_and_bounded_sweep(
                 clock=clock,
             )
             assert r_tie.kind == "session_cap_exhausted"
+
+            # Malformed limits_json MUST fail closed via Pydantic boundary codec!
+            ses_bad = new_id("session")
+            tx.execute(
+                "INSERT INTO sessions (session_id, task_id, agent_id, parent_session_id, "
+                "status, isolation_scope, priority_lane, depth, limits_json, created_at, "
+                "updated_at) VALUES (?, ?, ?, ?, 'running', 'read_only', 2, 1, ?, ?, ?);",
+                (ses_bad, tsk2_id, agt_id, ses3, '{"max_cost_micros":true}', now_iso, now_iso),
+            )
+            with pytest.raises(ValidationError, match="invalid limits_json"):
+                reserve_operating_budget(
+                    tx,
+                    session_id=ses_bad,
+                    task_id=tsk2_id,
+                    agent_id=agt_id,
+                    call_id="call_bad_lim",
+                    call_max_micros=1_000,
+                    min_viable_micros=1_000,
+                    company_policy=CompanyPolicy(
+                        daily_budget_micros=2_000_000,
+                        monthly_budget_micros=5_000_000,
+                        max_task_cost_micros=5_000_000,
+                    ),
+                    agent_policy=AgentPolicy(),
+                    default_session_cost_cap=50_000,
+                    trace_id="trc_bad",
+                    clock=clock,
+                )
+
+            # Settlement wakeup MUST wake contention-tagged sessions ONLY, not midnight deferrals!
+            ses_mid = new_id("session")
+            ses_cont = new_id("session")
+            tx.execute(
+                "INSERT INTO sessions (session_id, task_id, agent_id, parent_session_id, "
+                "status, isolation_scope, priority_lane, depth, not_before_at, wait_spec_json, "
+                "created_at, updated_at) VALUES (?, ?, ?, ?, 'queued', 'read_only', 2, 1, "
+                "'2026-12-02T00:00:00.000000Z', NULL, ?, ?);",
+                (ses_mid, tsk2_id, agt_id, ses3, now_iso, now_iso),
+            )
+            tx.execute(
+                "INSERT INTO sessions (session_id, task_id, agent_id, parent_session_id, "
+                "status, isolation_scope, priority_lane, depth, not_before_at, wait_spec_json, "
+                "created_at, updated_at) VALUES (?, ?, ?, ?, 'queued', 'read_only', 2, 1, "
+                "'2026-12-01T10:00:05.000000Z', ?, ?, ?);",
+                (
+                    ses_cont,
+                    tsk2_id,
+                    agt_id,
+                    ses3,
+                    CONTENTION_DEFERRAL_WAIT_SPEC_JSON,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            r_wake = reserve_operating_budget(
+                tx,
+                session_id=ses1,
+                task_id=tsk1_id,
+                agent_id=agt_id,
+                call_id="call_wake_test",
+                call_max_micros=1_000,
+                min_viable_micros=1_000,
+                company_policy=CompanyPolicy(
+                    daily_budget_micros=5_000_000,
+                    monthly_budget_micros=5_000_000,
+                    max_task_cost_micros=5_000_000,
+                ),
+                agent_policy=AgentPolicy(),
+                default_session_cost_cap=5_000_000,
+                trace_id="trc_wake",
+                clock=clock,
+            )
+            assert r_wake.kind == "reserved"
+            assert settle_operating_spend(
+                tx,
+                session_id=ses1,
+                agent_id=agt_id,
+                call_id="call_wake_test",
+                exact_cost_micros=500,
+                window_date="2026-12-01",
+                trace_id="trc_wake",
+                clock=clock,
+            )
+            mid_row = tx.fetchone(
+                "SELECT not_before_at FROM sessions WHERE session_id = ?;", (ses_mid,)
+            )
+            cont_row = tx.fetchone(
+                "SELECT not_before_at, wait_spec_json FROM sessions WHERE session_id = ?;",
+                (ses_cont,),
+            )
+            assert mid_row is not None
+            assert mid_row["not_before_at"] is not None
+            assert cont_row is not None
+            assert cont_row["not_before_at"] is None
+            assert cont_row["wait_spec_json"] is None
     finally:
         db.close()

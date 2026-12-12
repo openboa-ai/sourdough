@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from pydantic import ValidationError as PydanticValidationError
 
 from sourdough.foundation.clock import (
     Clock,
@@ -40,6 +42,13 @@ type ReservationOutcomeKind = Literal[
 
 _CONTENTION_BACKOFF_SECONDS = 5
 _SPEND_IDEMPOTENCY_TTL_SECONDS = 86_400 * 2
+CONTENTION_DEFERRAL_WAIT_SPEC_JSON = '{"deferral_kind":"contention_backoff"}'
+
+
+class _SessionLimitsCodec(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    max_cost_micros: StrictInt | None = Field(default=None, ge=0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -346,11 +355,15 @@ def _collect_operating_caps(
     ses_spent = int(ses_row["cost_micros"] or 0) if ses_row is not None else 0
     ses_cap = default_session_cost_cap
     if ses_row is not None and ses_row["limits_json"] is not None:
-        limits = json.loads(str(ses_row["limits_json"]))
-        if isinstance(limits, dict):
-            raw_cap = limits.get("max_cost_micros")
-            if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap >= 0:
-                ses_cap = min(ses_cap, raw_cap)
+        try:
+            limits = _SessionLimitsCodec.model_validate_json(str(ses_row["limits_json"]))
+        except PydanticValidationError as exc:
+            raise ValidationError(
+                "invalid_session_limits",
+                f"Session '{session_id}' carries invalid limits_json.",
+            ) from exc
+        if limits.max_cost_micros is not None:
+            ses_cap = min(ses_cap, limits.max_cost_micros)
     caps.append(_CapCheck("session_cap_exhausted", ses_cap, ses_spent, 0))
     return caps
 
@@ -489,13 +502,13 @@ def settle_operating_spend(
         (cost, now_iso, session_id),
     )
 
-    # Wake short contention-parked sessions immediately when reservations release!
+    # Wake ONLY sessions explicitly parked for reservation contention (never midnight/P3 deferrals)!
     if released > 0:
         tx.execute(
-            "UPDATE sessions SET not_before_at = NULL, updated_at = ? "
+            "UPDATE sessions SET not_before_at = NULL, wait_spec_json = NULL, updated_at = ? "
             "WHERE status = 'queued' AND not_before_at IS NOT NULL "
-            "AND not_before_at <= ?;",
-            (now_iso, format_utc(clock.now_utc() + timedelta(seconds=30))),
+            "AND json_extract(wait_spec_json, '$.deferral_kind') = 'contention_backoff';",
+            (now_iso,),
         )
 
     append_audit_event(
