@@ -199,9 +199,19 @@ def test_dns_timeout_ipv6_loopback_null_projection_scrub_order_and_half_open_pro
 
     # 6. Numeric constraints (minimum/maximum/enum) & unsupported constraints fail closed.
     num_schema: JsonObject = {
-        "properties": {"qty": {"type": "integer", "minimum": 1, "maximum": 10, "enum": [1, 2, 5]}}
+        "properties": {
+            "qty": {"type": "integer", "minimum": 1, "maximum": 10, "enum": [1, 2, 5]},
+            "big": {"type": "number", "maximum": 9007199254740992},
+        }
     }
-    assert project_workspace_blind_output({"qty": 2}, output_schema=num_schema) == {"qty": 2}
+    assert project_workspace_blind_output(
+        {"qty": 2, "big": 9007199254740992},
+        output_schema=num_schema,
+    ) == {"qty": 2, "big": 9007199254740992}
+    with pytest.raises(ValidationError):
+        project_workspace_blind_output(
+            {"qty": 2, "big": 9007199254740993}, output_schema=num_schema
+        )
     with pytest.raises(ValidationError):
         project_workspace_blind_output({"qty": -1}, output_schema=num_schema)
     with pytest.raises(ValidationError):

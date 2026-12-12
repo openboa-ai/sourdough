@@ -351,8 +351,8 @@ def _project_numeric_field(
     else:
         if isinstance(val, bool) or not isinstance(val, (int, float)):
             raise ValidationError("projection_type_error", f"Field '{name}' must be number.")
-        num = float(val)
-    if not math.isfinite(num):
+        num = val
+    if isinstance(num, float) and not math.isfinite(num):
         raise ValidationError("projection_range_error", f"Field '{name}' must be finite.")
     min_val = spec.get("minimum")
     if isinstance(min_val, (int, float)) and not isinstance(min_val, bool) and num < min_val:
