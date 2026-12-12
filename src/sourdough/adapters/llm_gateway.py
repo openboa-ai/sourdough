@@ -145,6 +145,7 @@ class ProviderNativeLlmGateway:
             32
             + len(m.content.encode("utf-8"))
             + len((m.tool_call_id or "").encode("utf-8"))
+            + len((m.provider_opaque_json or "").encode("utf-8"))
             + sum(
                 24
                 + len(tc.tool_call_id.encode("utf-8"))
@@ -510,9 +511,11 @@ async def _await_with_cancellation(
         except _CancelledDuringCallError:
             return _aborted_response()
     finally:
-        if not cancel_task.done():
-            cancel_task.cancel()
-            await asyncio.gather(cancel_task, return_exceptions=True)
+        to_cancel = [t for t in (call_task, cancel_task) if not t.done()]
+        for task in to_cancel:
+            task.cancel()
+        if to_cancel:
+            await asyncio.gather(*to_cancel, return_exceptions=True)
 
 
 class _MalformedToolArgumentsError(Exception):

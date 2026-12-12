@@ -874,6 +874,56 @@ def test_llm_gateway_cancellation_thinking_tokens_signatures_effort_and_permanen
             )
             >= 1
         )
+        # Opaque provider replay content MUST be counted in pre-dispatch cost estimate!
+        opaque_est = gw.estimate_max_cost_micros(
+            LlmRequest(
+                model="test-model",
+                messages=(
+                    LlmMessage(
+                        role="assistant",
+                        content="",
+                        provider_opaque_json='{"parts":[{"text":"' + ("x" * 100_000) + '"}]}',
+                    ),
+                ),
+                max_output_tokens=1,
+            )
+        )
+        assert opaque_est >= 10_000
+
+        # Enclosing task cancellation MUST cancel inner provider coroutine cleanly!
+        cancelled_inner = False
+
+        async def _verify_enclosing_cancel() -> None:
+            nonlocal cancelled_inner
+            started = asyncio.Event()
+            tok = CancellationToken()
+
+            async def _slow_call() -> LlmResponse:
+                nonlocal cancelled_inner
+                started.set()
+                try:
+                    await asyncio.sleep(30)
+                except asyncio.CancelledError:
+                    cancelled_inner = True
+                    raise
+                return LlmResponse(
+                    text="done",
+                    tool_calls=(),
+                    input_tokens=0,
+                    output_tokens=0,
+                    cost_micros=0,
+                )
+
+            from sourdough.adapters.llm_gateway import _await_with_cancellation
+
+            task = asyncio.create_task(_await_with_cancellation(_slow_call(), cancel_token=tok))
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(_verify_enclosing_cancel())
+        assert cancelled_inner is True
     finally:
         srv.shutdown()
         srv.server_close()
