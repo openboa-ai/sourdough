@@ -26,54 +26,55 @@ import { useSovereignNode } from "../state/nodeStore";
 type CursorListState<T> = ReturnType<typeof useAuditCursorList<T>>;
 
 type Tone = "success" | "warning" | "danger" | "neutral";
-const PROPOSAL_TONE: Readonly<Record<string, Tone>> = {
-  approved: "success",
-  pending: "warning",
-  steered: "warning",
-  rejected: "danger",
-  expired: "danger",
+const toneOf = (s: string): Tone => {
+  if (s === "approved" || s === "confirmed" || s === "succeeded") return "success";
+  if (s === "pending" || s === "steered" || s === "unknown" || s === "dispatched") return "warning";
+  return s === "rejected" || s === "expired" || s === "failed" || s === "denied"
+    ? "danger"
+    : "neutral";
 };
-const ACTION_TONE: Readonly<Record<string, Tone>> = {
-  confirmed: "success",
-  unknown: "warning",
-  dispatched: "warning",
-  failed: "danger",
+const ledgerOf = (s: string): "verified" | "pending" | "breach" | "neutral" => {
+  if (s === "approved") return "verified";
+  if (s === "pending" || s === "steered") return "pending";
+  return s === "rejected" || s === "expired" ? "breach" : "neutral";
 };
-const LEDGER_STATUS: Readonly<Record<string, "verified" | "pending" | "breach" | "neutral">> = {
-  approved: "verified",
-  pending: "pending",
-  steered: "pending",
-  rejected: "breach",
-  expired: "breach",
-};
-const OUTCOME_TONE: Readonly<Record<string, Tone>> = { denied: "danger", succeeded: "success" };
 
 function AuditQueryGate<T>(p: {
   readonly query: CursorListState<T>;
   readonly label: string;
   readonly children: ReactNode;
 }) {
-  if (p.query.isError) {
-    return (
-      <Notice
-        title={`Unable to load ${p.label}`}
-        tone="danger"
-        action={
-          <Button emphasis="quiet" size="compact" onClick={p.query.refetch}>
-            Retry
-          </Button>
-        }
-      >
-        {p.query.error?.message ?? `Failed to load ${p.label}.`}
-      </Notice>
-    );
-  }
-  return p.query.isPending ? (
-    <Surface variant="raised" className="sd-panel">
-      <Text variant="meta">{`Loading ${p.label}…`}</Text>
-    </Surface>
+  const err = p.query.isError ? (
+    <Notice
+      title={`Unable to load ${p.label}`}
+      tone="danger"
+      action={
+        <Button emphasis="quiet" size="compact" onClick={p.query.refetch}>
+          Retry
+        </Button>
+      }
+    >
+      {p.query.error?.message ?? `Failed to load ${p.label}.`}
+    </Notice>
+  ) : null;
+  return p.query.items.length > 0 ? (
+    err ? (
+      <Stack gap={12}>
+        {err}
+        {p.children}
+      </Stack>
+    ) : (
+      p.children
+    )
   ) : (
-    p.children
+    (err ??
+      (p.query.isPending ? (
+        <Surface variant="raised" className="sd-panel">
+          <Text variant="meta">{`Loading ${p.label}…`}</Text>
+        </Surface>
+      ) : (
+        p.children
+      )))
   );
 }
 
@@ -133,7 +134,7 @@ function ProposalsTab(p: {
                 title: item.summary,
                 valueLabel: item.status,
                 ratio: item.status === "approved" ? 1 : item.status === "pending" ? 0.5 : 0.2,
-                status: LEDGER_STATUS[item.status] ?? "neutral",
+                status: ledgerOf(item.status),
                 detail: `${item.stop_kind} · ${item.action_kind}`,
                 trace: [
                   `proposal: ${item.proposal_id} · task: ${item.task_id}`,
@@ -152,7 +153,7 @@ function ProposalsTab(p: {
                     description={`${item.stop_kind} · ${item.action_kind} · ${item.resolution_note ?? "No note"} · ${formatUtcShort(item.resolved_at ?? item.created_at)}`}
                     inlineMeta={
                       <Inline gap={6}>
-                        <Badge tone={PROPOSAL_TONE[item.status] ?? "neutral"}>{item.status}</Badge>
+                        <Badge tone={toneOf(item.status)}>{item.status}</Badge>
                         {item.fulfillment_status ? (
                           <Badge tone="neutral">{item.fulfillment_status}</Badge>
                         ) : null}
@@ -178,7 +179,7 @@ function ExternalActionsTab(p: {
     readonly outcome: "confirmed" | "failed";
     readonly upstreamRef: string;
     readonly note: string;
-  }) => Promise<void>;
+  }) => Promise<boolean>;
 }) {
   const actions = p.query.items;
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -194,8 +195,9 @@ function ExternalActionsTab(p: {
     if (!selectedId) return;
     setBusy(true);
     try {
-      await p.onReconcile({ actionId: selectedId, outcome, upstreamRef, note });
-      selectAction(null);
+      if (await p.onReconcile({ actionId: selectedId, outcome, upstreamRef, note })) {
+        selectAction(null);
+      }
     } finally {
       setBusy(false);
     }
@@ -262,7 +264,7 @@ function ExternalActionsTab(p: {
                   key={ea.external_action_id}
                   title={`${ea.action_risk} · ${ea.external_action_id.slice(0, 16)}`}
                   description={`${ea.amount_micros !== null ? `${formatMicrosUsd(ea.amount_micros)} · ` : ""}${ea.upstream_ref ? `ref: ${ea.upstream_ref} · ` : ""}${formatUtcShort(ea.created_at)}`}
-                  inlineMeta={<Badge tone={ACTION_TONE[ea.status] ?? "neutral"}>{ea.status}</Badge>}
+                  inlineMeta={<Badge tone={toneOf(ea.status)}>{ea.status}</Badge>}
                   actions={
                     ea.status === "unknown" ? (
                       <Button
@@ -326,9 +328,7 @@ function AuditLogTab({ query }: { readonly query: CursorListState<AuditItem> }) 
                   key={ev.audit_id}
                   title={ev.event_name}
                   description={`${ev.actor_type}:${ev.actor_id} · trace ${ev.trace_id.slice(0, 12)} · ${formatUtcShort(ev.created_at)}`}
-                  inlineMeta={
-                    <Badge tone={OUTCOME_TONE[ev.outcome] ?? "neutral"}>{ev.outcome}</Badge>
-                  }
+                  inlineMeta={<Badge tone={toneOf(ev.outcome)}>{ev.outcome}</Badge>}
                 />
               ))}
             </List>
@@ -399,10 +399,7 @@ export function AuditWorkspace() {
   );
   if (!activeCompany || !companyId) {
     return (
-      <EmptyResult
-        title="No active company"
-        description="Select a company to inspect precedent and audit history."
-      />
+      <EmptyResult title="No active company" description="Select a company to inspect history." />
     );
   }
   const unknownCount = actionsQ.items.filter((a) => a.status === "unknown").length;
@@ -411,7 +408,7 @@ export function AuditWorkspace() {
     readonly outcome: "confirmed" | "failed";
     readonly upstreamRef: string;
     readonly note: string;
-  }) => {
+  }): Promise<boolean> => {
     setFeedback(null);
     try {
       await client.reconcileExternalAction(companyId, i.actionId, {
@@ -421,8 +418,10 @@ export function AuditWorkspace() {
       });
       setFeedback(`Action ${i.actionId.slice(0, 12)} reconciled as ${i.outcome}.`);
       await refreshAll();
+      return true;
     } catch (err: unknown) {
       setFeedback(err instanceof Error ? err.message : "Reconciliation failed.");
+      return false;
     }
   };
   const tabs = [

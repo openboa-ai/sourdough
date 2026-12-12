@@ -41,27 +41,34 @@ function QueryGate(p: {
   readonly label: string;
   readonly children: ReactNode;
 }) {
-  if (p.query.isError) {
-    return (
-      <Notice
-        title={`Unable to load ${p.label}`}
-        tone="danger"
-        action={
-          <Button emphasis="quiet" size="compact" onClick={() => void p.query.refetch()}>
-            Retry
-          </Button>
-        }
-      >
-        {p.query.error?.message ?? `Failed to load ${p.label}.`}
-      </Notice>
-    );
-  }
-  return p.query.isPending ? (
-    <Surface variant="raised" className="sd-panel">
-      <Text variant="meta">{`Loading ${p.label}…`}</Text>
-    </Surface>
+  const err = p.query.isError ? (
+    <Notice
+      title={`Unable to load ${p.label}`}
+      tone="danger"
+      action={
+        <Button emphasis="quiet" size="compact" onClick={() => void p.query.refetch()}>
+          Retry
+        </Button>
+      }
+    >
+      {p.query.error?.message ?? `Failed to load ${p.label}.`}
+    </Notice>
+  ) : null;
+  return p.query.data !== undefined ? (
+    err ? (
+      <Stack gap={12}>
+        {err}
+        {p.children}
+      </Stack>
+    ) : (
+      p.children
+    )
   ) : (
-    p.children
+    (err ?? (
+      <Surface variant="raised" className="sd-panel">
+        <Text variant="meta">{`Loading ${p.label}…`}</Text>
+      </Surface>
+    ))
   );
 }
 
@@ -71,18 +78,16 @@ function CharterTab(p: {
   readonly isDisconnected: boolean;
   readonly onSave: (content: string, baseHead: string) => Promise<boolean>;
 }) {
-  const [draft, setDraft] = useState<{
-    readonly content: string;
-    readonly baseHead: string;
-  } | null>(null);
+  const [draft, setDraft] = useState<readonly [string, string] | null>(null);
   const [saving, setSaving] = useState(false);
-  const isStale = draft !== null && p.liveHead !== null && draft.baseHead !== p.liveHead;
+  const locked = p.liveHead === null || p.isDisconnected || saving;
+  const isStale = draft !== null && p.liveHead !== null && draft[1] !== p.liveHead;
   const save = async () => {
-    if (saving || draft === null || !draft.baseHead) return;
+    if (saving || draft === null || !draft[1]) return;
     const submitted = draft;
     setSaving(true);
     try {
-      if (await p.onSave(submitted.content, submitted.baseHead)) {
+      if (await p.onSave(submitted[0], submitted[1])) {
         setDraft((cur) => (cur === submitted ? null : cur));
       }
     } finally {
@@ -102,12 +107,12 @@ function CharterTab(p: {
           label="Charter markdown"
           hiddenLabel
           rows={14}
-          value={draft?.content ?? p.serverContent}
-          disabled={p.liveHead === null || p.isDisconnected || saving}
+          value={draft ? draft[0] : p.serverContent}
+          disabled={locked}
           onChange={(e) => {
             if (!p.liveHead) return;
             const head = p.liveHead;
-            setDraft((prev) => ({ content: e.target.value, baseHead: prev?.baseHead ?? head }));
+            setDraft((prev) => [e.target.value, prev ? prev[1] : head]);
           }}
         />
         {isStale ? (
@@ -129,9 +134,7 @@ function CharterTab(p: {
           <Button
             emphasis="filled"
             tone="brand"
-            disabled={
-              p.liveHead === null || p.isDisconnected || saving || draft === null || !draft.baseHead
-            }
+            disabled={locked || draft === null || !draft[1]}
             pending={saving}
             onClick={() => void save()}
           >
@@ -149,11 +152,9 @@ function AgentRow(p: {
   readonly isDisconnected: boolean;
   readonly onMutate: (agentId: string, action: "pause" | "resume") => void;
 }) {
-  const { agent: a } = p;
+  const a = p.agent;
   const active = a.status === "active";
-  const paused = a.status === "paused";
-  const action = active ? "pause" : paused ? "resume" : null;
-  const disabled = p.isDisconnected || (paused && p.isPaused);
+  const action = active ? "pause" : a.status === "paused" ? "resume" : null;
   return (
     <ListRow
       leading={
@@ -173,7 +174,7 @@ function AgentRow(p: {
             <Button
               emphasis="soft"
               size="compact"
-              disabled={disabled}
+              disabled={p.isDisconnected || (!active && p.isPaused)}
               onClick={() => p.onMutate(a.agent_id, action)}
             >
               {active ? "Pause" : "Resume"}
@@ -312,7 +313,6 @@ function WorkspaceTab(p: {
   const searchPartial = Boolean(
     p.searchQuery.data && (!p.searchQuery.data.coverage_complete || p.searchQuery.data.has_more),
   );
-  const treeEntries = p.treeQuery.data?.entries ?? [];
   return (
     <Stack gap={16}>
       <Surface variant="raised" className="sd-panel">
@@ -350,7 +350,7 @@ function WorkspaceTab(p: {
         <QueryGate query={p.treeQuery} label="workspace tree">
           <Surface variant="raised" className="sd-panel">
             <List label="Workspace files" divided>
-              {treeEntries.map((entry) => (
+              {(p.treeQuery.data?.entries ?? []).map((entry) => (
                 <ListRow
                   key={entry.path}
                   title={entry.path}
