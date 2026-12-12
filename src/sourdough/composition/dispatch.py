@@ -33,7 +33,6 @@ from sourdough.security.gateway import (
     extract_mcp_tool_payload,
     get_connector_by_slug,
     is_browser_mcp_connector,
-    list_connectors,
     resolve_canonical_http_connector_target,
     resolve_connector_destination_url,
 )
@@ -435,17 +434,16 @@ def _resolve_connector_git_url(config: dict[str, object], arguments: JsonObject)
 
 def _find_active_web_search_connector(db: CompanyDatabase) -> ConnectorRecord | None:
     with db.read_conn() as ro:
-        conns = list_connectors(ro).items
-    for conn in conns:
-        if conn.status != "active" or conn.kind not in {"http", "mcp"}:
-            continue
-        if conn.config.get("capability") == "web_search" or conn.slug in {
-            "web-search",
-            "web_search",
-            "search",
-        }:
-            return conn
-    return None
+        row = ro.fetchone(
+            "SELECT slug FROM connectors "
+            "WHERE status = 'active' AND kind IN ('http', 'mcp') "
+            "AND (slug IN ('web-search', 'web_search', 'search') "
+            "OR json_extract(config_json, '$.capability') = 'web_search') "
+            "ORDER BY slug ASC LIMIT 1;"
+        )
+        if row is None:
+            return None
+        return get_connector_by_slug(ro, str(row["slug"]))
 
 
 def _pick_native_search_provider(
@@ -559,7 +557,7 @@ class ExternalDispatchHub:
                 secret_headers=secret_headers,
                 json_body={query_param: query},
             )
-        text = scrubber.scrub_text(http_res.body_bytes.decode("utf-8", errors="replace")[:8192])
+        text = scrubber.scrub_text(http_res.body_bytes.decode("utf-8", errors="replace"))[:8192]
         return {
             "status_code": http_res.status_code,
             "content_type": http_res.content_type,
@@ -737,7 +735,7 @@ class ExternalDispatchHub:
                 secret_headers=secret_headers,
                 json_body=json_body,
             )
-            text = scrubber.scrub_text(http_res.body_bytes.decode("utf-8", errors="replace")[:8192])
+            text = scrubber.scrub_text(http_res.body_bytes.decode("utf-8", errors="replace"))[:8192]
             return {
                 "status_code": http_res.status_code,
                 "content_type": http_res.content_type,
@@ -756,11 +754,23 @@ class ExternalDispatchHub:
             webhook_url = resolve_connector_destination_url(conn.kind, conn.config) or ""
             event_kind = str(arguments.get("event_kind") or "waiting_on_you")
             bearer = next(iter(bound_secrets.values()), None)
+            raw_events = conn.config.get("outbound_events")
+            outbound_events: tuple[str, ...] | None = None
+            if raw_events is not None:
+                if not isinstance(raw_events, list) or not all(
+                    isinstance(item, str) for item in raw_events
+                ):
+                    raise ValidationError(
+                        "invalid_channel_outbound_events",
+                        "Channel connector outbound_events must be a list of strings.",
+                    )
+                outbound_events = tuple(raw_events)
             status_code = await self._channel_driver.send_notification(
                 webhook_url=webhook_url,
                 event_kind=event_kind,
                 payload=arguments,
                 bearer_token=bearer,
+                outbound_events=outbound_events,
             )
             return {"status_code": status_code, "event_kind": event_kind}
         raise ValidationError(
@@ -784,7 +794,7 @@ class ExternalDispatchHub:
         if tool_name == "web_fetch":
             url = str(arguments.get("url") or "")
             res = await self._http_driver.request(method="GET", url=url, secret_headers={})
-            text = scrubber.scrub_text(res.body_bytes.decode("utf-8", errors="replace")[:8192])
+            text = scrubber.scrub_text(res.body_bytes.decode("utf-8", errors="replace"))[:8192]
             return {"status_code": res.status_code, "content_type": res.content_type, "text": text}
         if tool_name == "web_search":
             return await self._dispatch_web_search(
