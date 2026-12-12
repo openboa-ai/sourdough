@@ -457,8 +457,10 @@ def test_relay_origin_link_binding_handshake_isolation_and_nested_json_guard() -
             dialer=relay.dial,
             tunnel_handler=_tunnel,
             psk_lookup=lambda pid: invite_psk if pid == "admin_psk" else None,
+            session_auth_predicate=lambda resp: resp.startswith(b"OK:FOUNDER"),
             max_sessions=4,
-            max_handshakes_per_minute=4,
+            max_handshakes_per_minute=12,
+            provisional_session_ttl_seconds=1.0,
             reconnect_initial_delay_seconds=0.02,
         )
         await transport.start()
@@ -468,7 +470,8 @@ def test_relay_origin_link_binding_handshake_isolation_and_nested_json_guard() -
             await transport._dispatch_raw_frame(nested)
             assert transport.is_connected
 
-            # 2. 20 invalid handshakes + filling unauthenticated slots cannot starve PSK client!
+            # 2. Unauth squatters fill provisional pool, yet paired Noise_NK founder still connects
+            #    via recycled provisional slot, promotes after device proof, and resists eviction!
             for idx in range(20):
                 await transport._dispatch_raw_frame(
                     f'{{"type":"noise_handshake_1","client_id":"bad_{idx}","msg1_b64":"!!!"}}'
@@ -479,14 +482,29 @@ def test_relay_origin_link_binding_handshake_isolation_and_nested_json_guard() -
                     pinned_node_ed25519_pub=node_kp.public_key_b64u,
                     client_id=f"unauth_{idx}",
                 )
-            # 3rd unauthenticated client hits unauth cap (2/4 reserved for auth), while PSK works!
-            with pytest.raises(TimeoutError):
-                await relay.connect_client(
+            founder_ses = await relay.connect_client(
+                node_id=transport.node_id,
+                pinned_node_ed25519_pub=node_kp.public_key_b64u,
+                client_id="founder_nk",
+            )
+            assert (
+                await relay.send_encrypted_request(
                     node_id=transport.node_id,
-                    pinned_node_ed25519_pub=node_kp.public_key_b64u,
-                    client_id="unauth_overflow",
+                    client_id="founder_nk",
+                    session=founder_ses,
+                    plaintext=b"FOUNDER_PROOF",
                 )
-            assert any("session_capacity_exceeded" in f for f in relay.observed_wire_frames)
+                == b"OK:FOUNDER_PROOF"
+            )
+            assert transport._sessions["founder_nk"].authenticated is True
+
+            # Unauth squatters cannot keep provisional slots alive past absolute provisional TTL!
+            transport._sessions["unauth_1"].created_mono -= 30.0
+            await transport._dispatch_raw_frame('{"type":"noop"}')
+            assert "unauth_1" not in transport._sessions
+            assert "founder_nk" in transport._sessions
+
+            # PSK clients still connect and fill remaining authenticated slots cleanly!
             admin_ses = await relay.connect_client(
                 node_id=transport.node_id,
                 pinned_node_ed25519_pub=node_kp.public_key_b64u,
@@ -494,6 +512,22 @@ def test_relay_origin_link_binding_handshake_isolation_and_nested_json_guard() -
                 psk=invite_psk,
                 psk_id="admin_psk",
             )
+            for idx in range(2):
+                await relay.connect_client(
+                    node_id=transport.node_id,
+                    pinned_node_ed25519_pub=node_kp.public_key_b64u,
+                    client_id=f"auth_extra_{idx}",
+                    psk=invite_psk,
+                    psk_id="admin_psk",
+                )
+            # When all 4 slots are authenticated, unauth client gets session_capacity_exceeded!
+            with pytest.raises(TimeoutError):
+                await relay.connect_client(
+                    node_id=transport.node_id,
+                    pinned_node_ed25519_pub=node_kp.public_key_b64u,
+                    client_id="unauth_when_all_auth",
+                )
+            assert any("session_capacity_exceeded" in f for f in relay.observed_wire_frames)
             assert (
                 await relay.send_encrypted_request(
                     node_id=transport.node_id,
