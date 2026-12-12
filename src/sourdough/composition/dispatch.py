@@ -816,6 +816,11 @@ class ExternalDispatchHub:
                 "connector_slug_required",
                 f"External tool '{tool_name}' requires a registered connector_slug.",
             )
+        expected_conn_id = arguments.get("__authorized_connector_id")
+        expected_conn_version = arguments.get("__authorized_connector_version")
+        clean_arguments: JsonObject = {
+            k: v for k, v in arguments.items() if not k.startswith("__authorized_connector_")
+        }
         with db.read_conn() as ro:
             conn = get_connector_by_slug(ro, conn_slug)
             comp = get_company(ro)
@@ -829,6 +834,13 @@ class ExternalDispatchHub:
             raise AuthorizationError(
                 "connector_disabled",
                 f"Connector '{conn.slug}' is '{conn.status}' and cannot dispatch external calls.",
+            )
+        if (expected_conn_id is not None and conn.connector_id != expected_conn_id) or (
+            expected_conn_version is not None and conn.version != expected_conn_version
+        ):
+            raise ConflictError(
+                "connector_config_changed",
+                f"Connector '{conn.slug}' configuration changed since policy authorization.",
             )
         agent_policy = (
             AgentPolicy.model_validate_json(str(agt_row["policy_json"]))
@@ -847,7 +859,7 @@ class ExternalDispatchHub:
             conn=conn,
             ctx=ctx,
             tool_name=tool_name,
-            arguments=arguments,
+            arguments=clean_arguments,
             bound_secrets=bound_secrets,
             secret_headers=secret_headers,
             scrubber=scrubber,
