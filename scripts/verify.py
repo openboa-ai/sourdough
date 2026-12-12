@@ -7,8 +7,11 @@ import pathlib
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 DEFAULT_STEP_TIMEOUT_SECONDS = 600.0
@@ -64,10 +67,28 @@ def build_steps(*, run_all: bool, python_exe: str = sys.executable) -> list[Veri
         ),
         VerifyStep(
             name="Python strict typecheck",
-            command=(python_exe, "-m", "mypy", "--strict", "src", "external", "tests", "scripts"),
+            command=(
+                python_exe,
+                "-m",
+                "mypy",
+                "--strict",
+                "src",
+                "external",
+                "tests",
+                "evals",
+                "scripts",
+            ),
             timeout_seconds=300.0,
         ),
     ]
+    if (REPO_ROOT / "scripts" / "export_openapi.py").is_file():
+        steps.append(
+            VerifyStep(
+                name="OpenAPI schema freshness",
+                command=(python_exe, "-m", "scripts.export_openapi", "--check"),
+                timeout_seconds=60.0,
+            )
+        )
 
     if run_all:
         steps.append(

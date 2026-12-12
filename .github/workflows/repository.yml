@@ -20,9 +20,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     outputs:
-      run_product: ${{ steps.scope.outputs.run_product }}
+      run_python: ${{ steps.scope.outputs.run_python }}
+      run_client: ${{ steps.scope.outputs.run_client }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
@@ -32,7 +33,7 @@ jobs:
         run: python3 -I .github/scripts/check_conventions.py
       - name: Check evergreen documentation links, hygiene, and parity
         run: python3 -I .github/scripts/check_docs.py
-      - name: Select product checks
+      - name: Select per-stack checks
         id: scope
         shell: bash
         run: |
@@ -57,14 +58,19 @@ jobs:
               stderr=subprocess.DEVNULL,
           ).returncode == 0
           if not has_parent:
-              print("run_product=true")
+              print("run_python=true")
+              print("run_client=true")
           else:
               raw = subprocess.check_output(
                   ["git", "diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD", "--"]
               )
               paths = [os.fsdecode(v) for v in raw.split(b"\0") if v]
-              run_product = any(not docs_or_meta_only(path) for path in paths)
-              print(f"run_product={'true' if run_product else 'false'}")
+              code_paths = [p for p in paths if not docs_or_meta_only(p)]
+              touches_ci = any(p.startswith(".github/workflows/") for p in code_paths)
+              run_client = touches_ci or any(p.startswith("apps/client/") for p in code_paths)
+              run_python = touches_ci or any(not p.startswith("apps/client/") for p in code_paths)
+              print(f"run_python={'true' if run_python else 'false'}")
+              print(f"run_client={'true' if run_client else 'false'}")
           PY
 
   hygiene:
@@ -76,14 +82,14 @@ jobs:
       BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
     steps:
       - name: Get verified tool installers
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: openboa-ai/.github
           ref: 0d6bb15e85183386857bbee873826e85893b7cd6
           persist-credentials: false
           path: controls
       - name: Get candidate history
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.HEAD_SHA }}
           fetch-depth: 0
@@ -122,6 +128,20 @@ jobs:
             [[ -f "$file" && ! -L "$file" ]]
             actionlint -config-file "$config" -shellcheck= -pyflakes= - < "$file"
           done
+      - name: Prepare trusted zizmor configuration
+        shell: bash
+        run: |
+          printf 'rules: {}\n' > "$RUNNER_TEMP/zizmor.yml"
+      - name: Audit GitHub Actions security with zizmor
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          inputs: candidate/.github/workflows
+          config: ${{ runner.temp }}/zizmor.yml
+          collect: all
+          strict-collection: "true"
+          online-audits: "false"
+          advanced-security: "false"
+          annotations: "true"
       - name: Scan reachable history and the working directory
         shell: bash
         run: |
@@ -133,81 +153,90 @@ jobs:
   product:
     name: Product checks
     needs: naming
-    if: ${{ needs.naming.outputs.run_product == 'true' }}
+    if: ${{ needs.naming.outputs.run_python == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
       BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: .python-version
+          cache: pip
+          cache-dependency-path: requirements-dev.lock
       - name: Install locked tooling and candidate package
         run: |
           python -m pip install --require-hashes -r requirements-dev.lock
           python -m pip install --no-build-isolation --no-deps .
           python -m pip install --no-build-isolation --no-deps ./external
-      - name: Run format, lint, typecheck, and test gates
+      - name: Run format, lint, typecheck, and zero-skip test gates
         shell: bash
         run: |
           set -euo pipefail
           python -m ruff format --check src external tests evals
           python -m ruff check src external tests evals
-          if python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('mypy') else 1)"; then
-            python -m mypy --strict src external tests
-          fi
-          if python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('pytest') else 1)"; then
-            python -m pytest -q tests
-          else
-            python -m unittest discover -s tests/unit -p 'test_*.py' -v
-          fi
+          python -m mypy --strict src external tests evals
+          junit_report="${RUNNER_TEMP}/pytest-junit.xml"
+          python -m pytest -q --junitxml="$junit_report" tests
+          python3 -I - "$junit_report" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          root = ET.parse(sys.argv[1]).getroot()
+          suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
+          total = sum(int(s.attrib.get("tests", 0)) for s in suites)
+          skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+          if total < 1 or skipped > 0:
+              raise SystemExit(f"Required pytest suite must run >= 1 test with 0 skips (tests={total}, skipped={skipped})")
+          PY
 
   client:
     name: Client checks
     needs: naming
-    if: ${{ needs.naming.outputs.run_product == 'true' }}
+    if: ${{ needs.naming.outputs.run_client == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
       BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: apps/client/package-lock.json
       - name: Install, check Yogurt compliance, test, and build Board Client
+        working-directory: apps/client
         shell: bash
         run: |
           set -euo pipefail
-          npm --prefix apps/client ci
-          npm --prefix apps/client run typecheck
-          npm --prefix apps/client run check:yogurt
-          npm --prefix apps/client test
-          npm --prefix apps/client run build
+          npm ci
+          npm run typecheck
+          npm run check:yogurt
+          npm test
+          npm run build
 
   evals-offline:
     name: Offline black-box evals
     needs: naming
-    if: ${{ needs.naming.outputs.run_product == 'true' }}
+    if: ${{ needs.naming.outputs.run_python == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: .python-version
+          cache: pip
+          cache-dependency-path: requirements-dev.lock
       - name: Install locked tooling and candidate package
         run: |
           python -m pip install --require-hashes -r requirements-dev.lock
@@ -220,7 +249,7 @@ jobs:
           python -m evals.run_evals --suite dev --markdown-summary "$GITHUB_STEP_SUMMARY"
       - name: Upload eval reports
         if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v7.0.0
         with:
           name: evals-offline-reports
           path: evals/runs/
@@ -238,7 +267,8 @@ jobs:
         env:
           NAMING: ${{ needs.naming.result }}
           HYGIENE: ${{ needs.hygiene.result }}
-          RUN_PRODUCT: ${{ needs.naming.outputs.run_product }}
+          RUN_PYTHON: ${{ needs.naming.outputs.run_python }}
+          RUN_CLIENT: ${{ needs.naming.outputs.run_client }}
           PRODUCT: ${{ needs.product.result }}
           CLIENT: ${{ needs.client.result }}
           EVALS_OFFLINE: ${{ needs.evals-offline.result }}
@@ -246,10 +276,7 @@ jobs:
         run: |
           printf 'Contribution names=%s, Repository hygiene=%s\n' "$NAMING" "$HYGIENE"
           [[ "$NAMING" == success && "$HYGIENE" == success ]]
-          printf 'run_product=%s, Product checks=%s, Client checks=%s, Offline evals=%s\n' \
-            "$RUN_PRODUCT" "$PRODUCT" "$CLIENT" "$EVALS_OFFLINE"
-          if [[ "$RUN_PRODUCT" == false ]]; then
-            [[ "$PRODUCT" == skipped && "$CLIENT" == skipped && "$EVALS_OFFLINE" == skipped ]]
-          else
-            [[ "$RUN_PRODUCT" == true && "$PRODUCT" == success && "$CLIENT" == success && "$EVALS_OFFLINE" == success ]]
-          fi
+          printf 'run_python=%s (Product=%s, Evals=%s) | run_client=%s (Client=%s)\n' \
+            "$RUN_PYTHON" "$PRODUCT" "$EVALS_OFFLINE" "$RUN_CLIENT" "$CLIENT"
+          [[ ("$RUN_PYTHON" == false && "$PRODUCT" == skipped && "$EVALS_OFFLINE" == skipped) || ("$RUN_PYTHON" == true && "$PRODUCT" == success && "$EVALS_OFFLINE" == success) ]]
+          [[ ("$RUN_CLIENT" == false && "$CLIENT" == skipped) || ("$RUN_CLIENT" == true && "$CLIENT" == success) ]]

@@ -1,156 +1,29 @@
-name: ${SOURDOUGH_INSTANCE_ID:-sourdough-main}
-
-networks:
-  # Plane 1 outbound internet + operator/webhook ingress (:8080) ONLY.
-  sourdough_egress:
-    driver: bridge
-
-  # Plane 2 isolated execution network: ZERO direct internet, ZERO route to :8080 or docker-proxy.
-  sourdough_sandbox_internal:
-    driver: bridge
-    internal: true
-
-  # Control-plane-only internal network to docker-proxy (unreachable from Plane 2 sandboxes).
-  sourdough_docker_ctl:
-    driver: bridge
-    internal: true
-
-volumes:
-  sourdough_data:
-  postgres_data:
-  nats_data:
-
+# Self-hosted 24/7 Sovereign Node compose profile (embedded SQLite 3.45+ WAL + Git + Blobs + Vault).
+# NEVER mount /var/run/docker.sock into the secret-holding sourdough-server container!
 services:
-  # Restricted Docker socket proxy for hardened DockerSandboxRuntime fallback.
-  # Never mount raw /var/run/docker.sock directly into control-plane.
-  docker-proxy:
-    image: tecnativa/docker-socket-proxy:0.3.0
-    restart: unless-stopped
-    entrypoint:
-      - sh
-      - -c
-      - "sed 's/$${BIND_CONFIG}/:2375/g' /usr/local/etc/haproxy/haproxy.cfg.template > /tmp/haproxy.cfg && exec haproxy -W -db -f /tmp/haproxy.cfg"
-    environment:
-      CONTAINERS: 1
-      NETWORKS: 1
-      IMAGES: 1
-      EXEC: 1
-      POST: 1
-      INFO: 1
-      PING: 1
-      PRIVILEGED: 0
-      VOLUMES: 0
-      HOST: 0
-      SWARM: 0
-      SECRETS: 0
-      SYSTEM: 0
-    volumes:
-      - ${DOCKER_SOCKET_PATH:-/var/run/docker.sock}:/var/run/docker.sock:ro
-    networks:
-      - sourdough_docker_ctl
-    read_only: true
-    security_opt:
-      - no-new-privileges:true
-    tmpfs:
-      - /run:size=16m,noexec,nosuid,nodev
-      - /tmp:size=16m,noexec,nosuid,nodev
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "5"
-    healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:2375/_ping | grep -q OK"]
-      interval: 2s
-      timeout: 2s
-      retries: 10
-
-  # Plane 1: Single-Writer Control Plane (sourdough-server)
-  control-plane:
+  sourdough-server:
     build:
       context: ..
       dockerfile: deploy/control-plane.Dockerfile
-    image: sourdough-server:${SOURDOUGH_IMAGE_TAG:-dev}
+    image: sourdough-server:local
     restart: unless-stopped
-    depends_on:
-      docker-proxy:
-        condition: service_healthy
-    environment:
-      SOURDOUGH_INSTANCE_ID: ${SOURDOUGH_INSTANCE_ID:-sourdough-main}
-      SOURDOUGH_DATA_DIR: /data
-      SOURDOUGH_SANDBOX_RUNTIME: ${SOURDOUGH_SANDBOX_RUNTIME:-docker}
-      SOURDOUGH_SANDBOX_IMAGE: ${SOURDOUGH_SANDBOX_IMAGE:-sourdough-agent:dev}
-      SOURDOUGH_DOCKER_PROXY_URL: http://docker-proxy:2375
-      SOURDOUGH_DOCKER_NETWORK: ${SOURDOUGH_INSTANCE_ID:-sourdough-main}_sourdough_sandbox_internal
-      SOURDOUGH_ADMIN_BIND_HOST: control-plane-admin
-      SOURDOUGH_SANDBOX_PROXY_BIND_HOST: control-plane-sandbox
-      SOURDOUGH_ALLOW_UNAVAILABLE_SANDBOX: ${SOURDOUGH_ALLOW_UNAVAILABLE_SANDBOX:-1}
-      DATABASE_URL: ${DATABASE_URL:-}
-      NATS_URL: ${NATS_URL:-}
-      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
-      SOURDOUGH_CONNECTOR_MANIFESTS_DIRS: ${SOURDOUGH_CONNECTOR_MANIFESTS_DIRS:-}
     ports:
-      # Expose ONLY :8080 admin_ingress to host; :8000 stays strictly internal.
-      - "${SOURDOUGH_ADMIN_BIND:-127.0.0.1}:${SOURDOUGH_ADMIN_PORT:-8080}:8080"
+      - "127.0.0.1:4310:4310"
+    environment:
+      SOURDOUGH_ENV: "${SOURDOUGH_ENV:-development}"
+      SOURDOUGH_HOST: "0.0.0.0"
+      SOURDOUGH_PORT: "4310"
+      SOURDOUGH_DATA_DIR: "/var/lib/sourdough"
+      SOURDOUGH_DEFAULT_RELAY_URL: "${SOURDOUGH_DEFAULT_RELAY_URL:-}"
     volumes:
-      - sourdough_data:/data
-      - ${SOURDOUGH_SECRETS_DIR:-./secrets}:/run/secrets:ro
-    networks:
-      sourdough_egress:
-        aliases:
-          - control-plane-admin
-      sourdough_sandbox_internal:
-        aliases:
-          - control-plane
-          - control-plane-sandbox
-      sourdough_docker_ctl: {}
+      - sourdough-data:/var/lib/sourdough
     read_only: true
     tmpfs:
-      - /tmp:size=128m,noexec,nosuid,nodev
-    security_opt:
-      - no-new-privileges:true
+      - /tmp:noexec,nosuid,size=128m
     cap_drop:
       - ALL
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "5"
+    security_opt:
+      - no-new-privileges:true
 
-  # Optional Core Profile: PostgreSQL StateStore (--profile postgres)
-  postgres:
-    profiles: ["postgres"]
-    image: postgres:17-alpine
-    restart: unless-stopped
-    environment:
-      POSTGRES_DB: ${POSTGRES_DB:-sourdough}
-      POSTGRES_USER: ${POSTGRES_USER:-sourdough}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sourdough-local-dev}
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    networks:
-      - sourdough_egress
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sourdough}"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
-  # Optional Core Profile: NATS JetStream EventTransport (--profile nats)
-  nats:
-    profiles: ["nats"]
-    image: nats:2.11-alpine
-    restart: unless-stopped
-    command: ["-js", "-sd", "/data/jetstream"]
-    volumes:
-      - nats_data:/data/jetstream
-    networks:
-      - sourdough_egress
-
-  # Optional Core Profile: Local OTLP Collector (--profile otel)
-  otel-collector:
-    profiles: ["otel"]
-    image: otel/opentelemetry-collector:0.120.0
-    restart: unless-stopped
-    networks:
-      - sourdough_egress
+volumes:
+  sourdough-data:
