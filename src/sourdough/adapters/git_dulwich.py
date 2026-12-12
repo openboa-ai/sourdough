@@ -32,15 +32,18 @@ from sourdough.adapters.git_dulwich_ops import (
     _apply_changes_to_files,
     _build_diff_entries,
     _cas_update_ref,
+    _collect_prefix_files_bounded,
     _collect_tree_files,
     _diff_digest,
     _extract_authoritative_merge_id,
     _is_ancestor,
+    _lookup_tree_entry,
     _make_commit,
     _merge_file_trees,
     _oid,
     _ref_bytes,
     _resolve_commit_base,
+    _resolve_last_commit_times,
     _resolve_revert_parent,
     _run_three_way,
     _safe_company_segment,
@@ -60,7 +63,9 @@ from sourdough.foundation.errors import (
 from sourdough.foundation.ports import (
     FileChange,
     GitDiffResult,
+    GitPrefixReadResult,
     GitSearchResult,
+    GitTreeFileSummary,
     MergeCommitScan,
     MergeIntoBranchResult,
     TreeEntry,
@@ -351,13 +356,17 @@ class DulwichGitProvider:
             repo = self._open_repo(company_id)
             try:
                 commit = self._require_commit(repo, ref)
-                files = _collect_tree_files(repo, commit.tree)
-                pair = files.get(normalized)
-                if pair is None:
+                pair = _lookup_tree_entry(repo, commit.tree, normalized)
+                if pair is None or stat.S_ISDIR(pair[0]):
                     raise NotFoundError(
                         "workspace_file_not_found",
                         f"Workspace file not found: {normalized}",
                         details={"path": normalized, "ref": ref},
+                    )
+                if not stat.S_ISREG(pair[0]):
+                    raise ValidationError(
+                        "git_unsupported_tree_entry",
+                        f"Unsupported Git tree entry mode {oct(pair[0])} at '{normalized}'.",
                     )
                 blob = repo.object_store[pair[1]]
                 return _stamp_expired_bytes(normalized, blob.as_raw_string(), now_utc_iso)
@@ -372,6 +381,74 @@ class DulwichGitProvider:
             return manifest
         prefix_slash = f"{prefix}/"
         return tuple(e for e in manifest if e.path == prefix or e.path.startswith(prefix_slash))
+
+    def read_prefix_summaries(
+        self,
+        company_id: str,
+        ref: str,
+        path_prefix: str,
+        *,
+        suffix: str = ".md",
+        max_files: int = 200,
+        max_bytes_per_file: int = 4096,
+        include_last_commit_at: bool = False,
+        max_commit_scan: int = 200,
+    ) -> GitPrefixReadResult:
+        """Read bounded file excerpts (and optional last-commit timestamps) in one repo lock."""
+        prefix = normalize_workspace_path(path_prefix, allow_empty=True)
+        capped_files = max(1, max_files)
+        capped_bytes = max(1, max_bytes_per_file)
+        with self._lock_for(company_id):
+            repo = self._open_repo(company_id)
+            try:
+                commit = self._require_commit(repo, ref)
+                commit_sha = commit.id.decode("ascii")
+                sub_tree_id: ObjectID = commit.tree
+                if prefix:
+                    entry = _lookup_tree_entry(repo, commit.tree, prefix)
+                    if entry is None or not stat.S_ISDIR(entry[0]):
+                        return GitPrefixReadResult(
+                            commit_sha=commit_sha,
+                            items=(),
+                            coverage_complete=True,
+                        )
+                    sub_tree_id = entry[1]
+                selected_entries, coverage_complete = _collect_prefix_files_bounded(
+                    repo,
+                    sub_tree_id,
+                    prefix=prefix,
+                    suffix=suffix,
+                    max_files=capped_files,
+                )
+                selected_paths = [p for p, _ in selected_entries]
+                commit_times = (
+                    _resolve_last_commit_times(
+                        repo,
+                        commit,
+                        selected_paths,
+                        max_commit_scan=max_commit_scan,
+                    )
+                    if include_last_commit_at
+                    else {}
+                )
+                items: list[GitTreeFileSummary] = []
+                for path, blob_oid in selected_entries:
+                    raw = repo.object_store[blob_oid].as_raw_string()
+                    items.append(
+                        GitTreeFileSummary(
+                            path=path,
+                            content_excerpt=raw[:capped_bytes],
+                            last_commit_at=commit_times.get(path),
+                            truncated=len(raw) > capped_bytes,
+                        )
+                    )
+                return GitPrefixReadResult(
+                    commit_sha=commit_sha,
+                    items=tuple(items),
+                    coverage_complete=coverage_complete,
+                )
+            finally:
+                repo.close()
 
     def search(
         self,
