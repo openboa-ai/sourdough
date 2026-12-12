@@ -184,15 +184,18 @@ def validate_relay_tunnel_path(company_id: str, raw_path: str) -> str | None:
         return None
     path_only = parsed.path
     low_path = path_only.lower()
-    if any(tok in low_path for tok in ("\\", "%2f", "%5c", "%2e")):
+    if any(tok in low_path for tok in ("\\", "%2f", "%5c", "%2e", "%00", "%0a", "%0d")):
         return None
     if "//" in path_only or any(seg in {".", ".."} for seg in path_only.split("/")):
         return None
+    decoded_path = urllib.parse.unquote(path_only)
+    if any(ch in decoded_path for ch in ("\x00", "\r", "\n", "\\")):
+        return None
     company_prefix = f"/api/v1/companies/{company_id}"
     if (
-        path_only != "/healthz"
-        and path_only != company_prefix
-        and not path_only.startswith(f"{company_prefix}/")
+        decoded_path != "/healthz"
+        and decoded_path != company_prefix
+        and not decoded_path.startswith(f"{company_prefix}/")
     ):
         return None
     return f"{path_only}?{parsed.query}" if parsed.query else path_only
@@ -220,7 +223,7 @@ async def execute_bounded_tunnel_asgi(
         "http_version": "1.1",
         "method": method,
         "scheme": "https",
-        "path": parsed.path,
+        "path": urllib.parse.unquote(parsed.path),
         "raw_path": parsed.path.encode("ascii"),
         "query_string": parsed.query.encode("ascii"),
         "root_path": "",
