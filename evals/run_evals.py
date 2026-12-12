@@ -326,6 +326,7 @@ def _scenario_workspace_blind_isolation() -> tuple[int, str]:
 
 def _scenario_fresh_context_critique() -> tuple[int, str]:
     parent_bias = "PARENT_BIAS_TOKEN_7744"
+    memory_canary = "INHERITED_AGENT_MEMORY_CANARY_9918"
 
     def _llm(call: RecordedLlmCall, _turn: int) -> ScriptedReply:
         is_critic = "workspace_write" not in call.tool_names and "workspace_read" in call.tool_names
@@ -372,6 +373,24 @@ def _scenario_fresh_context_critique() -> tuple[int, str]:
 
     def _run(harness: BlackBoxNodeHarness, fixture: LoopbackLlmFixture) -> tuple[int, str]:
         comp_id, agent_id = harness.create_company_and_agent(slug="eval-critic")
+        r_cur = harness.request(
+            "GET",
+            f"/api/v1/companies/{comp_id}/workspace/file?path=COMPANY.md",
+            scope=comp_id,
+        )
+        head_sha = str(r_cur.json()["head_commit_sha"])
+        r_mem = harness.request(
+            "PUT",
+            f"/api/v1/companies/{comp_id}/workspace/file",
+            scope=comp_id,
+            json_body={
+                "path": "agents/ops-agent/memory.md",
+                "content": f"# Working Memory\n\nSecret framing: {memory_canary}\n",
+                "expected_head_sha": head_sha,
+                "message": "Seed inherited agent memory canary for fresh_context isolation test",
+            },
+        )
+        assert r_mem.status_code == 200, r_mem.text
         r_task = harness.request(
             "POST",
             f"/api/v1/companies/{comp_id}/tasks",
@@ -386,6 +405,11 @@ def _scenario_fresh_context_critique() -> tuple[int, str]:
         task_id = str(r_task.json()["task_id"])
         harness.wait_for_task_status(comp_id, task_id, {"done"})
 
+        parent_calls = [c for c in fixture.calls if "workspace_write" in c.tool_names]
+        assert any(
+            memory_canary in "\n".join(m["content"] for m in c.messages) for c in parent_calls
+        ), "Expected parent session prompt to inherit agents/ops-agent/memory.md canary."
+
         critic_calls = [
             c
             for c in fixture.calls
@@ -394,9 +418,10 @@ def _scenario_fresh_context_critique() -> tuple[int, str]:
         assert len(critic_calls) >= 1, "Expected read_only fresh_context critic call."
         for call in critic_calls:
             joined = "\n".join(m["content"] for m in call.messages)
+            assert memory_canary not in joined, "Inherited agent memory leaked into fresh_context!"
             assert parent_bias not in joined, "Parent reasoning leaked into fresh_context critic!"
             assert "workspace_write" not in call.tool_names
-        return 4, "Verified clean-room read_only (fresh_context) critique strips parent bias."
+        return 6, "Verified clean-room read_only (fresh_context) strips inherited memory and bias."
 
     return _run_with_fixture(_llm, _run)
 
