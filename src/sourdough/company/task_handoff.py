@@ -13,7 +13,7 @@ from sourdough.company.tasks import (
     ensure_no_unresolved_task_blockers,
 )
 from sourdough.foundation.clock import Clock, format_utc
-from sourdough.foundation.errors import ConflictError, ValidationError
+from sourdough.foundation.errors import ConflictError, SourdoughError, ValidationError
 from sourdough.platform.sovereignty import get_company
 from sourdough.runtime.sessions import (
     append_session_event,
@@ -26,10 +26,16 @@ from sourdough.security.audit import append_audit_event
 from sourdough.security.policy import classify_workspace_path
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from sourdough.foundation.ports import GitDiffResult, GitProvider
     from sourdough.foundation.scrubbing import SecretScrubber
     from sourdough.foundation.types import AgentPolicy, JsonValue, PriorityLane, Provenance
     from sourdough.platform.db.runtime import CompanyDatabase, SqlReadHandle, SqlWriteHandle
+
+_PENDING_INPUT_PAGE_SIZE = 100
+_MAX_HANDOFF_PENDING_INPUTS = 1_000
+_MAX_HANDOFF_TASK_SESSIONS = 500
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,11 +63,17 @@ def prepare_handoff_branch_snapshot(
     )
 
 
-def _extract_prior_handoff_state(
-    tx: SqlReadHandle | SqlWriteHandle, *, task_id: str
-) -> tuple[str, list[tuple[Provenance, dict[str, JsonValue]]]]:
-    """Extract concise model progress AND unconsumed `turn_input` events with true provenance."""
-    progress = ""
+def _normalize_provenance(raw_prov: str) -> Provenance:
+    if raw_prov == "human_judgment":
+        return "human_judgment"
+    if raw_prov == "untrusted_external":
+        return "untrusted_external"
+    if raw_prov == "trusted_charter":
+        return "trusted_charter"
+    return "internal_workspace"
+
+
+def _extract_latest_progress(tx: SqlReadHandle | SqlWriteHandle, *, task_id: str) -> str:
     prog_rows = tx.fetch_bounded(
         "SELECT se.payload_json FROM session_events se "
         "JOIN sessions s ON s.session_id = se.session_id "
@@ -77,46 +89,50 @@ def _extract_prior_handoff_state(
             if isinstance(parsed, dict):
                 text = parsed.get("text") or parsed.get("summary")
                 if isinstance(text, str) and text.strip():
-                    progress = text.strip()[:2048]
-                    break
+                    return text.strip()[:2048]
+    return ""
 
+
+def _extract_prior_handoff_state(
+    tx: SqlReadHandle | SqlWriteHandle, *, task_id: str
+) -> tuple[str, list[tuple[Provenance, dict[str, JsonValue]]]]:
+    """Extract concise model progress AND unconsumed `turn_input` events with true provenance."""
+    progress = _extract_latest_progress(tx, task_id=task_id)
     pending_inputs: list[tuple[Provenance, dict[str, JsonValue]]] = []
     latest_ses = tx.fetchone(
         "SELECT session_id FROM sessions WHERE task_id = ? AND parent_session_id IS NULL "
         "ORDER BY created_at DESC, rowid DESC LIMIT 1;",
         (task_id,),
     )
-    if latest_ses is not None:
-        lsid = str(latest_ses["session_id"])
-        last_llm = tx.fetchone(
-            "SELECT MAX(event_seq) AS m FROM session_events "
-            "WHERE session_id = ? AND event_type = 'llm_output';",
-            (lsid,),
-        )
-        after_seq = int(last_llm["m"] or 0) if (last_llm and last_llm["m"] is not None) else 0
-        inp_rows = tx.fetch_bounded(
-            "SELECT provenance, payload_json FROM session_events "
+    if latest_ses is None:
+        return progress, pending_inputs
+    lsid = str(latest_ses["session_id"])
+    last_llm = tx.fetchone(
+        "SELECT MAX(event_seq) AS m FROM session_events "
+        "WHERE session_id = ? AND event_type = 'llm_output';",
+        (lsid,),
+    )
+    cursor_seq = int(last_llm["m"] or 0) if (last_llm and last_llm["m"] is not None) else 0
+    while True:
+        page = tx.fetch_bounded(
+            "SELECT event_seq, provenance, payload_json FROM session_events "
             "WHERE session_id = ? AND event_type = 'turn_input' AND event_seq > ? "
             "ORDER BY event_seq ASC;",
-            (lsid, after_seq),
-            max_rows=20,
-        ).items
-        for r in inp_rows:
-            raw_prov = str(r["provenance"])
-            prov: Provenance = (
-                "human_judgment"
-                if raw_prov == "human_judgment"
-                else (
-                    "untrusted_external"
-                    if raw_prov == "untrusted_external"
-                    else (
-                        "trusted_charter" if raw_prov == "trusted_charter" else "internal_workspace"
-                    )
-                )
-            )
+            (lsid, cursor_seq),
+            max_rows=_PENDING_INPUT_PAGE_SIZE,
+        )
+        for r in page.items:
+            cursor_seq = int(r["event_seq"] or cursor_seq)
             payload = json.loads(str(r["payload_json"] or "{}"))
             if isinstance(payload, dict):
-                pending_inputs.append((prov, payload))
+                pending_inputs.append((_normalize_provenance(str(r["provenance"])), payload))
+        if not page.has_more:
+            break
+        if len(pending_inputs) >= _MAX_HANDOFF_PENDING_INPUTS:
+            raise ConflictError(
+                "handoff_pending_inputs_overflow",
+                "Pending turn inputs exceed handoff carryover bound; cannot drop instructions.",
+            )
     return progress, pending_inputs
 
 
@@ -163,7 +179,7 @@ def _seed_handoff_session_events_in_tx(
     scrubber: SecretScrubber | None,
 ) -> None:
     carry_prov: Provenance = "untrusted_external" if has_untrusted else "internal_workspace"
-    if has_untrusted or prior_progress:
+    if has_untrusted or prior_progress or pending_inputs:
         append_session_event(
             tx,
             session_id=new_session_id,
@@ -356,6 +372,48 @@ def _perform_owner_handoff(
     return sandboxes
 
 
+def _snapshot_task_session_epochs(
+    tx: SqlReadHandle | SqlWriteHandle, *, task_id: str
+) -> dict[str, int]:
+    """Return exact `{session_id: lease_epoch}` map across all task sessions."""
+    page = tx.fetch_bounded(
+        "SELECT session_id, lease_epoch FROM sessions WHERE task_id = ? ORDER BY session_id ASC;",
+        (task_id,),
+        max_rows=_MAX_HANDOFF_TASK_SESSIONS,
+    )
+    if page.has_more:
+        raise ConflictError(
+            "handoff_session_history_overflow",
+            "Task session history exceeds handoff epoch verification bound.",
+        )
+    return {str(r["session_id"]): int(r["lease_epoch"] or 0) for r in page.items}
+
+
+def _verify_handoff_session_epochs_in_tx(
+    tx: SqlWriteHandle,
+    *,
+    task_id: str,
+    expected_session_epochs: Mapping[str, int] | None,
+    expected_max_session_epoch: int | None,
+) -> None:
+    if expected_session_epochs is not None:
+        if _snapshot_task_session_epochs(tx, task_id=task_id) != dict(expected_session_epochs):
+            raise ConflictError(
+                "handoff_branch_head_stale",
+                "A session ran while computing the handoff diff; retry handoff.",
+            )
+    elif expected_max_session_epoch is not None:
+        ep_row = tx.fetchone(
+            "SELECT COALESCE(MAX(lease_epoch), 0) AS m FROM sessions WHERE task_id = ?;",
+            (task_id,),
+        )
+        if (int(ep_row["m"] or 0) if ep_row is not None else 0) != expected_max_session_epoch:
+            raise ConflictError(
+                "handoff_branch_head_stale",
+                "A session ran while computing the handoff diff; retry handoff.",
+            )
+
+
 def update_or_handoff_task(
     tx: SqlWriteHandle,
     *,
@@ -371,6 +429,7 @@ def update_or_handoff_task(
     new_owner_agent_id: str | None = None,
     handoff_snapshot: PreparedHandoffSnapshot | None = None,
     expected_max_session_epoch: int | None = None,
+    expected_session_epochs: Mapping[str, int] | None = None,
     scrubber: SecretScrubber | None = None,
 ) -> tuple[TaskRecord, tuple[str, ...]]:
     """Update task metadata or execute one-step atomic handoff using a fenced off-lock snapshot."""
@@ -395,16 +454,12 @@ def update_or_handoff_task(
                 "handoff_snapshot_required",
                 "Owner handoff requires an off-lock PreparedHandoffSnapshot.",
             )
-        if expected_max_session_epoch is not None:
-            ep_row = tx.fetchone(
-                "SELECT COALESCE(MAX(lease_epoch), 0) AS m FROM sessions WHERE task_id = ?;",
-                (task_id,),
-            )
-            if (int(ep_row["m"] or 0) if ep_row is not None else 0) != expected_max_session_epoch:
-                raise ConflictError(
-                    "handoff_branch_head_stale",
-                    "A session ran while computing the handoff diff; retry handoff.",
-                )
+        _verify_handoff_session_epochs_in_tx(
+            tx,
+            task_id=task_id,
+            expected_session_epochs=expected_session_epochs,
+            expected_max_session_epoch=expected_max_session_epoch,
+        )
         sandboxes.extend(
             _perform_owner_handoff(
                 tx,
@@ -465,6 +520,7 @@ def handoff_task_coordinated(
     description: str | None = None,
     priority_lane: PriorityLane | None = None,
     scrubber: SecretScrubber | None = None,
+    sandboxes_to_destroy: list[str] | None = None,
 ) -> tuple[TaskRecord, tuple[str, ...]]:
     """Two-phase fenced handoff: park live writers -> off-lock Git diff -> atomic CAS handoff."""
     fenced_sandboxes: list[str] = []
@@ -495,29 +551,37 @@ def handoff_task_coordinated(
                 expected_lease_epoch=int(row["lease_epoch"] or 0),
                 clock=clock,
             )
-        ep_row = tx.fetchone(
-            "SELECT COALESCE(MAX(lease_epoch), 0) AS m FROM sessions WHERE task_id = ?;",
-            (task_id,),
-        )
-        fenced_max_epoch = int(ep_row["m"] or 0) if ep_row is not None else 0
+        fenced_epochs = _snapshot_task_session_epochs(tx, task_id=task_id)
         git_branch = task.git_branch
 
-    snapshot = prepare_handoff_branch_snapshot(git, company_id=company_id, git_branch=git_branch)
-    with db.write_tx() as tx:
-        updated_task, handoff_sbx = update_or_handoff_task(
-            tx,
-            task_id=task_id,
-            expected_version=expected_version,
-            actor_id=actor_id,
-            device_id=device_id,
-            trace_id=trace_id,
-            clock=clock,
-            title=title,
-            description=description,
-            priority_lane=priority_lane,
-            new_owner_agent_id=new_owner_agent_id,
-            handoff_snapshot=snapshot,
-            expected_max_session_epoch=fenced_max_epoch,
-            scrubber=scrubber,
+    if sandboxes_to_destroy is not None and fenced_sandboxes:
+        sandboxes_to_destroy.extend(fenced_sandboxes)
+
+    try:
+        snapshot = prepare_handoff_branch_snapshot(
+            git, company_id=company_id, git_branch=git_branch
         )
+        with db.write_tx() as tx:
+            updated_task, handoff_sbx = update_or_handoff_task(
+                tx,
+                task_id=task_id,
+                expected_version=expected_version,
+                actor_id=actor_id,
+                device_id=device_id,
+                trace_id=trace_id,
+                clock=clock,
+                title=title,
+                description=description,
+                priority_lane=priority_lane,
+                new_owner_agent_id=new_owner_agent_id,
+                handoff_snapshot=snapshot,
+                expected_session_epochs=fenced_epochs,
+                scrubber=scrubber,
+            )
+    except SourdoughError as exc:
+        if fenced_sandboxes:
+            exc.details["sandboxes_to_destroy"] = list(dict.fromkeys(fenced_sandboxes))
+        raise
+    if sandboxes_to_destroy is not None and handoff_sbx:
+        sandboxes_to_destroy.extend(handoff_sbx)
     return updated_task, (*fenced_sandboxes, *handoff_sbx)
