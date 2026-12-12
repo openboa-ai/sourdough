@@ -420,6 +420,18 @@ def _resolve_non_null_field_type(raw_type: object) -> object:
     return raw_type
 
 
+def _allowed_keys_for_type(ftype: object) -> frozenset[str]:
+    if ftype == "string":
+        return _ALLOWED_STRING_KEYS
+    if ftype in {"integer", "number"}:
+        return _ALLOWED_NUMERIC_KEYS
+    if ftype in {"boolean", "null"}:
+        return _ALLOWED_BOOL_KEYS
+    raise ValidationError(
+        "projection_unsupported_type", f"Unsupported projected field type: {ftype!r}"
+    )
+
+
 def _validate_projected_field(
     name: str,
     val: object,
@@ -427,11 +439,15 @@ def _validate_projected_field(
     *,
     scrubber: SecretScrubber | None,
 ) -> JsonValue:
-    if val is None:
-        if _field_allows_null(spec):
-            return None
-        raise ValidationError("projection_null_not_allowed", f"Field '{name}' cannot be null.")
     ftype = _resolve_non_null_field_type(spec.get("type"))
+    _reject_unsupported_constraints(name, spec, _allowed_keys_for_type(ftype))
+    if val is None:
+        if not _field_allows_null(spec):
+            raise ValidationError("projection_null_not_allowed", f"Field '{name}' cannot be null.")
+        enum_vals = spec.get("enum")
+        if isinstance(enum_vals, list) and None not in enum_vals:
+            raise ValidationError("projection_enum_error", f"Field '{name}' null not in enum.")
+        return None
     if ftype == "string":
         return _project_string_field(name, val, spec, scrubber=scrubber)
     if ftype == "integer":
@@ -439,7 +455,6 @@ def _validate_projected_field(
     if ftype == "number":
         return _project_numeric_field(name, val, spec, is_integer=False)
     if ftype == "boolean":
-        _reject_unsupported_constraints(name, spec, _ALLOWED_BOOL_KEYS)
         if not isinstance(val, bool):
             raise ValidationError("projection_type_error", f"Field '{name}' must be boolean.")
         enum_vals = spec.get("enum")

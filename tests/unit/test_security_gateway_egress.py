@@ -273,3 +273,11 @@ def test_dns_timeout_ipv6_loopback_null_projection_scrub_order_and_half_open_pro
         q_url
         == "https://api.example.com/v1/contacts?email=alice@example.com&cb=https://cb.example/hook"
     )
+    # Nullable field with enum excluding null MUST reject None!
+    with pytest.raises(ValidationError):
+        project_workspace_blind_output(
+            {"state": None},
+            output_schema={
+                "properties": {"state": {"type": ["string", "null"], "enum": ["ready", "done"]}}
+            },
+        )
