@@ -460,3 +460,114 @@ async def test_local_oci_restart_recovery_fresh_recreate_entrypoint_and_unconfir
     assert not (work_root / "sbx_recreate").exists()
     assert (work_root / "sbx_other_co").exists()
     await prov2.destroy("sbx_other_co")
+
+
+@pytest.mark.asyncio
+async def test_local_oci_container_name_uniqueness_user_mapping_and_mandatory_meta_persist(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify unique container IDs, UID mapping / mount permissions, and pre-launch meta guard."""
+    import os
+    import stat
+
+    from sourdough.adapters.sandbox_local import (
+        LocalOciSandboxProvider,
+        _build_oci_run_command,
+        _make_container_name,
+        _make_workspace_tree_sandbox_writable,
+        _OciSandboxRecord,
+    )
+    from sourdough.foundation.errors import ServiceUnavailableError
+
+    # 1. Rapid container names within the same millisecond preserve UUIDv7 uniqueness and <= 63B!
+    names = [_make_container_name("sbx_same_ms_id") for _ in range(32)]
+    assert len(set(names)) == 32
+    assert all(len(n) <= 63 for n in names)
+
+    # 2. Non-root hosts pass `--user=<uid>:<gid>` matching bind mounts; root-host fallback grants
+    #    container UID write access while preserving executable bit semantics!
+    work_root = tmp_path / "sbx"
+    work_root.mkdir()
+    spec = SandboxSpec(image="sourdough-sandbox:local")
+    dummy_root = work_root / "dummy"
+    cmd_nonroot = _build_oci_run_command(
+        runtime_bin="docker",
+        oci_runtime_flag=None,
+        container_name="sd-uid-1",
+        rec=_OciSandboxRecord(
+            SandboxHandle("sbx_u", "cmp_1", "ses_1", spec),
+            dummy_root,
+            dummy_root / "workspace",
+            dummy_root / "blobs",
+            dummy_root / "tmp",
+        ),
+        handle=SandboxHandle("sbx_u", "cmp_1", "ses_1", spec),
+        argv=["/bin/sh", "-c", "true"],
+        cwd="/workspace",
+        env_non_secret=None,
+        require_digest_pinned_image=False,
+        container_user="10001:10001",
+    )
+    assert "--user=10001:10001" in cmd_nonroot
+    if os.geteuid() > 0:
+        cmd_default = _build_oci_run_command(
+            runtime_bin="docker",
+            oci_runtime_flag=None,
+            container_name="sd-uid-2",
+            rec=_OciSandboxRecord(
+                SandboxHandle("sbx_u", "cmp_1", "ses_1", spec),
+                dummy_root,
+                dummy_root / "workspace",
+                dummy_root / "blobs",
+                dummy_root / "tmp",
+            ),
+            handle=SandboxHandle("sbx_u", "cmp_1", "ses_1", spec),
+            argv=["/bin/sh", "-c", "true"],
+            cwd="/workspace",
+            env_non_secret=None,
+            require_digest_pinned_image=False,
+        )
+        assert f"--user={os.geteuid()}:{os.getegid()}" in cmd_default
+
+    ws_fallback = tmp_path / "ws_fb"
+    (ws_fallback / "nested").mkdir(parents=True)
+    (ws_fallback / "nested" / "app.py").write_bytes(b"print(1)\n")
+    (ws_fallback / "nested" / "run.sh").write_bytes(b"#!/bin/sh\n")
+    _make_workspace_tree_sandbox_writable(
+        ws_fallback,
+        {"nested/app.py": b"print(1)\n", "nested/run.sh": b"#!/bin/sh\n"},
+        {"nested/app.py": 0o644, "nested/run.sh": 0o755},
+    )
+    assert stat.S_IMODE(ws_fallback.stat().st_mode) == 0o777
+    assert stat.S_IMODE((ws_fallback / "nested").stat().st_mode) == 0o777
+    assert stat.S_IMODE((ws_fallback / "nested" / "app.py").stat().st_mode) == 0o666
+    assert stat.S_IMODE((ws_fallback / "nested" / "run.sh").stat().st_mode) == 0o777
+
+    # 3. Failed pre-launch metadata persistence aborts exec() before spawning the runtime!
+    ran_flag = tmp_path / "spawned.flag"
+    fake_rt = tmp_path / "fake-docker"
+    fake_rt.write_text(
+        f"#!/bin/sh\ntouch '{ran_flag}'\nexit 0\n",
+        encoding="utf-8",
+    )
+    fake_rt.chmod(0o755)
+    prov = LocalOciSandboxProvider(
+        work_root=work_root,
+        runtime_bin=str(fake_rt),
+        isolation_mode="local_oci",
+        require_hard_disk_quota=False,
+        require_digest_pinned_image=False,
+    )
+    handle = await prov.create("sbx_meta_fail", "cmp_a", "ses_1", spec)
+    sbx_root = work_root / "sbx_meta_fail"
+    if os.geteuid() != 0:
+        sbx_root.chmod(0o500)
+        try:
+            with pytest.raises(ServiceUnavailableError) as meta_exc:
+                await prov.exec(handle, ["echo", "nope"])
+            assert meta_exc.value.code == "sandbox_metadata_persist_failed"
+            assert not ran_flag.exists()
+            assert prov._sandboxes["sbx_meta_fail"].active_container_names == set()
+        finally:
+            sbx_root.chmod(0o700)
+    await prov.destroy("sbx_meta_fail")

@@ -67,7 +67,7 @@ _CONTAINER_SAFE_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
 
 def _make_container_name(sandbox_id: str) -> str:
     safe_sbx = _CONTAINER_SAFE_RE.sub("", sandbox_id)[-16:] or "sbx"
-    suffix = generate_uuidv7_str().replace("-", "")[:12]
+    suffix = generate_uuidv7_str().replace("-", "")
     return f"sd-{safe_sbx}-{suffix}"
 
 
@@ -88,9 +88,14 @@ class _PersistedSandboxMeta(BaseModel):
 
 def _write_sandbox_meta(root: pathlib.Path, meta: _PersistedSandboxMeta) -> None:
     meta_path = root / _META_FILENAME
-    tmp_path = root / f"{_META_FILENAME}.tmp"
-    tmp_path.write_text(meta.model_dump_json(), encoding="utf-8")
-    tmp_path.replace(meta_path)
+    tmp_path = root / f"{_META_FILENAME}.{generate_uuidv7_str()}.tmp"
+    try:
+        tmp_path.write_text(meta.model_dump_json(), encoding="utf-8")
+        tmp_path.replace(meta_path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _read_sandbox_meta(root: pathlib.Path) -> _PersistedSandboxMeta | None:
@@ -101,6 +106,15 @@ def _read_sandbox_meta(root: pathlib.Path) -> _PersistedSandboxMeta | None:
         return _PersistedSandboxMeta.model_validate_json(meta_path.read_text(encoding="utf-8"))
     except OSError, PydanticValidationError:
         return None
+
+
+def _resolve_container_user() -> str | None:
+    """Return non-root `uid:gid` matching host server ownership, or None when host is root."""
+    uid = os.geteuid()
+    gid = os.getegid()
+    if uid > 0:
+        return f"{uid}:{gid}"
+    return None
 
 
 def _build_oci_run_command(
@@ -114,6 +128,7 @@ def _build_oci_run_command(
     cwd: str,
     env_non_secret: Mapping[str, str] | None,
     require_digest_pinned_image: bool,
+    container_user: str | None = None,
 ) -> list[str]:
     try:
         image = validate_sandbox_image_ref(
@@ -127,12 +142,14 @@ def _build_oci_run_command(
     if ".." in pathlib.PurePosixPath(cwd).parts:
         raise ValidationError("invalid_sandbox_cwd", f"Traversal not allowed in cwd: {cwd!r}")
 
+    effective_user = container_user if container_user is not None else _resolve_container_user()
     cmd = [
         runtime_bin,
         "run",
         "--rm",
         f"--name={container_name}",
         *([f"--runtime={oci_runtime_flag}"] if oci_runtime_flag is not None else []),
+        *([f"--user={effective_user}"] if effective_user is not None else []),
         "--network=none",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
@@ -189,6 +206,29 @@ def _rmtree_force_writable(root: pathlib.Path) -> None:
 
     with contextlib.suppress(OSError):
         shutil.rmtree(root, onexc=_onexc)
+
+
+def _make_workspace_tree_sandbox_writable(
+    workspace_dir: pathlib.Path,
+    files: Mapping[str, bytes],
+    synced_modes: Mapping[str, int],
+) -> None:
+    """Grant container sandbox UID write access to `/workspace` while preserving exec bits."""
+    workspace_dir.chmod(0o777)
+    chmodded_dirs: set[pathlib.Path] = {workspace_dir}
+    for rel in files:
+        cur = workspace_dir
+        parts = rel.split("/")
+        for parent_part in parts[:-1]:
+            cur = cur / parent_part
+            if cur in chmodded_dirs or cur.is_symlink() or not cur.is_dir():
+                continue
+            cur.chmod(0o777)
+            chmodded_dirs.add(cur)
+        target = workspace_dir / rel
+        if not target.is_symlink() and target.is_file():
+            is_exec = bool(synced_modes.get(rel, 0o644) & 0o111)
+            target.chmod(0o777 if is_exec else 0o666)
 
 
 def _remove_sandbox_dir(root: pathlib.Path) -> None:
@@ -478,16 +518,35 @@ class LocalOciSandboxProvider:
         ws = root / "workspace"
         blobs = root / "blobs"
         tmp = root / "tmp"
-        for d in (ws, blobs, tmp):
-            d.mkdir(parents=True, exist_ok=False)
-        if self._require_hard_disk_quota:
-            try:
+        root_owned_host = _resolve_container_user() is None
+        writable_dir_mode = 0o777 if root_owned_host else 0o700
+        try:
+            root.mkdir(parents=True, exist_ok=False)
+            root.chmod(0o700)
+            for d, mode in (
+                (ws, writable_dir_mode),
+                (blobs, 0o755 if root_owned_host else 0o700),
+                (tmp, writable_dir_mode),
+            ):
+                d.mkdir(parents=False, exist_ok=False)
+                d.chmod(mode)
+            if self._require_hard_disk_quota:
                 await asyncio.to_thread(
                     self._disk_quota_enforcer.apply_quota, root, spec.max_disk_bytes
                 )
-            except Exception:
-                _rmtree_force_writable(root)
-                raise
+            _write_sandbox_meta(
+                root,
+                _PersistedSandboxMeta(
+                    sandbox_id=sandbox_id,
+                    company_id=company_id,
+                    session_id=session_id,
+                    created_at_epoch=time.time(),
+                    containers=(),
+                ),
+            )
+        except Exception:
+            _rmtree_force_writable(root)
+            raise
         handle = SandboxHandle(
             sandbox_id=sandbox_id,
             company_id=company_id,
@@ -495,16 +554,6 @@ class LocalOciSandboxProvider:
             spec=spec,
         )
         rec = _OciSandboxRecord(handle, root, ws, blobs, tmp)
-        _write_sandbox_meta(
-            root,
-            _PersistedSandboxMeta(
-                sandbox_id=sandbox_id,
-                company_id=company_id,
-                session_id=session_id,
-                created_at_epoch=time.time(),
-                containers=(),
-            ),
-        )
         self._sandboxes[sandbox_id] = rec
         return handle
 
@@ -528,6 +577,8 @@ class LocalOciSandboxProvider:
             deleted_paths=deleted_paths,
             file_modes=file_modes,
         )
+        if _resolve_container_user() is None:
+            _make_workspace_tree_sandbox_writable(rec.workspace_dir, files, rec.synced_modes)
         for mount in readonly_blobs:
             bpath = _assert_path_confined_no_symlinks(rec.blobs_dir, mount.blob_id)
             if bpath.exists():
@@ -569,20 +620,24 @@ class LocalOciSandboxProvider:
             and ("no such" in insp_err or "not found" in insp_err)
         )
 
-    def _sync_persisted_containers(self, rec: _OciSandboxRecord) -> None:
+    def _sync_persisted_containers(self, rec: _OciSandboxRecord, *, required: bool = False) -> None:
         meta = _read_sandbox_meta(rec.root_dir)
         created_epoch = meta.created_at_epoch if meta is not None else time.time()
-        with contextlib.suppress(OSError):
-            _write_sandbox_meta(
-                rec.root_dir,
-                _PersistedSandboxMeta(
-                    sandbox_id=rec.handle.sandbox_id,
-                    company_id=rec.handle.company_id,
-                    session_id=rec.handle.session_id,
-                    created_at_epoch=created_epoch,
-                    containers=tuple(sorted(rec.active_container_names)),
-                ),
-            )
+        payload = _PersistedSandboxMeta(
+            sandbox_id=rec.handle.sandbox_id,
+            company_id=rec.handle.company_id,
+            session_id=rec.handle.session_id,
+            created_at_epoch=created_epoch,
+            containers=tuple(sorted(rec.active_container_names)),
+        )
+        try:
+            _write_sandbox_meta(rec.root_dir, payload)
+        except OSError as exc:
+            if required:
+                raise ServiceUnavailableError(
+                    "sandbox_metadata_persist_failed",
+                    f"Failed to persist container metadata for '{rec.handle.sandbox_id}': {exc}",
+                ) from exc
 
     async def exec(
         self,
@@ -620,7 +675,11 @@ class LocalOciSandboxProvider:
                 billed_compute_seconds=Decimal("0.000"),
             )
         rec.active_container_names.add(container_name)
-        self._sync_persisted_containers(rec)
+        try:
+            self._sync_persisted_containers(rec, required=True)
+        except ServiceUnavailableError:
+            rec.active_container_names.discard(container_name)
+            raise
         completed_normally = False
         exec_token = CancellationToken()
         proc: asyncio.subprocess.Process | None = None
