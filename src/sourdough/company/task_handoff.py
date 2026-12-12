@@ -36,6 +36,17 @@ if TYPE_CHECKING:
 _PENDING_INPUT_PAGE_SIZE = 100
 _MAX_HANDOFF_PENDING_INPUTS = 1_000
 _MAX_HANDOFF_TASK_SESSIONS = 500
+_ROLLOVER_CHECKPOINT_KEYS: tuple[str, ...] = (
+    "steering_notes",
+    "recent_progress",
+    "blob_refs",
+    "child_results",
+    "open_work",
+    "open_work_coverage_complete",
+    "open_work_has_more_proposals",
+    "open_work_has_more_external_actions",
+    "open_work_truncated_note",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,17 +98,59 @@ def _extract_latest_progress(tx: SqlReadHandle | SqlWriteHandle, *, task_id: str
         if isinstance(row["payload_json"], str):
             parsed = json.loads(row["payload_json"])
             if isinstance(parsed, dict):
-                text = parsed.get("text") or parsed.get("summary")
+                text = parsed.get("text") or parsed.get("summary") or parsed.get("prior_progress")
                 if isinstance(text, str) and text.strip():
                     return text.strip()[:2048]
+                recent = parsed.get("recent_progress")
+                if isinstance(recent, list):
+                    joined = "\n".join(
+                        item.strip() for item in recent if isinstance(item, str) and item.strip()
+                    )
+                    if joined:
+                        return joined[:2048]
     return ""
+
+
+def _extract_latest_compaction_checkpoint(
+    tx: SqlReadHandle | SqlWriteHandle, *, task_id: str
+) -> dict[str, JsonValue]:
+    """Carry forward structured shift-rollover/handoff checkpoint fields across owner handoff."""
+    row = tx.fetchone(
+        "SELECT se.payload_json FROM session_events se "
+        "JOIN sessions s ON s.session_id = se.session_id "
+        "WHERE s.task_id = ? AND s.parent_session_id IS NULL AND se.event_type = 'compaction' "
+        "ORDER BY se.created_at DESC, se.rowid DESC LIMIT 1;",
+        (task_id,),
+    )
+    if row is None or not isinstance(row["payload_json"], str):
+        return {}
+    parsed = json.loads(row["payload_json"])
+    if not isinstance(parsed, dict):
+        return {}
+    carried: dict[str, JsonValue] = {}
+    for key in _ROLLOVER_CHECKPOINT_KEYS:
+        if key not in parsed:
+            continue
+        val = parsed[key]
+        if val is None or val == [] or val == "":
+            continue
+        if key == "open_work_coverage_complete" and val is True:
+            continue
+        if (
+            key in {"open_work_has_more_proposals", "open_work_has_more_external_actions"}
+            and val is False
+        ):
+            continue
+        carried[key] = val
+    return carried
 
 
 def _extract_prior_handoff_state(
     tx: SqlReadHandle | SqlWriteHandle, *, task_id: str
-) -> tuple[str, list[tuple[Provenance, dict[str, JsonValue]]]]:
-    """Extract concise model progress AND unconsumed `turn_input` events with true provenance."""
+) -> tuple[str, dict[str, JsonValue], list[tuple[Provenance, dict[str, JsonValue]]]]:
+    """Extract prior progress, structured compaction checkpoint, and pending `turn_input`s."""
     progress = _extract_latest_progress(tx, task_id=task_id)
+    checkpoint = _extract_latest_compaction_checkpoint(tx, task_id=task_id)
     pending_inputs: list[tuple[Provenance, dict[str, JsonValue]]] = []
     latest_ses = tx.fetchone(
         "SELECT session_id FROM sessions WHERE task_id = ? AND parent_session_id IS NULL "
@@ -105,7 +158,7 @@ def _extract_prior_handoff_state(
         (task_id,),
     )
     if latest_ses is None:
-        return progress, pending_inputs
+        return progress, checkpoint, pending_inputs
     lsid = str(latest_ses["session_id"])
     last_llm = tx.fetchone(
         "SELECT MAX(event_seq) AS m FROM session_events "
@@ -133,7 +186,7 @@ def _extract_prior_handoff_state(
                 "handoff_pending_inputs_overflow",
                 "Pending turn inputs exceed handoff carryover bound; cannot drop instructions.",
             )
-    return progress, pending_inputs
+    return progress, checkpoint, pending_inputs
 
 
 def _extract_applicable_handoff_schedule(
@@ -174,25 +227,28 @@ def _seed_handoff_session_events_in_tx(
     eff_description: str,
     has_untrusted: bool,
     prior_progress: str,
+    prior_checkpoint: Mapping[str, JsonValue],
     pending_inputs: list[tuple[Provenance, dict[str, JsonValue]]],
     clock: Clock,
     scrubber: SecretScrubber | None,
 ) -> None:
     carry_prov: Provenance = "untrusted_external" if has_untrusted else "internal_workspace"
-    if has_untrusted or prior_progress or pending_inputs:
+    if has_untrusted or prior_progress or prior_checkpoint or pending_inputs:
+        carryover_payload: dict[str, JsonValue] = {
+            "kind": "task_handoff_carryover",
+            "task_id": task.task_id,
+            "task_title": eff_title[:512],
+            "task_description": eff_description[:4096],
+            "acceptance_criteria": (task.acceptance_criteria or "")[:2048],
+            "prior_progress": prior_progress,
+            **prior_checkpoint,
+        }
         append_session_event(
             tx,
             session_id=new_session_id,
             event_type="compaction",
             provenance=carry_prov,
-            payload={
-                "kind": "task_handoff_carryover",
-                "task_id": task.task_id,
-                "task_title": eff_title[:512],
-                "task_description": eff_description[:4096],
-                "acceptance_criteria": (task.acceptance_criteria or "")[:2048],
-                "prior_progress": prior_progress,
-            },
+            payload=carryover_payload,
             clock=clock,
             scrubber=scrubber,
         )
@@ -322,7 +378,9 @@ def _perform_owner_handoff(
         tx, task_id=task.task_id, eff_lane=eff_lane
     )
     has_untrusted = task_has_untrusted_external(tx, task.task_id)
-    prior_progress, pending_inputs = _extract_prior_handoff_state(tx, task_id=task.task_id)
+    prior_progress, prior_checkpoint, pending_inputs = _extract_prior_handoff_state(
+        tx, task_id=task.task_id
+    )
 
     sandboxes: list[str] = []
     active_rows = tx.fetch_bounded(
@@ -365,6 +423,7 @@ def _perform_owner_handoff(
         eff_description=eff_description,
         has_untrusted=has_untrusted,
         prior_progress=prior_progress,
+        prior_checkpoint=prior_checkpoint,
         pending_inputs=pending_inputs,
         clock=clock,
         scrubber=scrubber,
