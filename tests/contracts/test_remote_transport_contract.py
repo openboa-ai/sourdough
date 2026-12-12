@@ -1,0 +1,256 @@
+"""Contract tests for `RemoteTransport` (`E2eeRelayTransport`)."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime
+
+import pytest
+
+from sourdough.adapters.transport_relay import (
+    MAX_RELAY_WIRE_FRAME_BYTES,
+    MAX_WEBHOOK_CHUNK_BYTES,
+    MAX_WEBHOOK_ID_CHARS,
+    E2eeRelayTransport,
+    build_oauth_ws_subprotocols,
+)
+from sourdough.foundation.clock import FixedClock
+from sourdough.foundation.ports import PushWakeSignal, WebhookIngressFrame, WebhookResponseFrame
+from sourdough.security.crypto import generate_ed25519_keypair
+from tests.fakes.relay import InMemoryBlindRelay
+
+
+def test_e2ee_relay_transport_noise_nk_zero_knowledge_mitm_and_chunked_webhook() -> None:
+    """Relay sees zero plaintext over Noise_NK/NKpsk2, enforces Ed25519 pin, and chunks webhooks."""
+
+    async def _run() -> None:
+        clock = FixedClock(datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC))
+        node_kp = generate_ed25519_keypair()
+        wrong_kp = generate_ed25519_keypair()
+        relay = InMemoryBlindRelay()
+        observed_hashes: list[str] = []
+        observed_webhooks: list[WebhookIngressFrame] = []
+
+        async def _tunnel_handler(plaintext: bytes, handshake_hash: str) -> bytes:
+            observed_hashes.append(handshake_hash)
+            return b"ACK:" + plaintext
+
+        async def _webhook_handler(frame: WebhookIngressFrame) -> WebhookResponseFrame:
+            observed_webhooks.append(frame)
+            return WebhookResponseFrame(frame.request_id, 202, {"x-ok": "1"}, b"accepted")
+
+        async def _upgrade_auth(node_id: str) -> str:
+            return f"Bearer admission-{node_id[:8]}"
+
+        invite_psk = b"super-secret-pair-invite-token-32bytes"
+        transport = E2eeRelayTransport(
+            relay_url="wss://relay.example.org/ws",
+            node_keypair=node_kp,
+            clock=clock,
+            dialer=relay.dial,
+            tunnel_handler=_tunnel_handler,
+            webhook_handler=_webhook_handler,
+            upgrade_auth_header_provider=_upgrade_auth,
+            psk_lookup=lambda pid: invite_psk if pid == "inv_1" else None,
+        )
+        await transport.start()
+        try:
+            assert transport.is_connected is True
+            assert relay.dial_headers[0]["Authorization"].startswith("Bearer admission-")
+            assert build_oauth_ws_subprotocols("tok123") == [
+                "sourdough-relay-v1",
+                "relay-auth.tok123",
+            ]
+
+            # Wrong pinned Ed25519 key detects MITM immediately!
+            with pytest.raises(PermissionError):
+                await relay.connect_client(
+                    node_id=transport.node_id,
+                    pinned_node_ed25519_pub=wrong_kp.public_key_b64u,
+                    client_id="mitm_client",
+                )
+
+            # Pinned Noise_NKpsk2 session succeeds and hides plaintext from relay wire log!
+            secret_msg = b"TOP-SECRET-COMPANY-CHARTER-PLAINTEXT"
+            client_session = await relay.connect_client(
+                node_id=transport.node_id,
+                pinned_node_ed25519_pub=node_kp.public_key_b64u,
+                client_id="founder_browser",
+                psk=invite_psk,
+                psk_id="inv_1",
+            )
+            resp = await relay.send_encrypted_request(
+                node_id=transport.node_id,
+                client_id="founder_browser",
+                session=client_session,
+                plaintext=secret_msg,
+            )
+            assert resp == b"ACK:" + secret_msg
+            assert observed_hashes == [client_session.handshake_hash_hex]
+            wire_dump = "\n".join(relay.observed_wire_frames)
+            assert "TOP-SECRET-COMPANY-CHARTER-PLAINTEXT" not in wire_dump
+
+            # Content-free PushWakeSignal arrives over authenticated link.
+            assert await transport.emit_push_wake(
+                PushWakeSignal(transport.node_id, "waiting_on_you", "ev_99"),
+            )
+            assert relay.push_wakes[0]["urgency"] == "waiting_on_you"
+
+            # Chunked POST webhook strips X-Sourdough-* headers and reassembles cleanly.
+            wh_resp = await relay.forward_chunked_webhook(
+                node_id=transport.node_id,
+                webhook_route_id="route_slack_1",
+                headers={"X-Signature": "abc", "X-Sourdough-Signature": "spoofed"},
+                chunks=[b'{"hello":', b'"world"}'],
+            )
+            assert wh_resp["status_code"] == 202
+            assert observed_webhooks[0].body == b'{"hello":"world"}'
+            assert "X-Sourdough-Signature" not in observed_webhooks[0].headers
+
+            # Max-sized webhook chunk + max-length request_id stays strictly <= 256 KiB wire limit!
+            max_req_id = "r" * MAX_WEBHOOK_ID_CHARS
+            max_ok = await relay.forward_chunked_webhook(
+                node_id=transport.node_id,
+                webhook_route_id="route_slack_1",
+                headers={},
+                chunks=[b"a" * MAX_WEBHOOK_CHUNK_BYTES],
+                request_id=max_req_id,
+            )
+            assert max_ok["status_code"] == 202
+            assert all(
+                len(f.encode("utf-8")) <= MAX_RELAY_WIRE_FRAME_BYTES
+                for f in relay.observed_wire_frames
+            )
+
+            # Oversize chunk (> MAX_WEBHOOK_CHUNK_BYTES, still < 256 KiB wire) rejected with 413!
+            oversize = await relay.forward_chunked_webhook(
+                node_id=transport.node_id,
+                webhook_route_id="route_slack_1",
+                headers={},
+                chunks=[b"x" * (MAX_WEBHOOK_CHUNK_BYTES + 1024)],
+            )
+            assert oversize["status_code"] == 413
+        finally:
+            await transport.stop()
+
+    asyncio.run(_run())
+
+
+def test_relay_concurrent_multiplex_graceful_drain_reconnect_and_buffer_cap() -> None:
+    """Verify non-blocking multiplexing, graceful stop drain, reconnect cleanup, & exact cap."""
+
+    async def _run() -> None:
+        clock = FixedClock(datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC))
+        node_kp = generate_ed25519_keypair()
+        relay = InMemoryBlindRelay()
+        slow_started = asyncio.Event()
+        release_slow = asyncio.Event()
+
+        async def _tunnel_handler(plaintext: bytes, _hh: str) -> bytes:
+            if plaintext == b"SLOW":
+                slow_started.set()
+                await release_slow.wait()
+                return b"SLOW_DONE"
+            return b"FAST:" + plaintext
+
+        async def _webhook_handler(frame: WebhookIngressFrame) -> WebhookResponseFrame:
+            return WebhookResponseFrame(frame.request_id, 200, {}, b"ok")
+
+        transport = E2eeRelayTransport(
+            relay_url="wss://relay.example.org/ws",
+            node_keypair=node_kp,
+            clock=clock,
+            dialer=relay.dial,
+            tunnel_handler=_tunnel_handler,
+            webhook_handler=_webhook_handler,
+            max_sessions=2,
+            max_total_webhook_bytes=64 * 1024,
+            reconnect_initial_delay_seconds=0.02,
+        )
+        await transport.start()
+        try:
+            # 1. Configured 64 KiB aggregate webhook budget is honored (not raised to 180 KiB!).
+            over_cap = await relay.forward_chunked_webhook(
+                node_id=transport.node_id,
+                webhook_route_id="route_cap",
+                headers={},
+                chunks=[b"z" * (70 * 1024)],
+            )
+            assert over_cap["status_code"] == 413
+
+            # 2. Slow client A does NOT block client B's handshake or response.
+            ses_a = await relay.connect_client(
+                node_id=transport.node_id,
+                pinned_node_ed25519_pub=node_kp.public_key_b64u,
+                client_id="client_a",
+            )
+            slow_fut = asyncio.create_task(
+                relay.send_encrypted_request(
+                    node_id=transport.node_id,
+                    client_id="client_a",
+                    session=ses_a,
+                    plaintext=b"SLOW",
+                )
+            )
+            await asyncio.wait_for(slow_started.wait(), timeout=2.0)
+
+            ses_b = await relay.connect_client(
+                node_id=transport.node_id,
+                pinned_node_ed25519_pub=node_kp.public_key_b64u,
+                client_id="client_b",
+            )
+            fast_resp = await relay.send_encrypted_request(
+                node_id=transport.node_id,
+                client_id="client_b",
+                session=ses_b,
+                plaintext=b"PING",
+            )
+            assert fast_resp == b"FAST:PING"
+
+            # Release slow request and verify completion.
+            release_slow.set()
+            assert await slow_fut == b"SLOW_DONE"
+
+            # 3. Link drop clears link-scoped sessions so fresh clients can connect immediately!
+            relay.drop_node_link(transport.node_id)
+            for _ in range(50):
+                if transport.is_connected and transport.node_id in relay._nodes:
+                    break
+                await asyncio.sleep(0.02)
+            assert transport.is_connected
+            ses_c = await relay.connect_client(
+                node_id=transport.node_id,
+                pinned_node_ed25519_pub=node_kp.public_key_b64u,
+                client_id="client_c_after_reconnect",
+            )
+            assert (
+                await relay.send_encrypted_request(
+                    node_id=transport.node_id,
+                    client_id="client_c_after_reconnect",
+                    session=ses_c,
+                    plaintext=b"AFTER",
+                )
+                == b"FAST:AFTER"
+            )
+
+            # 4. Graceful stop() drains an in-flight response before closing the link!
+            slow_started.clear()
+            release_slow.clear()
+            drain_req = asyncio.create_task(
+                relay.send_encrypted_request(
+                    node_id=transport.node_id,
+                    client_id="client_c_after_reconnect",
+                    session=ses_c,
+                    plaintext=b"SLOW",
+                )
+            )
+            await asyncio.wait_for(slow_started.wait(), timeout=2.0)
+            stop_task = asyncio.create_task(transport.stop(drain_seconds=5.0))
+            await asyncio.sleep(0.05)
+            release_slow.set()
+            assert await drain_req == b"SLOW_DONE"
+            await stop_task
+        finally:
+            await transport.stop(drain_seconds=1.0)
+
+    asyncio.run(_run())
