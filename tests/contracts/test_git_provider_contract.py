@@ -393,3 +393,47 @@ def test_git_import_rejects_dangling_refs_and_search_bounds_traversal(
     res_single = git.search(cid_dst, "main", "needle", path_prefix="docs/b.md", max_files=1)
     assert [h.path for h in res_single.results] == ["docs/b.md"]
     assert res_single.coverage_complete is True
+
+    # Exported tar archives refs before objects so concurrent writers cannot create dangling refs.
+    archive_ordered = git.export_archive(cid_dst)
+    with tarfile.open(fileobj=io.BytesIO(archive_ordered), mode="r:gz") as check_tar:
+        names = [m.name for m in check_tar.getmembers()]
+    refs_idx = next(i for i, n in enumerate(names) if n == "workspace.git/refs")
+    objs_idx = next(i for i, n in enumerate(names) if n == "workspace.git/objects")
+    assert refs_idx < objs_idx
+
+    # Importing a repo containing a Git symlink tree entry (0o120000) fails closed in staging.
+    from dulwich.objects import Blob, Commit, Tree
+    from dulwich.refs import Ref
+    from dulwich.repo import Repo as DulwichRepo
+
+    bad_dir = tmp_path / "symlink_src" / "workspace.git"
+    bad_dir.mkdir(parents=True)
+    bad_repo = DulwichRepo.init_bare(str(bad_dir))
+    try:
+        target_blob = Blob.from_string(b"/etc/passwd")
+        bad_repo.object_store.add_object(target_blob)
+        bad_tree = Tree()
+        bad_tree.add(b"escape", 0o120000, target_blob.id)
+        bad_repo.object_store.add_object(bad_tree)
+        bad_commit = Commit()
+        bad_commit.tree = bad_tree.id
+        bad_commit.parents = []
+        bad_commit.author = bad_commit.committer = b"Test <t@local>"
+        bad_commit.author_time = bad_commit.commit_time = 1_700_000_000
+        bad_commit.author_timezone = bad_commit.commit_timezone = 0
+        bad_commit.encoding = b"UTF-8"
+        bad_commit.message = b"symlink\n"
+        bad_repo.object_store.add_object(bad_commit)
+        bad_repo.refs[Ref(b"refs/heads/main")] = bad_commit.id
+    finally:
+        bad_repo.close()
+
+    bad_buf = io.BytesIO()
+    with tarfile.open(fileobj=bad_buf, mode="w:gz") as bad_tar:
+        bad_tar.add(bad_dir, arcname="workspace.git")
+    cid_sym = new_id("company")
+    with pytest.raises(ValidationError) as sym_err:
+        git.import_archive(cid_sym, bad_buf.getvalue())
+    assert sym_err.value.code == "git_unsupported_tree_entry"
+    assert git.import_archive(cid_sym, valid_archive) == sha0

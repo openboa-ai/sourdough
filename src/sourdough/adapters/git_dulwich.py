@@ -103,6 +103,26 @@ class _BoundedDiskWriter:
         self._inner.flush()
 
 
+_GLOBAL_REPO_LOCKS_GUARD = threading.Lock()
+_GLOBAL_REPO_LOCKS: dict[pathlib.Path, threading.RLock] = {}
+
+
+def _add_bare_repo_consistent_snapshot(tar: tarfile.TarFile, repo_path: pathlib.Path) -> None:
+    """Archive `HEAD`/`refs`/`packed-refs` BEFORE `objects/` so every archived ref is complete."""
+    tar.add(repo_path, arcname="workspace.git", recursive=False)
+    entries = {child.name: child for child in sorted(repo_path.iterdir(), key=lambda p: p.name)}
+    # Git writes objects before updating refs; archiving refs first prevents dangling exports.
+    priority_order = ("HEAD", "config", "refs", "packed-refs", "description", "info")
+    emitted: set[str] = set()
+    for name in priority_order:
+        if name in entries:
+            tar.add(entries[name], arcname=f"workspace.git/{name}")
+            emitted.add(name)
+    for name, child in entries.items():
+        if name not in emitted:
+            tar.add(child, arcname=f"workspace.git/{name}")
+
+
 class DulwichGitProvider:
     """Standard bare-Git repository provider implementing `GitProvider`."""
 
@@ -117,15 +137,14 @@ class DulwichGitProvider:
         self._data_dir = data_dir
         self._max_import_bytes = max(1024, max_import_bytes)
         self._max_import_git_objects = max(100, max_import_git_objects)
-        self._locks_guard = threading.Lock()
-        self._company_locks: dict[str, threading.RLock] = {}
 
     def _lock_for(self, company_id: str) -> threading.RLock:
-        with self._locks_guard:
-            lock = self._company_locks.get(company_id)
+        key = self._repo_dir(company_id).resolve()
+        with _GLOBAL_REPO_LOCKS_GUARD:
+            lock = _GLOBAL_REPO_LOCKS.get(key)
             if lock is None:
                 lock = threading.RLock()
-                self._company_locks[company_id] = lock
+                _GLOBAL_REPO_LOCKS[key] = lock
             return lock
 
     def _repo_dir(self, company_id: str) -> pathlib.Path:
@@ -730,7 +749,7 @@ class DulwichGitProvider:
             with dest_path.open("wb") as raw_fh:
                 writer = _BoundedDiskWriter(raw_fh, max_bytes=cap)
                 with tarfile.open(fileobj=writer, mode="w:gz") as tar:
-                    tar.add(repo_path, arcname="workspace.git")
+                    _add_bare_repo_consistent_snapshot(tar, repo_path)
                 return writer.written
 
     def export_archive(self, company_id: str, *, ref: str = "main") -> bytes:
@@ -745,7 +764,7 @@ class DulwichGitProvider:
             _ = self.head_sha(company_id, ref)
             buf = io.BytesIO()
             with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-                tar.add(repo_path, arcname="workspace.git")
+                _add_bare_repo_consistent_snapshot(tar, repo_path)
             return buf.getvalue()
 
     def import_archive(self, company_id: str, archive_bytes: bytes) -> str | None:
@@ -1105,7 +1124,13 @@ def _verify_reachable_git_objects(repo: Repo, *, max_git_objects: int) -> None:
             pending.append(obj.tree)
             pending.extend(obj.parents)
         elif isinstance(obj, Tree):
-            pending.extend(entry.sha for entry in obj.items() if entry.mode != 0o160000)
+            for entry in obj.items():
+                if not (stat.S_ISDIR(entry.mode) or stat.S_ISREG(entry.mode)):
+                    raise ValidationError(
+                        "git_unsupported_tree_entry",
+                        f"Unsupported Git tree entry mode {oct(entry.mode)} in imported archive.",
+                    )
+                pending.append(entry.sha)
         elif isinstance(obj, Tag):
             pending.append(obj.object[1])
         elif not isinstance(obj, Blob):
