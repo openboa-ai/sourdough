@@ -21,13 +21,12 @@ from sourdough.foundation.scrubbing import SecretScrubber
 from sourdough.foundation.types import (
     CoverageResult,
     IsolationScope,
-    JsonValue,
     PriorityLane,
     Provenance,
     SessionEventType,
     SessionStatus,
-    canonical_json_dumps,
 )
+from sourdough.security.audit import serialize_scrubbed_json
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -108,20 +107,6 @@ def _encode_session_limits(limits: Mapping[str, object] | None) -> str | None:
             "Session limits contain unsupported or invalid values.",
         ) from exc
     return validated.model_dump_json(exclude_none=True)
-
-
-def _scrub_json_value(value: object, scrubber: SecretScrubber) -> JsonValue:
-    if value is None or isinstance(value, (bool, int, float)):
-        return value
-    if isinstance(value, str):
-        return scrubber.scrub_text(value)
-    if isinstance(value, (list, tuple)):
-        return [_scrub_json_value(item, scrubber) for item in value]
-    if isinstance(value, dict):
-        return {
-            scrubber.scrub_text(str(k)): _scrub_json_value(v, scrubber) for k, v in value.items()
-        }
-    return scrubber.scrub_text(str(value))
 
 
 def create_session(
@@ -265,6 +250,16 @@ def _bump_session_event_seq(
         )
         if updated != 1:
             raise ConflictError("session_lease_lost", f"Session '{session_id}' lease mismatch.")
+    elif require_running:
+        updated = tx.execute(
+            "UPDATE sessions SET last_event_seq = last_event_seq + 1, updated_at = ? "
+            "WHERE session_id = ? AND status = 'running';",
+            (now_iso, session_id),
+        )
+        if updated != 1:
+            raise ConflictError(
+                "session_not_running", f"Session '{session_id}' is not currently running."
+            )
     else:
         updated = tx.execute(
             "UPDATE sessions SET last_event_seq = last_event_seq + 1, updated_at = ? "
@@ -309,8 +304,12 @@ def append_session_event(
         require_running=require_running,
     )
     active_scrubber = scrubber or SecretScrubber()
-    scrubbed_payload = _scrub_json_value(dict(payload), active_scrubber)
-    scrubbed_json = canonical_json_dumps(scrubbed_payload)
+    scrubbed_json = serialize_scrubbed_json(
+        payload,
+        scrubber=active_scrubber,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
     tx.execute(
         "INSERT INTO session_events ("
         "session_id, event_seq, event_type, provenance, payload_json, "
