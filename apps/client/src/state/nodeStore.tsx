@@ -79,7 +79,6 @@ interface SseLoopParams {
   readonly signal: AbortSignal;
   readonly onLive: () => void;
   readonly onDisconnected: () => void;
-  readonly onSynced: () => void;
   readonly onAuthRevoked: () => void;
 }
 
@@ -96,7 +95,6 @@ async function runCompanyEventStreamLoop(params: SseLoopParams): Promise<void> {
     },
     onEvent: () => {
       if (params.signal.aborted) return;
-      params.onSynced();
       invalidateCompanyQueries(params.queryClient, params.companyId, params.baseUrl);
     },
     onDisconnect: () => {
@@ -310,7 +308,6 @@ function NodeStateInner({
         sseDisconnectedRef.current = true;
         setConnectionStatus("disconnected");
       },
-      onSynced: () => setLastSyncedAt(new Date().toISOString()),
       onAuthRevoked: () => {
         sseDisconnectedRef.current = true;
         queryClient.clear();
