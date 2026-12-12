@@ -57,6 +57,28 @@ def _safe_trace_id(raw: str | None) -> str:
     return new_trace_id()
 
 
+def _ensure_scope_trace_id(scope: Scope) -> str:
+    state = scope.get("state")
+    if isinstance(state, dict):
+        existing = state.get("trace_id")
+        if isinstance(existing, str) and existing:
+            return existing
+    trace_id = _safe_trace_id(_extract_header_value(scope, b"x-trace-id"))
+    if isinstance(state, dict):
+        state["trace_id"] = trace_id
+    else:
+        scope["state"] = {"trace_id": trace_id}
+    raw_headers = scope.get("headers")
+    filtered = [
+        (k, v)
+        for k, v in (raw_headers if isinstance(raw_headers, (list, tuple)) else ())
+        if not (isinstance(k, bytes) and k.lower() == b"x-trace-id")
+    ]
+    filtered.append((b"x-trace-id", trace_id.encode("ascii")))
+    scope["headers"] = filtered
+    return trace_id
+
+
 def _apply_security_headers(response: Response, trace_id: str) -> Response:
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
@@ -148,7 +170,7 @@ class _SecurityHeadersAndHostMiddleware:
         if scope["type"] != "http":
             await self._app(scope, receive, send)
             return
-        trace_id = _safe_trace_id(_extract_header_value(scope, b"x-trace-id"))
+        trace_id = _ensure_scope_trace_id(scope)
         try:
             assert_loopback_host_header(Request(scope), bind_host=self._node.config.host)
         except SourdoughError as exc:
@@ -195,7 +217,7 @@ class _MaxBodySizeMiddleware:
             return
 
         limit = _body_limit_for_scope(scope, node=self._node)
-        trace_id = _safe_trace_id(_extract_header_value(scope, b"x-trace-id"))
+        trace_id = _ensure_scope_trace_id(scope)
         cl_err = _check_content_length_error(scope, limit=limit)
         if cl_err is not None:
             resp = _apply_security_headers(
@@ -250,8 +272,8 @@ class _ConcurrencyLimitMiddleware:
         if scope["type"] != "http":
             await self._app(scope, receive, send)
             return
+        trace_id = _ensure_scope_trace_id(scope)
         if not self._semaphore.acquire(blocking=False):
-            trace_id = _safe_trace_id(_extract_header_value(scope, b"x-trace-id"))
             err = ServiceUnavailableError(
                 "server_concurrency_limit_exceeded",
                 "Server concurrent connection ceiling reached.",
@@ -278,7 +300,7 @@ def _mount_static_spa(app: FastAPI, static_client_dir: pathlib.Path) -> None:
 
     @app.get("/{full_path:path}", include_in_schema=False)
     async def _serve_spa(full_path: str, request: Request) -> Response:
-        trace_id = _safe_trace_id(request.headers.get("x-trace-id"))
+        trace_id = _ensure_scope_trace_id(request.scope)
         if full_path == "api" or full_path.startswith("api/"):
             return sourdough_error_response(
                 NotFoundError("not_found", f"Unknown API endpoint '/{full_path}'."),
@@ -312,14 +334,14 @@ def create_app(
 
     @app.exception_handler(SourdoughError)
     async def _handle_sourdough_error(request: Request, exc: SourdoughError) -> JSONResponse:
-        trace_id = _safe_trace_id(request.headers.get("x-trace-id"))
+        trace_id = _ensure_scope_trace_id(request.scope)
         return sourdough_error_response(exc, trace_id=trace_id)
 
     @app.exception_handler(RequestValidationError)
     async def _handle_validation_error(
         request: Request, exc: RequestValidationError
     ) -> JSONResponse:
-        trace_id = _safe_trace_id(request.headers.get("x-trace-id"))
+        trace_id = _ensure_scope_trace_id(request.scope)
         safe_errors = [
             {
                 "loc": list(err.get("loc", ())),

@@ -170,8 +170,16 @@ def test_host_app_health_ready_host_header_bootstrap_and_signed_openapi(tmp_path
     node._ready = False
     assert client.get("/readyz").status_code == 503
 
-    # Unauthenticated /api/v1/openapi.json fails closed with 401!
-    assert client.get("/api/v1/openapi.json").status_code == 401
+    # Unauthenticated /api/v1/openapi.json fails closed with 401 and propagates one trace ID!
+    r_unauth = client.get("/api/v1/openapi.json")
+    assert r_unauth.status_code == 401
+    assert r_unauth.headers["X-Trace-Id"] == r_unauth.json()["error"]["trace_id"]
+
+    # Invalid X-Trace-Id is sanitized once and matches between header and error body!
+    r_bad_trace = client.get("/api/v1/openapi.json", headers={"X-Trace-Id": "bad\x00trace id!"})
+    assert r_bad_trace.status_code == 401
+    assert r_bad_trace.headers["X-Trace-Id"] == r_bad_trace.json()["error"]["trace_id"]
+    assert len(r_bad_trace.headers["X-Trace-Id"]) == 32
 
     # Loopback bootstrap pairing enrolls a device key once, then rejects replay!
     kp = generate_ed25519_keypair()
