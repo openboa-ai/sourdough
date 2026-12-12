@@ -6,7 +6,6 @@ import {
   getOrEnrollBrowserStepUpCredential,
   randomNonceB64u,
   type StepUpAssertionProvider,
-  type StepUpCredentialEnrollment,
   type StepUpEnrollmentProvider,
   sha256Hex,
 } from "./crypto";
@@ -106,6 +105,16 @@ function dispatchSseFrames(frames: readonly string[], onEvent: (eventName: strin
   }
 }
 
+interface JsonRequestParams {
+  readonly method: string;
+  readonly pathAndQuery: string;
+  readonly scope: string;
+  readonly body?: JsonObject;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly signal?: AbortSignal;
+  readonly allowStepUp?: boolean;
+}
+
 export class SovereignApiClient {
   private readonly baseUrl: string;
   private readonly customIdentity: DeviceKeyIdentity | undefined;
@@ -122,15 +131,10 @@ export class SovereignApiClient {
       config.stepUpEnrollmentProvider ?? getOrEnrollBrowserStepUpCredential;
   }
 
-  private async resolveStepUpEnrollment(
-    transportPublicKeyB64u: string,
-  ): Promise<StepUpCredentialEnrollment> {
-    return this.stepUpEnrollmentProvider(transportPublicKeyB64u);
-  }
-
-  private async resolveIdentity(): Promise<DeviceKeyIdentity> {
-    if (this.customIdentity !== undefined) return this.customIdentity;
-    return getOrCreateDeviceIdentity();
+  private resolveIdentity(): Promise<DeviceKeyIdentity> {
+    return this.customIdentity !== undefined
+      ? Promise.resolve(this.customIdentity)
+      : getOrCreateDeviceIdentity();
   }
 
   private async signedHeaders(params: {
@@ -240,37 +244,30 @@ export class SovereignApiClient {
     });
   }
 
-  private async fetchCursorPage<T>(params: {
-    readonly basePath: string;
-    readonly scope: string;
-    readonly mapItem: (raw: JsonObject) => T;
-    readonly options?: CursorPageOptions;
-  }): Promise<CursorPage<T>> {
+  private async fetchCursorPage<T>(
+    basePath: string,
+    scope: string,
+    mapItem: (raw: JsonObject) => T,
+    options?: CursorPageOptions,
+  ): Promise<CursorPage<T>> {
     const qs = new URLSearchParams();
-    if (params.options?.cursor) qs.set("cursor", params.options.cursor);
-    if (params.options?.limit !== undefined) qs.set("limit", String(params.options.limit));
+    if (options?.cursor) qs.set("cursor", options.cursor);
+    if (options?.limit !== undefined) qs.set("limit", String(options.limit));
     const queryStr = qs.toString();
     const raw = await this.requestJson({
       method: "GET",
-      pathAndQuery: queryStr ? `${params.basePath}?${queryStr}` : params.basePath,
-      scope: params.scope,
-      ...(params.options?.signal !== undefined ? { signal: params.options.signal } : {}),
+      pathAndQuery: queryStr ? `${basePath}?${queryStr}` : basePath,
+      scope,
+      ...(options?.signal !== undefined ? { signal: options.signal } : {}),
     });
     return {
-      items: readObjectList(raw, "items").map(params.mapItem),
+      items: readObjectList(raw, "items").map(mapItem),
       next_cursor: readOptString(raw, "next_cursor"),
       has_more: readBool(raw, "has_more", false),
     };
   }
 
-  private async executeJsonRequest(params: {
-    readonly method: string;
-    readonly pathAndQuery: string;
-    readonly scope: string;
-    readonly body?: JsonObject;
-    readonly headers?: Readonly<Record<string, string>>;
-    readonly signal?: AbortSignal;
-  }): Promise<JsonObject> {
+  private async executeJsonRequest(params: JsonRequestParams): Promise<JsonObject> {
     const { fetchUrl, signedPathAndQuery } = this.normalizeRequestUrl(params.pathAndQuery);
     const bodyText = params.body !== undefined ? JSON.stringify(params.body) : "";
     const extra: Record<string, string> = { ...(params.headers ?? {}) };
@@ -306,15 +303,7 @@ export class SovereignApiClient {
     return isPlainObject(parsed) ? parsed : {};
   }
 
-  private async requestJson(params: {
-    readonly method: string;
-    readonly pathAndQuery: string;
-    readonly scope: string;
-    readonly body?: JsonObject;
-    readonly headers?: Readonly<Record<string, string>>;
-    readonly signal?: AbortSignal;
-    readonly allowStepUp?: boolean;
-  }): Promise<JsonObject> {
+  private async requestJson(params: JsonRequestParams): Promise<JsonObject> {
     try {
       return await this.executeJsonRequest(params);
     } catch (err: unknown) {
@@ -356,7 +345,7 @@ export class SovereignApiClient {
 
   async redeemBootstrapToken(token: string, deviceName = "Local Browser"): Promise<void> {
     const id = await this.resolveIdentity();
-    const stepUp = await this.resolveStepUpEnrollment(id.publicKeyB64u);
+    const stepUp = await this.stepUpEnrollmentProvider(id.publicKeyB64u);
     const resp = await fetch(`${this.baseUrl}/api/v1/host/bootstrap-pair`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -378,12 +367,7 @@ export class SovereignApiClient {
   }
 
   async listCompanies(options: CursorPageOptions = {}): Promise<CursorPage<CompanySummary>> {
-    return this.fetchCursorPage({
-      basePath: "/api/v1/companies",
-      scope: "host",
-      mapItem: parseCompanySummary,
-      options,
-    });
+    return this.fetchCursorPage("/api/v1/companies", "host", parseCompanySummary, options);
   }
 
   async createCompany(input: {
@@ -395,7 +379,7 @@ export class SovereignApiClient {
     readonly ownerRecoveryPrivateKey: string;
   }> {
     const id = await this.resolveIdentity();
-    const stepUp = await this.resolveStepUpEnrollment(id.publicKeyB64u);
+    const stepUp = await this.stepUpEnrollmentProvider(id.publicKeyB64u);
     const raw = await this.requestJson({
       method: "POST",
       pathAndQuery: "/api/v1/companies",
@@ -445,11 +429,10 @@ export class SovereignApiClient {
     companyId: string,
     options: CursorPageOptions = {},
   ): Promise<CursorPage<AgentItem>> {
-    return this.fetchCursorPage({
-      basePath: `/api/v1/companies/${companyId}/agents`,
-      scope: companyId,
-      options,
-      mapItem: (a) => ({
+    return this.fetchCursorPage(
+      `/api/v1/companies/${companyId}/agents`,
+      companyId,
+      (a) => ({
         agent_id: readString(a, "agent_id"),
         slug: readString(a, "slug"),
         name: readString(a, "name"),
@@ -460,7 +443,8 @@ export class SovereignApiClient {
         version: readNumber(a, "version", 1),
         created_at: readString(a, "created_at"),
       }),
-    });
+      options,
+    );
   }
 
   async createAgent(
@@ -491,11 +475,10 @@ export class SovereignApiClient {
     companyId: string,
     options: CursorPageOptions = {},
   ): Promise<CursorPage<TaskItem>> {
-    return this.fetchCursorPage({
-      basePath: `/api/v1/companies/${companyId}/tasks`,
-      scope: companyId,
-      options,
-      mapItem: (t) => ({
+    return this.fetchCursorPage(
+      `/api/v1/companies/${companyId}/tasks`,
+      companyId,
+      (t) => ({
         task_id: readString(t, "task_id"),
         parent_task_id: readOptString(t, "parent_task_id"),
         owner_agent_id: readString(t, "owner_agent_id"),
@@ -512,7 +495,8 @@ export class SovereignApiClient {
         created_at: readString(t, "created_at"),
         completed_at: readOptString(t, "completed_at"),
       }),
-    });
+      options,
+    );
   }
 
   async createTask(
@@ -552,11 +536,10 @@ export class SovereignApiClient {
     companyId: string,
     options: CursorPageOptions = {},
   ): Promise<CursorPage<SessionItem>> {
-    return this.fetchCursorPage({
-      basePath: `/api/v1/companies/${companyId}/sessions`,
-      scope: companyId,
-      options,
-      mapItem: (s) => ({
+    return this.fetchCursorPage(
+      `/api/v1/companies/${companyId}/sessions`,
+      companyId,
+      (s) => ({
         session_id: readString(s, "session_id"),
         task_id: readString(s, "task_id"),
         agent_id: readString(s, "agent_id"),
@@ -568,7 +551,8 @@ export class SovereignApiClient {
         last_event_seq: readNumber(s, "last_event_seq"),
         created_at: readString(s, "created_at"),
       }),
-    });
+      options,
+    );
   }
 
   async listSessionEvents(
@@ -576,11 +560,10 @@ export class SovereignApiClient {
     sessionId: string,
     options: CursorPageOptions = {},
   ): Promise<CursorPage<SessionEventItem>> {
-    return this.fetchCursorPage({
-      basePath: `/api/v1/companies/${companyId}/sessions/${sessionId}/events`,
-      scope: companyId,
-      options,
-      mapItem: (ev) => ({
+    return this.fetchCursorPage(
+      `/api/v1/companies/${companyId}/sessions/${sessionId}/events`,
+      companyId,
+      (ev) => ({
         session_id: readString(ev, "session_id"),
         event_seq: readNumber(ev, "event_seq"),
         event_type: readString(ev, "event_type"),
@@ -589,18 +572,18 @@ export class SovereignApiClient {
         cost_micros: readNumber(ev, "cost_micros"),
         created_at: readString(ev, "created_at"),
       }),
-    });
+      options,
+    );
   }
 
   async listTriggers(
     companyId: string,
     options: CursorPageOptions = {},
   ): Promise<CursorPage<TriggerItem>> {
-    return this.fetchCursorPage({
-      basePath: `/api/v1/companies/${companyId}/triggers`,
-      scope: companyId,
-      options,
-      mapItem: (tr) => ({
+    return this.fetchCursorPage(
+      `/api/v1/companies/${companyId}/triggers`,
+      companyId,
+      (tr) => ({
         trigger_id: readString(tr, "trigger_id"),
         owner_agent_id: readString(tr, "owner_agent_id"),
         priority_lane: readNumber(tr, "priority_lane", 2),
@@ -612,7 +595,8 @@ export class SovereignApiClient {
         next_fire_at: readOptString(tr, "next_fire_at"),
         version: readNumber(tr, "version", 1),
       }),
-    });
+      options,
+    );
   }
 
   async triggerAction(
@@ -625,20 +609,13 @@ export class SovereignApiClient {
 
   async listProposalsPage(
     companyId: string,
-    options: {
-      readonly status?: string;
-      readonly cursor?: string | null;
-      readonly limit?: number;
-      readonly signal?: AbortSignal;
-    } = {},
+    options: CursorPageOptions & { readonly status?: string } = {},
   ): Promise<ProposalPage> {
-    const query = buildProposalsQuery(options);
-    const raw = await this.requestJson({
-      method: "GET",
-      pathAndQuery: `/api/v1/companies/${companyId}/proposals${query}`,
-      scope: companyId,
-      ...(options.signal !== undefined ? { signal: options.signal } : {}),
-    });
+    const raw = await this.companyGet(
+      companyId,
+      `proposals${buildProposalsQuery(options)}`,
+      options.signal,
+    );
     return {
       items: readObjectList(raw, "items").map(parseProposalItem),
       next_cursor: readOptString(raw, "next_cursor"),
@@ -702,11 +679,10 @@ export class SovereignApiClient {
     companyId: string,
     options: CursorPageOptions = {},
   ): Promise<CursorPage<ExternalActionItem>> {
-    return this.fetchCursorPage({
-      basePath: `/api/v1/companies/${companyId}/external-actions`,
-      scope: companyId,
-      options,
-      mapItem: (ea) => ({
+    return this.fetchCursorPage(
+      `/api/v1/companies/${companyId}/external-actions`,
+      companyId,
+      (ea) => ({
         external_action_id: readString(ea, "external_action_id"),
         session_id: readString(ea, "session_id"),
         connector_id: readOptString(ea, "connector_id"),
@@ -717,7 +693,8 @@ export class SovereignApiClient {
         upstream_ref: readOptString(ea, "upstream_ref"),
         created_at: readString(ea, "created_at"),
       }),
-    });
+      options,
+    );
   }
 
   async reconcileExternalAction(
@@ -759,11 +736,10 @@ export class SovereignApiClient {
     companyId: string,
     options: CursorPageOptions = {},
   ): Promise<CursorPage<AuditItem>> {
-    return this.fetchCursorPage({
-      basePath: `/api/v1/companies/${companyId}/audit`,
-      scope: companyId,
-      options,
-      mapItem: (e) => ({
+    return this.fetchCursorPage(
+      `/api/v1/companies/${companyId}/audit`,
+      companyId,
+      (e) => ({
         audit_id: readString(e, "audit_id"),
         actor_type: readString(e, "actor_type"),
         actor_id: readString(e, "actor_id"),
@@ -774,7 +750,8 @@ export class SovereignApiClient {
         trace_id: readString(e, "trace_id"),
         created_at: readString(e, "created_at"),
       }),
-    });
+      options,
+    );
   }
 
   async getWorkspaceTree(
@@ -873,47 +850,46 @@ export class SovereignApiClient {
     companyId: string,
     options: CursorPageOptions = {},
   ): Promise<CursorPage<ConnectorItem>> {
-    return this.fetchCursorPage({
-      basePath: `/api/v1/companies/${companyId}/connectors`,
-      scope: companyId,
-      options,
-      mapItem: (c) => ({
+    return this.fetchCursorPage(
+      `/api/v1/companies/${companyId}/connectors`,
+      companyId,
+      (c) => ({
         connector_id: readString(c, "connector_id"),
         slug: readString(c, "slug"),
         kind: readString(c, "kind"),
         status: readString(c, "status"),
         version: readNumber(c, "version", 1),
       }),
-    });
+      options,
+    );
   }
 
   async listMembers(
     companyId: string,
     options: CursorPageOptions = {},
   ): Promise<CursorPage<MemberItem>> {
-    return this.fetchCursorPage({
-      basePath: `/api/v1/companies/${companyId}/members`,
-      scope: companyId,
-      options,
-      mapItem: (m) => ({
+    return this.fetchCursorPage(
+      `/api/v1/companies/${companyId}/members`,
+      companyId,
+      (m) => ({
         member_id: readString(m, "member_id"),
         display_name: readString(m, "display_name"),
         role: readString(m, "role"),
         status: readString(m, "status"),
         last_visited_at: readOptString(m, "last_visited_at"),
       }),
-    });
+      options,
+    );
   }
 
   async listDevices(
     companyId: string,
     options: CursorPageOptions = {},
   ): Promise<CursorPage<DeviceItem>> {
-    return this.fetchCursorPage({
-      basePath: `/api/v1/companies/${companyId}/devices`,
-      scope: companyId,
-      options,
-      mapItem: (d) => ({
+    return this.fetchCursorPage(
+      `/api/v1/companies/${companyId}/devices`,
+      companyId,
+      (d) => ({
         device_id: readString(d, "device_id"),
         member_id: readString(d, "member_id"),
         name: readString(d, "name"),
@@ -922,18 +898,18 @@ export class SovereignApiClient {
         step_up_capable: readBool(d, "step_up_capable"),
         revoked_at: readOptString(d, "revoked_at"),
       }),
-    });
+      options,
+    );
   }
 
   async listSecrets(
     companyId: string,
     options: CursorPageOptions = {},
   ): Promise<CursorPage<SecretItem>> {
-    return this.fetchCursorPage({
-      basePath: `/api/v1/companies/${companyId}/secrets`,
-      scope: companyId,
-      options,
-      mapItem: (s) => ({
+    return this.fetchCursorPage(
+      `/api/v1/companies/${companyId}/secrets`,
+      companyId,
+      (s) => ({
         secret_id: readString(s, "secret_id"),
         name: readString(s, "name"),
         connector_id: readOptString(s, "connector_id"),
@@ -941,7 +917,8 @@ export class SovereignApiClient {
         version: readNumber(s, "version", 1),
         revoked_at: readOptString(s, "revoked_at"),
       }),
-    });
+      options,
+    );
   }
 
   private async consumeEventStreamBody(
