@@ -76,9 +76,7 @@ def resolve_learning_watermark(
     if harvested is not None:
         candidate = min(harvested, window_end) if window_end is not None else harvested
         return candidate if (existing_wm is None or candidate > existing_wm) else existing_wm
-    if lctx.get("harvest_complete") is False:
-        return existing_wm
-    if window_end is not None:
+    if lctx.get("harvest_complete") is True and window_end is not None:
         return window_end if (existing_wm is None or window_end > existing_wm) else existing_wm
     return existing_wm
 
@@ -113,9 +111,21 @@ def find_merge_commit_complete(
         cursor = scan.next_cursor
 
 
+_ALLOWED_MANIFEST_KEYS: Final[frozenset[str]] = frozenset({"version", "checks"})
+_ALLOWED_CHECK_KEYS: Final[frozenset[str]] = frozenset(
+    {"name", "argv", "cwd", "timeout_seconds", "path_globs"}
+)
+
+
 def _parse_standing_check(item: object) -> StandingCheck:
     if not isinstance(item, dict):
         raise ValidationError("invalid_checks_manifest", "Each check entry must be a JSON object.")
+    unknown_keys = sorted(str(k) for k in item if k not in _ALLOWED_CHECK_KEYS)
+    if unknown_keys:
+        raise ValidationError(
+            "invalid_checks_manifest",
+            f"Unknown standing check field(s): {', '.join(unknown_keys)}.",
+        )
     argv_raw = item.get("argv")
     if (
         not isinstance(argv_raw, list)
@@ -139,10 +149,14 @@ def _parse_standing_check(item: object) -> StandingCheck:
         )
     raw_name = item.get("name", "check")
     raw_cwd = item.get("cwd", "/workspace")
+    if not isinstance(raw_name, str) or not isinstance(raw_cwd, str):
+        raise ValidationError(
+            "invalid_checks_manifest", "check.name and check.cwd must be strings."
+        )
     return StandingCheck(
-        name=str(raw_name),
+        name=raw_name,
         argv=tuple(argv_raw),
-        cwd=str(raw_cwd),
+        cwd=raw_cwd,
         timeout_seconds=raw_timeout,
         path_globs=globs,
     )
@@ -159,8 +173,10 @@ def load_pinned_main_checks(
         raise ValidationError("invalid_pinned_main_sha", "pinned_main_sha must be non-empty.")
     try:
         raw = git.read_file(company_id, pinned_main_sha, ".sourdough/checks.json").decode("utf-8")
-    except NotFoundError:
-        return ()
+    except NotFoundError as exc:
+        if exc.code == "workspace_file_not_found":
+            return ()
+        raise
     except UnicodeDecodeError as exc:
         raise ValidationError(
             "invalid_checks_manifest", ".sourdough/checks.json is not valid UTF-8."
@@ -171,6 +187,12 @@ def load_pinned_main_checks(
         raise ValidationError(
             "invalid_checks_manifest", ".sourdough/checks.json must be a valid JSON object."
         ) from exc
+    unknown_top = sorted(k for k in parsed if k not in _ALLOWED_MANIFEST_KEYS)
+    if unknown_top:
+        raise ValidationError(
+            "invalid_checks_manifest",
+            f"Unknown checks manifest field(s): {', '.join(unknown_top)}.",
+        )
     if "checks" not in parsed or not isinstance(parsed["checks"], list):
         raise ValidationError(
             "invalid_checks_manifest",
