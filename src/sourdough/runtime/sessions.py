@@ -769,7 +769,7 @@ def _format_child_session_output(
             company_id=company_id,
         )
     cleaned = scrubber.scrub_text(raw_text) if scrubber is not None else raw_text
-    if len(cleaned.encode("utf-8")) > max_child_result_bytes:
+    if len(canonical_json_dumps(cleaned).encode("utf-8")) > max_child_result_bytes:
         return _build_spilled_child_preview(
             cleaned,
             content_type="text/plain; charset=utf-8",
