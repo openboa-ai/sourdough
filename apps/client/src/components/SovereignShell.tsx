@@ -332,15 +332,15 @@ export function SovereignShell({ children }: { readonly children: ReactNode }) {
     setShellError(null);
     try {
       const created = await client.createCompany({ slug, name, ownerDisplayName: "Founder" });
+      setCreateOpen(false);
+      selectCompany(created.company);
       setRecoveryKeyBannerState({
         companyId: created.company.company_id,
         companySlug: created.company.slug,
         companyName: created.company.name,
         key: created.ownerRecoveryPrivateKey,
       });
-      setCreateOpen(false);
       await refreshAll();
-      selectCompany(created.company);
     } catch (err: unknown) {
       setShellError(err instanceof Error ? err.message : "Company creation failed.");
     }
