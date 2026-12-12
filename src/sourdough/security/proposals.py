@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING
+
+from pydantic import BaseModel, ConfigDict
+from pydantic import ValidationError as PydanticValidationError
 
 from sourdough.foundation.clock import Clock, format_utc
 from sourdough.foundation.errors import (
@@ -368,6 +370,25 @@ def mark_expired_proposals(
     )
 
 
+class _ProposedExternalActionCodec(BaseModel):
+    """Strict boundary codec validating persisted external-action proposal JSON."""
+
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    action_risk: str | None = None
+    amount_micros: int | None = None
+
+
+def _parse_proposed_external_action(raw_json: str) -> _ProposedExternalActionCodec:
+    try:
+        return _ProposedExternalActionCodec.model_validate_json(raw_json)
+    except PydanticValidationError as exc:
+        raise ValidationError(
+            "invalid_proposed_action",
+            "Persisted proposed_action_json failed typed action validation.",
+        ) from exc
+
+
 def _enforce_role_and_action_guards(
     prop: ProposalRecord,
     *,
@@ -392,12 +413,9 @@ def _enforce_role_and_action_guards(
     if caller_role == "viewer":
         raise AuthorizationError("viewer_cannot_resolve", "Viewers cannot resolve proposals.")
     if decision == "approved" and prop.action_kind == "external_action":
-        action_obj = json.loads(prop.proposed_action_json)
-        raw_amt = action_obj.get("amount_micros") if isinstance(action_obj, dict) else None
-        if (
-            isinstance(action_obj, dict)
-            and action_obj.get("action_risk") == "financial"
-            and (not isinstance(raw_amt, int) or isinstance(raw_amt, bool) or raw_amt <= 0)
+        action = _parse_proposed_external_action(prop.proposed_action_json)
+        if action.action_risk == "financial" and (
+            action.amount_micros is None or action.amount_micros <= 0
         ):
             raise ValidationError(
                 "financial_amount_required",

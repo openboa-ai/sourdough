@@ -344,5 +344,33 @@ def test_proposals_state_machine_taste_precedents_and_bounded_expiry(
                     clock=clock,
                     ttl_seconds=0,
                 )
+
+            # Financial proposal with invalid/missing amount fails closed via typed boundary codec.
+            bad_fin = create_proposal(
+                tx,
+                task_id=tsk_id,
+                session_id=ses_id,
+                stop_kind="financial_threshold",
+                action_kind="external_action",
+                required_role="owner",
+                summary="Financial without amount",
+                proposed_action={"action_risk": "financial", "amount_micros": True},
+                clock=clock,
+                ttl_seconds=60,
+            )
+            with pytest.raises(ValidationError):
+                transition_proposal_human_decision(
+                    tx,
+                    proposal_id=bad_fin.proposal_id,
+                    decision="approved",
+                    expected_payload_sha256=bad_fin.payload_sha256,
+                    caller_role="owner",
+                    member_id=mem_id,
+                    device_id=dev_id,
+                    signed_envelope_json='{"decision":"approved"}',
+                    signature_ed25519="sig_test_b64u",
+                    resolution_note=None,
+                    clock=clock,
+                )
     finally:
         db.close()
