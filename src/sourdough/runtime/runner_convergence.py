@@ -27,6 +27,7 @@ from sourdough.runtime.runner_revalidation import (
 from sourdough.runtime.sessions import (
     SessionRecord,
     append_session_event,
+    evaluate_waiting_session,
     get_session,
     list_all_session_events,
     transition_session_terminal,
@@ -557,7 +558,7 @@ async def _reconcile_single_missing_call(
             # Lease-independent settlement: irreversible Git merge MUST persist even on lease loss!
             tx.execute(
                 "UPDATE tasks SET status = 'done', rollback_ref = COALESCE(rollback_ref, ?), "
-                "merge_receipt_json = COALESCE(merge_receipt_json, ?), "
+                "merge_receipt_json = COALESCE(?, merge_receipt_json), "
                 "completed_at = COALESCE(completed_at, ?), version = version + 1, "
                 "updated_at = ? WHERE task_id = ?;",
                 (landed_sha, receipt_json, now_iso, now_iso, ses.task_id),
@@ -598,8 +599,39 @@ async def _reconcile_single_missing_call(
                 trace_id=trace_id,
                 clock=clock,
                 expected_lease_epoch=None,
+                max_child_result_bytes=config.max_child_result_bytes,
+                max_blob_bytes=config.max_blob_bytes,
+                max_company_blob_bytes=config.max_company_blob_bytes,
                 scrubber=scrubber,
+                company_id=company_id,
             )
+            task_parent_row = tx.fetchone(
+                "SELECT parent_task_id FROM tasks WHERE task_id = ?;",
+                (ses.task_id,),
+            )
+            parent_task_id = (
+                str(task_parent_row["parent_task_id"])
+                if task_parent_row is not None and task_parent_row["parent_task_id"]
+                else None
+            )
+            if parent_task_id is not None:
+                waiting_page = tx.fetch_bounded(
+                    "SELECT session_id FROM sessions "
+                    "WHERE task_id = ? AND status = 'waiting_async' ORDER BY session_id ASC;",
+                    (parent_task_id,),
+                    max_rows=64,
+                )
+                for wp in waiting_page.items:
+                    evaluate_waiting_session(
+                        tx,
+                        session_id=str(wp["session_id"]),
+                        clock=clock,
+                        max_child_result_bytes=config.max_child_result_bytes,
+                        max_blob_bytes=config.max_blob_bytes,
+                        max_company_blob_bytes=config.max_company_blob_bytes,
+                        scrubber=scrubber,
+                        company_id=company_id,
+                    )
         if sandbox is not None:
             for sbx_id in sandboxes_to_destroy:
                 await sandbox.destroy(sbx_id)
