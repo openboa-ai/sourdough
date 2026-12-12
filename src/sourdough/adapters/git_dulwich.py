@@ -32,6 +32,7 @@ from sourdough.adapters.git_dulwich_ops import (
     _apply_changes_to_files,
     _build_diff_entries,
     _cas_update_ref,
+    _collect_prefix_files_bounded,
     _collect_tree_files,
     _diff_digest,
     _extract_authoritative_merge_id,
@@ -412,10 +413,14 @@ class DulwichGitProvider:
                             coverage_complete=True,
                         )
                     sub_tree_id = entry[1]
-                files = _collect_tree_files(repo, sub_tree_id, prefix=prefix)
-                matching_paths = sorted(p for p in files if not suffix or p.endswith(suffix))
-                coverage_complete = len(matching_paths) <= capped_files
-                selected_paths = matching_paths[:capped_files]
+                selected_entries, coverage_complete = _collect_prefix_files_bounded(
+                    repo,
+                    sub_tree_id,
+                    prefix=prefix,
+                    suffix=suffix,
+                    max_files=capped_files,
+                )
+                selected_paths = [p for p, _ in selected_entries]
                 commit_times = (
                     _resolve_last_commit_times(
                         repo,
@@ -427,8 +432,7 @@ class DulwichGitProvider:
                     else {}
                 )
                 items: list[GitTreeFileSummary] = []
-                for path in selected_paths:
-                    _, blob_oid = files[path]
+                for path, blob_oid in selected_entries:
                     raw = repo.object_store[blob_oid].as_raw_string()
                     items.append(
                         GitTreeFileSummary(

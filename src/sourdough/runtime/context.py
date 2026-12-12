@@ -132,18 +132,24 @@ def build_memory_topic_index(
     now_dt = _parse_timestamp_utc(now_utc_iso) or _EPOCH_UTC
     active_rows: list[tuple[datetime, str, str]] = []
     expired_rows: list[tuple[datetime, str, str]] = []
+    history_incomplete = False
     for item in scan.items:
         raw = item.content_excerpt.decode("utf-8", errors="replace")
         if not raw:
             continue
         fm = _parse_frontmatter(raw)
+        truncated_fm = item.truncated and not fm and raw.lstrip().startswith("---")
         summary = fm.get("summary") or fm.get("title") or _first_nonempty_line(raw)
-        updated_dt = (
-            _parse_timestamp_utc(fm.get("updated_at"))
-            or _parse_timestamp_utc(item.last_commit_at)
-            or _EPOCH_UTC
+        resolved_dt = _parse_timestamp_utc(fm.get("updated_at")) or _parse_timestamp_utc(
+            item.last_commit_at
         )
-        updated_label = updated_dt.date().isoformat()
+        if resolved_dt is None:
+            history_incomplete = True
+            updated_dt = _EPOCH_UTC
+            updated_label = "unknown"
+        else:
+            updated_dt = resolved_dt
+            updated_label = updated_dt.date().isoformat()
         expires_raw = fm.get("expires_at")
         expires_dt = _parse_timestamp_utc(expires_raw)
         if expires_dt is not None and expires_dt < now_dt:
@@ -151,6 +157,12 @@ def build_memory_topic_index(
             line = (
                 f"- {item.path} [EXPIRED as of {exp_label} — verify before trusting]: "
                 f"{summary[:120]}"
+            )
+            expired_rows.append((updated_dt, item.path, line))
+        elif truncated_fm:
+            line = (
+                f"- {item.path} [FRESHNESS UNKNOWN — frontmatter truncated, "
+                f"updated {updated_label}; read full file before trusting]: {summary[:120]}"
             )
             expired_rows.append((updated_dt, item.path, line))
         else:
@@ -165,7 +177,7 @@ def build_memory_topic_index(
     lines = [r[2] for r in active_rows] + [r[2] for r in expired_rows]
     if not lines:
         return ""
-    if not scan.coverage_complete:
+    if not scan.coverage_complete or history_incomplete:
         lines.append("... [partial memory scan — use workspace_search for complete coverage]")
     body = (
         "## Institutional Memory Index (load on demand via workspace_read / workspace_search)\n"
@@ -274,7 +286,8 @@ def _resource_meter_message(session: SessionRecord) -> LlmMessage:
         f"input_tokens={session.input_tokens} output_tokens={session.output_tokens} "
         f"cost_micros={session.cost_micros} active_elapsed_s={session.active_duration_ms // 1000}"
     )
-    return LlmMessage(role="system", content=meter)
+    # Use role='user' so Anthropic/Google keep the dynamic meter at the prompt tail.
+    return LlmMessage(role="user", content=meter)
 
 
 def assemble_session_messages(

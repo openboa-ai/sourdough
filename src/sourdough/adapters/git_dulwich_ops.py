@@ -345,6 +345,48 @@ def _resolve_last_commit_times(
     return resolved
 
 
+def _collect_prefix_files_bounded(
+    repo: Repo,
+    tree_id: ObjectID,
+    *,
+    prefix: str,
+    suffix: str,
+    max_files: int,
+) -> tuple[list[tuple[str, ObjectID]], bool]:
+    """Traverse a Git subtree in deterministic lexicographic order, stopping at `max_files`."""
+    selected: list[tuple[str, ObjectID]] = []
+    visited = 0
+    visit_budget = max(max_files * 16, 4096)
+    stack: list[tuple[ObjectID, str]] = [(tree_id, prefix)]
+    while stack:
+        cur_tid, cur_prefix = stack.pop()
+        tree_obj = repo.object_store[cur_tid]
+        if not isinstance(tree_obj, Tree):
+            continue
+        entries = sorted(tree_obj.items(), key=lambda e: e.path)
+        subdirs: list[tuple[ObjectID, str]] = []
+        for entry in entries:
+            visited += 1
+            if visited > visit_budget:
+                return selected, False
+            name = entry.path.decode("utf-8", errors="surrogateescape")
+            full = f"{cur_prefix}/{name}" if cur_prefix else name
+            if stat.S_ISDIR(entry.mode):
+                subdirs.append((entry.sha, full))
+            elif stat.S_ISREG(entry.mode):
+                if not suffix or full.endswith(suffix):
+                    if len(selected) >= max_files:
+                        return selected, False
+                    selected.append((full, entry.sha))
+            else:
+                raise ValidationError(
+                    "git_unsupported_tree_entry",
+                    f"Unsupported Git tree entry mode {oct(entry.mode)} at '{full}'.",
+                )
+        stack.extend(reversed(subdirs))
+    return selected, True
+
+
 def _collect_tree_files(
     repo: Repo,
     tree_id: ObjectID,
