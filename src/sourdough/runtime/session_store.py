@@ -133,13 +133,29 @@ def create_session(
                 "Child sessions must run in 'read_only' or 'workspace_blind' isolation scope.",
             )
         parent_row = tx.fetchone(
-            "SELECT isolation_scope FROM sessions WHERE session_id = ?;",
+            "SELECT task_id, priority_lane, isolation_scope, depth "
+            "FROM sessions WHERE session_id = ?;",
             (parent_session_id,),
         )
         if parent_row is None:
             raise NotFoundError(
                 "parent_session_not_found",
                 f"Parent session '{parent_session_id}' not found.",
+            )
+        if str(parent_row["task_id"]) != task_id:
+            raise ValidationError(
+                "child_task_mismatch",
+                "Child session must inherit its parent session's task_id.",
+            )
+        if int(parent_row["priority_lane"] or 0) != priority_lane:
+            raise ValidationError(
+                "child_priority_mismatch",
+                "Child session must inherit its parent session's priority_lane.",
+            )
+        if depth != int(parent_row["depth"] or 0) + 1:
+            raise ValidationError(
+                "child_depth_mismatch",
+                "Child session depth must equal parent depth + 1.",
             )
         if (
             str(parent_row["isolation_scope"]) == "workspace_blind"

@@ -189,5 +189,52 @@ def test_session_store_crud_monotonic_isolation_scrubbing_and_bounded_pages(
             assert ev_page.has_more is True
             all_evs = list_all_session_events(tx, session_id=root.session_id, page_size=1)
             assert [e.event_seq for e in all_evs] == [1, 2]
+
+            # Child session MUST inherit parent task_id, priority_lane, and depth + 1.
+            tsk2 = new_id("task")
+            tx.execute(
+                "INSERT INTO tasks (task_id, title, description, status, priority_lane, "
+                "owner_agent_id, git_branch, base_commit_sha, version, created_at, updated_at) "
+                "VALUES (?, 'T2', '', 'running', 2, ?, 'task/t2', ?, 1, ?, ?);",
+                (tsk2, agt_id, "b" * 40, now_iso, now_iso),
+            )
+            with pytest.raises(ValidationError) as task_err:
+                create_session(
+                    tx,
+                    task_id=tsk2,
+                    agent_id=agt_id,
+                    priority_lane=2,
+                    isolation_scope="read_only",
+                    parent_session_id=root.session_id,
+                    depth=1,
+                    clock=clock,
+                )
+            assert task_err.value.code == "child_task_mismatch"
+
+            with pytest.raises(ValidationError) as prio_err:
+                create_session(
+                    tx,
+                    task_id=tsk_id,
+                    agent_id=agt_id,
+                    priority_lane=1,
+                    isolation_scope="read_only",
+                    parent_session_id=root.session_id,
+                    depth=1,
+                    clock=clock,
+                )
+            assert prio_err.value.code == "child_priority_mismatch"
+
+            with pytest.raises(ValidationError) as depth_err:
+                create_session(
+                    tx,
+                    task_id=tsk_id,
+                    agent_id=agt_id,
+                    priority_lane=2,
+                    isolation_scope="read_only",
+                    parent_session_id=root.session_id,
+                    depth=2,
+                    clock=clock,
+                )
+            assert depth_err.value.code == "child_depth_mismatch"
     finally:
         db.close()
