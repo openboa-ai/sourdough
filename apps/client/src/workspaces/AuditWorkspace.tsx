@@ -23,130 +23,102 @@ import type { AuditItem, ExternalActionItem, ProposalItem } from "../api/types";
 import { formatMicrosUsd, formatUtcShort } from "../state/format";
 import { useSovereignNode } from "../state/nodeStore";
 
-interface CursorListState<T> {
-  readonly items: readonly T[];
-  readonly isPending: boolean;
-  readonly isError: boolean;
-  readonly error: Error | null;
-  readonly hasMore: boolean;
-  readonly loadingMore: boolean;
-  readonly refetch: () => void;
-  readonly loadMore: () => void;
-}
+type CursorListState<T> = ReturnType<typeof useAuditCursorList<T>>;
 
-function AuditQueryGate<T>({
-  query,
-  label,
-  children,
-}: {
+type Tone = "success" | "warning" | "danger" | "neutral";
+const PROPOSAL_TONE: Readonly<Record<string, Tone>> = {
+  approved: "success",
+  pending: "warning",
+  steered: "warning",
+  rejected: "danger",
+  expired: "danger",
+};
+const ACTION_TONE: Readonly<Record<string, Tone>> = {
+  confirmed: "success",
+  unknown: "warning",
+  dispatched: "warning",
+  failed: "danger",
+};
+const LEDGER_STATUS: Readonly<Record<string, "verified" | "pending" | "breach" | "neutral">> = {
+  approved: "verified",
+  pending: "pending",
+  steered: "pending",
+  rejected: "breach",
+  expired: "breach",
+};
+const OUTCOME_TONE: Readonly<Record<string, Tone>> = { denied: "danger", succeeded: "success" };
+
+function AuditQueryGate<T>(p: {
   readonly query: CursorListState<T>;
   readonly label: string;
   readonly children: ReactNode;
 }) {
-  if (query.isError) {
+  if (p.query.isError) {
     return (
       <Notice
-        title={`Unable to load ${label}`}
+        title={`Unable to load ${p.label}`}
         tone="danger"
         action={
-          <Button emphasis="quiet" size="compact" onClick={query.refetch}>
+          <Button emphasis="quiet" size="compact" onClick={p.query.refetch}>
             Retry
           </Button>
         }
       >
-        {query.error?.message ?? `Failed to load ${label} from Sovereign Node.`}
+        {p.query.error?.message ?? `Failed to load ${p.label}.`}
       </Notice>
     );
   }
-  if (query.isPending) {
-    return (
-      <Surface variant="raised" className="sd-panel">
-        <Text variant="meta">{`Loading ${label}…`}</Text>
-      </Surface>
-    );
-  }
-  return <>{children}</>;
-}
-
-function PaginationFooter<T>({
-  query,
-  label,
-}: {
-  readonly query: CursorListState<T>;
-  readonly label: string;
-}) {
-  if (!query.hasMore) return null;
-  return (
-    <Inline justify="between" align="center" wrap gap={8}>
-      <Text variant="meta">{`Partial coverage: older ${label} have not been loaded.`}</Text>
-      <Button emphasis="quiet" size="compact" pending={query.loadingMore} onClick={query.loadMore}>
-        {`Load older ${label}`}
-      </Button>
-    </Inline>
+  return p.query.isPending ? (
+    <Surface variant="raised" className="sd-panel">
+      <Text variant="meta">{`Loading ${p.label}…`}</Text>
+    </Surface>
+  ) : (
+    p.children
   );
 }
 
-function proposalTone(status: string): "success" | "warning" | "danger" | "neutral" {
-  if (status === "approved") return "success";
-  if (status === "pending" || status === "steered") return "warning";
-  if (status === "rejected" || status === "expired") return "danger";
-  return "neutral";
+function PaginationFooter<T>(p: { readonly query: CursorListState<T>; readonly label: string }) {
+  return p.query.hasMore ? (
+    <Inline justify="between" align="center" wrap gap={8}>
+      <Text variant="meta">{`Older ${p.label} not loaded.`}</Text>
+      <Button
+        emphasis="quiet"
+        size="compact"
+        pending={p.query.loadingMore}
+        onClick={p.query.loadMore}
+      >
+        {`Load older ${p.label}`}
+      </Button>
+    </Inline>
+  ) : null;
 }
 
-function actionTone(status: string): "success" | "warning" | "danger" | "neutral" {
-  if (status === "confirmed") return "success";
-  if (status === "unknown" || status === "dispatched") return "warning";
-  if (status === "failed") return "danger";
-  return "neutral";
-}
-
-function proposalLedgerStatus(status: string): "verified" | "pending" | "breach" | "neutral" {
-  if (status === "approved") return "verified";
-  if (status === "pending" || status === "steered") return "pending";
-  if (status === "rejected" || status === "expired") return "breach";
-  return "neutral";
-}
-
-function ProposalsTab({
-  query,
-  statusFilter,
-  onStatusFilterChange,
-}: {
+function ProposalsTab(p: {
   readonly query: CursorListState<ProposalItem>;
   readonly statusFilter: "all" | "pending";
   readonly onStatusFilterChange: (next: "all" | "pending") => void;
 }) {
-  const proposals = query.items;
+  const proposals = p.query.items;
   return (
     <Stack gap={16}>
-      <Inline justify="between" align="center" wrap gap={8}>
-        <ButtonGroup label="Filter proposals">
+      <ButtonGroup label="Filter proposals">
+        {(["all", "pending"] as const).map((mode) => (
           <Button
-            emphasis={statusFilter === "all" ? "filled" : "quiet"}
+            key={mode}
+            emphasis={p.statusFilter === mode ? "filled" : "quiet"}
             size="compact"
-            onClick={() => onStatusFilterChange("all")}
+            onClick={() => p.onStatusFilterChange(mode)}
           >
-            All precedents
+            {mode === "all" ? "All precedents" : "Pending only"}
           </Button>
-          <Button
-            emphasis={statusFilter === "pending" ? "filled" : "quiet"}
-            size="compact"
-            onClick={() => onStatusFilterChange("pending")}
-          >
-            Pending only
-          </Button>
-        </ButtonGroup>
-        {query.hasMore ? (
-          <Text variant="meta">
-            {`Showing ${String(proposals.length)} newest records — older pages available`}
-          </Text>
-        ) : null}
-      </Inline>
-
+        ))}
+      </ButtonGroup>
       {proposals.length === 0 ? (
         <Surface variant="raised" className="sd-panel">
           <EmptyResult
-            title={statusFilter === "pending" ? "No pending approvals" : "No precedent history yet"}
+            title={
+              p.statusFilter === "pending" ? "No pending approvals" : "No precedent history yet"
+            }
             description="Human decisions at the four irreducible stops are recorded here permanently as institutional taste."
           />
         </Surface>
@@ -155,44 +127,41 @@ function ProposalsTab({
           <Surface variant="raised" className="sd-panel">
             <QuantizedLedger
               label="Institutional precedent ledger"
-              rows={proposals.slice(0, 8).map((p, idx) => ({
-                id: p.proposal_id,
+              rows={proposals.slice(0, 8).map((item, idx) => ({
+                id: item.proposal_id,
                 index: String(idx + 1).padStart(2, "0"),
-                title: p.summary,
-                valueLabel: p.status,
-                ratio: p.status === "approved" ? 1 : p.status === "pending" ? 0.5 : 0.2,
-                status: proposalLedgerStatus(p.status),
-                detail: `${p.stop_kind} · ${p.action_kind}`,
+                title: item.summary,
+                valueLabel: item.status,
+                ratio: item.status === "approved" ? 1 : item.status === "pending" ? 0.5 : 0.2,
+                status: LEDGER_STATUS[item.status] ?? "neutral",
+                detail: `${item.stop_kind} · ${item.action_kind}`,
                 trace: [
-                  `proposal_id: ${p.proposal_id}`,
-                  `task_id: ${p.task_id}`,
-                  `note: ${p.resolution_note ?? "(none)"}`,
-                  `at: ${formatUtcShort(p.resolved_at ?? p.created_at)}`,
+                  `proposal: ${item.proposal_id} · task: ${item.task_id}`,
+                  `note: ${item.resolution_note ?? "(none)"} · ${formatUtcShort(item.resolved_at ?? item.created_at)}`,
                 ],
               }))}
             />
           </Surface>
-
           <Surface variant="raised" className="sd-panel">
             <Stack gap={12}>
               <List label="Proposal precedent history" divided>
-                {proposals.map((p) => (
+                {proposals.map((item) => (
                   <ListRow
-                    key={p.proposal_id}
-                    title={p.summary}
-                    description={`${p.stop_kind} · ${p.action_kind} · ${p.resolution_note ?? "No note"} · ${formatUtcShort(p.resolved_at ?? p.created_at)}`}
+                    key={item.proposal_id}
+                    title={item.summary}
+                    description={`${item.stop_kind} · ${item.action_kind} · ${item.resolution_note ?? "No note"} · ${formatUtcShort(item.resolved_at ?? item.created_at)}`}
                     inlineMeta={
                       <Inline gap={6}>
-                        <Badge tone={proposalTone(p.status)}>{p.status}</Badge>
-                        {p.fulfillment_status ? (
-                          <Badge tone="neutral">{p.fulfillment_status}</Badge>
+                        <Badge tone={PROPOSAL_TONE[item.status] ?? "neutral"}>{item.status}</Badge>
+                        {item.fulfillment_status ? (
+                          <Badge tone="neutral">{item.fulfillment_status}</Badge>
                         ) : null}
                       </Inline>
                     }
                   />
                 ))}
               </List>
-              <PaginationFooter query={query} label="precedents" />
+              <PaginationFooter query={p.query} label="precedents" />
             </Stack>
           </Surface>
         </>
@@ -201,11 +170,7 @@ function ProposalsTab({
   );
 }
 
-function ExternalActionsTab({
-  query,
-  disconnected,
-  onReconcile,
-}: {
+function ExternalActionsTab(p: {
   readonly query: CursorListState<ExternalActionItem>;
   readonly disconnected: boolean;
   readonly onReconcile: (input: {
@@ -215,29 +180,26 @@ function ExternalActionsTab({
     readonly note: string;
   }) => Promise<void>;
 }) {
-  const actions = query.items;
+  const actions = p.query.items;
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [upstreamRef, setUpstreamRef] = useState("");
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
-
   const selectAction = (id: string | null) => {
     setSelectedId(id);
     setUpstreamRef("");
     setNote("");
   };
-
   const submit = async (outcome: "confirmed" | "failed") => {
     if (!selectedId) return;
     setBusy(true);
     try {
-      await onReconcile({ actionId: selectedId, outcome, upstreamRef, note });
+      await p.onReconcile({ actionId: selectedId, outcome, upstreamRef, note });
       selectAction(null);
     } finally {
       setBusy(false);
     }
   };
-
   return (
     <Stack gap={12}>
       {selectedId ? (
@@ -246,7 +208,7 @@ function ExternalActionsTab({
             <Heading level={4}>Reconcile Uncertain External Action</Heading>
             <Text variant="meta">
               Usable while paused: verify the upstream side effect directly, then record its exact
-              outcome so the company can safely resume.
+              outcome.
             </Text>
             <Inline gap={8} wrap>
               <TextField
@@ -263,22 +225,22 @@ function ExternalActionsTab({
               />
             </Inline>
             <ButtonGroup label="Reconcile decision">
-              <Button
-                emphasis="filled"
-                tone="brand"
-                disabled={disconnected || busy}
-                onClick={() => void submit("confirmed")}
-              >
-                Confirm Succeeded
-              </Button>
-              <Button
-                emphasis="soft"
-                tone="danger"
-                disabled={disconnected || busy}
-                onClick={() => void submit("failed")}
-              >
-                Confirm Failed
-              </Button>
+              {(
+                [
+                  ["confirmed", "filled", "brand", "Confirm Succeeded"],
+                  ["failed", "soft", "danger", "Confirm Failed"],
+                ] as const
+              ).map(([outcome, emphasis, tone, label]) => (
+                <Button
+                  key={outcome}
+                  emphasis={emphasis}
+                  tone={tone}
+                  disabled={p.disconnected || busy}
+                  onClick={() => void submit(outcome)}
+                >
+                  {label}
+                </Button>
+              ))}
               <Button emphasis="quiet" onClick={() => selectAction(null)}>
                 Cancel
               </Button>
@@ -286,12 +248,11 @@ function ExternalActionsTab({
           </Stack>
         </Surface>
       ) : null}
-
       <Surface variant="raised" className="sd-panel">
         {actions.length === 0 ? (
           <EmptyResult
             title="No external actions recorded"
-            description="Every outbound side effect is journaled before dispatch to prevent silent double-execution."
+            description="Every outbound side effect is journaled before dispatch."
           />
         ) : (
           <Stack gap={12}>
@@ -301,14 +262,14 @@ function ExternalActionsTab({
                   key={ea.external_action_id}
                   title={`${ea.action_risk} · ${ea.external_action_id.slice(0, 16)}`}
                   description={`${ea.amount_micros !== null ? `${formatMicrosUsd(ea.amount_micros)} · ` : ""}${ea.upstream_ref ? `ref: ${ea.upstream_ref} · ` : ""}${formatUtcShort(ea.created_at)}`}
-                  inlineMeta={<Badge tone={actionTone(ea.status)}>{ea.status}</Badge>}
+                  inlineMeta={<Badge tone={ACTION_TONE[ea.status] ?? "neutral"}>{ea.status}</Badge>}
                   actions={
                     ea.status === "unknown" ? (
                       <Button
                         emphasis="filled"
                         tone="brand"
                         size="compact"
-                        disabled={disconnected}
+                        disabled={p.disconnected}
                         onClick={() => selectAction(ea.external_action_id)}
                       >
                         Reconcile
@@ -318,7 +279,7 @@ function ExternalActionsTab({
                 />
               ))}
             </List>
-            <PaginationFooter query={query} label="external actions" />
+            <PaginationFooter query={p.query} label="external actions" />
           </Stack>
         )}
       </Surface>
@@ -329,17 +290,14 @@ function ExternalActionsTab({
 function AuditLogTab({ query }: { readonly query: CursorListState<AuditItem> }) {
   const [filter, setFilter] = useState("");
   const needle = filter.trim().toLowerCase();
-  const visible =
-    needle.length === 0
-      ? query.items
-      : query.items.filter(
-          (ev) =>
-            ev.event_name.toLowerCase().includes(needle) ||
-            ev.actor_id.toLowerCase().includes(needle) ||
-            ev.outcome.toLowerCase().includes(needle) ||
-            ev.trace_id.toLowerCase().includes(needle),
-        );
-
+  const visible = needle
+    ? query.items.filter((ev) =>
+        [ev.event_name, ev.actor_id, ev.outcome, ev.trace_id].some((s) =>
+          s.toLowerCase().includes(needle),
+        ),
+      )
+    : query.items;
+  const partialEmpty = query.hasMore && needle.length > 0;
   return (
     <Stack gap={12}>
       <Surface variant="raised" className="sd-panel">
@@ -350,20 +308,15 @@ function AuditLogTab({ query }: { readonly query: CursorListState<AuditItem> }) 
           placeholder="Filter by event, actor, outcome, or trace ID..."
         />
       </Surface>
-
       <Surface variant="raised" className="sd-panel">
         <Stack gap={12}>
           {visible.length === 0 ? (
             <EmptyResult
-              title={
-                query.hasMore && needle.length > 0
-                  ? "No matching audit entries in loaded pages"
-                  : "No matching audit entries"
-              }
+              title={partialEmpty ? "No matches in loaded pages" : "No matching audit entries"}
               description={
-                query.hasMore && needle.length > 0
-                  ? "More audit entries exist on older pages. Load more below to continue searching."
-                  : "All sensitive state transitions, approvals, and policy blocks are written to the append-only ledger."
+                partialEmpty
+                  ? "Load older audit entries below to continue searching."
+                  : "All sensitive state transitions, approvals, and policy blocks are recorded here."
               }
             />
           ) : (
@@ -374,17 +327,7 @@ function AuditLogTab({ query }: { readonly query: CursorListState<AuditItem> }) 
                   title={ev.event_name}
                   description={`${ev.actor_type}:${ev.actor_id} · trace ${ev.trace_id.slice(0, 12)} · ${formatUtcShort(ev.created_at)}`}
                   inlineMeta={
-                    <Badge
-                      tone={
-                        ev.outcome === "denied"
-                          ? "danger"
-                          : ev.outcome === "succeeded"
-                            ? "success"
-                            : "neutral"
-                      }
-                    >
-                      {ev.outcome}
-                    </Badge>
+                    <Badge tone={OUTCOME_TONE[ev.outcome] ?? "neutral"}>{ev.outcome}</Badge>
                   }
                 />
               ))}
@@ -397,35 +340,36 @@ function AuditLogTab({ query }: { readonly query: CursorListState<AuditItem> }) 
   );
 }
 
+const INITIAL_CURSOR: string | null = null;
 const EMPTY_CURSOR_PAGE = { items: [], next_cursor: null, has_more: false } as const;
 
 function useAuditCursorList<T>(
-  queryKey: readonly unknown[],
-  enabled: boolean,
-  fetcher: (cursor: string | null, signal: AbortSignal) => Promise<CursorPage<T>>,
+  cid: string | null,
+  key: readonly unknown[],
+  load: (
+    companyId: string,
+    opts: { cursor: string | null; limit: number; signal: AbortSignal },
+  ) => Promise<CursorPage<T>>,
 ) {
-  const query = useInfiniteQuery<
-    CursorPage<T>,
-    Error,
-    { pages: CursorPage<T>[] },
-    readonly unknown[],
-    string | null
-  >({
-    queryKey,
-    enabled,
-    initialPageParam: null,
-    queryFn: ({ pageParam, signal }) => fetcher(pageParam, signal),
-    getNextPageParam: (lastPage) => (lastPage.has_more ? lastPage.next_cursor : undefined),
+  const q = useInfiniteQuery({
+    queryKey: key,
+    enabled: cid !== null,
+    initialPageParam: INITIAL_CURSOR,
+    queryFn: ({ pageParam, signal }) =>
+      cid
+        ? load(cid, { cursor: pageParam, limit: 50, signal })
+        : Promise.resolve(EMPTY_CURSOR_PAGE),
+    getNextPageParam: (pg) => (pg.has_more ? pg.next_cursor : undefined),
   });
   return {
-    items: (query.data?.pages ?? []).flatMap((pg) => pg.items),
-    isPending: query.isPending,
-    isError: query.isError,
-    error: query.error,
-    hasMore: query.hasNextPage,
-    loadingMore: query.isFetchingNextPage,
-    refetch: () => void query.refetch(),
-    loadMore: () => void query.fetchNextPage(),
+    items: (q.data?.pages ?? []).flatMap((pg) => pg.items),
+    isPending: q.isPending,
+    isError: q.isError,
+    error: q.error,
+    hasMore: q.hasNextPage,
+    loadingMore: q.isFetchingNextPage,
+    refetch: () => void q.refetch(),
+    loadMore: () => void q.fetchNextPage(),
   };
 }
 
@@ -434,41 +378,26 @@ export function AuditWorkspace() {
   const [tab, setTab] = useState("proposals");
   const [proposalFilter, setProposalFilter] = useState<"all" | "pending">("all");
   const [feedback, setFeedback] = useState<string | null>(null);
-
   const companyId = activeCompany?.company_id ?? null;
   const isDisconnected = connectionStatus === "disconnected";
-
   const proposalsQ = useAuditCursorList<ProposalItem>(
+    companyId,
     ["company", companyId, "proposals", proposalFilter],
-    companyId !== null,
-    (cursor, signal) =>
-      companyId
-        ? client.listProposalsPage(companyId, {
-            ...(proposalFilter === "pending" ? { status: "pending" } : {}),
-            cursor,
-            limit: 50,
-            signal,
-          })
-        : Promise.resolve(EMPTY_CURSOR_PAGE),
+    (cid, o) =>
+      client.listProposalsPage(cid, {
+        ...(proposalFilter === "pending" ? { status: "pending" } : {}),
+        ...o,
+      }),
   );
   const actionsQ = useAuditCursorList<ExternalActionItem>(
+    companyId,
     ["company", companyId, "external-actions"],
-    companyId !== null,
-    (cursor, signal) =>
-      companyId
-        ? client.listExternalActions(companyId, { cursor, limit: 50, signal })
-        : Promise.resolve(EMPTY_CURSOR_PAGE),
+    (cid, o) => client.listExternalActions(cid, o),
   );
-  const auditQ = useAuditCursorList<AuditItem>(
-    ["company", companyId, "audit"],
-    companyId !== null,
-    (cursor, signal) =>
-      companyId
-        ? client.listAudit(companyId, { cursor, limit: 50, signal })
-        : Promise.resolve(EMPTY_CURSOR_PAGE),
+  const auditQ = useAuditCursorList<AuditItem>(companyId, ["company", companyId, "audit"], (c, o) =>
+    client.listAudit(c, o),
   );
-
-  if (!activeCompany) {
+  if (!activeCompany || !companyId) {
     return (
       <EmptyResult
         title="No active company"
@@ -476,9 +405,66 @@ export function AuditWorkspace() {
       />
     );
   }
-
   const unknownCount = actionsQ.items.filter((a) => a.status === "unknown").length;
-
+  const reconcile = async (i: {
+    readonly actionId: string;
+    readonly outcome: "confirmed" | "failed";
+    readonly upstreamRef: string;
+    readonly note: string;
+  }) => {
+    setFeedback(null);
+    try {
+      await client.reconcileExternalAction(companyId, i.actionId, {
+        manual_outcome: i.outcome,
+        upstream_ref: i.upstreamRef.trim() || null,
+        evidence_note: i.note.trim() || null,
+      });
+      setFeedback(`Action ${i.actionId.slice(0, 12)} reconciled as ${i.outcome}.`);
+      await refreshAll();
+    } catch (err: unknown) {
+      setFeedback(err instanceof Error ? err.message : "Reconciliation failed.");
+    }
+  };
+  const tabs = [
+    {
+      id: "proposals",
+      label: "Precedents",
+      count: proposalsQ.items.length,
+      panel: (
+        <AuditQueryGate query={proposalsQ} label="precedents">
+          <ProposalsTab
+            query={proposalsQ}
+            statusFilter={proposalFilter}
+            onStatusFilterChange={setProposalFilter}
+          />
+        </AuditQueryGate>
+      ),
+    },
+    {
+      id: "external",
+      label: "External Actions",
+      count: unknownCount || actionsQ.items.length,
+      panel: (
+        <AuditQueryGate query={actionsQ} label="external actions">
+          <ExternalActionsTab
+            query={actionsQ}
+            disconnected={isDisconnected}
+            onReconcile={reconcile}
+          />
+        </AuditQueryGate>
+      ),
+    },
+    {
+      id: "ledger",
+      label: "Audit Ledger",
+      count: auditQ.items.length,
+      panel: (
+        <AuditQueryGate query={auditQ} label="audit ledger">
+          <AuditLogTab query={auditQ} />
+        </AuditQueryGate>
+      ),
+    },
+  ];
   return (
     <Stack gap={16} className="sd-surface-stack">
       {feedback ? (
@@ -486,67 +472,7 @@ export function AuditWorkspace() {
           {feedback}
         </Notice>
       ) : null}
-
-      <Tabs
-        label="Audit & precedent views"
-        value={tab}
-        onValueChange={setTab}
-        items={[
-          {
-            id: "proposals",
-            label: "Precedents",
-            count: proposalsQ.items.length,
-            panel: (
-              <AuditQueryGate query={proposalsQ} label="precedents">
-                <ProposalsTab
-                  query={proposalsQ}
-                  statusFilter={proposalFilter}
-                  onStatusFilterChange={setProposalFilter}
-                />
-              </AuditQueryGate>
-            ),
-          },
-          {
-            id: "external",
-            label: "External Actions",
-            count: unknownCount > 0 ? unknownCount : actionsQ.items.length,
-            panel: (
-              <AuditQueryGate query={actionsQ} label="external actions">
-                <ExternalActionsTab
-                  query={actionsQ}
-                  disconnected={isDisconnected}
-                  onReconcile={async ({ actionId, outcome, upstreamRef, note }) => {
-                    setFeedback(null);
-                    try {
-                      await client.reconcileExternalAction(activeCompany.company_id, actionId, {
-                        manual_outcome: outcome,
-                        upstream_ref: upstreamRef.trim().length > 0 ? upstreamRef.trim() : null,
-                        evidence_note: note.trim().length > 0 ? note.trim() : null,
-                      });
-                      setFeedback(
-                        `External action ${actionId.slice(0, 12)} reconciled as ${outcome}.`,
-                      );
-                      await refreshAll();
-                    } catch (err: unknown) {
-                      setFeedback(err instanceof Error ? err.message : "Reconciliation failed.");
-                    }
-                  }}
-                />
-              </AuditQueryGate>
-            ),
-          },
-          {
-            id: "ledger",
-            label: "Audit Ledger",
-            count: auditQ.items.length,
-            panel: (
-              <AuditQueryGate query={auditQ} label="audit ledger">
-                <AuditLogTab query={auditQ} />
-              </AuditQueryGate>
-            ),
-          },
-        ]}
-      />
+      <Tabs label="Audit & precedent views" value={tab} onValueChange={setTab} items={tabs} />
     </Stack>
   );
 }
