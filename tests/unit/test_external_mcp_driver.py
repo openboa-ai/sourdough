@@ -331,7 +331,9 @@ class _OpenEndedSse(httpx.AsyncByteStream):
             "id": 3,
             "result": {"content": [{"type": "text", "text": "typed"}], "isError": False},
         }
-        yield f"data: {json.dumps(res)}\n\n".encode()
+        # Test bare CR + split CRLF line endings per WHATWG SSE while keeping stream open!
+        yield b"event: message\r"
+        yield f"\ndata: {json.dumps(res)}\r\r".encode()
         await asyncio.sleep(30)
 
 

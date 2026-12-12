@@ -216,19 +216,40 @@ def _drain_sse_line_buffer(
     line_buf: str,
     data_lines: list[str],
     *,
+    skip_leading_lf: bool,
     expected_id: int,
     retryable: bool,
-) -> tuple[str, dict[str, object] | None]:
-    while "\n" in line_buf:
-        raw_line, line_buf = line_buf.split("\n", 1)
-        line = raw_line.rstrip("\r")
+) -> tuple[str, bool, dict[str, object] | None]:
+    """Drain LF, CR, and CRLF lines (including split CRLF) per WHATWG SSE rules."""
+    idx = 0
+    buf_len = len(line_buf)
+    if skip_leading_lf and idx < buf_len:
+        if line_buf[idx] == "\n":
+            idx += 1
+        skip_leading_lf = False
+    line_start = idx
+    while idx < buf_len:
+        ch = line_buf[idx]
+        if ch not in ("\r", "\n"):
+            idx += 1
+            continue
+        line = line_buf[line_start:idx]
+        if ch == "\r":
+            if idx + 1 < buf_len:
+                idx += 2 if line_buf[idx + 1] == "\n" else 1
+            else:
+                idx += 1
+                skip_leading_lf = True
+        else:
+            idx += 1
+        line_start = idx
         if line == "":
             found = _try_parse_sse_event(data_lines, expected_id=expected_id, retryable=retryable)
             if found is not None:
-                return line_buf, found
+                return line_buf[line_start:], skip_leading_lf, found
         elif line.startswith("data:"):
             data_lines.append(line[5:].lstrip(" "))
-    return line_buf, None
+    return line_buf[line_start:], skip_leading_lf, None
 
 
 async def _read_sse_jsonrpc_incremental(
@@ -240,6 +261,7 @@ async def _read_sse_jsonrpc_incremental(
 ) -> dict[str, object]:
     """Incrementally read SSE events with bounded raw decompression, stopping at `expected_id`."""
     line_buf = ""
+    skip_leading_lf = False
     data_lines: list[str] = []
     decoder = codecs.getincrementaldecoder("utf-8")()
     try:
@@ -249,12 +271,25 @@ async def _read_sse_jsonrpc_incremental(
             error_code="mcp_response_too_large",
         ):
             line_buf += decoder.decode(decoded_chunk, final=False)
-            line_buf, found = _drain_sse_line_buffer(
-                line_buf, data_lines, expected_id=expected_id, retryable=retryable
+            line_buf, skip_leading_lf, found = _drain_sse_line_buffer(
+                line_buf,
+                data_lines,
+                skip_leading_lf=skip_leading_lf,
+                expected_id=expected_id,
+                retryable=retryable,
             )
             if found is not None:
                 return found
         line_buf += decoder.decode(b"", final=True)
+        line_buf, skip_leading_lf, found = _drain_sse_line_buffer(
+            line_buf,
+            data_lines,
+            skip_leading_lf=skip_leading_lf,
+            expected_id=expected_id,
+            retryable=retryable,
+        )
+        if found is not None:
+            return found
     except (httpx.DecodingError, UnicodeDecodeError) as exc:
         raise ServiceUnavailableError(
             "mcp_invalid_sse",
