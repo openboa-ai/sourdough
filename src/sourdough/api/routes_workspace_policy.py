@@ -306,7 +306,8 @@ async def get_workspace_search(
     with mounted.db.write_tx() as tx:
         authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
     s_mode: Literal["ranked", "exact"] = "exact" if mode == "exact" else "ranked"
-    res = mounted.git.search(
+    res = await asyncio.to_thread(
+        mounted.git.search,
         company_id,
         ref,
         query,
@@ -354,6 +355,7 @@ async def post_workspace_restore(
             required_roles=_OWNER_ONLY,
             require_step_up=True,
         )
+    scrubbed_reason = mounted.scrubber.scrub_text(body.reason)
     new_sha = mounted.merge_gate.restore_workspace_tree(
         target_commit_sha=body.target_commit_sha,
         expected_main_sha=body.expected_head_sha,
@@ -361,7 +363,7 @@ async def post_workspace_restore(
         caller_step_up_verified=caller.step_up_verified,
         member_id=caller.member.member_id,
         device_id=caller.device.device_id,
-        reason=body.reason,
+        reason=scrubbed_reason,
         trace_id=ctx.trace_id,
     )
     return JSONResponse(content={"restored_to": body.target_commit_sha, "head_commit_sha": new_sha})
@@ -401,10 +403,20 @@ async def get_blob_route(company_id: str, blob_key: str, request: Request) -> Re
             "blob_download_concurrency_limit_exceeded",
             "Too many concurrent blob downloads in progress on this node; retry shortly.",
         )
+    open_task = asyncio.create_task(
+        asyncio.to_thread(mounted.blob_store.open_verified_stream, company_id, blob_key)
+    )
+
+    def _release_on_orphan(done_task: asyncio.Task[object]) -> None:
+        if not done_task.cancelled():
+            done_task.exception()
+        node.release_blob_download_slot()
+
     try:
-        chunk_iter, meta = await asyncio.to_thread(
-            mounted.blob_store.open_verified_stream, company_id, blob_key
-        )
+        chunk_iter, meta = await asyncio.shield(open_task)
+    except asyncio.CancelledError:
+        open_task.add_done_callback(_release_on_orphan)
+        raise
     except BaseException:
         node.release_blob_download_slot()
         raise
