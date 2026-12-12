@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import fnmatch
 import json
 import pathlib
@@ -37,7 +38,9 @@ from sourdough.security.budget import get_budget_window
 from sourdough.security.policy import validate_skill_markdown
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator, Mapping
+
+    from starlette.types import Receive, Scope, Send
 
     from sourdough.foundation.types import CompanyPolicy, MemberRole
 
@@ -66,8 +69,9 @@ async def get_workspace_tree(
     ctx = await read_verified_context(request)
     with mounted.db.write_tx() as tx:
         authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
-    entries = mounted.git.list_tree(company_id, ref, prefix)
     head_sha = mounted.git.head_sha(company_id, ref)
+    target_ref = head_sha if head_sha is not None else ref
+    entries = mounted.git.list_tree(company_id, target_ref, prefix)
     return JSONResponse(
         content={
             "ref": ref,
@@ -98,8 +102,9 @@ async def get_workspace_file(
     ctx = await read_verified_context(request)
     with mounted.db.write_tx() as tx:
         authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
-    raw = mounted.git.read_file(company_id, ref, path)
     head_sha = mounted.git.head_sha(company_id, ref)
+    target_ref = head_sha if head_sha is not None else ref
+    raw = mounted.git.read_file(company_id, target_ref, path)
     return JSONResponse(
         content={
             "ref": ref,
@@ -162,7 +167,9 @@ async def put_workspace_file(
     node = get_node(request)
     mounted = get_mounted_or_404(node, company_id)
     ctx = await read_verified_context(request)
-    raw_content = body.content.encode("utf-8")
+    scrubbed_content = mounted.scrubber.scrub_text(body.content)
+    scrubbed_message = mounted.scrubber.scrub_text(body.message)
+    raw_content = scrubbed_content.encode("utf-8")
     with mounted.db.write_tx() as tx:
         caller = authenticate_company_in_tx(
             tx, mounted=mounted, node=node, ctx=ctx, required_roles=_OWNER_ONLY
@@ -182,7 +189,7 @@ async def put_workspace_file(
         [FileChange(path=norm_path, content=raw_content)],
         author_name=caller.member.display_name,
         author_email="owner@sourdough.local",
-        message=body.message,
+        message=scrubbed_message,
     )
     with mounted.db.write_tx() as tx:
         append_audit_event(
@@ -360,6 +367,27 @@ async def post_workspace_restore(
     return JSONResponse(content={"restored_to": body.target_commit_sha, "head_commit_sha": new_sha})
 
 
+class _ManagedBlobResponse(StreamingResponse):
+    """StreamingResponse guaranteeing blob download slot release on pre-iteration abort."""
+
+    def __init__(
+        self,
+        content: Iterator[bytes],
+        *,
+        on_finish: Callable[[], None],
+        media_type: str,
+        headers: Mapping[str, str],
+    ) -> None:
+        super().__init__(content, media_type=media_type, headers=dict(headers))
+        self._on_finish = on_finish
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._on_finish()
+
+
 @workspace_policy_router.get("/blobs/{blob_key:path}")
 async def get_blob_route(company_id: str, blob_key: str, request: Request) -> Response:
     """Stream verified company-scoped BlobStore artifact under bounded RAM and concurrency."""
@@ -374,19 +402,30 @@ async def get_blob_route(company_id: str, blob_key: str, request: Request) -> Re
             "Too many concurrent blob downloads in progress on this node; retry shortly.",
         )
     try:
-        chunk_iter, meta = mounted.blob_store.open_verified_stream(company_id, blob_key)
+        chunk_iter, meta = await asyncio.to_thread(
+            mounted.blob_store.open_verified_stream, company_id, blob_key
+        )
     except BaseException:
         node.release_blob_download_slot()
         raise
+
+    released = False
+
+    def _release_once() -> None:
+        nonlocal released
+        if not released:
+            released = True
+            node.release_blob_download_slot()
 
     def _stream_and_release() -> Iterator[bytes]:
         try:
             yield from chunk_iter
         finally:
-            node.release_blob_download_slot()
+            _release_once()
 
-    return StreamingResponse(
+    return _ManagedBlobResponse(
         _stream_and_release(),
+        on_finish=_release_once,
         media_type=meta.content_type,
         headers={
             "Content-Disposition": f'attachment; filename="{meta.blob_id}"',
@@ -461,13 +500,21 @@ async def put_policy_route(
             updated.policy.monthly_budget_micros is None
             or (m_win.spent_micros + m_win.reserved_micros) < updated.policy.monthly_budget_micros
         )
-        if daily_ok and monthly_ok:
+        if daily_ok:
             tx.execute(
-                "UPDATE sessions SET not_before_at = NULL, updated_at = ? "
-                "WHERE status = 'queued' AND not_before_at IS NOT NULL;",
+                "UPDATE sessions SET not_before_at = NULL, wait_spec_json = NULL, updated_at = ? "
+                "WHERE status = 'queued' AND not_before_at IS NOT NULL "
+                "AND json_extract(wait_spec_json, '$.deferral_kind') = 'company_daily_exhausted';",
                 (now_iso,),
             )
         if monthly_ok:
+            tx.execute(
+                "UPDATE sessions SET not_before_at = NULL, wait_spec_json = NULL, updated_at = ? "
+                "WHERE status = 'queued' AND not_before_at IS NOT NULL "
+                "AND json_extract(wait_spec_json, '$.deferral_kind') = "
+                "'company_monthly_exhausted';",
+                (now_iso,),
+            )
             tx.execute(
                 "UPDATE findings SET status = 'dismissed', resolved_at = ?, updated_at = ? "
                 "WHERE status = 'open' AND dedupe_key = ?;",
