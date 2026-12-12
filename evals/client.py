@@ -23,6 +23,7 @@ from cryptography.hazmat.primitives.asymmetric import ed25519
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from typing import BinaryIO
 
 
 def _b64u_encode(raw: bytes) -> str:
@@ -112,6 +113,8 @@ class BlackBoxNodeHarness:
         self.port = _free_loopback_port()
         self.base_url = f"http://127.0.0.1:{self.port}"
         self._proc: subprocess.Popen[bytes] | None = None
+        self._log_path = self.data_dir / "server.log"
+        self._log_file: BinaryIO | None = None
         self._http = httpx.Client(base_url=self.base_url, timeout=15.0)
 
     def start(self) -> None:
@@ -145,18 +148,21 @@ class BlackBoxNodeHarness:
             str(self.data_dir),
             "--allow-local-dev-stepup",
         ]
+        self._log_file = self._log_path.open("wb")
         self._proc = subprocess.Popen(
             cmd,
             env=env,
-            stdout=subprocess.PIPE,
+            stdout=self._log_file,
             stderr=subprocess.STDOUT,
         )
         deadline = time.monotonic() + 20.0
         while time.monotonic() < deadline:
             if self._proc.poll() is not None:
+                if self._log_file is not None:
+                    self._log_file.flush()
                 out = (
-                    self._proc.stdout.read().decode("utf-8", errors="replace")
-                    if self._proc.stdout
+                    self._log_path.read_text(encoding="utf-8", errors="replace")
+                    if self._log_path.is_file()
                     else ""
                 )
                 raise RuntimeError(f"sourdough-server exited prematurely: {out}")
@@ -180,6 +186,9 @@ class BlackBoxNodeHarness:
                 self._proc.kill()
                 self._proc.wait(timeout=3.0)
             self._proc = None
+        if self._log_file is not None:
+            self._log_file.close()
+            self._log_file = None
         shutil.rmtree(self.data_dir, ignore_errors=True)
 
     def request(
@@ -231,6 +240,10 @@ class BlackBoxNodeHarness:
             if json_body is not None
             else b""
         )
+        confirm_slug = next(
+            (v for k, v in (extra_headers or {}).items() if k.lower() == "x-confirm-company-slug"),
+            "",
+        )
         r_chal = self.request(
             "POST",
             f"/api/v1/companies/{company_id}/auth/challenge",
@@ -239,6 +252,7 @@ class BlackBoxNodeHarness:
                 "method": method.upper(),
                 "path_and_query": path_and_query,
                 "body_sha256": _sha256_hex(body_bytes),
+                "confirm_slug_header": confirm_slug,
             },
         )
         if r_chal.status_code != 200:
