@@ -86,15 +86,20 @@ def _glob_to_git_regex(pattern: str) -> re.Pattern[str]:
             out.append("[^/]")
             idx += 1
         elif pattern[idx] == "[":
-            end = pattern.find("]", idx + 1)
+            cls_start = idx + 1
+            neg = cls_start < length and pattern[cls_start] in {"!", "^"}
+            scan = cls_start + (1 if neg else 0)
+            if scan < length and pattern[scan] == "]":
+                scan += 1
+            end = pattern.find("]", scan)
             if end == -1:
                 out.append(re.escape("["))
                 idx += 1
             else:
-                cls = pattern[idx + 1 : end]
-                if cls.startswith("!"):
-                    cls = "^" + cls[1:]
-                out.append(f"[{cls}]")
+                raw_cls = pattern[cls_start + (1 if neg else 0) : end]
+                escaped = raw_cls.replace("\\", r"\\").replace("]", r"\]").replace("[", r"\[")
+                prefix = "^" if neg else ""
+                out.append(f"[{prefix}{escaped}]")
                 idx = end + 1
         else:
             out.append(re.escape(pattern[idx]))
@@ -178,15 +183,23 @@ def _is_path_or_ancestor_ignored(
 
 
 def _load_gitignore_rules(dir_path: pathlib.Path, *, rel_dir: str) -> list[_IgnoreRule]:
-    """Read and parse a regular `.gitignore` inside `dir_path` bounded by size and line limits."""
+    """Read and parse a regular `.gitignore` inside `dir_path`, failing closed on cap excess."""
     gitignore = dir_path / ".gitignore"
     try:
         gi_raw = _read_regular_nofollow(gitignore, max_bytes=_MAX_GITIGNORE_BYTES)
-    except PayloadTooLargeError:
-        return []
+    except PayloadTooLargeError as exc:
+        raise PayloadTooLargeError(
+            "sandbox_gitignore_too_large",
+            f".gitignore at '{rel_dir or '.'}' exceeds {_MAX_GITIGNORE_BYTES} bytes.",
+        ) from exc
     if gi_raw is None:
         return []
-    gi_lines = gi_raw.decode("utf-8", errors="ignore").splitlines()[:_MAX_GITIGNORE_PATTERNS]
+    gi_lines = gi_raw.decode("utf-8", errors="ignore").splitlines()
+    if len(gi_lines) > _MAX_GITIGNORE_PATTERNS:
+        raise PayloadTooLargeError(
+            "sandbox_gitignore_too_many_lines",
+            f".gitignore at '{rel_dir or '.'}' exceeds {_MAX_GITIGNORE_PATTERNS} lines.",
+        )
     return _parse_ignore_rules(gi_lines, base_dir=rel_dir)
 
 
@@ -258,6 +271,19 @@ def _has_utf16_surrogate(text: str) -> bool:
     return any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)
 
 
+def _is_invalid_workspace_entry(rel: str) -> bool:
+    """Reject surrogate, NUL, backslash, traversal, and CBSE-forbidden workspace paths."""
+    if (
+        not rel
+        or _has_utf16_surrogate(rel)
+        or "\\" in rel
+        or "\x00" in rel
+        or _is_cbse_forbidden_path(rel)
+    ):
+        return True
+    return any(part in {"", ".", ".."} for part in rel.split("/"))
+
+
 def _scan_dir_files(
     *,
     current_root: str,
@@ -277,7 +303,7 @@ def _scan_dir_files(
 ) -> int:
     for fname in sorted(file_names):
         rel = f"{rel_dir}/{fname}" if rel_dir else fname
-        if _has_utf16_surrogate(rel) or _is_cbse_forbidden_path(rel):
+        if _is_invalid_workspace_entry(rel):
             rejected.append(rel)
             continue
         if _matches_ignore_rules(rel, rules, is_dir=False):
@@ -341,6 +367,7 @@ def capture_workspace_diff_from_dir(
     seen: set[str] = set()
     changes: list[FileChange] = []
     rejected: list[str] = []
+    skipped_dir_prefixes: list[str] = []
     total_bytes = 0
     scanned_entries = 0
 
@@ -367,6 +394,7 @@ def capture_workspace_diff_from_dir(
             rel_dir,
             active_rules,
             rejected,
+            skipped_dir_prefixes,
             current_root=pathlib.Path(current_root),
             resolved_root=resolved_root,
         )
@@ -388,10 +416,12 @@ def capture_workspace_diff_from_dir(
         )
 
     rejected_set = set(rejected)
+    skipped_prefixes = tuple(skipped_dir_prefixes)
     for base_path in sorted(baseline_files):
         if (
             base_path in seen
             or base_path in rejected_set
+            or (skipped_prefixes and base_path.startswith(skipped_prefixes))
             or _is_path_or_ancestor_ignored(base_path, all_rules, is_dir=False)
         ):
             continue
@@ -409,6 +439,7 @@ def _prune_ignored_dirs(
     rel_dir: str,
     rules: Sequence[_IgnoreRule],
     rejected: list[str],
+    skipped_dir_prefixes: list[str],
     *,
     current_root: pathlib.Path,
     resolved_root: pathlib.Path,
@@ -416,8 +447,9 @@ def _prune_ignored_dirs(
     kept: list[str] = []
     for d in sorted(dir_names):
         rel = f"{rel_dir}/{d}" if rel_dir else d
-        if _has_utf16_surrogate(rel) or _is_cbse_forbidden_path(rel):
+        if _is_invalid_workspace_entry(rel):
             rejected.append(rel)
+            skipped_dir_prefixes.append(f"{rel}/")
             continue
         dir_path = current_root / d
         if dir_path.is_symlink():
@@ -427,6 +459,7 @@ def _prune_ignored_dirs(
                     rejected.append(rel)
             except OSError:
                 rejected.append(rel)
+            skipped_dir_prefixes.append(f"{rel}/")
             continue
         if not _matches_ignore_rules(rel, rules, is_dir=True):
             kept.append(d)
@@ -584,6 +617,12 @@ async def _kill_and_reap_process(
             await asyncio.wait_for(proc.wait(), timeout=2.0)
 
 
+async def _wait_for_returncode_poll(proc: asyncio.subprocess.Process) -> None:
+    """Detect main child exit via `proc.returncode` independently of inherited pipe EOF."""
+    while proc.returncode is None:
+        await asyncio.sleep(0.01)
+
+
 async def _await_process_exit(
     proc: asyncio.subprocess.Process,
     *,
@@ -591,23 +630,24 @@ async def _await_process_exit(
     cancel_token: CancellationToken | None,
     kill_process_group: bool = False,
 ) -> tuple[bool, bool]:
-    """Wait for `proc` exit, honoring both `timeout_seconds` and cooperative `cancel_token`."""
+    """Wait for `proc` exit, honoring `timeout_seconds`, `cancel_token`, and inherited pipes."""
     if cancel_token is not None and cancel_token.is_cancelled:
         await _kill_and_reap_process(proc, kill_process_group=kill_process_group)
         return False, True
-    if cancel_token is None:
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=timeout_seconds)
-        except TimeoutError:
-            await _kill_and_reap_process(proc, kill_process_group=kill_process_group)
-            return True, False
+    if proc.returncode is not None:
         return False, False
 
-    wait_task = asyncio.create_task(proc.wait())
-    cancel_task = asyncio.create_task(cancel_token.wait())
+    wait_task: asyncio.Task[object] = asyncio.create_task(proc.wait())
+    poll_task: asyncio.Task[object] = asyncio.create_task(_wait_for_returncode_poll(proc))
+    cancel_task: asyncio.Task[object] | None = (
+        asyncio.create_task(cancel_token.wait()) if cancel_token is not None else None
+    )
+    tasks: set[asyncio.Task[object]] = {wait_task, poll_task}
+    if cancel_task is not None:
+        tasks.add(cancel_task)
     try:
         done, pending = await asyncio.wait(
-            {wait_task, cancel_task},
+            tasks,
             timeout=timeout_seconds,
             return_when=asyncio.FIRST_COMPLETED,
         )
@@ -615,12 +655,13 @@ async def _await_process_exit(
             p.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
-        if wait_task in done:
+        if wait_task in done or poll_task in done:
             return False, False
         await _kill_and_reap_process(proc, kill_process_group=kill_process_group)
-        return (cancel_task not in done), (cancel_task in done)
+        was_cancelled = cancel_task is not None and cancel_task in done
+        return (not was_cancelled), was_cancelled
     finally:
-        for task in (wait_task, cancel_task):
+        for task in tasks:
             if not task.done():
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -748,7 +789,7 @@ def sync_workspace_tree_files(
         target = _assert_path_confined_no_symlinks(workspace_dir, rel)
         try:
             st = target.lstat()
-        except FileNotFoundError:
+        except FileNotFoundError, NotADirectoryError:
             synced_modes.pop(rel, None)
             continue
         if not stat.S_ISLNK(st.st_mode):

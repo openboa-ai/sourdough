@@ -10,7 +10,10 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from sourdough.adapters.sandbox_fs import capture_workspace_diff_from_dir
+from sourdough.adapters.sandbox_fs import (
+    capture_workspace_diff_from_dir,
+    sync_workspace_tree_files,
+)
 from sourdough.foundation.errors import (
     PayloadTooLargeError,
     ServiceUnavailableError,
@@ -127,15 +130,21 @@ def test_fake_sandbox_reaps_background_children_and_preserves_sub_cwd(
             await prov.exec(handle, [sys.executable, "-c", "pass"], cwd="/etc", timeout_seconds=5)
         assert cwd_exc.value.code == "invalid_sandbox_cwd"
 
-        # Background child spawned by command MUST be reaped when exec returns!
+        # Background child inheriting stdout/stderr MUST NOT cause parent exit to time out!
         pid_file = prov.tmp_path_for("sbx_1") / "bg.pid"
         script = (
             "import subprocess, sys, pathlib; "
             "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
-            f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid))"
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid)); "
+            "print('PARENT_DONE')"
         )
+        t0 = time.monotonic()
         res_bg = await prov.exec(handle, [sys.executable, "-c", script], timeout_seconds=10)
+        elapsed = time.monotonic() - t0
         assert res_bg.exit_code == 0
+        assert res_bg.timed_out is False
+        assert "PARENT_DONE" in res_bg.stdout
+        assert elapsed < 3.0, f"Parent exit stalled waiting on child pipe EOF ({elapsed:.2f}s)"
         bg_pid = int(pid_file.read_text(encoding="utf-8").strip())
         # Give OS a short moment to finalize SIGKILL reaping.
         alive = True
@@ -150,3 +159,80 @@ def test_fake_sandbox_reaps_background_children_and_preserves_sub_cwd(
         await prov.destroy("sbx_1")
 
     asyncio.run(_run())
+
+
+def test_sandbox_fs_dir_symlink_descendants_backslash_brackets_gitignore_caps_and_file_replacement(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify dir-symlink deletion guard, backslashes, `[]]` globs, ignore caps, & file replace."""
+    # 1. Directory symlink (in-workspace & escaping) must NOT emit deletions for baseline children!
+    ws = tmp_path / "ws_sym"
+    (ws / "real_dir").mkdir(parents=True)
+    (ws / "real_dir" / "other.txt").write_bytes(b"ok")
+    (ws / "link_in").symlink_to(ws / "real_dir")
+    (ws / "link_out").symlink_to(tmp_path)
+    diff_sym = capture_workspace_diff_from_dir(
+        ws,
+        baseline_files={
+            "link_in/file.txt": sha256_hex(b"orig1"),
+            "link_out/secret.txt": sha256_hex(b"orig2"),
+            "real_dir/other.txt": sha256_hex(b"ok"),
+        },
+    )
+    assert diff_sym.changes == ()
+    assert diff_sym.rejected_paths == ("link_out",)
+
+    # 2. Backslash-containing filename is rejected cleanly instead of added to FileChange!
+    ws_bs = tmp_path / "ws_bs"
+    ws_bs.mkdir()
+    (ws_bs / r"bad\name.txt").write_bytes(b"oops")
+    (ws_bs / "good.txt").write_bytes(b"ok")
+    diff_bs = capture_workspace_diff_from_dir(ws_bs, baseline_files={})
+    assert {c.path for c in diff_bs.changes} == {"good.txt"}
+    assert r"bad\name.txt" in diff_bs.rejected_paths
+
+    # 3. Literal closing brackets in `.gitignore` character classes (`[]].txt`, `[!]].txt`) work!
+    ws_br = tmp_path / "ws_br"
+    ws_br.mkdir()
+    (ws_br / ".gitignore").write_text("[]].txt\n[!]].log\n", encoding="utf-8")
+    (ws_br / "].txt").write_bytes(b"ignored-bracket")
+    (ws_br / "a.txt").write_bytes(b"kept-txt")
+    (ws_br / "a.log").write_bytes(b"ignored-neg-bracket")
+    (ws_br / "].log").write_bytes(b"kept-neg-bracket")
+    diff_br = capture_workspace_diff_from_dir(ws_br, baseline_files={})
+    paths_br = {c.path for c in diff_br.changes}
+    assert "].txt" not in paths_br
+    assert "a.log" not in paths_br
+    assert {"a.txt", "].log"} <= paths_br
+
+    # 4. Oversized (>64 KiB) or >1024-line `.gitignore` aborts capture explicitly!
+    ws_big = tmp_path / "ws_big"
+    ws_big.mkdir()
+    (ws_big / ".gitignore").write_text(
+        "*.log\n" + ("# " + "x" * 100 + "\n") * 700, encoding="utf-8"
+    )
+    with pytest.raises(PayloadTooLargeError) as exc_bytes:
+        capture_workspace_diff_from_dir(ws_big, baseline_files={})
+    assert exc_bytes.value.code == "sandbox_gitignore_too_large"
+
+    ws_lines = tmp_path / "ws_lines"
+    ws_lines.mkdir()
+    (ws_lines / ".gitignore").write_text("*.tmp\n" * 1025, encoding="utf-8")
+    with pytest.raises(PayloadTooLargeError) as exc_lines:
+        capture_workspace_diff_from_dir(ws_lines, baseline_files={})
+    assert exc_lines.value.code == "sandbox_gitignore_too_many_lines"
+
+    # 5. Incremental sync deleting `a/b.txt` when `a` is already a file succeeds cleanly!
+    ws_sync = tmp_path / "ws_sync"
+    ws_sync.mkdir()
+    (ws_sync / "a").write_bytes(b"already-a-file")
+    synced_modes: dict[str, int] = {"a/b.txt": 0o644}
+    sync_workspace_tree_files(
+        ws_sync,
+        synced_modes,
+        files={"a": b"updated-file"},
+        deleted_paths=("a/b.txt",),
+    )
+    assert (ws_sync / "a").read_bytes() == b"updated-file"
+    assert "a/b.txt" not in synced_modes
+    assert synced_modes["a"] == 0o644
