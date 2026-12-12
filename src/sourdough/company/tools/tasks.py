@@ -1,0 +1,331 @@
+"""L4 agent discovery, task orchestration, Merge Gate completion, and peer-attestation tools."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+from typing import TYPE_CHECKING
+
+from pydantic import ValidationError as PydanticValidationError
+
+from sourdough.company.agents import list_agents
+from sourdough.company.task_attestations import (
+    record_workspace_attestation,
+    verify_attestation_candidate_diff,
+)
+from sourdough.company.task_control import cancel_task_coordinated
+from sourdough.company.tasks import (
+    create_task,
+    get_task,
+    list_tasks,
+    prepare_task_creation_git_context,
+)
+from sourdough.company.tools.base import (
+    BaseCompanyTool,
+    assert_live_session_lease,
+    assert_workspace_readable,
+    int_arg,
+    opt_str_arg,
+    str_arg,
+)
+from sourdough.foundation.errors import (
+    AuthorizationError,
+    SourdoughError,
+    ValidationError,
+)
+from sourdough.foundation.ports import ToolContext, ToolOutcome
+from sourdough.foundation.types import ArtifactRef, PriorityLane, Provenance
+from sourdough.runtime.sessions import session_has_untrusted_external
+
+if TYPE_CHECKING:
+    from sourdough.foundation.types import JsonObject, JsonValue
+
+
+class AgentListTool(BaseCompanyTool):
+    """List active persistent agents so an agent can delegate or request peer review."""
+
+    async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
+        """Return active agents visible to workspace-authorized sessions."""
+        assert_workspace_readable(ctx)
+        _ = arguments
+        with self.deps.db.read_conn() as ro:
+            agents = list_agents(ro, include_retired=False)
+        out: list[JsonValue] = [
+            {
+                "agent_id": a.agent_id,
+                "slug": a.slug,
+                "name": a.name,
+                "role_summary": a.role_summary,
+                "status": a.status,
+            }
+            for a in agents.items
+        ]
+        return ToolOutcome(
+            payload={"agents": out, "coverage_complete": agents.coverage_complete},
+            provenance="internal_workspace",
+        )
+
+
+class TaskCreateTool(BaseCompanyTool):
+    """Create a dependent child task or bounded spinoff follow-up task with acceptance criteria."""
+
+    async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
+        """Validate lease & Git context off-lock, then atomically create child or spinoff task."""
+        if ctx.isolation_scope != "standard":
+            raise AuthorizationError(
+                "task_create_scope_denied",
+                f"Isolation scope '{ctx.isolation_scope}' cannot create tasks.",
+            )
+        raw_spinoff = arguments.get("spinoff", False)
+        if not isinstance(raw_spinoff, bool):
+            raise ValidationError("invalid_task_create", "spinoff must be a boolean.")
+        is_spinoff = raw_spinoff
+        title = str_arg(arguments, "title")
+        desc = str_arg(arguments, "description", "")
+        criteria = opt_str_arg(arguments, "acceptance_criteria")
+        if criteria is None:
+            raise ValidationError(
+                "missing_acceptance_criteria",
+                "task_create requires non-empty verifiable acceptance_criteria.",
+            )
+        owner_id = opt_str_arg(arguments, "owner_agent_id") or ctx.agent_id
+        review_branch = opt_str_arg(arguments, "review_branch")
+
+        git_ctx = prepare_task_creation_git_context(
+            self.deps.git,
+            company_id=self.deps.company_id,
+            review_branch=review_branch,
+        )
+        with self.deps.db.write_tx() as tx:
+            assert_live_session_lease(tx, ctx, clock=self.deps.clock)
+            parent = get_task(tx, ctx.task_id)
+            parent_id: str | None = None if is_spinoff else parent.task_id
+            origin_id = parent.task_id if is_spinoff else None
+            origin_sid = ctx.session_id if is_spinoff else None
+            lane: PriorityLane = (
+                2 if (is_spinoff and parent.priority_lane == 1) else parent.priority_lane
+            )
+            prompt_prov: Provenance | None = (
+                "untrusted_external" if session_has_untrusted_external(tx, ctx.session_id) else None
+            )
+            task, ses = create_task(
+                tx,
+                git_context=git_ctx,
+                title=title,
+                description=desc,
+                clock=self.deps.clock,
+                config=self.deps.config,
+                actor_type="agent",
+                actor_id=ctx.agent_id,
+                trace_id=ctx.trace_id,
+                owner_agent_id=owner_id,
+                priority_lane=lane,
+                parent_task_id=parent_id,
+                origin_task_id=origin_id,
+                origin_session_id=origin_sid,
+                acceptance_criteria=criteria,
+                review_branch=review_branch,
+                initial_prompt_provenance=prompt_prov,
+                scrubber=self.deps.scrubber,
+            )
+        return ToolOutcome(
+            payload={
+                "task_id": task.task_id,
+                "session_id": ses.session_id,
+                "git_branch": task.git_branch,
+            },
+            provenance="internal_workspace",
+        )
+
+
+class TaskQueryTool(BaseCompanyTool):
+    """Query one task or a bounded list of tasks in the company workspace."""
+
+    async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
+        """Read single task metadata or bounded task page."""
+        assert_workspace_readable(ctx)
+        tid = opt_str_arg(arguments, "task_id")
+        with self.deps.db.read_conn() as ro:
+            if tid is not None:
+                t = get_task(ro, tid)
+                return ToolOutcome(
+                    payload={
+                        "task_id": t.task_id,
+                        "title": t.title,
+                        "status": t.status,
+                        "git_branch": t.git_branch,
+                        "owner_agent_id": t.owner_agent_id,
+                        "parent_task_id": t.parent_task_id,
+                    },
+                    provenance="internal_workspace",
+                )
+            limit = max(1, min(int_arg(arguments, "limit", 50), 200))
+            page = list_tasks(ro, limit=limit)
+        items: list[JsonValue] = [
+            {
+                "task_id": t.task_id,
+                "title": t.title,
+                "status": t.status,
+                "owner_agent_id": t.owner_agent_id,
+                "parent_task_id": t.parent_task_id,
+            }
+            for t in page.items
+        ]
+        return ToolOutcome(
+            payload={"tasks": items, "coverage_complete": page.coverage_complete},
+            provenance="internal_workspace",
+        )
+
+
+class TaskCompleteTool(BaseCompanyTool):
+    """Run deterministic Server `Merge Gate` to complete the current top-level `Task`."""
+
+    async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
+        """Validate structured `artifact_refs` and invoke `MergeGateService.run_task_complete`."""
+        summary = str_arg(arguments, "summary", "Task completed")
+        raw_refs = arguments.get("artifact_refs")
+        refs: list[ArtifactRef] = []
+        if raw_refs is not None:
+            if not isinstance(raw_refs, list):
+                raise ValidationError(
+                    "invalid_artifact_ref",
+                    "artifact_refs must be a list of structured ArtifactRef objects.",
+                )
+            for item in raw_refs:
+                if not isinstance(item, dict):
+                    raise ValidationError(
+                        "invalid_artifact_ref",
+                        "Each artifact_ref must be an object with title, kind, and path/blob_id.",
+                    )
+                try:
+                    refs.append(ArtifactRef.model_validate(item))
+                except PydanticValidationError as exc:
+                    raise ValidationError(
+                        "invalid_artifact_ref",
+                        f"Malformed artifact_ref: {exc.errors()[0].get('msg', str(exc))}",
+                    ) from exc
+        outcome = await self.deps.merge_gate.run_task_complete(
+            task_id=ctx.task_id,
+            session_id=ctx.session_id,
+            agent_id=ctx.agent_id,
+            lease_epoch=ctx.lease_epoch,
+            summary=summary,
+            artifact_refs=refs,
+            trace_id=ctx.trace_id,
+            tool_call_id=ctx.tool_call_id,
+            cancel_token=ctx.cancel_token,
+        )
+        if outcome.status in {"merged", "zero_diff"}:
+            return ToolOutcome(
+                payload={"status": outcome.status, "commit_sha": outcome.commit_sha},
+                provenance="internal_workspace",
+                status="already_persisted",
+                yield_kind="completed",
+            )
+        if outcome.status == "gated_proposal":
+            return ToolOutcome(
+                payload={"status": "gated_proposal", "proposal_id": outcome.proposal_id},
+                provenance="internal_workspace",
+                status="already_persisted",
+                yield_kind="proposal",
+                yield_proposal_id=outcome.proposal_id,
+            )
+        return ToolOutcome(
+            payload={"status": outcome.status, "details": json.dumps(outcome.details or {})},
+            provenance="internal_workspace",
+            status="error",
+        )
+
+
+class TaskCancelTool(BaseCompanyTool):
+    """Prune a weak or superseded direct child task via coordinated off-lock cancellation."""
+
+    async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
+        """Verify ownership & live lease, run `cancel_task_coordinated`, and destroy sandboxes."""
+        if ctx.isolation_scope != "standard":
+            raise AuthorizationError(
+                "task_cancel_scope_denied",
+                f"Isolation scope '{ctx.isolation_scope}' cannot cancel tasks.",
+            )
+        target_id = str_arg(arguments, "task_id").strip()
+        if not target_id:
+            raise ValidationError("invalid_task_id", "task_cancel requires task_id.")
+        with self.deps.db.read_conn() as ro:
+            assert_live_session_lease(ro, ctx, clock=self.deps.clock)
+            target = get_task(ro, target_id)
+            if target.parent_task_id != ctx.task_id:
+                raise AuthorizationError(
+                    "not_child_task",
+                    "Agents may only cancel direct child tasks delegated from their current task.",
+                )
+        branches: list[str] = []
+        sandboxes: list[str] = []
+        try:
+            cancelled, _ = cancel_task_coordinated(
+                self.deps.db,
+                company_id=self.deps.company_id,
+                git=self.deps.git,
+                task_id=target_id,
+                actor_type="agent",
+                actor_id=ctx.agent_id,
+                trace_id=ctx.trace_id,
+                clock=self.deps.clock,
+                branches_to_delete=branches,
+                sandboxes_to_destroy=sandboxes,
+                scrubber=self.deps.scrubber,
+                caller_lease_check=lambda tx: assert_live_session_lease(
+                    tx, ctx, clock=self.deps.clock
+                ),
+            )
+        finally:
+            for branch in dict.fromkeys(branches):
+                with contextlib.suppress(SourdoughError, OSError):
+                    self.deps.git.delete_branch(self.deps.company_id, branch)
+            for sbx_id in dict.fromkeys(sandboxes):
+                with contextlib.suppress(SourdoughError, OSError, RuntimeError):
+                    await self.deps.sandbox.destroy(sbx_id)
+        return ToolOutcome(
+            payload={"task_id": cancelled.task_id, "status": cancelled.status},
+            provenance="internal_workspace",
+        )
+
+
+class WorkspaceAttestTool(BaseCompanyTool):
+    """Record diff-digest-bound peer review attestation (`approved | rejected`)."""
+
+    async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
+        """Pin target branch SHA off-lock, compute 3-dot diff, and append attestation."""
+        assert_workspace_readable(ctx)
+        target_task_id = str_arg(arguments, "target_task_id").strip()
+        if not target_task_id:
+            raise ValidationError("invalid_task_id", "workspace_attest requires target_task_id.")
+        with self.deps.db.read_conn() as ro:
+            assert_live_session_lease(ro, ctx, clock=self.deps.clock)
+            target = get_task(ro, target_task_id)
+        reviewed_digest = str_arg(arguments, "reviewed_diff_digest_sha256")
+        verified_diff = verify_attestation_candidate_diff(
+            self.deps.git,
+            company_id=self.deps.company_id,
+            target_branch=target.git_branch,
+            reviewed_diff_digest_sha256=reviewed_digest,
+        )
+        raw_outcome = str_arg(arguments, "outcome")
+        normalized_outcome = "rejected" if raw_outcome == "changes_requested" else raw_outcome
+        with self.deps.db.write_tx() as tx:
+            assert_live_session_lease(tx, ctx, clock=self.deps.clock)
+            res = record_workspace_attestation(
+                tx,
+                attester_session_id=ctx.session_id,
+                attester_agent_id=ctx.agent_id,
+                expected_lease_epoch=ctx.lease_epoch,
+                target_task_id=target_task_id,
+                verified_diff=verified_diff,
+                reviewed_diff_digest_sha256=reviewed_digest,
+                outcome=normalized_outcome,
+                summary=str_arg(arguments, "summary", ""),
+                trace_id=ctx.trace_id,
+                clock=self.deps.clock,
+            )
+        return ToolOutcome(
+            payload={"attestation": json.dumps(res)}, provenance="internal_workspace"
+        )
