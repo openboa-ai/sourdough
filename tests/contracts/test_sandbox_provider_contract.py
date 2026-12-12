@@ -571,3 +571,155 @@ async def test_local_oci_container_name_uniqueness_user_mapping_and_mandatory_me
         finally:
             sbx_root.chmod(0o700)
     await prov.destroy("sbx_meta_fail")
+
+
+@pytest.mark.asyncio
+async def test_local_oci_missing_binary_abnormal_cli_exit_xfs_collision_and_incremental_scan(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify fail-closed teardown, SIGKILL cleanup, XFS ID probing, and incremental scan."""
+    import hashlib
+    import json
+    import subprocess
+
+    import sourdough.adapters.sandbox_local as sandbox_local_mod
+    from sourdough.adapters.sandbox_local import (
+        _XFS_PROJ_ID_BASE,
+        _XFS_PROJ_ID_SPAN,
+        LocalOciSandboxProvider,
+        XfsProjectQuotaEnforcer,
+        _is_container_absent_stderr,
+        _read_sandbox_meta,
+        _scan_sandbox_disk_usage,
+    )
+
+    # 1. Missing runtime binary (`OSError: [Errno 2] No such file or directory`) MUST NOT count as
+    #    confirmed container absence; only real OCI non-zero absent errors return True!
+    assert (
+        _is_container_absent_stderr(None, "[errno 2] no such file or directory: 'docker'") is False
+    )
+    assert _is_container_absent_stderr(127, "sh: docker: command not found") is False
+    assert (
+        _is_container_absent_stderr(1, "error response from daemon: no such container: sd-1")
+        is True
+    )
+    assert _is_container_absent_stderr(1, "error: no such object: sd-1") is True
+
+    prov_missing = LocalOciSandboxProvider(
+        work_root=tmp_path / "missing_rt",
+        runtime_bin=str(tmp_path / "does-not-exist-docker"),
+        isolation_mode="local_oci",
+        require_hard_disk_quota=False,
+    )
+    assert await prov_missing._terminate_container("sd-still-running") is False
+
+    # 2. Abnormal CLI death (`SIGKILL` -> negative returncode) MUST still attempt container cleanup
+    #    and persist the container ID when removal fails!
+    log_path = tmp_path / "sigkill_calls.jsonl"
+    fail_cleanup = tmp_path / "fail_cleanup.flag"
+    fake_rt = tmp_path / "fake_sigkill_docker.py"
+    fake_rt.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, signal, sys\n"
+        f"log = pathlib.Path({str(log_path)!r})\n"
+        "with log.open('a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "if len(sys.argv) > 1 and sys.argv[1] == 'run':\n"
+        "    os.kill(os.getpid(), signal.SIGKILL)\n"
+        f"if pathlib.Path({str(fail_cleanup)!r}).exists():\n"
+        "    sys.stderr.write('daemon unavailable\\n')\n"
+        "    sys.exit(1)\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    fake_rt.chmod(0o755)
+    fail_cleanup.write_text("1", encoding="utf-8")
+
+    prov_sig = LocalOciSandboxProvider(
+        work_root=tmp_path / "sigkill_work",
+        runtime_bin=str(fake_rt),
+        isolation_mode="local_oci",
+        require_hard_disk_quota=False,
+    )
+    spec = SandboxSpec(image="sourdough-sandbox:local")
+    handle = await prov_sig.create("sbx_sig", "cmp_1", "ses_1", spec)
+    res_sig = await prov_sig.exec(handle, ["echo", "boom"], timeout_seconds=10)
+    assert res_sig.exit_code < 0
+    calls = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
+    cname = next(a for a in calls[0] if a.startswith("--name=sd-")).split("=", 1)[1]
+    assert ["kill", cname] in calls
+    assert ["rm", "-f", cname] in calls
+    meta = _read_sandbox_meta(tmp_path / "sigkill_work" / "sbx_sig")
+    assert meta is not None
+    assert cname in meta.containers
+    fail_cleanup.unlink()
+    await prov_sig.destroy("sbx_sig")
+
+    # 3. XFS project quota allocation probes past both kernel-reported and registry-used IDs!
+    xfs_parent = tmp_path / "xfs_work"
+    sbx_dir = xfs_parent / "sbx_alpha"
+    other_dir = xfs_parent / "sbx_other"
+    sbx_dir.mkdir(parents=True)
+    other_dir.mkdir(parents=True)
+    root_str = str(sbx_dir.resolve())
+    start_id = _XFS_PROJ_ID_BASE + (
+        int.from_bytes(hashlib.sha256(root_str.encode("utf-8")).digest()[:4], "big")
+        % _XFS_PROJ_ID_SPAN
+    )
+    next_id = _XFS_PROJ_ID_BASE + ((start_id - _XFS_PROJ_ID_BASE + 1) % _XFS_PROJ_ID_SPAN)
+    expected_id = _XFS_PROJ_ID_BASE + ((start_id - _XFS_PROJ_ID_BASE + 2) % _XFS_PROJ_ID_SPAN)
+    (xfs_parent / ".sourdough-xfs-projects.json").write_text(
+        json.dumps({str(other_dir.resolve()): next_id}),
+        encoding="utf-8",
+    )
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_run(
+        cmd: list[str],
+        **_kwargs: object,
+    ) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(cmd)
+        if "report -p -n -N" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=f"#{start_id} 0 1024 1024\n", stderr=""
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(sandbox_local_mod, "_find_xfs_project_quota_mount", lambda _p: "/mnt/xfs")
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    XfsProjectQuotaEnforcer().apply_quota(sbx_dir, 4096)
+    apply_cmd = recorded_cmds[-1]
+    assert f"project -s -p {root_str} {expected_id}" in apply_cmd
+    assert f"limit -p bhard=4096 {expected_id}" in apply_cmd
+    reg_saved = json.loads(
+        (xfs_parent / ".sourdough-xfs-projects.json").read_text(encoding="utf-8")
+    )
+    assert reg_saved[root_str] == expected_id
+
+    # 4. Incremental `os.scandir` scan short-circuits at `max_entries + 1` and honors cancel_check!
+    big_dir = tmp_path / "many_files"
+    big_dir.mkdir()
+    for idx in range(40):
+        (big_dir / f"f_{idx:02d}").write_bytes(b"")
+    _bytes, counted, exceeded = _scan_sandbox_disk_usage(
+        (big_dir,), max_disk_bytes=1024, max_entries=5
+    )
+    assert exceeded is True
+    assert counted == 6
+
+    ticks = 0
+
+    def _cancel_after_two() -> bool:
+        nonlocal ticks
+        ticks += 1
+        return ticks >= 3
+
+    _bytes2, counted2, exceeded2 = _scan_sandbox_disk_usage(
+        (big_dir,),
+        max_disk_bytes=1024,
+        max_entries=100,
+        cancel_check=_cancel_after_two,
+    )
+    assert exceeded2 is False
+    assert counted2 <= 2

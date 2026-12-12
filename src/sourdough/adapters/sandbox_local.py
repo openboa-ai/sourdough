@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import hashlib
+import json
 import os
 import pathlib
 import re
@@ -298,6 +300,70 @@ def _mount_has_xfs_project_quota(work_root: pathlib.Path) -> bool:
     return _find_xfs_project_quota_mount(work_root) is not None
 
 
+_XFS_PROJ_ID_BASE: Final[int] = 10_000
+_XFS_PROJ_ID_SPAN: Final[int] = 1_000_000
+_XFS_REGISTRY_FILENAME: Final[str] = ".sourdough-xfs-projects.json"
+_XFS_REGISTRY_LOCK: Final[str] = ".sourdough-xfs-projects.lock"
+
+
+def _query_xfs_used_project_ids(mp: str) -> set[int]:
+    """Query active numeric XFS project IDs on mount `mp` via `xfs_quota report`."""
+    cmd = ["xfs_quota", "-x", "-c", "report -p -n -N", mp]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=15.0, check=False)
+    if res.returncode != 0:
+        raise ServiceUnavailableError(
+            "sandbox_disk_quota_report_failed",
+            f"Failed to query active XFS project IDs on {mp}: {res.stderr.strip()[:200]}",
+        )
+    used: set[int] = set()
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        token = parts[0].lstrip("#") if parts else ""
+        if token.isdigit():
+            used.add(int(token))
+    return used
+
+
+def _load_xfs_registry(registry_path: pathlib.Path) -> dict[str, int]:
+    if not registry_path.is_file():
+        return {}
+    try:
+        raw = json.loads(registry_path.read_text(encoding="utf-8"))
+    except OSError, ValueError:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        k: v
+        for k, v in raw.items()
+        if isinstance(k, str) and isinstance(v, int) and pathlib.Path(k).exists()
+    }
+
+
+def _select_collision_free_xfs_proj_id(root_str: str, used_ids: set[int]) -> int:
+    digest = hashlib.sha256(root_str.encode("utf-8")).digest()
+    start = int.from_bytes(digest[:4], "big") % _XFS_PROJ_ID_SPAN
+    for offset in range(_XFS_PROJ_ID_SPAN):
+        candidate = _XFS_PROJ_ID_BASE + ((start + offset) % _XFS_PROJ_ID_SPAN)
+        if candidate not in used_ids:
+            return candidate
+    raise ServiceUnavailableError(
+        "sandbox_disk_quota_exhausted",
+        "No free XFS project quota IDs remain in configured range.",
+    )
+
+
+def _write_xfs_registry(reg_path: pathlib.Path, registry: Mapping[str, int]) -> None:
+    tmp_reg = reg_path.parent / f"{_XFS_REGISTRY_FILENAME}.{generate_uuidv7_str()}.tmp"
+    try:
+        tmp_reg.write_text(json.dumps(registry, sort_keys=True), encoding="utf-8")
+        tmp_reg.replace(reg_path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp_reg.unlink(missing_ok=True)
+        raise
+
+
 class XfsProjectQuotaEnforcer:
     """Kernel-enforced XFS project quota covering both `/workspace` and `/tmp` bind mounts."""
 
@@ -310,8 +376,9 @@ class XfsProjectQuotaEnforcer:
         return True, "ok"
 
     def apply_quota(self, sandbox_root: pathlib.Path, max_disk_bytes: int) -> None:
-        """Assign deterministic project ID and hard byte ceiling (`bhard`) to `sandbox_root`."""
-        root_str = str(sandbox_root.resolve())
+        """Assign collision-free project ID and hard byte ceiling (`bhard`) to `sandbox_root`."""
+        resolved = sandbox_root.resolve()
+        root_str = str(resolved)
         if any(ch in root_str for ch in _XFS_UNSAFE_PATH_CHARS):
             raise ValidationError(
                 "invalid_sandbox_root",
@@ -323,10 +390,16 @@ class XfsProjectQuotaEnforcer:
                 "sandbox_disk_quota_unavailable",
                 "Work root is not backed by an XFS prjquota/pquota mount.",
             )
-        digest = hashlib.sha256(root_str.encode("utf-8")).digest()
-        proj_id = 10_000 + (int.from_bytes(digest[:4], "big") % 1_000_000)
-        res = subprocess.run(
-            [
+        reg_path = resolved.parent / _XFS_REGISTRY_FILENAME
+        lock_path = resolved.parent / _XFS_REGISTRY_LOCK
+        with lock_path.open("a+", encoding="utf-8") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            registry = _load_xfs_registry(reg_path)
+            proj_id = registry.get(root_str)
+            if proj_id is None:
+                used_ids = _query_xfs_used_project_ids(mp) | set(registry.values())
+                proj_id = _select_collision_free_xfs_proj_id(root_str, used_ids)
+            cmd = [
                 "xfs_quota",
                 "-x",
                 "-c",
@@ -334,30 +407,34 @@ class XfsProjectQuotaEnforcer:
                 "-c",
                 f"limit -p bhard={max(1024, max_disk_bytes)} {proj_id}",
                 mp,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=15.0,
-            check=False,
-        )
-        if res.returncode != 0:
-            raise ServiceUnavailableError(
-                "sandbox_disk_quota_apply_failed",
-                f"Failed to apply hard disk quota on sandbox root: {res.stderr.strip()[:200]}",
-            )
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=15.0, check=False)
+            if res.returncode != 0:
+                raise ServiceUnavailableError(
+                    "sandbox_disk_quota_apply_failed",
+                    f"Failed to apply hard disk quota on sandbox root: {res.stderr.strip()[:200]}",
+                )
+            registry[root_str] = proj_id
+            _write_xfs_registry(reg_path, registry)
 
 
-def _account_regular_file_bytes(
-    file_path: pathlib.Path,
+def _step_scandir_entry(
+    entry: os.DirEntry[str],
+    stack: list[pathlib.Path],
     seen_inodes: set[tuple[int, int]],
 ) -> int:
-    with contextlib.suppress(OSError):
-        st = file_path.lstat()
-        if stat.S_ISREG(st.st_mode):
-            inode_key = (st.st_dev, st.st_ino)
-            if inode_key not in seen_inodes:
-                seen_inodes.add(inode_key)
-                return st.st_size
+    try:
+        st = entry.stat(follow_symlinks=False)
+    except OSError:
+        return 0
+    if stat.S_ISDIR(st.st_mode):
+        stack.append(pathlib.Path(entry.path))
+        return 0
+    if stat.S_ISREG(st.st_mode):
+        inode_key = (st.st_dev, st.st_ino)
+        if inode_key not in seen_inodes:
+            seen_inodes.add(inode_key)
+            return st.st_size
     return 0
 
 
@@ -368,22 +445,25 @@ def _scan_sandbox_disk_usage(
     max_entries: int = _DEFAULT_MAX_DISK_SCAN_ENTRIES,
     cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[int, int, bool]:
-    """Scan writable sandbox roots off-loop, short-circuiting on byte or inode-entry cap."""
+    """Scan writable sandbox roots incrementally via `os.scandir`, aborting on byte/entry cap."""
     total_bytes = 0
     entry_count = 0
     seen_inodes: set[tuple[int, int]] = set()
-    for root in dirs:
-        if (cancel_check is not None and cancel_check()) or not root.exists():
+    stack: list[pathlib.Path] = [d for d in reversed(dirs) if d.exists() and not d.is_symlink()]
+    is_cancelled = cancel_check or (lambda: False)
+    while stack and not is_cancelled():
+        try:
+            scandir_ctx = os.scandir(stack.pop())
+        except OSError:
             continue
-        for cur_root, dir_names, file_names in os.walk(root, followlinks=False):
-            if cancel_check is not None and cancel_check():
-                return total_bytes, entry_count, False
-            entry_count += len(dir_names) + len(file_names)
-            if entry_count > max_entries:
-                return total_bytes, entry_count, True
-            base = pathlib.Path(cur_root)
-            for fname in file_names:
-                total_bytes += _account_regular_file_bytes(base / fname, seen_inodes)
+        with scandir_ctx as entries:
+            for entry in entries:
+                if is_cancelled():
+                    return total_bytes, entry_count, False
+                entry_count += 1
+                if entry_count > max_entries:
+                    return total_bytes, entry_count, True
+                total_bytes += _step_scandir_entry(entry, stack, seen_inodes)
                 if total_bytes > max_disk_bytes:
                     return total_bytes, entry_count, True
     return total_bytes, entry_count, False
@@ -420,6 +500,21 @@ async def _watch_sandbox_disk_ceiling(
 async def _forward_cancel_token(source: CancellationToken, target: CancellationToken) -> None:
     reason = await source.wait()
     target.cancel(reason)
+
+
+_CONTAINER_ABSENT_MARKERS: Final[tuple[str, ...]] = (
+    "no such container",
+    "no such object",
+    "no container with name or id",
+)
+
+
+def _is_container_absent_stderr(rc: int | None, stderr_lower: str) -> bool:
+    if rc is None or rc == 0 or rc == 127:
+        return False
+    if any(marker in stderr_lower for marker in _CONTAINER_ABSENT_MARKERS):
+        return True
+    return "container" in stderr_lower and "not found" in stderr_lower
 
 
 class LocalOciSandboxProvider:
@@ -609,16 +704,12 @@ class LocalOciSandboxProvider:
         """Kill, force-remove, and verify container absence; return False if unconfirmed."""
         await self._run_cleanup_cmd([self._runtime_bin, "kill", container_name])
         rm_rc, rm_err = await self._run_cleanup_cmd([self._runtime_bin, "rm", "-f", container_name])
-        if rm_rc == 0 or "no such" in rm_err or "not found" in rm_err:
+        if rm_rc == 0 or _is_container_absent_stderr(rm_rc, rm_err):
             return True
         insp_rc, insp_err = await self._run_cleanup_cmd(
             [self._runtime_bin, "inspect", container_name]
         )
-        return (
-            insp_rc is not None
-            and insp_rc != 0
-            and ("no such" in insp_err or "not found" in insp_err)
-        )
+        return _is_container_absent_stderr(insp_rc, insp_err)
 
     def _sync_persisted_containers(self, rec: _OciSandboxRecord, *, required: bool = False) -> None:
         meta = _read_sandbox_meta(rec.root_dir)
@@ -714,7 +805,12 @@ class LocalOciSandboxProvider:
                 cancel_token=exec_token,
             )
             raw_elapsed = min(float(timeout_seconds), max(0.01, time.monotonic() - exec_started))
-            completed_normally = not timed_out and not cancelled
+            completed_normally = (
+                not timed_out
+                and not cancelled
+                and proc.returncode is not None
+                and proc.returncode >= 0
+            )
         finally:
             if not exec_token.is_cancelled:
                 exec_token.cancel("exec_finished")
