@@ -24,7 +24,7 @@ from sourdough.company.triggers import (
     list_triggers,
     update_trigger,
 )
-from sourdough.foundation.clock import Clock, format_utc, parse_utc
+from sourdough.foundation.clock import format_utc, parse_utc
 from sourdough.foundation.errors import (
     AuthorizationError,
     ConflictError,
@@ -38,65 +38,226 @@ from sourdough.security.proposals import create_proposal
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from sourdough.foundation.scrubbing import SecretScrubber
+    from sourdough.company.tools.base import CompanyToolDependencies
     from sourdough.foundation.types import FindingKind, JsonObject, JsonValue
     from sourdough.platform.db.runtime import SqlReadHandle, SqlWriteHandle
 
-_VALID_FINDING_KINDS: frozenset[str] = frozenset(
-    {"opportunity", "risk", "assumption_challenge", "anomaly"}
+_VALID_FINDING_KINDS = frozenset({"opportunity", "risk", "assumption_challenge", "anomaly"})
+_VALID_STOP_KINDS = frozenset(
+    {"financial_spend", "irreversible_external", "authority_expansion", "unresolvable_deadlock"}
 )
-_VALID_FORK_KINDS: frozenset[str] = frozenset({"charter_conflict", "irreversible_commitment"})
+_VALID_FORK_KINDS = frozenset({"charter_conflict", "irreversible_commitment"})
 _EPOCH_START_ISO = "1970-01-01T00:00:00.000000Z"
+_TRACE_SOURCE_ALIASES: dict[str, str] = {
+    **dict.fromkeys(("task", "tasks"), "tasks"),
+    **dict.fromkeys(("proposal", "proposals"), "proposals"),
+    **dict.fromkeys(("external_action", "external_actions"), "external_actions"),
+    **dict.fromkeys(("finding", "findings"), "findings"),
+    **dict.fromkeys(("steering", "steering_note", "steering_notes"), "steering_notes"),
+}
+_CURSOR_PARAM_KEYS: dict[str, str] = {
+    "tasks": "tasks_after",
+    "proposals": "proposals_after",
+    "external_actions": "external_actions_after",
+    "findings": "findings_after",
+    "steering_notes": "steering_after",
+}
+_TWO_KEY_SPECS: tuple[tuple[str, str, tuple[str, ...], str, str], ...] = (
+    (
+        "tasks",
+        (
+            "SELECT task_id, title, status, rollback_ref, reverted_at, revert_reason, "
+            "human_interventions_count, completed_at, updated_at FROM tasks"
+        ),
+        ("title", "revert_reason"),
+        "updated_at",
+        "task_id",
+    ),
+    (
+        "proposals",
+        (
+            "SELECT proposal_id, stop_kind, status, summary, resolution_note, "
+            "resolved_at FROM proposals"
+        ),
+        ("summary", "resolution_note"),
+        "resolved_at",
+        "proposal_id",
+    ),
+    (
+        "external_actions",
+        (
+            "SELECT ea.external_action_id, ea.action_risk, ea.status, ea.upstream_ref, "
+            "ea.reconciled_at FROM external_actions ea "
+            "JOIN sessions s ON s.session_id = ea.session_id"
+        ),
+        ("ea.action_risk", "ea.status", "ea.upstream_ref"),
+        "ea.reconciled_at",
+        "ea.external_action_id",
+    ),
+    (
+        "findings",
+        "SELECT finding_id, kind, title, status, resolution_note, resolved_at FROM findings",
+        ("title", "resolution_note"),
+        "resolved_at",
+        "finding_id",
+    ),
+)
 
 
-def _find_persisted_tool_result_in_tx(
-    tx: SqlWriteHandle,
-    *,
-    session_id: str,
-    tool_call_id: str,
-    tool_name: str,
-) -> dict[str, JsonValue] | None:
+def _require_standard_scope(ctx: ToolContext, code: str, action: str) -> None:
+    if ctx.isolation_scope != "standard":
+        raise AuthorizationError(code, f"Isolation scope '{ctx.isolation_scope}' cannot {action}.")
+
+
+def _escape_sql_like(needle: str) -> str:
+    return "%" + needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+@dataclass(frozen=True, slots=True)
+class _TraceFilters:
+    source: str | None = None
+    finding_kind: str | None = None
+    proposal_stop_kind: str | None = None
+    has_resolution_note: bool | None = None
+    query_like: str | None = None
+
+    @property
+    def is_active(self) -> bool:
+        return (
+            self.source is not None
+            or self.finding_kind is not None
+            or self.proposal_stop_kind is not None
+            or self.has_resolution_note is not None
+            or self.query_like is not None
+        )
+
+    def includes_source(self, name: str) -> bool:
+        if self.source is not None and self.source != name:
+            return False
+        if self.finding_kind is not None and name != "findings":
+            return False
+        if self.proposal_stop_kind is not None and name != "proposals":
+            return False
+        return not (self.has_resolution_note is not None and name not in {"proposals", "findings"})
+
+
+def _parse_trace_filters(arguments: JsonObject) -> _TraceFilters:
+    raw_kind = opt_str_arg(arguments, "kind")
+    src = f_kind = p_stop = None
+    if raw_kind is not None:
+        if raw_kind in _TRACE_SOURCE_ALIASES:
+            src = _TRACE_SOURCE_ALIASES[raw_kind]
+        elif raw_kind in _VALID_FINDING_KINDS:
+            f_kind = raw_kind
+        elif raw_kind in _VALID_STOP_KINDS:
+            p_stop = raw_kind
+        else:
+            raise ValidationError(
+                "invalid_trace_kind", f"Unsupported trace_query kind: {raw_kind!r}"
+            )
+    raw_note = arguments.get("has_resolution_note")
+    if raw_note is not None and not isinstance(raw_note, bool):
+        raise ValidationError("invalid_has_resolution_note", "has_resolution_note must be bool.")
+    raw_q = opt_str_arg(arguments, "query")
+    return _TraceFilters(
+        source=src,
+        finding_kind=f_kind,
+        proposal_stop_kind=p_stop,
+        has_resolution_note=raw_note,
+        query_like=_escape_sql_like(raw_q.lower()) if raw_q is not None else None,
+    )
+
+
+def _find_persisted_outcome_in_tx(
+    tx: SqlWriteHandle, *, ctx: ToolContext, tool_name: str
+) -> ToolOutcome | None:
     row = tx.fetchone(
         "SELECT payload_json FROM session_events "
         "WHERE session_id = ? AND event_type = 'tool_result' "
         "AND json_extract(payload_json, '$.tool_call_id') = ? "
         "AND json_extract(payload_json, '$.tool_name') = ? "
         "ORDER BY event_seq DESC LIMIT 1;",
-        (session_id, tool_call_id, tool_name),
+        (ctx.session_id, ctx.tool_call_id, tool_name),
     )
     if row is None:
         return None
     parsed = json.loads(str(row["payload_json"]))
     if isinstance(parsed, dict) and isinstance(parsed.get("result"), dict):
-        return cast("dict[str, JsonValue]", parsed["result"])
+        return ToolOutcome(
+            payload=cast("dict[str, JsonValue]", parsed["result"]),
+            provenance="internal_workspace",
+            status="already_persisted",
+        )
     return None
 
 
-def _persist_tool_result_in_tx(
-    tx: SqlWriteHandle,
+def _prepare_tool_result_event(
+    deps: CompanyToolDependencies,
     *,
     ctx: ToolContext,
     tool_name: str,
     result_payload: Mapping[str, JsonValue],
-    clock: Clock,
-    scrubber: SecretScrubber,
-    require_running: bool = True,
-) -> None:
-    append_session_event(
-        tx,
-        session_id=ctx.session_id,
-        event_type="tool_result",
+) -> tuple[dict[str, JsonValue], str | None]:
+    ev: dict[str, JsonValue] = {
+        "tool_call_id": ctx.tool_call_id,
+        "tool_name": tool_name,
+        "status": "ok",
+        "result": dict(result_payload),
+    }
+    encoded = deps.scrubber.scrub_text(json.dumps(ev, sort_keys=True)).encode("utf-8")
+    if len(encoded) <= deps.config.max_inline_tool_result_bytes:
+        return ev, None
+    meta = deps.blob_store.put(
+        deps.company_id,
+        encoded,
+        tier="ephemeral",
+        content_type="application/json",
         provenance="internal_workspace",
-        payload={
+        created_at=format_utc(deps.clock.now_utc()),
+        max_blob_bytes=deps.config.max_blob_bytes,
+        max_company_blob_bytes=deps.config.max_company_blob_bytes,
+    )
+    return (
+        {
+            "tool_call_id": ctx.tool_call_id,
+            "tool_name": tool_name,
+            "status": "ok",
+            "truncated_preview": encoded[:1024].decode("utf-8", errors="ignore"),
+            "blob_ref": meta.blob_id,
+        },
+        meta.blob_id,
+    )
+
+
+def _persist_tool_result_in_tx(
+    tx: SqlWriteHandle,
+    deps: CompanyToolDependencies,
+    *,
+    ctx: ToolContext,
+    tool_name: str,
+    result_payload: Mapping[str, JsonValue],
+    pre_built_event: tuple[dict[str, JsonValue], str | None] | None = None,
+) -> None:
+    payload, blob_ref = pre_built_event or (
+        {
             "tool_call_id": ctx.tool_call_id,
             "tool_name": tool_name,
             "status": "ok",
             "result": dict(result_payload),
         },
-        clock=clock,
+        None,
+    )
+    append_session_event(
+        tx,
+        session_id=ctx.session_id,
+        event_type="tool_result",
+        provenance="internal_workspace",
+        payload=payload,
+        clock=deps.clock,
         expected_lease_epoch=ctx.lease_epoch,
-        require_running=require_running,
-        scrubber=scrubber,
+        require_running=True,
+        blob_ref=blob_ref,
+        scrubber=deps.scrubber,
     )
 
 
@@ -105,11 +266,7 @@ class TriggerScheduleTimerTool(BaseCompanyTool):
 
     async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
         """Validate timestamp and agent/session quotas, then atomically create timer + result."""
-        if ctx.isolation_scope != "standard":
-            raise AuthorizationError(
-                "trigger_schedule_scope_denied",
-                f"Isolation scope '{ctx.isolation_scope}' cannot schedule timers.",
-            )
+        _require_standard_scope(ctx, "trigger_schedule_scope_denied", "schedule timers")
         fire_at = str_arg(arguments, "fire_at")
         title = str_arg(arguments, "title", "Scheduled follow-up")
         desc = str_arg(arguments, "description", "")
@@ -118,8 +275,7 @@ class TriggerScheduleTimerTool(BaseCompanyTool):
             fire_dt = parse_utc(fire_at)
         except ValueError as exc:
             raise ValidationError(
-                "invalid_timer_timestamp",
-                f"Timer fire_at must be a valid RFC 3339 timestamp: {fire_at!r}",
+                "invalid_timer_timestamp", f"Timer fire_at must be valid RFC 3339: {fire_at!r}"
             ) from exc
         if fire_dt < now + timedelta(seconds=self.deps.config.min_timer_delay_seconds):
             raise ValidationError(
@@ -128,50 +284,43 @@ class TriggerScheduleTimerTool(BaseCompanyTool):
         canonical_fire_at = format_utc(fire_dt)
         with self.deps.db.write_tx() as tx:
             assert_live_session_lease(tx, ctx, clock=self.deps.clock)
-            existing = _find_persisted_tool_result_in_tx(
-                tx,
-                session_id=ctx.session_id,
-                tool_call_id=ctx.tool_call_id,
-                tool_name=self._name,
-            )
-            if existing is not None:
-                return ToolOutcome(
-                    payload=existing,
-                    provenance="internal_workspace",
-                    status="already_persisted",
-                )
+            replayed = _find_persisted_outcome_in_tx(tx, ctx=ctx, tool_name=self._name)
+            if replayed is not None:
+                return replayed
             cnt_row = tx.fetchone(
                 "SELECT COUNT(*) AS c FROM triggers "
                 "WHERE owner_agent_id = ? AND kind = 'timer' AND status = 'active';",
                 (ctx.agent_id,),
             )
-            active_count = int(cnt_row["c"] or 0) if cnt_row is not None else 0
-            if active_count >= self.deps.config.max_active_timers_per_agent:
+            if (
+                cnt_row is not None
+                and int(cnt_row["c"] or 0) >= self.deps.config.max_active_timers_per_agent
+            ):
                 raise ConflictError("max_active_timers", "Active timer quota reached for agent.")
-            ses_cnt_row = tx.fetchone(
-                "SELECT COUNT(*) AS c FROM triggers "
-                "WHERE kind = 'timer' "
+            ses_row = tx.fetchone(
+                "SELECT COUNT(*) AS c FROM triggers WHERE kind = 'timer' "
                 "AND json_extract(spec_json, '$.scheduled_by_session_id') = ?;",
                 (ctx.session_id,),
             )
-            session_count = int(ses_cnt_row["c"] or 0) if ses_cnt_row is not None else 0
-            if session_count >= self.deps.config.max_timers_scheduled_per_session:
+            if (
+                ses_row is not None
+                and int(ses_row["c"] or 0) >= self.deps.config.max_timers_scheduled_per_session
+            ):
                 raise ConflictError(
-                    "max_session_timers",
-                    "Per-session timer scheduling quota reached.",
+                    "max_session_timers", "Per-session timer scheduling quota reached."
                 )
-            timer_spec: dict[str, object] = {
+            spec: dict[str, object] = {
                 "title": title,
                 "description": desc,
                 "scheduled_by_session_id": ctx.session_id,
             }
             if session_has_untrusted_external(tx, ctx.session_id):
-                timer_spec["initial_prompt_provenance"] = "untrusted_external"
+                spec["initial_prompt_provenance"] = "untrusted_external"
             trig = create_trigger(
                 tx,
                 owner_agent_id=ctx.agent_id,
                 kind="timer",
-                spec=timer_spec,
+                spec=spec,
                 next_fire_at=canonical_fire_at,
                 clock=self.deps.clock,
             )
@@ -180,17 +329,10 @@ class TriggerScheduleTimerTool(BaseCompanyTool):
                 "next_fire_at": trig.next_fire_at,
             }
             _persist_tool_result_in_tx(
-                tx,
-                ctx=ctx,
-                tool_name=self._name,
-                result_payload=payload,
-                clock=self.deps.clock,
-                scrubber=self.deps.scrubber,
+                tx, self.deps, ctx=ctx, tool_name=self._name, result_payload=payload
             )
         return ToolOutcome(
-            payload=payload,
-            provenance="internal_workspace",
-            status="already_persisted",
+            payload=payload, provenance="internal_workspace", status="already_persisted"
         )
 
 
@@ -223,11 +365,7 @@ class TriggerUpdateTool(BaseCompanyTool):
 
     async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
         """Validate ownership & live lease, then update trigger pace within `learning_bounds`."""
-        if ctx.isolation_scope != "standard":
-            raise AuthorizationError(
-                "trigger_update_scope_denied",
-                f"Isolation scope '{ctx.isolation_scope}' cannot update triggers.",
-            )
+        _require_standard_scope(ctx, "trigger_update_scope_denied", "update triggers")
         tid = str_arg(arguments, "trigger_id").strip()
         if not tid:
             raise ValidationError("invalid_trigger_id", "trigger_update requires trigger_id.")
@@ -261,11 +399,7 @@ class TriggerCancelTool(BaseCompanyTool):
 
     async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
         """Verify live lease & timer ownership, then cancel the trigger."""
-        if ctx.isolation_scope != "standard":
-            raise AuthorizationError(
-                "trigger_cancel_scope_denied",
-                f"Isolation scope '{ctx.isolation_scope}' cannot cancel timers.",
-            )
+        _require_standard_scope(ctx, "trigger_cancel_scope_denied", "cancel timers")
         tid = str_arg(arguments, "trigger_id").strip()
         if not tid:
             raise ValidationError("invalid_trigger_id", "trigger_cancel requires trigger_id.")
@@ -286,18 +420,13 @@ class TriggerCancelTool(BaseCompanyTool):
 def _split_composite_cursor(raw: str | None) -> tuple[str, str] | None:
     if raw is None:
         return None
-    if "|" not in raw:
-        raise ValidationError("invalid_trace_cursor", f"Malformed composite cursor: {raw!r}")
-    ts, eid = raw.split("|", 1)
-    if not ts or not eid:
+    ts, sep, eid = raw.partition("|")
+    if not sep or not ts or not eid:
         raise ValidationError("invalid_trace_cursor", f"Malformed composite cursor: {raw!r}")
     try:
-        canonical_ts = format_utc(parse_utc(ts))
+        return format_utc(parse_utc(ts)), eid
     except ValueError as exc:
-        raise ValidationError(
-            "invalid_trace_cursor", f"Invalid composite cursor timestamp: {raw!r}"
-        ) from exc
-    return canonical_ts, eid
+        raise ValidationError("invalid_trace_cursor", f"Invalid cursor timestamp: {raw!r}") from exc
 
 
 def _split_steering_cursor(raw: str | None) -> tuple[str, str, int] | None:
@@ -307,13 +436,9 @@ def _split_steering_cursor(raw: str | None) -> tuple[str, str, int] | None:
     if len(parts) != 3 or not parts[0] or not parts[1]:
         raise ValidationError("invalid_trace_cursor", f"Malformed steering cursor: {raw!r}")
     try:
-        canonical_ts = format_utc(parse_utc(parts[0]))
-        seq = int(parts[2])
+        return format_utc(parse_utc(parts[0])), parts[1], int(parts[2])
     except ValueError as exc:
-        raise ValidationError(
-            "invalid_trace_cursor", f"Invalid steering cursor fields: {raw!r}"
-        ) from exc
-    return canonical_ts, parts[1], seq
+        raise ValidationError("invalid_trace_cursor", f"Invalid steering cursor: {raw!r}") from exc
 
 
 def _safe_page_watermark(
@@ -331,9 +456,8 @@ def _safe_page_watermark(
         return None
     next_ts = str(next_row[ts_key])
     for row in reversed(rows):
-        row_ts = str(row[ts_key])
-        if row_ts < next_ts:
-            return row_ts
+        if str(row[ts_key]) < next_ts:
+            return str(row[ts_key])
     return None
 
 
@@ -355,9 +479,7 @@ def _build_slice(
 ) -> _TraceSlice:
     has_more = len(raw_rows) > limit
     rows = [dict(r) for r in raw_rows[:limit]]
-    next_cursor: str | None = None
-    if has_more and rows and callable(cursor_fn):
-        next_cursor = str(cursor_fn(rows[-1]))
+    next_cursor = str(cursor_fn(rows[-1])) if (has_more and rows and callable(cursor_fn)) else None
     wm = _safe_page_watermark(
         rows,
         has_more=has_more,
@@ -406,6 +528,7 @@ def _fetch_steering_source(
     since: str,
     until: str,
     limit: int,
+    query_like: str | None = None,
 ) -> Sequence[Mapping[str, object]]:
     base = (
         "SELECT se.session_id, se.event_seq, se.payload_json, se.created_at "
@@ -413,25 +536,69 @@ def _fetch_steering_source(
         "WHERE s.agent_id = ? AND se.event_type = 'turn_input' "
         "AND se.provenance = 'human_judgment' "
     )
+    extra_sql = "AND lower(se.payload_json) LIKE ? ESCAPE '\\' " if query_like is not None else ""
+    extra_p: tuple[str, ...] = (query_like,) if query_like is not None else ()
     if cursor is not None:
         return ro.fetch_bounded(
-            f"{base}AND ((se.created_at > ? OR (se.created_at = ? AND "
+            f"{base}{extra_sql}AND ((se.created_at > ? OR (se.created_at = ? AND "
             "(se.session_id > ? OR (se.session_id = ? AND se.event_seq > ?)))) "
             "AND se.created_at <= ?) "
             "ORDER BY se.created_at ASC, se.session_id ASC, se.event_seq ASC;",
-            (agent_id, cursor[0], cursor[0], cursor[1], cursor[1], cursor[2], until),
+            (agent_id, *extra_p, cursor[0], cursor[0], cursor[1], cursor[1], cursor[2], until),
             max_rows=limit + 1,
         ).items
     return ro.fetch_bounded(
-        f"{base}AND se.created_at > ? AND se.created_at <= ? "
+        f"{base}{extra_sql}AND se.created_at > ? AND se.created_at <= ? "
         "ORDER BY se.created_at ASC, se.session_id ASC, se.event_seq ASC;",
-        (agent_id, since, until),
+        (agent_id, *extra_p, since, until),
         max_rows=limit + 1,
     ).items
 
 
+def _build_filter_clause(
+    *,
+    base_clauses: list[str],
+    base_params: list[str],
+    query_cols: Sequence[str],
+    query_like: str | None,
+) -> tuple[str, tuple[str, ...]]:
+    clauses, params = list(base_clauses), list(base_params)
+    if query_like is not None and query_cols:
+        likes = " OR ".join(f"lower(COALESCE({c}, '')) LIKE ? ESCAPE '\\'" for c in query_cols)
+        clauses.append(f"({likes})")
+        params.extend([query_like] * len(query_cols))
+    return " AND ".join(clauses), tuple(params)
+
+
+def _note_filter_clause(*, has_note: bool | None) -> list[str]:
+    if has_note is True:
+        return ["resolution_note IS NOT NULL AND length(trim(resolution_note)) > 0"]
+    if has_note is False:
+        return ["(resolution_note IS NULL OR length(trim(resolution_note)) = 0)"]
+    return []
+
+
 class TraceQueryTool(BaseCompanyTool):
     """Lossless cursor-paginated outcome & precedent harvest across all 5 learning sources."""
+
+    def _extra_filters_for(
+        self, name: str, *, agent_id: str, filters: _TraceFilters
+    ) -> tuple[list[str], list[str]]:
+        if name == "external_actions":
+            return ["s.agent_id = ?"], [agent_id]
+        clauses: list[str] = []
+        params: list[str] = []
+        if name == "proposals":
+            if filters.proposal_stop_kind:
+                clauses.append("stop_kind = ?")
+                params.append(filters.proposal_stop_kind)
+            clauses.extend(_note_filter_clause(has_note=filters.has_resolution_note))
+        elif name == "findings":
+            if filters.finding_kind:
+                clauses.append("kind = ?")
+                params.append(filters.finding_kind)
+            clauses.extend(_note_filter_clause(has_note=filters.has_resolution_note))
+        return clauses, params
 
     def _query_all_sources(
         self,
@@ -441,121 +608,67 @@ class TraceQueryTool(BaseCompanyTool):
         until: str,
         limit: int,
         cursors: Mapping[str, str | None],
+        filters: _TraceFilters,
     ) -> dict[str, _TraceSlice]:
-        tasks_c = _split_composite_cursor(cursors["tasks"])
-        props_c = _split_composite_cursor(cursors["proposals"])
-        ea_c = _split_composite_cursor(cursors["external_actions"])
-        fnd_c = _split_composite_cursor(cursors["findings"])
         steer_c = _split_steering_cursor(cursors["steering_notes"])
-
+        slices: dict[str, _TraceSlice] = {}
         with self.deps.db.read_conn() as ro:
-            tasks_raw = _fetch_two_key_source(
-                ro,
-                select_from=(
-                    "SELECT task_id, title, status, rollback_ref, reverted_at, revert_reason, "
-                    "human_interventions_count, completed_at, updated_at FROM tasks"
-                ),
-                extra_where="",
-                extra_params=(),
-                ts_col="updated_at",
-                id_col="task_id",
-                cursor=tasks_c,
-                since=since,
-                until=until,
-                limit=limit,
+            for name, select_from, q_cols, ts_col, id_col in _TWO_KEY_SPECS:
+                cur = _split_composite_cursor(cursors[name])
+                base_c, base_p = self._extra_filters_for(
+                    name, agent_id=ctx.agent_id, filters=filters
+                )
+                where, params = _build_filter_clause(
+                    base_clauses=base_c,
+                    base_params=base_p,
+                    query_cols=q_cols,
+                    query_like=filters.query_like,
+                )
+                raw = (
+                    _fetch_two_key_source(
+                        ro,
+                        select_from=select_from,
+                        extra_where=where,
+                        extra_params=params,
+                        ts_col=ts_col,
+                        id_col=id_col,
+                        cursor=cur,
+                        since=since,
+                        until=until,
+                        limit=limit,
+                    )
+                    if filters.includes_source(name)
+                    else ()
+                )
+                ts_k, id_k = ts_col.split(".")[-1], id_col.split(".")[-1]
+                slices[name] = _build_slice(
+                    raw,
+                    limit=limit,
+                    ts_key=ts_k,
+                    cursor_fn=lambda r, tk=ts_k, ik=id_k: f"{r[tk]!s}|{r[ik]!s}",
+                    until=until,
+                )
+            steer_raw = (
+                _fetch_steering_source(
+                    ro,
+                    agent_id=ctx.agent_id,
+                    cursor=steer_c,
+                    since=since,
+                    until=until,
+                    limit=limit,
+                    query_like=filters.query_like,
+                )
+                if filters.includes_source("steering_notes")
+                else ()
             )
-            props_raw = _fetch_two_key_source(
-                ro,
-                select_from=(
-                    "SELECT proposal_id, stop_kind, status, summary, resolution_note, "
-                    "resolved_at FROM proposals"
-                ),
-                extra_where="",
-                extra_params=(),
-                ts_col="resolved_at",
-                id_col="proposal_id",
-                cursor=props_c,
-                since=since,
-                until=until,
-                limit=limit,
-            )
-            ea_raw = _fetch_two_key_source(
-                ro,
-                select_from=(
-                    "SELECT ea.external_action_id, ea.action_risk, ea.status, ea.upstream_ref, "
-                    "ea.reconciled_at FROM external_actions ea "
-                    "JOIN sessions s ON s.session_id = ea.session_id"
-                ),
-                extra_where="s.agent_id = ?",
-                extra_params=(ctx.agent_id,),
-                ts_col="ea.reconciled_at",
-                id_col="ea.external_action_id",
-                cursor=ea_c,
-                since=since,
-                until=until,
-                limit=limit,
-            )
-            fnd_raw = _fetch_two_key_source(
-                ro,
-                select_from=(
-                    "SELECT finding_id, kind, title, status, resolution_note, resolved_at "
-                    "FROM findings"
-                ),
-                extra_where="",
-                extra_params=(),
-                ts_col="resolved_at",
-                id_col="finding_id",
-                cursor=fnd_c,
-                since=since,
-                until=until,
-                limit=limit,
-            )
-            steer_raw = _fetch_steering_source(
-                ro,
-                agent_id=ctx.agent_id,
-                cursor=steer_c,
-                since=since,
-                until=until,
-                limit=limit,
-            )
-
-        return {
-            "tasks": _build_slice(
-                tasks_raw,
-                limit=limit,
-                ts_key="updated_at",
-                cursor_fn=lambda r: f"{r['updated_at']!s}|{r['task_id']!s}",
-                until=until,
-            ),
-            "proposals": _build_slice(
-                props_raw,
-                limit=limit,
-                ts_key="resolved_at",
-                cursor_fn=lambda r: f"{r['resolved_at']!s}|{r['proposal_id']!s}",
-                until=until,
-            ),
-            "external_actions": _build_slice(
-                ea_raw,
-                limit=limit,
-                ts_key="reconciled_at",
-                cursor_fn=lambda r: f"{r['reconciled_at']!s}|{r['external_action_id']!s}",
-                until=until,
-            ),
-            "findings": _build_slice(
-                fnd_raw,
-                limit=limit,
-                ts_key="resolved_at",
-                cursor_fn=lambda r: f"{r['resolved_at']!s}|{r['finding_id']!s}",
-                until=until,
-            ),
-            "steering_notes": _build_slice(
+            slices["steering_notes"] = _build_slice(
                 steer_raw,
                 limit=limit,
                 ts_key="created_at",
                 cursor_fn=lambda r: f"{r['created_at']!s}|{r['session_id']!s}|{r['event_seq']!s}",
                 until=until,
-            ),
-        }
+            )
+        return slices
 
     async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
         """Query all 5 outcome sources cleanly by composite cursor with contiguous tracking."""
@@ -563,72 +676,62 @@ class TraceQueryTool(BaseCompanyTool):
         raw_since = str_arg(arguments, "since", _EPOCH_START_ISO)
         raw_until = str_arg(arguments, "until", format_utc(self.deps.clock.now_utc()))
         try:
-            since = format_utc(parse_utc(raw_since))
-            until = format_utc(parse_utc(raw_until))
+            since, until = format_utc(parse_utc(raw_since)), format_utc(parse_utc(raw_until))
         except ValueError as exc:
             raise ValidationError(
                 "invalid_trace_window", "since and until must be valid RFC 3339 timestamps."
             ) from exc
         if until < since:
             raise ValidationError(
-                "invalid_trace_window",
-                "until must be greater than or equal to since.",
+                "invalid_trace_window", "until must be greater than or equal to since."
             )
         limit = max(1, min(int_arg(arguments, "limit", 50), 200))
-        cursors: dict[str, str | None] = {
-            "tasks": opt_str_arg(arguments, "tasks_after"),
-            "proposals": opt_str_arg(arguments, "proposals_after"),
-            "external_actions": opt_str_arg(arguments, "external_actions_after"),
-            "findings": opt_str_arg(arguments, "findings_after"),
-            "steering_notes": opt_str_arg(arguments, "steering_after"),
-        }
+        filters = _parse_trace_filters(arguments)
+        cursors = {k: opt_str_arg(arguments, a) for k, a in _CURSOR_PARAM_KEYS.items()}
         slices = self._query_all_sources(
-            ctx=ctx, since=since, until=until, limit=limit, cursors=cursors
+            ctx=ctx, since=since, until=until, limit=limit, cursors=cursors, filters=filters
         )
         has_more = any(s.has_more for s in slices.values())
-        watermarks = [s.watermark for s in slices.values()]
+        wms = [s.watermark for s in slices.values()]
         advance_wm: str | None = (
-            until
-            if not has_more
+            None
+            if filters.is_active
             else (
-                min(w for w in watermarks if w is not None)
-                if all(w is not None for w in watermarks)
-                else None
+                until
+                if not has_more
+                else (
+                    min(w for w in wms if w is not None)
+                    if all(w is not None for w in wms)
+                    else None
+                )
             )
         )
         next_cursors = {k: s.next_cursor for k, s in slices.items() if s.next_cursor is not None}
-
-        self._record_learning_harvest_progress(
-            ctx=ctx,
-            since=since,
-            cursors=cursors,
-            next_cursors=next_cursors,
-            harvested_until=advance_wm,
-            harvest_complete=(not has_more),
+        result_payload: dict[str, JsonValue] = {
+            **{k: [cast("JsonValue", r) for r in s.rows] for k, s in slices.items()},
+            "window_end_at": until,
+            "harvested_until": advance_wm,
+            "has_more": has_more,
+            **{f"has_more_{k}": s.has_more for k, s in slices.items()},
+            **{f"next_{a}": slices[k].next_cursor for k, a in _CURSOR_PARAM_KEYS.items()},
+        }
+        persisted = (
+            False
+            if filters.is_active
+            else self._record_learning_harvest_progress(
+                ctx=ctx,
+                since=since,
+                cursors=cursors,
+                next_cursors=next_cursors,
+                harvested_until=advance_wm,
+                harvest_complete=(not has_more),
+                result_payload=result_payload,
+            )
         )
-
         return ToolOutcome(
-            payload={
-                "tasks": [cast("JsonValue", r) for r in slices["tasks"].rows],
-                "proposals": [cast("JsonValue", r) for r in slices["proposals"].rows],
-                "external_actions": [cast("JsonValue", r) for r in slices["external_actions"].rows],
-                "findings": [cast("JsonValue", r) for r in slices["findings"].rows],
-                "steering_notes": [cast("JsonValue", r) for r in slices["steering_notes"].rows],
-                "window_end_at": until,
-                "harvested_until": advance_wm,
-                "has_more": has_more,
-                "has_more_tasks": slices["tasks"].has_more,
-                "has_more_proposals": slices["proposals"].has_more,
-                "has_more_external_actions": slices["external_actions"].has_more,
-                "has_more_findings": slices["findings"].has_more,
-                "has_more_steering_notes": slices["steering_notes"].has_more,
-                "next_tasks_after": slices["tasks"].next_cursor,
-                "next_proposals_after": slices["proposals"].next_cursor,
-                "next_external_actions_after": slices["external_actions"].next_cursor,
-                "next_findings_after": slices["findings"].next_cursor,
-                "next_steering_after": slices["steering_notes"].next_cursor,
-            },
+            payload=result_payload,
             provenance="internal_workspace",
+            status="already_persisted" if persisted else "ok",
         )
 
     def _is_contiguous_harvest(
@@ -643,12 +746,10 @@ class TraceQueryTool(BaseCompanyTool):
             if raw_cursor is None:
                 if since > baseline_wm:
                     return False
-                continue
-            expected = expected_cursors.get(src)
-            if isinstance(expected, str) and raw_cursor == expected:
-                continue
-            cursor_ts = raw_cursor.split("|", 1)[0]
-            if cursor_ts > baseline_wm:
+            elif (
+                expected_cursors.get(src) != raw_cursor
+                and raw_cursor.split("|", 1)[0] > baseline_wm
+            ):
                 return False
         return True
 
@@ -661,53 +762,63 @@ class TraceQueryTool(BaseCompanyTool):
         next_cursors: Mapping[str, str],
         harvested_until: str | None,
         harvest_complete: bool,
-    ) -> None:
+        result_payload: Mapping[str, JsonValue],
+    ) -> bool:
+        pre_built = _prepare_tool_result_event(
+            self.deps, ctx=ctx, tool_name=self._name, result_payload=result_payload
+        )
         with self.deps.db.write_tx() as tx:
             row = tx.fetchone(
                 "SELECT trigger_id, learning_context_json FROM tasks WHERE task_id = ?;",
                 (ctx.task_id,),
             )
             if row is None or row["learning_context_json"] is None:
-                return
+                return False
             assert_live_session_lease(tx, ctx, clock=self.deps.clock)
             lctx = json.loads(str(row["learning_context_json"]))
             if not isinstance(lctx, dict):
-                return
+                return False
             prev_wm = str(lctx.get("harvested_watermark_at") or "")
             trigger_wm = _EPOCH_START_ISO
             if row["trigger_id"]:
-                trig = get_trigger(tx, str(row["trigger_id"]))
-                raw_wm = trig.spec.get("watermark_at")
+                raw_wm = get_trigger(tx, str(row["trigger_id"])).spec.get("watermark_at")
                 if isinstance(raw_wm, str) and raw_wm:
                     trigger_wm = raw_wm
             baseline_wm = prev_wm or trigger_wm
-            raw_expected = lctx.get("next_cursors")
-            expected_cursors = raw_expected if isinstance(raw_expected, dict) else {}
+            raw_exp = lctx.get("next_cursors")
             if not self._is_contiguous_harvest(
                 since=since,
                 baseline_wm=baseline_wm,
                 cursors=cursors,
-                expected_cursors=expected_cursors,
+                expected_cursors=raw_exp if isinstance(raw_exp, dict) else {},
             ):
-                return
+                return False
             window_end = str(lctx["window_end_at"]) if lctx.get("window_end_at") else None
             if harvested_until is not None:
-                clamped = (
-                    min(harvested_until, window_end) if window_end is not None else harvested_until
-                )
+                clamped = min(harvested_until, window_end) if window_end else harvested_until
                 if not prev_wm or clamped > prev_wm:
                     lctx["harvested_watermark_at"] = clamped
             lctx["next_cursors"] = dict(next_cursors)
             effective_wm = str(lctx.get("harvested_watermark_at") or "")
-            reached_window_end = window_end is None or (
-                bool(effective_wm) and effective_wm >= window_end
-            )
-            lctx["harvest_complete"] = bool(harvest_complete and reached_window_end)
-            now_iso = format_utc(self.deps.clock.now_utc())
+            reached = window_end is None or (bool(effective_wm) and effective_wm >= window_end)
+            lctx["harvest_complete"] = bool(harvest_complete and reached)
             tx.execute(
                 "UPDATE tasks SET learning_context_json = ?, updated_at = ? WHERE task_id = ?;",
-                (json.dumps(lctx, sort_keys=True), now_iso, ctx.task_id),
+                (
+                    json.dumps(lctx, sort_keys=True),
+                    format_utc(self.deps.clock.now_utc()),
+                    ctx.task_id,
+                ),
             )
+            _persist_tool_result_in_tx(
+                tx,
+                self.deps,
+                ctx=ctx,
+                tool_name=self._name,
+                result_payload=result_payload,
+                pre_built_event=pre_built,
+            )
+            return True
 
 
 class FindingRecordTool(BaseCompanyTool):
@@ -729,18 +840,9 @@ class FindingRecordTool(BaseCompanyTool):
         refs = [str(r) for r in raw_refs] if isinstance(raw_refs, list) else []
         with self.deps.db.write_tx() as tx:
             assert_live_session_lease(tx, ctx, clock=self.deps.clock)
-            existing = _find_persisted_tool_result_in_tx(
-                tx,
-                session_id=ctx.session_id,
-                tool_call_id=ctx.tool_call_id,
-                tool_name=self._name,
-            )
-            if existing is not None:
-                return ToolOutcome(
-                    payload=existing,
-                    provenance="internal_workspace",
-                    status="already_persisted",
-                )
+            replayed = _find_persisted_outcome_in_tx(tx, ctx=ctx, tool_name=self._name)
+            if replayed is not None:
+                return replayed
             fnd = record_finding(
                 tx,
                 kind=kind,
@@ -754,17 +856,10 @@ class FindingRecordTool(BaseCompanyTool):
             )
             payload: dict[str, JsonValue] = {"finding_id": fnd.finding_id, "kind": fnd.kind}
             _persist_tool_result_in_tx(
-                tx,
-                ctx=ctx,
-                tool_name=self._name,
-                result_payload=payload,
-                clock=self.deps.clock,
-                scrubber=self.deps.scrubber,
+                tx, self.deps, ctx=ctx, tool_name=self._name, result_payload=payload
             )
         return ToolOutcome(
-            payload=payload,
-            provenance="internal_workspace",
-            status="already_persisted",
+            payload=payload, provenance="internal_workspace", status="already_persisted"
         )
 
 
@@ -777,40 +872,35 @@ def _validate_strategic_fork_args(
     fork_kind = str_arg(arguments, "fork_kind").strip()
     if fork_kind not in _VALID_FORK_KINDS:
         raise ValidationError(
-            "invalid_fork_kind",
-            f"proposal_request fork_kind must be one of {sorted(_VALID_FORK_KINDS)}.",
+            "invalid_fork_kind", f"fork_kind must be one of {sorted(_VALID_FORK_KINDS)}."
         )
-    raw_options = arguments.get("options")
-    if not isinstance(raw_options, list):
+    raw_opts = arguments.get("options")
+    opts = (
+        [o.strip() for o in raw_opts if isinstance(o, str) and o.strip()]
+        if isinstance(raw_opts, list)
+        else []
+    )
+    if not isinstance(raw_opts, list) or len(opts) != len(raw_opts) or len(set(opts)) < 2:
         raise ValidationError(
             "invalid_proposal_options",
             "proposal_request requires at least 2 distinct non-empty string options.",
         )
-    options = [opt.strip() for opt in raw_options if isinstance(opt, str) and opt.strip()]
-    if len(options) != len(raw_options) or len(set(options)) < 2:
+    rec = str_arg(arguments, "recommended_option").strip()
+    if not rec or rec not in opts:
         raise ValidationError(
-            "invalid_proposal_options",
-            "proposal_request requires at least 2 distinct non-empty string options.",
-        )
-    recommended = str_arg(arguments, "recommended_option").strip()
-    if not recommended or recommended not in options:
-        raise ValidationError(
-            "invalid_recommended_option",
-            "recommended_option must be a non-empty string matching one of options.",
+            "invalid_recommended_option", "recommended_option must match one of options."
         )
     raw_refs = arguments.get("evidence_refs")
-    if not isinstance(raw_refs, list) or not raw_refs:
+    refs = (
+        [r.strip() for r in raw_refs if isinstance(r, str) and r.strip()]
+        if isinstance(raw_refs, list)
+        else []
+    )
+    if not isinstance(raw_refs, list) or not refs or len(refs) != len(raw_refs):
         raise ValidationError(
-            "invalid_evidence_refs",
-            "proposal_request requires non-empty evidence_refs.",
+            "invalid_evidence_refs", "proposal_request requires non-empty string evidence_refs."
         )
-    refs = [ref.strip() for ref in raw_refs if isinstance(ref, str) and ref.strip()]
-    if len(refs) != len(raw_refs) or not refs:
-        raise ValidationError(
-            "invalid_evidence_refs",
-            "proposal_request evidence_refs must be non-empty strings.",
-        )
-    return summary, fork_kind, options, recommended, refs
+    return summary, fork_kind, opts, rec, refs
 
 
 class ProposalRequestTool(BaseCompanyTool):
@@ -818,11 +908,7 @@ class ProposalRequestTool(BaseCompanyTool):
 
     async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
         """Validate fork payload, enforce caps & lease, park session idle, and drop sandbox."""
-        if ctx.isolation_scope != "standard":
-            raise AuthorizationError(
-                "proposal_request_scope_denied",
-                f"Isolation scope '{ctx.isolation_scope}' cannot open strategic proposals.",
-            )
+        _require_standard_scope(ctx, "proposal_request_scope_denied", "open strategic proposals")
         summary, fork_kind, options, recommended, refs = _validate_strategic_fork_args(arguments)
         now_iso = format_utc(self.deps.clock.now_utc())
         cleared_sbx: str | None = None
@@ -880,12 +966,7 @@ class ProposalRequestTool(BaseCompanyTool):
                 "status": "waiting_proposal",
             }
             _persist_tool_result_in_tx(
-                tx,
-                ctx=ctx,
-                tool_name=self._name,
-                result_payload=payload,
-                clock=self.deps.clock,
-                scrubber=self.deps.scrubber,
+                tx, self.deps, ctx=ctx, tool_name=self._name, result_payload=payload
             )
             updated = tx.execute(
                 "UPDATE sessions SET status = 'waiting_proposal', lease_holder = NULL, "
