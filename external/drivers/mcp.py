@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import json
 import re
@@ -39,6 +40,7 @@ if TYPE_CHECKING:
 
 _FORBIDDEN_BROWSER_TOOLS: frozenset[str] = frozenset({"browser_evaluate", "browser_run_code"})
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_STANDALONE_URL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://\S+\Z")
 _URL_ARG_KEYS: frozenset[str] = frozenset(
     {"url", "uri", "href", "target_url", "destination", "destination_url", "goto", "link"}
 )
@@ -232,6 +234,100 @@ def _unwrap_mcp_call_envelope(
     return unwrapped, raw_is_error, None
 
 
+def _try_parse_sse_event(
+    data_lines: list[str],
+    *,
+    expected_id: int,
+    retryable: bool,
+) -> dict[str, object] | None:
+    if not data_lines:
+        return None
+    payload_str = "\n".join(data_lines).strip()
+    data_lines.clear()
+    if not payload_str or payload_str == "[DONE]":
+        return None
+    obj = _decode_json_object(payload_str.encode("utf-8"), retryable=retryable)
+    if obj.get("jsonrpc") == "2.0" and obj.get("id") == expected_id:
+        return obj
+    return None
+
+
+def _drain_sse_line_buffer(
+    line_buf: str,
+    data_lines: list[str],
+    *,
+    expected_id: int,
+    retryable: bool,
+) -> tuple[str, dict[str, object] | None]:
+    while "\n" in line_buf:
+        raw_line, line_buf = line_buf.split("\n", 1)
+        line = raw_line.rstrip("\r")
+        if line == "":
+            found = _try_parse_sse_event(data_lines, expected_id=expected_id, retryable=retryable)
+            if found is not None:
+                return line_buf, found
+        elif line.startswith("data:"):
+            data_lines.append(line[5:].lstrip(" "))
+    return line_buf, None
+
+
+async def _read_sse_jsonrpc_incremental(
+    resp: httpx.Response,
+    *,
+    expected_id: int,
+    max_response_bytes: int,
+    retryable: bool,
+) -> dict[str, object]:
+    """Incrementally read SSE events and stop immediately once `expected_id` arrives."""
+    if resp.is_stream_consumed:
+        raw_buf = resp.content
+        if len(raw_buf) > max_response_bytes:
+            raise ServiceUnavailableError(
+                "mcp_response_too_large",
+                f"MCP SSE response exceeded {max_response_bytes} bytes.",
+                retryable=retryable,
+            )
+        return _decode_sse_jsonrpc(raw_buf, expected_id=expected_id, retryable=retryable)
+
+    total_bytes = 0
+    line_buf = ""
+    data_lines: list[str] = []
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    try:
+        async for raw_chunk in resp.aiter_bytes():
+            total_bytes += len(raw_chunk)
+            if total_bytes > max_response_bytes:
+                raise ServiceUnavailableError(
+                    "mcp_response_too_large",
+                    f"MCP SSE response exceeded {max_response_bytes} bytes.",
+                    retryable=retryable,
+                )
+            line_buf += decoder.decode(raw_chunk, final=False)
+            line_buf, found = _drain_sse_line_buffer(
+                line_buf, data_lines, expected_id=expected_id, retryable=retryable
+            )
+            if found is not None:
+                return found
+        line_buf += decoder.decode(b"", final=True)
+    except (httpx.DecodingError, UnicodeDecodeError) as exc:
+        raise ServiceUnavailableError(
+            "mcp_invalid_sse",
+            "MCP SSE stream failed decoding.",
+            retryable=retryable,
+        ) from exc
+
+    if line_buf.startswith("data:"):
+        data_lines.append(line_buf[5:].lstrip(" "))
+    tail_found = _try_parse_sse_event(data_lines, expected_id=expected_id, retryable=retryable)
+    if tail_found is not None:
+        return tail_found
+    raise ServiceUnavailableError(
+        "mcp_sse_missing_response",
+        f"MCP SSE stream ended without a JSON-RPC response for id={expected_id}.",
+        retryable=retryable,
+    )
+
+
 async def _post_jsonrpc_bounded(
     client: httpx.AsyncClient,
     *,
@@ -243,7 +339,7 @@ async def _post_jsonrpc_bounded(
     max_response_bytes: int,
     post_send_ambiguous: bool,
 ) -> tuple[dict[str, object], httpx.Headers]:
-    """Stream one MCP JSON-RPC POST supporting both `application/json` & `text/event-stream`."""
+    """Stream one MCP JSON-RPC POST supporting both `application/json` & incremental SSE."""
     retryable = not post_send_ambiguous
     async with client.stream(
         "POST",
@@ -254,30 +350,45 @@ async def _post_jsonrpc_bounded(
     ) as resp:
         _raise_for_mcp_http_status(resp.status_code, post_send_ambiguous=post_send_ambiguous)
         resp_headers = resp.headers
-        raw = await read_bounded_http_body(
-            resp,
-            max_response_bytes=max_response_bytes,
-            error_code="mcp_response_too_large",
+        ct_base = (
+            resp_headers.get("content-type", "application/json").split(";", 1)[0].strip().lower()
         )
+        if ct_base == "text/event-stream":
+            try:
+                parsed_sse = await _read_sse_jsonrpc_incremental(
+                    resp,
+                    expected_id=expected_id,
+                    max_response_bytes=max_response_bytes,
+                    retryable=retryable,
+                )
+            except ServiceUnavailableError as exc:
+                if post_send_ambiguous and exc.retryable:
+                    raise ServiceUnavailableError(exc.code, exc.message, retryable=False) from exc
+                raise
+            return parsed_sse, resp_headers
+        if ct_base != "application/json":
+            raise ServiceUnavailableError(
+                "mcp_unsupported_media_type",
+                f"MCP server returned unsupported content-type '{ct_base}'.",
+                retryable=retryable,
+            )
+        try:
+            raw = await read_bounded_http_body(
+                resp,
+                max_response_bytes=max_response_bytes,
+                error_code="mcp_response_too_large",
+            )
+        except ServiceUnavailableError as exc:
+            if post_send_ambiguous and exc.retryable:
+                raise ServiceUnavailableError(exc.code, exc.message, retryable=False) from exc
+            raise
     if not raw:
         raise ServiceUnavailableError(
             "mcp_empty_response",
             "MCP server returned an empty JSON-RPC response body.",
             retryable=retryable,
         )
-    ct_base = resp_headers.get("content-type", "application/json").split(";", 1)[0].strip().lower()
-    if ct_base == "text/event-stream":
-        return (
-            _decode_sse_jsonrpc(raw, expected_id=expected_id, retryable=retryable),
-            resp_headers,
-        )
-    if ct_base == "application/json":
-        return _decode_json_object(raw, retryable=retryable), resp_headers
-    raise ServiceUnavailableError(
-        "mcp_unsupported_media_type",
-        f"MCP server returned unsupported content-type '{ct_base}'.",
-        retryable=retryable,
-    )
+    return _decode_json_object(raw, retryable=retryable), resp_headers
 
 
 async def _initialize_mcp_session(
@@ -387,7 +498,9 @@ def _collect_browser_urls_recursive(node: object, *, out: list[str], depth: int 
             key_low = str(k).strip().lower()
             if isinstance(v, str):
                 trimmed = v.strip()
-                if trimmed and (key_low in _URL_ARG_KEYS or "://" in trimmed):
+                if trimmed and (
+                    key_low in _URL_ARG_KEYS or _STANDALONE_URL_RE.fullmatch(trimmed) is not None
+                ):
                     out.append(trimmed)
             else:
                 _collect_browser_urls_recursive(v, out=out, depth=depth + 1)
@@ -395,7 +508,7 @@ def _collect_browser_urls_recursive(node: object, *, out: list[str], depth: int 
         for item in node:
             if isinstance(item, str):
                 trimmed = item.strip()
-                if "://" in trimmed:
+                if _STANDALONE_URL_RE.fullmatch(trimmed) is not None:
                     out.append(trimmed)
             else:
                 _collect_browser_urls_recursive(item, out=out, depth=depth + 1)
@@ -466,6 +579,7 @@ class McpConnectorDriver:
         extensions: Mapping[str, object],
         live_tools_manifest: Sequence[Mapping[str, object]] | None,
         dispatched_flag: list[bool],
+        session_teardown_slot: list[tuple[str, dict[str, str], dict[str, object]]],
     ) -> tuple[dict[str, object], str]:
         session_headers, session_id = await _initialize_mcp_session(
             client,
@@ -474,48 +588,38 @@ class McpConnectorDriver:
             extensions=extensions,
             max_response_bytes=self._config.max_response_bytes,
         )
-        try:
-            manifest_sha, tool_names = await self._verify_live_manifest(
-                client,
-                connector=connector,
-                ip_url=ip_url,
-                headers=session_headers,
-                extensions=extensions,
-                live_tools_manifest=live_tools_manifest,
+        if session_id is not None:
+            session_teardown_slot.append((ip_url, dict(session_headers), dict(extensions)))
+        manifest_sha, tool_names = await self._verify_live_manifest(
+            client,
+            connector=connector,
+            ip_url=ip_url,
+            headers=session_headers,
+            extensions=extensions,
+            live_tools_manifest=live_tools_manifest,
+        )
+        if clean_tool not in tool_names:
+            raise ValidationError(
+                "mcp_tool_not_in_manifest",
+                f"Tool '{clean_tool}' is not in pinned manifest for '{connector.slug}'.",
             )
-            if clean_tool not in tool_names:
-                raise ValidationError(
-                    "mcp_tool_not_in_manifest",
-                    f"Tool '{clean_tool}' is not in pinned manifest for '{connector.slug}'.",
-                )
-            dispatched_flag[0] = True
-            raw_envelope, _ = await _post_jsonrpc_bounded(
-                client,
-                ip_url=ip_url,
-                headers=session_headers,
-                extensions=extensions,
-                rpc_body={
-                    "jsonrpc": "2.0",
-                    "id": 3,
-                    "method": "tools/call",
-                    "params": {"name": clean_tool, "arguments": dict(arguments)},
-                },
-                expected_id=3,
-                max_response_bytes=self._config.max_response_bytes,
-                post_send_ambiguous=True,
-            )
-            return raw_envelope, manifest_sha
-        finally:
-            if session_id is not None:
-                with contextlib.suppress(httpx.HTTPError, OSError, TimeoutError):
-                    async with asyncio.timeout(
-                        min(2.0, self._config.gateway_connect_timeout_seconds)
-                    ):
-                        await client.delete(
-                            ip_url,
-                            headers=session_headers,
-                            extensions=dict(extensions),
-                        )
+        dispatched_flag[0] = True
+        raw_envelope, _ = await _post_jsonrpc_bounded(
+            client,
+            ip_url=ip_url,
+            headers=session_headers,
+            extensions=extensions,
+            rpc_body={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": clean_tool, "arguments": dict(arguments)},
+            },
+            expected_id=3,
+            max_response_bytes=self._config.max_response_bytes,
+            post_send_ambiguous=True,
+        )
+        return raw_envelope, manifest_sha
 
     async def invoke_tool(
         self,
@@ -534,44 +638,45 @@ class McpConnectorDriver:
         if live_tools_manifest is None:
             _ = _extract_valid_pinned_sha(connector)
         dispatched_flag = [False]
-        try:
-            async with asyncio.timeout(self._config.gateway_total_timeout_seconds):
-                if self._resolver is not None:
-                    pinned = await asyncio.to_thread(
-                        validate_and_resolve_outbound_url,
-                        endpoint,
-                        config=self._config,
-                        resolver=self._resolver,
-                        allow_loopback_http=self._config.allow_plain_http_loopback_connectors,
+        session_teardown_slot: list[tuple[str, dict[str, str], dict[str, object]]] = []
+        timeout = httpx.Timeout(
+            connect=self._config.gateway_connect_timeout_seconds,
+            read=self._config.gateway_read_timeout_seconds,
+            write=self._config.gateway_connect_timeout_seconds,
+            pool=self._config.gateway_connect_timeout_seconds,
+        )
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=False,
+            trust_env=False,
+            transport=self._transport,
+        ) as client:
+            try:
+                async with asyncio.timeout(self._config.gateway_total_timeout_seconds):
+                    if self._resolver is not None:
+                        pinned = await asyncio.to_thread(
+                            validate_and_resolve_outbound_url,
+                            endpoint,
+                            config=self._config,
+                            resolver=self._resolver,
+                            allow_loopback_http=self._config.allow_plain_http_loopback_connectors,
+                        )
+                    else:
+                        pinned = await asyncio.to_thread(
+                            validate_and_resolve_outbound_url,
+                            endpoint,
+                            config=self._config,
+                            allow_loopback_http=self._config.allow_plain_http_loopback_connectors,
+                        )
+                    ip_url, host_hdrs, extensions = build_pinned_ip_request(pinned)
+                    base_headers = sanitize_outbound_headers(
+                        base_headers={
+                            "Content-Type": "application/json",
+                            "Accept": _MCP_ACCEPT_HEADER,
+                        },
+                        secret_headers=secret_headers,
+                        host_headers=host_hdrs,
                     )
-                else:
-                    pinned = await asyncio.to_thread(
-                        validate_and_resolve_outbound_url,
-                        endpoint,
-                        config=self._config,
-                        allow_loopback_http=self._config.allow_plain_http_loopback_connectors,
-                    )
-                ip_url, host_hdrs, extensions = build_pinned_ip_request(pinned)
-                base_headers = sanitize_outbound_headers(
-                    base_headers={
-                        "Content-Type": "application/json",
-                        "Accept": _MCP_ACCEPT_HEADER,
-                    },
-                    secret_headers=secret_headers,
-                    host_headers=host_hdrs,
-                )
-                timeout = httpx.Timeout(
-                    connect=self._config.gateway_connect_timeout_seconds,
-                    read=self._config.gateway_read_timeout_seconds,
-                    write=self._config.gateway_connect_timeout_seconds,
-                    pool=self._config.gateway_connect_timeout_seconds,
-                )
-                async with httpx.AsyncClient(
-                    timeout=timeout,
-                    follow_redirects=False,
-                    trust_env=False,
-                    transport=self._transport,
-                ) as client:
                     raw_envelope, manifest_sha = await self._run_mcp_session_call(
                         client,
                         connector=connector,
@@ -582,19 +687,29 @@ class McpConnectorDriver:
                         extensions=extensions,
                         live_tools_manifest=live_tools_manifest,
                         dispatched_flag=dispatched_flag,
+                        session_teardown_slot=session_teardown_slot,
                     )
-        except (httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
-            raise ServiceUnavailableError(
-                "gateway_connect_timeout",
-                "MCP connection timed out before dispatch.",
-                retryable=True,
-            ) from exc
-        except (httpx.TimeoutException, TimeoutError) as exc:
-            raise ServiceUnavailableError(
-                "gateway_timeout",
-                f"MCP call exceeded deadline ({self._config.gateway_total_timeout_seconds}s).",
-                retryable=not dispatched_flag[0],
-            ) from exc
+            except (httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+                raise ServiceUnavailableError(
+                    "gateway_connect_timeout",
+                    "MCP connection timed out before dispatch.",
+                    retryable=True,
+                ) from exc
+            except (httpx.TimeoutException, TimeoutError) as exc:
+                raise ServiceUnavailableError(
+                    "gateway_timeout",
+                    f"MCP call exceeded deadline ({self._config.gateway_total_timeout_seconds}s).",
+                    retryable=not dispatched_flag[0],
+                ) from exc
+            finally:
+                # Best-effort DELETE runs OUTSIDE outer total timeout so completed results survive!
+                if session_teardown_slot:
+                    td_url, td_headers, td_ext = session_teardown_slot[0]
+                    with contextlib.suppress(httpx.HTTPError, OSError, TimeoutError):
+                        async with asyncio.timeout(
+                            min(2.0, self._config.gateway_connect_timeout_seconds)
+                        ):
+                            await client.delete(td_url, headers=td_headers, extensions=td_ext)
 
         unwrapped_content, is_error, protocol_error = _unwrap_mcp_call_envelope(
             raw_envelope,

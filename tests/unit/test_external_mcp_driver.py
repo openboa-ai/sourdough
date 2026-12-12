@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from typing import TYPE_CHECKING
 
 import httpx
 import pytest
@@ -20,6 +21,9 @@ from sourdough.security.gateway import (
     ConnectorRecord,
     compute_tool_manifest_sha256,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
 
 
 def _public_dns(_host: str, _port: int) -> list[str]:
@@ -316,3 +320,101 @@ def test_isolated_browser_denies_js_eval_and_shadowed_ssrf() -> None:
                 },
             )
         )
+
+
+class _OpenEndedSse(httpx.AsyncByteStream):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        res = {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "result": {"content": [{"type": "text", "text": "typed"}], "isError": False},
+        }
+        yield f"data: {json.dumps(res)}\n\n".encode()
+        await asyncio.sleep(30)
+
+
+class _CorruptGzipStream(httpx.AsyncByteStream):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield b"\x1f\x8b\x08\x00truncated"
+
+
+def _make_stream_handler(
+    manifest: list[dict[str, object]], *, corrupt_gzip: bool
+) -> httpx.MockTransport:
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "DELETE":
+            return httpx.Response(204)
+        body = json.loads(req.content.decode("utf-8"))
+        m = body.get("method")
+        if m == "initialize":
+            return httpx.Response(
+                200,
+                headers={"Mcp-Session-Id": "s1"},
+                json={"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-03-26"}},
+            )
+        if m == "notifications/initialized":
+            return httpx.Response(202)
+        if m == "tools/list":
+            return httpx.Response(
+                200, json={"jsonrpc": "2.0", "id": 2, "result": {"tools": manifest}}
+            )
+        if corrupt_gzip:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "application/json", "Content-Encoding": "gzip"},
+                stream=_CorruptGzipStream(),
+            )
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            stream=_OpenEndedSse(),
+        )
+
+    return httpx.MockTransport(_handler)
+
+
+def test_mcp_incremental_sse_non_retryable_corrupt_gzip_and_browser_prose() -> None:
+    """Open SSE returns immediately; corrupt post-dispatch gzip is non-retryable; prose passes."""
+    manifest: list[dict[str, object]] = [
+        {"name": "browser_type", "description": "Type", "inputSchema": {"type": "object"}}
+    ]
+    pin = compute_tool_manifest_sha256(manifest)
+    conn = _make_connector(
+        slug="isolated-browser",
+        config={
+            "endpoint": "https://browser.example.com/rpc",
+            "tool_manifest_sha256": pin,
+            "driver": "browser",
+        },
+    )
+
+    browser = IsolatedBrowserDriver(
+        config=_cfg(),
+        transport=_make_stream_handler(manifest, corrupt_gzip=False),
+        resolver=_public_dns,
+    )
+    res = asyncio.run(
+        browser.invoke_tool(
+            connector=conn,
+            tool_name="browser_type",
+            arguments={"text": "See https://example.com for details"},
+        )
+    )
+    assert res.is_error is False
+    assert res.content["content"] == [{"type": "text", "text": "typed"}]
+
+    mcp_bad_gz = McpConnectorDriver(
+        config=_cfg(),
+        transport=_make_stream_handler(manifest, corrupt_gzip=True),
+        resolver=_public_dns,
+    )
+    with pytest.raises(ServiceUnavailableError) as gz_exc:
+        asyncio.run(
+            mcp_bad_gz.invoke_tool(
+                connector=conn,
+                tool_name="browser_type",
+                arguments={"text": "hi"},
+                secret_headers={},
+            )
+        )
+    assert gz_exc.value.retryable is False
