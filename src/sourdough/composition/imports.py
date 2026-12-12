@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import ValidationError as PydanticValidationError
 
-from sourdough.company.agents import create_agent
+from sourdough.company.agents import create_agent, pause_agent
 from sourdough.company.triggers import (
     create_trigger,
     pause_trigger,
@@ -300,7 +300,10 @@ def _restore_declarative_agents(
     if not isinstance(raw_agents, list):
         return id_map, slug_map
     for ag in raw_agents:
-        if not isinstance(ag, dict) or str(ag.get("status", "active")) != "active":
+        if not isinstance(ag, dict):
+            continue
+        status = str(ag.get("status", "active"))
+        if status not in {"active", "paused"}:
             continue
         ag_policy = _remap_agent_policy_connectors(
             _parse_exported_agent_policy(ag), connector_id_map
@@ -320,6 +323,15 @@ def _restore_declarative_agents(
             device_id=device_id,
             trace_id=trace_id,
         )
+        if status == "paused":
+            pause_agent(
+                tx,
+                agent_id=created.agent_id,
+                actor_id=actor_id,
+                device_id=device_id,
+                trace_id=trace_id,
+                clock=clock,
+            )
         old_aid = ag.get("agent_id")
         if isinstance(old_aid, str) and old_aid:
             id_map[old_aid] = created.agent_id
@@ -387,6 +399,7 @@ def _restore_single_declarative_trigger(
     item: Mapping[str, object],
     agent_id_map: Mapping[str, str],
     connector_id_map: Mapping[str, str],
+    matched_learning_agents: set[str],
     clock: Clock,
 ) -> bool:
     status = str(item.get("status") or "active")
@@ -399,13 +412,14 @@ def _restore_single_declarative_trigger(
     spec = _parse_json_obj_field(item, "spec_json", "spec")
     pace = _parse_json_obj_field(item, "pace_limits_json", "pace_limits")
     kind = _parse_trigger_kind(item.get("kind"))
-    if spec.get("task_template") == "learning":
+    if spec.get("task_template") == "learning" and new_agent_id not in matched_learning_agents:
         cur_row = tx.fetchone(
             "SELECT trigger_id, version FROM triggers WHERE owner_agent_id = ? "
             "AND json_extract(spec_json, '$.task_template') = 'learning' LIMIT 1;",
             (new_agent_id,),
         )
         if cur_row is not None:
+            matched_learning_agents.add(new_agent_id)
             tid = str(cur_row["trigger_id"])
             update_trigger(
                 tx,
@@ -453,6 +467,7 @@ def _restore_declarative_triggers(
     """Restore exported operational & tuned learning triggers with remapped IDs and status."""
     if not isinstance(raw_triggers, list):
         return 0
+    matched_learning_agents: set[str] = set()
     return sum(
         1
         for item in raw_triggers
@@ -462,6 +477,7 @@ def _restore_declarative_triggers(
             item=item,
             agent_id_map=agent_id_map,
             connector_id_map=connector_id_map,
+            matched_learning_agents=matched_learning_agents,
             clock=clock,
         )
     )
