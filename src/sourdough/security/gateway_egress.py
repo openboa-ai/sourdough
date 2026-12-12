@@ -309,20 +309,40 @@ def _project_typed_schema(
 ) -> JsonObject:
     raw_map, props = _validate_root_output_schema(raw_output, schema)
     required = schema.get("required")
-    req_set = {str(r) for r in required} if isinstance(required, list) else set()
-    projected: dict[str, JsonValue] = {}
+    req_set: set[str] = set()
+    if required is not None:
+        if not isinstance(required, list) or not all(isinstance(r, str) for r in required):
+            raise ValidationError(
+                "projection_invalid_schema",
+                "output_schema 'required' must be a list of strings.",
+            )
+        req_set = set(required)
+    validated_props: dict[str, Mapping[str, object]] = {}
     for field_name, field_spec in props.items():
-        if not isinstance(field_spec, Mapping):
-            continue
+        if not isinstance(field_name, str) or not isinstance(field_spec, Mapping):
+            raise ValidationError(
+                "projection_invalid_schema",
+                f"Schema property '{field_name}' must be a mapping.",
+            )
+        validated_props[field_name] = field_spec
+    unprojected_required = sorted(req_set - set(validated_props.keys()))
+    if unprojected_required:
+        raise ValidationError(
+            "projection_unsupported_schema",
+            f"Required field(s) missing from projected schema properties: {unprojected_required}",
+        )
+    for req_name in sorted(req_set):
+        if req_name not in raw_map:
+            raise ValidationError(
+                "projection_missing_field",
+                f"Missing required projected field '{req_name}'.",
+            )
+    projected: dict[str, JsonValue] = {}
+    for field_name, field_spec in validated_props.items():
         if field_name not in raw_map:
-            if field_name in req_set:
-                raise ValidationError(
-                    "projection_missing_field",
-                    f"Missing required projected field '{field_name}'.",
-                )
             continue
-        projected[str(field_name)] = _validate_projected_field(
-            str(field_name),
+        projected[field_name] = _validate_projected_field(
+            field_name,
             raw_map[field_name],
             field_spec,
             scrubber=scrubber,
@@ -413,14 +433,21 @@ def _field_allows_null(spec: Mapping[str, object]) -> bool:
     return isinstance(ftype, list) and "null" in ftype
 
 
-def _resolve_non_null_field_type(raw_type: object) -> object:
-    if isinstance(raw_type, list):
-        non_null = [t for t in raw_type if t != "null"]
-        return non_null[0] if len(non_null) == 1 else raw_type
-    return raw_type
+def _resolve_non_null_field_type(raw_type: object) -> str:
+    if isinstance(raw_type, str):
+        return raw_type
+    if isinstance(raw_type, list) and raw_type and all(isinstance(t, str) for t in raw_type):
+        non_null = [str(t) for t in raw_type if t != "null"]
+        if not non_null:
+            return "null"
+        if len(non_null) == 1:
+            return non_null[0]
+    raise ValidationError(
+        "projection_unsupported_type", f"Unsupported projected field type: {raw_type!r}"
+    )
 
 
-def _allowed_keys_for_type(ftype: object) -> frozenset[str]:
+def _allowed_keys_for_type(ftype: str) -> frozenset[str]:
     if ftype == "string":
         return _ALLOWED_STRING_KEYS
     if ftype in {"integer", "number"}:
@@ -771,7 +798,13 @@ def canonicalize_http_connector_path(raw_path: str) -> str:
             "http_path_invalid",
             "Encoded path separators or dot segments are forbidden in connector paths.",
         )
-    decoded = urllib.parse.unquote(raw_path)
+    try:
+        decoded = urllib.parse.unquote(raw_path, encoding="utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise ValidationError(
+            "http_path_invalid_utf8",
+            "HTTP connector path contains invalid UTF-8 percent-encoded octets.",
+        ) from exc
     if any(ch in decoded for ch in ("\\", "\x00", "\r", "\n")) or "//" in decoded:
         raise AuthorizationError(
             "http_path_invalid",

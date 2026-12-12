@@ -281,3 +281,19 @@ def test_dns_timeout_ipv6_loopback_null_projection_scrub_order_and_half_open_pro
                 "properties": {"state": {"type": ["string", "null"], "enum": ["ready", "done"]}}
             },
         )
+    # Required fields outside properties, unsupported type unions, and invalid UTF-8 paths.
+    with pytest.raises(ValidationError, match="missing from projected schema properties"):
+        project_workspace_blind_output(
+            {},
+            output_schema={"type": "object", "properties": {}, "required": ["count"]},
+        )
+    with pytest.raises(ValidationError, match="Unsupported projected field type"):
+        project_workspace_blind_output(
+            {"x": "hello"},
+            output_schema={"properties": {"x": {"type": ["string", "integer"]}}},
+        )
+    with pytest.raises(ValidationError, match="invalid UTF-8"):
+        resolve_canonical_http_connector_target(
+            {"endpoint": "https://api.example.com/v1"},
+            {"path": "/files/caf%E9.txt"},
+        )
