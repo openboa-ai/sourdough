@@ -23,6 +23,9 @@ _BUNDLE_SCHEMA_VERSION = 1
 _EXPORT_QUERY_LIMIT = 5_000
 _EXPORT_PRECEDENTS_LIMIT = 200
 _EXPORT_BLOB_PAGE_LIMIT = 200
+MAX_BUNDLE_DECOMPRESSED_RATIO = 7
+MAX_BUNDLE_TAR_MEMBERS = 10_000
+_MAX_EXPORT_DURABLE_BLOBS = MAX_BUNDLE_TAR_MEMBERS - 16
 
 
 class _BoundedExportWriter:
@@ -99,6 +102,11 @@ def _stream_durable_blobs_into_tar(
             company_id, tier="artifacts", limit=_EXPORT_BLOB_PAGE_LIMIT, cursor=cursor
         )
         for meta in page.items:
+            if len(durable_meta) >= _MAX_EXPORT_DURABLE_BLOBS:
+                raise PayloadTooLargeError(
+                    "export_bundle_too_many_members",
+                    f"Durable artifacts exceed max {_MAX_EXPORT_DURABLE_BLOBS} entries.",
+                )
             stream, bmeta = blob_store.open_verified_stream(company_id, meta.blob_id)
             blob_tmp = scratch_dir / f"blob_{generate_uuidv7_str()}.bin"
             try:
@@ -174,6 +182,14 @@ def _assert_snapshot_unchanged(
         )
 
 
+def _assert_snapshot_size(snap_path: pathlib.Path, max_bundle_bytes: int) -> None:
+    if snap_path.stat().st_size > max_bundle_bytes:
+        raise PayloadTooLargeError(
+            "export_bundle_too_large",
+            f"SQLite snapshot exceeded maximum allowed {max_bundle_bytes} bytes.",
+        )
+
+
 def export_company_bundle_to_file(
     *,
     company_id: str,
@@ -213,7 +229,7 @@ def export_company_bundle_to_file(
         )
         triggers_page = ro.fetch_bounded(
             "SELECT trigger_id, owner_agent_id, connector_id, priority_lane, kind, "
-            "spec_json, pace_limits_json, status FROM triggers "
+            "spec_json, pace_limits_json, next_fire_at, status FROM triggers "
             "WHERE status <> 'cancelled' ORDER BY trigger_id ASC;",
             max_rows=_EXPORT_QUERY_LIMIT,
         )
@@ -260,6 +276,7 @@ def export_company_bundle_to_file(
                 )
                 if mode == "snapshot":
                     db.online_backup(snap_path)
+                    _assert_snapshot_size(snap_path, max_bundle_bytes)
                     CompanyDatabase.verify_snapshot_integrity(snap_path)
                     _assert_snapshot_unchanged(db, snapshot_watermark)
                     tar.add(str(snap_path), arcname="state.db")
