@@ -1,0 +1,126 @@
+@layer components.yg-patterns {
+  html,
+  body,
+  #root {
+    margin: 0;
+    padding: 0;
+    min-height: 100vh;
+    background: var(--yg-canvas);
+    color: var(--yg-text);
+    word-break: keep-all;
+    overflow-wrap: break-word;
+  }
+
+  .sd-root {
+    height: 100vh;
+    overflow: hidden;
+  }
+
+  .sd-main-column {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    min-width: 0;
+    flex: 1 1 auto;
+    overflow-y: auto;
+  }
+
+  .sd-topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--boa-space-12);
+    padding: var(--boa-space-12) var(--boa-space-24);
+    border-bottom: 1px solid var(--yg-border-subtle);
+    background: var(--yg-canvas);
+    position: sticky;
+    top: 0;
+    z-index: 10;
+  }
+
+  .sd-content {
+    width: 100%;
+    max-width: 1080px;
+    margin: 0 auto;
+    padding: var(--boa-space-24);
+    box-sizing: border-box;
+  }
+
+  .sd-surface-stack {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .sd-panel {
+    padding: var(--yg-inset-panel);
+    border-radius: var(--yg-radius-panel);
+  }
+
+  .sd-decision-card {
+    padding: var(--yg-card-inset-regular);
+    border-radius: var(--yg-radius-card);
+  }
+
+  .sd-grow {
+    flex: 1 1 280px;
+    min-width: 0;
+  }
+
+  .sd-vital-grid {
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  }
+
+  .sd-form-grid-3 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: var(--boa-space-12);
+  }
+
+  .sd-meter-full {
+    width: 100%;
+    max-width: none;
+  }
+
+  .sd-split-pane {
+    display: grid;
+    grid-template-columns: minmax(220px, 320px) minmax(0, 1fr);
+    gap: var(--boa-space-16);
+    align-items: start;
+  }
+
+  @media (max-width: 820px) {
+    .sd-split-pane {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .sd-topbar,
+    .sd-content {
+      padding-inline: var(--boa-space-16);
+    }
+  }
+
+  .sd-code-view {
+    margin: 0;
+    padding: var(--boa-space-12);
+    border-radius: var(--yg-radius-control);
+    background: var(--yg-z-recessed);
+    color: var(--yg-text);
+    font-family: var(--boa-font-mono);
+    font-size: var(--boa-size-help);
+    line-height: 1.5;
+    overflow-x: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .sd-mono-block {
+    padding: var(--boa-space-12);
+    border-radius: var(--yg-radius-control);
+    background: var(--yg-z-recessed);
+    overflow-x: auto;
+  }
+
+  .sd-text-danger {
+    color: var(--yg-danger);
+  }
+}

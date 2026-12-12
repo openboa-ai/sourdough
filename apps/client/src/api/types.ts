@@ -88,6 +88,7 @@ export interface BriefingResponse {
   readonly presence: PresenceState;
   readonly presence_reasons: readonly string[];
   readonly sovereign_queue: readonly SovereignQueueItem[];
+  readonly queue_truncated?: boolean;
   readonly since: string;
   readonly as_of: string;
   readonly last_visited_at: string | null;
@@ -95,7 +96,9 @@ export interface BriefingResponse {
   readonly unchecked_merges: readonly BriefingOutcomeItem[];
   readonly zero_diff_completions: readonly BriefingOutcomeItem[];
   readonly learning_merges: readonly BriefingOutcomeItem[];
+  readonly done_tasks_truncated?: boolean;
   readonly open_findings: readonly FindingItem[];
+  readonly open_findings_truncated?: boolean;
   readonly budget: BudgetSummary;
   readonly vital_signs: VitalSignsSummary;
 }
