@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -537,6 +538,214 @@ def test_provider_native_web_search_and_bounded_response_streaming() -> None:
                 )
             )
         assert exc_info.value.code == "llm_response_too_large"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=3.0)
+
+
+def test_llm_gateway_cancellation_thinking_tokens_signatures_effort_and_permanent_errors() -> None:
+    """Verify in-flight cancel, CJK bound, Gemini thinking+signatures, search count, effort, 4xx."""
+    import time
+
+    from sourdough.foundation.errors import ServiceUnavailableError
+
+    gw = ProviderNativeLlmGateway()
+
+    # 1. Conservative UTF-8 byte bound never underestimates CJK text vs naive chars/3.
+    cjk_req = LlmRequest(
+        model="test-model",
+        messages=(LlmMessage(role="user", content="가나다라마바사아자차" * 10),),
+        max_output_tokens=0,
+    )
+    # 100 CJK chars = 300 UTF-8 bytes -> >= 300 tokens -> at 100_000 micros/1M >= 30 micros!
+    assert gw.estimate_max_cost_micros(cjk_req) >= 30
+
+    # 2. Local HTTP stub for Gemini thinking tokens + thoughtSignature replay, search count,
+    # reasoning_effort forwarding, in-flight cancellation, and non-retryable 400.
+    captured_bodies: list[dict[str, object]] = []
+    responses_q: list[tuple[int, float, dict[str, object]]] = []
+
+    class _StubHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            captured_bodies.append(json.loads(raw.decode("utf-8")))
+            status, delay_s, body = responses_q.pop(0)
+            if delay_s > 0:
+                time.sleep(delay_s)
+            data = json.dumps(body).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            with contextlib.suppress(BrokenPipeError):
+                self.wfile.write(data)
+
+        def log_message(self, format: str, *args: object) -> None:
+            _ = (format, args)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        # Gemini thinking tokens billed + thoughtSignature preserved & replayed!
+        responses_q.append(
+            (
+                200,
+                0.0,
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    {
+                                        "functionCall": {"id": "gc1", "name": "lookup", "args": {}},
+                                        "thoughtSignature": "opaque_sig_xyz",
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                    "usageMetadata": {
+                        "promptTokenCount": 100,
+                        "candidatesTokenCount": 50,
+                        "thoughtsTokenCount": 1000,
+                    },
+                },
+            )
+        )
+        r1 = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="gemini-2.5-flash",
+                    messages=(LlmMessage(role="user", content="hi"),),
+                    adapter_kind="google-native",
+                    reasoning_effort="high",
+                    api_key="k",
+                    base_url=f"{base}/v1beta",
+                )
+            )
+        )
+        assert r1.output_tokens == 1050
+        assert r1.provider_opaque_json is not None
+        assert "opaque_sig_xyz" in r1.provider_opaque_json
+        assert captured_bodies[-1]["generationConfig"] == {
+            "maxOutputTokens": 4096,
+            "thinkingConfig": {"thinkingBudget": 8192},
+        }
+
+        # Replay assistant turn with provider_opaque_json preserves thoughtSignature!
+        responses_q.append(
+            (
+                200,
+                0.0,
+                {
+                    "candidates": [{"content": {"role": "model", "parts": [{"text": "done"}]}}],
+                    "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5},
+                },
+            )
+        )
+        asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="gemini-2.5-flash",
+                    messages=(
+                        LlmMessage(role="user", content="hi"),
+                        LlmMessage(
+                            role="assistant",
+                            content="",
+                            tool_calls=r1.tool_calls,
+                            provider_opaque_json=r1.provider_opaque_json,
+                        ),
+                        LlmMessage(role="tool", content='{"ok":true}', tool_call_id="gc1"),
+                    ),
+                    adapter_kind="google-native",
+                    api_key="k",
+                    base_url=f"{base}/v1beta",
+                )
+            )
+        )
+        assert "opaque_sig_xyz" in json.dumps(captured_bodies[-1]["contents"])
+
+        # OpenAI forwards reasoning_effort and returns measured native_search_calls!
+        responses_q.append(
+            (
+                200,
+                0.0,
+                {
+                    "output": [{"type": "web_search_call"}, {"type": "web_search_call"}],
+                    "output_text": "found",
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                },
+            )
+        )
+        r_oa = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="gpt-6-luna",
+                    messages=(LlmMessage(role="user", content="search"),),
+                    adapter_kind="openai-native",
+                    reasoning_effort="low",
+                    api_key="k",
+                    base_url=f"{base}/v1",
+                )
+            )
+        )
+        assert r_oa.native_search_calls == 2
+        assert captured_bodies[-1]["reasoning"] == {"effort": "low"}
+
+        # Permanent HTTP 400 is classified as retryable=False!
+        responses_q.append((400, 0.0, {"error": "bad request"}))
+        with pytest.raises(ServiceUnavailableError) as perm_err:
+            asyncio.run(
+                gw.complete(
+                    LlmRequest(
+                        model="gpt-6-luna",
+                        messages=(LlmMessage(role="user", content="bad"),),
+                        adapter_kind="openai-native",
+                        api_key="k",
+                        base_url=f"{base}/v1",
+                    )
+                )
+            )
+        assert perm_err.value.retryable is False
+
+        # In-flight cancellation aborts active HTTP call and suppresses on_delta!
+        responses_q.append((200, 0.4, {"output_text": "late", "usage": {}}))
+        tok = CancellationToken()
+        deltas: list[str] = []
+
+        async def _run_cancel() -> LlmResponse:
+            async def _on_delta(text: str) -> None:
+                deltas.append(text)
+
+            async def _trigger() -> None:
+                await asyncio.sleep(0.05)
+                tok.cancel("paused")
+
+            trig = asyncio.create_task(_trigger())
+            try:
+                return await gw.complete(
+                    LlmRequest(
+                        model="gpt-6-luna",
+                        messages=(LlmMessage(role="user", content="slow"),),
+                        adapter_kind="openai-native",
+                        api_key="k",
+                        base_url=f"{base}/v1",
+                    ),
+                    cancel_token=tok,
+                    on_delta=_on_delta,
+                )
+            finally:
+                await trig
+
+        aborted = asyncio.run(_run_cancel())
+        assert aborted.aborted is True
+        assert deltas == []
     finally:
         srv.shutdown()
         srv.server_close()

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-import math
 import os
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal
@@ -25,7 +25,7 @@ from sourdough.foundation.ports import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Coroutine, Mapping, Sequence
 
     from sourdough.foundation.types import CancellationToken, JsonValue
 
@@ -104,26 +104,26 @@ class ProviderNativeLlmGateway:
         return rate
 
     def estimate_max_cost_micros(self, request: LlmRequest) -> int:
-        """Compute conservative worst-case `call_max_micros` including messages & tool schemas."""
+        """Compute conservative worst-case `call_max_micros` using UTF-8 byte upper bound."""
         rate = self._rate_for(request.model)
-        msg_chars = sum(
+        msg_bytes = sum(
             32
-            + len(m.content)
-            + len(m.tool_call_id or "")
+            + len(m.content.encode("utf-8"))
+            + len((m.tool_call_id or "").encode("utf-8"))
             + sum(
                 24
-                + len(tc.tool_call_id)
-                + len(tc.name)
-                + len(json.dumps(dict(tc.arguments), sort_keys=True))
+                + len(tc.tool_call_id.encode("utf-8"))
+                + len(tc.name.encode("utf-8"))
+                + len(json.dumps(dict(tc.arguments), sort_keys=True).encode("utf-8"))
                 for tc in m.tool_calls
             )
             for m in request.messages
         )
-        tool_chars = sum(
+        tool_bytes = sum(
             64
-            + len(t.name)
-            + len(t.description)
-            + len(json.dumps(dict(t.input_schema), sort_keys=True))
+            + len(t.name.encode("utf-8"))
+            + len(t.description.encode("utf-8"))
+            + len(json.dumps(dict(t.input_schema), sort_keys=True).encode("utf-8"))
             for t in request.tools
         )
         bounded_native = (
@@ -132,7 +132,8 @@ class ProviderNativeLlmGateway:
             and supports_bounded_native_web_search(request.adapter_kind)
         )
         search_framing = 256 if bounded_native else 0
-        est_input_tokens = max(1, math.ceil((msg_chars + tool_chars + search_framing) / 3))
+        # 1 token <= 1 UTF-8 byte in byte-fallback BPE tokenizers -> conservative upper bound.
+        est_input_tokens = max(1, msg_bytes + tool_bytes + search_framing)
         search_calls = request.max_native_search_calls if bounded_native else 0
         return calculate_exact_cost_micros(
             rate=rate,
@@ -150,21 +151,24 @@ class ProviderNativeLlmGateway:
     ) -> LlmResponse:
         """Dispatch provider-native request outside DB transactions (`max_retries = 0`)."""
         rate = self._rate_for(request.model)
+        _validate_reasoning_effort(request.reasoning_effort)
         if cancel_token is not None and cancel_token.is_cancelled:
-            return LlmResponse(
-                text="", tool_calls=(), input_tokens=0, output_tokens=0, cost_micros=0, aborted=True
-            )
+            return _aborted_response()
         if not request.api_key:
             raise ServiceUnavailableError(
                 "llm_api_key_missing",
                 f"No active API key resolved for model '{request.model}'.",
+                retryable=False,
             )
         if request.adapter_kind == "anthropic-native":
-            resp = await self._call_anthropic(request, rate)
+            coro = self._call_anthropic(request, rate, cancel_token=cancel_token)
         elif request.adapter_kind == "google-native":
-            resp = await self._call_google(request, rate)
+            coro = self._call_google(request, rate, cancel_token=cancel_token)
         else:
-            resp = await self._call_openai(request, rate)
+            coro = self._call_openai(request, rate, cancel_token=cancel_token)
+        resp = await _await_with_cancellation(coro, cancel_token=cancel_token)
+        if resp.aborted or (cancel_token is not None and cancel_token.is_cancelled):
+            return _aborted_response()
         if on_delta is not None and resp.text:
             await on_delta(resp.text)
         return resp
@@ -176,6 +180,7 @@ class ProviderNativeLlmGateway:
         headers: Mapping[str, str],
         payload: Mapping[str, object],
         error_prefix: str,
+        cancel_token: CancellationToken | None = None,
     ) -> dict[str, object]:
         """Stream provider HTTP response under strict decompressed byte cap before JSON parsing."""
         async with (
@@ -183,8 +188,12 @@ class ProviderNativeLlmGateway:
             client.stream("POST", url, headers=headers, json=payload) as resp,
         ):
             if resp.status_code >= 400:
+                is_transient = resp.status_code in {408, 429} or resp.status_code >= 500
                 raise ServiceUnavailableError(
-                    "llm_upstream_error", f"{error_prefix} HTTP {resp.status_code}"
+                    "llm_upstream_transient" if is_transient else "llm_upstream_permanent",
+                    f"{error_prefix} HTTP {resp.status_code}",
+                    retryable=is_transient,
+                    http_status=503 if is_transient else 502,
                 )
             raw_len = resp.headers.get("content-length")
             if (
@@ -198,6 +207,8 @@ class ProviderNativeLlmGateway:
                 )
             buf = bytearray()
             async for chunk in resp.aiter_bytes(chunk_size=16_384):
+                if cancel_token is not None and cancel_token.is_cancelled:
+                    raise _CancelledDuringCallError
                 if len(buf) + len(chunk) > self._max_response_bytes:
                     raise PayloadTooLargeError(
                         "llm_response_too_large",
@@ -216,7 +227,13 @@ class ProviderNativeLlmGateway:
             )
         return parsed
 
-    async def _call_openai(self, request: LlmRequest, rate: ModelRateCard) -> LlmResponse:
+    async def _call_openai(
+        self,
+        request: LlmRequest,
+        rate: ModelRateCard,
+        *,
+        cancel_token: CancellationToken | None = None,
+    ) -> LlmResponse:
         base = (
             request.base_url or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1"
         ).rstrip("/")
@@ -235,7 +252,11 @@ class ProviderNativeLlmGateway:
         else:
             payload = _build_openai_chat_payload(request)
         data = await self._post_json_bounded(
-            url=url, headers=headers, payload=payload, error_prefix="LLM"
+            url=url,
+            headers=headers,
+            payload=payload,
+            error_prefix="LLM",
+            cancel_token=cancel_token,
         )
         raw_usage = data.get("usage")
         usage = raw_usage if isinstance(raw_usage, dict) else {}
@@ -254,9 +275,16 @@ class ProviderNativeLlmGateway:
                 output_tokens=out_tok,
                 native_search_calls=search_calls,
             ),
+            native_search_calls=search_calls,
         )
 
-    async def _call_anthropic(self, request: LlmRequest, rate: ModelRateCard) -> LlmResponse:
+    async def _call_anthropic(
+        self,
+        request: LlmRequest,
+        rate: ModelRateCard,
+        *,
+        cancel_token: CancellationToken | None = None,
+    ) -> LlmResponse:
         base = (request.base_url or "https://api.anthropic.com/v1").rstrip("/")
         headers = {
             "x-api-key": str(request.api_key),
@@ -265,7 +293,11 @@ class ProviderNativeLlmGateway:
         }
         payload = _build_anthropic_payload(request)
         data = await self._post_json_bounded(
-            url=f"{base}/messages", headers=headers, payload=payload, error_prefix="Anthropic"
+            url=f"{base}/messages",
+            headers=headers,
+            payload=payload,
+            error_prefix="Anthropic",
+            cancel_token=cancel_token,
         )
         raw_usage = data.get("usage")
         usage = raw_usage if isinstance(raw_usage, dict) else {}
@@ -284,9 +316,16 @@ class ProviderNativeLlmGateway:
                 output_tokens=out_tok,
                 native_search_calls=search_calls,
             ),
+            native_search_calls=search_calls,
         )
 
-    async def _call_google(self, request: LlmRequest, rate: ModelRateCard) -> LlmResponse:
+    async def _call_google(
+        self,
+        request: LlmRequest,
+        rate: ModelRateCard,
+        *,
+        cancel_token: CancellationToken | None = None,
+    ) -> LlmResponse:
         base = (request.base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
         url = f"{base}/models/{request.model}:generateContent"
         headers = {
@@ -295,13 +334,19 @@ class ProviderNativeLlmGateway:
         }
         payload = _build_google_payload(request)
         data = await self._post_json_bounded(
-            url=url, headers=headers, payload=payload, error_prefix="Google"
+            url=url,
+            headers=headers,
+            payload=payload,
+            error_prefix="Google",
+            cancel_token=cancel_token,
         )
         raw_meta = data.get("usageMetadata")
         meta = raw_meta if isinstance(raw_meta, dict) else {}
         in_tok = int(meta.get("promptTokenCount") or 0)
-        out_tok = int(meta.get("candidatesTokenCount") or 0)
-        text, calls = _parse_google_output(data)
+        out_tok = int(meta.get("candidatesTokenCount") or 0) + int(
+            meta.get("thoughtsTokenCount") or 0
+        )
+        text, calls, opaque_json = _parse_google_output(data)
         search_calls = _count_google_native_search_calls(data)
         return LlmResponse(
             text=text,
@@ -314,7 +359,76 @@ class ProviderNativeLlmGateway:
                 output_tokens=out_tok,
                 native_search_calls=search_calls,
             ),
+            provider_opaque_json=opaque_json,
+            native_search_calls=search_calls,
         )
+
+
+_VALID_REASONING_EFFORTS: frozenset[str] = frozenset({"none", "low", "medium", "high"})
+_GOOGLE_THINKING_BUDGET_BY_EFFORT: dict[str, int] = {
+    "none": 0,
+    "low": 1024,
+    "medium": 4096,
+    "high": 8192,
+}
+
+
+class _CancelledDuringCallError(Exception):
+    """Internal control-flow signal when CancellationToken fires mid-request."""
+
+
+def _aborted_response() -> LlmResponse:
+    return LlmResponse(
+        text="",
+        tool_calls=(),
+        input_tokens=0,
+        output_tokens=0,
+        cost_micros=0,
+        aborted=True,
+    )
+
+
+def _validate_reasoning_effort(effort: str | None) -> str | None:
+    if effort is None:
+        return None
+    norm = effort.strip().lower()
+    if norm not in _VALID_REASONING_EFFORTS:
+        raise ValidationError(
+            "invalid_reasoning_effort",
+            f"Unsupported reasoning_effort '{effort}'; expected one of "
+            f"{sorted(_VALID_REASONING_EFFORTS)}.",
+        )
+    return norm
+
+
+async def _await_with_cancellation(
+    coro: Coroutine[object, object, LlmResponse],
+    *,
+    cancel_token: CancellationToken | None,
+) -> LlmResponse:
+    if cancel_token is None:
+        return await coro
+    call_task: asyncio.Task[LlmResponse] = asyncio.create_task(coro)
+    cancel_task: asyncio.Task[str] = asyncio.create_task(cancel_token.wait())
+    try:
+        done, pending = await asyncio.wait(
+            {call_task, cancel_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if cancel_task in done and call_task not in done:
+            return _aborted_response()
+        try:
+            return call_task.result()
+        except _CancelledDuringCallError:
+            return _aborted_response()
+    finally:
+        if not cancel_task.done():
+            cancel_task.cancel()
+            await asyncio.gather(cancel_task, return_exceptions=True)
 
 
 def _to_json_value(val: object) -> JsonValue:
@@ -392,6 +506,9 @@ def _build_openai_responses_payload(request: LlmRequest) -> dict[str, object]:
     if use_native_search:
         tools.append({"type": "web_search_preview"})
         payload["max_tool_calls"] = request.max_native_search_calls
+    effort = _validate_reasoning_effort(request.reasoning_effort)
+    if effort is not None and effort != "none":
+        payload["reasoning"] = {"effort": effort}
     return payload
 
 
@@ -432,7 +549,7 @@ def _serialize_openai_chat_messages(
 
 
 def _build_openai_chat_payload(request: LlmRequest) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "model": request.model,
         "max_tokens": request.max_output_tokens,
         "messages": _serialize_openai_chat_messages(request.messages),
@@ -448,6 +565,10 @@ def _build_openai_chat_payload(request: LlmRequest) -> dict[str, object]:
             for t in request.tools
         ],
     }
+    effort = _validate_reasoning_effort(request.reasoning_effort)
+    if effort is not None and effort != "none":
+        payload["reasoning_effort"] = effort
+    return payload
 
 
 def _append_anthropic_turn(
@@ -528,6 +649,9 @@ def _build_anthropic_payload(request: LlmRequest) -> dict[str, object]:
         )
     if tools_list:
         payload["tools"] = tools_list
+    effort = _validate_reasoning_effort(request.reasoning_effort)
+    if effort is not None and effort != "none":
+        payload["output_config"] = {"effort": effort}
     return payload
 
 
@@ -566,19 +690,51 @@ def _append_google_turn(
     contents.append({"role": role, "parts": parts})
 
 
+def _extract_google_opaque_parts(
+    raw_opaque: str | None,
+    call_id_to_name: dict[str, str],
+) -> list[dict[str, object]] | None:
+    if not raw_opaque:
+        return None
+    try:
+        opaque = json.loads(raw_opaque)
+    except json.JSONDecodeError:
+        return None
+    if not (
+        isinstance(opaque, dict)
+        and opaque.get("adapter") == "google-native"
+        and isinstance(opaque.get("parts"), list)
+        and opaque["parts"]
+    ):
+        return None
+    replayed: list[dict[str, object]] = []
+    for idx, part in enumerate(opaque["parts"]):
+        if not isinstance(part, dict):
+            continue
+        fc = part.get("functionCall")
+        if isinstance(fc, dict):
+            cid = str(fc.get("id") or f"google_call_{idx}")
+            call_id_to_name[cid] = str(fc.get("name", ""))
+        replayed.append(dict(part))
+    return replayed or None
+
+
 def _google_assistant_parts(
     m: LlmMessage,
     call_id_to_name: dict[str, str],
 ) -> list[dict[str, object]]:
+    replayed = _extract_google_opaque_parts(m.provider_opaque_json, call_id_to_name)
+    if replayed is not None:
+        return replayed
     parts: list[dict[str, object]] = []
     if m.content:
         parts.append({"text": m.content})
     for tc in m.tool_calls:
         call_id_to_name[tc.tool_call_id] = tc.name
-        fc: dict[str, object] = {"name": tc.name, "args": dict(tc.arguments)}
+        fc_obj: dict[str, object] = {"name": tc.name, "args": dict(tc.arguments)}
         if tc.tool_call_id:
-            fc["id"] = tc.tool_call_id
-        parts.append({"functionCall": fc})
+            fc_obj["id"] = tc.tool_call_id
+        parts.append({"functionCall": fc_obj})
     return parts or [{"text": ""}]
 
 
@@ -614,9 +770,13 @@ def _build_google_payload(request: LlmRequest) -> dict[str, object]:
         else:
             _append_google_turn(contents, "user", [{"text": m.content}])
 
+    gen_cfg: dict[str, object] = {"maxOutputTokens": request.max_output_tokens}
+    effort = _validate_reasoning_effort(request.reasoning_effort)
+    if effort is not None:
+        gen_cfg["thinkingConfig"] = {"thinkingBudget": _GOOGLE_THINKING_BUDGET_BY_EFFORT[effort]}
     payload: dict[str, object] = {
         "contents": contents,
-        "generationConfig": {"maxOutputTokens": request.max_output_tokens},
+        "generationConfig": gen_cfg,
     }
     if sys_parts:
         payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(sys_parts)}]}
@@ -641,9 +801,12 @@ def _build_google_payload(request: LlmRequest) -> dict[str, object]:
     return payload
 
 
-def _parse_google_output(data: Mapping[str, object]) -> tuple[str, tuple[LlmToolCall, ...]]:
+def _parse_google_output(
+    data: Mapping[str, object],
+) -> tuple[str, tuple[LlmToolCall, ...], str | None]:
     text_parts: list[str] = []
     calls: list[LlmToolCall] = []
+    opaque_parts: list[dict[str, object]] = []
     candidates = data.get("candidates")
     if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
         content = candidates[0].get("content")
@@ -652,6 +815,7 @@ def _parse_google_output(data: Mapping[str, object]) -> tuple[str, tuple[LlmTool
             for idx, part in enumerate(parts):
                 if not isinstance(part, dict):
                     continue
+                opaque_parts.append(part)
                 if isinstance(part.get("text"), str):
                     text_parts.append(str(part["text"]))
                 fc = part.get("functionCall")
@@ -663,7 +827,12 @@ def _parse_google_output(data: Mapping[str, object]) -> tuple[str, tuple[LlmTool
                             arguments=_safe_json_object(fc.get("args")),
                         )
                     )
-    return "".join(text_parts), tuple(calls)
+    opaque_json = (
+        json.dumps({"adapter": "google-native", "parts": opaque_parts}, separators=(",", ":"))
+        if opaque_parts
+        else None
+    )
+    return "".join(text_parts), tuple(calls), opaque_json
 
 
 def _parse_chat_choices(choices: list[object]) -> tuple[str, tuple[LlmToolCall, ...]]:
