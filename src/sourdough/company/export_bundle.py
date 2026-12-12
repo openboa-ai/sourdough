@@ -24,6 +24,8 @@ _EXPORT_QUERY_LIMIT = 5_000
 _EXPORT_PRECEDENTS_LIMIT = 200
 _EXPORT_BLOB_PAGE_LIMIT = 200
 MAX_BUNDLE_DECOMPRESSED_RATIO = 7
+MAX_BUNDLE_TAR_MEMBERS = 10_000
+_MAX_EXPORT_DURABLE_BLOBS = MAX_BUNDLE_TAR_MEMBERS - 16
 
 
 class _BoundedExportWriter:
@@ -100,6 +102,11 @@ def _stream_durable_blobs_into_tar(
             company_id, tier="artifacts", limit=_EXPORT_BLOB_PAGE_LIMIT, cursor=cursor
         )
         for meta in page.items:
+            if len(durable_meta) >= _MAX_EXPORT_DURABLE_BLOBS:
+                raise PayloadTooLargeError(
+                    "export_bundle_too_many_members",
+                    f"Durable artifacts exceed max {_MAX_EXPORT_DURABLE_BLOBS} entries.",
+                )
             stream, bmeta = blob_store.open_verified_stream(company_id, meta.blob_id)
             blob_tmp = scratch_dir / f"blob_{generate_uuidv7_str()}.bin"
             try:

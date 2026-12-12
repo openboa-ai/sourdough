@@ -15,11 +15,11 @@ from typing import TYPE_CHECKING
 from pydantic import ValidationError as PydanticValidationError
 
 from sourdough.company.agents import create_agent, pause_agent
-from sourdough.company.export_bundle import MAX_BUNDLE_DECOMPRESSED_RATIO
-from sourdough.company.triggers import (
-    create_trigger,
-    pause_trigger,
+from sourdough.company.export_bundle import (
+    MAX_BUNDLE_DECOMPRESSED_RATIO,
+    MAX_BUNDLE_TAR_MEMBERS,
 )
+from sourdough.company.triggers import create_trigger, pause_trigger
 from sourdough.foundation.clock import Clock, format_utc, parse_utc
 from sourdough.foundation.errors import (
     AuthorizationError,
@@ -51,7 +51,7 @@ if TYPE_CHECKING:
     from sourdough.foundation.config import RuntimeConfig
 
 _TAR_READ_CHUNK_BYTES = 65_536
-_MAX_IMPORT_TAR_MEMBERS = 10_000
+_MAX_IMPORT_TAR_MEMBERS = MAX_BUNDLE_TAR_MEMBERS
 
 type MountBuilder = Callable[[str, pathlib.Path], MountedCompany]
 
