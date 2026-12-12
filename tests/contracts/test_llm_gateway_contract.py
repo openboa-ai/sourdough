@@ -1642,3 +1642,235 @@ def test_streamed_truncated_tool_calls_aborted_and_sse_limit_errors_keep_spend()
         srv.shutdown()
         srv.server_close()
         th.join(timeout=3.0)
+
+
+def test_missing_usage_cache_creation_filtered_tools_encrypted_reasoning_and_pause_turn() -> None:
+    """Verify missing usage fails closed, cache_creation billed, filtered/pause_turn aborted."""
+    from sourdough.adapters.llm_gateway import DEFAULT_RATE_CARDS
+    from sourdough.foundation.errors import ServiceUnavailableError
+    from sourdough.foundation.types import CancellationToken
+
+    captured: list[dict[str, object]] = []
+    mode_q: list[str] = [
+        "openai_missing_usage",
+        "anthropic_cache_creation",
+        "chat_content_filter_tool",
+        "google_safety_tool",
+        "anthropic_pause_turn",
+        "openai_default_reasoning_include",
+        "json_fallback_cancel_during_delta",
+    ]
+
+    json_payloads: dict[str, dict[str, object]] = {
+        "openai_missing_usage": {
+            "choices": [{"message": {"role": "assistant", "content": "free?"}}],
+        },
+        "anthropic_cache_creation": {
+            "content": [{"type": "text", "text": "cached"}],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 100,
+                "cache_read_input_tokens": 200,
+                "cache_creation_input_tokens": 1000,
+                "output_tokens": 50,
+            },
+        },
+        "google_safety_tool": {
+            "candidates": [
+                {
+                    "content": {"parts": [{"functionCall": {"name": "run", "args": {}}}]},
+                    "finishReason": "SAFETY",
+                }
+            ],
+            "usageMetadata": {"promptTokenCount": 300, "candidatesTokenCount": 30},
+        },
+        "anthropic_pause_turn": {
+            "content": [{"type": "text", "text": "searching..."}],
+            "stop_reason": "pause_turn",
+            "usage": {
+                "input_tokens": 250,
+                "output_tokens": 60,
+                "server_tool_use": {"web_search_requests": 1},
+            },
+        },
+        "openai_default_reasoning_include": {
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+        },
+        "json_fallback_cancel_during_delta": {
+            "output": [
+                {"type": "message", "content": [{"type": "output_text", "text": "json fallback"}]}
+            ],
+            "usage": {"input_tokens": 1000, "output_tokens": 500},
+        },
+    }
+
+    class _EdgeHandler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            captured.append(json.loads(self.rfile.read(length).decode("utf-8")))
+            mode = mode_q.pop(0)
+            if mode == "chat_content_filter_tool":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                body = (
+                    b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1",'
+                    b'"function":{"name":"run","arguments":"{\\"a\\":1}"}}]}}]}\n\n'
+                    b'data: {"choices":[{"delta":{},"finish_reason":"content_filter"}]}\n\n'
+                    b'data: {"choices":[],"usage":{"prompt_tokens":200,"completion_tokens":40}}\n\n'
+                )
+                self.wfile.write(body)
+                self.wfile.flush()
+                return
+
+            raw = json.dumps(json_payloads[mode]).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _EdgeHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        gw = ProviderNativeLlmGateway(timeout_seconds=10.0)
+
+        # 1. Missing authoritative usage MUST fail closed rather than settling as $0.
+        with pytest.raises(ServiceUnavailableError) as usage_err:
+            asyncio.run(
+                gw.complete(
+                    LlmRequest(
+                        model="gpt-6-luna",
+                        messages=(LlmMessage(role="user", content="hi"),),
+                        adapter_kind="openai-compat",
+                        api_key="k",
+                        base_url=f"http://127.0.0.1:{port}/v1",
+                    )
+                )
+            )
+        assert usage_err.value.code == "llm_usage_missing"
+
+        # 2. Anthropic cache_creation_input_tokens billed at 1.25x ($3.75/1M on Sonnet 4).
+        r_cc = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="claude-sonnet-4",
+                    messages=(LlmMessage(role="user", content="cache"),),
+                    adapter_kind="anthropic-native",
+                    api_key="k",
+                    base_url=f"http://127.0.0.1:{port}/v1",
+                )
+            )
+        )
+        assert r_cc.input_tokens == 1300
+        assert r_cc.cost_micros == calculate_exact_cost_micros(
+            rate=DEFAULT_RATE_CARDS["claude-sonnet-4"],
+            input_tokens=1300,
+            output_tokens=50,
+            cached_input_tokens=200,
+            cache_creation_input_tokens=1000,
+        )
+
+        async def _noop(_chunk: str) -> None:
+            return
+
+        # 3. Chat Completions finish_reason='content_filter' suppresses tool calls, keeps spend.
+        r_cf = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="gpt-6-luna",
+                    messages=(LlmMessage(role="user", content="go"),),
+                    adapter_kind="openai-compat",
+                    api_key="k",
+                    base_url=f"http://127.0.0.1:{port}/v1",
+                ),
+                on_delta=_noop,
+            )
+        )
+        assert r_cf.aborted is True
+        assert r_cf.tool_calls == ()
+        assert r_cf.input_tokens == 200
+
+        # 4. Google finishReason='SAFETY' suppresses functionCall, keeps spend.
+        r_safe = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="gemini-2.5-flash",
+                    messages=(LlmMessage(role="user", content="go"),),
+                    adapter_kind="google-native",
+                    api_key="k",
+                    base_url=f"http://127.0.0.1:{port}/v1beta",
+                )
+            )
+        )
+        assert r_safe.aborted is True
+        assert r_safe.tool_calls == ()
+        assert r_safe.input_tokens == 300
+
+        # 5. Anthropic stop_reason='pause_turn' aborts cleanly preserving tokens & search fee.
+        r_pause = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="claude-sonnet-4",
+                    messages=(LlmMessage(role="user", content="search"),),
+                    adapter_kind="anthropic-native",
+                    api_key="k",
+                    base_url=f"http://127.0.0.1:{port}/v1",
+                )
+            )
+        )
+        assert r_pause.aborted is True
+        assert r_pause.native_search_calls == 1
+        assert r_pause.cost_micros > 10_000
+
+        # 6. OpenAI Responses requests reasoning.encrypted_content even with reasoning_effort=None.
+        r_inc = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="gpt-6-luna",
+                    messages=(LlmMessage(role="user", content="default effort"),),
+                    adapter_kind="openai-native",
+                    reasoning_effort=None,
+                    api_key="k",
+                    base_url=f"http://127.0.0.1:{port}/v1",
+                )
+            )
+        )
+        assert r_inc.text == "ok"
+        assert captured[-1].get("include") == ["reasoning.encrypted_content"]
+
+        # 7. Cancellation suspended inside JSON-fallback on_delta still preserves measured usage!
+        tok = CancellationToken()
+
+        async def _blocking_cancel_delta(_chunk: str) -> None:
+            tok.cancel("paused_in_delta")
+            await asyncio.sleep(5)
+
+        r_fb = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="gpt-6-luna",
+                    messages=(LlmMessage(role="user", content="fallback"),),
+                    adapter_kind="openai-native",
+                    api_key="k",
+                    base_url=f"http://127.0.0.1:{port}/v1",
+                ),
+                cancel_token=tok,
+                on_delta=_blocking_cancel_delta,
+            )
+        )
+        assert r_fb.aborted is True
+        assert r_fb.text == ""
+        assert r_fb.input_tokens == 1000
+        assert r_fb.output_tokens == 500
+        assert r_fb.cost_micros > 0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=3.0)

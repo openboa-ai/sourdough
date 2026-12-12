@@ -43,12 +43,13 @@ DEFAULT_NATIVE_SEARCH_INPUT_TOKENS_PER_CALL = 32_768
 
 @dataclass(frozen=True, slots=True)
 class ModelRateCard:
-    """Exact USD micro-units per 1M tokens (uncached/cached/output) and per native search call."""
+    """Exact USD micro-units per 1M tokens (uncached/cached/cache-write/output) and per search."""
 
     input_micros_per_1m: int
     output_micros_per_1m: int
     native_search_micros: int = 10_000
     cached_input_micros_per_1m: int | None = None
+    cache_creation_input_micros_per_1m: int | None = None
     native_search_input_tokens_per_call: int = DEFAULT_NATIVE_SEARCH_INPUT_TOKENS_PER_CALL
 
 
@@ -73,6 +74,7 @@ DEFAULT_RATE_CARDS: dict[str, ModelRateCard] = {
         input_micros_per_1m=3_000_000,
         output_micros_per_1m=15_000_000,
         cached_input_micros_per_1m=300_000,
+        cache_creation_input_micros_per_1m=3_750_000,
     ),
     "gemini-2.5-flash": ModelRateCard(
         input_micros_per_1m=300_000,
@@ -94,19 +96,27 @@ def calculate_exact_cost_micros(
     output_tokens: int,
     native_search_calls: int = 0,
     cached_input_tokens: int = 0,
+    cache_creation_input_tokens: int = 0,
 ) -> int:
     """Compute exact integer USD micro-units using `Decimal` `ROUND_CEILING` (`>= 1` if > 0)."""
     total_in = max(0, input_tokens)
-    cached_in = max(0, min(cached_input_tokens, total_in))
-    uncached_in = total_in - cached_in
+    cache_create_in = max(0, min(cache_creation_input_tokens, total_in))
+    cached_in = max(0, min(cached_input_tokens, total_in - cache_create_in))
+    uncached_in = total_in - cache_create_in - cached_in
     cached_rate = (
         rate.cached_input_micros_per_1m
         if rate.cached_input_micros_per_1m is not None
         else rate.input_micros_per_1m
     )
+    cache_create_rate = (
+        rate.cache_creation_input_micros_per_1m
+        if rate.cache_creation_input_micros_per_1m is not None
+        else (rate.input_micros_per_1m * 5 + 3) // 4
+    )
     in_cost = (
         Decimal(uncached_in) * Decimal(rate.input_micros_per_1m)
         + Decimal(cached_in) * Decimal(cached_rate)
+        + Decimal(cache_create_in) * Decimal(cache_create_rate)
     ) / Decimal(1_000_000)
     out_cost = (Decimal(max(0, output_tokens)) * Decimal(rate.output_micros_per_1m)) / Decimal(
         1_000_000,
@@ -186,11 +196,13 @@ class ProviderNativeLlmGateway:
         )
         # 1 token <= 1 UTF-8 byte in byte-fallback BPE tokenizers -> conservative upper bound.
         est_input_tokens = max(1, msg_bytes + tool_bytes + search_input_reserve)
+        cache_write_reserve = est_input_tokens if request.adapter_kind == "anthropic-native" else 0
         return calculate_exact_cost_micros(
             rate=rate,
             input_tokens=est_input_tokens,
             output_tokens=request.max_output_tokens,
             native_search_calls=search_calls,
+            cache_creation_input_tokens=cache_write_reserve,
         )
 
     async def complete(
@@ -370,13 +382,9 @@ class ProviderNativeLlmGateway:
             cancel_token=cancel_token,
             on_delta=on_delta,
         )
-        raw_usage = data.get("usage")
-        usage = raw_usage if isinstance(raw_usage, dict) else {}
-        in_tok = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
-        out_tok = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
-        in_details = usage.get("input_tokens_details") or usage.get("prompt_tokens_details")
-        cached_tok = (
-            int(in_details.get("cached_tokens") or 0) if isinstance(in_details, dict) else 0
+        is_aborted = data.get("_stream_aborted") is True or _is_openai_response_incomplete(data)
+        in_tok, out_tok, cached_tok = _extract_openai_usage(
+            data, require_authoritative=not is_aborted
         )
         search_calls = _count_openai_native_search_calls(data)
         cost_micros = calculate_exact_cost_micros(
@@ -386,7 +394,13 @@ class ProviderNativeLlmGateway:
             native_search_calls=search_calls,
             cached_input_tokens=cached_tok,
         )
-        if data.get("_stream_aborted") is True or _is_openai_response_incomplete(data):
+        _record_partial_usage(
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cached_input_tokens=cached_tok,
+            native_search_calls=search_calls,
+        )
+        if is_aborted:
             return LlmResponse(
                 text="",
                 tool_calls=(),
@@ -451,12 +465,10 @@ class ProviderNativeLlmGateway:
             cancel_token=cancel_token,
             on_delta=on_delta,
         )
-        raw_usage = data.get("usage")
-        usage = raw_usage if isinstance(raw_usage, dict) else {}
-        uncached_in = int(usage.get("input_tokens") or 0)
-        cached_tok = int(usage.get("cache_read_input_tokens") or 0)
-        in_tok = uncached_in + cached_tok
-        out_tok = int(usage.get("output_tokens") or 0)
+        is_aborted = data.get("_stream_aborted") is True or _is_anthropic_response_incomplete(data)
+        in_tok, out_tok, cached_tok, cache_create_tok = _extract_anthropic_usage(
+            data, require_authoritative=not is_aborted
+        )
         search_calls = _count_anthropic_native_search_calls(data)
         cost_micros = calculate_exact_cost_micros(
             rate=rate,
@@ -464,8 +476,16 @@ class ProviderNativeLlmGateway:
             output_tokens=out_tok,
             native_search_calls=search_calls,
             cached_input_tokens=cached_tok,
+            cache_creation_input_tokens=cache_create_tok,
         )
-        if data.get("_stream_aborted") is True or _is_anthropic_response_incomplete(data):
+        _record_partial_usage(
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cached_input_tokens=cached_tok,
+            cache_creation_input_tokens=cache_create_tok,
+            native_search_calls=search_calls,
+        )
+        if is_aborted:
             return LlmResponse(
                 text="",
                 tool_calls=(),
@@ -531,12 +551,9 @@ class ProviderNativeLlmGateway:
             cancel_token=cancel_token,
             on_delta=on_delta,
         )
-        raw_meta = data.get("usageMetadata")
-        meta = raw_meta if isinstance(raw_meta, dict) else {}
-        in_tok = int(meta.get("promptTokenCount") or 0)
-        cached_tok = int(meta.get("cachedContentTokenCount") or 0)
-        out_tok = int(meta.get("candidatesTokenCount") or 0) + int(
-            meta.get("thoughtsTokenCount") or 0
+        is_aborted = data.get("_stream_aborted") is True or _is_google_response_incomplete(data)
+        in_tok, out_tok, cached_tok = _extract_google_usage(
+            data, require_authoritative=not is_aborted
         )
         search_calls = _count_google_native_search_calls(data)
         cost_micros = calculate_exact_cost_micros(
@@ -546,7 +563,13 @@ class ProviderNativeLlmGateway:
             native_search_calls=search_calls,
             cached_input_tokens=cached_tok,
         )
-        if data.get("_stream_aborted") is True or _is_google_response_incomplete(data):
+        _record_partial_usage(
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cached_input_tokens=cached_tok,
+            native_search_calls=search_calls,
+        )
+        if is_aborted:
             return LlmResponse(
                 text="",
                 tool_calls=(),
@@ -604,6 +627,113 @@ _ACTIVE_PARTIAL_USAGE: contextvars.ContextVar[PartialStreamUsage | None] = conte
 )
 
 
+def _record_partial_usage(
+    *,
+    input_tokens: int,
+    output_tokens: int,
+    cached_input_tokens: int = 0,
+    cache_creation_input_tokens: int = 0,
+    native_search_calls: int = 0,
+) -> None:
+    partial = _ACTIVE_PARTIAL_USAGE.get()
+    if partial is None:
+        return
+    partial.input_tokens = max(partial.input_tokens, input_tokens)
+    partial.output_tokens = max(partial.output_tokens, output_tokens)
+    partial.cached_input_tokens = max(partial.cached_input_tokens, cached_input_tokens)
+    partial.cache_creation_input_tokens = max(
+        partial.cache_creation_input_tokens, cache_creation_input_tokens
+    )
+    partial.native_search_calls = max(partial.native_search_calls, native_search_calls)
+
+
+def _as_nonneg_int(val: object) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+        return val
+    return None
+
+
+def _extract_openai_usage(
+    data: Mapping[str, object],
+    *,
+    require_authoritative: bool,
+) -> tuple[int, int, int]:
+    raw_usage = data.get("usage")
+    if not isinstance(raw_usage, dict):
+        if require_authoritative:
+            raise ServiceUnavailableError(
+                "llm_usage_missing", "LLM response omitted authoritative token usage."
+            )
+        return 0, 0, 0
+    in_tok = _as_nonneg_int(raw_usage.get("input_tokens"))
+    if in_tok is None:
+        in_tok = _as_nonneg_int(raw_usage.get("prompt_tokens"))
+    out_tok = _as_nonneg_int(raw_usage.get("output_tokens"))
+    if out_tok is None:
+        out_tok = _as_nonneg_int(raw_usage.get("completion_tokens"))
+    if require_authoritative and (in_tok is None or out_tok is None):
+        raise ServiceUnavailableError(
+            "llm_usage_missing", "LLM response omitted authoritative token usage counts."
+        )
+    in_details = raw_usage.get("input_tokens_details") or raw_usage.get("prompt_tokens_details")
+    cached_tok = (
+        (_as_nonneg_int(in_details.get("cached_tokens")) or 0)
+        if isinstance(in_details, dict)
+        else 0
+    )
+    return in_tok or 0, out_tok or 0, cached_tok
+
+
+def _extract_anthropic_usage(
+    data: Mapping[str, object],
+    *,
+    require_authoritative: bool,
+) -> tuple[int, int, int, int]:
+    raw_usage = data.get("usage")
+    if not isinstance(raw_usage, dict):
+        if require_authoritative:
+            raise ServiceUnavailableError(
+                "llm_usage_missing", "Anthropic response omitted authoritative token usage."
+            )
+        return 0, 0, 0, 0
+    uncached_in = _as_nonneg_int(raw_usage.get("input_tokens"))
+    out_tok = _as_nonneg_int(raw_usage.get("output_tokens"))
+    if require_authoritative and (uncached_in is None or out_tok is None):
+        raise ServiceUnavailableError(
+            "llm_usage_missing", "Anthropic response omitted authoritative token usage counts."
+        )
+    cached_tok = _as_nonneg_int(raw_usage.get("cache_read_input_tokens")) or 0
+    cache_create_tok = _as_nonneg_int(raw_usage.get("cache_creation_input_tokens")) or 0
+    return (
+        (uncached_in or 0) + cached_tok + cache_create_tok,
+        out_tok or 0,
+        cached_tok,
+        cache_create_tok,
+    )
+
+
+def _extract_google_usage(
+    data: Mapping[str, object],
+    *,
+    require_authoritative: bool,
+) -> tuple[int, int, int]:
+    raw_meta = data.get("usageMetadata")
+    in_tok = (
+        _as_nonneg_int(raw_meta.get("promptTokenCount")) if isinstance(raw_meta, dict) else None
+    )
+    if not isinstance(raw_meta, dict) or in_tok is None:
+        if require_authoritative:
+            raise ServiceUnavailableError(
+                "llm_usage_missing", "Google response omitted authoritative usageMetadata."
+            )
+        return 0, 0, 0
+    cached_tok = _as_nonneg_int(raw_meta.get("cachedContentTokenCount")) or 0
+    out_tok = (_as_nonneg_int(raw_meta.get("candidatesTokenCount")) or 0) + (
+        _as_nonneg_int(raw_meta.get("thoughtsTokenCount")) or 0
+    )
+    return in_tok, out_tok, cached_tok
+
+
 def _aborted_response(
     *,
     rate: ModelRateCard | None = None,
@@ -616,6 +746,7 @@ def _aborted_response(
             output_tokens=partial_usage.output_tokens,
             native_search_calls=partial_usage.native_search_calls,
             cached_input_tokens=partial_usage.cached_input_tokens,
+            cache_creation_input_tokens=partial_usage.cache_creation_input_tokens,
         )
         return LlmResponse(
             text="",
@@ -795,6 +926,7 @@ def _build_openai_responses_payload(request: LlmRequest) -> dict[str, object]:
     payload: dict[str, object] = {
         "model": request.model,
         "store": False,
+        "include": ["reasoning.encrypted_content"],
         "max_output_tokens": request.max_output_tokens,
         "input": _serialize_openai_responses_input(request.messages),
         "tools": tools,
@@ -805,7 +937,6 @@ def _build_openai_responses_payload(request: LlmRequest) -> dict[str, object]:
     effort = _validate_reasoning_effort(request.reasoning_effort)
     if effort is not None and effort != "none":
         payload["reasoning"] = {"effort": effort}
-        payload["include"] = ["reasoning.encrypted_content"]
     return payload
 
 
@@ -1244,8 +1375,19 @@ def _has_incomplete_openai_function_call(output_items: object) -> bool:
     )
 
 
+_ALLOWED_CHAT_TOOL_FINISH_REASONS: frozenset[str] = frozenset(
+    {"stop", "tool_calls", "function_call"}
+)
+_ALLOWED_ANTHROPIC_TOOL_STOP_REASONS: frozenset[str] = frozenset(
+    {"end_turn", "tool_use", "stop_sequence"}
+)
+_ALLOWED_GOOGLE_TOOL_FINISH_REASONS: frozenset[str] = frozenset(
+    {"STOP", "FINISH_REASON_UNSPECIFIED"}
+)
+
+
 def _is_openai_response_incomplete(data: Mapping[str, object]) -> bool:
-    """Return True if OpenAI Responses or Chat Completions indicates an incomplete generation."""
+    """Return True if OpenAI Responses or Chat Completions indicates an incomplete/filtered turn."""
     status = data.get("status")
     if isinstance(status, str) and status in {"incomplete", "failed", "cancelled"}:
         return True
@@ -1254,8 +1396,10 @@ def _is_openai_response_incomplete(data: Mapping[str, object]) -> bool:
     choices = data.get("choices")
     if isinstance(choices, list) and choices and isinstance(choices[0], dict):
         msg = choices[0].get("message")
+        finish_reason = choices[0].get("finish_reason")
         if (
-            choices[0].get("finish_reason") == "length"
+            finish_reason is not None
+            and finish_reason not in _ALLOWED_CHAT_TOOL_FINISH_REASONS
             and isinstance(msg, dict)
             and msg.get("tool_calls")
         ):
@@ -1264,8 +1408,11 @@ def _is_openai_response_incomplete(data: Mapping[str, object]) -> bool:
 
 
 def _is_anthropic_response_incomplete(data: Mapping[str, object]) -> bool:
-    """Return True if Anthropic stopped due to max_tokens while emitting tool_use blocks."""
-    if data.get("stop_reason") != "max_tokens":
+    """Return True if Anthropic paused a search turn or stopped abnormally with tool_use blocks."""
+    stop_reason = data.get("stop_reason")
+    if stop_reason == "pause_turn":
+        return True
+    if stop_reason is None or stop_reason in _ALLOWED_ANTHROPIC_TOOL_STOP_REASONS:
         return False
     blocks = data.get("content")
     return isinstance(blocks, list) and any(
@@ -1274,14 +1421,14 @@ def _is_anthropic_response_incomplete(data: Mapping[str, object]) -> bool:
 
 
 def _is_google_response_incomplete(data: Mapping[str, object]) -> bool:
-    """Return True if Google stopped with a truncated/malformed tool-call finishReason."""
+    """Return True if Google stopped with a truncated, malformed, or filtered tool-call reason."""
     cands = data.get("candidates")
     if not isinstance(cands, list) or not cands or not isinstance(cands[0], dict):
         return False
     reason = cands[0].get("finishReason")
     if reason in {"MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL"}:
         return True
-    if reason != "MAX_TOKENS":
+    if reason is None or reason in _ALLOWED_GOOGLE_TOOL_FINISH_REASONS:
         return False
     content = cands[0].get("content")
     parts = content.get("parts") if isinstance(content, dict) else None

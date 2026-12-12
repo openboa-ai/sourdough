@@ -24,6 +24,7 @@ class PartialStreamUsage:
     input_tokens: int = 0
     output_tokens: int = 0
     cached_input_tokens: int = 0
+    cache_creation_input_tokens: int = 0
     native_search_calls: int = 0
 
     def has_usage(self) -> bool:
@@ -61,11 +62,13 @@ def _sync_anthropic_usage(
         return
     uncached = _nonneg_int(usage.get("input_tokens"))
     cached = _nonneg_int(usage.get("cache_read_input_tokens"))
+    cache_create = _nonneg_int(usage.get("cache_creation_input_tokens"))
     out_tok = _nonneg_int(usage.get("output_tokens"))
     srv = usage.get("server_tool_use")
     srv_searches = _nonneg_int(srv.get("web_search_requests")) if isinstance(srv, dict) else 0
-    partial.input_tokens = max(partial.input_tokens, uncached + cached)
+    partial.input_tokens = max(partial.input_tokens, uncached + cached + cache_create)
     partial.cached_input_tokens = max(partial.cached_input_tokens, cached)
+    partial.cache_creation_input_tokens = max(partial.cache_creation_input_tokens, cache_create)
     partial.output_tokens = max(partial.output_tokens, out_tok)
     partial.native_search_calls = max(partial.native_search_calls, srv_searches, search_blocks)
 
