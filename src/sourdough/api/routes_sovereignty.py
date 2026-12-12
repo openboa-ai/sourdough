@@ -65,8 +65,6 @@ from sourdough.platform.sovereignty import (
     create_pairing_invite,
     get_company,
     get_member,
-    list_devices,
-    list_members,
     redeem_pairing_invite,
     revoke_device,
     revoke_member,
@@ -92,7 +90,8 @@ if TYPE_CHECKING:
 
     from starlette.types import Receive, Scope, Send
 
-    from sourdough.api.context import MountedCompany
+    from sourdough.api.auth_deps import VerifiedRequestContext
+    from sourdough.api.context import MountedCompany, NodeRuntime
     from sourdough.company.monitor import BusEvent
     from sourdough.foundation.clock import Clock
     from sourdough.platform.db.runtime import SqlWriteHandle
@@ -102,6 +101,26 @@ _OWNER_ONLY: frozenset[MemberRole] = frozenset({"owner"})
 _OPERATOR_OR_OWNER: frozenset[MemberRole] = frozenset({"owner", "operator"})
 
 sovereignty_router = APIRouter(prefix="/api/v1/companies/{company_id}", tags=["sovereignty"])
+
+
+def _auth_owner_step_up(
+    tx: SqlWriteHandle,
+    mounted: MountedCompany,
+    node: NodeRuntime,
+    ctx: VerifiedRequestContext,
+) -> AuthenticatedCaller:
+    return authenticate_company_in_tx(
+        tx, mounted=mounted, node=node, ctx=ctx, required_roles=_OWNER_ONLY, require_step_up=True
+    )
+
+
+def _parse_keyset_cursor(cursor: str | None) -> tuple[str, str] | None:
+    if cursor is None:
+        return None
+    ts, sep, eid = cursor.partition("|")
+    if not sep or not ts or not eid:
+        raise ValidationError("invalid_cursor", f"Malformed pagination cursor: {cursor!r}")
+    return ts, eid
 
 
 def _audit_member(
@@ -127,11 +146,15 @@ def _audit_member(
     )
 
 
+def _load_ctx(request: Request, company_id: str) -> tuple[NodeRuntime, MountedCompany]:
+    node = get_node(request)
+    return node, get_mounted_or_404(node, company_id)
+
+
 @sovereignty_router.get("", response_model=CompanySummaryDto)
 async def get_company_detail(company_id: str, request: Request) -> CompanySummaryDto:
     """Return company summary, `node_public_key_ed25519`, and authoritative 3-state Presence."""
-    node = get_node(request)
-    mounted = get_mounted_or_404(node, company_id)
+    node, mounted = _load_ctx(request, company_id)
     ctx = await read_verified_context(request)
     with mounted.db.write_tx() as tx:
         authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
@@ -147,16 +170,12 @@ async def get_briefing(
     since: str | None = Query(default=None),
 ) -> JSONResponse:
     """Compute `$0`-LLM time-compressed `Since Last Visit` briefing and 4 honest vital signs."""
-    node = get_node(request)
-    mounted = get_mounted_or_404(node, company_id)
+    node, mounted = _load_ctx(request, company_id)
     ctx = await read_verified_context(request)
     with mounted.db.write_tx() as tx:
         caller = authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
         briefing = compute_briefing(
-            tx,
-            member_id=caller.member.member_id,
-            clock=node.clock,
-            since_override=since,
+            tx, member_id=caller.member.member_id, clock=node.clock, since_override=since
         )
     return JSONResponse(content=briefing)
 
@@ -168,16 +187,12 @@ async def post_briefing_ack(
     body: BriefingAckRequest,
 ) -> BriefingAckResponse:
     """Advance caller's `members.last_visited_at` clamped <= now() (permitted while paused)."""
-    node = get_node(request)
-    mounted = get_mounted_or_404(node, company_id)
+    node, mounted = _load_ctx(request, company_id)
     ctx = await read_verified_context(request)
     with mounted.db.write_tx() as tx:
         caller = authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
         visited = ack_briefing(
-            tx,
-            member_id=caller.member.member_id,
-            ack_at=body.ack_at,
-            clock=node.clock,
+            tx, member_id=caller.member.member_id, ack_at=body.ack_at, clock=node.clock
         )
     return BriefingAckResponse(last_visited_at=visited)
 
@@ -189,8 +204,7 @@ async def post_pause_company(
     body: PauseCompanyRequest,
 ) -> CompanySummaryDto:
     """Activate instant 0ms Company Pause kill switch."""
-    node = get_node(request)
-    mounted = get_mounted_or_404(node, company_id)
+    node, mounted = _load_ctx(request, company_id)
     ctx = await read_verified_context(request)
     with mounted.db.write_tx() as tx:
         caller = authenticate_company_in_tx(
@@ -219,29 +233,17 @@ async def post_resume_company(
     body: ResumeCompanyRequest,
 ) -> CompanySummaryDto:
     """Resume paused company (owner signed step-up; blocked 503 if `--execution-suspended`)."""
-    node = get_node(request)
+    node, mounted = _load_ctx(request, company_id)
     if node.config.execution_suspended:
         raise ServiceUnavailableError(
             "execution_suspended",
             "Node is running in --execution-suspended maintenance/export-only mode.",
         )
-    mounted = get_mounted_or_404(node, company_id)
     ctx = await read_verified_context(request)
     with mounted.db.write_tx() as tx:
-        caller = authenticate_company_in_tx(
-            tx,
-            mounted=mounted,
-            node=node,
-            ctx=ctx,
-            required_roles=_OWNER_ONLY,
-            require_step_up=True,
-        )
+        caller = _auth_owner_step_up(tx, mounted, node, ctx)
         comp = resume_company_use_case(
-            tx,
-            caller=caller,
-            reason=body.reason,
-            trace_id=ctx.trace_id,
-            clock=node.clock,
+            tx, caller=caller, reason=body.reason, trace_id=ctx.trace_id, clock=node.clock
         )
         pres = compute_presence(tx, clock=node.clock)
     mounted.event_bus.publish("company.resumed", {"company_id": company_id})
@@ -270,41 +272,31 @@ def _assert_export_mode_ready(mounted: MountedCompany, *, mode: str) -> None:
             )
 
 
-@sovereignty_router.get("/export")
-async def get_company_export(
+async def _run_export_with_slot(
+    *,
+    node: NodeRuntime,
+    mounted: MountedCompany,
     company_id: str,
-    request: Request,
-    mode: str = Query(default="declarative"),
-) -> Response:
-    """Export portable `.tar.gz` bundle (`declarative` or paused-only `snapshot`)."""
-    node = get_node(request)
-    mounted = get_mounted_or_404(node, company_id)
-    ctx = await read_verified_context(request)
-    with mounted.db.write_tx() as tx:
-        authenticate_company_in_tx(
-            tx, mounted=mounted, node=node, ctx=ctx, required_roles=_OWNER_ONLY
+    mode: str,
+    tmp_dir: pathlib.Path,
+) -> pathlib.Path:
+    try:
+        export_task = asyncio.create_task(
+            asyncio.to_thread(
+                export_company_bundle_to_file,
+                company_id=company_id,
+                db=mounted.db,
+                git=mounted.git,
+                mode=mode,
+                tmp_dir=tmp_dir,
+                clock=node.clock,
+                blob_store=mounted.blob_store,
+                max_bundle_bytes=node.config.max_import_bundle_bytes,
+            )
         )
-    _assert_export_mode_ready(mounted, mode=mode)
-    if not node.try_acquire_export_slot():
-        raise RateLimitError(
-            "export_concurrency_limit_exceeded",
-            "Too many concurrent company exports in progress on this node; retry shortly.",
-        )
-    tmp_dir = pathlib.Path(node.config.data_dir) / "tmp"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    export_task = asyncio.create_task(
-        asyncio.to_thread(
-            export_company_bundle_to_file,
-            company_id=company_id,
-            db=mounted.db,
-            git=mounted.git,
-            mode=mode,
-            tmp_dir=tmp_dir,
-            clock=node.clock,
-            blob_store=mounted.blob_store,
-            max_bundle_bytes=node.config.max_import_bundle_bytes,
-        )
-    )
+    except BaseException:
+        node.release_export_slot()
+        raise
 
     def _cleanup_orphan(done_task: asyncio.Task[pathlib.Path]) -> None:
         if not done_task.cancelled() and done_task.exception() is None:
@@ -312,13 +304,39 @@ async def get_company_export(
         node.release_export_slot()
 
     try:
-        bundle_path = await asyncio.shield(export_task)
+        return await asyncio.shield(export_task)
     except asyncio.CancelledError:
         export_task.add_done_callback(_cleanup_orphan)
         raise
     except BaseException:
         node.release_export_slot()
         raise
+
+
+@sovereignty_router.get("/export")
+async def get_company_export(
+    company_id: str,
+    request: Request,
+    mode: str = Query(default="declarative"),
+) -> Response:
+    """Export portable `.tar.gz` bundle (`declarative` or paused-only `snapshot`)."""
+    node, mounted = _load_ctx(request, company_id)
+    ctx = await read_verified_context(request)
+    with mounted.db.write_tx() as tx:
+        authenticate_company_in_tx(
+            tx, mounted=mounted, node=node, ctx=ctx, required_roles=_OWNER_ONLY
+        )
+    _assert_export_mode_ready(mounted, mode=mode)
+    tmp_dir = pathlib.Path(node.config.data_dir) / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    if not node.try_acquire_export_slot():
+        raise RateLimitError(
+            "export_concurrency_limit_exceeded",
+            "Too many concurrent company exports in progress on this node; retry shortly.",
+        )
+    bundle_path = await _run_export_with_slot(
+        node=node, mounted=mounted, company_id=company_id, mode=mode, tmp_dir=tmp_dir
+    )
 
     cleaned = False
 
@@ -349,19 +367,11 @@ async def get_company_export(
 @sovereignty_router.delete("", status_code=202)
 async def delete_company_route(company_id: str, request: Request) -> JSONResponse:
     """Irreversibly delete company (`owner` step-up + `X-Confirm-Company-Slug`)."""
-    node = get_node(request)
-    mounted = get_mounted_or_404(node, company_id)
+    node, mounted = _load_ctx(request, company_id)
     ctx = await read_verified_context(request)
     sandboxes: list[str] = []
     with mounted.db.write_tx() as tx:
-        caller = authenticate_company_in_tx(
-            tx,
-            mounted=mounted,
-            node=node,
-            ctx=ctx,
-            required_roles=_OWNER_ONLY,
-            require_step_up=True,
-        )
+        caller = _auth_owner_step_up(tx, mounted, node, ctx)
         deleted = delete_company_use_case(
             tx,
             caller=caller,
@@ -468,8 +478,7 @@ async def _iter_sse_frames(
 @sovereignty_router.get("/events")
 async def stream_company_events(company_id: str, request: Request) -> StreamingResponse:
     """Signed `fetch()` ephemeral SSE stream tearing down immediately on revocation."""
-    node = get_node(request)
-    mounted = get_mounted_or_404(node, company_id)
+    node, mounted = _load_ctx(request, company_id)
     ctx = await read_verified_context(request)
     with mounted.db.write_tx() as tx:
         caller = authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
@@ -507,8 +516,7 @@ async def post_auth_challenge(
     body: StepUpChallengeRequest,
 ) -> StepUpChallengeResponse:
     """Mint a 60s single-use owner step-up challenge bound to an exact mutation."""
-    node = get_node(request)
-    mounted = get_mounted_or_404(node, company_id)
+    node, mounted = _load_ctx(request, company_id)
     ctx = await read_verified_context(request)
     with mounted.db.write_tx() as tx:
         caller = authenticate_company_in_tx(
@@ -538,8 +546,7 @@ async def post_pair_redeem(
     body: PairRedeemRequest,
 ) -> JSONResponse:
     """Redeem single-use pairing invite token with `sourdough-pair-v1` Ed25519 PoP."""
-    node = get_node(request)
-    mounted = get_mounted_or_404(node, company_id)
+    node, mounted = _load_ctx(request, company_id)
     token_sha = sha256_hex(body.token.strip())
     pop_payload = canonical_pair_signing_payload(
         company_id=company_id,
@@ -589,8 +596,7 @@ async def post_owner_recover(
     body: RecoverOwnerRequest,
 ) -> JSONResponse:
     """Redeem offline Owner Recovery Key (`sourdough-recover-v1`)."""
-    node = get_node(request)
-    mounted = get_mounted_or_404(node, company_id)
+    node, mounted = _load_ctx(request, company_id)
     raw_body = await request.body()
     ts = (request.headers.get("x-sourdough-timestamp") or "").strip()
     nonce = (request.headers.get("x-sourdough-nonce") or "").strip()
@@ -630,18 +636,10 @@ async def post_rotate_recovery_key(
     body: RotateRecoveryKeyRequest,
 ) -> JSONResponse:
     """Atomically rotate `company.owner_recovery_key_sha256` (owner step-up)."""
-    node = get_node(request)
-    mounted = get_mounted_or_404(node, company_id)
+    node, mounted = _load_ctx(request, company_id)
     ctx = await read_verified_context(request)
     with mounted.db.write_tx() as tx:
-        caller = authenticate_company_in_tx(
-            tx,
-            mounted=mounted,
-            node=node,
-            ctx=ctx,
-            required_roles=_OWNER_ONLY,
-            require_step_up=True,
-        )
+        caller = _auth_owner_step_up(tx, mounted, node, ctx)
         ver = rotate_owner_recovery(
             tx,
             caller=caller,
@@ -655,8 +653,7 @@ async def post_rotate_recovery_key(
 @sovereignty_router.get("/relay")
 async def get_relay_config(company_id: str, request: Request) -> JSONResponse:
     """Inspect company E2EE Relay attachment and node public identity."""
-    node = get_node(request)
-    mounted = get_mounted_or_404(node, company_id)
+    node, mounted = _load_ctx(request, company_id)
     ctx = await read_verified_context(request)
     with mounted.db.write_tx() as tx:
         authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
@@ -678,19 +675,11 @@ async def put_relay_config(
     body: RelayConfigRequest,
 ) -> JSONResponse:
     """Configure outbound E2EE Relay URL (owner step-up)."""
-    node = get_node(request)
-    mounted = get_mounted_or_404(node, company_id)
+    node, mounted = _load_ctx(request, company_id)
     ctx = await read_verified_context(request)
     relay_url = body.relay_url.strip()
     with mounted.db.write_tx() as tx:
-        caller = authenticate_company_in_tx(
-            tx,
-            mounted=mounted,
-            node=node,
-            ctx=ctx,
-            required_roles=_OWNER_ONLY,
-            require_step_up=True,
-        )
+        caller = _auth_owner_step_up(tx, mounted, node, ctx)
         if not relay_url.startswith(("wss://", "https://")):
             raise ValidationError("invalid_relay_url", "relay_url must use wss:// or https://.")
         tx.execute(
@@ -720,8 +709,7 @@ async def put_relay_config(
 @sovereignty_router.delete("/relay")
 async def delete_relay_config(company_id: str, request: Request) -> JSONResponse:
     """Detach outbound E2EE Relay transport."""
-    node = get_node(request)
-    mounted = get_mounted_or_404(node, company_id)
+    node, mounted = _load_ctx(request, company_id)
     ctx = await read_verified_context(request)
     with mounted.db.write_tx() as tx:
         caller = authenticate_company_in_tx(
@@ -742,18 +730,10 @@ async def post_relay_claim_proof(
     body: RelayClaimProofRequest,
 ) -> RelayClaimProofResponse:
     """Sign `"sourdough-relay-claim-v1"` PoP with server-only `node.key` (owner step-up)."""
-    node = get_node(request)
-    mounted = get_mounted_or_404(node, company_id)
+    node, mounted = _load_ctx(request, company_id)
     ctx = await read_verified_context(request)
     with mounted.db.write_tx() as tx:
-        authenticate_company_in_tx(
-            tx,
-            mounted=mounted,
-            node=node,
-            ctx=ctx,
-            required_roles=_OWNER_ONLY,
-            require_step_up=True,
-        )
+        _auth_owner_step_up(tx, mounted, node, ctx)
         comp = get_company(tx)
     payload = canonical_relay_claim_payload(
         relay_host=body.relay_host,
@@ -774,16 +754,32 @@ async def post_relay_claim_proof(
 
 
 @sovereignty_router.get("/members", response_model=PagedListResponse)
-async def get_members_route(company_id: str, request: Request) -> PagedListResponse:
-    """List company members."""
-    node = get_node(request)
-    mounted = get_mounted_or_404(node, company_id)
+async def get_members_route(
+    company_id: str,
+    request: Request,
+    cursor: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> PagedListResponse:
+    """List cursor-paginated company members."""
+    node, mounted = _load_ctx(request, company_id)
     ctx = await read_verified_context(request)
+    cur = _parse_keyset_cursor(cursor)
+    where = "WHERE (created_at > ? OR (created_at = ? AND member_id > ?)) " if cur else ""
+    params: tuple[str | int, ...] = (cur[0], cur[0], cur[1], limit + 1) if cur else (limit + 1,)
+    sql = (
+        f"SELECT member_id, created_at FROM members {where}"
+        "ORDER BY created_at ASC, member_id ASC LIMIT ?;"
+    )
     with mounted.db.write_tx() as tx:
         authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
-        page = list_members(tx)
-        items = [member_to_dict(m) for m in page.items]
-    return PagedListResponse(items=items, has_more=page.has_more)
+        page = tx.fetch_bounded(sql, params, max_rows=limit)
+        items = [member_to_dict(get_member(tx, str(r["member_id"]))) for r in page.items]
+    next_cursor = (
+        f"{page.items[-1]['created_at']!s}|{page.items[-1]['member_id']!s}"
+        if (page.has_more and page.items)
+        else None
+    )
+    return PagedListResponse(items=items, next_cursor=next_cursor, has_more=page.has_more)
 
 
 @sovereignty_router.patch("/members/{member_id}")
@@ -794,18 +790,10 @@ async def patch_member_route(
     body: UpdateMemberRequest,
 ) -> JSONResponse:
     """Update member display name or role (owner step-up; enforces last-owner invariant)."""
-    node = get_node(request)
-    mounted = get_mounted_or_404(node, company_id)
+    node, mounted = _load_ctx(request, company_id)
     ctx = await read_verified_context(request)
     with mounted.db.write_tx() as tx:
-        caller = authenticate_company_in_tx(
-            tx,
-            mounted=mounted,
-            node=node,
-            ctx=ctx,
-            required_roles=_OWNER_ONLY,
-            require_step_up=True,
-        )
+        caller = _auth_owner_step_up(tx, mounted, node, ctx)
         if body.display_name is not None:
             clean_name = body.display_name.strip()
             if not clean_name:
@@ -830,34 +818,54 @@ async def delete_member_route(
     request: Request,
 ) -> JSONResponse:
     """Soft-revoke member and cascade revocation to devices and open invites (owner step-up)."""
-    node = get_node(request)
-    mounted = get_mounted_or_404(node, company_id)
+    node, mounted = _load_ctx(request, company_id)
     ctx = await read_verified_context(request)
     with mounted.db.write_tx() as tx:
-        caller = authenticate_company_in_tx(
-            tx,
-            mounted=mounted,
-            node=node,
-            ctx=ctx,
-            required_roles=_OWNER_ONLY,
-            require_step_up=True,
-        )
+        caller = _auth_owner_step_up(tx, mounted, node, ctx)
         revoked = revoke_member(tx, member_id=member_id, clock=node.clock)
         _audit_member(tx, caller, "member.revoked", member_id, ctx.trace_id, node.clock)
     return JSONResponse(content=member_to_dict(revoked))
 
 
 @sovereignty_router.get("/devices", response_model=PagedListResponse)
-async def get_devices_route(company_id: str, request: Request) -> PagedListResponse:
-    """List paired Ed25519 devices inside the company."""
-    node = get_node(request)
-    mounted = get_mounted_or_404(node, company_id)
+async def get_devices_route(
+    company_id: str,
+    request: Request,
+    cursor: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> PagedListResponse:
+    """List cursor-paginated paired Ed25519 devices inside the company."""
+    node, mounted = _load_ctx(request, company_id)
     ctx = await read_verified_context(request)
+    cur = _parse_keyset_cursor(cursor)
+    where = "WHERE (created_at > ? OR (created_at = ? AND device_id > ?)) " if cur else ""
+    params: tuple[str | int, ...] = (cur[0], cur[0], cur[1], limit + 1) if cur else (limit + 1,)
+    sql = f"SELECT * FROM member_devices {where}ORDER BY created_at ASC, device_id ASC LIMIT ?;"
     with mounted.db.write_tx() as tx:
         authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
-        page = list_devices(tx)
-        items = [device_to_dict(d) for d in page.items]
-    return PagedListResponse(items=items, has_more=page.has_more)
+        page = tx.fetch_bounded(sql, params, max_rows=limit)
+    items: list[dict[str, object]] = [
+        {
+            "device_id": str(r["device_id"]),
+            "member_id": str(r["member_id"]),
+            "name": str(r["name"]),
+            "kind": str(r["kind"]),
+            "public_key_ed25519": str(r["public_key_ed25519"]),
+            "key_fingerprint_sha256": str(r["key_fingerprint_sha256"]),
+            "step_up_capable": bool(r["step_up_capable"]),
+            "step_up_credential_kind": str(r["step_up_credential_kind"]),
+            "last_used_at": r["last_used_at"],
+            "revoked_at": r["revoked_at"],
+            "created_at": str(r["created_at"]),
+        }
+        for r in page.items
+    ]
+    next_cursor = (
+        f"{page.items[-1]['created_at']!s}|{page.items[-1]['device_id']!s}"
+        if (page.has_more and page.items)
+        else None
+    )
+    return PagedListResponse(items=items, next_cursor=next_cursor, has_more=page.has_more)
 
 
 @sovereignty_router.delete("/devices/{device_id}")
@@ -867,8 +875,7 @@ async def delete_device_route(
     request: Request,
 ) -> JSONResponse:
     """Soft-revoke a paired device (owner step-up required for another member's device)."""
-    node = get_node(request)
-    mounted = get_mounted_or_404(node, company_id)
+    node, mounted = _load_ctx(request, company_id)
     ctx = await read_verified_context(request)
     with mounted.db.write_tx() as tx:
         caller = authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
@@ -890,36 +897,43 @@ async def delete_device_route(
     return JSONResponse(content=device_to_dict(revoked))
 
 
+_INVITE_FIELDS: tuple[str, ...] = (
+    "invite_id",
+    "target_member_id",
+    "invited_role",
+    "invited_display_name",
+    "created_by_member_id",
+    "expires_at",
+    "consumed_at",
+    "revoked_at",
+    "created_at",
+)
+
+
 @sovereignty_router.get("/pairing-invites", response_model=PagedListResponse)
-async def get_invites_route(company_id: str, request: Request) -> PagedListResponse:
-    """List pairing invites (metadata only; never exposing raw tokens)."""
-    node = get_node(request)
-    mounted = get_mounted_or_404(node, company_id)
+async def get_invites_route(
+    company_id: str,
+    request: Request,
+    cursor: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> PagedListResponse:
+    """List cursor-paginated pairing invites (metadata only; never exposing raw tokens)."""
+    node, mounted = _load_ctx(request, company_id)
     ctx = await read_verified_context(request)
+    cur = _parse_keyset_cursor(cursor)
+    where = "WHERE (created_at < ? OR (created_at = ? AND invite_id < ?)) " if cur else ""
+    params: tuple[str | int, ...] = (cur[0], cur[0], cur[1], limit + 1) if cur else (limit + 1,)
+    sql = f"SELECT * FROM pairing_invites {where}ORDER BY created_at DESC, invite_id DESC LIMIT ?;"
     with mounted.db.write_tx() as tx:
         authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
-        page = tx.fetch_bounded(
-            "SELECT * FROM pairing_invites ORDER BY created_at DESC;",
-            max_rows=100,
-        )
-    items: list[dict[str, object]] = [
-        {
-            k: r[k]
-            for k in (
-                "invite_id",
-                "target_member_id",
-                "invited_role",
-                "invited_display_name",
-                "created_by_member_id",
-                "expires_at",
-                "consumed_at",
-                "revoked_at",
-                "created_at",
-            )
-        }
-        for r in page.items
-    ]
-    return PagedListResponse(items=items, has_more=page.has_more)
+        page = tx.fetch_bounded(sql, params, max_rows=limit)
+    items: list[dict[str, object]] = [{k: r[k] for k in _INVITE_FIELDS} for r in page.items]
+    next_cursor = (
+        f"{page.items[-1]['created_at']!s}|{page.items[-1]['invite_id']!s}"
+        if (page.has_more and page.items)
+        else None
+    )
+    return PagedListResponse(items=items, next_cursor=next_cursor, has_more=page.has_more)
 
 
 @sovereignty_router.post("/pairing-invites", status_code=201)
@@ -929,8 +943,7 @@ async def post_invite_route(
     body: CreatePairingInviteRequest,
 ) -> JSONResponse:
     """Create a short-TTL single-use pairing invite (owner step-up for owners & team invites)."""
-    node = get_node(request)
-    mounted = get_mounted_or_404(node, company_id)
+    node, mounted = _load_ctx(request, company_id)
     ctx = await read_verified_context(request)
     with mounted.db.write_tx() as tx:
         caller = authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
@@ -966,8 +979,7 @@ async def post_invite_route(
 @sovereignty_router.delete("/pairing-invites/{invite_id}")
 async def delete_invite_route(company_id: str, invite_id: str, request: Request) -> JSONResponse:
     """Revoke an unconsumed pairing invite immediately (permitted while paused)."""
-    node = get_node(request)
-    mounted = get_mounted_or_404(node, company_id)
+    node, mounted = _load_ctx(request, company_id)
     ctx = await read_verified_context(request)
     with mounted.db.write_tx() as tx:
         caller = authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
