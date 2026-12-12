@@ -222,6 +222,28 @@ async def post_resume_company(
     return company_to_summary_dto(comp, pres)
 
 
+def _assert_export_mode_ready(mounted: MountedCompany, *, mode: str) -> None:
+    if mode not in {"declarative", "snapshot"}:
+        raise ValidationError("invalid_export_mode", f"Unsupported export mode: {mode!r}")
+    if mode != "snapshot":
+        return
+    with mounted.db.read_conn() as ro:
+        if not get_company(ro).paused:
+            raise ConflictError(
+                "snapshot_requires_pause",
+                "Pause the company before exporting a lossless SQLite snapshot.",
+            )
+        inflight = ro.fetchone(
+            "SELECT 1 AS hit FROM external_actions "
+            "WHERE status IN ('executing', 'unknown') LIMIT 1;",
+        )
+        if inflight is not None:
+            raise ConflictError(
+                "active_external_actions_unresolved",
+                "Reconcile executing or unknown actions before exporting a snapshot.",
+            )
+
+
 @sovereignty_router.get("/export")
 async def get_company_export(
     company_id: str,
@@ -236,24 +258,7 @@ async def get_company_export(
         authenticate_company_in_tx(
             tx, mounted=mounted, node=node, ctx=ctx, required_roles=_OWNER_ONLY
         )
-        if mode not in {"declarative", "snapshot"}:
-            raise ValidationError("invalid_export_mode", f"Unsupported export mode: {mode!r}")
-        if mode == "snapshot":
-            comp = get_company(tx)
-            if not comp.paused:
-                raise ConflictError(
-                    "snapshot_requires_pause",
-                    "Pause the company before exporting a lossless SQLite snapshot.",
-                )
-            inflight = tx.fetchone(
-                "SELECT 1 AS hit FROM external_actions "
-                "WHERE status IN ('executing', 'unknown') LIMIT 1;",
-            )
-            if inflight is not None:
-                raise ConflictError(
-                    "active_external_actions_unresolved",
-                    "Reconcile executing or unknown actions before exporting a snapshot.",
-                )
+    _assert_export_mode_ready(mounted, mode=mode)
     if not node.try_acquire_export_slot():
         raise RateLimitError(
             "export_concurrency_limit_exceeded",
@@ -262,7 +267,8 @@ async def get_company_export(
     tmp_dir = pathlib.Path(node.config.data_dir) / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     try:
-        bundle_path = export_company_bundle_to_file(
+        bundle_path = await asyncio.to_thread(
+            export_company_bundle_to_file,
             company_id=company_id,
             db=mounted.db,
             git=mounted.git,
@@ -272,22 +278,31 @@ async def get_company_export(
             blob_store=mounted.blob_store,
             max_bundle_bytes=node.config.max_import_bundle_bytes,
         )
-    except Exception:
+    except BaseException:
         node.release_export_slot()
         raise
+
+    cleaned = False
+
+    def _cleanup_export_once() -> None:
+        nonlocal cleaned
+        if not cleaned:
+            cleaned = True
+            bundle_path.unlink(missing_ok=True)
+            node.release_export_slot()
 
     async def _stream_export_file() -> AsyncIterator[bytes]:
         try:
             with bundle_path.open("rb") as fh:
-                while chunk := fh.read(65_536):
+                while chunk := await asyncio.to_thread(fh.read, 65_536):
                     yield chunk
         finally:
-            bundle_path.unlink(missing_ok=True)
-            node.release_export_slot()
+            _cleanup_export_once()
 
     disp = f'attachment; filename="sourdough-{company_id}-{mode}.tar.gz"'
-    return StreamingResponse(
+    return _ManagedStreamResponse(
         _stream_export_file(),
+        on_finish=_cleanup_export_once,
         media_type="application/gzip",
         headers={"Content-Disposition": disp, "X-Content-Type-Options": "nosniff"},
     )
@@ -299,6 +314,7 @@ async def delete_company_route(company_id: str, request: Request) -> JSONRespons
     node = get_node(request)
     mounted = get_mounted_or_404(node, company_id)
     ctx = await read_verified_context(request)
+    sandboxes: list[str] = []
     with mounted.db.write_tx() as tx:
         caller = authenticate_company_in_tx(
             tx,
@@ -314,7 +330,10 @@ async def delete_company_route(company_id: str, request: Request) -> JSONRespons
             confirm_slug=ctx.headers.confirm_slug,
             trace_id=ctx.trace_id,
             clock=node.clock,
+            sandboxes_to_destroy=sandboxes,
         )
+    if sandboxes:
+        await node.destroy_sandboxes(company_id, tuple(dict.fromkeys(sandboxes)))
     node.schedule_company_purge(company_id)
     return JSONResponse(
         status_code=202,
@@ -342,12 +361,12 @@ def _is_sse_caller_still_active(mounted: MountedCompany, *, device_id: str, memb
 _SSE_KEEPALIVE_SECONDS = 15.0
 
 
-class _BoundedSseResponse(StreamingResponse):
-    """StreamingResponse that guarantees SSE slot release even on pre-iteration client abort."""
+class _ManagedStreamResponse(StreamingResponse):
+    """StreamingResponse guaranteeing slot/temp cleanup even on pre-iteration client abort."""
 
     def __init__(
         self,
-        content: AsyncIterator[str],
+        content: AsyncIterator[str] | AsyncIterator[bytes],
         *,
         on_finish: Callable[[], None],
         media_type: str,
@@ -429,7 +448,7 @@ async def stream_company_events(company_id: str, request: Request) -> StreamingR
             released = True
             node.release_sse_slot(company_id=company_id, device_key=device_key)
 
-    return _BoundedSseResponse(
+    return _ManagedStreamResponse(
         _iter_sse_frames(
             mounted=mounted,
             request=request,
