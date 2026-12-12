@@ -275,6 +275,11 @@ class CompanyNodeSupervisor:
                     target_status="cancelled",
                     trace_id=trace_id,
                     clock=self._clock,
+                    max_child_result_bytes=self._config.max_child_result_bytes,
+                    max_blob_bytes=self._config.max_blob_bytes,
+                    max_company_blob_bytes=self._config.max_company_blob_bytes,
+                    blob_store=self._blob_store,
+                    company_id=self._company_id,
                 )
                 expired_sandboxes.extend(sbx_ids)
                 tx.execute(
