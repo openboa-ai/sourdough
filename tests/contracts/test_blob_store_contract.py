@@ -311,3 +311,38 @@ def test_blob_store_delete_and_reap_purge_superseded_cross_tier_generations(
         assert not (art_dir / saved_bin_name).exists()
 
     assert store.list_blobs(cid, limit=10).items == ()
+
+
+def test_blob_store_dotted_prefix_ids_do_not_delete_sibling_payloads(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Purging `report` must never delete committed generation bytes of `report.part`."""
+    store = LocalBlobStore(tmp_path)
+    cid = new_id("company")
+
+    store.put(
+        cid,
+        b"sibling-part-bytes",
+        tier="artifacts",
+        content_type="text/plain",
+        provenance="internal_workspace",
+        blob_id="report.part",
+        created_at="2026-12-01T10:00:00.000000Z",
+        max_blob_bytes=1024,
+        max_company_blob_bytes=8192,
+    )
+    store.put(
+        cid,
+        b"base-report-bytes",
+        tier="artifacts",
+        content_type="text/plain",
+        provenance="internal_workspace",
+        blob_id="report",
+        created_at="2026-12-01T10:00:01.000000Z",
+        max_blob_bytes=1024,
+        max_company_blob_bytes=8192,
+    )
+    assert store.get(cid, "report.part")[0] == b"sibling-part-bytes"
+
+    assert store.delete(cid, "report") is True
+    assert store.get(cid, "report.part")[0] == b"sibling-part-bytes"

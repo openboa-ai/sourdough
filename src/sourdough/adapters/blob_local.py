@@ -568,12 +568,18 @@ def _unlink_orphan_bins(
 ) -> None:
     if not tier_dir.exists():
         return
-    for candidate in tier_dir.glob(f"{safe_bid}.*.bin"):
-        if candidate != keep_bin:
+    legacy_name = f"{safe_bid}.bin"
+    for candidate in tier_dir.iterdir():
+        if candidate == keep_bin or not candidate.is_file():
+            continue
+        name = candidate.name
+        if name == legacy_name:
             candidate.unlink(missing_ok=True)
-    legacy_bin = tier_dir / f"{safe_bid}.bin"
-    if legacy_bin != keep_bin:
-        legacy_bin.unlink(missing_ok=True)
+            continue
+        if name.endswith(".bin"):
+            prefix, sep, gen = name[:-4].rpartition(".")
+            if sep == "." and prefix == safe_bid and gen:
+                candidate.unlink(missing_ok=True)
 
 
 def _unlink_meta_and_referenced_bin(
