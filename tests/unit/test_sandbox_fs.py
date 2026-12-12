@@ -165,7 +165,7 @@ def test_sandbox_fs_dir_symlink_descendants_backslash_brackets_gitignore_caps_an
     tmp_path: pathlib.Path,
 ) -> None:
     """Verify dir-symlink deletion guard, backslashes, `[]]` globs, ignore caps, & file replace."""
-    # 1. Directory symlink (in-workspace & escaping) must NOT emit deletions for baseline children!
+    # 1. Directory symlinks (in-workspace & escaping) must preserve exact paths & baseline children!
     ws = tmp_path / "ws_sym"
     (ws / "real_dir").mkdir(parents=True)
     (ws / "real_dir" / "other.txt").write_bytes(b"ok")
@@ -174,7 +174,9 @@ def test_sandbox_fs_dir_symlink_descendants_backslash_brackets_gitignore_caps_an
     diff_sym = capture_workspace_diff_from_dir(
         ws,
         baseline_files={
+            "link_in": sha256_hex(b"orig-exact-file"),
             "link_in/file.txt": sha256_hex(b"orig1"),
+            "link_out": sha256_hex(b"orig-exact-out"),
             "link_out/secret.txt": sha256_hex(b"orig2"),
             "real_dir/other.txt": sha256_hex(b"ok"),
         },
@@ -191,19 +193,59 @@ def test_sandbox_fs_dir_symlink_descendants_backslash_brackets_gitignore_caps_an
     assert {c.path for c in diff_bs.changes} == {"good.txt"}
     assert r"bad\name.txt" in diff_bs.rejected_paths
 
-    # 3. Literal closing brackets in `.gitignore` character classes (`[]].txt`, `[!]].txt`) work!
+    # 3. Literal closing brackets and Git backslash escapes in `.gitignore` work cleanly!
     ws_br = tmp_path / "ws_br"
     ws_br.mkdir()
-    (ws_br / ".gitignore").write_text("[]].txt\n[!]].log\n", encoding="utf-8")
+    (ws_br / ".gitignore").write_text(
+        "[]].txt\n"
+        "[!]].log\n"
+        "\\#private.txt\n"
+        "\\!important.txt\n"
+        "\\*literal.txt\n"
+        "foo\\ bar.txt\n"
+        "trailing\\ \n"
+        "[a\\-z].cfg\n"
+        "\\#neg*\n"
+        "!\\#negkeep.txt\n",
+        encoding="utf-8",
+    )
     (ws_br / "].txt").write_bytes(b"ignored-bracket")
     (ws_br / "a.txt").write_bytes(b"kept-txt")
     (ws_br / "a.log").write_bytes(b"ignored-neg-bracket")
     (ws_br / "].log").write_bytes(b"kept-neg-bracket")
+    (ws_br / "#private.txt").write_bytes(b"ignored-hash")
+    (ws_br / "!important.txt").write_bytes(b"ignored-bang")
+    (ws_br / "*literal.txt").write_bytes(b"ignored-star")
+    (ws_br / "xliteral.txt").write_bytes(b"kept-non-star")
+    (ws_br / "foo bar.txt").write_bytes(b"ignored-space")
+    (ws_br / "trailing ").write_bytes(b"ignored-trailing-space")
+    (ws_br / "trailing").write_bytes(b"kept-no-trailing-space")
+    (ws_br / "-.cfg").write_bytes(b"ignored-escaped-dash")
+    (ws_br / "b.cfg").write_bytes(b"kept-not-in-range")
+    (ws_br / "#negdrop.txt").write_bytes(b"ignored-neg-drop")
+    (ws_br / "#negkeep.txt").write_bytes(b"kept-negated-hash")
     diff_br = capture_workspace_diff_from_dir(ws_br, baseline_files={})
     paths_br = {c.path for c in diff_br.changes}
-    assert "].txt" not in paths_br
-    assert "a.log" not in paths_br
-    assert {"a.txt", "].log"} <= paths_br
+    for ignored_path in (
+        "].txt",
+        "a.log",
+        "#private.txt",
+        "!important.txt",
+        "*literal.txt",
+        "foo bar.txt",
+        "trailing ",
+        "-.cfg",
+        "#negdrop.txt",
+    ):
+        assert ignored_path not in paths_br
+    assert {
+        "a.txt",
+        "].log",
+        "xliteral.txt",
+        "trailing",
+        "b.cfg",
+        "#negkeep.txt",
+    } <= paths_br
 
     # 4. Oversized (>64 KiB) or >1024-line `.gitignore` aborts capture explicitly!
     ws_big = tmp_path / "ws_big"

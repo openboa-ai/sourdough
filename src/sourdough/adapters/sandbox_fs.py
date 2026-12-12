@@ -64,13 +64,58 @@ class _IgnoreRule:
     anchored: bool
 
 
+def _strip_unescaped_trailing_spaces(line: str) -> str:
+    """Strip unescaped trailing ASCII spaces per Git `.gitignore` semantics."""
+    end = len(line)
+    while end > 0 and line[end - 1] == " ":
+        bs = 0
+        pos = end - 2
+        while pos >= 0 and line[pos] == "\\":
+            bs += 1
+            pos -= 1
+        if bs % 2 == 1:
+            break
+        end -= 1
+    return line[:end]
+
+
+def _compile_bracket_class(pattern: str, idx: int) -> tuple[str, int]:
+    """Compile one Git bracket class `[...]` honoring leading `]` and backslash escapes."""
+    length = len(pattern)
+    cls_start = idx + 1
+    neg = cls_start < length and pattern[cls_start] in {"!", "^"}
+    pos = cls_start + (1 if neg else 0)
+    chars: list[str] = []
+    first = True
+    while pos < length:
+        ch = pattern[pos]
+        if ch == "]" and not first:
+            prefix = "^" if neg else ""
+            return f"[{prefix}{''.join(chars)}]", pos + 1
+        if ch == "\\" and pos + 1 < length:
+            nxt = pattern[pos + 1]
+            chars.append(f"\\{nxt}" if nxt in {"\\", "-", "[", "]", "^"} else nxt)
+            pos += 2
+        else:
+            chars.append(f"\\{ch}" if ch in {"\\", "[", "]"} else ch)
+            pos += 1
+        first = False
+    return re.escape("["), idx + 1
+
+
 def _glob_to_git_regex(pattern: str) -> re.Pattern[str]:
-    """Compile Git-compatible path glob where `*`/`?` never cross `/` and `**` crosses dirs."""
+    """Compile Git-compatible path glob honoring backslash escapes, `**`, `*`, `?`, `[...]`."""
     out: list[str] = ["^"]
     idx = 0
     length = len(pattern)
     while idx < length:
-        if pattern.startswith("**/", idx):
+        if pattern[idx] == "\\":
+            if idx + 1 < length:
+                out.append(re.escape(pattern[idx + 1]))
+                idx += 2
+            else:
+                idx += 1
+        elif pattern.startswith("**/", idx):
             out.append("(?:.+/)?")
             idx += 3
         elif pattern.startswith("/**", idx) and idx + 3 == length:
@@ -86,21 +131,8 @@ def _glob_to_git_regex(pattern: str) -> re.Pattern[str]:
             out.append("[^/]")
             idx += 1
         elif pattern[idx] == "[":
-            cls_start = idx + 1
-            neg = cls_start < length and pattern[cls_start] in {"!", "^"}
-            scan = cls_start + (1 if neg else 0)
-            if scan < length and pattern[scan] == "]":
-                scan += 1
-            end = pattern.find("]", scan)
-            if end == -1:
-                out.append(re.escape("["))
-                idx += 1
-            else:
-                raw_cls = pattern[cls_start + (1 if neg else 0) : end]
-                escaped = raw_cls.replace("\\", r"\\").replace("]", r"\]").replace("[", r"\[")
-                prefix = "^" if neg else ""
-                out.append(f"[{prefix}{escaped}]")
-                idx = end + 1
+            cls_rx, idx = _compile_bracket_class(pattern, idx)
+            out.append(cls_rx)
         else:
             out.append(re.escape(pattern[idx]))
             idx += 1
@@ -109,15 +141,14 @@ def _glob_to_git_regex(pattern: str) -> re.Pattern[str]:
 
 
 def _parse_ignore_rules(patterns: Sequence[str], *, base_dir: str = "") -> list[_IgnoreRule]:
-    """Parse ordered `.gitignore` rules supporting `dir/`, `/root`, `**`, and `!negation`."""
+    """Parse ordered `.gitignore` rules supporting escapes, `dir/`, `/root`, `**`, `!negation`."""
     rules: list[_IgnoreRule] = []
     for raw in patterns:
-        line = raw.rstrip("\r\n")
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+        line = _strip_unescaped_trailing_spaces(raw.rstrip("\r\n"))
+        if not line or line.startswith("#"):
             continue
-        negated = stripped.startswith("!")
-        body = stripped[1:] if negated else stripped
+        negated = line.startswith("!")
+        body = line[1:] if negated else line
         if not body:
             continue
         dir_only = body.endswith("/")
@@ -393,6 +424,7 @@ def capture_workspace_diff_from_dir(
             dir_names,
             rel_dir,
             active_rules,
+            seen,
             rejected,
             skipped_dir_prefixes,
             current_root=pathlib.Path(current_root),
@@ -438,6 +470,7 @@ def _prune_ignored_dirs(
     dir_names: list[str],
     rel_dir: str,
     rules: Sequence[_IgnoreRule],
+    seen: set[str],
     rejected: list[str],
     skipped_dir_prefixes: list[str],
     *,
@@ -459,6 +492,7 @@ def _prune_ignored_dirs(
                     rejected.append(rel)
             except OSError:
                 rejected.append(rel)
+            seen.add(rel)
             skipped_dir_prefixes.append(f"{rel}/")
             continue
         if not _matches_ignore_rules(rel, rules, is_dir=True):
