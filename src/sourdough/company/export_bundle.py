@@ -213,7 +213,7 @@ def export_company_bundle_to_file(
         )
         triggers_page = ro.fetch_bounded(
             "SELECT trigger_id, owner_agent_id, connector_id, priority_lane, kind, "
-            "spec_json, pace_limits_json, status FROM triggers "
+            "spec_json, pace_limits_json, next_fire_at, status FROM triggers "
             "WHERE status <> 'cancelled' ORDER BY trigger_id ASC;",
             max_rows=_EXPORT_QUERY_LIMIT,
         )

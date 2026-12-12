@@ -9,6 +9,7 @@ import json
 import pathlib
 import shutil
 import tarfile
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from pydantic import ValidationError as PydanticValidationError
@@ -19,7 +20,7 @@ from sourdough.company.triggers import (
     pause_trigger,
     update_trigger,
 )
-from sourdough.foundation.clock import Clock, format_utc
+from sourdough.foundation.clock import Clock, format_utc, parse_utc
 from sourdough.foundation.errors import (
     AuthorizationError,
     ConflictError,
@@ -362,6 +363,24 @@ def _parse_priority_lane(raw: object) -> PriorityLane:
     return 2
 
 
+def _resolve_imported_timer_deadline(
+    raw_next: object, spec: Mapping[str, object], *, clock: Clock
+) -> str:
+    cand = raw_next if (isinstance(raw_next, str) and raw_next.strip()) else spec.get("fire_at")
+    if not isinstance(cand, str) or not cand.strip():
+        raise ValidationError(
+            "missing_timer_deadline", "Exported active timer trigger is missing next_fire_at."
+        )
+    try:
+        dt = parse_utc(cand.strip())
+    except ValueError as exc:
+        raise ValidationError(
+            "invalid_timer_deadline", f"Exported timer next_fire_at is invalid: {cand!r}"
+        ) from exc
+    now = clock.now_utc()
+    return format_utc(dt if dt > now else now + timedelta(seconds=1))
+
+
 def _restore_single_declarative_trigger(
     tx: SqlWriteHandle,
     *,
@@ -403,9 +422,10 @@ def _restore_single_declarative_trigger(
     old_conn = item.get("connector_id")
     new_conn = connector_id_map.get(old_conn, old_conn) if isinstance(old_conn, str) else None
     raw_next = item.get("next_fire_at")
-    next_fire = str(raw_next) if isinstance(raw_next, str) and raw_next.strip() else None
-    if kind == "timer" and next_fire is None:
-        return False
+    if kind == "timer":
+        next_fire: str | None = _resolve_imported_timer_deadline(raw_next, spec, clock=clock)
+    else:
+        next_fire = str(raw_next) if isinstance(raw_next, str) and raw_next.strip() else None
     created = create_trigger(
         tx,
         owner_agent_id=new_agent_id,
