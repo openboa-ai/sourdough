@@ -293,12 +293,13 @@ def _restore_declarative_agents(
     actor_id: str,
     device_id: str,
     trace_id: str,
-) -> tuple[dict[str, str], dict[str, str]]:
-    """Restore exported active agents with remapped connector IDs, returning ID & slug maps."""
+) -> tuple[dict[str, str], dict[str, str], list[str]]:
+    """Restore exported agents active-first so triggers attach; return ID/slug maps & paused IDs."""
     id_map: dict[str, str] = {}
     slug_map: dict[str, str] = {}
+    paused_agent_ids: list[str] = []
     if not isinstance(raw_agents, list):
-        return id_map, slug_map
+        return id_map, slug_map, paused_agent_ids
     for ag in raw_agents:
         if not isinstance(ag, dict):
             continue
@@ -324,19 +325,12 @@ def _restore_declarative_agents(
             trace_id=trace_id,
         )
         if status == "paused":
-            pause_agent(
-                tx,
-                agent_id=created.agent_id,
-                actor_id=actor_id,
-                device_id=device_id,
-                trace_id=trace_id,
-                clock=clock,
-            )
+            paused_agent_ids.append(created.agent_id)
         old_aid = ag.get("agent_id")
         if isinstance(old_aid, str) and old_aid:
             id_map[old_aid] = created.agent_id
         slug_map[created.slug] = created.agent_id
-    return id_map, slug_map
+    return id_map, slug_map, paused_agent_ids
 
 
 def _parse_json_obj_field(
@@ -461,14 +455,15 @@ def _restore_declarative_triggers(
     *,
     raw_triggers: object,
     agent_id_map: Mapping[str, str],
+    created_agent_ids: set[str],
     connector_id_map: Mapping[str, str],
     clock: Clock,
 ) -> int:
-    """Restore exported operational & tuned learning triggers with remapped IDs and status."""
+    """Restore exported triggers and remove auto-provisioned learning triggers absent in export."""
     if not isinstance(raw_triggers, list):
         return 0
     matched_learning_agents: set[str] = set()
-    return sum(
+    restored = sum(
         1
         for item in raw_triggers
         if isinstance(item, dict)
@@ -481,6 +476,13 @@ def _restore_declarative_triggers(
             clock=clock,
         )
     )
+    for aid in created_agent_ids - matched_learning_agents:
+        tx.execute(
+            "DELETE FROM triggers WHERE owner_agent_id = ? "
+            "AND json_extract(spec_json, '$.task_template') = 'learning';",
+            (aid,),
+        )
+    return restored
 
 
 def _resolve_imported_default_agent_id(
@@ -833,7 +835,7 @@ def _import_declarative(
                 "UPDATE company SET policy_json = ? WHERE singleton = 1;",
                 (remapped_company_policy.model_dump_json(),),
             )
-            agent_id_map, agent_slug_map = _restore_declarative_agents(
+            agent_id_map, agent_slug_map, paused_agent_ids = _restore_declarative_agents(
                 tx,
                 raw_agents=manifest.get("agents"),
                 connector_id_map=conn_id_map,
@@ -846,9 +848,19 @@ def _import_declarative(
                 tx,
                 raw_triggers=manifest.get("triggers"),
                 agent_id_map=agent_id_map,
+                created_agent_ids=set(agent_slug_map.values()),
                 connector_id_map=conn_id_map,
                 clock=clock,
             )
+            for paused_aid in paused_agent_ids:
+                pause_agent(
+                    tx,
+                    agent_id=paused_aid,
+                    actor_id=owner_m.member_id,
+                    device_id=owner_d.device_id,
+                    trace_id=trace_id,
+                    clock=clock,
+                )
             new_default_agent_id = _resolve_imported_default_agent_id(
                 old_default_id=base_policy.default_agent_id,
                 default_agent_slug=comp_meta.get("default_agent_slug"),
