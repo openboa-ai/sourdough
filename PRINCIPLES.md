@@ -52,7 +52,7 @@ In an **AI-Native SDLC**, where humans and autonomous agents build and evolve so
 - Design repositories, specifications, modules, and interfaces for immediate **local comprehension by both humans and autonomous agents**:
   - Provide compact navigation maps with **progressive disclosure** rather than monolithic manuals.
   - Separate high-signal structure from bulk data and noisy history—keeping active working sets small, bounding responses, and offloading raw bulk payloads out of the hot path.
-  - Keep co-changing feature logic locally legible with domain-aligned, unambiguous naming.
+  - Keep co-changing feature logic locally legible with domain-aligned, unambiguous naming, focused functions, bounded cohesive modules (blocking runaway God-files without shattering cohesive invariants), and small reviewable change batches.
   - Make every error **structured, bounded, and actionable** so callers can diagnose root cause and recover cleanly without guessing.
 
 ### 7. Independent Verification, Causal Observability & Radical Honesty
@@ -73,7 +73,7 @@ In an **AI-Native SDLC**, where humans and autonomous agents build and evolve so
 
 1. **Safety and Truth before Convenience:** Never weaken an authority boundary, introduce dual-master state, swallow errors, or fabricate zeros for speed or surface polish.
 2. **Simplicity and Deletability before Speculative Generality:** Prefer concrete, clear, replaceable code over premature frameworks; introduce an abstraction only where a real substitution or volatility axis exists.
-3. **Orthogonal Separation versus Functional Cohesion:** Split distinct authorities and rates of change; keep parts of one cohesive invariant together inside one deep module rather than shattering it to satisfy arbitrary size rules.
+3. **Orthogonal Separation versus Functional Cohesion:** Split distinct authorities and rates of change so no single file or PR swallows an entire subsystem; keep parts of one cohesive invariant together inside one deep module rather than shattering it into shallow pass-through shards.
 4. **Proportionality to Blast Radius:** Scale isolation, fencing, idempotency, compatibility ceremony, and verification investment monotonically with irreversibility, concurrency, and risk—never importing distributed or enterprise ceremony into domains lacking those hazards.
 
 ---
@@ -84,7 +84,7 @@ In an **AI-Native SDLC**, where humans and autonomous agents build and evolve so
 - **Implicit trust across boundaries**, raw secrets in untrusted execution, or security enforced only by prose instructions or UI hiding.
 - **Blind retries of uncertain external mutations**, untested disaster-only fallback paths, or unbounded loops, queries, queues, and retries.
 - **Dishonest failure handling:** swallowing broad exceptions, silent truncation without partial-coverage indicators, or coercing missing values to `0`.
-- **Speculative `N=1` abstractions**, premature performance hacks before measurement, or arbitrary numeric quotas that shatter cohesive modules.
+- **Speculative `N=1` abstractions**, premature performance hacks before measurement, shallow pass-through sharding, **or runaway God-files and monolithic PR batches** that overwhelm human and agent review.
 - **Tautological verification:** tests coupled to mocked private internals, weakening tests to turn broken code green, or accepting self-attestation in place of boundary proof.
 - **Specification and code drift:** letting documentation, contracts, implementation, and verification diverge across turns.
 
