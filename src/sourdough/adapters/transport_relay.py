@@ -167,7 +167,8 @@ class E2eeRelayTransport:
         self._send_timeout = max(0.05, send_timeout_seconds)
         self._close_timeout = max(0.05, close_timeout_seconds)
         self._reconnect_initial_delay = max(0.01, reconnect_initial_delay_seconds)
-        self._dispatch_sem = asyncio.Semaphore(max(1, max_in_flight_requests))
+        self._max_in_flight = max(1, max_in_flight_requests)
+        self._dispatch_sem = asyncio.Semaphore(self._max_in_flight)
         self._send_lock = asyncio.Lock()
         self._handshake_timestamps: deque[float] = deque()
         self._link: RelayLink | None = None
@@ -176,6 +177,8 @@ class E2eeRelayTransport:
         self._connected = False
         self._sessions: dict[str, _TrackedNoiseSession] = {}
         self._webhook_buffers: dict[str, _WebhookBuffer] = {}
+        self._in_flight_webhook_bytes = 0
+        self._in_flight_webhook_count = 0
         self._in_flight_tasks: set[asyncio.Task[None]] = set()
         self._reader_task: asyncio.Task[None] | None = None
 
@@ -197,7 +200,7 @@ class E2eeRelayTransport:
         hello_raw = await link.recv_text()
         try:
             hello = json.loads(hello_raw)
-        except (json.JSONDecodeError, TypeError) as exc:
+        except (ValueError, TypeError) as exc:
             raise ValidationError(
                 "relay_register_failed", "Relay hello frame is not valid JSON."
             ) from exc
@@ -231,7 +234,7 @@ class E2eeRelayTransport:
         ack_raw = await link.recv_text()
         try:
             ack = json.loads(ack_raw)
-        except (json.JSONDecodeError, TypeError) as exc:
+        except (ValueError, TypeError) as exc:
             raise ValidationError(
                 "relay_register_failed", "Relay ack frame is not valid JSON."
             ) from exc
@@ -279,7 +282,7 @@ class E2eeRelayTransport:
                 async with asyncio.timeout(self._send_timeout):
                     await link.send_text(encoded)
             except (TimeoutError, ConnectionError, OSError) as exc:
-                await self._close_active_link()
+                await self._close_active_link(expected_link=link)
                 raise ConnectionError(f"Relay send failed or timed out: {exc}") from exc
 
     async def stop(self, *, drain_seconds: float = 30.0) -> None:
@@ -336,7 +339,10 @@ class E2eeRelayTransport:
             return False
         return True
 
-    async def _close_active_link(self) -> None:
+    async def _close_active_link(self, *, expected_link: RelayLink | None = None) -> None:
+        if expected_link is not None and self._link is not expected_link:
+            await self._close_link_bounded(expected_link)
+            return
         link = self._link
         self._link = None
         self._connected = False
@@ -369,7 +375,7 @@ class E2eeRelayTransport:
             return
         try:
             parsed = json.loads(raw)
-        except json.JSONDecodeError, TypeError:
+        except ValueError, TypeError:
             return
         if not isinstance(parsed, Mapping):
             return
@@ -408,7 +414,7 @@ class E2eeRelayTransport:
                 except asyncio.CancelledError:
                     raise
                 except EOFError, ConnectionError, OSError, RuntimeError:
-                    await self._close_active_link()
+                    await self._close_active_link(expected_link=link)
                     continue
         finally:
             self._connected = False
@@ -448,7 +454,8 @@ class E2eeRelayTransport:
             self._webhook_buffers.pop(rid, None)
 
     def _total_pending_webhook_bytes(self) -> int:
-        return sum(b.total_bytes + b.header_bytes for b in self._webhook_buffers.values())
+        assembling = sum(b.total_bytes + b.header_bytes for b in self._webhook_buffers.values())
+        return assembling + self._in_flight_webhook_bytes
 
     def _allow_handshake_rate(self) -> bool:
         now_mono = time.monotonic()
@@ -529,8 +536,14 @@ class E2eeRelayTransport:
         raw_ct: str,
     ) -> None:
         if prev_task is not None and not prev_task.done():
-            with contextlib.suppress(asyncio.CancelledError, SourdoughError, RuntimeError, OSError):
-                await prev_task
+            try:
+                await asyncio.shield(prev_task)
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling() > 0:
+                    raise
+            except SourdoughError, RuntimeError, OSError:
+                pass
         if self._sessions.get(client_id) is not tracked:
             return
         async with self._dispatch_sem:
@@ -573,6 +586,10 @@ class E2eeRelayTransport:
         if not isinstance(raw_ct, str) or not raw_ct:
             self._sessions.pop(client_id, None)
             await self._send_noise_error(client_id, "invalid_noise_frame")
+            return
+        if len(self._in_flight_tasks) >= self._max_in_flight:
+            self._sessions.pop(client_id, None)
+            await self._send_noise_error(client_id, "relay_overloaded")
             return
         prev_task = tracked.last_task
         task = asyncio.create_task(
@@ -617,10 +634,8 @@ class E2eeRelayTransport:
                 WebhookResponseFrame(req_id, 400, {}, b"invalid webhook_route_id")
             )
             return
-        if (
-            req_id not in self._webhook_buffers
-            and len(self._webhook_buffers) >= self._max_pending_webhooks
-        ):
+        total_pending = len(self._webhook_buffers) + self._in_flight_webhook_count
+        if req_id not in self._webhook_buffers and total_pending >= self._max_pending_webhooks:
             await self._send_webhook_response(
                 WebhookResponseFrame(req_id, 429, {}, b"too many pending webhooks")
             )
@@ -709,13 +724,29 @@ class E2eeRelayTransport:
             if self._webhook_handler is None:
                 await self._send_webhook_response(WebhookResponseFrame(req_id, 404, {}, b""))
                 return
+            if len(self._in_flight_tasks) >= self._max_in_flight:
+                await self._send_webhook_response(
+                    WebhookResponseFrame(req_id, 429, {}, b"too many in-flight requests")
+                )
+                return
+            entry_bytes = buf.total_bytes + buf.header_bytes
             full_frame = WebhookIngressFrame(
                 request_id=req_id,
                 webhook_route_id=buf.webhook_route_id,
                 headers=buf.headers,
                 body=b"".join(buf.chunks),
             )
+            self._in_flight_webhook_bytes += entry_bytes
+            self._in_flight_webhook_count += 1
             task = asyncio.create_task(self._run_webhook_task(req_id, full_frame))
+
+            def _release_webhook_budget(
+                _done: asyncio.Task[None], reserved: int = entry_bytes
+            ) -> None:
+                self._in_flight_webhook_bytes = max(0, self._in_flight_webhook_bytes - reserved)
+                self._in_flight_webhook_count = max(0, self._in_flight_webhook_count - 1)
+
+            task.add_done_callback(_release_webhook_budget)
             self._track_in_flight(task)
 
     async def _run_webhook_task(self, req_id: str, full_frame: WebhookIngressFrame) -> None:

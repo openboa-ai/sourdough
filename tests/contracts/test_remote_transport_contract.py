@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from datetime import UTC, datetime
 
 import pytest
@@ -252,5 +253,175 @@ def test_relay_concurrent_multiplex_graceful_drain_reconnect_and_buffer_cap() ->
             await stop_task
         finally:
             await transport.stop(drain_seconds=1.0)
+
+    asyncio.run(_run())
+
+
+class _ReplacementLinkStub:
+    def __init__(
+        self,
+        *,
+        transport: E2eeRelayTransport,
+        replacement: _ReplacementLinkStub | None = None,
+    ) -> None:
+        self._transport = transport
+        self._replacement = replacement
+        self.closed = False
+
+    async def send_text(self, message: str) -> None:
+        _ = message
+        if self._replacement is not None:
+            self._transport._link = self._replacement
+            raise OSError("stale link broken")
+
+    async def recv_text(self) -> str:
+        raise EOFError
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def test_relay_admission_bounds_and_value_error_resilience() -> None:
+    """Verify queued webhook bytes stay budgeted, admission caps apply, and int-DoS drops."""
+
+    async def _run() -> None:
+        clock = FixedClock(datetime(2026, 6, 1, 12, 0, tzinfo=UTC))
+        node_kp = generate_ed25519_keypair()
+        relay = InMemoryBlindRelay()
+        hook_started = asyncio.Event()
+        release_hook = asyncio.Event()
+
+        async def _tunnel(plain: bytes, _hh: str) -> bytes:
+            return b"OK:" + plain
+
+        async def _webhook(frame: WebhookIngressFrame) -> WebhookResponseFrame:
+            hook_started.set()
+            await release_hook.wait()
+            return WebhookResponseFrame(frame.request_id, 200, {}, b"ok")
+
+        transport = E2eeRelayTransport(
+            relay_url="wss://relay.sourdough.test/v1/node",
+            node_keypair=node_kp,
+            clock=clock,
+            dialer=relay.dial,
+            tunnel_handler=_tunnel,
+            webhook_handler=_webhook,
+            max_total_webhook_bytes=4096,
+            max_in_flight_requests=1,
+            max_pending_webhooks=4,
+        )
+        await transport.start()
+        try:
+            await transport._dispatch_raw_frame('{"n":' + ("9" * 5000) + "}")
+            assert transport.is_connected
+
+            hook_task = asyncio.create_task(
+                relay.forward_chunked_webhook(
+                    node_id=transport.node_id,
+                    webhook_route_id="route_budget",
+                    headers={},
+                    chunks=[b"a" * 3000],
+                )
+            )
+            await asyncio.wait_for(hook_started.wait(), timeout=2.0)
+            rejected_bytes = await relay.forward_chunked_webhook(
+                node_id=transport.node_id,
+                webhook_route_id="route_budget",
+                headers={},
+                chunks=[b"b" * 2000],
+            )
+            assert rejected_bytes["status_code"] == 413
+            rejected_tasks = await relay.forward_chunked_webhook(
+                node_id=transport.node_id,
+                webhook_route_id="route_budget",
+                headers={},
+                chunks=[b"c" * 100],
+            )
+            assert rejected_tasks["status_code"] == 429
+            release_hook.set()
+            ok_resp = await asyncio.wait_for(hook_task, timeout=2.0)
+            assert ok_resp["status_code"] == 200
+            assert transport._in_flight_webhook_bytes == 0
+            assert transport._in_flight_webhook_count == 0
+        finally:
+            await transport.stop(drain_seconds=0.2)
+
+    asyncio.run(_run())
+
+
+def test_relay_send_failure_link_isolation_and_drain_cancel_propagation() -> None:
+    """Verify stale send failures spare replacement links and drain timeout cancels queued work."""
+
+    async def _run() -> None:
+        clock = FixedClock(datetime(2026, 6, 1, 12, 0, tzinfo=UTC))
+        node_kp = generate_ed25519_keypair()
+        relay = InMemoryBlindRelay()
+        second_noise_ran = False
+        first_noise_started = asyncio.Event()
+        release_first_noise = asyncio.Event()
+
+        async def _tunnel(plain: bytes, _hh: str) -> bytes:
+            nonlocal second_noise_ran
+            if plain == b"BLOCK_1":
+                first_noise_started.set()
+                await release_first_noise.wait()
+                return b"DONE_1"
+            second_noise_ran = True
+            await asyncio.sleep(5.0)
+            return b"SHOULD_NOT_RUN"
+
+        transport = E2eeRelayTransport(
+            relay_url="wss://relay.sourdough.test/v1/node",
+            node_keypair=node_kp,
+            clock=clock,
+            dialer=relay.dial,
+            tunnel_handler=_tunnel,
+            max_in_flight_requests=4,
+        )
+        await transport.start()
+        try:
+            new_link = _ReplacementLinkStub(transport=transport)
+            old_link = _ReplacementLinkStub(transport=transport, replacement=new_link)
+            saved_link = transport._link
+            transport._link = old_link
+            try:
+                with contextlib.suppress(ConnectionError):
+                    await transport._send_json_bounded({"type": "ping"})
+                assert old_link.closed is True
+                assert new_link.closed is False
+                assert transport._link is new_link
+            finally:
+                transport._link = saved_link
+
+            ses = await relay.connect_client(
+                node_id=transport.node_id,
+                pinned_node_ed25519_pub=node_kp.public_key_b64u,
+                client_id="client_drain_cancel",
+            )
+            req1 = asyncio.create_task(
+                relay.send_encrypted_request(
+                    node_id=transport.node_id,
+                    client_id="client_drain_cancel",
+                    session=ses,
+                    plaintext=b"BLOCK_1",
+                )
+            )
+            await asyncio.wait_for(first_noise_started.wait(), timeout=2.0)
+            req2 = asyncio.create_task(
+                relay.send_encrypted_request(
+                    node_id=transport.node_id,
+                    client_id="client_drain_cancel",
+                    session=ses,
+                    plaintext=b"SECOND_AFTER_TIMEOUT",
+                )
+            )
+            await asyncio.sleep(0.03)
+            await asyncio.wait_for(transport.stop(drain_seconds=0.05), timeout=1.0)
+            assert second_noise_ran is False
+            req1.cancel()
+            req2.cancel()
+            await asyncio.gather(req1, req2, return_exceptions=True)
+        finally:
+            await transport.stop(drain_seconds=0.2)
 
     asyncio.run(_run())
