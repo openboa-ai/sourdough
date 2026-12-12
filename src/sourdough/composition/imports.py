@@ -18,7 +18,6 @@ from sourdough.company.agents import create_agent, pause_agent
 from sourdough.company.triggers import (
     create_trigger,
     pause_trigger,
-    update_trigger,
 )
 from sourdough.foundation.clock import Clock, format_utc, parse_utc
 from sourdough.foundation.errors import (
@@ -413,7 +412,6 @@ def _restore_single_declarative_trigger(
     item: Mapping[str, object],
     agent_id_map: Mapping[str, str],
     connector_id_map: Mapping[str, str],
-    matched_learning_agents: set[str],
     clock: Clock,
 ) -> bool:
     status = str(item.get("status") or "active")
@@ -426,27 +424,6 @@ def _restore_single_declarative_trigger(
     spec = _parse_json_obj_field(item, "spec_json", "spec")
     pace = _parse_json_obj_field(item, "pace_limits_json", "pace_limits")
     kind = _parse_trigger_kind(item.get("kind"))
-    if spec.get("task_template") == "learning" and new_agent_id not in matched_learning_agents:
-        cur_row = tx.fetchone(
-            "SELECT trigger_id, version FROM triggers WHERE owner_agent_id = ? "
-            "AND json_extract(spec_json, '$.task_template') = 'learning' LIMIT 1;",
-            (new_agent_id,),
-        )
-        if cur_row is not None:
-            matched_learning_agents.add(new_agent_id)
-            tid = str(cur_row["trigger_id"])
-            update_trigger(
-                tx,
-                trigger_id=tid,
-                expected_version=int(str(cur_row["version"])),
-                spec=spec,
-                pace_limits=pace,
-                clock=clock,
-                caller_role="owner",
-            )
-            if status in {"paused", "circuit_broken"}:
-                pause_trigger(tx, trigger_id=tid, clock=clock)
-            return True
     old_conn = item.get("connector_id")
     new_conn = connector_id_map.get(old_conn, old_conn) if isinstance(old_conn, str) else None
     raw_next = item.get("next_fire_at")
@@ -479,11 +456,16 @@ def _restore_declarative_triggers(
     connector_id_map: Mapping[str, str],
     clock: Clock,
 ) -> int:
-    """Restore exported triggers and remove auto-provisioned learning triggers absent in export."""
+    """Replace auto-provisioned learning defaults with exact exported trigger definitions."""
     if not isinstance(raw_triggers, list):
         return 0
-    matched_learning_agents: set[str] = set()
-    restored = sum(
+    for aid in created_agent_ids:
+        tx.execute(
+            "DELETE FROM triggers WHERE owner_agent_id = ? "
+            "AND json_extract(spec_json, '$.task_template') = 'learning';",
+            (aid,),
+        )
+    return sum(
         1
         for item in raw_triggers
         if isinstance(item, dict)
@@ -492,17 +474,9 @@ def _restore_declarative_triggers(
             item=item,
             agent_id_map=agent_id_map,
             connector_id_map=connector_id_map,
-            matched_learning_agents=matched_learning_agents,
             clock=clock,
         )
     )
-    for aid in created_agent_ids - matched_learning_agents:
-        tx.execute(
-            "DELETE FROM triggers WHERE owner_agent_id = ? "
-            "AND json_extract(spec_json, '$.task_template') = 'learning';",
-            (aid,),
-        )
-    return restored
 
 
 def _resolve_imported_default_agent_id(
