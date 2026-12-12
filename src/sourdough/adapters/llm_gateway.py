@@ -1046,7 +1046,7 @@ def _parse_google_output(
                 if not isinstance(part, dict):
                     continue
                 opaque_parts.append(part)
-                if isinstance(part.get("text"), str):
+                if isinstance(part.get("text"), str) and not part.get("thought"):
                     text_parts.append(str(part["text"]))
                 fc = part.get("functionCall")
                 if isinstance(fc, dict):
