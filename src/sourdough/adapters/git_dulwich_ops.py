@@ -9,6 +9,7 @@ import re
 import stat
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 import yaml
@@ -196,12 +197,31 @@ def _opt_str(value: object) -> str | None:
     return str(value).strip() or None
 
 
+def _parse_iso_instant(raw: str) -> datetime | None:
+    s = raw.strip()
+    if not s:
+        return None
+    if len(s) == 10 and s[4] == "-" and s[7] == "-":
+        s = f"{s}T00:00:00+00:00"
+    elif s.endswith("Z"):
+        s = f"{s[:-1]}+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
 def _is_expired_memory(path: str, expires_at: str | None, now_utc_iso: str | None) -> bool:
     if expires_at is None or now_utc_iso is None:
         return False
     if not path.lower().startswith("memory/"):
         return False
-    return expires_at < now_utc_iso
+    exp_dt = _parse_iso_instant(expires_at)
+    now_dt = _parse_iso_instant(now_utc_iso)
+    if exp_dt is None or now_dt is None:
+        return False
+    return exp_dt < now_dt
 
 
 def _stamp_expired_bytes(path: str, data: bytes, now_utc_iso: str | None) -> bytes:
@@ -235,20 +255,20 @@ def _apply_surgical_edits(path: str, original: bytes, edits: Sequence[SurgicalEd
                 f"Surgical edit old_text must not be empty for {path}",
                 details={"path": path},
             )
-        count = text.count(edit.old_text)
-        if count == 0:
+        first = text.find(edit.old_text)
+        if first == -1:
             raise ConflictError(
                 "edit_not_found",
                 f"Surgical edit target not found in {path}",
                 details={"path": path},
             )
-        if count > 1:
+        if text.find(edit.old_text, first + 1) != -1:
             raise ConflictError(
                 "ambiguous_edit",
-                f"Surgical edit target matched {count} locations in {path}",
-                details={"path": path, "matches": count},
+                f"Surgical edit target matched multiple locations in {path}",
+                details={"path": path},
             )
-        text = text.replace(edit.old_text, edit.new_text, 1)
+        text = text[:first] + edit.new_text + text[first + len(edit.old_text) :]
     return text.encode("utf-8")
 
 
@@ -269,6 +289,11 @@ def _collect_tree_files(
             result.update(_collect_tree_files(repo, entry.sha, full))
         elif stat.S_ISREG(entry.mode):
             result[full] = (entry.mode, entry.sha)
+        else:
+            raise ValidationError(
+                "git_unsupported_tree_entry",
+                f"Unsupported Git tree entry mode {oct(entry.mode)} at '{full}'.",
+            )
     return result
 
 
@@ -325,7 +350,7 @@ def _store_nested_tree(
 def _write_tree_node(repo: Repo, node: Mapping[str, object]) -> ObjectID:
     tree = Tree()
     for name, value in sorted(node.items()):
-        name_bytes = name.encode("utf-8")
+        name_bytes = name.encode("utf-8", errors="surrogateescape")
         if isinstance(value, dict):
             sub_id = _write_tree_node(repo, value)
             tree.add(name_bytes, stat.S_IFDIR, sub_id)
@@ -525,6 +550,7 @@ def _scan_search_candidates(
         if scanned_files >= max_files or time.monotonic() > deadline:
             coverage_complete = False
             break
+        scanned_files += 1
         blob = repo.object_store[files[path][1]]
         raw = blob.as_raw_string()
         if b"\x00" in raw:
@@ -532,7 +558,6 @@ def _scan_search_candidates(
         if scanned_bytes + len(raw) > max_bytes:
             coverage_complete = False
             continue
-        scanned_files += 1
         scanned_bytes += len(raw)
         hit = _match_single_doc(
             path,
@@ -816,6 +841,10 @@ def _line_edits_from_base(
     ]
 
 
+def _ends_unterminated(lines: list[bytes]) -> bool:
+    return bool(lines) and not lines[-1].endswith((b"\n", b"\r"))
+
+
 def _apply_combined_line_edits(
     base_lines: list[bytes],
     combined: list[tuple[int, int, list[bytes], str]],
@@ -832,17 +861,27 @@ def _apply_combined_line_edits(
             overlapping = side != nside and (ni1 < i2 or (ni1 == i1 and ni2 == i2))
             if overlapping:
                 if i1 == ni1 and i2 == ni2 and repl == nrepl:
+                    if _ends_unterminated(out) and (base_lines[cursor:i1] or repl):
+                        return b"", True
                     out.extend(base_lines[cursor:i1])
                     out.extend(repl)
                     cursor = i2
                     idx += 2
                     continue
                 return b"", True
-        out.extend(base_lines[cursor:i1])
+        gap = base_lines[cursor:i1]
+        if _ends_unterminated(out) and (gap or repl):
+            return b"", True
+        out.extend(gap)
+        if _ends_unterminated(out) and repl:
+            return b"", True
         out.extend(repl)
         cursor = i2
         idx += 1
-    out.extend(base_lines[cursor:])
+    tail = base_lines[cursor:]
+    if _ends_unterminated(out) and tail:
+        return b"", True
+    out.extend(tail)
     return b"".join(out), False
 
 
@@ -946,11 +985,27 @@ def _blob_or_none(repo: Repo, pair: tuple[int, ObjectID] | None) -> Blob | None:
 
 
 def _resolve_revert_parent(repo: Repo, target_commit: Commit, parent_number: int) -> Commit:
-    idx = max(0, parent_number - 1)
-    if target_commit.parents and idx < len(target_commit.parents):
-        parent_obj = repo.object_store[target_commit.parents[idx]]
-        if isinstance(parent_obj, Commit):
-            return parent_obj
+    if parent_number < 1:
+        raise ValidationError(
+            "invalid_revert_parent",
+            f"Revert parent_number must be >= 1, got {parent_number}.",
+        )
+    if target_commit.parents:
+        if parent_number > len(target_commit.parents):
+            raise ValidationError(
+                "invalid_revert_parent",
+                f"Commit has {len(target_commit.parents)} parent(s); "
+                f"parent_number={parent_number} is out of range.",
+            )
+        parent_obj = repo.object_store[target_commit.parents[parent_number - 1]]
+        if not isinstance(parent_obj, Commit):
+            raise ValidationError("invalid_revert_parent", "Target parent is not a Git commit.")
+        return parent_obj
+    if parent_number != 1:
+        raise ValidationError(
+            "invalid_revert_parent",
+            f"Root commit has no parent {parent_number}.",
+        )
     empty_tree = Tree()
     repo.object_store.add_object(empty_tree)
     return _make_commit(
