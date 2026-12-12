@@ -14,6 +14,7 @@ from external.drivers.git_https import GitHttpsDriver
 from external.drivers.http_connector import HttpConnectorDriver
 from external.drivers.mcp import IsolatedBrowserDriver, McpConnectorDriver
 
+from sourdough.adapters.transport_relay import MAX_NOISE_RESPONSE_BYTES
 from sourdough.foundation.clock import Clock, format_utc
 from sourdough.foundation.errors import (
     AuthorizationError,
@@ -40,6 +41,7 @@ from sourdough.security.gateway import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
+    from external.drivers.mcp import BrowserEgressPolicy, BrowserEgressVerifier
     from starlette.types import ASGIApp
 
     from sourdough.foundation.config import RuntimeConfig
@@ -47,7 +49,10 @@ if TYPE_CHECKING:
     from sourdough.platform.db.runtime import CompanyDatabase
     from sourdough.security.secrets import SecretService
 
-_MAX_RELAY_TUNNEL_BODY_BYTES = 4 * 1024 * 1024
+_RELAY_ENVELOPE_OVERHEAD_BYTES = 64 * 1024
+_MAX_RELAY_TUNNEL_BODY_BYTES = (
+    (MAX_NOISE_RESPONSE_BYTES - _RELAY_ENVELOPE_OVERHEAD_BYTES) // 4
+) * 3
 _RELAY_TUNNEL_TIMEOUT_SECONDS = 30.0
 _MAX_CONNECTOR_SECRETS = 50
 
@@ -257,7 +262,7 @@ async def execute_bounded_tunnel_asgi(
         disconnect_ev.set()
 
     payload = b"".join(collector.chunks)
-    return json.dumps(
+    frame = json.dumps(
         {
             "status_code": collector.status_code,
             "headers": collector.headers,
@@ -265,6 +270,13 @@ async def execute_bounded_tunnel_asgi(
         },
         sort_keys=True,
     ).encode("utf-8")
+    if len(frame) > MAX_NOISE_RESPONSE_BYTES:
+        return tunnel_error_frame(
+            status_code=413,
+            code="relay_response_too_large",
+            message=f"Tunneled response envelope exceeds {MAX_NOISE_RESPONSE_BYTES} bytes.",
+        )
+    return frame
 
 
 async def dispatch_tunnel_request(
@@ -343,15 +355,18 @@ def _format_mcp_dispatch_outcome(
     content: Mapping[str, object],
     is_error: bool,
     protocol_error: Mapping[str, object] | None,
+    scrubber: SecretScrubber,
 ) -> JsonObject:
     out: dict[str, JsonValue] = {
         "tool": tool_name,
-        "content": json.dumps(dict(content), sort_keys=True),
+        "content": scrubber.scrub_text(json.dumps(dict(content), sort_keys=True)),
         "is_error": is_error,
     }
     if protocol_error is not None:
         out["status"] = "unknown" if _is_ambiguous_jsonrpc_error(protocol_error) else "failed"
-        out["protocol_error"] = json.dumps(dict(protocol_error), sort_keys=True)
+        out["protocol_error"] = scrubber.scrub_text(
+            json.dumps(dict(protocol_error), sort_keys=True)
+        )
     return out
 
 
@@ -467,6 +482,9 @@ class ExternalDispatchHub:
         clock: Clock,
         llm: LlmGateway,
         llm_base_url_resolver: Callable[[str], str | None],
+        browser_driver: IsolatedBrowserDriver | None = None,
+        verified_browser_egress_policies: Mapping[str, BrowserEgressPolicy] = {},
+        browser_egress_verifier: BrowserEgressVerifier | None = None,
     ) -> None:
         """Initialize SSRF-pinned external connector drivers and per-session search locks."""
         self._config = config
@@ -474,7 +492,11 @@ class ExternalDispatchHub:
         self._llm = llm
         self._llm_base_url_resolver = llm_base_url_resolver
         self._mcp_driver = McpConnectorDriver(config=config)
-        self._browser_driver = IsolatedBrowserDriver(config=config)
+        self._browser_driver = browser_driver or IsolatedBrowserDriver(
+            config=config,
+            verified_egress_policies=verified_browser_egress_policies,
+            egress_verifier=browser_egress_verifier,
+        )
         self._http_driver = HttpConnectorDriver(config=config)
         self._git_https_driver = GitHttpsDriver(config=config)
         self._channel_driver = ChannelConnectorDriver(config=config)
@@ -612,6 +634,8 @@ class ExternalDispatchHub:
         call_max = self._llm.estimate_max_cost_micros(search_req)
         call_id = f"srch_{generate_uuidv7_str()}"
         async with self._lock_for_session_search(ctx.session_id):
+            if ctx.cancel_token is not None and ctx.cancel_token.is_cancelled:
+                raise ConflictError("web_search_cancelled", "Native web_search was cancelled.")
             with db.write_tx() as tx:
                 comp = get_company(tx)
                 resv = reserve_operating_budget(
@@ -636,7 +660,7 @@ class ExternalDispatchHub:
                 window_date = resv.window_date or format_utc(self._clock.now_utc())[:10]
             settled_cost = call_max
             try:
-                llm_resp = await self._llm.complete(search_req)
+                llm_resp = await self._llm.complete(search_req, cancel_token=ctx.cancel_token)
                 settled_cost = llm_resp.cost_micros
             except ValidationError, AuthorizationError:
                 settled_cost = 0
@@ -653,6 +677,8 @@ class ExternalDispatchHub:
                         trace_id=ctx.trace_id,
                         clock=self._clock,
                     )
+        if llm_resp.aborted or (ctx.cancel_token is not None and ctx.cancel_token.is_cancelled):
+            raise ConflictError("web_search_cancelled", "Native web_search was cancelled.")
         return {
             "query": query,
             "provider": adapter_kind,
@@ -693,6 +719,7 @@ class ExternalDispatchHub:
                 content=res_mcp.content,
                 is_error=res_mcp.is_error,
                 protocol_error=res_mcp.protocol_error,
+                scrubber=scrubber,
             )
         if conn.kind == "http":
             op_name = str(arguments.get("action_name") or tool_name)
