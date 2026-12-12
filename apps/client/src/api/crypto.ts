@@ -320,16 +320,32 @@ async function readStepUpFromIndexedDb(): Promise<StoredStepUpRecord | null> {
   });
 }
 
-async function writeStepUpToIndexedDb(record: StoredStepUpRecord): Promise<boolean> {
+async function insertStepUpIfAbsentInIndexedDb(
+  candidate: StoredStepUpRecord,
+): Promise<StoredStepUpRecord> {
   const db = await openKeyDatabase();
-  if (db === null) return false;
-  await new Promise<void>((resolve, reject) => {
+  if (db === null) return candidate;
+  return new Promise<StoredStepUpRecord>((resolve, reject) => {
+    let chosen: StoredStepUpRecord = candidate;
     try {
       const tx = db.transaction(IDB_STORE, "readwrite");
-      tx.objectStore(IDB_STORE).put(record, IDB_STEP_UP_KEY);
+      const store = tx.objectStore(IDB_STORE);
+      const getReq = store.get(IDB_STEP_UP_KEY);
+      getReq.onsuccess = () => {
+        if (isStoredStepUpRecord(getReq.result)) {
+          chosen = getReq.result;
+          return;
+        }
+        store.add(candidate, IDB_STEP_UP_KEY);
+      };
+      getReq.onerror = () => {
+        reject(
+          new Error(`Failed to check step-up credential: ${getReq.error?.message ?? "unknown"}`),
+        );
+      };
       tx.oncomplete = () => {
         db.close();
-        resolve();
+        resolve(chosen);
       };
       tx.onerror = () => {
         db.close();
@@ -348,7 +364,6 @@ async function writeStepUpToIndexedDb(record: StoredStepUpRecord): Promise<boole
       reject(err instanceof Error ? err : new Error(String(err)));
     }
   });
-  return true;
 }
 
 function isLoopbackHostname(): boolean {
@@ -374,9 +389,10 @@ async function readStoredStepUp(): Promise<StoredStepUpRecord | null> {
   return persisted;
 }
 
-async function persistStepUp(record: StoredStepUpRecord): Promise<void> {
-  await writeStepUpToIndexedDb(record);
-  inMemoryStepUpFallback = record;
+async function persistStepUp(record: StoredStepUpRecord): Promise<StoredStepUpRecord> {
+  const winning = await insertStepUpIfAbsentInIndexedDb(record);
+  inMemoryStepUpFallback = winning;
+  return winning;
 }
 
 function isDistinctPublicKey(candidate: string, transportPublicKeyB64u: string): boolean {
@@ -430,12 +446,16 @@ async function tryEnrollWebAuthnPasskey(
       return null;
     }
     const credId = bytesToBase64Url(new Uint8Array(created.rawId));
-    await persistStepUp({
+    const winning = await persistStepUp({
       kind: "webauthn_uv",
       credentialId: credId,
       publicKeyCoseB64u: coseB64u,
     });
-    return { kind: "webauthn_uv", credentialId: credId, publicKeyCoseB64u: coseB64u };
+    return {
+      kind: winning.kind,
+      credentialId: winning.credentialId,
+      publicKeyCoseB64u: winning.publicKeyCoseB64u,
+    };
   } catch {
     return null;
   }
@@ -458,11 +478,11 @@ async function tryEnrollLoopbackDevStepUpKey(
     publicKeyCoseB64u: stepUpPub,
     privateKey: generated.privateKey,
   };
-  await persistStepUp(record);
+  const winning = await persistStepUp(record);
   return {
-    kind: record.kind,
-    credentialId: record.credentialId,
-    publicKeyCoseB64u: record.publicKeyCoseB64u,
+    kind: winning.kind,
+    credentialId: winning.credentialId,
+    publicKeyCoseB64u: winning.publicKeyCoseB64u,
   };
 }
 
