@@ -15,9 +15,11 @@ from sourdough.company.tasks import (
 from sourdough.foundation.clock import Clock, format_utc
 from sourdough.foundation.errors import ConflictError, SourdoughError, ValidationError
 from sourdough.platform.sovereignty import get_company
+from sourdough.runtime.runner_rollover import _collect_handoff_context
 from sourdough.runtime.sessions import (
     append_session_event,
     create_session,
+    get_session,
     park_session_queued,
     task_has_untrusted_external,
     transition_session_terminal,
@@ -113,7 +115,7 @@ def _extract_latest_progress(tx: SqlReadHandle | SqlWriteHandle, *, task_id: str
 
 def _extract_latest_compaction_checkpoint(
     tx: SqlReadHandle | SqlWriteHandle, *, task_id: str
-) -> dict[str, JsonValue]:
+) -> dict[str, object]:
     """Carry forward structured shift-rollover/handoff checkpoint fields across owner handoff."""
     row = tx.fetchone(
         "SELECT se.payload_json FROM session_events se "
@@ -127,7 +129,7 @@ def _extract_latest_compaction_checkpoint(
     parsed = json.loads(row["payload_json"])
     if not isinstance(parsed, dict):
         return {}
-    carried: dict[str, JsonValue] = {}
+    carried: dict[str, object] = {}
     for key in _ROLLOVER_CHECKPOINT_KEYS:
         if key not in parsed:
             continue
@@ -184,11 +186,11 @@ def _collect_durable_human_steering(
     return notes[-10:]
 
 
-def _merge_steering_notes(checkpoint: dict[str, JsonValue], durable_steering: list[str]) -> None:
+def _merge_steering_notes(checkpoint: dict[str, object], durable_steering: list[str]) -> None:
     if not durable_steering:
         return
     existing_raw = checkpoint.get("steering_notes")
-    merged: list[JsonValue] = []
+    merged: list[str] = []
     seen: set[str] = set()
     if isinstance(existing_raw, list):
         for item in existing_raw:
@@ -202,9 +204,54 @@ def _merge_steering_notes(checkpoint: dict[str, JsonValue], durable_steering: li
     checkpoint["steering_notes"] = merged[-10:]
 
 
+def _merge_latest_session_handoff_context(
+    tx: SqlWriteHandle, *, session_id: str, checkpoint: dict[str, object]
+) -> None:
+    """Merge child wait targets, blob refs, and open work from the latest session before cancel."""
+    ses = get_session(tx, session_id)
+    (
+        steering_notes,
+        progress_notes,
+        blob_refs,
+        child_results,
+        open_work,
+        open_work_complete,
+        has_more_proposals,
+        has_more_external_actions,
+    ) = _collect_handoff_context(tx, ses=ses)
+    _merge_steering_notes(checkpoint, steering_notes)
+    if progress_notes and "recent_progress" not in checkpoint:
+        checkpoint["recent_progress"] = progress_notes
+    if blob_refs:
+        existing_blobs = checkpoint.get("blob_refs")
+        merged_blobs: list[str] = (
+            [str(b) for b in existing_blobs if isinstance(b, str) and b.strip()]
+            if isinstance(existing_blobs, list)
+            else []
+        )
+        for bid in blob_refs:
+            if bid not in merged_blobs:
+                merged_blobs.append(bid)
+        checkpoint["blob_refs"] = merged_blobs[-10:]
+    if child_results:
+        checkpoint["child_results"] = child_results[-10:]
+    if open_work or not open_work_complete:
+        checkpoint["open_work"] = open_work
+        checkpoint["open_work_coverage_complete"] = open_work_complete
+        if has_more_proposals:
+            checkpoint["open_work_has_more_proposals"] = True
+        if has_more_external_actions:
+            checkpoint["open_work_has_more_external_actions"] = True
+        if not open_work_complete:
+            checkpoint["open_work_truncated_note"] = (
+                "Open work list was truncated at 20 items per kind; query task/session state "
+                "for remaining pending proposals or external actions."
+            )
+
+
 def _extract_prior_handoff_state(
-    tx: SqlReadHandle | SqlWriteHandle, *, task_id: str
-) -> tuple[str, dict[str, JsonValue], list[tuple[Provenance, dict[str, JsonValue]]]]:
+    tx: SqlWriteHandle, *, task_id: str
+) -> tuple[str, dict[str, object], list[tuple[Provenance, dict[str, JsonValue]]]]:
     """Extract prior progress, structured compaction checkpoint, and pending `turn_input`s."""
     progress = _extract_latest_progress(tx, task_id=task_id)
     checkpoint = _extract_latest_compaction_checkpoint(tx, task_id=task_id)
@@ -218,6 +265,7 @@ def _extract_prior_handoff_state(
     if latest_ses is None:
         return progress, checkpoint, pending_inputs
     lsid = str(latest_ses["session_id"])
+    _merge_latest_session_handoff_context(tx, session_id=lsid, checkpoint=checkpoint)
     last_llm = tx.fetchone(
         "SELECT MAX(event_seq) AS m FROM session_events "
         "WHERE session_id = ? AND event_type = 'llm_output';",
@@ -293,7 +341,7 @@ def _seed_handoff_session_events_in_tx(
     branch_head_sha: str | None,
     has_untrusted: bool,
     prior_progress: str,
-    prior_checkpoint: Mapping[str, JsonValue],
+    prior_checkpoint: Mapping[str, object],
     pending_inputs: list[tuple[Provenance, dict[str, JsonValue]]],
     clock: Clock,
     scrubber: SecretScrubber | None,
@@ -301,7 +349,7 @@ def _seed_handoff_session_events_in_tx(
     carry_prov: Provenance = "untrusted_external" if has_untrusted else "internal_workspace"
     has_branch_commits = branch_head_sha is not None and branch_head_sha != task.base_commit_sha
     if has_untrusted or prior_progress or prior_checkpoint or pending_inputs or has_branch_commits:
-        carryover_payload: dict[str, JsonValue] = {
+        carryover_payload: dict[str, object] = {
             "kind": "shift_handoff",
             "handoff_reason": "owner_handoff",
             "task_id": task.task_id,
