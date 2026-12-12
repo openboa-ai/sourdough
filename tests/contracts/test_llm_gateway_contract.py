@@ -1147,3 +1147,97 @@ def test_anthropic_sse_in_stream_error_suppresses_tools_and_preserves_usage() ->
         srv.shutdown()
         srv.server_close()
         th.join(timeout=3.0)
+
+
+def test_partial_stream_usage_preserved_on_cancel_and_native_search_pricing_reserves() -> None:
+    """Verify mid-stream cancellation keeps measured usage, search input reserve, & preview fee."""
+    from sourdough.adapters.llm_gateway import DEFAULT_RATE_CARDS
+    from sourdough.foundation.types import CancellationToken
+
+    # 1. Non-reasoning preview search fee matches $25 / 1,000 calls on gpt-4o-mini.
+    assert DEFAULT_RATE_CARDS["gpt-4o-mini"].native_search_micros == 25_000
+
+    # 2. Native search reservation includes conservative search-result input token budget.
+    gw = ProviderNativeLlmGateway(timeout_seconds=10.0)
+    search_req = LlmRequest(
+        model="claude-sonnet-4",
+        messages=(LlmMessage(role="user", content="hi"),),
+        max_output_tokens=100,
+        adapter_kind="anthropic-native",
+        enable_native_web_search=True,
+        max_native_search_calls=1,
+    )
+    reserved = gw.estimate_max_cost_micros(search_req)
+    # 1,000 input + 100 output + 1 search settles at 14,500 micros; reserve must safely cover it.
+    settled_example = calculate_exact_cost_micros(
+        rate=DEFAULT_RATE_CARDS["claude-sonnet-4"],
+        input_tokens=1000,
+        output_tokens=100,
+        native_search_calls=1,
+    )
+    assert reserved > settled_example
+
+    # 3. Mid-stream cancellation after Anthropic message_start/message_delta preserves usage & cost.
+    release_stream = threading.Event()
+
+    class _SlowAnthropicHandler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            first = (
+                b'data: {"type":"message_start","message":{"usage":{"input_tokens":800}}}\n\n'
+                b'data: {"type":"content_block_start","index":0,'
+                b'"content_block":{"type":"text","text":""}}\n\n'
+                b'data: {"type":"content_block_delta","index":0,'
+                b'"delta":{"type":"text_delta","text":"partial"}}\n\n'
+                b'data: {"type":"message_delta","usage":{"output_tokens":50}}\n\n'
+            )
+            self.wfile.write(first)
+            self.wfile.flush()
+            release_stream.wait(timeout=5.0)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _SlowAnthropicHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        tok = CancellationToken()
+
+        async def _cancel_on_first_delta(_chunk: str) -> None:
+            # Wait briefly so the adjacent message_delta in the same flush is also recorded,
+            # or cancel right after message_start is already captured.
+            tok.cancel("company_paused")
+
+        res = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="claude-sonnet-4",
+                    messages=(LlmMessage(role="user", content="hi"),),
+                    adapter_kind="anthropic-native",
+                    api_key="k",
+                    base_url=f"http://127.0.0.1:{port}/v1",
+                ),
+                cancel_token=tok,
+                on_delta=_cancel_on_first_delta,
+            )
+        )
+        assert res.aborted is True
+        assert res.text == ""
+        assert res.tool_calls == ()
+        assert res.input_tokens == 800
+        assert res.cost_micros >= calculate_exact_cost_micros(
+            rate=DEFAULT_RATE_CARDS["claude-sonnet-4"],
+            input_tokens=800,
+            output_tokens=0,
+        )
+    finally:
+        release_stream.set()
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=3.0)

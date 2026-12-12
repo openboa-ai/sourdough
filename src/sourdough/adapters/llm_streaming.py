@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from sourdough.foundation.errors import PayloadTooLargeError, ServiceUnavailableError
@@ -14,6 +15,73 @@ if TYPE_CHECKING:
 
     from sourdough.foundation.ports import StreamDeltaCallback
     from sourdough.foundation.types import CancellationToken
+
+
+@dataclass(slots=True)
+class PartialStreamUsage:
+    """Mutable live usage accumulator preserved even if cancellation interrupts SSE mid-stream."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cached_input_tokens: int = 0
+    native_search_calls: int = 0
+
+
+def _nonneg_int(val: object) -> int:
+    return max(0, val) if isinstance(val, int) and not isinstance(val, bool) else 0
+
+
+def _sync_openai_usage(
+    partial: PartialStreamUsage | None,
+    usage: dict[str, object],
+    search_calls: int = 0,
+) -> None:
+    if partial is None:
+        return
+    in_tok = _nonneg_int(usage.get("input_tokens") or usage.get("prompt_tokens"))
+    out_tok = _nonneg_int(usage.get("output_tokens") or usage.get("completion_tokens"))
+    in_details = usage.get("input_tokens_details") or usage.get("prompt_tokens_details")
+    cached = _nonneg_int(in_details.get("cached_tokens")) if isinstance(in_details, dict) else 0
+    partial.input_tokens = max(partial.input_tokens, in_tok)
+    partial.output_tokens = max(partial.output_tokens, out_tok)
+    partial.cached_input_tokens = max(partial.cached_input_tokens, cached)
+    partial.native_search_calls = max(partial.native_search_calls, search_calls)
+
+
+def _sync_anthropic_usage(
+    partial: PartialStreamUsage | None,
+    usage: dict[str, object],
+    search_blocks: int = 0,
+) -> None:
+    if partial is None:
+        return
+    uncached = _nonneg_int(usage.get("input_tokens"))
+    cached = _nonneg_int(usage.get("cache_read_input_tokens"))
+    out_tok = _nonneg_int(usage.get("output_tokens"))
+    srv = usage.get("server_tool_use")
+    srv_searches = _nonneg_int(srv.get("web_search_requests")) if isinstance(srv, dict) else 0
+    partial.input_tokens = max(partial.input_tokens, uncached + cached)
+    partial.cached_input_tokens = max(partial.cached_input_tokens, cached)
+    partial.output_tokens = max(partial.output_tokens, out_tok)
+    partial.native_search_calls = max(partial.native_search_calls, srv_searches, search_blocks)
+
+
+def _sync_google_usage(
+    partial: PartialStreamUsage | None,
+    meta: dict[str, object],
+    search_calls: int,
+) -> None:
+    if partial is None:
+        return
+    in_tok = _nonneg_int(meta.get("promptTokenCount"))
+    cached = _nonneg_int(meta.get("cachedContentTokenCount"))
+    out_tok = _nonneg_int(meta.get("candidatesTokenCount")) + _nonneg_int(
+        meta.get("thoughtsTokenCount")
+    )
+    partial.input_tokens = max(partial.input_tokens, in_tok)
+    partial.cached_input_tokens = max(partial.cached_input_tokens, cached)
+    partial.output_tokens = max(partial.output_tokens, out_tok)
+    partial.native_search_calls = max(partial.native_search_calls, search_calls)
 
 
 class StreamCancelledError(Exception):
@@ -119,6 +187,7 @@ async def consume_provider_sse_stream(
     error_prefix: str,
     cancel_token: CancellationToken | None,
     on_delta: StreamDeltaCallback | None,
+    partial_usage: PartialStreamUsage | None = None,
 ) -> dict[str, object]:
     """Consume provider SSE incrementally, forwarding deltas live and returning canonical JSON."""
     if adapter_kind == "openai-native":
@@ -128,6 +197,7 @@ async def consume_provider_sse_stream(
             error_prefix=error_prefix,
             cancel_token=cancel_token,
             on_delta=on_delta,
+            partial_usage=partial_usage,
         )
     if adapter_kind == "anthropic-native":
         return await _consume_anthropic_sse(
@@ -136,6 +206,7 @@ async def consume_provider_sse_stream(
             error_prefix=error_prefix,
             cancel_token=cancel_token,
             on_delta=on_delta,
+            partial_usage=partial_usage,
         )
     if adapter_kind == "google-native":
         return await _consume_google_sse(
@@ -144,6 +215,7 @@ async def consume_provider_sse_stream(
             error_prefix=error_prefix,
             cancel_token=cancel_token,
             on_delta=on_delta,
+            partial_usage=partial_usage,
         )
     return await _consume_openai_chat_sse(
         resp,
@@ -151,6 +223,7 @@ async def consume_provider_sse_stream(
         error_prefix=error_prefix,
         cancel_token=cancel_token,
         on_delta=on_delta,
+        partial_usage=partial_usage,
     )
 
 
@@ -161,23 +234,47 @@ async def _consume_openai_responses_sse(
     error_prefix: str,
     cancel_token: CancellationToken | None,
     on_delta: StreamDeltaCallback | None,
+    partial_usage: PartialStreamUsage | None = None,
 ) -> dict[str, object]:
     completed: dict[str, object] | None = None
     aborted_usage: dict[str, object] | None = None
+    seen_search_calls = 0
     async for ev in _iter_sse_json_events(
         resp, max_bytes=max_bytes, error_prefix=error_prefix, cancel_token=cancel_token
     ):
         ev_type = ev.get("type")
         if ev_type == "response.output_text.delta" and isinstance(ev.get("delta"), str):
             await _emit_delta(str(ev["delta"]), on_delta=on_delta, cancel_token=cancel_token)
+        elif ev_type == "response.output_item.done":
+            item = ev.get("item")
+            if isinstance(item, dict) and item.get("type") == "web_search_call":
+                seen_search_calls += 1
+                _sync_openai_usage(partial_usage, {}, seen_search_calls)
         elif ev_type == "response.completed":
             inner_done = ev.get("response")
             if isinstance(inner_done, dict):
                 completed = dict(inner_done)
+                out_items = completed.get("output")
+                done_searches = (
+                    sum(
+                        1
+                        for it in out_items
+                        if isinstance(it, dict) and it.get("type") == "web_search_call"
+                    )
+                    if isinstance(out_items, list)
+                    else 0
+                )
+                raw_u = completed.get("usage")
+                _sync_openai_usage(
+                    partial_usage,
+                    dict(raw_u) if isinstance(raw_u, dict) else {},
+                    max(seen_search_calls, done_searches),
+                )
         elif ev_type in {"error", "response.failed", "response.incomplete"}:
             inner = ev.get("response")
             raw_u = inner.get("usage") if isinstance(inner, dict) else None
             aborted_usage = dict(raw_u) if isinstance(raw_u, dict) else {}
+            _sync_openai_usage(partial_usage, aborted_usage, seen_search_calls)
             break
     if aborted_usage is not None:
         return {"output": [], "usage": aborted_usage, "_stream_aborted": True}
@@ -218,6 +315,7 @@ async def _consume_openai_chat_sse(
     error_prefix: str,
     cancel_token: CancellationToken | None,
     on_delta: StreamDeltaCallback | None,
+    partial_usage: PartialStreamUsage | None = None,
 ) -> dict[str, object]:
     text_parts: list[str] = []
     tool_acc: dict[int, dict[str, str]] = {}
@@ -230,6 +328,7 @@ async def _consume_openai_chat_sse(
         raw_usage = ev.get("usage")
         if isinstance(raw_usage, dict):
             usage = dict(raw_usage)
+            _sync_openai_usage(partial_usage, usage)
         if ev.get("error") is not None:
             saw_error = True
             break
@@ -317,6 +416,7 @@ async def _consume_anthropic_sse(
     error_prefix: str,
     cancel_token: CancellationToken | None,
     on_delta: StreamDeltaCallback | None,
+    partial_usage: PartialStreamUsage | None = None,
 ) -> dict[str, object]:
     blocks: dict[int, dict[str, object]] = {}
     tool_json_buf: dict[int, list[str]] = {}
@@ -334,6 +434,12 @@ async def _consume_anthropic_sse(
             saw_message_stop = True
             continue
         chunk = _apply_anthropic_event(ev, blocks, tool_json_buf, usage)
+        search_blocks = sum(
+            1
+            for blk in blocks.values()
+            if blk.get("type") == "server_tool_use" and blk.get("name") == "web_search"
+        )
+        _sync_anthropic_usage(partial_usage, usage, search_blocks)
         if chunk:
             await _emit_delta(chunk, on_delta=on_delta, cancel_token=cancel_token)
     if saw_error or not saw_message_stop:
@@ -379,6 +485,7 @@ async def _consume_google_sse(
     error_prefix: str,
     cancel_token: CancellationToken | None,
     on_delta: StreamDeltaCallback | None,
+    partial_usage: PartialStreamUsage | None = None,
 ) -> dict[str, object]:
     parts: list[dict[str, object]] = []
     queries: list[object] = []
@@ -392,9 +499,11 @@ async def _consume_google_sse(
         if isinstance(raw_meta, dict):
             usage_meta = dict(raw_meta)
         if ev.get("error") is not None:
+            _sync_google_usage(partial_usage, usage_meta, len(queries))
             saw_error = True
             break
         deltas, finished = _collect_google_candidate(ev, parts, queries)
+        _sync_google_usage(partial_usage, usage_meta, len(queries))
         if finished:
             saw_finish = True
         for chunk in deltas:

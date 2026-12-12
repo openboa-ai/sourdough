@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import os
 from collections.abc import Mapping
@@ -12,7 +13,11 @@ from typing import TYPE_CHECKING
 
 import httpx
 
-from sourdough.adapters.llm_streaming import StreamCancelledError, consume_provider_sse_stream
+from sourdough.adapters.llm_streaming import (
+    PartialStreamUsage,
+    StreamCancelledError,
+    consume_provider_sse_stream,
+)
 from sourdough.foundation.errors import (
     PayloadTooLargeError,
     ServiceUnavailableError,
@@ -33,6 +38,9 @@ if TYPE_CHECKING:
     from sourdough.foundation.types import CancellationToken, JsonValue
 
 
+DEFAULT_NATIVE_SEARCH_INPUT_TOKENS_PER_CALL = 32_768
+
+
 @dataclass(frozen=True, slots=True)
 class ModelRateCard:
     """Exact USD micro-units per 1M tokens (uncached/cached/output) and per native search call."""
@@ -41,6 +49,7 @@ class ModelRateCard:
     output_micros_per_1m: int
     native_search_micros: int = 10_000
     cached_input_micros_per_1m: int | None = None
+    native_search_input_tokens_per_call: int = DEFAULT_NATIVE_SEARCH_INPUT_TOKENS_PER_CALL
 
 
 DEFAULT_RATE_CARDS: dict[str, ModelRateCard] = {
@@ -57,6 +66,7 @@ DEFAULT_RATE_CARDS: dict[str, ModelRateCard] = {
     "gpt-4o-mini": ModelRateCard(
         input_micros_per_1m=150_000,
         output_micros_per_1m=600_000,
+        native_search_micros=25_000,
         cached_input_micros_per_1m=75_000,
     ),
     "claude-sonnet-4": ModelRateCard(
@@ -168,10 +178,14 @@ class ProviderNativeLlmGateway:
             and request.max_native_search_calls > 0
             and supports_bounded_native_web_search(request.adapter_kind)
         )
-        search_framing = 256 if bounded_native else 0
-        # 1 token <= 1 UTF-8 byte in byte-fallback BPE tokenizers -> conservative upper bound.
-        est_input_tokens = max(1, msg_bytes + tool_bytes + search_framing)
         search_calls = request.max_native_search_calls if bounded_native else 0
+        search_input_reserve = (
+            256 + search_calls * max(0, rate.native_search_input_tokens_per_call)
+            if bounded_native
+            else 0
+        )
+        # 1 token <= 1 UTF-8 byte in byte-fallback BPE tokenizers -> conservative upper bound.
+        est_input_tokens = max(1, msg_bytes + tool_bytes + search_input_reserve)
         return calculate_exact_cost_micros(
             rate=rate,
             input_tokens=est_input_tokens,
@@ -197,13 +211,29 @@ class ProviderNativeLlmGateway:
                 f"No active API key resolved for model '{request.model}'.",
                 retryable=False,
             )
-        if request.adapter_kind == "anthropic-native":
-            coro = self._call_anthropic(request, rate, cancel_token=cancel_token, on_delta=on_delta)
-        elif request.adapter_kind == "google-native":
-            coro = self._call_google(request, rate, cancel_token=cancel_token, on_delta=on_delta)
-        else:
-            coro = self._call_openai(request, rate, cancel_token=cancel_token, on_delta=on_delta)
-        resp = await _await_with_cancellation(coro, cancel_token=cancel_token)
+        partial_usage = PartialStreamUsage()
+        usage_token = _ACTIVE_PARTIAL_USAGE.set(partial_usage)
+        try:
+            if request.adapter_kind == "anthropic-native":
+                coro = self._call_anthropic(
+                    request, rate, cancel_token=cancel_token, on_delta=on_delta
+                )
+            elif request.adapter_kind == "google-native":
+                coro = self._call_google(
+                    request, rate, cancel_token=cancel_token, on_delta=on_delta
+                )
+            else:
+                coro = self._call_openai(
+                    request, rate, cancel_token=cancel_token, on_delta=on_delta
+                )
+            resp = await _await_with_cancellation(
+                coro,
+                cancel_token=cancel_token,
+                rate=rate,
+                partial_usage=partial_usage,
+            )
+        finally:
+            _ACTIVE_PARTIAL_USAGE.reset(usage_token)
         if resp.aborted:
             return resp
         if cancel_token is not None and cancel_token.is_cancelled:
@@ -253,6 +283,7 @@ class ProviderNativeLlmGateway:
                         error_prefix=error_prefix,
                         cancel_token=cancel_token,
                         on_delta=on_delta,
+                        partial_usage=_ACTIVE_PARTIAL_USAGE.get(),
                     )
                 except StreamCancelledError as exc:
                     raise _CancelledDuringCallError from exc
@@ -557,7 +588,33 @@ class _CancelledDuringCallError(Exception):
     """Internal control-flow signal when CancellationToken fires mid-request."""
 
 
-def _aborted_response() -> LlmResponse:
+_ACTIVE_PARTIAL_USAGE: contextvars.ContextVar[PartialStreamUsage | None] = contextvars.ContextVar(
+    "_ACTIVE_PARTIAL_USAGE", default=None
+)
+
+
+def _aborted_response(
+    *,
+    rate: ModelRateCard | None = None,
+    partial_usage: PartialStreamUsage | None = None,
+) -> LlmResponse:
+    if rate is not None and partial_usage is not None:
+        cost = calculate_exact_cost_micros(
+            rate=rate,
+            input_tokens=partial_usage.input_tokens,
+            output_tokens=partial_usage.output_tokens,
+            native_search_calls=partial_usage.native_search_calls,
+            cached_input_tokens=partial_usage.cached_input_tokens,
+        )
+        return LlmResponse(
+            text="",
+            tool_calls=(),
+            input_tokens=partial_usage.input_tokens,
+            output_tokens=partial_usage.output_tokens,
+            cost_micros=cost,
+            native_search_calls=partial_usage.native_search_calls,
+            aborted=True,
+        )
     return LlmResponse(
         text="",
         tool_calls=(),
@@ -585,6 +642,8 @@ async def _await_with_cancellation(
     coro: Coroutine[object, object, LlmResponse],
     *,
     cancel_token: CancellationToken | None,
+    rate: ModelRateCard | None = None,
+    partial_usage: PartialStreamUsage | None = None,
 ) -> LlmResponse:
     if cancel_token is None:
         return await coro
@@ -600,11 +659,11 @@ async def _await_with_cancellation(
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         if cancel_task in done and call_task not in done:
-            return _aborted_response()
+            return _aborted_response(rate=rate, partial_usage=partial_usage)
         try:
             return call_task.result()
         except _CancelledDuringCallError:
-            return _aborted_response()
+            return _aborted_response(rate=rate, partial_usage=partial_usage)
     finally:
         to_cancel = [t for t in (call_task, cancel_task) if not t.done()]
         for task in to_cancel:
