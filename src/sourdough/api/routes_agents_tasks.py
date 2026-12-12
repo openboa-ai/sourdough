@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Query, Request
@@ -32,9 +33,9 @@ from sourdough.api.serializers import (
     task_to_dict,
 )
 from sourdough.company.agents import (
+    UNSET_SANDBOX_IMAGE,
     create_agent,
     get_agent,
-    list_agents,
     pause_agent,
     resume_agent,
     retire_agent,
@@ -48,15 +49,17 @@ from sourdough.company.tasks import (
     get_task,
     list_tasks,
     prepare_task_creation_git_context,
+    wake_parent_sessions_waiting_on_task,
 )
 from sourdough.foundation.clock import format_utc
-from sourdough.foundation.errors import ValidationError
+from sourdough.foundation.errors import ConflictError, ValidationError
+from sourdough.foundation.types import sha256_hex
 from sourdough.runtime.sessions import (
     get_session,
     list_session_events,
-    list_sessions,
     transition_session_terminal,
 )
+from sourdough.security.idempotency import get_active_idempotency_key
 
 if TYPE_CHECKING:
     from sourdough.foundation.types import MemberRole, TaskStatus
@@ -88,22 +91,52 @@ def _opt_task_status(raw: str | None) -> TaskStatus | None:
 # ---------------------------------------------------------------------------
 
 
+def _parse_keyset_cursor(cursor: str | None) -> tuple[str, str] | None:
+    if cursor is None:
+        return None
+    ts, sep, eid = cursor.partition("|")
+    if not sep or not ts or not eid:
+        raise ValidationError("invalid_cursor", f"Malformed pagination cursor: {cursor!r}")
+    return ts, eid
+
+
 @agents_tasks_router.get("/agents", response_model=PagedListResponse)
 async def get_agents_route(
     company_id: str,
     request: Request,
     *,
     include_retired: bool = Query(default=False),
+    cursor: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
 ) -> PagedListResponse:
-    """List persistent company agents."""
+    """List cursor-paginated persistent company agents."""
     node = get_node(request)
     mounted = get_mounted_or_404(node, company_id)
     ctx = await read_verified_context(request)
+    cur = _parse_keyset_cursor(cursor)
     with mounted.db.write_tx() as tx:
         authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
-        page = list_agents(tx, include_retired=include_retired)
-        items = [agent_to_dict(a) for a in page.items]
-    return PagedListResponse(items=items, has_more=page.has_more)
+        clauses: list[str] = []
+        params: list[str] = []
+        if not include_retired:
+            clauses.append("status <> 'retired'")
+        if cur is not None:
+            clauses.append("(created_at > ? OR (created_at = ? AND agent_id > ?))")
+            params.extend([cur[0], cur[0], cur[1]])
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        page = tx.fetch_bounded(
+            f"SELECT agent_id, created_at FROM agents {where}"
+            "ORDER BY created_at ASC, agent_id ASC;",
+            tuple(params),
+            max_rows=limit,
+        )
+        items = [agent_to_dict(get_agent(tx, str(r["agent_id"]))) for r in page.items]
+    next_cursor = (
+        f"{page.items[-1]['created_at']!s}|{page.items[-1]['agent_id']!s}"
+        if (page.has_more and page.items)
+        else None
+    )
+    return PagedListResponse(items=items, next_cursor=next_cursor, has_more=page.has_more)
 
 
 @agents_tasks_router.post("/agents", status_code=201)
@@ -175,11 +208,12 @@ async def patch_agent_route(
     mounted = get_mounted_or_404(node, company_id)
     ctx = await read_verified_context(request)
     expected_ver = parse_if_match_version(request, body.version)
+    sandbox_supplied = "sandbox_image" in body.model_fields_set
     with mounted.db.write_tx() as tx:
         caller = authenticate_company_in_tx(
             tx, mounted=mounted, node=node, ctx=ctx, required_roles=_OWNER_ONLY
         )
-        if body.sandbox_image is not None or body.policy is not None:
+        if sandbox_supplied or body.policy is not None:
             caller = upgrade_caller_step_up(tx, caller=caller, node=node, ctx=ctx)
         updated = update_agent(
             tx,
@@ -188,7 +222,7 @@ async def patch_agent_route(
             name=body.name,
             role_summary=body.role_summary,
             model_preference=body.model_preference,
-            sandbox_image=body.sandbox_image,
+            sandbox_image=body.sandbox_image if sandbox_supplied else UNSET_SANDBOX_IMAGE,
             policy=body.policy,
             actor_id=caller.member.member_id,
             device_id=caller.device.device_id,
@@ -274,22 +308,31 @@ async def get_tasks_route(
     request: Request,
     status: str | None = Query(default=None),
     owner_agent_id: str | None = Query(default=None),
+    cursor: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
 ) -> PagedListResponse:
-    """List company tasks newest-first."""
+    """List cursor-paginated company tasks newest-first."""
     node = get_node(request)
     mounted = get_mounted_or_404(node, company_id)
     ctx = await read_verified_context(request)
+    cur = _parse_keyset_cursor(cursor)
     with mounted.db.write_tx() as tx:
         authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
         page = list_tasks(
             tx,
             status=_opt_task_status(status),
             owner_agent_id=owner_agent_id,
+            after_cursor=cur,
             limit=limit,
         )
+    next_cursor = (
+        f"{page.items[-1].created_at}|{page.items[-1].task_id}"
+        if (page.has_more and page.items)
+        else None
+    )
     return PagedListResponse(
         items=[task_to_dict(t) for t in page.items],
+        next_cursor=next_cursor,
         has_more=page.has_more,
     )
 
@@ -304,10 +347,26 @@ async def post_task_route(
     node = get_node(request)
     mounted = get_mounted_or_404(node, company_id)
     ctx = await read_verified_context(request)
+    header_key = (request.headers.get("idempotency-key") or "").strip()
     with mounted.db.write_tx() as tx:
         caller = authenticate_company_in_tx(
             tx, mounted=mounted, node=node, ctx=ctx, required_roles=_OPERATOR_OR_OWNER
         )
+        if header_key:
+            dedupe_key = f"{caller.member.member_id}:{ctx.method}:{request.url.path}:{header_key}"
+            existing = get_active_idempotency_key(
+                tx, scope_kind="api", dedupe_key=dedupe_key, clock=node.clock
+            )
+            if existing is not None:
+                if existing.request_sha256 != sha256_hex(ctx.body):
+                    raise ConflictError(
+                        "idempotency_key_conflict",
+                        "Idempotency-Key reused with a different request payload.",
+                    )
+                if existing.response_json is not None:
+                    cached = json.loads(existing.response_json)
+                    if isinstance(cached, dict):
+                        return JSONResponse(status_code=201, content=cached)
     git_ctx = prepare_task_creation_git_context(
         mounted.git, company_id=company_id, review_branch=body.review_branch
     )
@@ -528,19 +587,38 @@ async def get_sessions_route(
     company_id: str,
     request: Request,
     task_id: str | None = Query(default=None),
+    cursor: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
 ) -> PagedListResponse:
-    """List durable Sessions."""
+    """List cursor-paginated durable Sessions newest-first."""
     node = get_node(request)
     mounted = get_mounted_or_404(node, company_id)
     ctx = await read_verified_context(request)
+    cur = _parse_keyset_cursor(cursor)
     with mounted.db.write_tx() as tx:
         authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
-        page = list_sessions(tx, task_id=task_id, limit=limit)
-    return PagedListResponse(
-        items=[session_to_dict(s) for s in page.items],
-        has_more=page.has_more,
+        clauses: list[str] = []
+        params: list[str] = []
+        if task_id is not None:
+            clauses.append("task_id = ?")
+            params.append(task_id)
+        if cur is not None:
+            clauses.append("(created_at < ? OR (created_at = ? AND session_id < ?))")
+            params.extend([cur[0], cur[0], cur[1]])
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        page = tx.fetch_bounded(
+            f"SELECT session_id, created_at FROM sessions {where}"
+            "ORDER BY created_at DESC, session_id DESC;",
+            tuple(params),
+            max_rows=limit,
+        )
+        items = [session_to_dict(get_session(tx, str(r["session_id"]))) for r in page.items]
+    next_cursor = (
+        f"{page.items[-1]['created_at']!s}|{page.items[-1]['session_id']!s}"
+        if (page.has_more and page.items)
+        else None
     )
+    return PagedListResponse(items=items, next_cursor=next_cursor, has_more=page.has_more)
 
 
 @agents_tasks_router.get("/sessions/{session_id}")
@@ -586,6 +664,8 @@ async def post_cancel_session(company_id: str, session_id: str, request: Request
         authenticate_company_in_tx(
             tx, mounted=mounted, node=node, ctx=ctx, required_roles=_OPERATOR_OR_OWNER
         )
+        before = get_session(tx, session_id)
+        was_terminal = before.status in {"completed", "failed", "cancelled"}
         ses, sandboxes = transition_session_terminal(
             tx,
             session_id=session_id,
@@ -599,13 +679,27 @@ async def post_cancel_session(company_id: str, session_id: str, request: Request
             blob_store=mounted.blob_store,
             company_id=company_id,
         )
-        if ses.parent_session_id is None:
+        if not was_terminal and ses.parent_session_id is None:
             now_iso = format_utc(node.clock.now_utc())
-            tx.execute(
+            blocked = tx.execute(
                 "UPDATE tasks SET status = 'blocked', version = version + 1, updated_at = ? "
                 "WHERE task_id = ? AND status IN ('open', 'running', 'waiting_human');",
                 (now_iso, ses.task_id),
             )
+            if blocked == 1:
+                parent_row = tx.fetchone(
+                    "SELECT parent_task_id FROM tasks WHERE task_id = ?;", (ses.task_id,)
+                )
+                if parent_row is not None and parent_row["parent_task_id"]:
+                    wake_parent_sessions_waiting_on_task(
+                        tx,
+                        parent_task_id=str(parent_row["parent_task_id"]),
+                        clock=node.clock,
+                        max_child_result_bytes=node.config.max_child_result_bytes,
+                        scrubber=mounted.scrubber,
+                        blob_store=mounted.blob_store,
+                        company_id=company_id,
+                    )
     if sandboxes:
         await node.destroy_sandboxes(company_id, sandboxes)
     return JSONResponse(content=session_to_dict(ses))
