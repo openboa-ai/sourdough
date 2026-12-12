@@ -233,7 +233,13 @@ class ProviderNativeLlmGateway:
                     rate=rate,
                     partial_usage=partial_usage,
                 )
-            except httpx.HTTPError, OSError, TimeoutError:
+            except (
+                httpx.HTTPError,
+                OSError,
+                TimeoutError,
+                PayloadTooLargeError,
+                ServiceUnavailableError,
+            ):
                 if partial_usage.has_usage():
                     return _aborted_response(rate=rate, partial_usage=partial_usage)
                 raise

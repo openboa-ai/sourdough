@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from sourdough.foundation.errors import PayloadTooLargeError, ServiceUnavailableError
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Iterator
 
     import httpx
 
@@ -125,18 +125,16 @@ def _drain_sse_lines(
     line_buf: bytearray,
     data_lines: list[str],
     error_prefix: str,
-) -> list[dict[str, object]]:
-    events: list[dict[str, object]] = []
+) -> Iterator[dict[str, object]]:
     while (nl := line_buf.find(b"\n")) >= 0:
         line = _decode_sse_line(bytes(line_buf[:nl]), error_prefix)
         del line_buf[: nl + 1]
         if not line:
             ev = _parse_sse_data_buffer(data_lines, error_prefix)
             if ev is not None:
-                events.append(ev)
+                yield ev
         elif line.startswith("data:"):
             data_lines.append(line[5:].lstrip(" "))
-    return events
 
 
 async def _iter_sse_json_events(
@@ -152,12 +150,17 @@ async def _iter_sse_json_events(
     async for chunk in resp.aiter_bytes():
         if cancel_token is not None and cancel_token.is_cancelled:
             raise StreamCancelledError
-        total_bytes += len(chunk)
-        if total_bytes > max_bytes:
+        remaining = max_bytes - total_bytes
+        if len(chunk) > remaining:
+            if remaining > 0:
+                line_buf.extend(chunk[:remaining])
+                for ev in _drain_sse_lines(line_buf, data_lines, error_prefix):
+                    yield ev
             raise PayloadTooLargeError(
                 "llm_response_too_large",
                 f"{error_prefix} response exceeds {max_bytes} bytes.",
             )
+        total_bytes += len(chunk)
         line_buf.extend(chunk)
         for ev in _drain_sse_lines(line_buf, data_lines, error_prefix):
             yield ev
@@ -295,6 +298,7 @@ async def _consume_openai_responses_sse(
             "_observed_search_calls": seen_search_calls,
             "_stream_aborted": True,
         }
+    completed["_observed_search_calls"] = seen_search_calls
     return completed
 
 
@@ -347,6 +351,7 @@ def _finalize_chat_sse_payload(
     refusal_parts: list[str],
     tool_acc: dict[int, dict[str, str]],
     usage: dict[str, object],
+    finish_reason: str | None = None,
 ) -> dict[str, object]:
     tool_calls = [
         {
@@ -361,7 +366,10 @@ def _finalize_chat_sse_payload(
         msg["refusal"] = "".join(refusal_parts)
     if tool_calls:
         msg["tool_calls"] = tool_calls
-    return {"choices": [{"message": msg}], "usage": usage}
+    choice: dict[str, object] = {"message": msg}
+    if finish_reason is not None:
+        choice["finish_reason"] = finish_reason
+    return {"choices": [choice], "usage": usage}
 
 
 async def _consume_openai_chat_sse(
@@ -377,6 +385,7 @@ async def _consume_openai_chat_sse(
     refusal_parts: list[str] = []
     tool_acc: dict[int, dict[str, str]] = {}
     usage: dict[str, object] = {}
+    finish_reason: str | None = None
     saw_finish = False
     saw_error = False
     async for ev in _iter_sse_json_events(
@@ -392,15 +401,20 @@ async def _consume_openai_chat_sse(
         choices = ev.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             continue
-        if choices[0].get("finish_reason") is not None:
+        raw_finish = choices[0].get("finish_reason")
+        if raw_finish is not None:
             saw_finish = True
+            if isinstance(raw_finish, str):
+                finish_reason = raw_finish
         delta = choices[0].get("delta")
         if isinstance(delta, dict):
             for chunk in _extract_chat_delta_chunks(delta, text_parts, refusal_parts, tool_acc):
                 await _emit_delta(chunk, on_delta=on_delta, cancel_token=cancel_token)
     if saw_error or not saw_finish:
         return {"choices": [], "usage": usage, "_stream_aborted": True}
-    return _finalize_chat_sse_payload(text_parts, refusal_parts, tool_acc, usage)
+    return _finalize_chat_sse_payload(
+        text_parts, refusal_parts, tool_acc, usage, finish_reason=finish_reason
+    )
 
 
 def _safe_block_index(ev: dict[str, object]) -> int:
@@ -425,30 +439,46 @@ def _apply_anthropic_delta(
     return ""
 
 
+def _apply_anthropic_usage_and_stop(
+    ev: dict[str, object],
+    usage: dict[str, object],
+) -> str | None:
+    ev_type = ev.get("type")
+    if ev_type == "message_start":
+        msg = ev.get("message")
+        if isinstance(msg, dict):
+            if isinstance(msg.get("usage"), dict):
+                usage.update(msg["usage"])
+            raw_sr = msg.get("stop_reason")
+            return raw_sr if isinstance(raw_sr, str) else None
+    elif ev_type == "message_delta":
+        raw_usage = ev.get("usage")
+        if isinstance(raw_usage, dict):
+            usage.update(raw_usage)
+        delta = ev.get("delta")
+        if isinstance(delta, dict) and isinstance(delta.get("stop_reason"), str):
+            return str(delta["stop_reason"])
+    return None
+
+
 def _apply_anthropic_event(
     ev: dict[str, object],
     blocks: dict[int, dict[str, object]],
     tool_json_buf: dict[int, list[str]],
     usage: dict[str, object],
-) -> str:
+) -> tuple[str, str | None]:
     ev_type = ev.get("type")
-    if ev_type == "message_start":
-        msg = ev.get("message")
-        if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
-            usage.update(msg["usage"])
-    elif ev_type == "content_block_start":
+    if ev_type in {"message_start", "message_delta"}:
+        return "", _apply_anthropic_usage_and_stop(ev, usage)
+    if ev_type == "content_block_start":
         cblk = ev.get("content_block")
         if isinstance(cblk, dict):
             blocks[_safe_block_index(ev)] = dict(cblk)
     elif ev_type == "content_block_delta":
         delta = ev.get("delta")
         if isinstance(delta, dict):
-            return _apply_anthropic_delta(_safe_block_index(ev), delta, blocks, tool_json_buf)
-    elif ev_type == "message_delta":
-        raw_usage = ev.get("usage")
-        if isinstance(raw_usage, dict):
-            usage.update(raw_usage)
-    return ""
+            return _apply_anthropic_delta(_safe_block_index(ev), delta, blocks, tool_json_buf), None
+    return "", None
 
 
 async def _consume_anthropic_sse(
@@ -463,6 +493,7 @@ async def _consume_anthropic_sse(
     blocks: dict[int, dict[str, object]] = {}
     tool_json_buf: dict[int, list[str]] = {}
     usage: dict[str, object] = {}
+    stop_reason: str | None = None
     saw_message_stop = False
     saw_error = False
     async for ev in _iter_sse_json_events(
@@ -475,7 +506,9 @@ async def _consume_anthropic_sse(
         if ev_type == "message_stop":
             saw_message_stop = True
             continue
-        chunk = _apply_anthropic_event(ev, blocks, tool_json_buf, usage)
+        chunk, ev_stop_reason = _apply_anthropic_event(ev, blocks, tool_json_buf, usage)
+        if ev_stop_reason is not None:
+            stop_reason = ev_stop_reason
         search_blocks = sum(
             1
             for blk in blocks.values()
@@ -484,12 +517,12 @@ async def _consume_anthropic_sse(
         _sync_anthropic_usage(partial_usage, usage, search_blocks)
         if chunk:
             await _emit_delta(chunk, on_delta=on_delta, cancel_token=cancel_token)
+    search_blocks = sum(
+        1
+        for blk in blocks.values()
+        if blk.get("type") == "server_tool_use" and blk.get("name") == "web_search"
+    )
     if saw_error or not saw_message_stop:
-        search_blocks = sum(
-            1
-            for blk in blocks.values()
-            if blk.get("type") == "server_tool_use" and blk.get("name") == "web_search"
-        )
         return {
             "content": [],
             "usage": usage,
@@ -501,19 +534,28 @@ async def _consume_anthropic_sse(
         if idx in tool_json_buf:
             blk["input"] = "".join(tool_json_buf[idx])
         ordered.append(blk)
-    return {"content": ordered, "usage": usage}
+    out: dict[str, object] = {
+        "content": ordered,
+        "usage": usage,
+        "_observed_search_calls": search_blocks,
+    }
+    if stop_reason is not None:
+        out["stop_reason"] = stop_reason
+    return out
 
 
 def _collect_google_candidate(
     ev: dict[str, object],
     parts: list[dict[str, object]],
     queries: list[object],
-) -> tuple[list[str], bool]:
+) -> tuple[list[str], bool, str | None]:
     cands = ev.get("candidates")
     if not isinstance(cands, list) or not cands or not isinstance(cands[0], dict):
-        return [], False
+        return [], False, None
     cand0 = cands[0]
-    finished = cand0.get("finishReason") is not None
+    raw_reason = cand0.get("finishReason")
+    finished = raw_reason is not None
+    finish_reason = raw_reason if isinstance(raw_reason, str) else None
     gm = cand0.get("groundingMetadata")
     if isinstance(gm, dict) and isinstance(gm.get("webSearchQueries"), list):
         queries.extend(gm["webSearchQueries"])
@@ -527,7 +569,7 @@ def _collect_google_candidate(
             text = part.get("text")
             if isinstance(text, str) and text and not part.get("thought"):
                 deltas.append(text)
-    return deltas, finished
+    return deltas, finished, finish_reason
 
 
 async def _consume_google_sse(
@@ -542,6 +584,7 @@ async def _consume_google_sse(
     parts: list[dict[str, object]] = []
     queries: list[object] = []
     usage_meta: dict[str, object] = {}
+    finish_reason: str | None = None
     saw_finish = False
     saw_error = False
     async for ev in _iter_sse_json_events(
@@ -554,10 +597,12 @@ async def _consume_google_sse(
             _sync_google_usage(partial_usage, usage_meta, len(queries))
             saw_error = True
             break
-        deltas, finished = _collect_google_candidate(ev, parts, queries)
+        deltas, finished, ev_finish_reason = _collect_google_candidate(ev, parts, queries)
         _sync_google_usage(partial_usage, usage_meta, len(queries))
         if finished:
             saw_finish = True
+        if ev_finish_reason is not None:
+            finish_reason = ev_finish_reason
         for chunk in deltas:
             await _emit_delta(chunk, on_delta=on_delta, cancel_token=cancel_token)
     if saw_error or not saw_finish:
@@ -568,6 +613,8 @@ async def _consume_google_sse(
             "_stream_aborted": True,
         }
     cand_out: dict[str, object] = {"content": {"parts": parts}}
+    if finish_reason is not None:
+        cand_out["finishReason"] = finish_reason
     if queries:
         cand_out["groundingMetadata"] = {"webSearchQueries": queries}
     return {"candidates": [cand_out], "usageMetadata": usage_meta}

@@ -1465,3 +1465,180 @@ def test_incomplete_non_streaming_tool_calls_aborted_and_aborted_sse_keeps_searc
         srv.shutdown()
         srv.server_close()
         th.join(timeout=3.0)
+
+
+def test_streamed_truncated_tool_calls_aborted_and_sse_limit_errors_keep_spend() -> None:
+    """Streamed stop reasons abort truncated tools & SSE byte-cap/JSON errors preserve spend."""
+    from sourdough.adapters.llm_gateway import DEFAULT_RATE_CARDS
+
+    mode_q: list[str] = [
+        "chat_length_tool",
+        "anthropic_max_tokens_tool",
+        "google_max_tokens_tool",
+        "anthropic_oversize_after_usage",
+        "anthropic_malformed_json_after_usage",
+    ]
+
+    class _StreamStopHandler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            mode = mode_q.pop(0)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if mode == "chat_length_tool":
+                body = (
+                    b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1",'
+                    b'"function":{"name":"run","arguments":"{\\"a\\":1}"}}]}}]}\n\n'
+                    b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'
+                    b'data: {"choices":[],"usage":{"prompt_tokens":300,"completion_tokens":80}}\n\n'
+                )
+            elif mode == "anthropic_max_tokens_tool":
+                body = (
+                    b'data: {"type":"message_start","message":{"usage":{"input_tokens":400}}}\n\n'
+                    b'data: {"type":"content_block_start","index":0,'
+                    b'"content_block":{"type":"tool_use","id":"tu_1","name":"run","input":{}}}\n\n'
+                    b'data: {"type":"content_block_delta","index":0,'
+                    b'"delta":{"type":"input_json_delta","partial_json":"{\\"a\\":1}"}}\n\n'
+                    b'data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},'
+                    b'"usage":{"output_tokens":90}}\n\n'
+                    b'data: {"type":"message_stop"}\n\n'
+                )
+            elif mode == "google_max_tokens_tool":
+                body = (
+                    b'data: {"candidates":[{"content":{"parts":[{"functionCall":'
+                    b'{"name":"run","args":{"a":1}}}]},"finishReason":"MAX_TOKENS"}],'
+                    b'"usageMetadata":{"promptTokenCount":500,"candidatesTokenCount":70}}\n\n'
+                )
+            elif mode == "anthropic_oversize_after_usage":
+                pad = ("x" * 2048).encode("utf-8")
+                body = (
+                    b'data: {"type":"message_start","message":{"usage":{"input_tokens":600}}}\n\n'
+                    b'data: {"type":"content_block_start","index":0,'
+                    b'"content_block":{"type":"text","text":""}}\n\n'
+                    b'data: {"type":"content_block_delta","index":0,'
+                    b'"delta":{"type":"text_delta","text":"' + pad + b'"}}\n\n'
+                )
+            else:
+                body = (
+                    b'data: {"type":"message_start","message":{"usage":{"input_tokens":700}}}\n\n'
+                    b"data: {not-valid-json\n\n"
+                )
+            self.wfile.write(body)
+            self.wfile.flush()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _StreamStopHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        gw = ProviderNativeLlmGateway(timeout_seconds=10.0, max_response_bytes=1024)
+
+        async def _noop(_chunk: str) -> None:
+            return
+
+        r_chat = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="gpt-6-luna",
+                    messages=(LlmMessage(role="user", content="go"),),
+                    adapter_kind="openai-compat",
+                    api_key="k",
+                    base_url=f"http://127.0.0.1:{port}/v1",
+                ),
+                on_delta=_noop,
+            )
+        )
+        assert r_chat.aborted is True
+        assert r_chat.tool_calls == ()
+        assert r_chat.input_tokens == 300
+        assert r_chat.output_tokens == 80
+        assert r_chat.cost_micros > 0
+
+        r_anth = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="claude-sonnet-4",
+                    messages=(LlmMessage(role="user", content="go"),),
+                    adapter_kind="anthropic-native",
+                    api_key="k",
+                    base_url=f"http://127.0.0.1:{port}/v1",
+                ),
+                on_delta=_noop,
+            )
+        )
+        assert r_anth.aborted is True
+        assert r_anth.tool_calls == ()
+        assert r_anth.input_tokens == 400
+        assert r_anth.output_tokens == 90
+        assert r_anth.cost_micros > 0
+
+        r_goog = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="gemini-2.5-flash",
+                    messages=(LlmMessage(role="user", content="go"),),
+                    adapter_kind="google-native",
+                    api_key="k",
+                    base_url=f"http://127.0.0.1:{port}/v1beta",
+                ),
+                on_delta=_noop,
+            )
+        )
+        assert r_goog.aborted is True
+        assert r_goog.tool_calls == ()
+        assert r_goog.input_tokens == 500
+        assert r_goog.output_tokens == 70
+        assert r_goog.cost_micros > 0
+
+        r_big = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="claude-sonnet-4",
+                    messages=(LlmMessage(role="user", content="go"),),
+                    adapter_kind="anthropic-native",
+                    api_key="k",
+                    base_url=f"http://127.0.0.1:{port}/v1",
+                ),
+                on_delta=_noop,
+            )
+        )
+        assert r_big.aborted is True
+        assert r_big.text == ""
+        assert r_big.tool_calls == ()
+        assert r_big.input_tokens == 600
+        assert r_big.cost_micros == calculate_exact_cost_micros(
+            rate=DEFAULT_RATE_CARDS["claude-sonnet-4"],
+            input_tokens=600,
+            output_tokens=0,
+        )
+
+        r_bad = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="claude-sonnet-4",
+                    messages=(LlmMessage(role="user", content="go"),),
+                    adapter_kind="anthropic-native",
+                    api_key="k",
+                    base_url=f"http://127.0.0.1:{port}/v1",
+                ),
+                on_delta=_noop,
+            )
+        )
+        assert r_bad.aborted is True
+        assert r_bad.text == ""
+        assert r_bad.tool_calls == ()
+        assert r_bad.input_tokens == 700
+        assert r_bad.cost_micros == calculate_exact_cost_micros(
+            rate=DEFAULT_RATE_CARDS["claude-sonnet-4"],
+            input_tokens=700,
+            output_tokens=0,
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=3.0)
