@@ -147,16 +147,14 @@ def assert_live_session_lease(
     handle: SqlReadHandle | SqlWriteHandle,
     ctx: ToolContext,
     *,
-    clock: Clock | None = None,
+    clock: Clock,
 ) -> None:
     """Fail closed if company is paused or the session lost/expired its running lease epoch."""
     company = get_company(handle)
     if company.status != "active" or company.paused:
         raise ConflictError("company_paused", "Company is paused; aborting leased tool mutation.")
     ses = get_session(handle, ctx.session_id)
-    expired = clock is not None and (
-        ses.lease_expires_at is None or ses.lease_expires_at <= format_utc(clock.now_utc())
-    )
+    expired = ses.lease_expires_at is None or ses.lease_expires_at <= format_utc(clock.now_utc())
     if ses.status != "running" or ses.lease_epoch != ctx.lease_epoch or expired:
         raise ConflictError(
             "session_lease_lost",
