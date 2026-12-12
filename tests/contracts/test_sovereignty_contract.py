@@ -8,7 +8,12 @@ from typing import TYPE_CHECKING
 import pytest
 
 from sourdough.foundation.clock import FixedClock, format_utc
-from sourdough.foundation.errors import ConflictError, ValidationError
+from sourdough.foundation.errors import (
+    AuthenticationError,
+    ConflictError,
+    ServiceUnavailableError,
+    ValidationError,
+)
 from sourdough.foundation.ids import new_id
 from sourdough.foundation.types import CompanyPolicy, sha256_hex
 from sourdough.platform.sovereignty import (
@@ -20,6 +25,7 @@ from sourdough.platform.sovereignty import (
     list_members,
     redeem_pairing_invite,
     revoke_device,
+    update_member_last_visited,
 )
 
 if TYPE_CHECKING:
@@ -108,5 +114,50 @@ def test_sovereignty_bootstrap_invite_and_last_owner_device_guard(tmp_path: path
 
             revoked = revoke_device(tx, device_id=owner_dev.device_id, clock=clock)
             assert revoked.revoked_at is not None
+
+            # Out-of-order briefing acknowledgements must never regress last_visited_at.
+            later_ack = "2026-12-01T11:55:00.000000Z"
+            earlier_ack = "2026-12-01T11:00:00.000000Z"
+            m1 = update_member_last_visited(
+                tx, member_id=owner.member_id, ack_at_iso=later_ack, clock=clock
+            )
+            assert m1.last_visited_at == later_ack
+            m2 = update_member_last_visited(
+                tx, member_id=owner.member_id, ack_at_iso=earlier_ack, clock=clock
+            )
+            assert m2.last_visited_at == later_ack
     finally:
         registry.close_all()
+
+
+def test_host_nonce_cache_overflow_preserves_live_nonces_and_single_company_discovery(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Live nonce cache fails closed when full; single-company discovery never mounts a second."""
+    store = HostOperatorStore(tmp_path / "host", max_nonces=2)
+    now = "2026-12-01T12:00:00.000000Z"
+    exp = "2026-12-01T12:05:00.000000Z"
+    store.record_host_nonce("n1", now_iso=now, expires_iso=exp)
+    store.record_host_nonce("n2", now_iso=now, expires_iso=exp)
+    with pytest.raises(ServiceUnavailableError):
+        store.record_host_nonce("n3", now_iso=now, expires_iso=exp)
+    # n1 was preserved (not evicted) so replaying it still fails 401!
+    with pytest.raises(AuthenticationError):
+        store.record_host_nonce("n1", now_iso=now, expires_iso=exp)
+
+    # Single-company NodeRegistry.mount_existing() never mounts a second company on repeated calls.
+    reg_multi = NodeRegistry(tmp_path / "nodes", single_company=False)
+    c1, c2 = new_id("company"), new_id("company")
+    reg_multi.mount_company(c1)
+    reg_multi.mount_company(c2)
+    reg_multi.close_all()
+
+    reg_single = NodeRegistry(tmp_path / "nodes", single_company=True)
+    try:
+        first = reg_single.mount_existing()
+        assert len(first) == 1
+        second = reg_single.mount_existing()
+        assert second == ()
+        assert len(reg_single.list_mounted_ids()) == 1
+    finally:
+        reg_single.close_all()

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import fcntl
 import hmac
 import json
 import os
@@ -19,6 +21,7 @@ from sourdough.foundation.errors import (
     BadRequestError,
     ConflictError,
     NotFoundError,
+    ServiceUnavailableError,
     ValidationError,
 )
 from sourdough.foundation.ids import is_valid_slug, new_id
@@ -36,6 +39,18 @@ from sourdough.platform.db.runtime import CompanyDatabase, SqlReadHandle, SqlWri
 
 if TYPE_CHECKING:
     import pathlib
+    from collections.abc import Iterator
+
+
+@contextlib.contextmanager
+def _file_lock(lock_path: pathlib.Path) -> Iterator[None]:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 def _atomic_write_text_0600(path: pathlib.Path, text: str) -> None:
@@ -158,7 +173,7 @@ class HostOperatorStore:
 
     def add_operator_key(self, public_key_ed25519: str) -> None:
         """Atomically persist an authorized host operator public key (mode `0600`)."""
-        with self._lock:
+        with self._lock, _file_lock(self.data_dir / ".host.lock"):
             existing = list(self.list_operator_keys())
             if public_key_ed25519 in existing:
                 return
@@ -174,10 +189,9 @@ class HostOperatorStore:
         return None
 
     def record_host_nonce(self, nonce: str, *, now_iso: str, expires_iso: str) -> None:
-        """Insert a verified host-scoped `auth_nonce` (rejecting replay with 401)."""
+        """Insert a verified host-scoped `auth_nonce` (rejecting replay or live-cache overflow)."""
         with self._lock:
-            expired = [k for k, exp in self._nonces.items() if exp <= now_iso]
-            for k in expired:
+            for k in [key for key, exp in self._nonces.items() if exp <= now_iso]:
                 del self._nonces[k]
             if nonce in self._nonces:
                 raise AuthenticationError(
@@ -186,8 +200,11 @@ class HostOperatorStore:
                     remediation="Generate a fresh unique X-Sourdough-Nonce per request.",
                 )
             if len(self._nonces) >= self._max_nonces:
-                oldest = min(self._nonces, key=self._nonces.__getitem__)
-                del self._nonces[oldest]
+                raise ServiceUnavailableError(
+                    "auth_nonce_cache_full",
+                    "Host nonce replay cache is full with unexpired entries.",
+                    remediation="Retry shortly once older authentication windows expire.",
+                )
             self._nonces[nonce] = expires_iso
 
     def _load_bootstrap_tokens(self) -> dict[str, str]:
@@ -197,36 +214,54 @@ class HostOperatorStore:
             loaded = json.loads(self.bootstrap_tokens_path.read_text(encoding="utf-8"))
         except OSError, json.JSONDecodeError:
             return {}
-        if not isinstance(loaded, dict):
-            return {}
-        return {
-            str(k): str(v) for k, v in loaded.items() if isinstance(k, str) and isinstance(v, str)
-        }
-
-    def _save_bootstrap_tokens(self, tokens: dict[str, str]) -> None:
-        payload = json.dumps(tokens, indent=2, sort_keys=True) + "\n"
-        _atomic_write_text_0600(self.bootstrap_tokens_path, payload)
+        return (
+            {k: v for k, v in loaded.items() if isinstance(k, str) and isinstance(v, str)}
+            if isinstance(loaded, dict)
+            else {}
+        )
 
     def mint_bootstrap_token(self, token_sha256: str, *, expires_iso: str) -> None:
-        """Atomically persist a single-use `60s` loopback bootstrap token for `sourdough open`."""
-        with self._lock:
+        """Atomically persist a single-use `60s` loopback bootstrap token across processes."""
+        with self._lock, _file_lock(self.data_dir / ".bootstrap_tokens.lock"):
             tokens = self._load_bootstrap_tokens()
             tokens[token_sha256] = expires_iso
-            self._save_bootstrap_tokens(tokens)
+            _atomic_write_text_0600(
+                self.bootstrap_tokens_path, json.dumps(tokens, indent=2, sort_keys=True) + "\n"
+            )
 
     def consume_bootstrap_token(self, token_sha256: str, *, now_iso: str) -> bool:
         """Atomically consume a valid un-expired loopback bootstrap token across processes."""
-        with self._lock:
+        with self._lock, _file_lock(self.data_dir / ".bootstrap_tokens.lock"):
             tokens = self._load_bootstrap_tokens()
             exp = tokens.pop(token_sha256, None)
             pruned = {k: v for k, v in tokens.items() if v > now_iso}
-            self._save_bootstrap_tokens(pruned)
+            _atomic_write_text_0600(
+                self.bootstrap_tokens_path, json.dumps(pruned, indent=2, sort_keys=True) + "\n"
+            )
             return exp is not None and exp > now_iso
 
 
-# ---------------------------------------------------------------------------
-# L1 Table Ownership Operations (`company`, `members`, `member_devices`, `pairing_invites`)
-# ---------------------------------------------------------------------------
+def _opt_str(val: object) -> str | None:
+    return str(val) if val is not None else None
+
+
+def _parse_role(val: object) -> MemberRole:
+    s = str(val)
+    return "owner" if s == "owner" else ("operator" if s == "operator" else "viewer")
+
+
+def _parse_device_kind(val: object) -> DeviceKind:
+    match str(val):
+        case "browser":
+            return "browser"
+        case "mobile":
+            return "mobile"
+        case "desktop":
+            return "desktop"
+        case "cli":
+            return "cli"
+        case _:
+            return "loopback"
 
 
 def _row_to_company(row: dict[str, str | int | float | bytes | None]) -> CompanyRecord:
@@ -239,7 +274,7 @@ def _row_to_company(row: dict[str, str | int | float | bytes | None]) -> Company
         policy=CompanyPolicy.model_validate_json(str(row["policy_json"])),
         node_public_key_ed25519=str(row["node_public_key_ed25519"]),
         owner_recovery_key_sha256=str(row["owner_recovery_key_sha256"]),
-        relay_url=str(row["relay_url"]) if row["relay_url"] is not None else None,
+        relay_url=_opt_str(row["relay_url"]),
         version=int(row["version"] or 1),
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
@@ -247,35 +282,18 @@ def _row_to_company(row: dict[str, str | int | float | bytes | None]) -> Company
 
 
 def _row_to_member(row: dict[str, str | int | float | bytes | None]) -> MemberRecord:
-    role_raw = str(row["role"])
-    role: MemberRole = (
-        "owner" if role_raw == "owner" else ("operator" if role_raw == "operator" else "viewer")
-    )
-    status: MemberStatus = "revoked" if str(row["status"]) == "revoked" else "active"
     return MemberRecord(
         member_id=str(row["member_id"]),
         display_name=str(row["display_name"]),
-        role=role,
-        status=status,
-        last_visited_at=str(row["last_visited_at"]) if row["last_visited_at"] is not None else None,
+        role=_parse_role(row["role"]),
+        status="revoked" if str(row["status"]) == "revoked" else "active",
+        last_visited_at=_opt_str(row["last_visited_at"]),
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
     )
 
 
 def _row_to_device(row: dict[str, str | int | float | bytes | None]) -> DeviceRecord:
-    kind_raw = str(row["kind"])
-    kind: DeviceKind = (
-        "browser"
-        if kind_raw == "browser"
-        else "mobile"
-        if kind_raw == "mobile"
-        else "desktop"
-        if kind_raw == "desktop"
-        else "cli"
-        if kind_raw == "cli"
-        else "loopback"
-    )
     cred_raw = str(row["step_up_credential_kind"])
     cred_kind: StepUpCredentialKind = (
         "webauthn_uv"
@@ -286,45 +304,31 @@ def _row_to_device(row: dict[str, str | int | float | bytes | None]) -> DeviceRe
         device_id=str(row["device_id"]),
         member_id=str(row["member_id"]),
         name=str(row["name"]),
-        kind=kind,
+        kind=_parse_device_kind(row["kind"]),
         public_key_ed25519=str(row["public_key_ed25519"]),
         key_fingerprint_sha256=str(row["key_fingerprint_sha256"]),
         step_up_capable=bool(row["step_up_capable"]),
         step_up_credential_kind=cred_kind,
-        step_up_credential_id=(
-            str(row["step_up_credential_id"]) if row["step_up_credential_id"] is not None else None
-        ),
-        step_up_public_key_cose=(
-            str(row["step_up_public_key_cose"])
-            if row["step_up_public_key_cose"] is not None
-            else None
-        ),
+        step_up_credential_id=_opt_str(row["step_up_credential_id"]),
+        step_up_public_key_cose=_opt_str(row["step_up_public_key_cose"]),
         step_up_sign_count=int(row["step_up_sign_count"] or 0),
-        last_used_at=str(row["last_used_at"]) if row["last_used_at"] is not None else None,
-        revoked_at=str(row["revoked_at"]) if row["revoked_at"] is not None else None,
+        last_used_at=_opt_str(row["last_used_at"]),
+        revoked_at=_opt_str(row["revoked_at"]),
         created_at=str(row["created_at"]),
     )
 
 
 def _row_to_invite(row: dict[str, str | int | float | bytes | None]) -> PairingInviteRecord:
-    invited_role: MemberRole | None = None
-    if row["invited_role"] is not None:
-        r = str(row["invited_role"])
-        invited_role = "owner" if r == "owner" else ("operator" if r == "operator" else "viewer")
     return PairingInviteRecord(
         invite_id=str(row["invite_id"]),
-        target_member_id=(
-            str(row["target_member_id"]) if row["target_member_id"] is not None else None
-        ),
-        invited_role=invited_role,
-        invited_display_name=(
-            str(row["invited_display_name"]) if row["invited_display_name"] is not None else None
-        ),
+        target_member_id=_opt_str(row["target_member_id"]),
+        invited_role=_parse_role(row["invited_role"]) if row["invited_role"] is not None else None,
+        invited_display_name=_opt_str(row["invited_display_name"]),
         token_sha256=str(row["token_sha256"]),
         created_by_member_id=str(row["created_by_member_id"]),
         expires_at=str(row["expires_at"]),
-        consumed_at=str(row["consumed_at"]) if row["consumed_at"] is not None else None,
-        revoked_at=str(row["revoked_at"]) if row["revoked_at"] is not None else None,
+        consumed_at=_opt_str(row["consumed_at"]),
+        revoked_at=_opt_str(row["revoked_at"]),
         created_at=str(row["created_at"]),
     )
 
@@ -526,18 +530,15 @@ def list_devices(
     """List paired devices bounded by `limit` with honest truncation coverage."""
     if limit < 1:
         raise ValidationError("invalid_limit", "Device list limit must be >= 1.")
-    if member_id is not None:
-        page = handle.fetch_bounded(
-            "SELECT * FROM member_devices WHERE member_id = ? ORDER BY created_at ASC LIMIT ?;",
-            (member_id, limit + 1),
-            max_rows=limit,
-        )
-    else:
-        page = handle.fetch_bounded(
-            "SELECT * FROM member_devices ORDER BY created_at ASC LIMIT ?;",
-            (limit + 1,),
-            max_rows=limit,
-        )
+    sql = (
+        "SELECT * FROM member_devices WHERE member_id = ? ORDER BY created_at ASC LIMIT ?;"
+        if member_id is not None
+        else "SELECT * FROM member_devices ORDER BY created_at ASC LIMIT ?;"
+    )
+    params: tuple[str | int, ...] = (
+        (member_id, limit + 1) if member_id is not None else (limit + 1,)
+    )
+    page = handle.fetch_bounded(sql, params, max_rows=limit)
     return CoverageResult(
         items=tuple(_row_to_device(r) for r in page.items),
         has_more=page.has_more,
@@ -546,8 +547,7 @@ def list_devices(
 
 
 def find_active_device_by_fingerprint(
-    handle: SqlReadHandle | SqlWriteHandle,
-    fingerprint_sha256: str,
+    handle: SqlReadHandle | SqlWriteHandle, fingerprint_sha256: str
 ) -> tuple[MemberRecord, DeviceRecord] | None:
     """Resolve an active unrevoked `(Member, Device)` pair by Ed25519 key fingerprint."""
     dev_row = handle.fetchone(
@@ -560,9 +560,7 @@ def find_active_device_by_fingerprint(
         "SELECT * FROM members WHERE member_id = ? AND status = 'active';",
         (str(dev_row["member_id"]),),
     )
-    if mem_row is None:
-        return None
-    return _row_to_member(mem_row), _row_to_device(dev_row)
+    return (_row_to_member(mem_row), _row_to_device(dev_row)) if mem_row is not None else None
 
 
 def count_active_owners_with_devices(
@@ -573,12 +571,10 @@ def count_active_owners_with_devices(
 ) -> int:
     """Count active owners retaining >= 1 unrevoked device (mandatory last-owner invariant)."""
     row = tx.fetchone(
-        "SELECT COUNT(DISTINCT m.member_id) AS cnt "
-        "FROM members m "
+        "SELECT COUNT(DISTINCT m.member_id) AS cnt FROM members m "
         "JOIN member_devices d ON d.member_id = m.member_id "
         "WHERE m.status = 'active' AND m.role = 'owner' AND d.revoked_at IS NULL "
-        "  AND (? IS NULL OR m.member_id <> ?) "
-        "  AND (? IS NULL OR d.device_id <> ?);",
+        "AND (? IS NULL OR m.member_id <> ?) AND (? IS NULL OR d.device_id <> ?);",
         (excluding_member_id, excluding_member_id, excluding_device_id, excluding_device_id),
     )
     return int(row["cnt"] or 0) if row is not None else 0
@@ -866,12 +862,14 @@ def update_member_last_visited(
     ack_at_iso: str,
     clock: Clock,
 ) -> MemberRecord:
-    """Advance `members.last_visited_at` clamped to `<= now()`."""
+    """Monotonically advance `members.last_visited_at` clamped to `<= now()`."""
     now_iso = format_utc(clock.now_utc())
     clamped = ack_at_iso if ack_at_iso <= now_iso else now_iso
     tx.execute(
-        "UPDATE members SET last_visited_at = ?, updated_at = ? WHERE member_id = ?;",
-        (clamped, now_iso, member_id),
+        "UPDATE members SET last_visited_at = "
+        "CASE WHEN last_visited_at IS NULL OR last_visited_at < ? THEN ? ELSE last_visited_at END, "
+        "updated_at = ? WHERE member_id = ?;",
+        (clamped, clamped, now_iso, member_id),
     )
     return get_member(tx, member_id)
 
@@ -936,7 +934,11 @@ class NodeRegistry:
         """Discover and mount all existing `<data_dir>/companies/<company_id>/` directories."""
         mounted_ids: list[str] = []
         with self._lock:
+            if self.single_company and self._mounted:
+                return ()
             for candidate in sorted(self.companies_root.iterdir()):
+                if self.single_company and self._mounted:
+                    break
                 if not candidate.is_dir() or not (candidate / "state.db").is_file():
                     continue
                 company_id = candidate.name
@@ -945,8 +947,6 @@ class NodeRegistry:
                 db = CompanyDatabase(candidate, auto_migrate=True)
                 self._mounted[company_id] = db
                 mounted_ids.append(company_id)
-                if self.single_company:
-                    break
         return tuple(mounted_ids)
 
     def mount_company(self, company_id: str) -> CompanyDatabase:
