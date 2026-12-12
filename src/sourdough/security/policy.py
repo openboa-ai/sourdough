@@ -481,6 +481,18 @@ def _evaluate_read(
                 remediation="Add host to allowed_hosts or use a workspace_blind child session.",
             )
 
+    # Bounded-parameter connector read gate (gateway.md §2.3): free-form connector reads
+    # fail closed to external_write proposal regardless of session provenance flags.
+    if _has_connector_ref(action) and action.has_dynamic_freeform_args:
+        return PolicyVerdict(
+            decision="require_proposal",
+            reason_code="connector_freeform_read_requires_proposal",
+            stop_kind="irreversible_external",
+            action_kind="external_action",
+            required_role="operator",
+            remediation="Connector reads must use bounded typed parameters, or request approval.",
+        )
+
     # Mechanical Read-Tool Egress Lock (gateway.md §4.3)
     if (
         actor.isolation_scope == "standard"

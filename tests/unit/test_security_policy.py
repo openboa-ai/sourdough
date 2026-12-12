@@ -306,3 +306,18 @@ def test_policy_fail_closed_financial_evidence_overrides_slug_allowlist_and_dele
     )
     assert v_blind_conn.decision == "deny"
     assert v_blind_conn.reason_code == "workspace_blind_access_denied"
+
+    # 8. Free-form connector read fails closed to proposal even without untrusted provenance!
+    v_freeform_conn = evaluate_policy(
+        comp,
+        agent_pol,
+        actor,
+        ActionIntent(
+            action_risk="read",
+            tool_name="query",
+            connector_slug="stripe",
+            has_dynamic_freeform_args=True,
+        ),
+    )
+    assert v_freeform_conn.decision == "require_proposal"
+    assert v_freeform_conn.reason_code == "connector_freeform_read_requires_proposal"
