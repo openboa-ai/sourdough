@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 _FORBIDDEN_BROWSER_TOOLS: frozenset[str] = frozenset({"browser_evaluate", "browser_run_code"})
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _STANDALONE_URL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://\S+\Z")
+_SSE_EOL_RE = re.compile(r"\r\n|\r|\n")
 _URL_ARG_KEYS: frozenset[str] = frozenset(
     {"url", "uri", "href", "target_url", "destination", "destination_url", "goto", "link"}
 )
@@ -212,44 +213,44 @@ def _try_parse_sse_event(
     return None
 
 
-def _drain_sse_line_buffer(
-    line_buf: str,
+def _assemble_sse_line(line_parts: list[str], segment: str) -> str:
+    if not line_parts:
+        return segment
+    line_parts.append(segment)
+    line = "".join(line_parts)
+    line_parts.clear()
+    return line
+
+
+def _drain_sse_chunk(
+    chunk_text: str,
+    line_parts: list[str],
     data_lines: list[str],
     *,
     skip_leading_lf: bool,
     expected_id: int,
     retryable: bool,
-) -> tuple[str, bool, dict[str, object] | None]:
-    """Drain LF, CR, and CRLF lines (including split CRLF) per WHATWG SSE rules."""
-    idx = 0
-    buf_len = len(line_buf)
-    if skip_leading_lf and idx < buf_len:
-        if line_buf[idx] == "\n":
-            idx += 1
-        skip_leading_lf = False
-    line_start = idx
-    while idx < buf_len:
-        ch = line_buf[idx]
-        if ch not in ("\r", "\n"):
-            idx += 1
-            continue
-        line = line_buf[line_start:idx]
-        if ch == "\r":
-            if idx + 1 < buf_len:
-                idx += 2 if line_buf[idx + 1] == "\n" else 1
-            else:
-                idx += 1
-                skip_leading_lf = True
-        else:
-            idx += 1
-        line_start = idx
+) -> tuple[bool, dict[str, object] | None]:
+    """Scan only newly decoded `chunk_text` in O(len) per WHATWG SSE CR/LF/CRLF rules."""
+    if not chunk_text:
+        return skip_leading_lf, None
+    pos = 1 if (skip_leading_lf and chunk_text[0] == "\n") else 0
+    skip_leading_lf = False
+    chunk_len = len(chunk_text)
+    for match in _SSE_EOL_RE.finditer(chunk_text, pos):
+        line = _assemble_sse_line(line_parts, chunk_text[pos : match.start()])
+        pos = match.end()
+        if match.group(0) == "\r" and pos == chunk_len:
+            skip_leading_lf = True
         if line == "":
             found = _try_parse_sse_event(data_lines, expected_id=expected_id, retryable=retryable)
             if found is not None:
-                return line_buf[line_start:], skip_leading_lf, found
+                return skip_leading_lf, found
         elif line.startswith("data:"):
             data_lines.append(line[5:].lstrip(" "))
-    return line_buf[line_start:], skip_leading_lf, None
+    if pos < chunk_len:
+        line_parts.append(chunk_text[pos:])
+    return skip_leading_lf, None
 
 
 async def _read_sse_jsonrpc_incremental(
@@ -259,20 +260,21 @@ async def _read_sse_jsonrpc_incremental(
     max_response_bytes: int,
     retryable: bool,
 ) -> dict[str, object]:
-    """Incrementally read SSE events with bounded raw decompression, stopping at `expected_id`."""
-    line_buf = ""
+    """Incrementally read SSE events with BOM stripping, bounded decompression, and O(N) scan."""
+    line_parts: list[str] = []
     skip_leading_lf = False
     data_lines: list[str] = []
-    decoder = codecs.getincrementaldecoder("utf-8")()
+    decoder = codecs.getincrementaldecoder("utf-8-sig")()
     try:
         async for decoded_chunk in iter_bounded_http_chunks(
             resp,
             max_response_bytes=max_response_bytes,
             error_code="mcp_response_too_large",
         ):
-            line_buf += decoder.decode(decoded_chunk, final=False)
-            line_buf, skip_leading_lf, found = _drain_sse_line_buffer(
-                line_buf,
+            chunk_text = decoder.decode(decoded_chunk, final=False)
+            skip_leading_lf, found = _drain_sse_chunk(
+                chunk_text,
+                line_parts,
                 data_lines,
                 skip_leading_lf=skip_leading_lf,
                 expected_id=expected_id,
@@ -280,9 +282,10 @@ async def _read_sse_jsonrpc_incremental(
             )
             if found is not None:
                 return found
-        line_buf += decoder.decode(b"", final=True)
-        line_buf, skip_leading_lf, found = _drain_sse_line_buffer(
-            line_buf,
+        tail_text = decoder.decode(b"", final=True)
+        skip_leading_lf, found = _drain_sse_chunk(
+            tail_text,
+            line_parts,
             data_lines,
             skip_leading_lf=skip_leading_lf,
             expected_id=expected_id,
@@ -297,8 +300,9 @@ async def _read_sse_jsonrpc_incremental(
             retryable=retryable,
         ) from exc
 
-    if line_buf.startswith("data:"):
-        data_lines.append(line_buf[5:].lstrip(" "))
+    trailing_line = "".join(line_parts)
+    if trailing_line.startswith("data:"):
+        data_lines.append(trailing_line[5:].lstrip(" "))
     tail_found = _try_parse_sse_event(data_lines, expected_id=expected_id, retryable=retryable)
     if tail_found is not None:
         return tail_found
