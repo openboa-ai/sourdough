@@ -124,6 +124,13 @@ def _decompress_chunk_into(
     """Incrementally decompress `raw_chunk` (handling concatenated gzip members) under byte cap."""
     pending_chunk = raw_chunk
     while pending_chunk:
+        if decomp.eof:
+            if encoding != "gzip":
+                raise ServiceUnavailableError(
+                    "invalid_compressed_response",
+                    "External deflate response contained trailing bytes.",
+                )
+            decomp = zlib.decompressobj(wbits)
         remaining = max_response_bytes - len(out)
         piece = decomp.decompress(pending_chunk, remaining + 1)
         out.extend(piece)
@@ -208,8 +215,11 @@ async def read_bounded_http_body(
     *,
     max_response_bytes: int,
     error_code: str = "response_too_large",
+    skip_body: bool = False,
 ) -> bytes:
     """Read raw wire bytes under strict cap and bounded incremental decompression (anti-OOM)."""
+    if skip_body or resp.status_code in {204, 304}:
+        return b""
     encoding = _parse_single_content_encoding(resp.headers.get("content-encoding", ""))
     if resp.is_stream_consumed:
         # Pre-buffered in-memory responses (e.g., httpx.MockTransport with `json=`/`content=`).
@@ -348,6 +358,7 @@ class HttpConnectorDriver:
                         resp,
                         max_response_bytes=self._config.max_response_bytes,
                         error_code="response_too_large",
+                        skip_body=(upper == "HEAD"),
                     )
                     return HttpConnectorResponse(
                         status_code=resp.status_code,

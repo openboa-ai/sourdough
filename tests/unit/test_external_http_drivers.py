@@ -345,20 +345,35 @@ def test_http_timeout_retryability_and_gzip_integrity() -> None:
         )
     assert conn_exc.value.retryable is True
 
-    # Truncated gzip (missing trailer) must fail closed; concatenated gzip decodes cleanly.
-    full_gz = gzip.compress(b"hello ") + gzip.compress(b"world")
+    # Truncated gzip fails; concatenated gzip across separate chunks decodes; HEAD skips body.
+    part1 = gzip.compress(b"hello ")
+    part2 = gzip.compress(b"world")
     trunc_gz = gzip.compress(b"hello world")[:-8]
 
-    class _StreamBytes(httpx.AsyncByteStream):
-        def __init__(self, data: bytes) -> None:
-            self._data = data
+    class _StreamChunks(httpx.AsyncByteStream):
+        def __init__(self, chunks: tuple[bytes, ...]) -> None:
+            self._chunks = chunks
 
         async def __aiter__(self) -> AsyncIterator[bytes]:
-            yield self._data
+            for chunk in self._chunks:
+                yield chunk
 
     def _gz_handler(req: httpx.Request) -> httpx.Response:
-        raw = full_gz if req.url.path == "/concat" else trunc_gz
-        return httpx.Response(200, headers={"Content-Encoding": "gzip"}, stream=_StreamBytes(raw))
+        if req.method == "HEAD":
+            return httpx.Response(
+                200, headers={"Content-Encoding": "gzip"}, stream=_StreamChunks(())
+            )
+        if req.url.path == "/concat":
+            return httpx.Response(
+                200,
+                headers={"Content-Encoding": "gzip"},
+                stream=_StreamChunks((part1, part2)),
+            )
+        return httpx.Response(
+            200,
+            headers={"Content-Encoding": "gzip"},
+            stream=_StreamChunks((trunc_gz,)),
+        )
 
     drv_gz = HttpConnectorDriver(
         config=_cfg(),
@@ -369,6 +384,12 @@ def test_http_timeout_retryability_and_gzip_integrity() -> None:
         drv_gz.request(method="GET", url="https://api.example.com/concat", secret_headers={})
     )
     assert ok_res.body_bytes == b"hello world"
+
+    head_res = asyncio.run(
+        drv_gz.request(method="HEAD", url="https://api.example.com/concat", secret_headers={})
+    )
+    assert head_res.status_code == 200
+    assert head_res.body_bytes == b""
 
     with pytest.raises(ServiceUnavailableError) as trunc_exc:
         asyncio.run(
