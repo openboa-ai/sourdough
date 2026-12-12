@@ -573,6 +573,17 @@ def compute_briefing(
     unstable_done = int(done_stats_row["unstable_done"] or 0) if done_stats_row is not None else 0
     verified_count = int(done_stats_row["verified_count"] or 0) if done_stats_row is not None else 0
 
+    window_reverts_row = handle.fetchone(
+        "SELECT COUNT(*) AS c FROM tasks "
+        "WHERE reverted_at IS NOT NULL AND reverted_at > ? AND reverted_at <= ?;",
+        (since_iso, now_iso),
+    )
+    window_reverts_count = (
+        int(window_reverts_row["c"] or 0) if window_reverts_row is not None else 0
+    )
+    prior_cohort_reverts = max(0, window_reverts_count - reverted_count)
+    effective_instability = unstable_done + prior_cohort_reverts
+
     prop_count_row = handle.fetchone(
         "SELECT "
         "  COUNT(*) AS c, "
@@ -612,8 +623,10 @@ def compute_briefing(
         ),
         "stability_rate": (
             {
-                "value": round(1.0 - (unstable_done / total_done), 4),
-                "revert_rate": round(reverted_count / total_done, 4),
+                "value": max(0.0, round(1.0 - (effective_instability / total_done), 4)),
+                "revert_rate": round(window_reverts_count / total_done, 4),
+                "window_reverts_count": window_reverts_count,
+                "cohort_reverted_count": reverted_count,
                 "deadlock_retry_rate": round(deadlock_retry_count / total_done, 4),
                 "deadlock_retry_count": deadlock_retry_count,
                 "sample_size": total_done,
@@ -622,6 +635,8 @@ def compute_briefing(
             else {
                 "value": None,
                 "revert_rate": None,
+                "window_reverts_count": window_reverts_count,
+                "cohort_reverted_count": 0,
                 "deadlock_retry_rate": None,
                 "deadlock_retry_count": deadlock_retry_count,
                 "sample_size": 0,

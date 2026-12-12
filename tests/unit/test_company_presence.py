@@ -331,8 +331,25 @@ def test_first_time_briefing_7d_default_deadlock_stability_and_agent_budget_wind
             assert stab["sample_size"] == 2
             assert stab["value"] == 0.5
             assert stab["revert_rate"] == 0.0
+            assert stab["window_reverts_count"] == 0
+            assert stab["cohort_reverted_count"] == 0
             assert stab["deadlock_retry_rate"] == 0.5
             assert stab["deadlock_retry_count"] == 1
+
+            # Undoing the 8-day-old task inside the current window MUST impact stability_rate!
+            tx.execute(
+                "UPDATE tasks SET reverted_at = ?, revert_commit_sha = ? WHERE task_id = ?;",
+                (recent_iso, "d" * 40, old_t),
+            )
+            briefing_undo = compute_briefing(tx, member_id=owner.member_id, clock=clock)
+            vitals_undo = briefing_undo["vital_signs"]
+            assert isinstance(vitals_undo, dict)
+            stab_undo = vitals_undo["stability_rate"]
+            assert isinstance(stab_undo, dict)
+            assert stab_undo["window_reverts_count"] == 1
+            assert stab_undo["cohort_reverted_count"] == 0
+            assert stab_undo["revert_rate"] == 0.5
+            assert stab_undo["value"] == 0.0
 
             budget = briefing["budget"]
             assert isinstance(budget, dict)
