@@ -1,7 +1,14 @@
-## Change
+## Change & Scope
 
-Describe the problem, affected authoritative state or boundaries, and what this PR changes. Link a related issue or specification if there is one.
+- **Risk Tier:** `Tier 1 (Micro)` | `Tier 2 (Standard)` | `Tier 3 (High-Risk)`
+- **Summary:** Describe the problem, affected authoritative state or trust boundaries, and what this slice changes. Link the owning issue, spec, or stacked PR sequence when applicable.
 
-## Verification
+## Design & Trade-Offs
 
-List the boundary checks and tests you ran, what you actually observed, and confirm specification, documentation, code, and test parity.
+- State key invariants preserved, notable alternatives rejected (for Tier 2/3 changes), and rollback or additive migration safety.
+
+## Verification Evidence
+
+- List exact local checks and test commands run, observed pass/fail counts (zero skipped required tests), and confirm 1:1 parity across specs, evergreen docs, generated schemas, code, and tests.
+- For UI changes: note design-system checks and live visual verification across themes/viewports.
+- For Tier 2/3 code changes: note any pre-push fresh-context adversarial audit findings resolved before opening/updating this PR.

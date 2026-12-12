@@ -3,7 +3,7 @@ name: Repository checks
 on:
   pull_request:
     branches: [main]
-    types: [opened, reopened, synchronize, edited, ready_for_review]
+    types: [opened, reopened, synchronize, edited, ready_for_review, labeled, unlabeled]
   push:
     branches: [main]
 
@@ -95,6 +95,25 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           path: candidate
+      - name: Get trusted PR budget script from base
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          path: base-repo
+      - name: Check PR batch budget and contract
+        if: ${{ github.event_name == 'pull_request' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f base-repo/.github/scripts/check_pr_budget.py ]]; then
+            script=base-repo/.github/scripts/check_pr_budget.py
+          else
+            script=candidate/.github/scripts/check_pr_budget.py
+          fi
+          python3 -I "$script" --repo candidate --base "$BASE_SHA" --head "$HEAD_SHA"
       - name: Check changed lines
         shell: bash
         run: |
