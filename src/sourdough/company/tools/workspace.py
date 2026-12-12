@@ -240,7 +240,7 @@ class WorkspaceWriteTool(BaseCompanyTool):
             [change],
             author_name=agent.name,
             author_email=f"{agent.slug}@sourdough.local",
-            message=str_arg(arguments, "message", f"Update {path}"),
+            message=self.deps.scrubber.scrub_text(str_arg(arguments, "message", f"Update {path}")),
             max_file_bytes=self.deps.config.max_file_bytes,
             max_commit_diff_bytes=self.deps.config.max_commit_diff_bytes,
         )
