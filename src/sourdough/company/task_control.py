@@ -22,7 +22,7 @@ from sourdough.company.tasks import (
 )
 from sourdough.company.triggers import check_and_trip_circuit_breaker
 from sourdough.foundation.clock import Clock, format_utc
-from sourdough.foundation.errors import ConflictError
+from sourdough.foundation.errors import ConflictError, SourdoughError
 from sourdough.foundation.types import JsonValue, MergeReceipt, canonical_json_dumps
 from sourdough.runtime.sessions import transition_session_terminal
 from sourdough.security.audit import append_audit_event
@@ -694,10 +694,8 @@ def _fence_subtree_for_cancel_in_tx(
                 break
         tx.execute(
             "UPDATE sessions SET lease_epoch = lease_epoch + 1, "
-            "not_before_at = CASE WHEN status = 'queued' THEN ("
-            "  CASE WHEN not_before_at IS NOT NULL AND not_before_at > ? "
-            "  THEN not_before_at ELSE ? END"
-            ") ELSE not_before_at END, updated_at = ? "
+            "not_before_at = CASE WHEN not_before_at IS NOT NULL AND not_before_at > ? "
+            "THEN not_before_at ELSE ? END, updated_at = ? "
             "WHERE task_id = ? AND status IN ('queued', 'waiting_async', 'waiting_proposal');",
             (fence_until_iso, fence_until_iso, now_iso, task.task_id),
         )
@@ -724,6 +722,35 @@ def _release_cancel_fence_in_tx(tx: SqlWriteHandle, *, fence_holder: str) -> Non
         "fulfillment_lease_expires_at = NULL WHERE fulfillment_lease_holder = ?;",
         (fence_holder,),
     )
+
+
+def _probe_merges_or_release_fence(
+    db: CompanyDatabase,
+    *,
+    company_id: str,
+    git: GitProvider,
+    targets: Sequence[TaskMergeProbeTarget],
+    fence_holder: str,
+    fenced_sandboxes: Sequence[str],
+) -> dict[str, LandedMergeProbe]:
+    try:
+        return probe_landed_merges(git, company_id=company_id, targets=targets)
+    except SourdoughError as exc:
+        with db.write_tx() as cleanup_tx:
+            _release_cancel_fence_in_tx(cleanup_tx, fence_holder=fence_holder)
+        if fenced_sandboxes:
+            exc.details["sandboxes_to_destroy"] = list(dict.fromkeys(fenced_sandboxes))
+        raise
+    except Exception as exc:
+        with db.write_tx() as cleanup_tx:
+            _release_cancel_fence_in_tx(cleanup_tx, fence_holder=fence_holder)
+        if fenced_sandboxes:
+            raise ConflictError(
+                "cancel_probe_failed",
+                f"Cancellation Git probe failed after fencing sandboxes: {exc}",
+                details={"sandboxes_to_destroy": list(dict.fromkeys(fenced_sandboxes))},
+            ) from exc
+        raise
 
 
 def cancel_task_coordinated(
@@ -766,12 +793,14 @@ def cancel_task_coordinated(
                 sandboxes_to_destroy.extend(newly_fenced)
             targets = collect_cancel_merge_targets(tx, task_id=task_id)
 
-        try:
-            probes = probe_landed_merges(git, company_id=company_id, targets=targets)
-        except Exception:
-            with db.write_tx() as cleanup_tx:
-                _release_cancel_fence_in_tx(cleanup_tx, fence_holder=fence_holder)
-            raise
+        probes = _probe_merges_or_release_fence(
+            db,
+            company_id=company_id,
+            git=git,
+            targets=targets,
+            fence_holder=fence_holder,
+            fenced_sandboxes=fenced_sandboxes,
+        )
 
         try:
             with db.write_tx() as tx:
