@@ -165,12 +165,14 @@ def test_sandbox_fs_dir_symlink_descendants_backslash_brackets_gitignore_caps_an
     tmp_path: pathlib.Path,
 ) -> None:
     """Verify dir-symlink deletion guard, backslashes, `[]]` globs, ignore caps, & file replace."""
-    # 1. Directory symlinks (in-workspace & escaping) must preserve exact paths & baseline children!
+    # 1. Symlinks (dir or file, in-workspace & escaping) must preserve exact & child baselines!
     ws = tmp_path / "ws_sym"
     (ws / "real_dir").mkdir(parents=True)
     (ws / "real_dir" / "other.txt").write_bytes(b"ok")
     (ws / "link_in").symlink_to(ws / "real_dir")
     (ws / "link_out").symlink_to(tmp_path)
+    (ws / "file_link_in").symlink_to(ws / "real_dir" / "other.txt")
+    (ws / "file_link_out").symlink_to(tmp_path / "outside.txt")
     diff_sym = capture_workspace_diff_from_dir(
         ws,
         baseline_files={
@@ -178,11 +180,13 @@ def test_sandbox_fs_dir_symlink_descendants_backslash_brackets_gitignore_caps_an
             "link_in/file.txt": sha256_hex(b"orig1"),
             "link_out": sha256_hex(b"orig-exact-out"),
             "link_out/secret.txt": sha256_hex(b"orig2"),
+            "file_link_in/important.txt": sha256_hex(b"orig3"),
+            "file_link_out/secret2.txt": sha256_hex(b"orig4"),
             "real_dir/other.txt": sha256_hex(b"ok"),
         },
     )
     assert diff_sym.changes == ()
-    assert diff_sym.rejected_paths == ("link_out",)
+    assert diff_sym.rejected_paths == ("file_link_out", "link_out")
 
     # 2. Backslash-containing filename is rejected cleanly instead of added to FileChange!
     ws_bs = tmp_path / "ws_bs"

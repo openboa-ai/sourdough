@@ -366,12 +366,14 @@ def _scan_dir_files(
     seen: set[str],
     changes: list[FileChange],
     rejected: list[str],
+    skipped_dir_prefixes: list[str],
     total_bytes: int,
 ) -> int:
     for fname in sorted(file_names):
         rel = f"{rel_dir}/{fname}" if rel_dir else fname
         if _is_invalid_workspace_entry(rel):
             rejected.append(rel)
+            skipped_dir_prefixes.append(f"{rel}/")
             continue
         if _matches_ignore_rules(rel, rules, is_dir=False):
             continue
@@ -386,6 +388,11 @@ def _scan_dir_files(
         )
         if outcome == "rejected":
             rejected.append(rel)
+            skipped_dir_prefixes.append(f"{rel}/")
+            continue
+        if outcome == "skipped_symlink":
+            seen.add(rel)
+            skipped_dir_prefixes.append(f"{rel}/")
             continue
         seen.add(rel)
         if isinstance(outcome, FileChange):
@@ -480,6 +487,7 @@ def capture_workspace_diff_from_dir(
             seen=seen,
             changes=changes,
             rejected=rejected,
+            skipped_dir_prefixes=skipped_dir_prefixes,
             total_bytes=total_bytes,
         )
 
@@ -526,7 +534,7 @@ def _prune_ignored_dirs(
                 target = dir_path.resolve(strict=True)
                 if not target.is_relative_to(resolved_root):
                     rejected.append(rel)
-            except OSError:
+            except OSError, RuntimeError:
                 rejected.append(rel)
             seen.add(rel)
             skipped_dir_prefixes.append(f"{rel}/")
@@ -554,10 +562,10 @@ def _inspect_candidate_file(
             target = full.resolve()
             if not target.is_relative_to(resolved_root):
                 return "rejected"
-        except OSError:
+        except OSError, RuntimeError:
             return "rejected"
         # In-workspace symlinks skipped cleanly and never committed!
-        return None
+        return "skipped_symlink"
     if not stat.S_ISREG(lst.st_mode) or lst.st_nlink > 1:
         return "rejected"
     if lst.st_size > max_file_bytes:
