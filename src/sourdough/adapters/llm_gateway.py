@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 import httpx
 
+from sourdough.adapters.llm_streaming import StreamCancelledError, consume_provider_sse_stream
 from sourdough.foundation.errors import (
     PayloadTooLargeError,
     ServiceUnavailableError,
@@ -197,18 +198,25 @@ class ProviderNativeLlmGateway:
                 retryable=False,
             )
         if request.adapter_kind == "anthropic-native":
-            coro = self._call_anthropic(request, rate, cancel_token=cancel_token)
+            coro = self._call_anthropic(request, rate, cancel_token=cancel_token, on_delta=on_delta)
         elif request.adapter_kind == "google-native":
-            coro = self._call_google(request, rate, cancel_token=cancel_token)
+            coro = self._call_google(request, rate, cancel_token=cancel_token, on_delta=on_delta)
         else:
-            coro = self._call_openai(request, rate, cancel_token=cancel_token)
+            coro = self._call_openai(request, rate, cancel_token=cancel_token, on_delta=on_delta)
         resp = await _await_with_cancellation(coro, cancel_token=cancel_token)
         if resp.aborted:
             return resp
         if cancel_token is not None and cancel_token.is_cancelled:
-            return _aborted_response()
-        if on_delta is not None and resp.text:
-            await on_delta(resp.text)
+            return LlmResponse(
+                text="",
+                tool_calls=(),
+                input_tokens=resp.input_tokens,
+                output_tokens=resp.output_tokens,
+                cost_micros=resp.cost_micros,
+                native_search_calls=resp.native_search_calls,
+                provider_opaque_json=None,
+                aborted=True,
+            )
         return resp
 
     async def _post_json_bounded(
@@ -218,9 +226,11 @@ class ProviderNativeLlmGateway:
         headers: Mapping[str, str],
         payload: Mapping[str, object],
         error_prefix: str,
+        adapter_kind: str,
         cancel_token: CancellationToken | None = None,
-    ) -> dict[str, object]:
-        """Stream provider HTTP response under strict decompressed byte cap before JSON parsing."""
+        on_delta: StreamDeltaCallback | None = None,
+    ) -> tuple[dict[str, object], bool]:
+        """Stream provider HTTP response under strict byte cap; parse SSE live when streamed."""
         async with (
             httpx.AsyncClient(timeout=self._timeout) as client,
             client.stream("POST", url, headers=headers, json=payload) as resp,
@@ -233,6 +243,20 @@ class ProviderNativeLlmGateway:
                     retryable=is_transient,
                     http_status=503 if is_transient else 502,
                 )
+            content_type = resp.headers.get("content-type", "").lower()
+            if "text/event-stream" in content_type:
+                try:
+                    data = await consume_provider_sse_stream(
+                        resp,
+                        adapter_kind=adapter_kind,
+                        max_bytes=self._max_response_bytes,
+                        error_prefix=error_prefix,
+                        cancel_token=cancel_token,
+                        on_delta=on_delta,
+                    )
+                except StreamCancelledError as exc:
+                    raise _CancelledDuringCallError from exc
+                return data, True
             raw_len = resp.headers.get("content-length")
             if (
                 raw_len is not None
@@ -263,7 +287,7 @@ class ProviderNativeLlmGateway:
             raise ServiceUnavailableError(
                 "llm_invalid_json", f"{error_prefix} returned non-object JSON payload."
             )
-        return parsed
+        return parsed, False
 
     async def _call_openai(
         self,
@@ -271,6 +295,7 @@ class ProviderNativeLlmGateway:
         rate: ModelRateCard,
         *,
         cancel_token: CancellationToken | None = None,
+        on_delta: StreamDeltaCallback | None = None,
     ) -> LlmResponse:
         base = (
             request.base_url or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1"
@@ -287,14 +312,21 @@ class ProviderNativeLlmGateway:
         payload: dict[str, object]
         if request.adapter_kind == "openai-native":
             payload = _build_openai_responses_payload(request)
+            if on_delta is not None:
+                payload["stream"] = True
         else:
             payload = _build_openai_chat_payload(request)
-        data = await self._post_json_bounded(
+            if on_delta is not None:
+                payload["stream"] = True
+                payload["stream_options"] = {"include_usage": True}
+        data, streamed = await self._post_json_bounded(
             url=url,
             headers=headers,
             payload=payload,
             error_prefix="LLM",
+            adapter_kind=request.adapter_kind,
             cancel_token=cancel_token,
+            on_delta=on_delta,
         )
         raw_usage = data.get("usage")
         usage = raw_usage if isinstance(raw_usage, dict) else {}
@@ -324,6 +356,13 @@ class ProviderNativeLlmGateway:
                 aborted=True,
                 native_search_calls=search_calls,
             )
+        if (
+            not streamed
+            and on_delta is not None
+            and text
+            and (cancel_token is None or not cancel_token.is_cancelled)
+        ):
+            await on_delta(text)
         return LlmResponse(
             text=text,
             tool_calls=calls,
@@ -340,6 +379,7 @@ class ProviderNativeLlmGateway:
         rate: ModelRateCard,
         *,
         cancel_token: CancellationToken | None = None,
+        on_delta: StreamDeltaCallback | None = None,
     ) -> LlmResponse:
         base = (request.base_url or "https://api.anthropic.com/v1").rstrip("/")
         headers = {
@@ -348,12 +388,16 @@ class ProviderNativeLlmGateway:
             "Content-Type": "application/json",
         }
         payload = _build_anthropic_payload(request)
-        data = await self._post_json_bounded(
+        if on_delta is not None:
+            payload["stream"] = True
+        data, streamed = await self._post_json_bounded(
             url=f"{base}/messages",
             headers=headers,
             payload=payload,
             error_prefix="Anthropic",
+            adapter_kind="anthropic-native",
             cancel_token=cancel_token,
+            on_delta=on_delta,
         )
         raw_usage = data.get("usage")
         usage = raw_usage if isinstance(raw_usage, dict) else {}
@@ -381,6 +425,13 @@ class ProviderNativeLlmGateway:
                 aborted=True,
                 native_search_calls=search_calls,
             )
+        if (
+            not streamed
+            and on_delta is not None
+            and text
+            and (cancel_token is None or not cancel_token.is_cancelled)
+        ):
+            await on_delta(text)
         return LlmResponse(
             text=text,
             tool_calls=calls,
@@ -396,20 +447,27 @@ class ProviderNativeLlmGateway:
         rate: ModelRateCard,
         *,
         cancel_token: CancellationToken | None = None,
+        on_delta: StreamDeltaCallback | None = None,
     ) -> LlmResponse:
         base = (request.base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
-        url = f"{base}/models/{request.model}:generateContent"
+        url = (
+            f"{base}/models/{request.model}:streamGenerateContent?alt=sse"
+            if on_delta is not None
+            else f"{base}/models/{request.model}:generateContent"
+        )
         headers = {
             "x-goog-api-key": str(request.api_key),
             "Content-Type": "application/json",
         }
         payload = _build_google_payload(request)
-        data = await self._post_json_bounded(
+        data, streamed = await self._post_json_bounded(
             url=url,
             headers=headers,
             payload=payload,
             error_prefix="Google",
+            adapter_kind="google-native",
             cancel_token=cancel_token,
+            on_delta=on_delta,
         )
         raw_meta = data.get("usageMetadata")
         meta = raw_meta if isinstance(raw_meta, dict) else {}
@@ -438,6 +496,13 @@ class ProviderNativeLlmGateway:
                 aborted=True,
                 native_search_calls=search_calls,
             )
+        if (
+            not streamed
+            and on_delta is not None
+            and text
+            and (cancel_token is None or not cancel_token.is_cancelled)
+        ):
+            await on_delta(text)
         return LlmResponse(
             text=text,
             tool_calls=calls,

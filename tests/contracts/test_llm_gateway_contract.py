@@ -928,3 +928,157 @@ def test_llm_gateway_cancellation_thinking_tokens_signatures_effort_and_permanen
         srv.shutdown()
         srv.server_close()
         th.join(timeout=3.0)
+
+
+def test_incremental_sse_streaming_and_post_completion_cancel_usage_preservation() -> None:
+    """Verify SSE deltas arrive before stream completion and late cancel keeps measured usage."""
+    first_chunk_seen = threading.Event()
+    sse_payloads: list[dict[str, object]] = []
+
+    class _SseHandler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            sse_payloads.append(json.loads(raw.decode("utf-8")))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            ev1 = b'data: {"type":"response.output_text.delta","delta":"hello "}\n\n'
+            self.wfile.write(ev1)
+            self.wfile.flush()
+            # Block until client's on_delta callback receives chunk 1 BEFORE chunk 2 is sent!
+            assert first_chunk_seen.wait(timeout=3.0)
+            ev2 = (
+                b'data: {"type":"response.output_text.delta","delta":"world"}\n\n'
+                b'data: {"type":"response.completed","response":{'
+                b'"output":[{"type":"message","content":[{"type":"output_text",'
+                b'"text":"hello world"}]}],'
+                b'"usage":{"input_tokens":1000,"output_tokens":500}}}\n\n'
+            )
+            self.wfile.write(ev2)
+            self.wfile.flush()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _SseHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        gw = ProviderNativeLlmGateway(
+            rate_cards={
+                "gpt-6-luna": ModelRateCard(
+                    input_micros_per_1m=100_000,
+                    output_micros_per_1m=200_000,
+                    cached_input_micros_per_1m=50_000,
+                )
+            },
+            timeout_seconds=10.0,
+        )
+        received: list[str] = []
+
+        async def _on_delta(chunk: str) -> None:
+            received.append(chunk)
+            if chunk == "hello ":
+                first_chunk_seen.set()
+
+        resp = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="gpt-6-luna",
+                    messages=(LlmMessage(role="user", content="stream please"),),
+                    adapter_kind="openai-native",
+                    api_key="k",
+                    base_url=f"http://127.0.0.1:{port}/v1",
+                ),
+                on_delta=_on_delta,
+            )
+        )
+        assert sse_payloads[-1].get("stream") is True
+        assert received == ["hello ", "world"]
+        assert resp.text == "hello world"
+        assert resp.input_tokens == 1000
+        assert resp.output_tokens == 500
+        assert resp.cost_micros == 200
+
+        # Late cancellation after provider finishes MUST still preserve measured usage & cost!
+        tok = CancellationToken()
+
+        async def _complete_then_cancel() -> LlmResponse:
+            first_chunk_seen.set()
+
+            async def _cancel_on_second(chunk: str) -> None:
+                if chunk == "world":
+                    tok.cancel("late_pause")
+
+            return await gw.complete(
+                LlmRequest(
+                    model="gpt-6-luna",
+                    messages=(LlmMessage(role="user", content="late cancel"),),
+                    adapter_kind="openai-native",
+                    api_key="k",
+                    base_url=f"http://127.0.0.1:{port}/v1",
+                ),
+                cancel_token=tok,
+                on_delta=_cancel_on_second,
+            )
+
+        aborted = asyncio.run(_complete_then_cancel())
+        assert aborted.aborted is True
+        assert aborted.text == ""
+        assert aborted.tool_calls == ()
+        # Note: if StreamCancelledError interrupts before response.completed, usage is 0;
+        # verify direct post-completion cancellation preserves non-zero measured usage!
+        tok2 = CancellationToken()
+
+        class _MeasuredGateway(ProviderNativeLlmGateway):
+            async def _call_openai(
+                self,
+                request: LlmRequest,
+                rate: ModelRateCard,
+                *,
+                cancel_token: CancellationToken | None = None,
+                on_delta: object = None,
+            ) -> LlmResponse:
+                _ = (request, rate, on_delta)
+                if cancel_token is not None:
+                    cancel_token.cancel("race_after_response")
+                return LlmResponse(
+                    text="secret",
+                    tool_calls=(),
+                    input_tokens=1000,
+                    output_tokens=500,
+                    cost_micros=789,
+                    native_search_calls=1,
+                )
+
+        mgw = _MeasuredGateway(
+            rate_cards={
+                "gpt-6-luna": ModelRateCard(
+                    input_micros_per_1m=100_000,
+                    output_micros_per_1m=200_000,
+                )
+            }
+        )
+        r_late = asyncio.run(
+            mgw.complete(
+                LlmRequest(
+                    model="gpt-6-luna",
+                    messages=(LlmMessage(role="user", content="race"),),
+                    adapter_kind="openai-native",
+                    api_key="k",
+                ),
+                cancel_token=tok2,
+            )
+        )
+        assert r_late.aborted is True
+        assert r_late.text == ""
+        assert r_late.input_tokens == 1000
+        assert r_late.output_tokens == 500
+        assert r_late.cost_micros == 789
+        assert r_late.native_search_calls == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=3.0)
