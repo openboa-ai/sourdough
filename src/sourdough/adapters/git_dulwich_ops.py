@@ -422,9 +422,9 @@ def _make_commit(
 def _diff_digest(entries: Sequence[DiffEntry]) -> str:
     payload = [
         [e.path, e.mode, e.base_blob_sha, e.head_blob_sha]
-        for e in sorted(entries, key=lambda item: item.path)
+        for e in sorted(entries, key=lambda item: item.path.encode("utf-8", "surrogateescape"))
     ]
-    return sha256_hex(canonical_json_dumps(payload).encode("utf-8"))
+    return sha256_hex(canonical_json_dumps(payload).encode("utf-8", "surrogateescape"))
 
 
 def _unified_diff_for_entry(

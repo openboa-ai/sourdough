@@ -12,6 +12,7 @@ from dulwich.repo import Repo
 from sourdough.adapters.git_dulwich_ops import (
     _apply_surgical_edits,
     _collect_tree_files,
+    _diff_digest,
     _is_expired_memory,
     _make_commit,
     _resolve_revert_parent,
@@ -21,7 +22,7 @@ from sourdough.adapters.git_dulwich_ops import (
     parse_markdown_frontmatter,
 )
 from sourdough.foundation.errors import ConflictError, ValidationError
-from sourdough.foundation.ports import SurgicalEdit
+from sourdough.foundation.ports import DiffEntry, SurgicalEdit
 
 if TYPE_CHECKING:
     import pathlib
@@ -120,3 +121,17 @@ def test_tree_unsupported_entry_surrogate_roundtrip_search_budget_and_revert_par
         _resolve_revert_parent(repo, c1, 2)
     with pytest.raises(ValidationError):
         _resolve_revert_parent(repo, c2, 0)
+    # Surrogate-escaped non-UTF-8 paths must hash deterministically without UnicodeEncodeError.
+    non_utf8_path = b"caf\xe9.txt".decode("utf-8", "surrogateescape")
+    digest = _diff_digest(
+        [
+            DiffEntry(
+                path=non_utf8_path,
+                mode=0o100644,
+                base_blob_sha=None,
+                head_blob_sha=reg_blob.id.decode("ascii"),
+                status="added",
+            )
+        ]
+    )
+    assert len(digest) == 64
