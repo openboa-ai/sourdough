@@ -42,17 +42,25 @@ function OutcomeGroup({
   tone,
   items,
   isDisconnected,
-  checked,
+  mode,
   onUndo,
 }: {
   readonly title: string;
   readonly tone: "success" | "neutral";
   readonly items: readonly BriefingOutcomeItem[];
   readonly isDisconnected: boolean;
-  readonly checked: boolean;
+  readonly mode: "checked" | "unchecked" | "zero_diff";
   readonly onUndo: (taskId: string) => void;
 }) {
   if (items.length === 0) return null;
+  const formatDesc = (item: BriefingOutcomeItem): string => {
+    const when = formatUtcShort(item.completed_at);
+    if (mode === "checked") {
+      return `${String(item.checks_passed)}/${String(item.checks_executed)} checks passed · ${when}`;
+    }
+    if (mode === "zero_diff") return `Zero-diff completion · ${when}`;
+    return `0 checks configured · ${when}`;
+  };
   return (
     <Stack gap={8}>
       <Inline gap={8} align="center">
@@ -64,11 +72,7 @@ function OutcomeGroup({
           <ListRow
             key={item.task_id}
             title={item.title}
-            description={
-              checked
-                ? `${String(item.checks_passed)}/${String(item.checks_executed)} checks passed · ${formatUtcShort(item.completed_at)}`
-                : `0 checks configured · ${formatUtcShort(item.completed_at)}`
-            }
+            description={formatDesc(item)}
             actions={
               item.rollback_ref !== null && item.reverted_at === null ? (
                 <Button
@@ -213,20 +217,43 @@ function SovereignQueueSection({
 }
 
 function PulsePanel({ briefing }: { readonly briefing: BriefingResponse }) {
-  const budget = briefing.budget;
-  const vitals = briefing.vital_signs;
+  const { budget, vital_signs: v } = briefing;
   const spentUsd = Math.round(budget.daily_spent_micros / 10_000) / 100;
   const limitUsd = Math.max(0.01, Math.round(budget.daily_budget_micros / 10_000) / 100);
+  const cards: readonly (readonly [string, string, string])[] = [
+    [
+      "Autonomous Completion",
+      formatPercentOrDash(
+        v.autonomous_completion_rate.value,
+        v.autonomous_completion_rate.sample_size,
+      ),
+      `n = ${String(v.autonomous_completion_rate.sample_size)}`,
+    ],
+    [
+      "Human-Interrupt Rate",
+      formatRateOrDash(v.human_interrupt_rate.value, v.human_interrupt_rate.sample_size),
+      `proposals / verified (n = ${String(v.human_interrupt_rate.sample_size)})`,
+    ],
+    [
+      "Merge Stability",
+      formatPercentOrDash(v.stability_rate.value, v.stability_rate.sample_size),
+      `unreverted (n = ${String(v.stability_rate.sample_size)})`,
+    ],
+    [
+      "Verified / USD",
+      formatRateOrDash(v.verified_outcomes_per_usd.value, v.verified_outcomes_per_usd.sample_size),
+      `n = ${String(v.verified_outcomes_per_usd.sample_size)}`,
+    ],
+  ];
   return (
     <Surface variant="raised" className="sd-panel">
       <Stack gap={16}>
         <Inline justify="between" align="center" wrap gap={8}>
           <Heading level={3}>Autonomy & Economics Pulse</Heading>
           <Text variant="meta" tabular>
-            {`UTC ${budget.utc_date} · ${vitals.coverage_complete ? "Complete window" : "Sample capped"}`}
+            {`UTC ${budget.utc_date} · ${v.coverage_complete ? "Complete window" : "Sample capped"}`}
           </Text>
         </Inline>
-
         <GuardbandTray
           className="sd-meter-full"
           label="Daily operating spend"
@@ -237,8 +264,7 @@ function PulsePanel({ briefing }: { readonly briefing: BriefingResponse }) {
           slots={24}
           detail={`${formatMicrosUsd(budget.daily_spent_micros)} of ${formatMicrosUsd(budget.daily_budget_micros)}`}
         />
-
-        {!vitals.coverage_complete ? (
+        {!v.coverage_complete ? (
           <HonestRealityTray
             title="Partial Telemetry Window"
             reason="Sample window reached its deterministic cap before covering the full 7-day range."
@@ -246,40 +272,10 @@ function PulsePanel({ briefing }: { readonly briefing: BriefingResponse }) {
             tone="stale"
           />
         ) : null}
-
         <Grid gap={12} className="sd-vital-grid">
-          <MetricCard
-            label="Autonomous Completion"
-            value={formatPercentOrDash(
-              vitals.autonomous_completion_rate.value,
-              vitals.autonomous_completion_rate.sample_size,
-            )}
-            detail={`n = ${String(vitals.autonomous_completion_rate.sample_size)}`}
-          />
-          <MetricCard
-            label="Human-Interrupt Rate"
-            value={formatRateOrDash(
-              vitals.human_interrupt_rate.value,
-              vitals.human_interrupt_rate.sample_size,
-            )}
-            detail={`proposals / verified (n = ${String(vitals.human_interrupt_rate.sample_size)})`}
-          />
-          <MetricCard
-            label="Merge Stability"
-            value={formatPercentOrDash(
-              vitals.stability_rate.value,
-              vitals.stability_rate.sample_size,
-            )}
-            detail={`unreverted (n = ${String(vitals.stability_rate.sample_size)})`}
-          />
-          <MetricCard
-            label="Verified / USD"
-            value={formatRateOrDash(
-              vitals.verified_outcomes_per_usd.value,
-              vitals.verified_outcomes_per_usd.sample_size,
-            )}
-            detail={`n = ${String(vitals.verified_outcomes_per_usd.sample_size)}`}
-          />
+          {cards.map(([label, value, detail]) => (
+            <MetricCard key={label} label={label} value={value} detail={detail} />
+          ))}
         </Grid>
       </Stack>
     </Surface>
@@ -326,7 +322,7 @@ export function BriefingWorkspace() {
 
   const handleLaunchGoal = async () => {
     const trimmed = goalTitle.trim();
-    if (!trimmed) return;
+    if (goalBusy || isPaused || isDisconnected || !trimmed) return;
     setGoalBusy(true);
     setFeedback(null);
     try {
@@ -341,15 +337,21 @@ export function BriefingWorkspace() {
     }
   };
 
-  const handleUndo = async (taskId: string) => {
-    setFeedback(null);
-    try {
-      await client.undoTask(activeCompany.company_id, taskId, null);
-      await refreshAll();
-    } catch (err: unknown) {
-      setFeedback(err instanceof Error ? err.message : "Undo failed.");
-    }
-  };
+  const runAction = (promise: Promise<unknown>, fallback: string) =>
+    void promise
+      .then(() => refreshAll())
+      .catch((err: unknown) => setFeedback(err instanceof Error ? err.message : fallback));
+
+  const outcomeGroups: readonly (readonly [
+    string,
+    "success" | "neutral",
+    readonly BriefingOutcomeItem[],
+    "checked" | "unchecked" | "zero_diff",
+  ])[] = [
+    ["Check-Verified Merges", "success", briefing.check_verified_merges, "checked"],
+    ["Unchecked Merges", "neutral", briefing.unchecked_merges, "unchecked"],
+    ["Zero-Diff Completions", "neutral", briefing.zero_diff_completions, "zero_diff"],
+  ];
 
   return (
     <Stack gap={24} className="sd-surface-stack">
@@ -368,17 +370,17 @@ export function BriefingWorkspace() {
                 hiddenLabel
                 placeholder="Give your company a clear outcome to verify and ship..."
                 value={goalTitle}
-                disabled={isPaused || isDisconnected}
+                disabled={isPaused || isDisconnected || goalBusy}
                 onChange={(e) => setGoalTitle(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") void handleLaunchGoal();
+                  if (e.key === "Enter" && !goalBusy) void handleLaunchGoal();
                 }}
               />
             </div>
             <Button
               emphasis="filled"
               tone="brand"
-              disabled={isPaused || isDisconnected || goalTitle.trim().length === 0}
+              disabled={isPaused || isDisconnected || goalBusy || goalTitle.trim().length === 0}
               pending={goalBusy}
               onClick={() => void handleLaunchGoal()}
             >
@@ -423,12 +425,7 @@ export function BriefingWorkspace() {
               size="compact"
               disabled={isDisconnected}
               onClick={() =>
-                void client
-                  .ackBriefing(activeCompany.company_id)
-                  .then(() => refreshAll())
-                  .catch((err: unknown) =>
-                    setFeedback(err instanceof Error ? err.message : "Failed to mark caught up."),
-                  )
+                runAction(client.ackBriefing(activeCompany.company_id), "Failed to mark caught up.")
               }
             >
               Mark Caught Up
@@ -442,22 +439,19 @@ export function BriefingWorkspace() {
             />
           ) : (
             <Stack gap={12}>
-              <OutcomeGroup
-                title="Check-Verified Merges"
-                tone="success"
-                items={briefing.check_verified_merges}
-                isDisconnected={isDisconnected}
-                checked
-                onUndo={(id) => void handleUndo(id)}
-              />
-              <OutcomeGroup
-                title="Unchecked Merges"
-                tone="neutral"
-                items={briefing.unchecked_merges}
-                isDisconnected={isDisconnected}
-                checked={false}
-                onUndo={(id) => void handleUndo(id)}
-              />
+              {outcomeGroups.map(([title, tone, items, mode]) => (
+                <OutcomeGroup
+                  key={mode}
+                  title={title}
+                  tone={tone}
+                  items={items}
+                  isDisconnected={isDisconnected}
+                  mode={mode}
+                  onUndo={(id) =>
+                    runAction(client.undoTask(activeCompany.company_id, id, null), "Undo failed.")
+                  }
+                />
+              ))}
               {briefing.learning_merges.length > 0 ? (
                 <Notice title="Autonomous Self-Evolution" tone="neutral">
                   {String(briefing.learning_merges.length)} P3 learning updates merged cleanly since
@@ -472,20 +466,16 @@ export function BriefingWorkspace() {
             isPaused={isPaused}
             isDisconnected={isDisconnected}
             onPromote={(id) =>
-              void client
-                .promoteFinding(activeCompany.company_id, id)
-                .then(() => refreshAll())
-                .catch((err: unknown) =>
-                  setFeedback(err instanceof Error ? err.message : "Failed to promote finding."),
-                )
+              runAction(
+                client.promoteFinding(activeCompany.company_id, id),
+                "Failed to promote finding.",
+              )
             }
             onDismiss={(id) =>
-              void client
-                .updateFinding(activeCompany.company_id, id, "dismissed")
-                .then(() => refreshAll())
-                .catch((err: unknown) =>
-                  setFeedback(err instanceof Error ? err.message : "Failed to dismiss finding."),
-                )
+              runAction(
+                client.updateFinding(activeCompany.company_id, id, "dismissed"),
+                "Failed to dismiss finding.",
+              )
             }
           />
         </Stack>
