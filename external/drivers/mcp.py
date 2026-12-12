@@ -78,15 +78,9 @@ class BrowserEgressPolicy:
         return frozenset(h.strip().lower() for h in self.enforced_allowed_hosts if h.strip())
 
 
-@dataclass(frozen=True, slots=True)
-class _JsonStructureLimits:
-    max_depth: int = 32
-    max_containers: int = 8_192
-    max_tokens: int = 65_536
-
-
-_DEFAULT_JSON_LIMITS = _JsonStructureLimits()
-_MANIFEST_JSON_LIMITS = _JsonStructureLimits(max_depth=24, max_containers=4_096, max_tokens=32_768)
+_JsonStructureLimits = tuple[int, int, int]  # (max_depth, max_containers, max_tokens)
+_DEFAULT_JSON_LIMITS: _JsonStructureLimits = (32, 8_192, 65_536)
+_MANIFEST_JSON_LIMITS: _JsonStructureLimits = (24, 4_096, 32_768)
 
 
 @dataclass(slots=True)
@@ -167,6 +161,7 @@ def _raise_for_mcp_http_status(status_code: int, *, post_send_ambiguous: bool) -
 
 def _validate_bounded_json_structure(text: str, *, limits: _JsonStructureLimits) -> None:
     """Enforce JSON depth, container, and token caps before `json.loads` materializes objects."""
+    max_depth, max_containers, max_tokens = limits
     depth = containers = tokens = 0
     for match in _JSON_STRUCT_RE.finditer(text):
         tok = match.group(0)
@@ -184,15 +179,10 @@ def _validate_bounded_json_structure(text: str, *, limits: _JsonStructureLimits)
                 raise ValidationError("mcp_invalid_json", "Unbalanced JSON closing delimiter.")
         else:
             tokens += 1
-        if (
-            depth > limits.max_depth
-            or containers > limits.max_containers
-            or tokens > limits.max_tokens
-        ):
+        if depth > max_depth or containers > max_containers or tokens > max_tokens:
             raise PayloadTooLargeError(
                 "mcp_json_too_complex",
-                f"MCP JSON response exceeded structural bounds (depth<={limits.max_depth}, "
-                f"containers<={limits.max_containers}, tokens<={limits.max_tokens}).",
+                f"MCP JSON response exceeded structural bounds ({limits}).",
             )
 
 
@@ -447,6 +437,19 @@ async def _post_jsonrpc_bounded(
         raise
 
 
+def _initialize_rpc_body() -> dict[str, object]:
+    return {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": _DEFAULT_MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": "sourdough-gateway", "version": "0.2.0"},
+        },
+    }
+
+
 async def _initialize_mcp_session(
     client: httpx.AsyncClient,
     *,
@@ -462,41 +465,27 @@ async def _initialize_mcp_session(
         ip_url=ip_url,
         headers=base_headers,
         extensions=extensions,
-        rpc_body={
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": _DEFAULT_MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "sourdough-gateway", "version": "0.2.0"},
-            },
-        },
+        rpc_body=_initialize_rpc_body(),
         expected_id=1,
         max_response_bytes=max_response_bytes,
         post_send_ambiguous=False,
     )
     if init_resp.get("jsonrpc") != "2.0" or init_resp.get("id") != 1 or init_resp.get("error"):
         raise ServiceUnavailableError(
-            "mcp_initialize_failed",
-            "MCP server rejected Streamable HTTP initialize handshake.",
-            retryable=False,
+            "mcp_initialize_failed", "MCP server rejected initialize handshake.", retryable=False
         )
     res_obj = init_resp.get("result")
-    proto_ver = _DEFAULT_MCP_PROTOCOL_VERSION
-    if isinstance(res_obj, Mapping):
-        raw_ver = res_obj.get("protocolVersion")
-        if isinstance(raw_ver, str) and raw_ver.strip():
-            proto_ver = raw_ver.strip()
-
-    session_headers = dict(base_headers)
-    session_headers["MCP-Protocol-Version"] = proto_ver
+    raw_ver = res_obj.get("protocolVersion") if isinstance(res_obj, Mapping) else None
+    proto_ver = (
+        raw_ver.strip()
+        if isinstance(raw_ver, str) and raw_ver.strip()
+        else _DEFAULT_MCP_PROTOCOL_VERSION
+    )
+    session_headers = {**base_headers, "MCP-Protocol-Version": proto_ver}
     session_id = resp_headers.get("mcp-session-id")
     if session_id and session_id.strip():
         session_headers["Mcp-Session-Id"] = session_id.strip()
-        # Register teardown BEFORE any further fallible network call (notifications/initialized).
         session_teardown_slot.append((ip_url, dict(session_headers), dict(extensions)))
-
     async with client.stream(
         "POST",
         ip_url,
