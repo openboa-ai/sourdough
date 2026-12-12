@@ -163,22 +163,26 @@ async def _consume_openai_responses_sse(
     on_delta: StreamDeltaCallback | None,
 ) -> dict[str, object]:
     completed: dict[str, object] | None = None
+    aborted_usage: dict[str, object] | None = None
     async for ev in _iter_sse_json_events(
         resp, max_bytes=max_bytes, error_prefix=error_prefix, cancel_token=cancel_token
     ):
         ev_type = ev.get("type")
         if ev_type == "response.output_text.delta" and isinstance(ev.get("delta"), str):
             await _emit_delta(str(ev["delta"]), on_delta=on_delta, cancel_token=cancel_token)
-        elif ev_type in {"response.completed", "response.incomplete"}:
+        elif ev_type == "response.completed":
+            inner_done = ev.get("response")
+            if isinstance(inner_done, dict):
+                completed = dict(inner_done)
+        elif ev_type in {"error", "response.failed", "response.incomplete"}:
             inner = ev.get("response")
-            if isinstance(inner, dict):
-                completed = inner
+            raw_u = inner.get("usage") if isinstance(inner, dict) else None
+            aborted_usage = dict(raw_u) if isinstance(raw_u, dict) else {}
+            break
+    if aborted_usage is not None:
+        return {"output": [], "usage": aborted_usage, "_stream_aborted": True}
     if completed is None:
-        raise ServiceUnavailableError(
-            "llm_stream_incomplete",
-            f"{error_prefix} SSE stream ended before response.completed.",
-            retryable=True,
-        )
+        return {"output": [], "usage": {}, "_stream_aborted": True}
     return completed
 
 
@@ -218,15 +222,22 @@ async def _consume_openai_chat_sse(
     text_parts: list[str] = []
     tool_acc: dict[int, dict[str, str]] = {}
     usage: dict[str, object] = {}
+    saw_finish = False
+    saw_error = False
     async for ev in _iter_sse_json_events(
         resp, max_bytes=max_bytes, error_prefix=error_prefix, cancel_token=cancel_token
     ):
         raw_usage = ev.get("usage")
         if isinstance(raw_usage, dict):
             usage = dict(raw_usage)
+        if ev.get("error") is not None:
+            saw_error = True
+            break
         choices = ev.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             continue
+        if choices[0].get("finish_reason") is not None:
+            saw_finish = True
         delta = choices[0].get("delta")
         if not isinstance(delta, dict):
             continue
@@ -235,6 +246,8 @@ async def _consume_openai_chat_sse(
             text_parts.append(content)
             await _emit_delta(content, on_delta=on_delta, cancel_token=cancel_token)
         _accumulate_chat_tool_deltas(tool_acc, delta.get("tool_calls"))
+    if saw_error or not saw_finish:
+        return {"choices": [], "usage": usage, "_stream_aborted": True}
     tool_calls = [
         {
             "id": slot["id"],
@@ -308,18 +321,55 @@ async def _consume_anthropic_sse(
     blocks: dict[int, dict[str, object]] = {}
     tool_json_buf: dict[int, list[str]] = {}
     usage: dict[str, object] = {}
+    saw_message_stop = False
+    saw_error = False
     async for ev in _iter_sse_json_events(
         resp, max_bytes=max_bytes, error_prefix=error_prefix, cancel_token=cancel_token
     ):
+        ev_type = ev.get("type")
+        if ev_type == "error":
+            saw_error = True
+            break
+        if ev_type == "message_stop":
+            saw_message_stop = True
+            continue
         chunk = _apply_anthropic_event(ev, blocks, tool_json_buf, usage)
         if chunk:
             await _emit_delta(chunk, on_delta=on_delta, cancel_token=cancel_token)
+    if saw_error or not saw_message_stop:
+        return {"content": [], "usage": usage, "_stream_aborted": True}
     ordered: list[dict[str, object]] = []
     for idx, blk in sorted(blocks.items()):
         if idx in tool_json_buf:
             blk["input"] = "".join(tool_json_buf[idx])
         ordered.append(blk)
     return {"content": ordered, "usage": usage}
+
+
+def _collect_google_candidate(
+    ev: dict[str, object],
+    parts: list[dict[str, object]],
+    queries: list[object],
+) -> tuple[list[str], bool]:
+    cands = ev.get("candidates")
+    if not isinstance(cands, list) or not cands or not isinstance(cands[0], dict):
+        return [], False
+    cand0 = cands[0]
+    finished = cand0.get("finishReason") is not None
+    gm = cand0.get("groundingMetadata")
+    if isinstance(gm, dict) and isinstance(gm.get("webSearchQueries"), list):
+        queries.extend(gm["webSearchQueries"])
+    deltas: list[str] = []
+    content = cand0.get("content")
+    if isinstance(content, dict) and isinstance(content.get("parts"), list):
+        for part in content["parts"]:
+            if not isinstance(part, dict):
+                continue
+            parts.append(part)
+            text = part.get("text")
+            if isinstance(text, str) and text and not part.get("thought"):
+                deltas.append(text)
+    return deltas, finished
 
 
 async def _consume_google_sse(
@@ -333,29 +383,24 @@ async def _consume_google_sse(
     parts: list[dict[str, object]] = []
     queries: list[object] = []
     usage_meta: dict[str, object] = {}
+    saw_finish = False
+    saw_error = False
     async for ev in _iter_sse_json_events(
         resp, max_bytes=max_bytes, error_prefix=error_prefix, cancel_token=cancel_token
     ):
         raw_meta = ev.get("usageMetadata")
         if isinstance(raw_meta, dict):
             usage_meta = dict(raw_meta)
-        cands = ev.get("candidates")
-        if not isinstance(cands, list) or not cands or not isinstance(cands[0], dict):
-            continue
-        cand0 = cands[0]
-        gm = cand0.get("groundingMetadata")
-        if isinstance(gm, dict) and isinstance(gm.get("webSearchQueries"), list):
-            queries.extend(gm["webSearchQueries"])
-        content = cand0.get("content")
-        if not isinstance(content, dict) or not isinstance(content.get("parts"), list):
-            continue
-        for part in content["parts"]:
-            if not isinstance(part, dict):
-                continue
-            parts.append(part)
-            text = part.get("text")
-            if isinstance(text, str) and text and not part.get("thought"):
-                await _emit_delta(text, on_delta=on_delta, cancel_token=cancel_token)
+        if ev.get("error") is not None:
+            saw_error = True
+            break
+        deltas, finished = _collect_google_candidate(ev, parts, queries)
+        if finished:
+            saw_finish = True
+        for chunk in deltas:
+            await _emit_delta(chunk, on_delta=on_delta, cancel_token=cancel_token)
+    if saw_error or not saw_finish:
+        return {"candidates": [], "usageMetadata": usage_meta, "_stream_aborted": True}
     cand_out: dict[str, object] = {"content": {"parts": parts}}
     if queries:
         cand_out["groundingMetadata"] = {"webSearchQueries": queries}

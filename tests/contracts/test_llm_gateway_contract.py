@@ -1082,3 +1082,68 @@ def test_incremental_sse_streaming_and_post_completion_cancel_usage_preservation
         srv.shutdown()
         srv.server_close()
         th.join(timeout=3.0)
+
+
+def test_anthropic_sse_in_stream_error_suppresses_tools_and_preserves_usage() -> None:
+    """Verify Anthropic SSE error after tool_use returns aborted=True, empty tools, kept usage."""
+
+    class _AnthropicErrHandler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            body = (
+                b'data: {"type":"message_start","message":{"usage":{"input_tokens":1000}}}\n\n'
+                b'data: {"type":"content_block_start","index":0,'
+                b'"content_block":{"type":"tool_use","id":"tu_1","name":"delete_all","input":{}}}\n\n'
+                b'data: {"type":"content_block_delta","index":0,'
+                b'"delta":{"type":"input_json_delta","partial_json":"{\\"force\\":true}"}}\n\n'
+                b'data: {"type":"message_delta","usage":{"output_tokens":200}}\n\n'
+                b'data: {"type":"error","error":{"type":"overloaded_error","message":"busy"}}\n\n'
+            )
+            self.wfile.write(body)
+            self.wfile.flush()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _AnthropicErrHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        from sourdough.adapters.llm_gateway import DEFAULT_RATE_CARDS
+
+        # Verify default Gemini 2.5 Flash pricing matches stable $0.30/$2.50 rates.
+        flash = DEFAULT_RATE_CARDS["gemini-2.5-flash"]
+        assert flash.input_micros_per_1m == 300_000
+        assert flash.output_micros_per_1m == 2_500_000
+
+        gw = ProviderNativeLlmGateway(timeout_seconds=10.0)
+
+        async def _noop_delta(_chunk: str) -> None:
+            return
+
+        res = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="claude-sonnet-4",
+                    messages=(LlmMessage(role="user", content="run"),),
+                    adapter_kind="anthropic-native",
+                    api_key="k",
+                    base_url=f"http://127.0.0.1:{port}/v1",
+                ),
+                on_delta=_noop_delta,
+            )
+        )
+        assert res.aborted is True
+        assert res.tool_calls == ()
+        assert res.input_tokens == 1000
+        assert res.output_tokens == 200
+        assert res.cost_micros > 0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=3.0)

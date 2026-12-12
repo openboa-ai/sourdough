@@ -65,9 +65,9 @@ DEFAULT_RATE_CARDS: dict[str, ModelRateCard] = {
         cached_input_micros_per_1m=300_000,
     ),
     "gemini-2.5-flash": ModelRateCard(
-        input_micros_per_1m=150_000,
-        output_micros_per_1m=600_000,
-        cached_input_micros_per_1m=37_500,
+        input_micros_per_1m=300_000,
+        output_micros_per_1m=2_500_000,
+        cached_input_micros_per_1m=30_000,
     ),
     "test-model": ModelRateCard(
         input_micros_per_1m=100_000,
@@ -344,6 +344,16 @@ class ProviderNativeLlmGateway:
             native_search_calls=search_calls,
             cached_input_tokens=cached_tok,
         )
+        if data.get("_stream_aborted") is True:
+            return LlmResponse(
+                text="",
+                tool_calls=(),
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cost_micros=cost_micros,
+                aborted=True,
+                native_search_calls=search_calls,
+            )
         try:
             text, calls, opaque_json = _parse_openai_output(data)
         except _MalformedToolArgumentsError:
@@ -413,6 +423,16 @@ class ProviderNativeLlmGateway:
             native_search_calls=search_calls,
             cached_input_tokens=cached_tok,
         )
+        if data.get("_stream_aborted") is True:
+            return LlmResponse(
+                text="",
+                tool_calls=(),
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cost_micros=cost_micros,
+                aborted=True,
+                native_search_calls=search_calls,
+            )
         try:
             text, calls = _parse_anthropic_output(data)
         except _MalformedToolArgumentsError:
@@ -484,6 +504,16 @@ class ProviderNativeLlmGateway:
             native_search_calls=search_calls,
             cached_input_tokens=cached_tok,
         )
+        if data.get("_stream_aborted") is True:
+            return LlmResponse(
+                text="",
+                tool_calls=(),
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cost_micros=cost_micros,
+                aborted=True,
+                native_search_calls=search_calls,
+            )
         try:
             text, calls, opaque_json = _parse_google_output(data)
         except _MalformedToolArgumentsError:
