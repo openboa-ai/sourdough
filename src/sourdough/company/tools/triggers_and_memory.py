@@ -36,7 +36,7 @@ from sourdough.runtime.sessions import append_session_event, session_has_untrust
 from sourdough.security.proposals import create_proposal
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from sourdough.company.tools.base import CompanyToolDependencies
     from sourdough.foundation.types import FindingKind, JsonObject, JsonValue
@@ -268,6 +268,23 @@ def _persist_tool_result_in_tx(
     )
 
 
+def _run_atomic_tool(
+    deps: CompanyToolDependencies,
+    *,
+    ctx: ToolContext,
+    tool_name: str,
+    mutate: Callable[[SqlWriteHandle], dict[str, JsonValue]],
+) -> ToolOutcome:
+    with deps.db.write_tx() as tx:
+        assert_live_session_lease(tx, ctx, clock=deps.clock)
+        replayed = _find_persisted_outcome_in_tx(tx, ctx=ctx, tool_name=tool_name)
+        if replayed is not None:
+            return replayed
+        payload = mutate(tx)
+        _persist_tool_result_in_tx(tx, deps, ctx=ctx, tool_name=tool_name, result_payload=payload)
+    return ToolOutcome(payload=payload, provenance="internal_workspace", status="already_persisted")
+
+
 class TriggerScheduleTimerTool(BaseCompanyTool):
     """Schedule a bounded one-shot future `timer` trigger owned by the acting agent."""
 
@@ -275,8 +292,8 @@ class TriggerScheduleTimerTool(BaseCompanyTool):
         """Validate timestamp and agent/session quotas, then atomically create timer + result."""
         _require_standard_scope(ctx, "trigger_schedule_scope_denied", "schedule timers")
         fire_at = str_arg(arguments, "fire_at")
-        title = str_arg(arguments, "title", "Scheduled follow-up")
-        desc = str_arg(arguments, "description", "")
+        title = self.deps.scrubber.scrub_text(str_arg(arguments, "title", "Scheduled follow-up"))
+        desc = self.deps.scrubber.scrub_text(str_arg(arguments, "description", ""))
         now = self.deps.clock.now_utc()
         try:
             fire_dt = parse_utc(fire_at)
@@ -289,11 +306,8 @@ class TriggerScheduleTimerTool(BaseCompanyTool):
                 "timer_too_soon", "Timer fire_at is below min_timer_delay_seconds."
             )
         canonical_fire_at = format_utc(fire_dt)
-        with self.deps.db.write_tx() as tx:
-            assert_live_session_lease(tx, ctx, clock=self.deps.clock)
-            replayed = _find_persisted_outcome_in_tx(tx, ctx=ctx, tool_name=self._name)
-            if replayed is not None:
-                return replayed
+
+        def _mutate(tx: SqlWriteHandle) -> dict[str, JsonValue]:
             active_cnt = _count_rows(
                 tx,
                 "SELECT COUNT(*) AS c FROM triggers "
@@ -325,16 +339,9 @@ class TriggerScheduleTimerTool(BaseCompanyTool):
                 next_fire_at=canonical_fire_at,
                 clock=self.deps.clock,
             )
-            payload: dict[str, JsonValue] = {
-                "trigger_id": trig.trigger_id,
-                "next_fire_at": trig.next_fire_at,
-            }
-            _persist_tool_result_in_tx(
-                tx, self.deps, ctx=ctx, tool_name=self._name, result_payload=payload
-            )
-        return ToolOutcome(
-            payload=payload, provenance="internal_workspace", status="already_persisted"
-        )
+            return {"trigger_id": trig.trigger_id, "next_fire_at": trig.next_fire_at}
+
+        return _run_atomic_tool(self.deps, ctx=ctx, tool_name=self._name, mutate=_mutate)
 
 
 class TriggerListTool(BaseCompanyTool):
@@ -365,7 +372,7 @@ class TriggerUpdateTool(BaseCompanyTool):
     """Tune own P3 learning trigger cadence strictly inside `learning_bounds`."""
 
     async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
-        """Validate ownership & live lease, then update trigger pace within `learning_bounds`."""
+        """Validate ownership & live lease, then atomically update trigger pace + result."""
         _require_standard_scope(ctx, "trigger_update_scope_denied", "update triggers")
         tid = str_arg(arguments, "trigger_id").strip()
         if not tid:
@@ -373,8 +380,8 @@ class TriggerUpdateTool(BaseCompanyTool):
         pace = arguments.get("pace_limits")
         if pace is not None and not isinstance(pace, dict):
             raise ValidationError("invalid_pace_limits", "pace_limits must be an object.")
-        with self.deps.db.write_tx() as tx:
-            assert_live_session_lease(tx, ctx, clock=self.deps.clock)
+
+        def _mutate(tx: SqlWriteHandle) -> dict[str, JsonValue]:
             cur = get_trigger(tx, tid)
             if cur.owner_agent_id != ctx.agent_id:
                 raise AuthorizationError(
@@ -389,33 +396,41 @@ class TriggerUpdateTool(BaseCompanyTool):
                 agent_self_update=True,
                 acting_agent_id=ctx.agent_id,
             )
-        return ToolOutcome(
-            payload={"trigger_id": updated.trigger_id, "version": updated.version},
-            provenance="internal_workspace",
-        )
+            return {"trigger_id": updated.trigger_id, "version": updated.version}
+
+        return _run_atomic_tool(self.deps, ctx=ctx, tool_name=self._name, mutate=_mutate)
 
 
 class TriggerCancelTool(BaseCompanyTool):
     """Cancel an agent-owned one-shot `timer` trigger."""
 
     async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
-        """Verify live lease & timer ownership, then cancel the trigger."""
+        """Verify live lease & timer ownership, then atomically cancel timer + persist result."""
         _require_standard_scope(ctx, "trigger_cancel_scope_denied", "cancel timers")
         tid = str_arg(arguments, "trigger_id").strip()
         if not tid:
             raise ValidationError("invalid_trigger_id", "trigger_cancel requires trigger_id.")
-        with self.deps.db.write_tx() as tx:
-            assert_live_session_lease(tx, ctx, clock=self.deps.clock)
+
+        def _mutate(tx: SqlWriteHandle) -> dict[str, JsonValue]:
             cur = get_trigger(tx, tid)
             if cur.owner_agent_id != ctx.agent_id or cur.kind != "timer":
                 raise AuthorizationError(
                     "cannot_cancel_trigger", "Agents may only cancel own timers."
                 )
             res = cancel_trigger(tx, trigger_id=tid, clock=self.deps.clock)
-        return ToolOutcome(
-            payload={"trigger_id": res.trigger_id, "status": res.status},
-            provenance="internal_workspace",
-        )
+            return {"trigger_id": res.trigger_id, "status": res.status}
+
+        return _run_atomic_tool(self.deps, ctx=ctx, tool_name=self._name, mutate=_mutate)
+
+
+def _parse_done_cursor(raw: str | None) -> str | None:
+    if raw is None or not raw.startswith("done|"):
+        return None
+    ts = raw[5:]
+    try:
+        return format_utc(parse_utc(ts))
+    except ValueError as exc:
+        raise ValidationError("invalid_trace_cursor", f"Invalid done cursor: {raw!r}") from exc
 
 
 def _split_composite_cursor(raw: str | None) -> tuple[str, str] | None:
@@ -442,26 +457,6 @@ def _split_steering_cursor(raw: str | None) -> tuple[str, str, int] | None:
         raise ValidationError("invalid_trace_cursor", f"Invalid steering cursor: {raw!r}") from exc
 
 
-def _safe_page_watermark(
-    rows: Sequence[Mapping[str, object]],
-    *,
-    has_more: bool,
-    next_row: Mapping[str, object] | None,
-    ts_key: str,
-    until: str,
-) -> str | None:
-    """Return latest exclusive timestamp strictly before any unfinished tie group, or None."""
-    if not has_more:
-        return until
-    if not rows or next_row is None:
-        return None
-    next_ts = str(next_row[ts_key])
-    for row in reversed(rows):
-        if str(row[ts_key]) < next_ts:
-            return str(row[ts_key])
-    return None
-
-
 @dataclass(frozen=True, slots=True)
 class _TraceSlice:
     rows: list[dict[str, object]]
@@ -470,24 +465,25 @@ class _TraceSlice:
     watermark: str | None
 
 
+def _empty_slice(until: str) -> _TraceSlice:
+    return _TraceSlice(rows=[], has_more=False, next_cursor=None, watermark=until)
+
+
 def _build_slice(
     raw_rows: Sequence[Mapping[str, object]],
     *,
     limit: int,
     ts_key: str,
-    cursor_fn: object,
+    cursor_keys: tuple[str, ...],
     until: str,
 ) -> _TraceSlice:
     has_more = len(raw_rows) > limit
     rows = [dict(r) for r in raw_rows[:limit]]
-    next_cursor = str(cursor_fn(rows[-1])) if (has_more and rows and callable(cursor_fn)) else None
-    wm = _safe_page_watermark(
-        rows,
-        has_more=has_more,
-        next_row=dict(raw_rows[limit]) if has_more else None,
-        ts_key=ts_key,
-        until=until,
-    )
+    next_cursor = "|".join(str(rows[-1][k]) for k in cursor_keys) if (has_more and rows) else None
+    wm: str | None = until if not has_more else None
+    if has_more and rows:
+        next_ts = str(raw_rows[limit][ts_key])
+        wm = next((str(r[ts_key]) for r in reversed(rows) if str(r[ts_key]) < next_ts), None)
     return _TraceSlice(rows=rows, has_more=has_more, next_cursor=next_cursor, watermark=wm)
 
 
@@ -506,19 +502,13 @@ def _fetch_two_key_source(
 ) -> Sequence[Mapping[str, object]]:
     prefix = f"{extra_where} AND " if extra_where else ""
     if cursor is not None:
-        return ro.fetch_bounded(
-            f"{select_from} WHERE {prefix}"
-            f"(({ts_col} > ? OR ({ts_col} = ? AND {id_col} > ?)) AND {ts_col} <= ?) "
-            f"ORDER BY {ts_col} ASC, {id_col} ASC;",
-            (*extra_params, cursor[0], cursor[0], cursor[1], until),
-            max_rows=limit + 1,
-        ).items
-    return ro.fetch_bounded(
-        f"{select_from} WHERE {prefix}{ts_col} > ? AND {ts_col} <= ? "
-        f"ORDER BY {ts_col} ASC, {id_col} ASC;",
-        (*extra_params, since, until),
-        max_rows=limit + 1,
-    ).items
+        win = f"(({ts_col} > ? OR ({ts_col} = ? AND {id_col} > ?)) AND {ts_col} <= ?)"
+        params = (*extra_params, cursor[0], cursor[0], cursor[1], until)
+    else:
+        win = f"{ts_col} > ? AND {ts_col} <= ?"
+        params = (*extra_params, since, until)
+    sql = f"{select_from} WHERE {prefix}{win} ORDER BY {ts_col} ASC, {id_col} ASC;"
+    return ro.fetch_bounded(sql, params, max_rows=limit + 1).items
 
 
 def _fetch_steering_source(
@@ -540,20 +530,26 @@ def _fetch_steering_source(
     extra_sql = "AND lower(se.payload_json) LIKE ? ESCAPE '\\' " if query_like is not None else ""
     extra_p: tuple[str, ...] = (query_like,) if query_like is not None else ()
     if cursor is not None:
-        return ro.fetch_bounded(
-            f"{base}{extra_sql}AND ((se.created_at > ? OR (se.created_at = ? AND "
+        win = (
+            "AND ((se.created_at > ? OR (se.created_at = ? AND "
             "(se.session_id > ? OR (se.session_id = ? AND se.event_seq > ?)))) "
             "AND se.created_at <= ?) "
-            "ORDER BY se.created_at ASC, se.session_id ASC, se.event_seq ASC;",
-            (agent_id, *extra_p, cursor[0], cursor[0], cursor[1], cursor[1], cursor[2], until),
-            max_rows=limit + 1,
-        ).items
-    return ro.fetch_bounded(
-        f"{base}{extra_sql}AND se.created_at > ? AND se.created_at <= ? "
-        "ORDER BY se.created_at ASC, se.session_id ASC, se.event_seq ASC;",
-        (agent_id, *extra_p, since, until),
-        max_rows=limit + 1,
-    ).items
+        )
+        params: tuple[str | int, ...] = (
+            agent_id,
+            *extra_p,
+            cursor[0],
+            cursor[0],
+            cursor[1],
+            cursor[1],
+            cursor[2],
+            until,
+        )
+    else:
+        win = "AND se.created_at > ? AND se.created_at <= ? "
+        params = (agent_id, *extra_p, since, until)
+    sql = f"{base}{extra_sql}{win}ORDER BY se.created_at ASC, se.session_id ASC, se.event_seq ASC;"
+    return ro.fetch_bounded(sql, params, max_rows=limit + 1).items
 
 
 def _build_filter_clause(
@@ -569,14 +565,6 @@ def _build_filter_clause(
         clauses.append(f"({likes})")
         params.extend([query_like] * len(query_cols))
     return " AND ".join(clauses), tuple(params)
-
-
-def _note_filter_clause(*, has_note: bool | None) -> list[str]:
-    if has_note is True:
-        return ["resolution_note IS NOT NULL AND length(trim(resolution_note)) > 0"]
-    if has_note is False:
-        return ["(resolution_note IS NULL OR length(trim(resolution_note)) = 0)"]
-    return []
 
 
 _TASK_OUTCOME_WHERE = (
@@ -599,16 +587,15 @@ class TraceQueryTool(BaseCompanyTool):
             return ["s.agent_id = ?"], [agent_id]
         clauses: list[str] = []
         params: list[str] = []
-        if name == "proposals":
-            if filters.proposal_stop_kind:
-                clauses.append("stop_kind = ?")
-                params.append(filters.proposal_stop_kind)
-            clauses.extend(_note_filter_clause(has_note=filters.has_resolution_note))
-        elif name == "findings":
-            if filters.finding_kind:
-                clauses.append("kind = ?")
-                params.append(filters.finding_kind)
-            clauses.extend(_note_filter_clause(has_note=filters.has_resolution_note))
+        if name == "proposals" and filters.proposal_stop_kind:
+            clauses, params = ["stop_kind = ?"], [filters.proposal_stop_kind]
+        elif name == "findings" and filters.finding_kind:
+            clauses, params = ["kind = ?"], [filters.finding_kind]
+        if name in {"proposals", "findings"}:
+            if filters.has_resolution_note is True:
+                clauses.append("resolution_note IS NOT NULL AND length(trim(resolution_note)) > 0")
+            elif filters.has_resolution_note is False:
+                clauses.append("(resolution_note IS NULL OR length(trim(resolution_note)) = 0)")
         return clauses, params
 
     def _query_all_sources(
@@ -621,11 +608,14 @@ class TraceQueryTool(BaseCompanyTool):
         cursors: Mapping[str, str | None],
         filters: _TraceFilters,
     ) -> dict[str, _TraceSlice]:
-        steer_c = _split_steering_cursor(cursors["steering_notes"])
         slices: dict[str, _TraceSlice] = {}
         with self.deps.db.read_conn() as ro:
             for name, select_from, q_cols, ts_col, ts_k, id_col in _TWO_KEY_SPECS:
-                cur = _split_composite_cursor(cursors[name])
+                done_ts = _parse_done_cursor(cursors[name])
+                if not filters.includes_source(name) or (done_ts is not None and done_ts >= until):
+                    slices[name] = _empty_slice(until)
+                    continue
+                cur = None if done_ts is not None else _split_composite_cursor(cursors[name])
                 base_c, base_p = self._extra_filters_for(
                     name, agent_id=ctx.agent_id, filters=filters
                 )
@@ -635,50 +625,46 @@ class TraceQueryTool(BaseCompanyTool):
                     query_cols=q_cols,
                     query_like=filters.query_like,
                 )
-                raw = (
-                    _fetch_two_key_source(
-                        ro,
-                        select_from=select_from,
-                        extra_where=where,
-                        extra_params=params,
-                        ts_col=ts_col,
-                        id_col=id_col,
-                        cursor=cur,
-                        since=since,
-                        until=until,
-                        limit=limit,
-                    )
-                    if filters.includes_source(name)
-                    else ()
+                raw = _fetch_two_key_source(
+                    ro,
+                    select_from=select_from,
+                    extra_where=where,
+                    extra_params=params,
+                    ts_col=ts_col,
+                    id_col=id_col,
+                    cursor=cur,
+                    since=done_ts or since,
+                    until=until,
+                    limit=limit,
                 )
                 id_k = id_col.split(".")[-1]
                 slices[name] = _build_slice(
-                    raw,
-                    limit=limit,
-                    ts_key=ts_k,
-                    cursor_fn=lambda r, tk=ts_k, ik=id_k: f"{r[tk]!s}|{r[ik]!s}",
-                    until=until,
+                    raw, limit=limit, ts_key=ts_k, cursor_keys=(ts_k, id_k), until=until
                 )
-            steer_raw = (
-                _fetch_steering_source(
+            st_done = _parse_done_cursor(cursors["steering_notes"])
+            if not filters.includes_source("steering_notes") or (
+                st_done is not None and st_done >= until
+            ):
+                slices["steering_notes"] = _empty_slice(until)
+            else:
+                steer_raw = _fetch_steering_source(
                     ro,
                     agent_id=ctx.agent_id,
-                    cursor=steer_c,
-                    since=since,
+                    cursor=None
+                    if st_done is not None
+                    else _split_steering_cursor(cursors["steering_notes"]),
+                    since=st_done or since,
                     until=until,
                     limit=limit,
                     query_like=filters.query_like,
                 )
-                if filters.includes_source("steering_notes")
-                else ()
-            )
-            slices["steering_notes"] = _build_slice(
-                steer_raw,
-                limit=limit,
-                ts_key="created_at",
-                cursor_fn=lambda r: f"{r['created_at']!s}|{r['session_id']!s}|{r['event_seq']!s}",
-                until=until,
-            )
+                slices["steering_notes"] = _build_slice(
+                    steer_raw,
+                    limit=limit,
+                    ts_key="created_at",
+                    cursor_keys=("created_at", "session_id", "event_seq"),
+                    until=until,
+                )
         return slices
 
     async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
@@ -706,14 +692,17 @@ class TraceQueryTool(BaseCompanyTool):
         wms = [s.watermark for s in slices.values()]
         min_wm = min(w for w in wms if w is not None) if all(w is not None for w in wms) else None
         advance_wm = None if filters.is_active else (min_wm if has_more else until)
-        next_cursors = {k: s.next_cursor for k, s in slices.items() if s.next_cursor is not None}
+        done_marker = f"done|{until}"
+        next_cursors = (
+            {k: s.next_cursor or done_marker for k, s in slices.items()} if has_more else {}
+        )
         result_payload: dict[str, JsonValue] = {
             **{k: [cast("JsonValue", r) for r in s.rows] for k, s in slices.items()},
             "window_end_at": until,
             "harvested_until": advance_wm,
             "has_more": has_more,
             **{f"has_more_{k}": s.has_more for k, s in slices.items()},
-            **{f"next_{a}": slices[k].next_cursor for k, a in _CURSOR_PARAM_KEYS.items()},
+            **{f"next_{a}": next_cursors.get(k) for k, a in _CURSOR_PARAM_KEYS.items()},
         }
         persisted = (
             False
@@ -746,12 +735,47 @@ class TraceQueryTool(BaseCompanyTool):
             if raw_cursor is None:
                 if since > baseline_wm:
                     return False
-            elif (
-                expected_cursors.get(src) != raw_cursor
-                and raw_cursor.split("|", 1)[0] > baseline_wm
-            ):
-                return False
+            elif expected_cursors.get(src) == raw_cursor:
+                continue
+            else:
+                done_ts = _parse_done_cursor(raw_cursor)
+                ts_part = done_ts if done_ts is not None else raw_cursor.split("|", 1)[0]
+                if ts_part > baseline_wm:
+                    return False
         return True
+
+    def _load_eligible_learning_ctx(
+        self,
+        handle: SqlReadHandle | SqlWriteHandle,
+        *,
+        task_id: str,
+        since: str,
+        cursors: Mapping[str, str | None],
+    ) -> dict[str, object] | None:
+        row = handle.fetchone(
+            "SELECT trigger_id, learning_context_json FROM tasks WHERE task_id = ?;",
+            (task_id,),
+        )
+        if row is None or row["learning_context_json"] is None:
+            return None
+        lctx = json.loads(str(row["learning_context_json"]))
+        if not isinstance(lctx, dict):
+            return None
+        prev_wm = str(lctx.get("harvested_watermark_at") or "")
+        trigger_wm = _EPOCH_START_ISO
+        if row["trigger_id"]:
+            raw_wm = get_trigger(handle, str(row["trigger_id"])).spec.get("watermark_at")
+            if isinstance(raw_wm, str) and raw_wm:
+                trigger_wm = raw_wm
+        raw_exp = lctx.get("next_cursors")
+        if not self._is_contiguous_harvest(
+            since=since,
+            baseline_wm=prev_wm or trigger_wm,
+            cursors=cursors,
+            expected_cursors=raw_exp if isinstance(raw_exp, dict) else {},
+        ):
+            return None
+        return lctx
 
     def _record_learning_harvest_progress(
         self,
@@ -764,35 +788,25 @@ class TraceQueryTool(BaseCompanyTool):
         harvest_complete: bool,
         result_payload: Mapping[str, JsonValue],
     ) -> bool:
+        with self.deps.db.read_conn() as ro:
+            if (
+                self._load_eligible_learning_ctx(
+                    ro, task_id=ctx.task_id, since=since, cursors=cursors
+                )
+                is None
+            ):
+                return False
         pre_built = _prepare_tool_result_event(
             self.deps, ctx=ctx, tool_name=self._name, result_payload=result_payload
         )
         with self.deps.db.write_tx() as tx:
-            row = tx.fetchone(
-                "SELECT trigger_id, learning_context_json FROM tasks WHERE task_id = ?;",
-                (ctx.task_id,),
+            lctx = self._load_eligible_learning_ctx(
+                tx, task_id=ctx.task_id, since=since, cursors=cursors
             )
-            if row is None or row["learning_context_json"] is None:
+            if lctx is None:
                 return False
             assert_live_session_lease(tx, ctx, clock=self.deps.clock)
-            lctx = json.loads(str(row["learning_context_json"]))
-            if not isinstance(lctx, dict):
-                return False
             prev_wm = str(lctx.get("harvested_watermark_at") or "")
-            trigger_wm = _EPOCH_START_ISO
-            if row["trigger_id"]:
-                raw_wm = get_trigger(tx, str(row["trigger_id"])).spec.get("watermark_at")
-                if isinstance(raw_wm, str) and raw_wm:
-                    trigger_wm = raw_wm
-            baseline_wm = prev_wm or trigger_wm
-            raw_exp = lctx.get("next_cursors")
-            if not self._is_contiguous_harvest(
-                since=since,
-                baseline_wm=baseline_wm,
-                cursors=cursors,
-                expected_cursors=raw_exp if isinstance(raw_exp, dict) else {},
-            ):
-                return False
             window_end = str(lctx["window_end_at"]) if lctx.get("window_end_at") else None
             if harvested_until is not None:
                 clamped = min(harvested_until, window_end) if window_end else harvested_until
@@ -838,11 +852,8 @@ class FindingRecordTool(BaseCompanyTool):
         if raw_refs is not None and not isinstance(raw_refs, list):
             raise ValidationError("invalid_evidence_refs", "evidence_refs must be a list.")
         refs = [str(r) for r in raw_refs] if isinstance(raw_refs, list) else []
-        with self.deps.db.write_tx() as tx:
-            assert_live_session_lease(tx, ctx, clock=self.deps.clock)
-            replayed = _find_persisted_outcome_in_tx(tx, ctx=ctx, tool_name=self._name)
-            if replayed is not None:
-                return replayed
+
+        def _mutate(tx: SqlWriteHandle) -> dict[str, JsonValue]:
             fnd = record_finding(
                 tx,
                 kind=kind,
@@ -854,13 +865,9 @@ class FindingRecordTool(BaseCompanyTool):
                 clock=self.deps.clock,
                 scrubber=self.deps.scrubber,
             )
-            payload: dict[str, JsonValue] = {"finding_id": fnd.finding_id, "kind": fnd.kind}
-            _persist_tool_result_in_tx(
-                tx, self.deps, ctx=ctx, tool_name=self._name, result_payload=payload
-            )
-        return ToolOutcome(
-            payload=payload, provenance="internal_workspace", status="already_persisted"
-        )
+            return {"finding_id": fnd.finding_id, "kind": fnd.kind}
+
+        return _run_atomic_tool(self.deps, ctx=ctx, tool_name=self._name, mutate=_mutate)
 
 
 def _nonempty_str_list(arguments: JsonObject, key: str) -> list[str] | None:

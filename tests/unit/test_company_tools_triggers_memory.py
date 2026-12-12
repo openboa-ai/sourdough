@@ -310,23 +310,49 @@ def test_trigger_trace_finding_and_strategic_proposal_tools(tmp_path: Path) -> N
                 deps=deps,
             )
 
-            # 1. Schedule timer (atomic + replay), list, update, cancel, and session cap.
+            # 1. Schedule timer (atomic + secret scrubbed + replay), list, update, cancel, & cap.
+            scrubber.register("sk-live-timer-secret-99999")
             fire_at = format_utc(clock.now_utc() + timedelta(minutes=10))
-            sched = await t_sched.execute(ctx, {"fire_at": fire_at, "title": "Check back"})
+            sched = await t_sched.execute(
+                ctx,
+                {
+                    "fire_at": fire_at,
+                    "title": "Check sk-live-timer-secret-99999",
+                    "description": "Token sk-live-timer-secret-99999",
+                },
+            )
             assert sched.status == "already_persisted"
             timer_id = str(sched.payload["trigger_id"])
+            with db.read_conn() as ro:
+                spec_row = ro.fetchone(
+                    "SELECT spec_json FROM triggers WHERE trigger_id = ?;", (timer_id,)
+                )
+                assert spec_row is not None
+                assert "sk-live-timer-secret-99999" not in str(spec_row["spec_json"])
             # Crash-replay with same tool_call_id returns stored result without duplicate timer!
             sched_replay = await t_sched.execute(ctx, {"fire_at": fire_at, "title": "Check back"})
             assert sched_replay.payload["trigger_id"] == timer_id
             listed = await t_list.execute(ctx, {})
             assert listed.payload["coverage_complete"] is True
             assert len(listed.payload["triggers"]) == 2  # type: ignore[arg-type]
+            upd_ctx = replace(ctx, tool_call_id="tc_upd_1")
             upd = await t_upd.execute(
-                ctx, {"trigger_id": learn_trig_id, "pace_limits": {"min_interval_seconds": 7200}}
+                upd_ctx,
+                {"trigger_id": learn_trig_id, "pace_limits": {"min_interval_seconds": 7200}},
             )
+            assert upd.status == "already_persisted"
             assert int(upd.payload["version"]) >= 2  # type: ignore[arg-type]
-            canc = await t_canc.execute(ctx, {"trigger_id": timer_id})
+            upd_replay = await t_upd.execute(
+                upd_ctx,
+                {"trigger_id": learn_trig_id, "pace_limits": {"min_interval_seconds": 7200}},
+            )
+            assert upd_replay.payload == upd.payload
+            canc_ctx = replace(ctx, tool_call_id="tc_canc_1")
+            canc = await t_canc.execute(canc_ctx, {"trigger_id": timer_id})
+            assert canc.status == "already_persisted"
             assert canc.payload["status"] == "cancelled"
+            canc_replay = await t_canc.execute(canc_ctx, {"trigger_id": timer_id})
+            assert canc_replay.payload == canc.payload
 
             # Per-session timer quota holds even after cancelling earlier timers!
             for idx in range(2, cfg.max_timers_scheduled_per_session + 1):
@@ -462,6 +488,24 @@ def test_trigger_trace_finding_and_strategic_proposal_tools(tmp_path: Path) -> N
                 str(r["task_id"]) for r in task_rows if isinstance(r, dict) and "task_id" in r
             }
             assert returned_ids == {t_ok.task_id, t_learn_rev.task_id}
+            # Mixed-length pagination preserves exhausted source markers (zero duplicate re-reads)!
+            p1 = await trace_q.execute(ctx, {"limit": 1})
+            assert p1.payload["has_more"] is True
+            assert str(p1.payload["next_proposals_after"]).startswith("done|")
+            p2 = await trace_q.execute(
+                ctx,
+                {
+                    "limit": 1,
+                    "tasks_after": p1.payload["next_tasks_after"],
+                    "proposals_after": p1.payload["next_proposals_after"],
+                    "external_actions_after": p1.payload["next_external_actions_after"],
+                    "findings_after": p1.payload["next_findings_after"],
+                    "steering_after": p1.payload["next_steering_after"],
+                },
+            )
+            assert p2.payload["has_more"] is False
+            assert p2.payload["proposals"] == []
+            assert p2.payload["next_tasks_after"] is None
 
             # 3. Finding rejects invalid kind and records atomically with replay idempotency!
             with pytest.raises(ValidationError):
