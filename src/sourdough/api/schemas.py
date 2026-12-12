@@ -334,7 +334,7 @@ class ResolveProposalRequest(_StrictModel):
 class ReconcileExternalActionRequest(_StrictModel):
     """Manual reconciliation or upstream status lookup for an `unknown` External Action."""
 
-    manual_outcome: Literal["succeeded", "failed"] | None = None
+    manual_outcome: Literal["confirmed", "failed"] | None = None
     upstream_ref: str | None = None
     evidence_note: str | None = None
 
