@@ -55,7 +55,7 @@ class WorkspaceReadTool(BaseCompanyTool):
     async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
         """Read one UTF-8 file from Git ODB and record `skill_loaded` for `skills/*/SKILL.md`."""
         assert_workspace_readable(ctx)
-        path = str_arg(arguments, "path").strip()
+        path = str_arg(arguments, "path")
         if not path:
             raise ValidationError("invalid_workspace_path", "workspace_read requires path.")
         ref = resolve_read_ref(self.deps, ctx.task_id, opt_str_arg(arguments, "ref"))
@@ -191,7 +191,7 @@ class WorkspaceWriteTool(BaseCompanyTool):
                 "workspace_write_scope_denied",
                 f"Isolation scope '{ctx.isolation_scope}' cannot mutate workspace files.",
             )
-        path = str_arg(arguments, "path").strip()
+        path = str_arg(arguments, "path")
         if not path:
             raise ValidationError("invalid_workspace_path", "workspace_write requires path.")
         delete = _parse_delete_flag(arguments)
