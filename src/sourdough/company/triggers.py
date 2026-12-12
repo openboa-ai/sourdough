@@ -156,6 +156,12 @@ def create_trigger(
         raise ConflictError(
             "agent_unavailable", f"Agent '{owner_agent_id}' must be active to own new triggers."
         )
+    if connector_id is not None:
+        conn_row = tx.fetchone(
+            "SELECT status FROM connectors WHERE connector_id = ?;", (connector_id,)
+        )
+        if conn_row is None:
+            raise NotFoundError("connector_not_found", f"Connector '{connector_id}' not found.")
     trigger_id = id_generator("trigger")
     now = clock.now_utc()
     now_iso = format_utc(now)

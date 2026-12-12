@@ -62,6 +62,7 @@ from sourdough.company.use_cases import (
 )
 from sourdough.foundation.clock import format_utc, utc_date_str
 from sourdough.foundation.errors import (
+    AuthenticationError,
     AuthorizationError,
     ConflictError,
     ValidationError,
@@ -82,10 +83,43 @@ if TYPE_CHECKING:
         Provenance,
     )
     from sourdough.platform.db.runtime import SqlWriteHandle
+    from sourdough.security.auth import AuthenticatedCaller
 
 proposals_triggers_router = APIRouter(prefix="/api/v1/companies/{company_id}", tags=["company-os"])
 
 _OPERATOR_OR_OWNER: frozenset[MemberRole] = frozenset({"owner", "operator"})
+
+
+def _revalidate_caller_in_tx(
+    tx: SqlWriteHandle,
+    *,
+    caller: AuthenticatedCaller,
+    required_roles: frozenset[MemberRole],
+) -> None:
+    """Re-verify member status, device revocation, and role inside the mutation transaction."""
+    mem = tx.fetchone(
+        "SELECT role, status FROM members WHERE member_id = ?;",
+        (caller.member.member_id,),
+    )
+    dev = tx.fetchone(
+        "SELECT revoked_at FROM member_devices WHERE device_id = ?;",
+        (caller.device.device_id,),
+    )
+    if (
+        mem is None
+        or str(mem["status"]) != "active"
+        or dev is None
+        or dev["revoked_at"] is not None
+    ):
+        raise AuthenticationError(
+            "device_revoked",
+            "Authenticated member or device is no longer active.",
+        )
+    if str(mem["role"]) not in required_roles:
+        raise AuthorizationError(
+            "insufficient_role",
+            f"Role '{mem['role']!s}' is not permitted for this operation.",
+        )
 
 
 def _opt_proposal_status(raw: str | None) -> ProposalStatus | None:
@@ -304,6 +338,7 @@ async def post_fire_trigger(company_id: str, trigger_id: str, request: Request) 
                         return JSONResponse(status_code=201, content=cached)
     git_ctx = prepare_task_creation_git_context(mounted.git, company_id=company_id)
     with mounted.db.write_tx() as tx:
+        _revalidate_caller_in_tx(tx, caller=caller, required_roles=_OPERATOR_OR_OWNER)
 
         def _do() -> dict[str, object]:
             tr = get_trigger(tx, trigger_id)
@@ -685,6 +720,7 @@ async def post_promote_finding(
         )
     git_ctx = prepare_task_creation_git_context(mounted.git, company_id=company_id)
     with mounted.db.write_tx() as tx:
+        _revalidate_caller_in_tx(tx, caller=caller, required_roles=_OPERATOR_OR_OWNER)
 
         def _do() -> dict[str, object]:
             fnd, task = promote_finding_to_task(
