@@ -34,6 +34,7 @@ from sourdough.api.serializers import (
 )
 from sourdough.company.agents import (
     UNSET_SANDBOX_IMAGE,
+    _is_agent_policy_non_widening,
     create_agent,
     get_agent,
     pause_agent,
@@ -54,6 +55,7 @@ from sourdough.company.tasks import (
 from sourdough.foundation.clock import format_utc
 from sourdough.foundation.errors import ConflictError, ValidationError
 from sourdough.foundation.types import sha256_hex
+from sourdough.platform.sovereignty import get_company
 from sourdough.runtime.sessions import (
     get_session,
     list_session_events,
@@ -213,7 +215,13 @@ async def patch_agent_route(
         caller = authenticate_company_in_tx(
             tx, mounted=mounted, node=node, ctx=ctx, required_roles=_OWNER_ONLY
         )
-        if sandbox_supplied or body.policy is not None:
+        widens_policy = False
+        if body.policy is not None:
+            current_agent = get_agent(tx, agent_id)
+            widens_policy = not _is_agent_policy_non_widening(
+                get_company(tx).policy, current_agent.policy, body.policy
+            )
+        if sandbox_supplied or widens_policy:
             caller = upgrade_caller_step_up(tx, caller=caller, node=node, ctx=ctx)
         updated = update_agent(
             tx,
@@ -639,17 +647,30 @@ async def get_session_events_route(
     session_id: str,
     request: Request,
     after_seq: int = Query(default=0, ge=0),
+    cursor: str | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=200),
 ) -> PagedListResponse:
-    """Read bounded append-only `session_events` journal."""
+    """Read bounded cursor-paginated append-only `session_events` journal."""
     node = get_node(request)
     mounted = get_mounted_or_404(node, company_id)
     ctx = await read_verified_context(request)
+    effective_after = after_seq
+    if cursor is not None:
+        raw_cur = cursor.strip()
+        if not raw_cur.isdigit():
+            raise ValidationError(
+                "invalid_cursor", f"Session event cursor must be a non-negative int: {cursor!r}"
+            )
+        effective_after = int(raw_cur)
     with mounted.db.write_tx() as tx:
         authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
-        page = list_session_events(tx, session_id=session_id, after_seq=after_seq, limit=limit)
+        page = list_session_events(
+            tx, session_id=session_id, after_seq=effective_after, limit=limit
+        )
+    next_cursor = str(page.items[-1].event_seq) if (page.has_more and page.items) else None
     return PagedListResponse(
         items=[session_event_to_dict(e) for e in page.items],
+        next_cursor=next_cursor,
         has_more=page.has_more,
     )
 
