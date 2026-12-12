@@ -20,8 +20,8 @@ from sourdough.company.triggers import (
     compute_next_cron_fire_on_or_after_utc_day,
     current_fires_today,
     evaluate_p3_learning_lane_and_deferral,
+    get_trigger,
     has_new_learning_outcomes,
-    list_triggers,
     resolve_max_fires_per_day,
 )
 from sourdough.foundation.clock import Clock, format_utc, utc_date_str, utc_month_start_str
@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     from sourdough.security.secrets import SecretService
 
 _SANDBOX_SCAN_BATCH = 500
+_TRIGGER_SCAN_BATCH = 500
 _GATED_MERGE_BATCH = 5
 
 
@@ -186,6 +187,7 @@ class CompanyNodeSupervisor:
         self._clock = clock
         self._transport = transport
         self._last_presence: str | None = None
+        self._pending_wake_event_id: str | None = None
         self._active_session_tasks: dict[str, asyncio.Task[None]] = {}
         self._active_merge_tasks: dict[str, asyncio.Task[None]] = {}
 
@@ -365,69 +367,151 @@ class CompanyNodeSupervisor:
                     summary=f"Spent {m_win.spent_micros} of {cap_micros} micros.",
                     evidence_refs=(f"budget_window:monthly:{month_str}",),
                     dedupe_key=f"critical:operating_budget.monthly_exhausted:{month_prefix}",
+                    dedupe_across_resolved=True,
                     clock=self._clock,
                 )
 
-        for trig in list_triggers(tx, limit=500).items:
-            if check_and_trip_circuit_breaker(tx, trigger_id=trig.trigger_id, clock=self._clock):
-                record_finding(
-                    tx,
-                    kind="anomaly",
-                    title=f"Trigger '{trig.trigger_id}' circuit-broken",
-                    summary=f"Trigger reached {trig.consecutive_failures} consecutive failures.",
-                    evidence_refs=(trig.trigger_id,),
-                    dedupe_key=f"critical:trigger.circuit_broken:{trig.trigger_id}",
-                    clock=self._clock,
-                )
+        cursor_tid = ""
+        while True:
+            page = tx.fetch_bounded(
+                "SELECT trigger_id, consecutive_failures FROM triggers "
+                "WHERE status = 'active' AND consecutive_failures > 0 AND trigger_id > ? "
+                "ORDER BY trigger_id ASC;",
+                (cursor_tid,),
+                max_rows=_TRIGGER_SCAN_BATCH,
+            )
+            for row in page.items:
+                tid = str(row["trigger_id"])
+                cursor_tid = tid
+                raw_fail = row["consecutive_failures"]
+                failures = raw_fail if isinstance(raw_fail, int) else int(str(raw_fail or 0))
+                if check_and_trip_circuit_breaker(tx, trigger_id=tid, clock=self._clock):
+                    record_finding(
+                        tx,
+                        kind="anomaly",
+                        title=f"Trigger '{tid}' circuit-broken",
+                        summary=f"Trigger reached {failures} consecutive failures.",
+                        evidence_refs=(tid,),
+                        dedupe_key=f"critical:trigger.circuit_broken:{tid}",
+                        clock=self._clock,
+                    )
+            if not page.has_more:
+                break
+
+    def _is_company_operating_budget_exhausted(
+        self,
+        tx: SqlWriteHandle,
+        *,
+        daily_cap: int,
+        monthly_cap: int | None,
+        day_str: str,
+        month_str: str,
+    ) -> bool:
+        day_win = get_budget_window(
+            tx, period_kind="daily", window_date=day_str, scope_kind="operating", scope_ref=""
+        )
+        if day_win.spent_micros >= daily_cap:
+            return True
+        if monthly_cap is None:
+            return False
+        month_win = get_budget_window(
+            tx, period_kind="monthly", window_date=month_str, scope_kind="operating", scope_ref=""
+        )
+        return month_win.spent_micros >= monthly_cap
+
+    def _is_agent_operating_budget_exhausted(
+        self,
+        tx: SqlWriteHandle,
+        *,
+        agent_id: str,
+        daily_cap: int | None,
+        day_str: str,
+    ) -> bool:
+        if daily_cap is None:
+            return False
+        agent_win = get_budget_window(
+            tx, period_kind="daily", window_date=day_str, scope_kind="operating", scope_ref=agent_id
+        )
+        return agent_win.spent_micros >= daily_cap
 
     def _fire_due_triggers(self, *, trace_id: str) -> int:
         fired = 0
         now = self._clock.now_utc()
         now_iso = format_utc(now)
         day_str = utc_date_str(now)
+        month_str = utc_month_start_str(now)
         git_ctx = prepare_task_creation_git_context(self._git, company_id=self._company_id)
 
         with self._db.write_tx() as tx:
             company = get_company(tx)
             if company.status != "active" or company.paused:
                 return 0
-            day_win = get_budget_window(
-                tx, period_kind="daily", window_date=day_str, scope_kind="operating", scope_ref=""
+            company_budget_exhausted = self._is_company_operating_budget_exhausted(
+                tx,
+                daily_cap=company.policy.daily_budget_micros,
+                monthly_cap=company.policy.monthly_budget_micros,
+                day_str=day_str,
+                month_str=month_str,
             )
-            budget_exhausted = day_win.spent_micros >= company.policy.daily_budget_micros
-
-            for trig in list_triggers(tx, limit=500).items:
-                if (
-                    trig.status != "active"
-                    or trig.next_fire_at is None
-                    or trig.next_fire_at > now_iso
-                ):
-                    continue
-                if trig.kind == "cron" and budget_exhausted:
-                    tx.execute(
-                        "UPDATE triggers SET next_fire_at = ?, updated_at = ? "
-                        "WHERE trigger_id = ?;",
-                        (
-                            compute_next_cron_fire_for_trigger(trig, now),
-                            now_iso,
-                            trig.trigger_id,
-                        ),
-                    )
-                    continue
-                if self._try_fire_single_trigger(
-                    tx,
-                    trig=trig,
-                    trace_id=trace_id,
-                    git_ctx=git_ctx,
-                ):
-                    fired += 1
+            cursor_tid = ""
+            while True:
+                page = tx.fetch_bounded(
+                    "SELECT trigger_id FROM triggers "
+                    "WHERE status = 'active' AND next_fire_at IS NOT NULL "
+                    "AND next_fire_at <= ? AND trigger_id > ? "
+                    "ORDER BY trigger_id ASC;",
+                    (now_iso, cursor_tid),
+                    max_rows=_TRIGGER_SCAN_BATCH,
+                )
+                for row in page.items:
+                    tid = str(row["trigger_id"])
+                    cursor_tid = tid
+                    trig = get_trigger(tx, tid)
+                    if self._try_fire_single_trigger(
+                        tx,
+                        trig=trig,
+                        company_budget_exhausted=company_budget_exhausted,
+                        trace_id=trace_id,
+                        git_ctx=git_ctx,
+                    ):
+                        fired += 1
+                if not page.has_more:
+                    break
         return fired
+
+    def _defer_if_operating_budget_exhausted(
+        self,
+        tx: SqlWriteHandle,
+        *,
+        trig: TriggerRecord,
+        agent_id: str,
+        agent_daily_cap: int | None,
+        company_budget_exhausted: bool,
+        now: datetime,
+        now_iso: str,
+        day_str: str,
+    ) -> bool:
+        exhausted = company_budget_exhausted or self._is_agent_operating_budget_exhausted(
+            tx,
+            agent_id=agent_id,
+            daily_cap=agent_daily_cap,
+            day_str=day_str,
+        )
+        if not exhausted:
+            return False
+        if trig.kind == "cron":
+            tx.execute(
+                "UPDATE triggers SET next_fire_at = ?, updated_at = ? WHERE trigger_id = ?;",
+                (compute_next_cron_fire_for_trigger(trig, now), now_iso, trig.trigger_id),
+            )
+        return True
 
     def _try_fire_single_trigger(
         self,
         tx: SqlWriteHandle,
         *,
         trig: TriggerRecord,
+        company_budget_exhausted: bool,
         trace_id: str,
         git_ctx: PreparedTaskGitContext,
     ) -> bool:
@@ -436,6 +520,18 @@ class CompanyNodeSupervisor:
         day_str = utc_date_str(now)
         agent = get_agent(tx, trig.owner_agent_id)
         if agent.status != "active":
+            return False
+
+        if self._defer_if_operating_budget_exhausted(
+            tx,
+            trig=trig,
+            agent_id=agent.agent_id,
+            agent_daily_cap=agent.policy.daily_operating_budget_micros,
+            company_budget_exhausted=company_budget_exhausted,
+            now=now,
+            now_iso=now_iso,
+            day_str=day_str,
+        ):
             return False
 
         active_task = tx.fetchone(
@@ -506,15 +602,16 @@ class CompanyNodeSupervisor:
                 "launch_model_preference": agent.model_preference,
             }
 
-        title = str(
-            trig.spec.get("title")
-            or (
-                f"Continual learning ({agent.slug})"
-                if trig.is_learning_trigger
-                else f"Trigger {trig.trigger_id}"
-            )
+        raw_title = trig.spec.get("title")
+        norm_title = str(raw_title).strip() if raw_title is not None else ""
+        title = norm_title or (
+            f"Continual learning ({agent.slug})"
+            if trig.is_learning_trigger
+            else f"Trigger {trig.trigger_id}"
         )
-        desc = str(trig.spec.get("description") or "Execute scheduled autonomous trigger task.")
+        raw_desc = trig.spec.get("description")
+        norm_desc = str(raw_desc).strip() if raw_desc is not None else ""
+        desc = norm_desc or "Execute scheduled autonomous trigger task."
         raw_prov = trig.spec.get("initial_prompt_provenance")
         initial_prov: Provenance | None = (
             "untrusted_external" if raw_prov == "untrusted_external" else None
@@ -651,6 +748,50 @@ class CompanyNodeSupervisor:
             return True
         return False
 
+    def _select_claimable_gated_merges(
+        self,
+        *,
+        max_rows: int,
+        exclude_ids: frozenset[str] = frozenset(),
+    ) -> tuple[str, ...]:
+        now_iso = format_utc(self._clock.now_utc())
+        selected: list[str] = []
+        last_created = ""
+        last_pid = ""
+        with self._db.read_conn() as ro:
+            company = get_company(ro)
+            if company.status != "active" or company.paused:
+                return ()
+            while len(selected) < max_rows:
+                page = ro.fetch_bounded(
+                    "SELECT p.proposal_id, p.created_at "
+                    "FROM proposals p "
+                    "JOIN tasks t ON t.task_id = p.task_id "
+                    "JOIN agents a ON a.agent_id = t.owner_agent_id "
+                    "WHERE p.status = 'approved' "
+                    "AND p.fulfillment_status = 'pending' "
+                    "AND t.status = 'waiting_human' "
+                    "AND a.status = 'active' "
+                    "AND (p.fulfillment_lease_expires_at IS NULL "
+                    "OR p.fulfillment_lease_expires_at < ?) "
+                    "AND (p.created_at > ? OR (p.created_at = ? AND p.proposal_id > ?)) "
+                    "ORDER BY p.created_at ASC, p.proposal_id ASC;",
+                    (now_iso, last_created, last_created, last_pid),
+                    max_rows=max(max_rows, _GATED_MERGE_BATCH),
+                )
+                for row in page.items:
+                    pid = str(row["proposal_id"])
+                    last_created = str(row["created_at"])
+                    last_pid = pid
+                    if pid in exclude_ids:
+                        continue
+                    selected.append(pid)
+                    if len(selected) >= max_rows:
+                        break
+                if not page.has_more:
+                    break
+        return tuple(selected)
+
     async def _fulfill_pending_gated_merges(
         self,
         *,
@@ -659,19 +800,12 @@ class CompanyNodeSupervisor:
         wait_for_merges: bool = True,
     ) -> int:
         self._reap_finished_merge_tasks()
-        with self._db.read_conn() as ro:
-            page = ro.fetch_bounded(
-                "SELECT proposal_id FROM proposals "
-                "WHERE status = 'approved' AND fulfillment_status = 'pending' "
-                "ORDER BY created_at ASC;",
-                max_rows=_GATED_MERGE_BATCH,
-            )
-        rows = page.items
         if wait_for_merges:
+            proposal_ids = self._select_claimable_gated_merges(max_rows=_GATED_MERGE_BATCH)
             fulfilled = 0
-            for row in rows:
+            for pid in proposal_ids:
                 if await self._run_gated_merge_fulfillment(
-                    proposal_id=str(row["proposal_id"]),
+                    proposal_id=pid,
                     worker_id=worker_id,
                     trace_id=trace_id,
                 ):
@@ -679,13 +813,15 @@ class CompanyNodeSupervisor:
             return fulfilled
 
         max_concurrent_merges = 2
+        slots = max_concurrent_merges - len(self._active_merge_tasks)
+        if slots <= 0:
+            return 0
+        proposal_ids = self._select_claimable_gated_merges(
+            max_rows=slots,
+            exclude_ids=frozenset(self._active_merge_tasks),
+        )
         spawned = 0
-        for row in rows:
-            if len(self._active_merge_tasks) >= max_concurrent_merges:
-                break
-            pid = str(row["proposal_id"])
-            if pid in self._active_merge_tasks:
-                continue
+        for pid in proposal_ids:
 
             async def _bg_fulfill(target_pid: str = pid) -> None:
                 await self._run_gated_merge_fulfillment(
@@ -795,15 +931,25 @@ class CompanyNodeSupervisor:
             snap = compute_presence(ro, clock=self._clock)
         prev = self._last_presence
         self._last_presence = snap.presence
-        if snap.presence == "waiting_on_you" and prev != "waiting_on_you":
+        if snap.presence != "waiting_on_you":
+            self._pending_wake_event_id = None
+            return
+        if prev != "waiting_on_you":
             self._bus.publish(
                 "presence.changed", {"presence": snap.presence, "reasons": list(snap.reasons)}
             )
-            if self._transport is not None and self._transport.is_connected:
-                await self._transport.emit_push_wake(
-                    PushWakeSignal(
-                        node_id=company.node_id,
-                        urgency="waiting_on_you",
-                        event_id=trace_id,
-                    ),
-                )
+            self._pending_wake_event_id = trace_id
+        if (
+            self._pending_wake_event_id is not None
+            and self._transport is not None
+            and self._transport.is_connected
+        ):
+            delivered = await self._transport.emit_push_wake(
+                PushWakeSignal(
+                    node_id=company.node_id,
+                    urgency="waiting_on_you",
+                    event_id=self._pending_wake_event_id,
+                ),
+            )
+            if delivered:
+                self._pending_wake_event_id = None

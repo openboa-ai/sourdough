@@ -12,10 +12,12 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+import sourdough.company.monitor as monitor_mod
 from sourdough.adapters.blob_local import LocalBlobStore
 from sourdough.adapters.git_dulwich import DulwichGitProvider
 from sourdough.adapters.secret_vault import LocalAesGcmSecretStore
-from sourdough.company.agents import create_agent
+from sourdough.company.agents import create_agent, pause_agent
+from sourdough.company.findings import list_findings, resolve_finding
 from sourdough.company.merge_gate import MergeGateService
 from sourdough.company.monitor import CompanyEventBus, CompanyNodeSupervisor
 from sourdough.company.tasks import create_task, get_task, prepare_task_creation_git_context
@@ -29,7 +31,12 @@ from sourdough.company.use_cases import (
     resolve_proposal_coordinated,
     resume_company_use_case,
 )
-from sourdough.foundation.clock import FixedClock, format_utc, utc_date_str
+from sourdough.foundation.clock import (
+    FixedClock,
+    format_utc,
+    utc_date_str,
+    utc_month_start_str,
+)
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.errors import (
     ConflictError,
@@ -175,12 +182,14 @@ class _StubRunner:
 
 
 class _StubTransport:
-    def __init__(self) -> None:
+    def __init__(self, *, connected: bool = True, deliver_ok: bool = True) -> None:
+        self.connected = connected
+        self.deliver_ok = deliver_ok
         self.wakes: list[PushWakeSignal] = []
 
     @property
     def is_connected(self) -> bool:
-        return True
+        return self.connected
 
     async def start(self) -> None:
         return None
@@ -190,7 +199,7 @@ class _StubTransport:
 
     async def emit_push_wake(self, signal: PushWakeSignal) -> bool:
         self.wakes.append(signal)
-        return True
+        return self.deliver_ok
 
 
 def _bootstrap(
@@ -653,5 +662,392 @@ def test_event_bus_and_supervisor_tick_sweeps_triggers_and_edge_wake(tmp_path: P
         asyncio.run(sup.tick(worker_id="w-sup", run_claimed=False))
         assert len(transport.wakes) == 1
         assert transport.wakes[0].urgency == "waiting_on_you"
+    finally:
+        db.close()
+
+
+def test_monitor_budget_gates_pagination_blank_title_and_monthly_dedupe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify monthly finding dedupe, trigger pagination, budget gates, and blank-title fallback."""
+    (
+        cid,
+        clock,
+        cfg,
+        db,
+        git,
+        blobs,
+        _vault,
+        secrets,
+        sbx,
+        _owner_plain,
+        owner_stepup,
+        agent_id,
+    ) = _bootstrap(tmp_path)
+    monkeypatch.setattr(monitor_mod, "_TRIGGER_SCAN_BATCH", 2)
+    try:
+        scrubber = SecretScrubber()
+        bus = CompanyEventBus(scrubber=scrubber)
+        mg = MergeGateService(
+            company_id=cid, db=db, git=git, sandbox=sbx, config=cfg, clock=clock, scrubber=scrubber
+        )
+        sup = CompanyNodeSupervisor(
+            company_id=cid,
+            db=db,
+            git=git,
+            blob_store=blobs,
+            sandbox=sbx,
+            secret_service=secrets,
+            merge_gate=mg,
+            runner=_StubRunner(),
+            event_bus=bus,
+            config=cfg,
+            clock=clock,
+        )
+
+        # 1. Monthly budget finding stays deduplicated after founder resolves/dismisses it.
+        now = clock.now_utc()
+        now_iso = format_utc(now)
+        day_str = utc_date_str(now)
+        month_str = utc_month_start_str(now)
+        with db.write_tx() as tx:
+            tx.execute(
+                "INSERT INTO budget_windows ("
+                "period_kind, window_date, scope_kind, scope_ref, "
+                "spent_micros, reserved_micros, updated_at"
+                ") VALUES ('monthly', ?, 'operating', '', 999_999_999, 0, ?);",
+                (month_str, now_iso),
+            )
+            peer, _peer_trig = create_agent(
+                tx,
+                slug="peer-a",
+                name="Peer A",
+                role_summary="Peer worker",
+                model_preference="gpt-6-luna",
+                policy=AgentPolicy(daily_operating_budget_micros=100),
+                actor_id=owner_stepup.member.member_id,
+                device_id=owner_stepup.device.device_id,
+                trace_id="trc_peer",
+                clock=clock,
+            )
+            # Triggers with blank title & across >1 paginated batch!
+            t_blank = create_trigger(
+                tx,
+                owner_agent_id=agent_id,
+                kind="timer",
+                spec={"title": "   ", "description": "  "},
+                next_fire_at=format_utc(now + timedelta(seconds=10)),
+                clock=clock,
+            )
+            t_cron = create_trigger(
+                tx,
+                owner_agent_id=agent_id,
+                kind="cron",
+                spec={"cron": "* * * * *", "title": "Recurring"},
+                next_fire_at=format_utc(now + timedelta(seconds=10)),
+                clock=clock,
+            )
+            t_peer = create_trigger(
+                tx,
+                owner_agent_id=peer.agent_id,
+                kind="timer",
+                spec={"title": "Peer timer"},
+                next_fire_at=format_utc(now + timedelta(seconds=10)),
+                clock=clock,
+            )
+            t_cb = create_trigger(
+                tx,
+                owner_agent_id=agent_id,
+                kind="cron",
+                spec={"cron": "0 12 * * *", "title": "Failing"},
+                clock=clock,
+            )
+            tx.execute(
+                "UPDATE triggers SET consecutive_failures = 5 WHERE trigger_id = ?;",
+                (t_cb.trigger_id,),
+            )
+
+        clock.advance(timedelta(seconds=30))
+        summary = asyncio.run(sup.tick(worker_id="w-sup", run_claimed=False))
+        # Monthly budget exhausted: timer stays armed, cron skips ahead, zero tasks created!
+        assert summary.fired_triggers == 0
+        with db.write_tx() as tx:
+            assert get_trigger(tx, t_blank.trigger_id).status == "active"
+            assert get_trigger(tx, t_peer.trigger_id).status == "active"
+            assert get_trigger(tx, t_cb.trigger_id).status == "paused"
+            assert get_trigger(tx, t_cron.trigger_id).next_fire_at is not None
+            assert str(get_trigger(tx, t_cron.trigger_id).next_fire_at) > format_utc(
+                clock.now_utc()
+            )
+            monthly_findings = [
+                f
+                for f in list_findings(tx, limit=50).items
+                if (f.dedupe_key or "").startswith("critical:operating_budget.monthly_exhausted:")
+            ]
+            assert len(monthly_findings) == 1
+            resolve_finding(
+                tx,
+                finding_id=monthly_findings[0].finding_id,
+                status="dismissed",
+                member_id=owner_stepup.member.member_id,
+                device_id=owner_stepup.device.device_id,
+                trace_id="trc_dismiss_m",
+                resolution_note="Acknowledged cap",
+                clock=clock,
+            )
+
+        # Next tick must NOT recreate the resolved monthly finding for the same UTC month!
+        asyncio.run(sup.tick(worker_id="w-sup", run_claimed=False))
+        with db.read_conn() as ro:
+            monthly_after = [
+                f
+                for f in list_findings(ro, limit=50).items
+                if (f.dedupe_key or "").startswith("critical:operating_budget.monthly_exhausted:")
+            ]
+            assert len(monthly_after) == 1
+            assert monthly_after[0].status == "dismissed"
+
+        # Clear company monthly exhaustion, but exhaust ONLY peer's daily cap!
+        with db.write_tx() as tx:
+            tx.execute("UPDATE budget_windows SET spent_micros = 0 WHERE period_kind = 'monthly';")
+            tx.execute(
+                "INSERT INTO budget_windows ("
+                "period_kind, window_date, scope_kind, scope_ref, "
+                "spent_micros, reserved_micros, updated_at"
+                ") VALUES ('daily', ?, 'operating', ?, 100, 0, ?);",
+                (day_str, peer.agent_id, format_utc(clock.now_utc())),
+            )
+
+        summary2 = asyncio.run(sup.tick(worker_id="w-sup", run_claimed=False))
+        # Blank-title timer fires cleanly using fallback title; peer timer stays armed!
+        assert summary2.fired_triggers == 1
+        with db.read_conn() as ro:
+            assert get_trigger(ro, t_blank.trigger_id).status == "fired"
+            assert get_trigger(ro, t_peer.trigger_id).status == "active"
+            row = ro.fetchone(
+                "SELECT title FROM tasks WHERE trigger_id = ?;", (t_blank.trigger_id,)
+            )
+            assert row is not None
+            assert str(row["title"]) == f"Trigger {t_blank.trigger_id}"
+    finally:
+        db.close()
+
+
+def test_monitor_skips_unclaimable_merges_and_retries_pending_push_wake(tmp_path: Path) -> None:
+    """Verify paused-agent merges do not starve active merges and push wakes survive outages."""
+    (
+        cid,
+        clock,
+        cfg,
+        db,
+        git,
+        blobs,
+        _vault,
+        secrets,
+        sbx,
+        _owner_plain,
+        owner_stepup,
+        agent_id,
+    ) = _bootstrap(tmp_path)
+    try:
+        scrubber = SecretScrubber()
+        bus = CompanyEventBus(scrubber=scrubber)
+        mg = MergeGateService(
+            company_id=cid, db=db, git=git, sandbox=sbx, config=cfg, clock=clock, scrubber=scrubber
+        )
+        gctx = prepare_task_creation_git_context(git, company_id=cid)
+        with db.write_tx() as tx:
+            paused_agt, _paused_trig = create_agent(
+                tx,
+                slug="paused-worker",
+                name="Paused Worker",
+                role_summary="Paused",
+                model_preference="gpt-6-luna",
+                actor_id=owner_stepup.member.member_id,
+                device_id=owner_stepup.device.device_id,
+                trace_id="trc_pa",
+                clock=clock,
+            )
+            for idx in range(6):
+                t_p, s_p = create_task(
+                    tx,
+                    git_context=gctx,
+                    title=f"Paused merge {idx}",
+                    description="Will be paused",
+                    owner_agent_id=paused_agt.agent_id,
+                    clock=clock,
+                    config=cfg,
+                    actor_type="member",
+                    actor_id=owner_stepup.member.member_id,
+                    trace_id=f"trc_pm_{idx}",
+                )
+                tx.execute(
+                    "UPDATE tasks SET status = 'waiting_human' WHERE task_id = ?;",
+                    (t_p.task_id,),
+                )
+                p_p = create_proposal(
+                    tx,
+                    task_id=t_p.task_id,
+                    session_id=s_p.session_id,
+                    stop_kind="authority_expansion",
+                    action_kind="gated_merge",
+                    required_role="owner",
+                    summary=f"Paused merge {idx}",
+                    proposed_action={"task_id": t_p.task_id},
+                    clock=clock,
+                )
+                now_iso = format_utc(clock.now_utc())
+                tx.execute(
+                    "UPDATE proposals SET status = 'approved', fulfillment_status = 'pending', "
+                    "consumed_at = ?, resolved_at = ?, resolved_by_member_id = ?, "
+                    "resolved_by_device_id = ?, resolution_signed_envelope_json = '{}', "
+                    "resolution_signature_ed25519 = 'sig' WHERE proposal_id = ?;",
+                    (
+                        now_iso,
+                        now_iso,
+                        owner_stepup.member.member_id,
+                        owner_stepup.device.device_id,
+                        p_p.proposal_id,
+                    ),
+                )
+            pause_agent(
+                tx,
+                agent_id=paused_agt.agent_id,
+                actor_id=owner_stepup.member.member_id,
+                device_id=owner_stepup.device.device_id,
+                trace_id="trc_pause_a",
+                clock=clock,
+            )
+
+            clock.advance(timedelta(seconds=5))
+            t_act, s_act = create_task(
+                tx,
+                git_context=gctx,
+                title="Active merge",
+                description="Eligible",
+                owner_agent_id=agent_id,
+                clock=clock,
+                config=cfg,
+                actor_type="member",
+                actor_id=owner_stepup.member.member_id,
+                trace_id="trc_am",
+            )
+            tx.execute(
+                "UPDATE tasks SET status = 'waiting_human' WHERE task_id = ?;",
+                (t_act.task_id,),
+            )
+            p_act = create_proposal(
+                tx,
+                task_id=t_act.task_id,
+                session_id=s_act.session_id,
+                stop_kind="authority_expansion",
+                action_kind="gated_merge",
+                required_role="owner",
+                summary="Active merge",
+                proposed_action={"task_id": t_act.task_id},
+                clock=clock,
+            )
+            now_iso = format_utc(clock.now_utc())
+            tx.execute(
+                "UPDATE proposals SET status = 'approved', fulfillment_status = 'pending', "
+                "consumed_at = ?, resolved_at = ?, resolved_by_member_id = ?, "
+                "resolved_by_device_id = ?, resolution_signed_envelope_json = '{}', "
+                "resolution_signature_ed25519 = 'sig' WHERE proposal_id = ?;",
+                (
+                    now_iso,
+                    now_iso,
+                    owner_stepup.member.member_id,
+                    owner_stepup.device.device_id,
+                    p_act.proposal_id,
+                ),
+            )
+
+        # Transport starts disconnected -> then connected but returning False -> then succeeds!
+        transport = _StubTransport(connected=False, deliver_ok=False)
+        sup = CompanyNodeSupervisor(
+            company_id=cid,
+            db=db,
+            git=git,
+            blob_store=blobs,
+            sandbox=sbx,
+            secret_service=secrets,
+            merge_gate=mg,
+            runner=_StubRunner(),
+            event_bus=bus,
+            config=cfg,
+            clock=clock,
+            transport=transport,
+        )
+        # Active merge proposal must be selected despite 6 older paused-agent proposals!
+        assert sup._select_claimable_gated_merges(max_rows=5) == (p_act.proposal_id,)
+
+        # Enter waiting_on_you while disconnected (via pending proposal): no wake sent yet.
+        with db.write_tx() as tx:
+            t_w, s_w = create_task(
+                tx,
+                git_context=gctx,
+                title="Waiting wake",
+                description="Needs human",
+                owner_agent_id=agent_id,
+                clock=clock,
+                config=cfg,
+                actor_type="member",
+                actor_id=owner_stepup.member.member_id,
+                trace_id="trc_w",
+            )
+            p_w = create_proposal(
+                tx,
+                task_id=t_w.task_id,
+                session_id=s_w.session_id,
+                stop_kind="irreversible_external",
+                action_kind="external_action",
+                required_role="operator",
+                summary="Approve wake",
+                proposed_action={"op": "notify"},
+                clock=clock,
+            )
+        asyncio.run(sup._emit_waiting_on_you_edge_wake(trace_id="trc_wake_1"))
+        assert transport.wakes == []
+
+        # Reconnect, but first emit returns False -> retains stable event_id "trc_wake_1".
+        transport.connected = True
+        asyncio.run(sup._emit_waiting_on_you_edge_wake(trace_id="trc_wake_2"))
+        assert [w.event_id for w in transport.wakes] == ["trc_wake_1"]
+
+        # Next tick succeeds with same stable event_id; subsequent ticks do not resend.
+        transport.deliver_ok = True
+        asyncio.run(sup._emit_waiting_on_you_edge_wake(trace_id="trc_wake_3"))
+        asyncio.run(sup._emit_waiting_on_you_edge_wake(trace_id="trc_wake_4"))
+        assert [w.event_id for w in transport.wakes] == ["trc_wake_1", "trc_wake_1"]
+
+        # Leaving waiting_on_you before reconnect clears pending wake (no stale alert).
+        with db.write_tx() as tx:
+            tx.execute(
+                "UPDATE proposals SET status = 'cancelled', resolved_at = ? WHERE proposal_id = ?;",
+                (format_utc(clock.now_utc()), p_w.proposal_id),
+            )
+        asyncio.run(sup._emit_waiting_on_you_edge_wake(trace_id="trc_quiet"))
+        transport.connected = False
+        with db.write_tx() as tx:
+            p_w2 = create_proposal(
+                tx,
+                task_id=t_w.task_id,
+                session_id=s_w.session_id,
+                stop_kind="irreversible_external",
+                action_kind="external_action",
+                required_role="operator",
+                summary="Cleared before reconnect",
+                proposed_action={"op": "notify2"},
+                clock=clock,
+            )
+        asyncio.run(sup._emit_waiting_on_you_edge_wake(trace_id="trc_stale"))
+        with db.write_tx() as tx:
+            tx.execute(
+                "UPDATE proposals SET status = 'cancelled', resolved_at = ? WHERE proposal_id = ?;",
+                (format_utc(clock.now_utc()), p_w2.proposal_id),
+            )
+        transport.connected = True
+        asyncio.run(sup._emit_waiting_on_you_edge_wake(trace_id="trc_cleared"))
+        assert [w.event_id for w in transport.wakes] == ["trc_wake_1", "trc_wake_1"]
     finally:
         db.close()
