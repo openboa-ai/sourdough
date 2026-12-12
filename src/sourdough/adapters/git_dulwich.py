@@ -208,7 +208,11 @@ class DulwichGitProvider:
                     author_email="system@sourdough.local",
                     message="Initialize Sourdough company workspace\n",
                 )
-                repo.refs.add_if_new(Ref(b"refs/heads/main"), commit.id)
+                added = repo.refs.add_if_new(Ref(b"refs/heads/main"), commit.id)
+                if not added:
+                    existing_oid = self._resolve_commit_oid(repo, "main")
+                    if existing_oid is not None:
+                        return existing_oid.decode("ascii")
                 return commit.id.decode("ascii")
             finally:
                 repo.close()
@@ -731,6 +735,11 @@ class DulwichGitProvider:
         """Import portable Git archive into an empty company repository under strict bounds."""
         with self._lock_for(company_id):
             repo_path = self._repo_dir(company_id)
+            if repo_path.exists() and _is_populated_company_repo(repo_path):
+                raise ConflictError(
+                    "workspace_already_populated",
+                    f"Cannot import archive into populated company repository: {company_id}",
+                )
             repo_path.parent.mkdir(parents=True, exist_ok=True)
             staging = pathlib.Path(
                 tempfile.mkdtemp(prefix=".workspace_import_", dir=str(repo_path.parent))
@@ -830,6 +839,50 @@ def _validate_archive_member_path(
     return target, rel
 
 
+def _drain_archive_member_bounded(
+    src_fh: io.BufferedReader | object,
+    *,
+    remaining_bytes: int,
+) -> int:
+    read_fn = getattr(src_fh, "read", None)
+    if not callable(read_fn):
+        raise ValidationError("unsafe_archive_entry", "Archive member stream is not readable.")
+    drained = 0
+    while True:
+        chunk = read_fn(_GIT_ARCHIVE_CHUNK_BYTES)
+        if not isinstance(chunk, bytes) or not chunk:
+            break
+        drained += len(chunk)
+        if drained > remaining_bytes:
+            raise PayloadTooLargeError(
+                "workspace_archive_too_large",
+                "Decompressed workspace Git archive exceeds maximum allowed size.",
+            )
+    return drained
+
+
+def _is_populated_company_repo(repo_path: pathlib.Path) -> bool:
+    """Return True if `repo_path` already contains commits, refs, objects, or stray files."""
+    if not repo_path.is_dir():
+        return True
+    try:
+        repo = Repo(str(repo_path), bare=True)
+    except (
+        OSError,
+        NotGitRepository,
+        FileFormatException,
+        ObjectFormatException,
+        ValueError,
+    ):
+        return any(repo_path.iterdir())
+    try:
+        if bool(repo.refs.as_dict()):
+            return True
+        return next(iter(repo.object_store), None) is not None
+    finally:
+        repo.close()
+
+
 def _write_archive_member_bounded(
     src_fh: io.BufferedReader | object,
     target: pathlib.Path,
@@ -891,9 +944,6 @@ def _extract_bare_repo_archive(
                         "unsafe_archive_entry",
                         f"Unsupported archive entry type: {member.name!r}",
                     )
-                if rel.lower() == "config":
-                    # Never extract untrusted Git config; safe bare config is written post-extract.
-                    continue
                 remaining = max_total_bytes - total_bytes
                 if member.size < 0 or member.size > remaining:
                     raise PayloadTooLargeError(
@@ -906,9 +956,13 @@ def _extract_bare_repo_archive(
                         "unsafe_archive_entry", f"Unreadable archive member: {member.name!r}"
                     )
                 with fh:
-                    total_bytes += _write_archive_member_bounded(
-                        fh, target, remaining_bytes=remaining
-                    )
+                    if rel.lower() == "config":
+                        # Drain untrusted config under byte cap; safe bare config replaces it.
+                        total_bytes += _drain_archive_member_bounded(fh, remaining_bytes=remaining)
+                    else:
+                        total_bytes += _write_archive_member_bounded(
+                            fh, target, remaining_bytes=remaining
+                        )
     except (tarfile.TarError, EOFError, OSError, zlib.error, lzma.LZMAError, ValueError) as exc:
         raise ValidationError(
             "invalid_workspace_archive", f"Malformed workspace Git archive: {exc}"

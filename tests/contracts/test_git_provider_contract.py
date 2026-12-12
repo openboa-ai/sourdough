@@ -18,6 +18,9 @@ from sourdough.foundation.ports import FileChange, SurgicalEdit
 if TYPE_CHECKING:
     import pathlib
 
+    from dulwich.objects import ObjectID
+    from dulwich.repo import Repo
+
 
 def test_git_provider_starter_layout_lazy_branch_and_surgical_edits(
     tmp_path: pathlib.Path,
@@ -283,3 +286,52 @@ def test_merge_trailer_pagination_revert_restore_and_archive_roundtrip(
     imported_head = git.import_archive(cid2, archive)
     assert imported_head == m4
     assert git.read_file(cid2, "main", "COMPANY.md") == git.read_file(cid, "main", "COMPANY.md")
+
+    # Importing into an already-populated company repo MUST fail closed without mutating it.
+    with pytest.raises(ConflictError) as pop_err:
+        git.import_archive(cid2, archive)
+    assert pop_err.value.code == "workspace_already_populated"
+    assert git.head_sha(cid2, "main") == m4
+
+
+def test_git_archive_config_counts_toward_budget_and_init_race_returns_winner(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify oversized discarded config fails byte cap and raced init returns winning main SHA."""
+    import io
+    import tarfile
+
+    git = DulwichGitProvider(tmp_path / "tight", max_import_bytes=1024)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        cfg_bytes = b"#" * 2048
+        info = tarfile.TarInfo(name="workspace.git/config")
+        info.size = len(cfg_bytes)
+        tar.addfile(info, io.BytesIO(cfg_bytes))
+
+    cid_cfg = new_id("company")
+    with pytest.raises(PayloadTooLargeError) as cap_err:
+        git.import_archive(cid_cfg, buf.getvalue())
+    assert cap_err.value.code == "workspace_archive_too_large"
+
+    # Simulate a concurrent init_company_repo losing add_if_new race: must return existing main SHA.
+    git_race = DulwichGitProvider(tmp_path / "race")
+    cid_race = new_id("company")
+    winner_sha = git_race.init_company_repo(cid_race)
+    assert winner_sha is not None
+
+    git_loser = DulwichGitProvider(tmp_path / "race")
+    orig_resolve = git_loser._resolve_commit_oid
+    calls = 0
+
+    def _raced_resolve(repo: Repo, ref: str) -> ObjectID | None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return None
+        return orig_resolve(repo, ref)
+
+    monkeypatch.setattr(git_loser, "_resolve_commit_oid", _raced_resolve)
+    assert git_loser.init_company_repo(cid_race) == winner_sha
+    assert calls == 2
