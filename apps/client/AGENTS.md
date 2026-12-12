@@ -17,7 +17,7 @@
 
 ## 2. Focused Functions, Cohesive Modules & Clean Semantics *(Principles 1, 3, 6)*
 
-- **Focused Functions & Cohesive Modules:** Keep functions readable and bounded (`noExcessiveCognitiveComplexity <= 15`). Keep production modules cohesive and bounded (`<= 550` LOC tripwire in `src/`); decompose multi-concern files along real feature seams, or—if one cohesive deep module genuinely requires more—record a scoped rationale in `DEEP_MODULE_EXCEPTIONS` (never slice into shallow pass-through barrels).
+- **Focused Functions & Cohesive Modules:** Keep functions readable and bounded, enforcing cognitive complexity authoritatively in `biome.json` (`noExcessiveCognitiveComplexity`) rather than hardcoding numeric thresholds or per-file line ceilings in prose. Decompose multi-concern files along real feature seams—never slice one cohesive deep module into shallow pass-through barrels.
 - **Safe Idiomatic TypeScript:** Default to `const` (never `var`), strict equality (`===` / `!==`), explicit block braces, immutable array transforms (`.toSorted()` / `.toReversed()`), explicit `import type` / `export type`, and JSDoc on exported hooks/contracts explaining intent and invariants without duplicating TypeScript types.
 - **Zero Suppression Escape Hatches:** Fix root typing and lint defects directly; forbid inline `@ts-ignore`, `@ts-expect-error`, `@ts-nocheck`, `biome-ignore`, and `eslint-disable` suppressions in production code.
 
@@ -51,7 +51,7 @@ Repositories shipping interactive web UIs enforce four additional structural gua
 
 Every TypeScript repository enforces this contract through one automated local/CI command combining:
 1. **Strict Type Check, Fast Lint/Format & Dead-Code/SCA Floor (`tsconfig.json`, `biome.json`):** `tsc --noEmit` + `biome check` (zero warnings/errors, type-aware async safety, `noSkippedTests`/`noFocusedTests`, bounded cognitive complexity, WCAG `a11y`) + `knip` (dead files/exports/deps) + `osv-scanner` (lockfile CVEs).
-2. **Self-Teaching Structural Fitness Suite (`architecture.test.ts`):** Enforces cohesive module tripwire (`DEEP_MODULE_EXCEPTIONS`), unidirectional feature-slice DAG, isolated transport/routing/styles, and zero escape hatches—emitting `<file>:<line>: [Principle #N] <violation> -> HOW TO FIX: <repair>`.
+2. **Self-Teaching Structural Fitness Suite (`architecture.test.ts`):** Enforces repository-owned structural invariants (unidirectional feature-slice DAG, isolated transport/routing/styles, and zero escape hatches)—emitting `<file>:<line>: [Principle #N] <violation> -> HOW TO FIX: <repair>`.
 3. **Public-Boundary & Visual Verification Suites:** Verify real routing, state isolation, resilience, and accessibility across public boundaries (plus live browser rendering/console verification when shipping UI and Tier-3 `Stryker` mutation testing on critical cores).
 <!-- coding:typescript:managed:end -->
 

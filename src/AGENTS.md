@@ -25,7 +25,7 @@
 
 ## 3. Focused Functions, Cohesive Modules & Clean Semantics *(Principles 1, 5)*
 
-- **Focused Functions & Cohesive Modules:** Keep functions small and single-purpose—mechanically enforced at **`<= 40` statements (`PLR0915`)**, cyclomatic complexity **`<= 10` (`C901`)**, and **`<= 12` branches (`PLR0912`)**. Keep production modules cohesive and bounded (`<= 550` LOC tripwire under `src/`); decompose multi-concern modules along real design seams, or—if a single indivisible deep module genuinely requires more—record a scoped rationale in `DEEP_MODULE_EXCEPTIONS` (never slice into shallow pass-through wrappers).
+- **Focused Functions & Cohesive Modules:** Keep functions focused and single-purpose, guarding genuine branching and cyclomatic complexity authoritatively in `pyproject.toml` (`C901`, `PLR0912`) rather than arbitrary statement/argument-count caps or per-file line ceilings. Decompose multi-concern modules along real information-hiding seams—never slice one cohesive deep module into shallow pass-through wrappers.
 - **Safe Idiomatic Python:**
   - Never use mutable default arguments (`[]`, `{}`, `set()`, `B006`) or call expressions evaluated at definition time (`B008`).
   - Use explicit `is None` / `is not None` and implicit container falsiness (`if items:`, never `== True` / `== False`, `E711`/`E712`).
@@ -50,7 +50,7 @@
 - **Zero Suppression Escape Hatches:** Fix root typing and lint defects directly; forbid inline `# noqa` and `# type: ignore` suppressions in production code (`PGH003`/`PGH004`/`RUF100` + AST fitness guard).
 - **Three Borrow-First Verification Layers:**
   1. **Unified Format, Lint, Strict Types & Dependency Hygiene (`pyproject.toml`):** Deterministic formatting (`ruff format`), full correctness/security/complexity/docstring/pytest lint (`ruff check` incl. `S`/`PGH`/`PT`), strict static typing (`mypy --strict`), locked dependency auditing (`uv`/`deptry`/`osv-scanner`), and declarative layer DAGs (`import-linter`).
-  2. **Self-Teaching AST Architecture Fitness Suite (`tests/unit/test_architecture.py`):** Enforces domain-specific invariants (pure-core determinism, zero `Any`/suppressions, zero mutable globals, exact numeric types, cohesive module tripwire with `DEEP_MODULE_EXCEPTIONS`)—emitting `<file>:<line>: [Principle #N] <violation> -> HOW TO FIX: <repair>`.
+  2. **Self-Teaching AST Architecture Fitness Suite (`tests/unit/test_architecture.py`):** Enforces repository-owned structural invariants (layer DAG, pure-core determinism, zero `Any`/suppressions, zero mutable globals, exact numeric types, explicit timeouts and query bounds)—emitting `<file>:<line>: [Principle #N] <violation> -> HOW TO FIX: <repair>`.
   3. **Public-Boundary & Property-Based Suites (`pytest` + `hypothesis` + Tier-3 `mutmut`):** Verify normal, denied, boundary, concurrent, failure, and recovery paths against real substrates—never brittle mocks of private internals.
 <!-- coding:python:managed:end -->
 
