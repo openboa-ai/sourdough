@@ -4,6 +4,1446 @@
  */
 
 export interface paths {
+    "/api/v1/companies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Companies Route
+         * @description Return strictly mounted active companies where caller holds an active Device key.
+         */
+        get: operations["list_companies_route_api_v1_companies_get"];
+        put?: never;
+        /**
+         * Create Company Route
+         * @description Create a physically isolated sovereign company (host-operator key in `host.json`).
+         */
+        post: operations["create_company_route_api_v1_companies_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import Company Route
+         * @description Import a bounded declarative or snapshot bundle into a fresh isolated paused company.
+         */
+        post: operations["import_company_route_api_v1_companies_import_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Company Detail
+         * @description Return company summary, `node_public_key_ed25519`, and authoritative 3-state Presence.
+         */
+        get: operations["get_company_detail_api_v1_companies__company_id__get"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete Company Route
+         * @description Irreversibly delete company (`owner` step-up + `X-Confirm-Company-Slug`).
+         */
+        delete: operations["delete_company_route_api_v1_companies__company_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/agents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Agents Route
+         * @description List persistent company agents.
+         */
+        get: operations["get_agents_route_api_v1_companies__company_id__agents_get"];
+        put?: never;
+        /**
+         * Post Agent Route
+         * @description Create persistent Agent and default P3 learning trigger (owner step-up).
+         */
+        post: operations["post_agent_route_api_v1_companies__company_id__agents_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/agents/{agent_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Agent Route
+         * @description Fetch one persistent Agent.
+         */
+        get: operations["get_agent_route_api_v1_companies__company_id__agents__agent_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Patch Agent Route
+         * @description Update Agent metadata or policy with optimistic version CAS.
+         */
+        patch: operations["patch_agent_route_api_v1_companies__company_id__agents__agent_id__patch"];
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/agents/{agent_id}/pause": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Pause Agent
+         * @description Pause Agent, park active sessions, and destroy active sandboxes.
+         */
+        post: operations["post_pause_agent_api_v1_companies__company_id__agents__agent_id__pause_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/agents/{agent_id}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Resume Agent
+         * @description Resume paused Agent (advancing past-due cron triggers).
+         */
+        post: operations["post_resume_agent_api_v1_companies__company_id__agents__agent_id__resume_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/agents/{agent_id}/retire": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Retire Agent
+         * @description Retire Agent cleanly once 0 non-terminal tasks and 0 operational triggers remain.
+         */
+        post: operations["post_retire_agent_api_v1_companies__company_id__agents__agent_id__retire_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Audit Route
+         * @description Query cursor-paginated append-only `audit_log` ledger.
+         */
+        get: operations["get_audit_route_api_v1_companies__company_id__audit_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/auth/challenge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Auth Challenge
+         * @description Mint a 60s single-use owner step-up challenge bound to an exact mutation.
+         */
+        post: operations["post_auth_challenge_api_v1_companies__company_id__auth_challenge_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/blobs/{blob_key}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Blob Route
+         * @description Stream verified company-scoped BlobStore artifact under bounded RAM and concurrency.
+         */
+        get: operations["get_blob_route_api_v1_companies__company_id__blobs__blob_key__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/briefing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Briefing
+         * @description Compute `$0`-LLM time-compressed `Since Last Visit` briefing and 4 honest vital signs.
+         */
+        get: operations["get_briefing_api_v1_companies__company_id__briefing_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/briefing/ack": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Briefing Ack
+         * @description Advance caller's `members.last_visited_at` clamped <= now() (permitted while paused).
+         */
+        post: operations["post_briefing_ack_api_v1_companies__company_id__briefing_ack_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/budget": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Budget Route
+         * @description Return exact integer UTC `budget_windows` summary.
+         */
+        get: operations["get_budget_route_api_v1_companies__company_id__budget_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/connectors": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Connectors Route
+         * @description List registered external Connectors.
+         */
+        get: operations["get_connectors_route_api_v1_companies__company_id__connectors_get"];
+        put?: never;
+        /**
+         * Post Connector Route
+         * @description Register external Connector (owner step-up; channel defaults strictly to waiting_on_you).
+         */
+        post: operations["post_connector_route_api_v1_companies__company_id__connectors_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/connectors/{connector_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete Connector Route
+         * @description Delete Connector once zero unrevoked secrets and zero active actions remain.
+         */
+        delete: operations["delete_connector_route_api_v1_companies__company_id__connectors__connector_id__delete"];
+        options?: never;
+        head?: never;
+        /**
+         * Patch Connector Route
+         * @description Update Connector config/status with version CAS and secret-rebind safety check.
+         */
+        patch: operations["patch_connector_route_api_v1_companies__company_id__connectors__connector_id__patch"];
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/connectors/{connector_id}/disable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Disable Connector
+         * @description Immediately disable a Connector during incidents (permitted while paused).
+         */
+        post: operations["post_disable_connector_api_v1_companies__company_id__connectors__connector_id__disable_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/connectors/{connector_id}/webhook": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Connector Webhook
+         * @description Inbound channel webhook authenticated strictly via constant-time HMAC + timestamp.
+         */
+        post: operations["post_connector_webhook_api_v1_companies__company_id__connectors__connector_id__webhook_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/devices": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Devices Route
+         * @description List paired Ed25519 devices inside the company.
+         */
+        get: operations["get_devices_route_api_v1_companies__company_id__devices_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/devices/{device_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete Device Route
+         * @description Soft-revoke a paired device (owner step-up required for another member's device).
+         */
+        delete: operations["delete_device_route_api_v1_companies__company_id__devices__device_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Stream Company Events
+         * @description Signed `fetch()` ephemeral SSE stream tearing down immediately on revocation.
+         */
+        get: operations["stream_company_events_api_v1_companies__company_id__events_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Company Export
+         * @description Export portable `.tar.gz` bundle (`declarative` or paused-only `snapshot`).
+         */
+        get: operations["get_company_export_api_v1_companies__company_id__export_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/external-actions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get External Actions Route
+         * @description List External Actions newest-first.
+         */
+        get: operations["get_external_actions_route_api_v1_companies__company_id__external_actions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/external-actions/{external_action_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get External Action Route
+         * @description Fetch single External Action.
+         */
+        get: operations["get_external_action_route_api_v1_companies__company_id__external_actions__external_action_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/external-actions/{external_action_id}/reconcile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Reconcile External Action
+         * @description Reconcile an `unknown` External Action (permitted while paused; step-up if financial).
+         */
+        post: operations["post_reconcile_external_action_api_v1_companies__company_id__external_actions__external_action_id__reconcile_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/findings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Findings Route
+         * @description List company Findings.
+         */
+        get: operations["get_findings_route_api_v1_companies__company_id__findings_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/findings/{finding_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Finding Route
+         * @description Fetch single Finding.
+         */
+        get: operations["get_finding_route_api_v1_companies__company_id__findings__finding_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Patch Finding Route
+         * @description Acknowledge or dismiss a Finding (permitted while paused).
+         */
+        patch: operations["patch_finding_route_api_v1_companies__company_id__findings__finding_id__patch"];
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/findings/{finding_id}/promote": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Promote Finding
+         * @description Promote an open/acknowledged Finding atomically into a P1 Task.
+         */
+        post: operations["post_promote_finding_api_v1_companies__company_id__findings__finding_id__promote_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/members": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Members Route
+         * @description List company members.
+         */
+        get: operations["get_members_route_api_v1_companies__company_id__members_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/members/{member_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete Member Route
+         * @description Soft-revoke member and cascade revocation to devices and open invites (owner step-up).
+         */
+        delete: operations["delete_member_route_api_v1_companies__company_id__members__member_id__delete"];
+        options?: never;
+        head?: never;
+        /**
+         * Patch Member Route
+         * @description Update member display name or role (owner step-up; enforces last-owner invariant).
+         */
+        patch: operations["patch_member_route_api_v1_companies__company_id__members__member_id__patch"];
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/metrics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Metrics Route
+         * @description Return honest time-windowed autonomy, outcome breakout, and spend metrics.
+         */
+        get: operations["get_metrics_route_api_v1_companies__company_id__metrics_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/pair": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Pair Redeem
+         * @description Redeem single-use pairing invite token with `sourdough-pair-v1` Ed25519 PoP.
+         */
+        post: operations["post_pair_redeem_api_v1_companies__company_id__pair_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/pairing-invites": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Invites Route
+         * @description List pairing invites (metadata only; never exposing raw tokens).
+         */
+        get: operations["get_invites_route_api_v1_companies__company_id__pairing_invites_get"];
+        put?: never;
+        /**
+         * Post Invite Route
+         * @description Create a short-TTL single-use pairing invite (owner step-up for owners & team invites).
+         */
+        post: operations["post_invite_route_api_v1_companies__company_id__pairing_invites_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/pairing-invites/{invite_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete Invite Route
+         * @description Revoke an unconsumed pairing invite immediately (permitted while paused).
+         */
+        delete: operations["delete_invite_route_api_v1_companies__company_id__pairing_invites__invite_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/pause": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Pause Company
+         * @description Activate instant 0ms Company Pause kill switch.
+         */
+        post: operations["post_pause_company_api_v1_companies__company_id__pause_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Policy Route
+         * @description Return 5-axis founder CompanyPolicy and CAS version.
+         */
+        get: operations["get_policy_route_api_v1_companies__company_id__policy_get"];
+        /**
+         * Put Policy Route
+         * @description Update 5-axis CompanyPolicy with If-Match CAS & owner step-up, clearing budget deferrals.
+         */
+        put: operations["put_policy_route_api_v1_companies__company_id__policy_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/proposals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Proposals Route
+         * @description List cursor-paginated Proposals.
+         */
+        get: operations["get_proposals_route_api_v1_companies__company_id__proposals_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/proposals/{proposal_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Proposal Route
+         * @description Fetch single Proposal detail.
+         */
+        get: operations["get_proposal_route_api_v1_companies__company_id__proposals__proposal_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/proposals/{proposal_id}/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Resolve Proposal
+         * @description Resolve Proposal (`approve | steer | reject`) with non-repudiation signature storage.
+         */
+        post: operations["post_resolve_proposal_api_v1_companies__company_id__proposals__proposal_id__resolve_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/recover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Owner Recover
+         * @description Redeem offline Owner Recovery Key (`sourdough-recover-v1`).
+         */
+        post: operations["post_owner_recover_api_v1_companies__company_id__recover_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/recovery-key/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Rotate Recovery Key
+         * @description Atomically rotate `company.owner_recovery_key_sha256` (owner step-up).
+         */
+        post: operations["post_rotate_recovery_key_api_v1_companies__company_id__recovery_key_rotate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/relay": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Relay Config
+         * @description Inspect company E2EE Relay attachment and node public identity.
+         */
+        get: operations["get_relay_config_api_v1_companies__company_id__relay_get"];
+        /**
+         * Put Relay Config
+         * @description Configure outbound E2EE Relay URL (owner step-up).
+         */
+        put: operations["put_relay_config_api_v1_companies__company_id__relay_put"];
+        post?: never;
+        /**
+         * Delete Relay Config
+         * @description Detach outbound E2EE Relay transport.
+         */
+        delete: operations["delete_relay_config_api_v1_companies__company_id__relay_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/relay/claim-proof": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Relay Claim Proof
+         * @description Sign `"sourdough-relay-claim-v1"` PoP with server-only `node.key` (owner step-up).
+         */
+        post: operations["post_relay_claim_proof_api_v1_companies__company_id__relay_claim_proof_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Resume Company
+         * @description Resume paused company (owner signed step-up; blocked 503 if `--execution-suspended`).
+         */
+        post: operations["post_resume_company_api_v1_companies__company_id__resume_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/secrets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Secrets Route
+         * @description List metadata-only company Secrets (owner only; zero plaintext).
+         */
+        get: operations["get_secrets_route_api_v1_companies__company_id__secrets_get"];
+        put?: never;
+        /**
+         * Post Secret Route
+         * @description Create write-only Secret in encrypted vault (owner step-up).
+         */
+        post: operations["post_secret_route_api_v1_companies__company_id__secrets_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/secrets/{secret_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete Secret Route
+         * @description Revoke Secret immediately (owner step-up; permitted while paused).
+         */
+        delete: operations["delete_secret_route_api_v1_companies__company_id__secrets__secret_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/secrets/{secret_id}/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Rotate Secret
+         * @description Rotate Secret or rebind `awaiting_rebind -> active` with version CAS (owner step-up).
+         */
+        post: operations["post_rotate_secret_api_v1_companies__company_id__secrets__secret_id__rotate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Sessions Route
+         * @description List durable Sessions.
+         */
+        get: operations["get_sessions_route_api_v1_companies__company_id__sessions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/sessions/{session_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Session Route
+         * @description Fetch single Session detail.
+         */
+        get: operations["get_session_route_api_v1_companies__company_id__sessions__session_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/sessions/{session_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Cancel Session
+         * @description Cancel Session and move owning top-level Task to `blocked`.
+         */
+        post: operations["post_cancel_session_api_v1_companies__company_id__sessions__session_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/sessions/{session_id}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Session Events Route
+         * @description Read bounded append-only `session_events` journal.
+         */
+        get: operations["get_session_events_route_api_v1_companies__company_id__sessions__session_id__events_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/tasks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Tasks Route
+         * @description List company tasks newest-first.
+         */
+        get: operations["get_tasks_route_api_v1_companies__company_id__tasks_get"];
+        put?: never;
+        /**
+         * Post Task Route
+         * @description Create Task and atomically enqueue its initial Session.
+         */
+        post: operations["post_task_route_api_v1_companies__company_id__tasks_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/tasks/{task_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Task Route
+         * @description Fetch single Task detail.
+         */
+        get: operations["get_task_route_api_v1_companies__company_id__tasks__task_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Patch Task Route
+         * @description Update Task metadata or execute single-step fenced atomic owner handoff.
+         */
+        patch: operations["patch_task_route_api_v1_companies__company_id__tasks__task_id__patch"];
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/tasks/{task_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Cancel Task
+         * @description Cascade-cancel Task, pending proposals, sessions, and held actions.
+         */
+        post: operations["post_cancel_task_api_v1_companies__company_id__tasks__task_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/tasks/{task_id}/steer": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Steer Task
+         * @description Human steer waking `waiting_async` / `blocked` tasks cleanly.
+         */
+        post: operations["post_steer_task_api_v1_companies__company_id__tasks__task_id__steer_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/tasks/{task_id}/undo": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Undo Task
+         * @description Authorization-checked non-destructive `[Undo]` revert of a merged Task.
+         */
+        post: operations["post_undo_task_api_v1_companies__company_id__tasks__task_id__undo_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/triggers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Triggers Route
+         * @description List company Triggers.
+         */
+        get: operations["get_triggers_route_api_v1_companies__company_id__triggers_get"];
+        put?: never;
+        /**
+         * Post Trigger Route
+         * @description Create cron, timer, or connector event Trigger.
+         */
+        post: operations["post_trigger_route_api_v1_companies__company_id__triggers_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/triggers/{trigger_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Trigger Route
+         * @description Fetch single Trigger.
+         */
+        get: operations["get_trigger_route_api_v1_companies__company_id__triggers__trigger_id__get"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete Trigger Route
+         * @description Delete Trigger (owner required for built-in P3 learning triggers).
+         */
+        delete: operations["delete_trigger_route_api_v1_companies__company_id__triggers__trigger_id__delete"];
+        options?: never;
+        head?: never;
+        /**
+         * Patch Trigger Route
+         * @description Update Trigger spec/pace limits with optimistic version CAS.
+         */
+        patch: operations["patch_trigger_route_api_v1_companies__company_id__triggers__trigger_id__patch"];
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/triggers/{trigger_id}/fire": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Fire Trigger
+         * @description Manually fire an active Trigger spawning its Task immediately.
+         */
+        post: operations["post_fire_trigger_api_v1_companies__company_id__triggers__trigger_id__fire_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/triggers/{trigger_id}/pause": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Pause Trigger
+         * @description Pause Trigger cleanly (`paused_reason = NULL`).
+         */
+        post: operations["post_pause_trigger_api_v1_companies__company_id__triggers__trigger_id__pause_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/triggers/{trigger_id}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Resume Trigger
+         * @description Resume Trigger clearing circuit breaker state and advancing past-due cron.
+         */
+        post: operations["post_resume_trigger_api_v1_companies__company_id__triggers__trigger_id__resume_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/workspace/diff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Workspace Diff
+         * @description Compute canonical three-dot diff and SHA-256 digest between `base_ref` and `head_ref`.
+         */
+        get: operations["get_workspace_diff_api_v1_companies__company_id__workspace_diff_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/workspace/file": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Workspace File
+         * @description Read one workspace file at `ref`.
+         */
+        get: operations["get_workspace_file_api_v1_companies__company_id__workspace_file_get"];
+        /**
+         * Put Workspace File
+         * @description Owner direct commit of one workspace file with Git CAS (step-up on governance paths).
+         */
+        put: operations["put_workspace_file_api_v1_companies__company_id__workspace_file_put"];
+        post?: never;
+        /**
+         * Delete Workspace File
+         * @description Owner direct deletion of one workspace file with Git CAS (step-up on governance paths).
+         */
+        delete: operations["delete_workspace_file_api_v1_companies__company_id__workspace_file_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/workspace/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Workspace Restore
+         * @description Owner non-force atomic workspace tree restore commit (step-up required).
+         */
+        post: operations["post_workspace_restore_api_v1_companies__company_id__workspace_restore_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/workspace/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Workspace Search
+         * @description Run bounded live Git search with `[EXPIRED]` stamping and honest `coverage_complete`.
+         */
+        get: operations["get_workspace_search_api_v1_companies__company_id__workspace_search_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{company_id}/workspace/tree": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Workspace Tree
+         * @description List workspace Git tree manifest at `ref`.
+         */
+        get: operations["get_workspace_tree_api_v1_companies__company_id__workspace_tree_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/host/bootstrap-pair": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Host Bootstrap Pair
+         * @description Redeem loopback-only single-use 60s token enrolling browser WebCrypto Ed25519 key.
+         */
+        post: operations["host_bootstrap_pair_api_v1_host_bootstrap_pair_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/openapi.json": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Openapi Schema
+         * @description Serve authenticated OpenAPI 3.1 contract.
+         */
+        get: operations["get_openapi_schema_api_v1_openapi_json_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/healthz": {
         parameters: {
             query?: never;
@@ -11,8 +1451,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Get Healthz */
-        get: operations["get_healthz"];
+        /**
+         * Healthz
+         * @description Return process liveness.
+         */
+        get: operations["healthz_healthz_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -21,823 +1464,20 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/admin/actions/call": {
+    "/readyz": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        get?: never;
-        put?: never;
-        /** Call Admin Action */
-        post: operations["call_admin_action"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/agents/{agent_id}/steer": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Steer Agent */
-        post: operations["steer_agent"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/approvals": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List Approvals */
-        get: operations["list_approvals"];
+        /**
+         * Readyz
+         * @description Return fail-closed dependency and schema-version readiness.
+         */
+        get: operations["readyz_readyz_get"];
         put?: never;
         post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/approvals/{approval_id}/decide": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Decide Approval */
-        post: operations["decide_approval"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/board/ack": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Ack Board Visit */
-        post: operations["ack_board_visit"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/bootstrap": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Bootstrap Company */
-        post: operations["bootstrap_company"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/briefings": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List Briefings */
-        get: operations["list_briefings"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/config": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get Admin Config */
-        get: operations["get_admin_config"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        /** Patch Admin Config */
-        patch: operations["patch_admin_config"];
-        trace?: never;
-    };
-    "/v1/admin/connectors": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List Connectors */
-        get: operations["list_connectors"];
-        put?: never;
-        /** Register Connector */
-        post: operations["register_connector"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/connectors/catalog": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List Connector Catalog */
-        get: operations["list_connector_catalog"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/connectors/oauth/callback": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Callback Connector Oauth Get */
-        get: operations["callback_connector_oauth_get"];
-        put?: never;
-        /** Callback Connector Oauth Post */
-        post: operations["callback_connector_oauth_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/connectors/{name}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        /** Delete Connector */
-        delete: operations["delete_connector"];
-        options?: never;
-        head?: never;
-        /** Patch Connector */
-        patch: operations["patch_connector"];
-        trace?: never;
-    };
-    "/v1/admin/connectors/{name}/oauth/callback": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Callback Named Connector Oauth Get */
-        get: operations["callback_named_connector_oauth_get"];
-        put?: never;
-        /** Callback Named Connector Oauth Post */
-        post: operations["callback_named_connector_oauth_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/connectors/{name}/oauth/start": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Start Connector Oauth */
-        post: operations["start_connector_oauth"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/connectors/{name}/reconcile": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Reconcile Connector */
-        post: operations["reconcile_connector"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/connectors/{name}/sync": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Sync Connector */
-        post: operations["sync_connector"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/connectors/{name}/test": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Test Connector */
-        post: operations["test_connector"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/digest": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get Admin Digest */
-        get: operations["get_admin_digest"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/events/stream": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Stream Admin Events */
-        get: operations["stream_admin_events"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/export": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Export Company Bundle */
-        post: operations["export_company_bundle"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/inbox": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List Inbox */
-        get: operations["list_inbox"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/inbox/{item_id}/cancel": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Cancel Inbox */
-        post: operations["cancel_inbox"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/inbox/{item_id}/retry": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Retry Inbox */
-        post: operations["retry_inbox"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/outbox/{outbox_id}/resolve": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Resolve Outbox */
-        post: operations["resolve_outbox"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/overview": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get Admin Overview */
-        get: operations["get_admin_overview"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/pause": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Engage Pause */
-        post: operations["engage_pause"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/pause/{scope}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        /** Resume Pause */
-        delete: operations["resume_pause"];
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/readiness": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get Company Readiness */
-        get: operations["get_company_readiness"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/readiness/assign-fix": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Assign Readiness Fix */
-        post: operations["assign_readiness_fix"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/repos/agents/{agent_id}/rollback": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Rollback Agent Repo */
-        post: operations["rollback_agent_repo"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/repos/branches": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List Repo Branches */
-        get: operations["list_repo_branches"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/repos/diff": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Diff Repo */
-        get: operations["diff_repo"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/repos/file": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Read Repo File */
-        get: operations["read_repo_file"];
-        /** Write Repo File */
-        put: operations["write_repo_file"];
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/repos/files": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List Repo Files */
-        get: operations["list_repo_files"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/repos/log": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List Repo Log */
-        get: operations["list_repo_log"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/secrets/{key}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        /** Put Secret */
-        put: operations["put_secret"];
-        post?: never;
-        /** Delete Secret */
-        delete: operations["delete_secret"];
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/shifts": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List Shifts */
-        get: operations["list_shifts"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/shifts/{shift_id}/transcript": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get Shift Transcript */
-        get: operations["get_shift_transcript"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/signals": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List Operational Signals */
-        get: operations["list_operational_signals"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/signals/{signal_id}/ack": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Ack Operational Signal */
-        post: operations["ack_operational_signal"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/signals/{signal_id}/resolve": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Resolve Operational Signal */
-        post: operations["resolve_operational_signal"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/status": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get Admin Status */
-        get: operations["get_admin_status"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/views": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List App Views */
-        get: operations["list_app_views"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/views/{view_id}/render": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Render App View */
-        get: operations["render_app_view"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/work/{work_id}/approve": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Approve Work */
-        post: operations["approve_work"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/work/{work_id}/validate": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Validate Work */
-        post: operations["validate_work"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/connectors/{name}/views/{view_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get Connector View */
-        get: operations["get_connector_view"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/webhooks/{name}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Receive Webhook */
-        post: operations["receive_webhook"];
         delete?: never;
         options?: never;
         head?: never;
@@ -849,2286 +1489,801 @@ export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
         /**
-         * ActionMetaResponse
-         * @description Trace correlation metadata attached to Board action envelopes.
+         * AgentPolicy
+         * @description Optional least-privilege narrowing stored in `agents.policy_json`.
          */
-        ActionMetaResponse: {
-            /** Trace Id */
-            trace_id: string;
-        };
-        /**
-         * ActiveAlertResponse
-         * @description Active operational alert surfaced on the Board overview.
-         */
-        ActiveAlertResponse: {
-            /** Details */
-            details?: {
-                [key: string]: unknown;
+        AgentPolicy: {
+            /** Action Risk Overrides */
+            action_risk_overrides?: {
+                [key: string]: components["schemas"]["PolicyDecisionKind"];
             };
-            /** Kind */
-            kind: string;
-            /** Resource Ref */
-            resource_ref: string;
-            /**
-             * Severity
-             * @default warning
-             */
-            severity: string;
-            /** Summary */
-            summary: string;
-        } & {
-            [key: string]: unknown;
+            /** Allowed Connectors */
+            allowed_connectors?: string[] | null;
+            /** Allowed Hosts */
+            allowed_hosts?: string[] | null;
+            /** Connector Rate Limits */
+            connector_rate_limits?: {
+                [key: string]: components["schemas"]["ConnectorRateLimit"];
+            };
+            /** Daily Financial Limit Micros */
+            daily_financial_limit_micros?: number | null;
+            /** Daily Operating Budget Micros */
+            daily_operating_budget_micros?: number | null;
+            /** Financial Auto Limit Micros */
+            financial_auto_limit_micros?: number | null;
+            /** Max Concurrent Sessions */
+            max_concurrent_sessions?: number | null;
+            /** Writable Path Globs */
+            writable_path_globs?: string[] | null;
         };
         /**
-         * AdminActionCallRequest
-         * @description Board ActionGateway invocation request body for POST /v1/admin/actions/call.
+         * BootstrapPairRequest
+         * @description Loopback single-use `#fragment` token redemption enrolling browser WebCrypto key.
          */
-        AdminActionCallRequest: {
-            /** Action */
-            action: string;
-            /** Args */
-            args?: {
-                [key: string]: unknown;
-            } | null;
+        BootstrapPairRequest: {
             /**
-             * Dry Run
+             * Device Name
+             * @default Local Browser
+             */
+            device_name: string;
+            /** Device Public Key Ed25519 */
+            device_public_key_ed25519: string;
+            /** Step Up Credential Id */
+            step_up_credential_id?: string | null;
+            /** @default none */
+            step_up_credential_kind: components["schemas"]["StepUpCredentialKind"];
+            /** Step Up Public Key Cose */
+            step_up_public_key_cose?: string | null;
+            /** Token */
+            token: string;
+        };
+        /**
+         * BootstrapPairResponse
+         * @description Enrolled host & company summary returned after loopback bootstrap pairing.
+         */
+        BootstrapPairResponse: {
+            /** Device Public Key Ed25519 */
+            device_public_key_ed25519: string;
+            /** Enrolled Company Ids */
+            enrolled_company_ids: string[];
+            /** Key Fingerprint Sha256 */
+            key_fingerprint_sha256: string;
+        };
+        /**
+         * BriefingAckRequest
+         * @description Advance caller's `members.last_visited_at` clamped <= now().
+         */
+        BriefingAckRequest: {
+            /** Ack At */
+            ack_at?: string | null;
+        };
+        /**
+         * BriefingAckResponse
+         * @description Confirmed briefing acknowledgement timestamp.
+         */
+        BriefingAckResponse: {
+            /** Last Visited At */
+            last_visited_at: string;
+        };
+        /**
+         * CompanyListResponse
+         * @description Bounded list of companies accessible to caller's verified device key.
+         */
+        CompanyListResponse: {
+            /**
+             * Has More
              * @default false
              */
-            dry_run: boolean;
-            /** Idempotency Key */
-            idempotency_key?: string | null;
-        };
-        /**
-         * AdminActionCallResponse
-         * @description Structured response envelope returned by POST /v1/admin/actions/call.
-         */
-        AdminActionCallResponse: {
-            /** Action */
-            action: string;
-            /** Data */
-            data: {
-                [key: string]: unknown;
-            };
-            meta: components["schemas"]["ActionMetaResponse"];
-            /** Ok */
-            ok: boolean;
-        };
-        /**
-         * AgentSteerRequest
-         * @description Operator steer payload for POST /v1/admin/agents/{agent_id}/steer.
-         */
-        AgentSteerRequest: {
-            /** Message */
-            message: string;
-            /**
-             * Mode
-             * @enum {string}
-             */
-            mode: "follow_up" | "interrupt_redirect";
-        };
-        /**
-         * AgentSteerResponse
-         * @description Operator steer receipt.
-         */
-        AgentSteerResponse: {
-            /** Agent Id */
-            agent_id: string;
-            /** Inbox Item Id */
-            inbox_item_id: string;
-            /** Interrupted */
-            interrupted: boolean;
-            /** Interrupted Shift Id */
-            interrupted_shift_id?: string | null;
-            /** Mode */
-            mode: string;
-            /** Pause Scope */
-            pause_scope?: string | null;
-            /** Paused */
-            paused: boolean;
-        };
-        /**
-         * AppViewListResponse
-         * @description Company App Views discovered on default_branch (GET /v1/admin/views).
-         */
-        AppViewListResponse: {
-            /** Branch */
-            branch: string;
-            /** Views */
-            views: components["schemas"]["AppViewSummaryResponse"][];
-        };
-        /**
-         * AppViewRenderResponse
-         * @description Rendered Plane 1 Company App View payload (GET /v1/admin/views/{view_id}/render).
-         */
-        AppViewRenderResponse: {
-            /** Blocks */
-            blocks?: components["schemas"]["AppViewRenderedBlockResponse"][];
-            /**
-             * Description
-             * @default
-             */
-            description: string;
-            /** Id */
-            id: string;
-            /** Parse Error */
-            parse_error?: string | null;
-            /** Path */
-            path: string;
-            /** Refresh Seconds */
-            refresh_seconds?: number | null;
-            /** Rendered At Ns */
-            rendered_at_ns: number;
-            /** Title */
-            title: string;
-        };
-        /**
-         * AppViewRenderedBlockResponse
-         * @description One rendered block inside a Plane 1 Company App View.
-         */
-        AppViewRenderedBlockResponse: {
-            /** Cached At Ns */
-            cached_at_ns: number;
-            /** Connector */
-            connector?: string | null;
-            /** Data */
-            data?: {
-                [key: string]: unknown;
-            } | null;
-            /** Error */
-            error?: string | null;
-            /** Error Code */
-            error_code?: string | null;
-            /** Error Hint */
-            error_hint?: string | null;
-            /** Id */
-            id: string;
-            /** Layout */
-            layout: string;
-            /** Source Kind */
-            source_kind: string;
-            /** Source Label */
-            source_label: string;
-            /** Span */
-            span?: number | null;
-            /** Stale */
-            stale: boolean;
-            /** Title */
-            title: string;
-            /** View Id */
-            view_id?: string | null;
-        };
-        /**
-         * AppViewSummaryResponse
-         * @description Plane 1 parsed metadata for one Company App View manifest.
-         */
-        AppViewSummaryResponse: {
-            /** Blocks */
-            blocks?: {
-                [key: string]: unknown;
-            }[];
-            /**
-             * Description
-             * @default
-             */
-            description: string;
-            /** Id */
-            id: string;
-            /** Parse Error */
-            parse_error?: string | null;
-            /** Path */
-            path: string;
-            /** Refresh Seconds */
-            refresh_seconds?: number | null;
-            /** Title */
-            title: string;
-        };
-        /**
-         * ApprovalDecideRequest
-         * @description Request body for POST /v1/admin/approvals/{approval_id}/decide.
-         */
-        ApprovalDecideRequest: {
-            /**
-             * Decision
-             * @enum {string}
-             */
-            decision: "approve" | "reject";
-            /**
-             * Note
-             * @default
-             */
-            note: string;
-        };
-        /**
-         * ApprovalDecideResponse
-         * @description Decision outcome for POST /v1/admin/approvals/{approval_id}/decide.
-         */
-        ApprovalDecideResponse: {
-            approval: components["schemas"]["ApprovalItemResponse"];
-            /** Execution Error */
-            execution_error?: string | null;
-            /** Execution Result */
-            execution_result?: {
-                [key: string]: unknown;
-            } | null;
-        };
-        /**
-         * ApprovalItemResponse
-         * @description Serialized approval_requests record.
-         */
-        ApprovalItemResponse: {
-            /** Action */
-            action: string;
-            /** Approval Id */
-            approval_id: string;
-            /** Args Hash */
-            args_hash: string;
-            /** Args Redacted */
-            args_redacted?: {
-                [key: string]: unknown;
-            };
-            /** Consumed At Ns */
-            consumed_at_ns?: number | null;
-            /** Created At Ns */
-            created_at_ns: number;
-            /** Decided By */
-            decided_by?: string | null;
-            /**
-             * Decision Note
-             * @default
-             */
-            decision_note: string;
-            /** Executed At Ns */
-            executed_at_ns?: number | null;
-            /** Expires At Ns */
-            expires_at_ns?: number | null;
-            /**
-             * Has Local Payload
-             * @default false
-             */
-            has_local_payload: boolean;
-            /** Preview */
-            preview?: {
-                [key: string]: unknown;
-            };
-            /** Requester Id */
-            requester_id: string;
-            /** Required Approver */
-            required_approver: string;
-            /** Resource */
-            resource: string;
-            /** Status */
-            status: string;
-            /** Work Id */
-            work_id?: string | null;
-        };
-        /**
-         * ApprovalListResponse
-         * @description List of approval requests (GET /v1/admin/approvals).
-         */
-        ApprovalListResponse: {
+            has_more: boolean;
             /** Items */
-            items: components["schemas"]["ApprovalItemResponse"][];
-        };
-        /**
-         * AssignReadinessFixRequest
-         * @description Request body for POST /v1/admin/readiness/assign-fix.
-         */
-        AssignReadinessFixRequest: {
-            /** Assignee Id */
-            assignee_id?: string | null;
-            /** Check Id */
-            check_id: string;
-        };
-        /**
-         * AssignReadinessFixResponse
-         * @description Created or deduplicated remediation WorkItem for a failing readiness check.
-         */
-        AssignReadinessFixResponse: {
-            /** Assignee Id */
-            assignee_id?: string | null;
-            /** Check Id */
-            check_id: string;
-            /**
-             * Deduplicated
-             * @default false
-             */
-            deduplicated: boolean;
-            /** Status */
-            status: string;
-            /** Title */
-            title: string;
-            /** Work Id */
-            work_id: string;
-        };
-        /**
-         * AuditEntryResponse
-         * @description Append-only audit log entry associated with a shift.
-         */
-        AuditEntryResponse: {
-            /** Action */
-            action: string;
-            /** Actor Id */
-            actor_id: string;
-            /** Audit Id */
-            audit_id: string;
-            /** Metadata */
-            metadata?: {
-                [key: string]: unknown;
-            };
-            /** Occurred At Ns */
-            occurred_at_ns: number;
-            /** Outcome */
-            outcome: string;
-            /** Reason Code */
-            reason_code: string;
-            /** Resource */
-            resource: string;
-            /** Trace Id */
-            trace_id: string;
-        };
-        /**
-         * BackendPortHealthResponse
-         * @description Health report for one injected Control Plane storage or runtime backend.
-         */
-        BackendPortHealthResponse: {
-            /** Backend */
-            backend: string;
-            /** Detail */
-            detail?: string | null;
-            /** Ok */
-            ok: boolean;
-        };
-        /**
-         * BoardAckRequest
-         * @description Optional timestamp override for POST /v1/admin/board/ack.
-         */
-        BoardAckRequest: {
-            /** Ack At Ns */
-            ack_at_ns?: number | null;
-        };
-        /**
-         * BoardAckResponse
-         * @description Persisted Board acknowledgement receipt (POST /v1/admin/board/ack).
-         */
-        BoardAckResponse: {
-            /** Ack At Ns */
-            ack_at_ns: number;
-            /** Actor Id */
-            actor_id: string;
-        };
-        /**
-         * BoardDigestResponse
-         * @description Executive delta digest since last Board acknowledgement (GET /v1/admin/digest).
-         */
-        BoardDigestResponse: {
-            /** Ack Actor Id */
-            ack_actor_id?: string | null;
-            /** Ack At Ns */
-            ack_at_ns?: number | null;
-            /** Api Cost Delta Minor */
-            api_cost_delta_minor: number;
-            /** Commits Count */
-            commits_count: number;
-            /** Decisions Pending */
-            decisions_pending: number;
-            /** Exceptions Count */
-            exceptions_count: number;
-            /** Highlights */
-            highlights: components["schemas"]["DigestHighlightResponse"][];
-            /** Last Run At Ns */
-            last_run_at_ns?: number | null;
-            /** Next Wake At Ns */
-            next_wake_at_ns?: number | null;
-            /** Now Ns */
-            now_ns: number;
-            /** Shifts Completed */
-            shifts_completed: number;
-            /** Shifts Failed */
-            shifts_failed: number;
-            /** Since Ns */
-            since_ns: number;
-            /** Tokens Delta */
-            tokens_delta: number;
-            /** Work Completed */
-            work_completed: number;
-        };
-        /**
-         * BoardOverviewResponse
-         * @description Board supervision tower overview projection (GET /v1/admin/overview).
-         */
-        BoardOverviewResponse: {
-            /** Active Alerts */
-            active_alerts?: components["schemas"]["ActiveAlertResponse"][];
-            /** Active Pauses */
-            active_pauses: string[];
-            /** Active Shifts */
-            active_shifts: number;
-            /** Agent Count */
-            agent_count: number;
-            /** Board Ack At Ns */
-            board_ack_at_ns?: number | null;
-            /** Board Decision Count */
-            board_decision_count: number;
-            /** Board Elicitation Count */
-            board_elicitation_count: number;
-            budget_status?: components["schemas"]["BudgetStatusResponse"] | null;
-            /** Company Name */
-            company_name: string;
-            /** Dead Letter Count */
-            dead_letter_count: number;
-            /** Exception Count */
-            exception_count: number;
-            /** Instance Id */
-            instance_id: string;
-            /** Next Scheduled Wake Ns */
-            next_scheduled_wake_ns?: number | null;
-            /** Outcome Unknown Count */
-            outcome_unknown_count: number;
-            /** Pending Branch Count */
-            pending_branch_count: number;
-            /** Pending Outcomes Count */
-            pending_outcomes_count: number;
-            /** Retired Agent Count */
-            retired_agent_count: number;
-            /** Triage Count */
-            triage_count: number;
-        };
-        /**
-         * BootstrapRequestBody
-         * @description Idempotent Day-0 company bootstrap payload for POST /v1/admin/bootstrap.
-         */
-        BootstrapRequestBody: {
-            /** Kickoff Message */
-            kickoff_message?: string | null;
-            /** Repo Files B64 */
-            repo_files_b64?: {
-                [key: string]: string;
-            } | null;
-            /**
-             * Start
-             * @default false
-             */
-            start: boolean;
-            /** Team */
-            team?: {
-                [key: string]: unknown;
-            } | null;
-        } & {
-            [key: string]: unknown;
-        };
-        /**
-         * BootstrapResponse
-         * @description Summary returned by idempotent Day-0 bootstrap (POST /v1/admin/bootstrap).
-         */
-        BootstrapResponse: {
-            /**
-             * Accounts Created
-             * @default 0
-             */
-            accounts_created: number;
-            /** Agents */
-            agents?: string[];
-            /**
-             * Agents Created
-             * @default 0
-             */
-            agents_created: number;
-            /** Kickoff Work Id */
-            kickoff_work_id?: string | null;
-            /**
-             * Ok
-             * @default true
-             */
-            ok: boolean;
-            /**
-             * Policies Count
-             * @default 0
-             */
-            policies_count: number;
-            /**
-             * Repo Sha
-             * @default
-             */
-            repo_sha: string;
-        } & {
-            [key: string]: unknown;
-        };
-        /**
-         * BriefingItemResponse
-         * @description Single Board executive briefing projected from work_entries.
-         */
-        BriefingItemResponse: {
-            /** Author Id */
-            author_id: string;
-            /** Body */
-            body: string;
-            /** Created At Ns */
-            created_at_ns: number;
-            /** Entry Id */
-            entry_id: number;
-            /** Entry Kind */
-            entry_kind: string;
-            /** Health */
-            health?: string | null;
-            /** Links */
-            links?: string[];
-            /** Meta */
-            meta?: {
-                [key: string]: unknown;
-            };
-            /** Outcome Status */
-            outcome_status: string;
-            /** Replies */
-            replies?: components["schemas"]["BriefingReplyResponse"][];
-            /** Reply Count */
-            reply_count: number;
-            /** Work Id */
-            work_id: string;
-            /** Work Kind */
-            work_kind: string;
-            /** Work Status */
-            work_status: string;
-            /** Work Title */
-            work_title: string;
-        } & {
-            [key: string]: unknown;
-        };
-        /**
-         * BriefingListResponse
-         * @description Paginated executive briefings list (GET /v1/admin/briefings).
-         */
-        BriefingListResponse: {
-            /** Briefings */
-            briefings: components["schemas"]["BriefingItemResponse"][];
+            items: components["schemas"]["CompanySummaryDto"][];
             /** Next Cursor */
             next_cursor?: string | null;
         };
         /**
-         * BriefingReplyResponse
-         * @description One threaded reply attached to an executive briefing.
+         * CompanyPolicy
+         * @description Five-axis founder-facing policy model stored in `company.policy_json`.
          */
-        BriefingReplyResponse: {
-            /** Author Id */
-            author_id: string;
-            /** Body */
-            body: string;
-            /** Created At Ns */
-            created_at_ns: number;
-            /** Entry Id */
-            entry_id: number;
-        };
-        /**
-         * BudgetAgentStatusResponse
-         * @description Daily budget consumption and active override status for one employee.
-         */
-        BudgetAgentStatusResponse: {
-            /** Agent Id */
-            agent_id: string;
-            /** Has Override */
-            has_override: boolean;
-            /** Override By */
-            override_by: string;
-            /** Override Reason */
-            override_reason: string;
-            /** Override Work Id */
-            override_work_id?: string | null;
-            /** Paused Until Ns */
-            paused_until_ns?: number | null;
-            /** Tokens Limit */
-            tokens_limit: number;
-            /** Tokens Used */
-            tokens_used: number;
-            /** Usd Limit Minor */
-            usd_limit_minor: number;
-            /** Usd Used Minor */
-            usd_used_minor: number;
-        };
-        /**
-         * BudgetDefaultsResponse
-         * @description Default per-agent daily budget limits.
-         */
-        BudgetDefaultsResponse: {
-            /** Agent Daily Tokens */
-            agent_daily_tokens: number;
-            /** Agent Daily Usd Minor */
-            agent_daily_usd_minor: number;
-        };
-        /**
-         * BudgetStatusResponse
-         * @description Authoritative daily budget status snapshot returned inside GET /v1/admin/overview.
-         */
-        BudgetStatusResponse: {
-            /** By Agent */
-            by_agent?: components["schemas"]["BudgetAgentStatusResponse"][];
-            company: components["schemas"]["BudgetTotalsResponse"];
-            /** Day Start Ns */
-            day_start_ns: number;
-            defaults: components["schemas"]["BudgetDefaultsResponse"];
-            /** Enabled */
-            enabled: boolean;
-            /** Resets At Ns */
-            resets_at_ns: number;
-        } & {
-            [key: string]: unknown;
-        };
-        /**
-         * BudgetTotalsResponse
-         * @description Company-wide daily USD and token utilization vs configured ceilings.
-         */
-        BudgetTotalsResponse: {
-            /** Tokens Limit */
-            tokens_limit: number;
-            /** Tokens Used */
-            tokens_used: number;
-            /** Usd Limit Minor */
-            usd_limit_minor: number;
-            /** Usd Used Minor */
-            usd_used_minor: number;
-        };
-        /**
-         * CompanyReadinessResponse
-         * @description Company Readiness report returned by GET /v1/admin/readiness.
-         */
-        CompanyReadinessResponse: {
-            /** Checks */
-            checks?: components["schemas"]["ReadinessCheckResponse"][];
-            /** Coverage */
-            coverage?: {
-                [key: string]: unknown;
+        CompanyPolicy: {
+            /** Action Risk Overrides */
+            action_risk_overrides?: {
+                [key: string]: components["schemas"]["PolicyDecisionKind"];
             };
-            /** Custom Criteria */
-            custom_criteria?: components["schemas"]["ReadinessCheckResponse"][];
-            custom_summary: components["schemas"]["ReadinessCustomSummaryResponse"];
-            /** Evaluated At Ns */
-            evaluated_at_ns: number;
-            /** Level */
-            level: string;
-            /** Level Label */
-            level_label: string;
-            /** Levels */
-            levels?: components["schemas"]["ReadinessLevelSummaryResponse"][];
-            /** Live Gate Ready */
-            live_gate_ready: boolean;
-            /** Overall Score */
-            overall_score: number;
-            /** Pillars */
-            pillars?: components["schemas"]["ReadinessPillarResponse"][];
-            /** Prior Report Artifact Id */
-            prior_report_artifact_id?: string | null;
-            /** Report Artifact Id */
-            report_artifact_id?: string | null;
+            /**
+             * Allowed Connectors
+             * @default []
+             */
+            allowed_connectors: string[];
+            /**
+             * Allowed Hosts
+             * @default []
+             */
+            allowed_hosts: string[];
+            /**
+             * Daily Budget Micros
+             * @default 50000000
+             */
+            daily_budget_micros: number;
+            /**
+             * Daily Financial Limit Micros
+             * @default 0
+             */
+            daily_financial_limit_micros: number;
+            /** Default Agent Id */
+            default_agent_id?: string | null;
+            /**
+             * Default Sandbox Image
+             * @default sourdough-sandbox:local
+             */
+            default_sandbox_image: string;
+            /**
+             * Financial Auto Limit Micros
+             * @default 0
+             */
+            financial_auto_limit_micros: number;
+            learning_bounds?: components["schemas"]["LearningBounds"];
+            /**
+             * Max Concurrent Sessions
+             * @default 4
+             */
+            max_concurrent_sessions: number;
+            /**
+             * Max Task Cost Micros
+             * @default 25000000
+             */
+            max_task_cost_micros: number;
+            /**
+             * Monthly Budget Micros
+             * @default 750000000
+             */
+            monthly_budget_micros: number | null;
+            /** Monthly Financial Limit Micros */
+            monthly_financial_limit_micros?: number | null;
+            review_policy?: components["schemas"]["ReviewPolicy"];
         };
         /**
-         * ConfigPatchRequest
-         * @description CAS-guarded RFC 7396 Merge Patch request for PATCH /v1/admin/config.
+         * CompanySummaryDto
+         * @description Sovereign company summary + live 3-state Presence.
          */
-        ConfigPatchRequest: {
-            /** Base Hash */
-            base_hash: string;
-            /**
-             * Override Readiness Gate
-             * @default false
-             */
-            override_readiness_gate: boolean;
-            /** Override Reason */
-            override_reason?: string | null;
-            /** Patch */
-            patch: {
-                [key: string]: unknown;
-            };
-            /** Replace Paths */
-            replace_paths?: string[] | null;
-        };
-        /**
-         * ConfigPatchResponse
-         * @description Updated redacted RuntimeConfig snapshot after PATCH /v1/admin/config.
-         */
-        ConfigPatchResponse: {
-            /** Base Hash */
-            base_hash: string;
-            /** Config */
-            config: {
-                [key: string]: unknown;
-            };
-            /** Env Overrides */
-            env_overrides: {
-                [key: string]: string;
-            };
-        };
-        /**
-         * ConfigResponse
-         * @description Redacted RuntimeConfig snapshot, CAS base_hash, JSON schema & backend health.
-         */
-        ConfigResponse: {
-            /** Backend Health */
-            backend_health: {
-                [key: string]: components["schemas"]["BackendPortHealthResponse"];
-            };
-            /** Base Hash */
-            base_hash: string;
-            /** Config */
-            config: {
-                [key: string]: unknown;
-            };
-            /** Env Overrides */
-            env_overrides: {
-                [key: string]: string;
-            };
-            /** Json Schema */
-            json_schema: {
-                [key: string]: unknown;
-            };
-            /** Secret Presence */
-            secret_presence?: {
-                [key: string]: boolean;
-            };
-        };
-        /**
-         * ConnectorCapabilitiesResponse
-         * @description Feature capability flags declared by an installed connector adapter.
-         */
-        ConnectorCapabilitiesResponse: {
-            /**
-             * Agent Guide
-             * @default
-             */
-            agent_guide: string;
-            /** Event Topics */
-            event_topics?: string[];
-            /**
-             * Requires Explicit Read Only Policy
-             * @default false
-             */
-            requires_explicit_read_only_policy: boolean;
-            /**
-             * Supports Idempotency Key
-             * @default false
-             */
-            supports_idempotency_key: boolean;
-            /**
-             * Supports Oauth Discovery
-             * @default false
-             */
-            supports_oauth_discovery: boolean;
-            /**
-             * Supports Outbound
-             * @default true
-             */
-            supports_outbound: boolean;
-            /**
-             * Supports Pinning
-             * @default false
-             */
-            supports_pinning: boolean;
-            /**
-             * Supports Reconcile
-             * @default false
-             */
-            supports_reconcile: boolean;
-            /**
-             * Supports Stream Inbound
-             * @default false
-             */
-            supports_stream_inbound: boolean;
-            /**
-             * Supports Views
-             * @default false
-             */
-            supports_views: boolean;
-            /**
-             * Supports Webhook Inbound
-             * @default false
-             */
-            supports_webhook_inbound: boolean;
-        } & {
-            [key: string]: unknown;
-        };
-        /**
-         * ConnectorCatalogEntryResponse
-         * @description Discovery descriptor for one installed connector adapter.
-         */
-        ConnectorCatalogEntryResponse: {
-            /** Adapter Type */
-            adapter_type: string;
-            capabilities: components["schemas"]["ConnectorCapabilitiesResponse"];
-            /** Config Schema */
-            config_schema: {
-                [key: string]: unknown;
-            };
-            oauth_config?: components["schemas"]["ConnectorOAuthConfigResponse"] | null;
-            /** Views */
-            views?: components["schemas"]["ConnectorViewSpecResponse"][];
-        };
-        /**
-         * ConnectorCatalogResponse
-         * @description Installed connector adapters and declarative presets (GET /v1/admin/connectors/catalog).
-         */
-        ConnectorCatalogResponse: {
-            /** Adapters */
-            adapters: components["schemas"]["ConnectorCatalogEntryResponse"][];
-            /** Presets */
-            presets?: components["schemas"]["ConnectorPresetManifestResponse"][];
-        };
-        /**
-         * ConnectorDeleteResponse
-         * @description Connector deletion confirmation (DELETE /v1/admin/connectors/{name}).
-         */
-        ConnectorDeleteResponse: {
-            /** Deleted */
-            deleted: boolean;
+        CompanySummaryDto: {
+            /** Company Id */
+            company_id: string;
+            /** Created At */
+            created_at: string;
             /** Name */
             name: string;
+            /** Node Id */
+            node_id: string;
+            /** Node Public Key Ed25519 */
+            node_public_key_ed25519: string;
+            /** Paused */
+            paused: boolean;
+            presence: components["schemas"]["PresenceState"];
+            /** Presence Reasons */
+            presence_reasons: string[];
+            /** Relay Url */
+            relay_url: string | null;
+            /** Slug */
+            slug: string;
+            /** Status */
+            status: string;
+            /** Updated At */
+            updated_at: string;
+            /** Version */
+            version: number;
+        };
+        /** @enum {string} */
+        ConnectorKind: "mcp" | "http" | "git" | "channel";
+        /**
+         * ConnectorRateLimit
+         * @description Per-agent bounded call rate on one connector.
+         */
+        ConnectorRateLimit: {
+            /** Max Calls Per Minute */
+            max_calls_per_minute: number;
         };
         /**
-         * ConnectorListResponse
-         * @description Registered company connectors list (GET /v1/admin/connectors).
+         * CreateAgentRequest
+         * @description Create a persistent Agent and its default P3 learning Trigger (owner step-up).
          */
-        ConnectorListResponse: {
-            /** Connectors */
-            connectors: components["schemas"]["ConnectorSummaryResponse"][];
-        };
-        /**
-         * ConnectorOAuthConfigResponse
-         * @description OAuth 2.1 PKCE metadata advertised by a connector adapter.
-         */
-        ConnectorOAuthConfigResponse: {
-            /** Authorize Url */
-            authorize_url: string;
-            /** Client Id */
-            client_id?: string | null;
-            /** Discovery Url */
-            discovery_url?: string | null;
+        CreateAgentRequest: {
+            /** Model Preference */
+            model_preference: string;
+            /** Name */
+            name: string;
+            policy?: components["schemas"]["AgentPolicy"] | null;
             /**
-             * Pkce Required
-             * @default true
+             * Role Summary
+             * @default
              */
-            pkce_required: boolean;
-            /** Resource */
-            resource?: string | null;
-            /** Scopes */
-            scopes?: string[];
-            /** Token Url */
-            token_url: string;
+            role_summary: string;
+            /** Sandbox Image */
+            sandbox_image?: string | null;
+            /** Slug */
+            slug: string;
         };
         /**
-         * ConnectorPatchRequest
-         * @description Partial deep-merge update body for PATCH /v1/admin/connectors/{name}.
+         * CreateCompanyRequest
+         * @description Create a physically isolated sovereign company (`POST /api/v1/companies`).
          */
-        ConnectorPatchRequest: {
-            /** Auth Kind */
-            auth_kind?: ("none" | "bearer" | "oauth2") | null;
-            /** Call Policy */
-            call_policy?: {
-                [key: string]: unknown;
-            } | null;
+        CreateCompanyRequest: {
+            /** Name */
+            name: string;
+            /** @default cli */
+            owner_device_kind: components["schemas"]["DeviceKind"];
+            /**
+             * Owner Device Name
+             * @default Primary Device
+             */
+            owner_device_name: string;
+            /**
+             * Owner Display Name
+             * @default Founder
+             */
+            owner_display_name: string;
+            policy?: components["schemas"]["CompanyPolicy"] | null;
+            /** Slug */
+            slug: string;
+            /** Step Up Credential Id */
+            step_up_credential_id?: string | null;
+            /** @default none */
+            step_up_credential_kind: components["schemas"]["StepUpCredentialKind"];
+            /** Step Up Public Key Cose */
+            step_up_public_key_cose?: string | null;
+        };
+        /**
+         * CreateCompanyResponse
+         * @description Created company + one-time offline Owner Recovery Key (displayed once).
+         */
+        CreateCompanyResponse: {
+            company: components["schemas"]["CompanySummaryDto"];
+            /** Owner Device Id */
+            owner_device_id: string;
+            /** Owner Member Id */
+            owner_member_id: string;
+            /** Owner Recovery Private Key Ed25519 */
+            owner_recovery_private_key_ed25519: string;
+            /** Owner Recovery Public Key Ed25519 */
+            owner_recovery_public_key_ed25519: string;
+        };
+        /**
+         * CreateConnectorRequest
+         * @description Register an external MCP, HTTP, HTTPS Git, or Channel Connector (owner step-up).
+         */
+        CreateConnectorRequest: {
             /** Config */
             config?: {
                 [key: string]: unknown;
-            } | null;
-            /** Inbound Mode */
-            inbound_mode?: ("none" | "webhook" | "transport" | "stream") | null;
-            /** Ledger Authority */
-            ledger_authority?: ("none" | "simulated" | "authoritative") | null;
-            /**
-             * Override Readiness Gate
-             * @default false
-             */
-            override_readiness_gate: boolean;
-            /** Override Reason */
-            override_reason?: string | null;
-            /** Preset Id */
-            preset_id?: string | null;
-            /** Secret Ref */
-            secret_ref?: string | null;
-            /** Status */
-            status?: ("active" | "disabled") | null;
-            /** Target Binding */
-            target_binding?: {
-                [key: string]: unknown;
-            } | null;
-            /** Webhook Secret Ref */
-            webhook_secret_ref?: string | null;
+            };
+            kind: components["schemas"]["ConnectorKind"];
+            /** Slug */
+            slug: string;
         };
         /**
-         * ConnectorPatchResponse
-         * @description Updated connector metadata returned by PATCH /v1/admin/connectors/{name}.
+         * CreatePairingInviteRequest
+         * @description Create a short-TTL single-use device or team member pairing invite.
          */
-        ConnectorPatchResponse: {
-            /** Adapter Type */
-            adapter_type: string;
-            /** Auth Kind */
-            auth_kind: string;
+        CreatePairingInviteRequest: {
+            /** Invited Display Name */
+            invited_display_name?: string | null;
+            invited_role?: components["schemas"]["MemberRole"] | null;
+            /** Target Member Id */
+            target_member_id?: string | null;
+            /**
+             * Ttl Seconds
+             * @default 600
+             */
+            ttl_seconds: number;
+        };
+        /**
+         * CreateSecretRequest
+         * @description Write-only Secret creation (owner step-up; plaintext never returned).
+         */
+        CreateSecretRequest: {
             /** Connector Id */
-            connector_id: string;
-            /** Inbound Mode */
-            inbound_mode: string;
-            /**
-             * Ledger Authority
-             * @enum {string}
-             */
-            ledger_authority: "none" | "simulated" | "authoritative";
+            connector_id?: string | null;
             /** Name */
             name: string;
-            /** Status */
-            status: string;
-            target_binding?: components["schemas"]["ConnectorTargetBindingSchema"];
-        };
-        /**
-         * ConnectorPresetManifestResponse
-         * @description Declarative connector preset manifest surfaced in the catalog.
-         */
-        ConnectorPresetManifestResponse: {
-            /** Adapter Type */
-            adapter_type: string;
-            /**
-             * Agent Guide
-             * @default
-             */
-            agent_guide: string;
-            /** Auth Fields */
-            auth_fields?: components["schemas"]["CredentialFieldSpecResponse"][];
-            /** Category */
-            category: string;
-            /**
-             * Default Auth Kind
-             * @default none
-             * @enum {string}
-             */
-            default_auth_kind: "none" | "bearer" | "oauth2";
-            /** Default Call Policy */
-            default_call_policy?: {
-                [key: string]: unknown;
-            };
-            /** Default Config */
-            default_config?: {
-                [key: string]: unknown;
-            };
-            /**
-             * Default Inbound Mode
-             * @default none
-             * @enum {string}
-             */
-            default_inbound_mode: "none" | "webhook" | "transport" | "stream";
-            /**
-             * Default Ledger Authority
-             * @default none
-             * @enum {string}
-             */
-            default_ledger_authority: "none" | "simulated" | "authoritative";
-            default_target_binding?: components["schemas"]["ConnectorTargetBindingSchema"];
-            /** Default Views Hint */
-            default_views_hint?: string[];
-            /** Description */
-            description: string;
-            /** Display Name */
-            display_name: string;
-            /** Event Topics */
-            event_topics?: string[];
-            /** Permission Presets */
-            permission_presets?: components["schemas"]["PermissionPresetSpecResponse"][];
-            /** Preset Id */
-            preset_id: string;
-        } & {
-            [key: string]: unknown;
-        };
-        /**
-         * ConnectorReconcileRequest
-         * @description Request body for POST /v1/admin/connectors/{name}/reconcile.
-         */
-        ConnectorReconcileRequest: {
-            /** Idempotency Key */
-            idempotency_key: string;
-        };
-        /**
-         * ConnectorReconcileResponse
-         * @description Outcome of reconciling an outcome_unknown connector outbox entry.
-         */
-        ConnectorReconcileResponse: {
-            /** Connector */
-            connector: string;
-            /**
-             * Detail
-             * @default
-             */
-            detail: string;
-            /** External Ref Id */
-            external_ref_id?: string | null;
-            /** Idempotency Key */
-            idempotency_key: string;
-            /** Outbox Id */
-            outbox_id: string;
-            /** Outcome */
-            outcome: string;
-            /** State */
-            state: string;
-        };
-        /**
-         * ConnectorRegistrationResponse
-         * @description 201 Created response for POST /v1/admin/connectors.
-         */
-        ConnectorRegistrationResponse: {
-            /** Actions */
-            actions: string[];
-            /** Adapter Type */
-            adapter_type: string;
-            /** Connector Id */
-            connector_id: string;
-            /**
-             * Ledger Authority
-             * @enum {string}
-             */
-            ledger_authority: "none" | "simulated" | "authoritative";
-            /** Name */
-            name: string;
-            /** Preset Id */
-            preset_id?: string | null;
-            /** Status */
-            status: string;
-            target_binding?: components["schemas"]["ConnectorTargetBindingSchema"];
-        };
-        /**
-         * ConnectorSummaryResponse
-         * @description Registered company connector summary returned by GET /v1/admin/connectors.
-         */
-        ConnectorSummaryResponse: {
-            /** Action Effect Classes */
-            action_effect_classes?: {
-                [key: string]: "read" | "internal_write" | "external_commit" | "financial_commit";
-            };
-            /** Actions */
-            actions?: string[];
-            /** Adapter Type */
-            adapter_type: string;
-            /** Auth Kind */
-            auth_kind: string;
-            /** Call Policy */
-            call_policy: {
-                [key: string]: unknown;
-            };
-            /** Config */
-            config: {
-                [key: string]: unknown;
-            };
-            /** Connector Id */
-            connector_id: string;
-            /** Inbound Mode */
-            inbound_mode: string;
-            /**
-             * Ledger Authority
-             * @enum {string}
-             */
-            ledger_authority: "none" | "simulated" | "authoritative";
-            /** Name */
-            name: string;
-            /** Preset Id */
-            preset_id?: string | null;
-            /**
-             * Secret Present
-             * @default false
-             */
-            secret_present: boolean;
-            /** Secret Ref */
-            secret_ref?: string | null;
-            /** Status */
-            status: string;
-            /** Stream Status */
-            stream_status?: string | null;
-            target_binding?: components["schemas"]["ConnectorTargetBindingSchema"];
-            /** Views */
-            views?: components["schemas"]["ConnectorViewSpecResponse"][];
-            /**
-             * Webhook Secret Present
-             * @default false
-             */
-            webhook_secret_present: boolean;
-            /** Webhook Secret Ref */
-            webhook_secret_ref?: string | null;
-        };
-        /**
-         * ConnectorSyncRequest
-         * @description Optional JSON body for POST /v1/admin/connectors/{name}/sync.
-         */
-        ConnectorSyncRequest: {
-            /** Approve */
-            approve?: boolean | null;
-            /** Expected Pins */
-            expected_pins?: {
-                [key: string]: string;
-            } | null;
-            /** Preview */
-            preview?: boolean | null;
-        };
-        /**
-         * ConnectorSyncResponse
-         * @description Schema sync and pin-approval summary for POST /v1/admin/connectors/{name}/sync.
-         */
-        ConnectorSyncResponse: {
-            /** Actions */
-            actions: string[];
-            /**
-             * Approved
-             * @default false
-             */
-            approved: boolean;
-            /** Name */
-            name: string;
-            /** Pending Pins */
-            pending_pins?: components["schemas"]["PendingPinResponse"][];
-        };
-        /**
-         * ConnectorTargetBindingSchema
-         * @description Explicit external account, workspace, and scope binding for a connector.
-         */
-        ConnectorTargetBindingSchema: {
-            /**
-             * Account Label
-             * @default
-             */
-            account_label: string;
-            /** Allowed Auth Hosts */
-            allowed_auth_hosts?: string[];
-            /** Aud Tenant */
-            aud_tenant?: string | null;
-            /** Installation Id */
-            installation_id?: string | null;
-            /** Resource Scopes */
-            resource_scopes?: string[];
-        };
-        /**
-         * ConnectorTestResponse
-         * @description Connector health probe result (POST /v1/admin/connectors/{name}/test).
-         */
-        ConnectorTestResponse: {
-            /** Detail */
-            detail: string;
-            /** Name */
-            name: string;
-            /** Ok */
-            ok: boolean;
-        };
-        /**
-         * ConnectorViewResponse
-         * @description Cached read-through connector view snapshot (GET /v1/connectors/{name}/views/{view_id}).
-         */
-        ConnectorViewResponse: {
-            /** Cached At Ns */
-            cached_at_ns?: number | null;
-            /** Data */
-            data: {
-                [key: string]: unknown;
-            };
-            /** Error Hint */
-            error_hint?: string | null;
-            /** Layout */
-            layout: string;
-            /**
-             * Stale
-             * @default false
-             */
-            stale: boolean;
-            /**
-             * View Id
-             * @default
-             */
-            view_id: string;
-        } & {
-            [key: string]: unknown;
-        };
-        /**
-         * ConnectorViewSpecResponse
-         * @description Declared read-through view metadata exposed by a connector adapter.
-         */
-        ConnectorViewSpecResponse: {
-            /** Layout */
-            layout: string;
-            /** Title */
-            title: string;
-            /** View Id */
-            view_id: string;
-        };
-        /**
-         * CredentialFieldSpecResponse
-         * @description Write-only credential field specification declared by a connector preset.
-         */
-        CredentialFieldSpecResponse: {
-            /**
-             * Description
-             * @default
-             */
-            description: string;
-            /** Field Id */
-            field_id: string;
-            /** Kind */
-            kind: string;
-            /** Label */
-            label: string;
-            /**
-             * Required
-             * @default false
-             */
-            required: boolean;
-            /**
-             * Suggested Key
-             * @default
-             */
-            suggested_key: string;
-            /**
-             * Target
-             * @default secret_ref
-             */
-            target: string;
-        };
-        /**
-         * DigestHighlightResponse
-         * @description One highlighted item inside GET /v1/admin/digest.
-         */
-        DigestHighlightResponse: {
-            /** At Ns */
-            at_ns: number;
-            /** Kind */
-            kind: string;
-            /** Ref */
-            ref: string;
-            /** Title */
-            title: string;
-        };
-        /**
-         * ExportBundleResponse
-         * @description Secret-free portable company bundle returned by POST /v1/admin/export.
-         */
-        ExportBundleResponse: {
-            /** Repo Files B64 */
-            repo_files_b64: {
-                [key: string]: string;
-            };
-            /** Team */
-            team: {
-                [key: string]: unknown;
-            };
-        } & {
-            [key: string]: unknown;
-        };
-        /**
-         * HealthStatusResponse
-         * @description Control Plane liveness probe response (GET /healthz).
-         */
-        HealthStatusResponse: {
-            /** Ok */
-            ok: boolean;
-            /** Service */
-            service: string;
-        };
-        /**
-         * InboxActionResponse
-         * @description Confirmation returned by POST /v1/admin/inbox/{item_id}/{retry,cancel}.
-         */
-        InboxActionResponse: {
-            /** Agent Id */
-            agent_id: string;
-            /** Item Id */
-            item_id: string;
-            /** State */
-            state: string;
-        };
-        /**
-         * InboxItemResponse
-         * @description Single durable agent inbox work-wake item.
-         */
-        InboxItemResponse: {
-            /** Agent Id */
-            agent_id: string;
-            /** Attempt Count */
-            attempt_count: number;
-            /** Created At Ns */
-            created_at_ns: number;
-            /** Event Id */
-            event_id: string;
-            /** Item Id */
-            item_id: string;
-            /** Last Error */
-            last_error?: string | null;
-            /** Next Attempt At Ns */
-            next_attempt_at_ns: number;
-            /** Priority */
-            priority: number;
-            /** Shift Id */
-            shift_id?: string | null;
-            /** State */
-            state: string;
-            /** Topic */
-            topic: string;
-            /** Updated At Ns */
-            updated_at_ns: number;
-        };
-        /**
-         * InboxListResponse
-         * @description Filtered inbox queue list (GET /v1/admin/inbox).
-         */
-        InboxListResponse: {
-            /** Items */
-            items: components["schemas"]["InboxItemResponse"][];
-        };
-        /**
-         * OAuthCallbackRequest
-         * @description JSON body accepted by POST OAuth callback endpoints.
-         */
-        OAuthCallbackRequest: {
-            /**
-             * Code
-             * @default
-             */
-            code: string;
-            /** Redirect Uri */
-            redirect_uri?: string | null;
-            /**
-             * State
-             * @default
-             */
-            state: string;
-        };
-        /**
-         * OAuthCallbackResponse
-         * @description Completion receipt returned by OAuth callback endpoints.
-         */
-        OAuthCallbackResponse: {
-            /** Adapter Type */
-            adapter_type: string;
-            /** Connected */
-            connected: boolean;
-            /** Name */
-            name: string;
-        };
-        /**
-         * OAuthStartRequest
-         * @description Optional request body for POST /v1/admin/connectors/{name}/oauth/start.
-         */
-        OAuthStartRequest: {
-            /** Redirect Uri */
-            redirect_uri?: string | null;
-        };
-        /**
-         * OAuthStartResponse
-         * @description PKCE S256 authorization URL and one-time state returned by oauth/start.
-         */
-        OAuthStartResponse: {
-            /** Authorize Url */
-            authorize_url: string;
-            /** Name */
-            name: string;
-            /** Pkce Required */
-            pkce_required: boolean;
-            /** Scopes */
-            scopes: string[];
-            /** State */
-            state: string;
-            /** Token Url */
-            token_url: string;
-        };
-        /**
-         * OperationalSignalListResponse
-         * @description Filtered list of operational signals (GET /v1/admin/signals).
-         */
-        OperationalSignalListResponse: {
-            /** Coverage */
-            coverage?: {
-                [key: string]: unknown;
-            };
-            /** Items */
-            items?: components["schemas"]["OperationalSignalResponse"][];
-        };
-        /**
-         * OperationalSignalResponse
-         * @description Serialized operational_signals row.
-         */
-        OperationalSignalResponse: {
-            /** Acked By */
-            acked_by?: string | null;
-            /** Category */
-            category: string;
-            /** Dedupe Key */
-            dedupe_key: string;
-            /** Details */
-            details?: {
-                [key: string]: unknown;
-            };
-            /** Detected At Ns */
-            detected_at_ns: number;
-            /** Resolved At Ns */
-            resolved_at_ns?: number | null;
-            /** Resource Ref */
-            resource_ref: string;
-            /** Severity */
-            severity: string;
-            /** Signal Id */
-            signal_id: string;
-            /** Status */
-            status: string;
-            /** Summary */
-            summary: string;
-            /** Updated At Ns */
-            updated_at_ns: number;
-        };
-        /**
-         * OutboxResolveRequest
-         * @description Manual resolution body for POST /v1/admin/outbox/{outbox_id}/resolve.
-         */
-        OutboxResolveRequest: {
-            /**
-             * Outcome
-             * @enum {string}
-             */
-            outcome: "succeeded" | "failed";
-            /**
-             * Reason
-             * @default
-             */
-            reason: string | null;
-        };
-        /**
-         * OutboxResolveResponse
-         * @description Manual outbox resolution receipt.
-         */
-        OutboxResolveResponse: {
-            /** Outbox Id */
-            outbox_id: string;
-            /** Resolved By */
-            resolved_by: string;
-            /** State */
-            state: string;
-        };
-        /**
-         * PauseEngageRequest
-         * @description Operational Pause (Kill Switch) request body for POST /v1/admin/pause.
-         */
-        PauseEngageRequest: {
-            /**
-             * Reason
-             * @default
-             */
-            reason: string | null;
-            /** Scope */
-            scope: string;
-        };
-        /**
-         * PauseEngageResponse
-         * @description Confirmation returned after engaging an Operational Pause scope.
-         */
-        PauseEngageResponse: {
-            /** Reason */
-            reason: string;
-            /** Revoked Tokens */
-            revoked_tokens: number;
-            /** Scope */
-            scope: string;
-        };
-        /**
-         * PauseResumeResponse
-         * @description Confirmation returned after resuming an Operational Pause scope.
-         */
-        PauseResumeResponse: {
-            /** Resumed */
-            resumed: boolean;
-            /** Scope */
-            scope: string;
-        };
-        /**
-         * PendingPinResponse
-         * @description Discovered connector tool schema awaiting SHA-256 pin approval.
-         */
-        PendingPinResponse: {
-            /** Input Schema */
-            input_schema?: {
-                [key: string]: unknown;
-            } | null;
-            /** Name */
-            name: string;
-            /** Sha256 */
-            sha256: string;
-            /**
-             * Summary
-             * @default
-             */
-            summary: string;
-        } & {
-            [key: string]: unknown;
-        };
-        /**
-         * PermissionPresetSpecResponse
-         * @description Least-privilege employee action pattern preset for a connector.
-         */
-        PermissionPresetSpecResponse: {
-            /** Action Patterns */
-            action_patterns: string[];
-            /** Description */
-            description: string;
-            /** Label */
-            label: string;
-            /** Preset Id */
-            preset_id: string;
-        };
-        /**
-         * ProblemDetailsResponse
-         * @description RFC 9457 application/problem+json error envelope returned across :8080 routes.
-         */
-        ProblemDetailsResponse: {
-            /** Code */
-            code: string;
-            /** Detail */
-            detail: string;
-            /** Details */
-            details?: {
-                [key: string]: unknown;
-            } | null;
-            /** Hint */
-            hint?: string | null;
-            /** Instance */
-            instance?: string | null;
-            /** Provenance */
-            provenance?: {
-                [key: string]: unknown;
-            } | null;
-            /** Recovery */
-            recovery?: {
-                [key: string]: unknown;
-            }[] | null;
-            /** Retry Class */
-            retry_class?: string | null;
-            /** Retryable */
-            retryable: boolean;
-            /** Status */
-            status: number;
-            /** Title */
-            title: string;
-            /** Trace Id */
-            trace_id: string;
-            /** Type */
-            type: string;
-        };
-        /**
-         * ReadinessCheckResponse
-         * @description Single deterministic, semantic, or custom Company Readiness check result.
-         */
-        ReadinessCheckResponse: {
-            /** Check Id */
-            check_id: string;
-            /** Detail */
-            detail: string;
-            /** Level */
-            level: string;
-            /** Mode */
-            mode: string;
-            /** Pillar Id */
-            pillar_id: string;
-            /**
-             * Remediation Prompt
-             * @default
-             */
-            remediation_prompt: string;
-            /** Scope */
-            scope: string;
-            /** Severity */
-            severity: string;
-            /** Status */
-            status: string;
-            /**
-             * Target Path
-             * @default
-             */
-            target_path: string;
-            /** Title */
-            title: string;
-        };
-        /**
-         * ReadinessCustomSummaryResponse
-         * @description Separate Board custom-criteria summary (never alters L1-L5).
-         */
-        ReadinessCustomSummaryResponse: {
-            /** Failed */
-            failed: number;
-            /** Passed */
-            passed: number;
-            /** Score */
-            score: number;
-            /** Skipped */
-            skipped: number;
-            /** Total */
-            total: number;
-        };
-        /**
-         * ReadinessLevelSummaryResponse
-         * @description Per-level maturity gate score and unlock state.
-         */
-        ReadinessLevelSummaryResponse: {
-            /** Danger Failures */
-            danger_failures: number;
-            /** Failed */
-            failed: number;
-            /** Label */
-            label: string;
-            /** Level */
-            level: string;
-            /** Passed */
-            passed: number;
-            /** Score */
-            score: number;
-            /** Skipped */
-            skipped: number;
-            /** Unlocked */
-            unlocked: boolean;
-        };
-        /**
-         * ReadinessPillarResponse
-         * @description Aggregated score for one of the 8 domain-neutral readiness pillars.
-         */
-        ReadinessPillarResponse: {
-            /** Failed */
-            failed: number;
-            /** Passed */
-            passed: number;
-            /** Pillar Id */
-            pillar_id: string;
-            /** Score */
-            score: number;
-            /** Skipped */
-            skipped: number;
-            /** Title */
-            title: string;
-        };
-        /**
-         * RegisterConnectorRequest
-         * @description Request body for registering a connector instance (POST /v1/admin/connectors).
-         */
-        RegisterConnectorRequest: {
-            /** Adapter Type */
-            adapter_type: string;
-            /**
-             * Auth Kind
-             * @default none
-             * @enum {string}
-             */
-            auth_kind: "none" | "bearer" | "oauth2";
-            /** Auto Sync */
-            auto_sync?: boolean | null;
-            /** Call Policy */
-            call_policy?: {
-                [key: string]: unknown;
-            } | null;
-            /** Config */
-            config?: {
-                [key: string]: unknown;
-            } | null;
-            /**
-             * Inbound Mode
-             * @default none
-             * @enum {string}
-             */
-            inbound_mode: "none" | "webhook" | "transport" | "stream";
-            /**
-             * Ledger Authority
-             * @default none
-             * @enum {string}
-             */
-            ledger_authority: "none" | "simulated" | "authoritative";
-            /** Name */
-            name: string;
-            /**
-             * Override Readiness Gate
-             * @default false
-             */
-            override_readiness_gate: boolean;
-            /** Override Reason */
-            override_reason?: string | null;
-            /** Preset Id */
-            preset_id?: string | null;
-            /** Secret Ref */
-            secret_ref?: string | null;
-            target_binding?: components["schemas"]["ConnectorTargetBindingSchema"] | null;
-            /** Webhook Secret Ref */
-            webhook_secret_ref?: string | null;
-        };
-        /**
-         * RepoBranchResponse
-         * @description Single branch summary inside /repo.
-         */
-        RepoBranchResponse: {
-            /** Kind */
-            kind: string;
-            /** Merged */
-            merged: boolean;
-            /** Name */
-            name: string;
-            /** Sha */
-            sha: string;
-            /** Subject */
-            subject: string;
-            /** Timestamp Ns */
-            timestamp_ns: number;
-        };
-        /**
-         * RepoBranchesResponse
-         * @description Branch list returned by GET /v1/admin/repos/branches.
-         */
-        RepoBranchesResponse: {
-            /** Branches */
-            branches: components["schemas"]["RepoBranchResponse"][];
-            /** Prefix */
-            prefix: string;
-        };
-        /**
-         * RepoCommitEntryResponse
-         * @description Single Git commit entry in /repo history.
-         */
-        RepoCommitEntryResponse: {
-            /** Agent Id */
-            agent_id?: string | null;
-            /** Author Email */
-            author_email: string;
-            /** Author Name */
-            author_name: string;
-            /** Sha */
-            sha: string;
-            /** Shift Id */
-            shift_id?: string | null;
-            /** Subject */
-            subject: string;
-            /** Timestamp Ns */
-            timestamp_ns: number;
-        };
-        /**
-         * RepoDiffResponse
-         * @description Unified Git diff returned by GET /v1/admin/repos/diff.
-         */
-        RepoDiffResponse: {
-            /** Base */
-            base: string;
-            /** Diff */
-            diff: string;
-            /** Head */
-            head: string;
-            /** Path */
-            path: string;
-            /** Truncated */
-            truncated: boolean;
-        };
-        /**
-         * RepoFileContentResponse
-         * @description Text file snapshot read from /repo (GET /v1/admin/repos/file).
-         */
-        RepoFileContentResponse: {
-            /**
-             * Blob Sha
-             * @default
-             */
-            blob_sha: string;
-            /** Content */
-            content: string;
-            /** Path */
-            path: string;
-            /** Ref */
-            ref: string;
-            /** Size Bytes */
-            size_bytes: number;
-            /** Truncated */
-            truncated: boolean;
-        };
-        /**
-         * RepoFileEntryResponse
-         * @description Single file or directory entry inside /repo.
-         */
-        RepoFileEntryResponse: {
-            /** Kind */
-            kind: string;
-            /** Path */
-            path: string;
-            /** Size Bytes */
-            size_bytes: number;
-        };
-        /**
-         * RepoFileWriteRequest
-         * @description Direct Board file write payload for PUT /v1/admin/repos/file.
-         */
-        RepoFileWriteRequest: {
-            /** Content */
-            content: string;
-            /** Expected Blob Sha */
-            expected_blob_sha?: string | null;
-            /**
-             * Message
-             * @default
-             */
-            message: string;
-            /** Path */
-            path: string;
-        };
-        /**
-         * RepoFileWriteResponse
-         * @description Commit receipt returned after PUT /v1/admin/repos/file.
-         */
-        RepoFileWriteResponse: {
-            /** Blob Sha */
-            blob_sha: string;
-            /** Commit Sha */
-            commit_sha: string;
-            /** Path */
-            path: string;
-            /** Ref */
-            ref: string;
-            /** Size Bytes */
-            size_bytes: number;
-        };
-        /**
-         * RepoFilesResponse
-         * @description Repository tree listing (GET /v1/admin/repos/files).
-         */
-        RepoFilesResponse: {
-            /** Files */
-            files: components["schemas"]["RepoFileEntryResponse"][];
-            /** Prefix */
-            prefix: string;
-            /** Ref */
-            ref: string;
-        };
-        /**
-         * RepoLogResponse
-         * @description Git commit log returned by GET /v1/admin/repos/log.
-         */
-        RepoLogResponse: {
-            /** Commits */
-            commits: components["schemas"]["RepoCommitEntryResponse"][];
-            /** Path */
-            path: string;
-            /** Ref */
-            ref: string;
-        };
-        /**
-         * RepoRollbackRequest
-         * @description Desk rollback request body for POST /v1/admin/repos/agents/{agent_id}/rollback.
-         */
-        RepoRollbackRequest: {
-            /**
-             * Reason
-             * @default
-             */
-            reason: string | null;
-            /** Target Sha */
-            target_sha: string;
-        };
-        /**
-         * RepoRollbackResponse
-         * @description Desk rollback commit receipt.
-         */
-        RepoRollbackResponse: {
-            /** Agent Id */
-            agent_id: string;
-            /** Commit Sha */
-            commit_sha: string;
-            /** Path Prefix */
-            path_prefix: string;
-            /** Target Sha */
-            target_sha: string;
-        };
-        /**
-         * SecretDeleteResponse
-         * @description Secret deletion confirmation (DELETE /v1/admin/secrets/{key}).
-         */
-        SecretDeleteResponse: {
-            /** Deleted */
-            deleted: boolean;
-            /** Key */
-            key: string;
-        };
-        /**
-         * SecretPutRequest
-         * @description Write-only secret storage payload for PUT /v1/admin/secrets/{key}.
-         */
-        SecretPutRequest: {
-            /**
-             * Allow Ephemeral
-             * @default false
-             */
-            allow_ephemeral: boolean | null;
             /** Value */
             value: string;
         };
         /**
-         * SecretPutResponse
-         * @description Secret storage confirmation (never echoes secret material).
+         * CreateTaskRequest
+         * @description Create a top-level or child Task and enqueue its initial Session.
          */
-        SecretPutResponse: {
-            /** Key */
-            key: string;
-            /** Persistent */
-            persistent: boolean;
-            /** Secret Ref */
-            secret_ref: string;
-            /** Stored */
-            stored: boolean;
+        CreateTaskRequest: {
+            /** Acceptance Criteria */
+            acceptance_criteria?: string | null;
+            /**
+             * Description
+             * @default
+             */
+            description: string;
+            /** Owner Agent Id */
+            owner_agent_id?: string | null;
+            /** Parent Task Id */
+            parent_task_id?: string | null;
+            /** @default 1 */
+            priority_lane: components["schemas"]["PriorityLane"];
+            /** Review Branch */
+            review_branch?: string | null;
+            /** Title */
+            title: string;
         };
         /**
-         * SessionEntryResponse
-         * @description Single scrubbed session transcript record for one shift.
+         * CreateTriggerRequest
+         * @description Create a cron, timer, or connector event Trigger.
          */
-        SessionEntryResponse: {
-            /** Agent Id */
-            agent_id: string;
-            /** Data */
-            data: {
+        CreateTriggerRequest: {
+            /** Connector Id */
+            connector_id?: string | null;
+            kind: components["schemas"]["TriggerKind"];
+            /** Next Fire At */
+            next_fire_at?: string | null;
+            /** Owner Agent Id */
+            owner_agent_id: string;
+            /** Pace Limits */
+            pace_limits?: {
                 [key: string]: unknown;
             };
-            /** Kind */
-            kind: string;
-            /** Occurred At Ns */
-            occurred_at_ns: number;
-            /** Shift Id */
-            shift_id: string;
+            /** @default 2 */
+            priority_lane: components["schemas"]["PriorityLane"];
+            /** Spec */
+            spec?: {
+                [key: string]: unknown;
+            };
+        };
+        /** @enum {string} */
+        DeviceKind: "browser" | "mobile" | "desktop" | "cli" | "loopback";
+        /** @enum {string} */
+        FindingStatus: "open" | "acknowledged" | "promoted" | "dismissed";
+        /** HTTPValidationError */
+        HTTPValidationError: {
+            /** Detail */
+            detail?: components["schemas"]["ValidationError"][];
         };
         /**
-         * ShiftActionTraceResponse
-         * @description Single action execution trace recorded inside a shift receipt.
+         * HealthResponse
+         * @description Process liveness status (`GET /healthz`).
          */
-        ShiftActionTraceResponse: {
-            /** Action */
-            action: string;
-            /** Error Code */
-            error_code?: string | null;
-            /** Mutating */
-            mutating: boolean;
-            /** Outcome */
-            outcome: string;
-            /**
-             * Resource
-             * @default
-             */
-            resource: string;
-        };
-        /**
-         * ShiftItemResponse
-         * @description Shift execution record returned by GET /v1/admin/shifts.
-         */
-        ShiftItemResponse: {
-            /** Agent Id */
-            agent_id: string;
-            /** Error Code */
-            error_code?: string | null;
-            /** Fencing Token */
-            fencing_token: number;
-            /** Finished At Ns */
-            finished_at_ns?: number | null;
-            /**
-             * No Op
-             * @default false
-             */
-            no_op: boolean;
-            receipt?: components["schemas"]["ShiftReceiptResponse"] | null;
-            /** Repo After Sha */
-            repo_after_sha?: string | null;
-            /** Repo Before Sha */
-            repo_before_sha?: string | null;
-            /** Sandbox Id */
-            sandbox_id?: string | null;
-            /**
-             * Session Scope
-             * @default
-             */
-            session_scope: string;
-            /** Shift Id */
-            shift_id: string;
-            /** Started At Ns */
-            started_at_ns: number;
+        HealthResponse: {
             /** Status */
             status: string;
-            /** Work Id */
-            work_id?: string | null;
-        } & {
-            [key: string]: unknown;
+            /** Version */
+            version: string;
         };
         /**
-         * ShiftListResponse
-         * @description Paginated shift list (GET /v1/admin/shifts).
+         * LearningBounds
+         * @description Hard owner-enforced pace and budget bounds on autonomous P3 learning triggers.
          */
-        ShiftListResponse: {
+        LearningBounds: {
+            /**
+             * Learning Budget Cutoff Bps
+             * @default 8500
+             */
+            learning_budget_cutoff_bps: number;
+            /**
+             * Max Learning Fires Per Day
+             * @default 4
+             */
+            max_learning_fires_per_day: number;
+            /**
+             * Min Learning Interval Seconds
+             * @default 3600
+             */
+            min_learning_interval_seconds: number;
+        };
+        /** @enum {string} */
+        MemberRole: "owner" | "operator" | "viewer";
+        /**
+         * PagedListResponse
+         * @description Canonical bounded honest pagination response envelope.
+         */
+        PagedListResponse: {
+            /**
+             * Has More
+             * @default false
+             */
+            has_more: boolean;
+            /** Items */
+            items: {
+                [key: string]: unknown;
+            }[];
             /** Next Cursor */
             next_cursor?: string | null;
-            /** Shifts */
-            shifts: components["schemas"]["ShiftItemResponse"][];
         };
         /**
-         * ShiftReceiptResponse
-         * @description Scrubbed shift execution receipt summary.
+         * PairRedeemRequest
+         * @description Redeem a single-use pairing invite token with `sourdough-pair-v1` Ed25519 PoP.
          */
-        ShiftReceiptResponse: {
-            /** Actions */
-            actions?: components["schemas"]["ShiftActionTraceResponse"][];
-            /** Agent Id */
-            agent_id: string;
-            /** Branches Pushed */
-            branches_pushed?: string[];
+        PairRedeemRequest: {
+            /** @default browser */
+            device_kind: components["schemas"]["DeviceKind"];
+            /** Device Name */
+            device_name: string;
+            /** New Device Public Key Ed25519 */
+            new_device_public_key_ed25519: string;
             /**
-             * Cached Tokens
-             * @default 0
-             */
-            cached_tokens: number;
-            /** Changed Files */
-            changed_files?: string[];
-            /**
-             * Denied Actions
-             * @default 0
-             */
-            denied_actions: number;
-            /** Error Code */
-            error_code?: string | null;
-            /**
-             * Input Tokens
-             * @default 0
-             */
-            input_tokens: number;
-            /**
-             * Llm Requests
-             * @default 0
-             */
-            llm_requests: number;
-            /**
-             * Mutating Action Count
-             * @default 0
-             */
-            mutating_action_count: number;
-            /**
-             * No Op
-             * @default false
-             */
-            no_op: boolean;
-            /**
-             * Omitted Actions
-             * @default 0
-             */
-            omitted_actions: number;
-            /**
-             * Outcome Summary
+             * Noise Handshake Hash
              * @default
              */
-            outcome_summary: string;
-            /**
-             * Output Tokens
-             * @default 0
-             */
-            output_tokens: number;
-            /**
-             * Peak Context Tokens
-             * @default 0
-             */
-            peak_context_tokens: number;
-            /**
-             * Reasoning Tokens
-             * @default 0
-             */
-            reasoning_tokens: number;
-            /**
-             * Session Scope
-             * @default
-             */
-            session_scope: string;
-            /** Shift Id */
-            shift_id: string;
-            /**
-             * Shift Kind
-             * @default standard
-             */
-            shift_kind: string;
-            /** Status */
-            status: string;
-            /**
-             * Total Actions
-             * @default 0
-             */
-            total_actions: number;
-        } & {
-            [key: string]: unknown;
+            noise_handshake_hash: string;
+            /** Proof Of Possession Ed25519 */
+            proof_of_possession_ed25519: string;
+            /** Step Up Credential Id */
+            step_up_credential_id?: string | null;
+            /** @default none */
+            step_up_credential_kind: components["schemas"]["StepUpCredentialKind"];
+            /** Step Up Public Key Cose */
+            step_up_public_key_cose?: string | null;
+            /** Token */
+            token: string;
         };
         /**
-         * ShiftTranscriptResponse
-         * @description Full scrubbed transcript bundle (GET /v1/admin/shifts/{shift_id}/transcript).
+         * PauseCompanyRequest
+         * @description Activate 0ms Company Pause kill switch.
          */
-        ShiftTranscriptResponse: {
-            /** Audit Entries */
-            audit_entries: components["schemas"]["AuditEntryResponse"][];
-            receipt?: components["schemas"]["ShiftReceiptResponse"] | null;
-            /** Session Entries */
-            session_entries: components["schemas"]["SessionEntryResponse"][];
-            shift: components["schemas"]["ShiftItemResponse"];
-            /** Usage */
-            usage: components["schemas"]["UsageRecordResponse"][];
-        };
-        /**
-         * SignalResolveRequest
-         * @description Optional request body for POST /v1/admin/signals/{signal_id}/resolve.
-         */
-        SignalResolveRequest: {
+        PauseCompanyRequest: {
             /**
-             * Note
-             * @default
+             * Reason
+             * @default Operator pause
              */
-            note: string;
+            reason: string;
         };
+        /** @enum {string} */
+        PolicyDecisionKind: "allow" | "deny" | "require_proposal";
         /**
-         * SystemStatusResponse
-         * @description Control Plane operational status summary (GET /v1/admin/status).
+         * PolicyUpdateRequest
+         * @description Replace 5-axis CompanyPolicy with optimistic version CAS (owner step-up).
          */
-        SystemStatusResponse: {
-            /** Active Pauses */
-            active_pauses: string[];
-            /** Agent Count */
-            agent_count: number;
-            /** Instance Id */
-            instance_id: string;
-            /** Repo Available */
-            repo_available: boolean;
-            /** Repo Backend */
-            repo_backend: string;
-            /** Repo Error */
-            repo_error?: string | null;
-        };
-        /**
-         * UsageRecordResponse
-         * @description Metered LLM usage summary associated with a shift.
-         */
-        UsageRecordResponse: {
-            /** Billing Mode */
-            billing_mode: string;
-            /**
-             * Cached Tokens
-             * @default 0
-             */
-            cached_tokens: number;
-            /** Cost Minor */
-            cost_minor?: number | null;
-            /** Currency */
-            currency?: string | null;
-            /** Input Tokens */
-            input_tokens: number;
-            /** Minor Exponent */
-            minor_exponent?: number | null;
-            /** Model */
-            model: string;
-            /** Output Tokens */
-            output_tokens: number;
-            /**
-             * Peak Context Tokens
-             * @default 0
-             */
-            peak_context_tokens: number;
-            /** Provider */
-            provider: string;
-            /**
-             * Reasoning Tokens
-             * @default 0
-             */
-            reasoning_tokens: number;
-            /**
-             * Request Count
-             * @default 0
-             */
-            request_count: number;
-            /** Router Reason */
-            router_reason?: string | null;
-            /** Usage Id */
-            usage_id: string;
-        } & {
-            [key: string]: unknown;
-        };
-        /**
-         * WebhookAcceptedResponse
-         * @description 202 Accepted acknowledgement returned by POST /v1/webhooks/{name}.
-         */
-        WebhookAcceptedResponse: {
-            /** Accepted */
-            accepted: number;
-            /** Deduplicated */
-            deduplicated: number;
-        };
-        /**
-         * WorkApprovalResponse
-         * @description Work sign-off and branch merge result.
-         */
-        WorkApprovalResponse: {
-            /** Changed Files */
-            changed_files: string[];
-            /** Commit Sha */
-            commit_sha?: string | null;
-            /** Merged Branch */
-            merged_branch?: string | null;
-            /** Status */
-            status: string;
-            /** Unblocked Work Ids */
-            unblocked_work_ids: string[];
+        PolicyUpdateRequest: {
+            policy: components["schemas"]["CompanyPolicy"];
             /** Version */
-            version: number;
-            /** Work Id */
-            work_id: string;
+            version?: number | null;
+        };
+        /** @enum {string} */
+        PresenceState: "waiting_on_you" | "working" | "quiet";
+        /** @enum {integer} */
+        PriorityLane: 1 | 2 | 3;
+        /**
+         * PromoteFindingRequest
+         * @description Promote an open Finding directly into a P1 Task.
+         */
+        PromoteFindingRequest: {
+            /** Owner Agent Id */
+            owner_agent_id?: string | null;
         };
         /**
-         * WorkApproveRequest
-         * @description CAS-guarded Board approval payload for POST /v1/admin/work/{work_id}/approve.
+         * ReadinessResponse
+         * @description Fail-closed dependency & schema readiness status (`GET /readyz`).
          */
-        WorkApproveRequest: {
-            /** Expected Version */
-            expected_version: number;
+        ReadinessResponse: {
+            /** Checks */
+            checks: {
+                [key: string]: string;
+            };
+            /** Ready */
+            ready: boolean;
+        };
+        /**
+         * ReconcileExternalActionRequest
+         * @description Manual reconciliation for an `unknown` External Action.
+         */
+        ReconcileExternalActionRequest: {
+            /** Evidence Note */
+            evidence_note?: string | null;
+            /** Manual Outcome */
+            manual_outcome: string;
+            /** Upstream Ref */
+            upstream_ref?: string | null;
+        };
+        /**
+         * RecoverOwnerRequest
+         * @description Offline Owner Recovery Key redemption (`sourdough-recover-v1`).
+         */
+        RecoverOwnerRequest: {
+            /** @default cli */
+            device_kind: components["schemas"]["DeviceKind"];
             /**
-             * Title
+             * Device Name
+             * @default Recovered Owner Device
+             */
+            device_name: string;
+            /** New Device Public Key Ed25519 */
+            new_device_public_key_ed25519: string;
+            /** New Owner Recovery Key Sha256 */
+            new_owner_recovery_key_sha256?: string | null;
+            /** Recovery Public Key Ed25519 */
+            recovery_public_key_ed25519: string;
+            /**
+             * Revoke All Other Devices
+             * @default false
+             */
+            revoke_all_other_devices: boolean;
+            /** Revoke Device Ids */
+            revoke_device_ids?: string[];
+            /** Step Up Credential Id */
+            step_up_credential_id?: string | null;
+            /** @default none */
+            step_up_credential_kind: components["schemas"]["StepUpCredentialKind"];
+            /** Step Up Public Key Cose */
+            step_up_public_key_cose?: string | null;
+            /** Target Owner Member Id */
+            target_owner_member_id: string;
+        };
+        /**
+         * RelayClaimProofRequest
+         * @description Request `"sourdough-relay-claim-v1"` Ed25519 PoP signed by server-only `node.key`.
+         */
+        RelayClaimProofRequest: {
+            /** Expires At */
+            expires_at: string;
+            /** Nonce */
+            nonce: string;
+            /** Relay Host */
+            relay_host: string;
+        };
+        /**
+         * RelayClaimProofResponse
+         * @description Signed node claim proof for blind E2EE Relay registration.
+         */
+        RelayClaimProofResponse: {
+            /** Company Id */
+            company_id: string;
+            /** Expires At */
+            expires_at: string;
+            /** Node Id */
+            node_id: string;
+            /** Node Public Key Ed25519 */
+            node_public_key_ed25519: string;
+            /** Nonce */
+            nonce: string;
+            /** Relay Host */
+            relay_host: string;
+            /** Signature Ed25519 */
+            signature_ed25519: string;
+        };
+        /**
+         * RelayConfigRequest
+         * @description Configure outbound E2EE Relay URL (owner step-up).
+         */
+        RelayConfigRequest: {
+            /** Relay Url */
+            relay_url: string;
+        };
+        /**
+         * ResolveProposalRequest
+         * @description Human decision (`approved | steered | rejected`) bound to `payload_sha256`.
+         */
+        ResolveProposalRequest: {
+            /**
+             * Cancel Task
+             * @default false
+             */
+            cancel_task: boolean;
+            /** Decision */
+            decision: string;
+            /** Payload Sha256 */
+            payload_sha256: string;
+            /** Resolution Note */
+            resolution_note?: string | null;
+        };
+        /**
+         * ResumeCompanyRequest
+         * @description Resume a paused company (owner signed step-up required).
+         */
+        ResumeCompanyRequest: {
+            /** Reason */
+            reason: string;
+        };
+        /**
+         * ReviewPolicy
+         * @description Owner-configured security approval paths and optional peer quality-review paths.
+         */
+        ReviewPolicy: {
+            /**
+             * Require Non Author Review Paths
+             * @default []
+             */
+            require_non_author_review_paths: string[];
+            /**
+             * Require Owner Approval Paths
+             * @default []
+             */
+            require_owner_approval_paths: string[];
+        };
+        /**
+         * RotateRecoveryKeyRequest
+         * @description Rotate `company.owner_recovery_key_sha256` (owner step-up).
+         */
+        RotateRecoveryKeyRequest: {
+            /** New Owner Recovery Key Sha256 */
+            new_owner_recovery_key_sha256: string;
+        };
+        /**
+         * RotateSecretRequest
+         * @description Write-only Secret rotation or rebind from `awaiting_rebind` (owner step-up).
+         */
+        RotateSecretRequest: {
+            /** Value */
+            value: string;
+            /** Version */
+            version?: number | null;
+        };
+        /**
+         * SteerTaskRequest
+         * @description Human steering direction on an active or blocked Task.
+         */
+        SteerTaskRequest: {
+            /** Message */
+            message: string;
+        };
+        /**
+         * StepUpChallengeRequest
+         * @description Mint a 60s single-use step-up challenge bound to an exact target mutation.
+         */
+        StepUpChallengeRequest: {
+            /** Body Sha256 */
+            body_sha256: string;
+            /**
+             * Confirm Slug Header
              * @default
              */
-            title: string | null;
+            confirm_slug_header: string;
+            /** Method */
+            method: string;
+            /** Path And Query */
+            path_and_query: string;
         };
         /**
-         * WorkValidateRequest
-         * @description Optional request body for POST /v1/admin/work/{work_id}/validate.
+         * StepUpChallengeResponse
+         * @description Issued step-up challenge payload.
          */
-        WorkValidateRequest: {
-            /**
-             * Dry Run
-             * @default false
-             */
-            dry_run: boolean;
+        StepUpChallengeResponse: {
+            /** Canonical Digest Sha256 */
+            canonical_digest_sha256: string;
+            /** Challenge Id */
+            challenge_id: string;
+            /** Expires At */
+            expires_at: string;
+            /** Nonce */
+            nonce: string;
+        };
+        /** @enum {string} */
+        StepUpCredentialKind: "none" | "webauthn_uv" | "local_dev_key";
+        /** @enum {string} */
+        TriggerKind: "cron" | "timer" | "event";
+        /**
+         * UndoTaskRequest
+         * @description Optional audit reason for 1-click non-destructive `[Undo]`.
+         */
+        UndoTaskRequest: {
+            /** Reason */
+            reason?: string | null;
         };
         /**
-         * WorkValidationAssertionResponse
-         * @description Result of one Plane 1 AssertionVerifier check.
+         * UpdateAgentRequest
+         * @description Update persistent Agent metadata or policy with optimistic version CAS.
          */
-        WorkValidationAssertionResponse: {
-            /** Details */
-            details?: {
+        UpdateAgentRequest: {
+            /** Model Preference */
+            model_preference?: string | null;
+            /** Name */
+            name?: string | null;
+            policy?: components["schemas"]["AgentPolicy"] | null;
+            /** Role Summary */
+            role_summary?: string | null;
+            /** Sandbox Image */
+            sandbox_image?: string | null;
+            /** Version */
+            version?: number | null;
+        };
+        /**
+         * UpdateConnectorRequest
+         * @description Update Connector config/status with optimistic version CAS.
+         */
+        UpdateConnectorRequest: {
+            /** Config */
+            config?: {
                 [key: string]: unknown;
-            };
-            /** Kind */
-            kind: string;
-            /** Passed */
-            passed: boolean;
-            /** Summary */
-            summary: string;
+            } | null;
+            /** Status */
+            status?: string | null;
+            /** Version */
+            version?: number | null;
         };
         /**
-         * WorkValidationResponse
-         * @description Result of POST /v1/admin/work/{work_id}/validate.
+         * UpdateFindingRequest
+         * @description Acknowledge or dismiss a Finding.
          */
-        WorkValidationResponse: {
-            /** Commit Sha */
-            commit_sha?: string | null;
+        UpdateFindingRequest: {
+            /** Resolution Note */
+            resolution_note?: string | null;
+            status: components["schemas"]["FindingStatus"];
+        };
+        /**
+         * UpdateMemberRequest
+         * @description Update member display name or role (owner step-up).
+         */
+        UpdateMemberRequest: {
+            /** Display Name */
+            display_name?: string | null;
+            role?: components["schemas"]["MemberRole"] | null;
+        };
+        /**
+         * UpdateTaskRequest
+         * @description Update Task metadata or execute atomic single-step owner handoff.
+         */
+        UpdateTaskRequest: {
+            /** Description */
+            description?: string | null;
+            /** Owner Agent Id */
+            owner_agent_id?: string | null;
+            priority_lane?: components["schemas"]["PriorityLane"] | null;
+            /** Title */
+            title?: string | null;
+            /** Version */
+            version?: number | null;
+        };
+        /**
+         * UpdateTriggerRequest
+         * @description Update Trigger spec or pace limits with optimistic version CAS.
+         */
+        UpdateTriggerRequest: {
+            /** Next Fire At */
+            next_fire_at?: string | null;
+            /** Pace Limits */
+            pace_limits?: {
+                [key: string]: unknown;
+            } | null;
+            /** Spec */
+            spec?: {
+                [key: string]: unknown;
+            } | null;
+            /** Version */
+            version?: number | null;
+        };
+        /** ValidationError */
+        ValidationError: {
+            /** Context */
+            ctx?: Record<string, never>;
+            /** Input */
+            input?: unknown;
+            /** Location */
+            loc: (string | number)[];
+            /** Message */
+            msg: string;
+            /** Error Type */
+            type: string;
+        };
+        /**
+         * WorkspaceFilePutRequest
+         * @description Owner direct commit of one workspace file with Git CAS.
+         */
+        WorkspaceFilePutRequest: {
+            /** Content */
+            content: string;
+            /** Expected Head Sha */
+            expected_head_sha: string;
             /**
-             * Dry Run
-             * @default false
+             * Message
+             * @default Owner workspace update
              */
-            dry_run: boolean;
-            /** Entry Id */
-            entry_id?: number | null;
-            /** Passed */
-            passed: boolean;
-            /** Results */
-            results?: components["schemas"]["WorkValidationAssertionResponse"][];
-            /** Spec Sha256 */
-            spec_sha256: string;
-            /** Validation Status */
-            validation_status: string;
-            /** Work Id */
-            work_id: string;
+            message: string;
+            /** Path */
+            path: string;
+        };
+        /**
+         * WorkspaceRestoreRequest
+         * @description Owner non-force atomic workspace restore commit.
+         */
+        WorkspaceRestoreRequest: {
+            /** Expected Head Sha */
+            expected_head_sha: string;
+            /** Reason */
+            reason: string;
+            /** Target Commit Sha */
+            target_commit_sha: string;
         };
     };
     responses: never;
@@ -3139,7 +2294,7 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
-    get_healthz: {
+    list_companies_route_api_v1_companies_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -3154,21 +2309,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HealthStatusResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
+                    "application/json": components["schemas"]["CompanyListResponse"];
                 };
             };
         };
     };
-    call_admin_action: {
+    create_company_route_api_v1_companies_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -3177,334 +2323,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["AdminActionCallRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AdminActionCallResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    steer_agent: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                agent_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["AgentSteerRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AgentSteerResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    list_approvals: {
-        parameters: {
-            query?: {
-                status?: string | null;
-                requester_id?: string | null;
-                work_id?: string | null;
-                limit?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApprovalListResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    decide_approval: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                approval_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ApprovalDecideRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApprovalDecideResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    ack_board_visit: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": components["schemas"]["BoardAckRequest"] | null;
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["BoardAckResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    bootstrap_company: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["BootstrapRequestBody"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["BootstrapResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    list_briefings: {
-        parameters: {
-            query?: {
-                cursor?: string | null;
-                limit?: number;
-                since_ns?: number | null;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["BriefingListResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    get_admin_config: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ConfigResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    patch_admin_config: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ConfigPatchRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ConfigPatchResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    list_connectors: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ConnectorListResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    register_connector: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["RegisterConnectorRequest"];
+                "application/json": components["schemas"]["CreateCompanyRequest"];
             };
         };
         responses: {
@@ -3514,21 +2333,21 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ConnectorRegistrationResponse"];
+                    "application/json": components["schemas"]["CreateCompanyResponse"];
                 };
             };
-            /** @description RFC 9457 Validation Error */
+            /** @description Validation Error */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
     };
-    list_connector_catalog: {
+    import_company_route_api_v1_companies_import_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -3538,101 +2357,22 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description Successful Response */
-            200: {
+            201: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ConnectorCatalogResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
+                    "application/json": unknown;
                 };
             };
         };
     };
-    callback_connector_oauth_get: {
-        parameters: {
-            query?: {
-                code?: string;
-                state?: string;
-                redirect_uri?: string | null;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OAuthCallbackResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    callback_connector_oauth_post: {
-        parameters: {
-            query?: {
-                code?: string;
-                state?: string;
-                redirect_uri?: string | null;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": components["schemas"]["OAuthCallbackRequest"] | null;
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OAuthCallbackResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    delete_connector: {
+    get_company_detail_api_v1_companies__company_id__get: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                name: string;
+                company_id: string;
             };
             cookie?: never;
         };
@@ -3644,1338 +2384,2860 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ConnectorDeleteResponse"];
+                    "application/json": components["schemas"]["CompanySummaryDto"];
                 };
             };
-            /** @description RFC 9457 Validation Error */
+            /** @description Validation Error */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
     };
-    patch_connector: {
+    delete_company_route_api_v1_companies__company_id__delete: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ConnectorPatchRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ConnectorPatchResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    callback_named_connector_oauth_get: {
-        parameters: {
-            query?: {
-                code?: string;
-                state?: string;
-                redirect_uri?: string | null;
-            };
-            header?: never;
-            path: {
-                name: string;
+                company_id: string;
             };
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OAuthCallbackResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    callback_named_connector_oauth_post: {
-        parameters: {
-            query?: {
-                code?: string;
-                state?: string;
-                redirect_uri?: string | null;
-            };
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": components["schemas"]["OAuthCallbackRequest"] | null;
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OAuthCallbackResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    start_connector_oauth: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": components["schemas"]["OAuthStartRequest"] | null;
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OAuthStartResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    reconcile_connector: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ConnectorReconcileRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ConnectorReconcileResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    sync_connector: {
-        parameters: {
-            query?: {
-                preview?: boolean;
-                approve?: boolean;
-            };
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": components["schemas"]["ConnectorSyncRequest"] | null;
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ConnectorSyncResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    test_connector: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ConnectorTestResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    get_admin_digest: {
-        parameters: {
-            query?: {
-                since_ns?: number | null;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["BoardDigestResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    stream_admin_events: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Server-Sent Events stream with 15s heartbeats. */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "text/event-stream": string;
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    export_company_bundle: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ExportBundleResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    list_inbox: {
-        parameters: {
-            query?: {
-                agent_id?: string | null;
-                state?: string | null;
-                limit?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["InboxListResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    cancel_inbox: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                item_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["InboxActionResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    retry_inbox: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                item_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["InboxActionResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    resolve_outbox: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                outbox_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["OutboxResolveRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OutboxResolveResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    get_admin_overview: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["BoardOverviewResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    engage_pause: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["PauseEngageRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["PauseEngageResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    resume_pause: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                scope: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["PauseResumeResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    get_company_readiness: {
-        parameters: {
-            query?: {
-                include_custom?: boolean;
-                persist_report?: boolean;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CompanyReadinessResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    assign_readiness_fix: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["AssignReadinessFixRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AssignReadinessFixResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    rollback_agent_repo: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                agent_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["RepoRollbackRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RepoRollbackResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    list_repo_branches: {
-        parameters: {
-            query?: {
-                prefix?: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RepoBranchesResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    diff_repo: {
-        parameters: {
-            query?: {
-                base?: string;
-                head?: string;
-                path?: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RepoDiffResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    read_repo_file: {
-        parameters: {
-            query?: {
-                path?: string;
-                ref?: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RepoFileContentResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    write_repo_file: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["RepoFileWriteRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RepoFileWriteResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    list_repo_files: {
-        parameters: {
-            query?: {
-                ref?: string;
-                prefix?: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RepoFilesResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    list_repo_log: {
-        parameters: {
-            query?: {
-                ref?: string;
-                path?: string;
-                limit?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RepoLogResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    put_secret: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                key: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["SecretPutRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SecretPutResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    delete_secret: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                key: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SecretDeleteResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    list_shifts: {
-        parameters: {
-            query?: {
-                agent_id?: string | null;
-                status?: string | null;
-                cursor?: string | null;
-                limit?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ShiftListResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    get_shift_transcript: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                shift_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ShiftTranscriptResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    list_operational_signals: {
-        parameters: {
-            query?: {
-                status?: string | null;
-                category?: string | null;
-                severity?: string | null;
-                limit?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OperationalSignalListResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    ack_operational_signal: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                signal_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OperationalSignalResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    resolve_operational_signal: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                signal_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": components["schemas"]["SignalResolveRequest"] | null;
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OperationalSignalResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    get_admin_status: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SystemStatusResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    list_app_views: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AppViewListResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    render_app_view: {
-        parameters: {
-            query?: {
-                refresh?: boolean;
-            };
-            header?: never;
-            path: {
-                view_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AppViewRenderResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    approve_work: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                work_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["WorkApproveRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WorkApprovalResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    validate_work: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                work_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": components["schemas"]["WorkValidateRequest"] | null;
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WorkValidationResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    get_connector_view: {
-        parameters: {
-            query?: {
-                refresh?: boolean;
-            };
-            header?: never;
-            path: {
-                name: string;
-                view_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ConnectorViewResponse"];
-                };
-            };
-            /** @description RFC 9457 Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
-                };
-            };
-        };
-    };
-    receive_webhook: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Signed webhook URL verification challenge response. */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                };
-            };
             /** @description Successful Response */
             202: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["WebhookAcceptedResponse"];
+                    "application/json": unknown;
                 };
             };
-            /** @description RFC 9457 Validation Error */
+            /** @description Validation Error */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/problem+json": components["schemas"]["ProblemDetailsResponse"];
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_agents_route_api_v1_companies__company_id__agents_get: {
+        parameters: {
+            query?: {
+                include_retired?: boolean;
+            };
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PagedListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_agent_route_api_v1_companies__company_id__agents_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateAgentRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_agent_route_api_v1_companies__company_id__agents__agent_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    patch_agent_route_api_v1_companies__company_id__agents__agent_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateAgentRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_pause_agent_api_v1_companies__company_id__agents__agent_id__pause_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_resume_agent_api_v1_companies__company_id__agents__agent_id__resume_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_retire_agent_api_v1_companies__company_id__agents__agent_id__retire_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_audit_route_api_v1_companies__company_id__audit_get: {
+        parameters: {
+            query?: {
+                event_name?: string | null;
+                cursor?: string | null;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PagedListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_auth_challenge_api_v1_companies__company_id__auth_challenge_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StepUpChallengeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StepUpChallengeResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_blob_route_api_v1_companies__company_id__blobs__blob_key__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                blob_key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_briefing_api_v1_companies__company_id__briefing_get: {
+        parameters: {
+            query?: {
+                since?: string | null;
+            };
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_briefing_ack_api_v1_companies__company_id__briefing_ack_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BriefingAckRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BriefingAckResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_budget_route_api_v1_companies__company_id__budget_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_connectors_route_api_v1_companies__company_id__connectors_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PagedListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_connector_route_api_v1_companies__company_id__connectors_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateConnectorRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_connector_route_api_v1_companies__company_id__connectors__connector_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    patch_connector_route_api_v1_companies__company_id__connectors__connector_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateConnectorRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_disable_connector_api_v1_companies__company_id__connectors__connector_id__disable_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_connector_webhook_api_v1_companies__company_id__connectors__connector_id__webhook_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_devices_route_api_v1_companies__company_id__devices_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PagedListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_device_route_api_v1_companies__company_id__devices__device_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                device_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    stream_company_events_api_v1_companies__company_id__events_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_company_export_api_v1_companies__company_id__export_get: {
+        parameters: {
+            query?: {
+                mode?: string;
+            };
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_external_actions_route_api_v1_companies__company_id__external_actions_get: {
+        parameters: {
+            query?: {
+                status?: string | null;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PagedListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_external_action_route_api_v1_companies__company_id__external_actions__external_action_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                external_action_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_reconcile_external_action_api_v1_companies__company_id__external_actions__external_action_id__reconcile_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                external_action_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReconcileExternalActionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_findings_route_api_v1_companies__company_id__findings_get: {
+        parameters: {
+            query?: {
+                status?: string | null;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PagedListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_finding_route_api_v1_companies__company_id__findings__finding_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                finding_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    patch_finding_route_api_v1_companies__company_id__findings__finding_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                finding_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateFindingRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_promote_finding_api_v1_companies__company_id__findings__finding_id__promote_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                finding_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["PromoteFindingRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_members_route_api_v1_companies__company_id__members_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PagedListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_member_route_api_v1_companies__company_id__members__member_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                member_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    patch_member_route_api_v1_companies__company_id__members__member_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                member_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateMemberRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_metrics_route_api_v1_companies__company_id__metrics_get: {
+        parameters: {
+            query?: {
+                window_start_at?: string | null;
+            };
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_pair_redeem_api_v1_companies__company_id__pair_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PairRedeemRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_invites_route_api_v1_companies__company_id__pairing_invites_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PagedListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_invite_route_api_v1_companies__company_id__pairing_invites_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreatePairingInviteRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_invite_route_api_v1_companies__company_id__pairing_invites__invite_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                invite_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_pause_company_api_v1_companies__company_id__pause_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PauseCompanyRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CompanySummaryDto"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_policy_route_api_v1_companies__company_id__policy_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_policy_route_api_v1_companies__company_id__policy_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PolicyUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_proposals_route_api_v1_companies__company_id__proposals_get: {
+        parameters: {
+            query?: {
+                status?: string | null;
+                cursor?: string | null;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PagedListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_proposal_route_api_v1_companies__company_id__proposals__proposal_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                proposal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_resolve_proposal_api_v1_companies__company_id__proposals__proposal_id__resolve_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                proposal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ResolveProposalRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_owner_recover_api_v1_companies__company_id__recover_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecoverOwnerRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_rotate_recovery_key_api_v1_companies__company_id__recovery_key_rotate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RotateRecoveryKeyRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_relay_config_api_v1_companies__company_id__relay_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_relay_config_api_v1_companies__company_id__relay_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RelayConfigRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_relay_config_api_v1_companies__company_id__relay_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_relay_claim_proof_api_v1_companies__company_id__relay_claim_proof_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RelayClaimProofRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RelayClaimProofResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_resume_company_api_v1_companies__company_id__resume_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ResumeCompanyRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CompanySummaryDto"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_secrets_route_api_v1_companies__company_id__secrets_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PagedListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_secret_route_api_v1_companies__company_id__secrets_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateSecretRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_secret_route_api_v1_companies__company_id__secrets__secret_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                secret_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_rotate_secret_api_v1_companies__company_id__secrets__secret_id__rotate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                secret_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RotateSecretRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_sessions_route_api_v1_companies__company_id__sessions_get: {
+        parameters: {
+            query?: {
+                task_id?: string | null;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PagedListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_session_route_api_v1_companies__company_id__sessions__session_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_cancel_session_api_v1_companies__company_id__sessions__session_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_session_events_route_api_v1_companies__company_id__sessions__session_id__events_get: {
+        parameters: {
+            query?: {
+                after_seq?: number;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                company_id: string;
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PagedListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_tasks_route_api_v1_companies__company_id__tasks_get: {
+        parameters: {
+            query?: {
+                status?: string | null;
+                owner_agent_id?: string | null;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PagedListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_task_route_api_v1_companies__company_id__tasks_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateTaskRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_task_route_api_v1_companies__company_id__tasks__task_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    patch_task_route_api_v1_companies__company_id__tasks__task_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateTaskRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_cancel_task_api_v1_companies__company_id__tasks__task_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_steer_task_api_v1_companies__company_id__tasks__task_id__steer_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SteerTaskRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_undo_task_api_v1_companies__company_id__tasks__task_id__undo_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["UndoTaskRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_triggers_route_api_v1_companies__company_id__triggers_get: {
+        parameters: {
+            query?: {
+                owner_agent_id?: string | null;
+            };
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PagedListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_trigger_route_api_v1_companies__company_id__triggers_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateTriggerRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_trigger_route_api_v1_companies__company_id__triggers__trigger_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                trigger_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_trigger_route_api_v1_companies__company_id__triggers__trigger_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                trigger_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    patch_trigger_route_api_v1_companies__company_id__triggers__trigger_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                trigger_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateTriggerRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_fire_trigger_api_v1_companies__company_id__triggers__trigger_id__fire_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                trigger_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_pause_trigger_api_v1_companies__company_id__triggers__trigger_id__pause_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                trigger_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_resume_trigger_api_v1_companies__company_id__triggers__trigger_id__resume_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+                trigger_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_workspace_diff_api_v1_companies__company_id__workspace_diff_get: {
+        parameters: {
+            query: {
+                base_ref?: string;
+                head_ref: string;
+            };
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_workspace_file_api_v1_companies__company_id__workspace_file_get: {
+        parameters: {
+            query: {
+                path: string;
+                ref?: string;
+            };
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_workspace_file_api_v1_companies__company_id__workspace_file_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkspaceFilePutRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_workspace_file_api_v1_companies__company_id__workspace_file_delete: {
+        parameters: {
+            query: {
+                path: string;
+                expected_head_sha: string;
+            };
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_workspace_restore_api_v1_companies__company_id__workspace_restore_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkspaceRestoreRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_workspace_search_api_v1_companies__company_id__workspace_search_get: {
+        parameters: {
+            query: {
+                query: string;
+                ref?: string;
+                path_prefix?: string;
+                mode?: string;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_workspace_tree_api_v1_companies__company_id__workspace_tree_get: {
+        parameters: {
+            query?: {
+                ref?: string;
+                prefix?: string;
+            };
+            header?: never;
+            path: {
+                company_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    host_bootstrap_pair_api_v1_host_bootstrap_pair_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BootstrapPairRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BootstrapPairResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_openapi_schema_api_v1_openapi_json_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    healthz_healthz_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HealthResponse"];
+                };
+            };
+        };
+    };
+    readyz_readyz_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReadinessResponse"];
                 };
             };
         };
