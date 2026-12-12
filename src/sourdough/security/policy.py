@@ -72,6 +72,7 @@ class ActionIntent:
     has_dynamic_freeform_args: bool = False
     has_distinct_peer_agent: bool = False
     is_delete: bool = False
+    allowed_isolation_scopes: frozenset[IsolationScope] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,17 +205,22 @@ def _effective_action_override(
     company: CompanyPolicy,
     agent: AgentPolicy,
     key: str,
+    *,
+    action_risk: ActionRisk,
 ) -> PolicyDecisionKind | None:
     rank = {"allow": 0, "require_proposal": 1, "deny": 2}
     comp_rule = company.action_risk_overrides.get(key)
     agent_rule = agent.action_risk_overrides.get(key)
     if comp_rule is None and agent_rule is None:
         return None
-    if comp_rule is None:
-        return agent_rule
+    effective_comp: PolicyDecisionKind = (
+        comp_rule
+        if comp_rule is not None
+        else ("require_proposal" if action_risk in {"external_write", "financial"} else "allow")
+    )
     if agent_rule is None:
         return comp_rule
-    return agent_rule if rank[agent_rule] >= rank[comp_rule] else comp_rule
+    return agent_rule if rank[agent_rule] >= rank[effective_comp] else effective_comp
 
 
 def _matches_any_glob(path_lower: str, globs: tuple[str, ...] | list[str]) -> bool:
@@ -385,6 +391,18 @@ def evaluate_policy(
     ):
         return PolicyVerdict(decision="deny", reason_code="connector_not_allowed")
 
+    if (
+        action.allowed_isolation_scopes is not None
+        and actor.isolation_scope not in action.allowed_isolation_scopes
+    ):
+        return PolicyVerdict(
+            decision="deny",
+            reason_code="isolation_scope_denied",
+            remediation=(
+                f"Tool '{action.tool_name}' is not permitted in '{actor.isolation_scope}' scope."
+            ),
+        )
+
     if action.is_open_web and actor.isolation_scope != "workspace_blind":
         return PolicyVerdict(
             decision="deny",
@@ -392,7 +410,12 @@ def evaluate_policy(
             remediation="Spawn a workspace_blind child session for open-web access.",
         )
 
-    override = _effective_action_override(company_policy, agent_policy, _override_key(action))
+    override = _effective_action_override(
+        company_policy,
+        agent_policy,
+        _override_key(action),
+        action_risk=action.action_risk,
+    )
     if override == "deny":
         return PolicyVerdict(decision="deny", reason_code="action_override_denied")
 
@@ -469,6 +492,12 @@ def _evaluate_internal_write(
     actor: ActorContext,
     action: ActionIntent,
 ) -> PolicyVerdict:
+    if action.allowed_isolation_scopes is None and actor.isolation_scope != "standard":
+        return PolicyVerdict(
+            decision="deny",
+            reason_code="isolation_scope_denied",
+            remediation="Internal writes are forbidden outside standard isolation scope.",
+        )
     if action.target_path is None:
         return PolicyVerdict(decision="allow", reason_code="internal_write_allowed")
     gate = classify_workspace_path(
@@ -521,7 +550,12 @@ def _evaluate_external_write(
     effective_override = (
         override
         if override is not None
-        else _effective_action_override(company_policy, agent_policy, _override_key(action))
+        else _effective_action_override(
+            company_policy,
+            agent_policy,
+            _override_key(action),
+            action_risk="external_write",
+        )
     )
     if effective_override == "deny":
         return PolicyVerdict(decision="deny", reason_code="action_override_denied")

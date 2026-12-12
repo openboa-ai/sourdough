@@ -242,3 +242,43 @@ def test_policy_fail_closed_financial_evidence_overrides_slug_allowlist_and_dele
     )
     assert v_meta_del.decision == "deny"
     assert v_meta_del.reason_code == "hard_denied_path"
+
+    # 5. Stale agent `allow` override cannot bypass restored company proposal default.
+    stale_agent = AgentPolicy(action_risk_overrides={"stripe:create_refund": "allow"})
+    v_stale = evaluate_policy(
+        comp,
+        stale_agent,
+        actor,
+        ActionIntent(
+            action_risk="external_write", tool_name="create_refund", connector_slug="stripe"
+        ),
+    )
+    assert v_stale.decision == "require_proposal"
+
+    # 6. Isolation scopes deny internal writes for read_only and workspace_blind actors.
+    ro_actor = ActorContext(
+        agent_id="agt_2",
+        agent_slug="reviewer",
+        isolation_scope="read_only",
+        task_id="tsk_1",
+    )
+    v_ro_write = evaluate_policy(
+        comp,
+        agent_pol,
+        ro_actor,
+        ActionIntent(action_risk="internal_write", tool_name="write_file", target_path="src/a.py"),
+    )
+    assert v_ro_write.decision == "deny"
+    assert v_ro_write.reason_code == "isolation_scope_denied"
+
+    v_ro_allowed_exception = evaluate_policy(
+        comp,
+        agent_pol,
+        ro_actor,
+        ActionIntent(
+            action_risk="internal_write",
+            tool_name="record_finding",
+            allowed_isolation_scopes=frozenset({"standard", "read_only"}),
+        ),
+    )
+    assert v_ro_allowed_exception.decision == "allow"
