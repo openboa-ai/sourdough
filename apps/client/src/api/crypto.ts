@@ -188,16 +188,30 @@ async function readKeyFromIndexedDb(): Promise<StoredKeyRecord | null> {
   });
 }
 
-async function writeKeyToIndexedDb(record: StoredKeyRecord): Promise<boolean> {
+async function insertKeyIfAbsentInIndexedDb(
+  candidate: StoredKeyRecord,
+): Promise<{ readonly record: StoredKeyRecord; readonly persistent: boolean }> {
   const db = await openKeyDatabase();
-  if (db === null) return false;
-  await new Promise<void>((resolve, reject) => {
+  if (db === null) return { record: candidate, persistent: false };
+  const winning = await new Promise<StoredKeyRecord>((resolve, reject) => {
+    let chosen: StoredKeyRecord = candidate;
     try {
       const tx = db.transaction(IDB_STORE, "readwrite");
-      tx.objectStore(IDB_STORE).put(record, IDB_PRIMARY_KEY);
+      const store = tx.objectStore(IDB_STORE);
+      const getReq = store.get(IDB_PRIMARY_KEY);
+      getReq.onsuccess = () => {
+        if (isStoredKeyRecord(getReq.result)) {
+          chosen = getReq.result;
+          return;
+        }
+        store.add(candidate, IDB_PRIMARY_KEY);
+      };
+      getReq.onerror = () => {
+        reject(new Error(`Failed to check device key: ${getReq.error?.message ?? "unknown"}`));
+      };
       tx.oncomplete = () => {
         db.close();
-        resolve();
+        resolve(chosen);
       };
       tx.onerror = () => {
         db.close();
@@ -212,7 +226,7 @@ async function writeKeyToIndexedDb(record: StoredKeyRecord): Promise<boolean> {
       reject(err instanceof Error ? err : new Error(String(err)));
     }
   });
-  return true;
+  return { record: winning, persistent: true };
 }
 
 function purgeLegacyLocalStorageKeys(): void {
@@ -261,8 +275,11 @@ async function loadOrGenerateWebCryptoEd25519(): Promise<DeviceKeyIdentity> {
   }
   const rawPub = new Uint8Array(await crypto.subtle.exportKey("raw", generated.publicKey));
   const publicKeyB64u = bytesToBase64Url(rawPub);
-  const persisted = await writeKeyToIndexedDb({ publicKeyB64u, privateKey: generated.privateKey });
-  return buildIdentityFromKey(publicKeyB64u, generated.privateKey, persisted);
+  const { record: winning, persistent } = await insertKeyIfAbsentInIndexedDb({
+    publicKeyB64u,
+    privateKey: generated.privateKey,
+  });
+  return buildIdentityFromKey(winning.publicKeyB64u, winning.privateKey, persistent);
 }
 
 function isStoredStepUpRecord(val: unknown): val is StoredStepUpRecord {
