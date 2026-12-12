@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING
+
+from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic import ValidationError as PydanticValidationError
 
 from sourdough.foundation.clock import Clock, format_utc
 from sourdough.foundation.errors import ConflictError, NotFoundError, ValidationError
@@ -49,39 +51,43 @@ class SecretRecord:
     updated_at: str
 
 
+class _SupersededRefCodec(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    store_ref: str
+    status: str
+    delete_after_at: str
+
+
 def _parse_superseded(raw_json: str) -> tuple[SupersededRefEntry, ...]:
-    loaded = json.loads(raw_json)
-    if not isinstance(loaded, list):
-        return ()
-    entries: list[SupersededRefEntry] = []
-    for item in loaded:
-        if isinstance(item, dict):
-            ref = item.get("store_ref")
-            status = item.get("status")
-            delete_after = item.get("delete_after_at")
-            if isinstance(ref, str) and isinstance(status, str) and isinstance(delete_after, str):
-                entries.append(
-                    SupersededRefEntry(
-                        store_ref=ref,
-                        status=status,
-                        delete_after_at=delete_after,
-                    ),
-                )
-    return tuple(entries)
+    adapter: TypeAdapter[list[_SupersededRefCodec]] = TypeAdapter(list[_SupersededRefCodec])
+    try:
+        items = adapter.validate_json(raw_json)
+    except PydanticValidationError as exc:
+        raise ValidationError(
+            "invalid_superseded_refs", "Secret superseded_refs_json metadata is malformed."
+        ) from exc
+    return tuple(
+        SupersededRefEntry(
+            store_ref=item.store_ref,
+            status=item.status,
+            delete_after_at=item.delete_after_at,
+        )
+        for item in items
+    )
 
 
 def _dump_superseded(entries: tuple[SupersededRefEntry, ...]) -> str:
-    return json.dumps(
-        [
-            {
-                "store_ref": e.store_ref,
-                "status": e.status,
-                "delete_after_at": e.delete_after_at,
-            }
-            for e in entries
-        ],
-        sort_keys=True,
-    )
+    adapter: TypeAdapter[list[_SupersededRefCodec]] = TypeAdapter(list[_SupersededRefCodec])
+    models = [
+        _SupersededRefCodec(
+            store_ref=e.store_ref,
+            status=e.status,
+            delete_after_at=e.delete_after_at,
+        )
+        for e in entries
+    ]
+    return adapter.dump_json(models).decode("utf-8")
 
 
 def _row_to_secret(row: Mapping[str, str | int | float | bytes | None]) -> SecretRecord:
@@ -299,11 +305,7 @@ class SecretService:
         with self._db.write_tx() as tx:
             live = get_secret(tx, secret_id)
             if live.version != expected_version or live.status not in {"active", "awaiting_rebind"}:
-                cleaned = tuple(e for e in live.superseded_refs if e.store_ref != new_handle)
-                tx.execute(
-                    "UPDATE secrets SET superseded_refs_json = ? WHERE secret_id = ?;",
-                    (_dump_superseded(cleaned), secret_id),
-                )
+                # Keep new_handle tracked in superseded_refs_json until SecretStore.delete succeeds!
                 raced = True
             else:
                 now2 = self._clock.now_utc()
@@ -340,6 +342,14 @@ class SecretService:
                 rotated = get_secret(tx, secret_id)
         if raced or rotated is None:
             self._store.delete(self._company_id, new_handle)
+            with self._db.write_tx() as tx:
+                live_after = get_secret(tx, secret_id)
+                cleaned = tuple(e for e in live_after.superseded_refs if e.store_ref != new_handle)
+                tx.execute(
+                    "UPDATE secrets SET superseded_refs_json = ?, updated_at = ? "
+                    "WHERE secret_id = ?;",
+                    (_dump_superseded(cleaned), format_utc(self._clock.now_utc()), secret_id),
+                )
             raise ConflictError(
                 "version_conflict", "Concurrent rotation detected; retry with latest version."
             )
@@ -435,9 +445,7 @@ class SecretService:
                 break
         return cleaned_count
 
-    def _fence_secret_for_sweep(
-        self, secret_id: str, now_iso: str
-    ) -> tuple[str | None, list[str]]:
+    def _fence_secret_for_sweep(self, secret_id: str, now_iso: str) -> tuple[str | None, list[str]]:
         with self._db.write_tx() as tx:
             live = get_secret(tx, secret_id)
             revoked_active_ref = (
@@ -460,8 +468,7 @@ class SecretService:
                 )
             elif any(e.status == "pending" for e in expired_entries):
                 tx.execute(
-                    "UPDATE secrets SET version = version + 1, updated_at = ? "
-                    "WHERE secret_id = ?;",
+                    "UPDATE secrets SET version = version + 1, updated_at = ? WHERE secret_id = ?;",
                     (now_iso, live.secret_id),
                 )
             return revoked_active_ref, [e.store_ref for e in expired_entries]
