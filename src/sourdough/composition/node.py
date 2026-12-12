@@ -197,6 +197,7 @@ class SourdoughNode:
         self._relay_dialer: RelayDialer = relay_dialer or websockets_relay_dialer
         self._mounted: dict[str, MountedCompany] = {}
         self._bg_task: asyncio.Task[None] | None = None
+        self._purge_tasks: set[asyncio.Task[None]] = set()
         self._stop_event = asyncio.Event()
         self._dispatch_hub = ExternalDispatchHub(
             config=config,
@@ -655,12 +656,8 @@ class SourdoughNode:
             build_mounted=self._build_mounted_company,
         )
 
-    def schedule_company_purge(self, company_id: str) -> None:
-        """Unmount, detach active relay transport, and purge deleted company storage cleanly."""
-        self._relays.detach_company_for_purge(company_id)
-        mounted = self._mounted.pop(company_id, None)
+    def _finish_company_purge_sync(self, company_id: str, mounted: MountedCompany | None) -> None:
         if mounted is not None:
-            mounted.supervisor.set_transport(None)
             mounted.db.close()
         purge_deleted_company_storage(
             company_id=company_id,
@@ -669,6 +666,29 @@ class SourdoughNode:
             secret_store=self._secret_store,
         )
         shutil.rmtree(self._data_dir / "companies" / company_id, ignore_errors=True)
+
+    async def _drain_and_purge_company(self, company_id: str, mounted: MountedCompany) -> None:
+        try:
+            await mounted.supervisor.drain_active_sessions(timeout_seconds=0.0)
+        finally:
+            self._finish_company_purge_sync(company_id, mounted)
+
+    def schedule_company_purge(self, company_id: str) -> None:
+        """Unmount, cancel company workers, detach relay, and purge deleted company storage."""
+        self._relays.detach_company_for_purge(company_id)
+        mounted = self._mounted.pop(company_id, None)
+        if mounted is not None:
+            mounted.supervisor.set_transport(None)
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                self._finish_company_purge_sync(company_id, mounted)
+                return
+            task = loop.create_task(self._drain_and_purge_company(company_id, mounted))
+            self._purge_tasks.add(task)
+            task.add_done_callback(self._purge_tasks.discard)
+            return
+        self._finish_company_purge_sync(company_id, None)
 
     async def destroy_sandboxes(self, company_id: str, sandbox_ids: tuple[str, ...]) -> None:
         """Best-effort immediate teardown of active sandboxes (e.g. 0ms Company Pause)."""
@@ -765,6 +785,12 @@ class SourdoughNode:
             if not self._config.execution_suspended:
                 for mounted in mounted_list:
                     await self._release_remaining_sessions_on_shutdown(mounted)
+        if self._purge_tasks:
+            with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+                await asyncio.wait_for(
+                    asyncio.gather(*list(self._purge_tasks), return_exceptions=True),
+                    timeout=max(1.0, deadline - time.monotonic()),
+                )
         await self._relays.shutdown(drain_seconds=float(self._config.graceful_drain_seconds))
         for mounted in list(self._mounted.values()):
             mounted.db.close()
