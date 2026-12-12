@@ -1,6 +1,7 @@
 export interface DeviceKeyIdentity {
   readonly publicKeyB64u: string;
   readonly fingerprintSha256: string;
+  readonly persistent?: boolean;
   readonly signBytes: (message: Uint8Array) => Promise<string>;
 }
 
@@ -146,7 +147,7 @@ function openKeyDatabase(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === "undefined") {
     return Promise.resolve(null);
   }
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     try {
       const req = indexedDB.open(IDB_NAME, 1);
       req.onupgradeneeded = () => {
@@ -156,9 +157,11 @@ function openKeyDatabase(): Promise<IDBDatabase | null> {
         }
       };
       req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
-    } catch {
-      resolve(null);
+      req.onerror = () =>
+        reject(new Error(`Failed to open browser key store: ${req.error?.message ?? "unknown"}`));
+      req.onblocked = () => reject(new Error("Browser key store open was blocked."));
+    } catch (err) {
+      reject(err instanceof Error ? err : new Error(String(err)));
     }
   });
 }
@@ -166,7 +169,7 @@ function openKeyDatabase(): Promise<IDBDatabase | null> {
 async function readKeyFromIndexedDb(): Promise<StoredKeyRecord | null> {
   const db = await openKeyDatabase();
   if (db === null) return null;
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     try {
       const tx = db.transaction(IDB_STORE, "readonly");
       const req = tx.objectStore(IDB_STORE).get(IDB_PRIMARY_KEY);
@@ -176,19 +179,19 @@ async function readKeyFromIndexedDb(): Promise<StoredKeyRecord | null> {
       };
       req.onerror = () => {
         db.close();
-        resolve(null);
+        reject(new Error(`Failed to read device key: ${req.error?.message ?? "unknown"}`));
       };
-    } catch {
+    } catch (err) {
       db.close();
-      resolve(null);
+      reject(err instanceof Error ? err : new Error(String(err)));
     }
   });
 }
 
-async function writeKeyToIndexedDb(record: StoredKeyRecord): Promise<void> {
+async function writeKeyToIndexedDb(record: StoredKeyRecord): Promise<boolean> {
   const db = await openKeyDatabase();
-  if (db === null) return;
-  await new Promise<void>((resolve) => {
+  if (db === null) return false;
+  await new Promise<void>((resolve, reject) => {
     try {
       const tx = db.transaction(IDB_STORE, "readwrite");
       tx.objectStore(IDB_STORE).put(record, IDB_PRIMARY_KEY);
@@ -198,13 +201,18 @@ async function writeKeyToIndexedDb(record: StoredKeyRecord): Promise<void> {
       };
       tx.onerror = () => {
         db.close();
-        resolve();
+        reject(new Error(`Failed to persist device key: ${tx.error?.message ?? "unknown"}`));
       };
-    } catch {
+      tx.onabort = () => {
+        db.close();
+        reject(new Error(`Aborted persisting device key: ${tx.error?.message ?? "aborted"}`));
+      };
+    } catch (err) {
       db.close();
-      resolve();
+      reject(err instanceof Error ? err : new Error(String(err)));
     }
   });
+  return true;
 }
 
 function purgeLegacyLocalStorageKeys(): void {
@@ -221,11 +229,13 @@ function purgeLegacyLocalStorageKeys(): void {
 async function buildIdentityFromKey(
   publicKeyB64u: string,
   privateKey: CryptoKey,
+  persistent: boolean,
 ): Promise<DeviceKeyIdentity> {
   const fingerprintSha256 = await sha256Hex(publicKeyB64u);
   return {
     publicKeyB64u,
     fingerprintSha256,
+    persistent,
     signBytes: async (msg: Uint8Array): Promise<string> => {
       const copy = new Uint8Array(new ArrayBuffer(msg.byteLength));
       copy.set(msg);
@@ -241,7 +251,7 @@ async function loadOrGenerateWebCryptoEd25519(): Promise<DeviceKeyIdentity> {
 
   const existing = await readKeyFromIndexedDb();
   if (existing !== null) {
-    return buildIdentityFromKey(existing.publicKeyB64u, existing.privateKey);
+    return buildIdentityFromKey(existing.publicKeyB64u, existing.privateKey, true);
   }
 
   // Generate a strictly NON-EXTRACTABLE Ed25519 keypair (extractable: false) stored in IndexedDB.
@@ -251,8 +261,8 @@ async function loadOrGenerateWebCryptoEd25519(): Promise<DeviceKeyIdentity> {
   }
   const rawPub = new Uint8Array(await crypto.subtle.exportKey("raw", generated.publicKey));
   const publicKeyB64u = bytesToBase64Url(rawPub);
-  await writeKeyToIndexedDb({ publicKeyB64u, privateKey: generated.privateKey });
-  return buildIdentityFromKey(publicKeyB64u, generated.privateKey);
+  const persisted = await writeKeyToIndexedDb({ publicKeyB64u, privateKey: generated.privateKey });
+  return buildIdentityFromKey(publicKeyB64u, generated.privateKey, persisted);
 }
 
 function isStoredStepUpRecord(val: unknown): val is StoredStepUpRecord {
@@ -293,10 +303,10 @@ async function readStepUpFromIndexedDb(): Promise<StoredStepUpRecord | null> {
   });
 }
 
-async function writeStepUpToIndexedDb(record: StoredStepUpRecord): Promise<void> {
+async function writeStepUpToIndexedDb(record: StoredStepUpRecord): Promise<boolean> {
   const db = await openKeyDatabase();
-  if (db === null) return;
-  await new Promise<void>((resolve) => {
+  if (db === null) return false;
+  await new Promise<void>((resolve, reject) => {
     try {
       const tx = db.transaction(IDB_STORE, "readwrite");
       tx.objectStore(IDB_STORE).put(record, IDB_STEP_UP_KEY);
@@ -306,13 +316,22 @@ async function writeStepUpToIndexedDb(record: StoredStepUpRecord): Promise<void>
       };
       tx.onerror = () => {
         db.close();
-        resolve();
+        reject(
+          new Error(`Failed to persist step-up credential: ${tx.error?.message ?? "unknown"}`),
+        );
       };
-    } catch {
+      tx.onabort = () => {
+        db.close();
+        reject(
+          new Error(`Aborted persisting step-up credential: ${tx.error?.message ?? "aborted"}`),
+        );
+      };
+    } catch (err) {
       db.close();
-      resolve();
+      reject(err instanceof Error ? err : new Error(String(err)));
     }
   });
+  return true;
 }
 
 function isLoopbackHostname(): boolean {
@@ -339,8 +358,8 @@ async function readStoredStepUp(): Promise<StoredStepUpRecord | null> {
 }
 
 async function persistStepUp(record: StoredStepUpRecord): Promise<void> {
-  inMemoryStepUpFallback = record;
   await writeStepUpToIndexedDb(record);
+  inMemoryStepUpFallback = record;
 }
 
 function isDistinctPublicKey(candidate: string, transportPublicKeyB64u: string): boolean {
@@ -513,7 +532,10 @@ let cachedIdentityPromise: Promise<DeviceKeyIdentity> | null = null;
 
 export function getOrCreateDeviceIdentity(): Promise<DeviceKeyIdentity> {
   if (cachedIdentityPromise === null) {
-    cachedIdentityPromise = loadOrGenerateWebCryptoEd25519();
+    cachedIdentityPromise = loadOrGenerateWebCryptoEd25519().catch((err: unknown) => {
+      cachedIdentityPromise = null;
+      throw err;
+    });
   }
   return cachedIdentityPromise;
 }
