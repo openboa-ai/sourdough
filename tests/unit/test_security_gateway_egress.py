@@ -21,8 +21,10 @@ from sourdough.security.gateway_egress import (
     ConnectorRecord,
     OutboundTrafficGuard,
     bind_http_connector_operation,
+    derive_financial_amount_micros,
     is_globally_routable_ip,
     project_workspace_blind_output,
+    resolve_canonical_http_connector_target,
     validate_and_resolve_outbound_url,
 )
 
@@ -194,3 +196,50 @@ def test_dns_timeout_ipv6_loopback_null_projection_scrub_order_and_half_open_pro
     assert busy_err.value.code == "connector_circuit_half_open_busy"
     guard.record_success("con_probe")
     guard.check_circuit("con_probe")  # Closed cleanly after success!
+
+    # 6. Numeric constraints (minimum/maximum/enum) & unsupported constraints fail closed.
+    num_schema: JsonObject = {
+        "properties": {"qty": {"type": "integer", "minimum": 1, "maximum": 10, "enum": [1, 2, 5]}}
+    }
+    assert project_workspace_blind_output({"qty": 2}, output_schema=num_schema) == {"qty": 2}
+    with pytest.raises(ValidationError):
+        project_workspace_blind_output({"qty": -1}, output_schema=num_schema)
+    with pytest.raises(ValidationError):
+        project_workspace_blind_output({"qty": 3}, output_schema=num_schema)
+    with pytest.raises(ValidationError):
+        project_workspace_blind_output(
+            {"qty": 2},
+            output_schema={"properties": {"qty": {"type": "integer", "multipleOf": 2}}},
+        )
+
+    # 7. Trailing slashes preserved and double-decoding avoided on base-path + suffix join.
+    url_slash, path_slash, _ = resolve_canonical_http_connector_target(
+        {"endpoint": "https://api.example.com/v1"},
+        {"path": "/items/"},
+    )
+    assert url_slash == "https://api.example.com/v1/items/"
+    assert path_slash == "/v1/items/"
+    url_pct, _, _ = resolve_canonical_http_connector_target(
+        {"endpoint": "https://api.example.com/v1"},
+        {"path": "/items/a%2520b"},
+    )
+    assert url_pct == "https://api.example.com/v1/items/a%2520b"
+
+    # 8. High-precision decimal amounts preserve exact ceiling before rounding to micros.
+    fin_con = ConnectorRecord(
+        connector_id="con_pay",
+        slug="pay",
+        kind="http",
+        config={"endpoint": "https://pay.example", "amount_field": "amount", "amount_unit": "usd"},
+        status="active",
+        version=1,
+        created_at="2026-12-01T12:00:00Z",
+        updated_at="2026-12-01T12:00:00Z",
+    )
+    assert (
+        derive_financial_amount_micros(
+            connector=fin_con,
+            arguments={"body": {"amount": "1.00000000000000000000000000001"}},
+        )
+        == 1_000_001
+    )

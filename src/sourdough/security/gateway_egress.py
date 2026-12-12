@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import concurrent.futures
 import ipaddress
+import math
 import posixpath
 import socket
 import threading
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from decimal import ROUND_CEILING, Decimal, InvalidOperation
+from decimal import ROUND_CEILING, Decimal, InvalidOperation, localcontext
 from typing import TYPE_CHECKING, Literal, TypeGuard
 
 from sourdough.foundation.clock import Clock, SystemClock
@@ -293,6 +294,25 @@ def _project_typed_schema(
     return projected
 
 
+_SCHEMA_META_KEYS: frozenset[str] = frozenset(
+    {"type", "nullable", "description", "title", "default"}
+)
+_ALLOWED_STRING_KEYS: frozenset[str] = _SCHEMA_META_KEYS | {"maxLength", "enum"}
+_ALLOWED_NUMERIC_KEYS: frozenset[str] = _SCHEMA_META_KEYS | {"minimum", "maximum", "enum"}
+_ALLOWED_BOOL_KEYS: frozenset[str] = _SCHEMA_META_KEYS | {"enum"}
+
+
+def _reject_unsupported_constraints(
+    name: str, spec: Mapping[str, object], allowed: frozenset[str]
+) -> None:
+    unsupported = sorted(set(spec.keys()) - allowed)
+    if unsupported:
+        raise ValidationError(
+            "projection_unsupported_constraint",
+            f"Unsupported schema constraint(s) on field '{name}': {unsupported}",
+        )
+
+
 def _project_string_field(
     name: str,
     val: object,
@@ -300,6 +320,7 @@ def _project_string_field(
     *,
     scrubber: SecretScrubber | None,
 ) -> str:
+    _reject_unsupported_constraints(name, spec, _ALLOWED_STRING_KEYS)
     if not isinstance(val, str):
         raise ValidationError("projection_type_error", f"Field '{name}' must be string.")
     raw_max = spec.get("maxLength")
@@ -312,6 +333,39 @@ def _project_string_field(
     if isinstance(enum_vals, list) and cleaned not in enum_vals:
         raise ValidationError("projection_enum_error", f"Field '{name}' not in allowed enum.")
     return cleaned
+
+
+def _project_numeric_field(
+    name: str,
+    val: object,
+    spec: Mapping[str, object],
+    *,
+    is_integer: bool,
+) -> int | float:
+    _reject_unsupported_constraints(name, spec, _ALLOWED_NUMERIC_KEYS)
+    num: int | float
+    if is_integer:
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise ValidationError("projection_type_error", f"Field '{name}' must be integer.")
+        num = val
+    else:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValidationError("projection_type_error", f"Field '{name}' must be number.")
+        num = float(val)
+    if not math.isfinite(num):
+        raise ValidationError("projection_range_error", f"Field '{name}' must be finite.")
+    min_val = spec.get("minimum")
+    if isinstance(min_val, (int, float)) and not isinstance(min_val, bool) and num < min_val:
+        raise ValidationError("projection_range_error", f"Field '{name}' below minimum {min_val}.")
+    max_val = spec.get("maximum")
+    if isinstance(max_val, (int, float)) and not isinstance(max_val, bool) and num > max_val:
+        raise ValidationError("projection_range_error", f"Field '{name}' above maximum {max_val}.")
+    enum_vals = spec.get("enum")
+    if isinstance(enum_vals, list) and not any(
+        not isinstance(e, bool) and isinstance(e, (int, float)) and num == e for e in enum_vals
+    ):
+        raise ValidationError("projection_enum_error", f"Field '{name}' not in allowed enum.")
+    return num
 
 
 def _field_allows_null(spec: Mapping[str, object]) -> bool:
@@ -345,16 +399,16 @@ def _validate_projected_field(
     if ftype == "string":
         return _project_string_field(name, val, spec, scrubber=scrubber)
     if ftype == "integer":
-        if not isinstance(val, int) or isinstance(val, bool):
-            raise ValidationError("projection_type_error", f"Field '{name}' must be integer.")
-        return val
+        return _project_numeric_field(name, val, spec, is_integer=True)
     if ftype == "number":
-        if not isinstance(val, (int, float)) or isinstance(val, bool):
-            raise ValidationError("projection_type_error", f"Field '{name}' must be number.")
-        return float(val)
+        return _project_numeric_field(name, val, spec, is_integer=False)
     if ftype == "boolean":
+        _reject_unsupported_constraints(name, spec, _ALLOWED_BOOL_KEYS)
         if not isinstance(val, bool):
             raise ValidationError("projection_type_error", f"Field '{name}' must be boolean.")
+        enum_vals = spec.get("enum")
+        if isinstance(enum_vals, list) and val not in enum_vals:
+            raise ValidationError("projection_enum_error", f"Field '{name}' not in allowed enum.")
         return val
     raise ValidationError(
         "projection_unsupported_type", f"Unsupported projected field type: {ftype!r}"
@@ -536,10 +590,12 @@ def _parse_positive_micros(raw_val: object, *, multiplier: int) -> int | None:
         return None
     if abs(dec.adjusted()) > _MAX_FINANCIAL_EXPONENT:
         return None
-    scaled = dec * Decimal(multiplier)
-    if scaled.adjusted() > _MAX_FINANCIAL_EXPONENT or scaled > _MAX_FINANCIAL_MICROS:
-        return None
-    return max(1, int(scaled.to_integral_value(rounding=ROUND_CEILING)))
+    with localcontext() as ctx:
+        ctx.prec = 96
+        scaled = dec * Decimal(multiplier)
+        if scaled.adjusted() > _MAX_FINANCIAL_EXPONENT or scaled > _MAX_FINANCIAL_MICROS:
+            return None
+        return max(1, int(scaled.to_integral_value(rounding=ROUND_CEILING)))
 
 
 _CONNECTOR_ROUTING_KEYS: frozenset[str] = frozenset(
@@ -672,9 +728,12 @@ def canonicalize_http_connector_path(raw_path: str) -> str:
         )
     if any(seg in {".", ".."} for seg in decoded.split("/")):
         raise AuthorizationError("http_path_invalid", "Dot segments are forbidden in paths.")
+    has_trailing_slash = decoded.endswith("/") and decoded != "/"
     normalized = posixpath.normpath(decoded)
     if not normalized.startswith("/"):
         normalized = f"/{normalized}"
+    if has_trailing_slash and not normalized.endswith("/"):
+        normalized = f"{normalized}/"
     return normalized
 
 
@@ -691,9 +750,14 @@ def _parse_action_risk_label(raw: object) -> ActionRisk | None:
 
 
 def _join_http_base_and_suffix(canon_base: str, canon_suffix: str) -> str:
-    if canon_base and (canon_suffix == canon_base or canon_suffix.startswith(f"{canon_base}/")):
+    base_root = canon_base.rstrip("/")
+    if base_root and (canon_suffix == base_root or canon_suffix.startswith(f"{base_root}/")):
         return canon_suffix
-    return canonicalize_http_connector_path(f"{canon_base}{canon_suffix}")
+    if not base_root:
+        return canon_suffix
+    if canon_suffix == "/":
+        return f"{base_root}/"
+    return f"{base_root}{canon_suffix}"
 
 
 def resolve_canonical_http_connector_target(
@@ -809,15 +873,23 @@ def _resolve_and_validate_http_path(
                 canon_base,
                 canonicalize_http_connector_path(pref),
             )
+            pref_root = pref_clean.rstrip("/") or "/"
             check_cand = candidate or "/"
-            if not (check_cand == pref_clean or check_cand.startswith(f"{pref_clean}/")):
+            if pref_root != "/" and not (
+                check_cand == pref_root or check_cand.startswith(f"{pref_root}/")
+            ):
                 raise AuthorizationError(
                     "http_path_mismatch",
                     f"HTTP path '{check_cand}' escapes bound operation prefix '{pref_clean}'.",
                 )
     rel_path: str | None = candidate
-    if candidate is not None and canon_base and candidate.startswith(canon_base):
-        rel_path = canonicalize_http_connector_path(candidate[len(canon_base) :] or "/")
+    base_root = canon_base.rstrip("/")
+    if (
+        candidate is not None
+        and base_root
+        and (candidate == base_root or candidate.startswith(f"{base_root}/"))
+    ):
+        rel_path = candidate[len(base_root) :] or "/"
     return rel_path, canonical_url
 
 
