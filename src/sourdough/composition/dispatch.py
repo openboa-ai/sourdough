@@ -36,6 +36,7 @@ from sourdough.security.gateway import (
     resolve_canonical_http_connector_target,
     resolve_connector_destination_url,
 )
+from sourdough.security.policy import effective_allowed_hosts
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -694,6 +695,7 @@ class ExternalDispatchHub:
         bound_secrets: dict[str, str],
         secret_headers: dict[str, str],
         scrubber: SecretScrubber,
+        allowed_hosts: frozenset[str] = frozenset(),
     ) -> JsonObject:
         if conn.kind == "mcp":
             mcp_payload = extract_mcp_tool_payload(arguments)
@@ -704,6 +706,7 @@ class ExternalDispatchHub:
                     tool_name=mcp_tool_name,
                     arguments=mcp_payload,
                     isolation_scope=ctx.isolation_scope,
+                    allowed_hosts=allowed_hosts,
                 )
             else:
                 res_mcp = await self._mcp_driver.invoke_tool(
@@ -812,6 +815,11 @@ class ExternalDispatchHub:
             )
         with db.read_conn() as ro:
             conn = get_connector_by_slug(ro, conn_slug)
+            comp = get_company(ro)
+            agt_row = ro.fetchone(
+                "SELECT policy_json FROM agents WHERE agent_id = ?;",
+                (ctx.agent_id,),
+            )
         if conn is None:
             raise ValidationError("connector_not_found", f"Connector '{conn_slug}' not found.")
         if conn.status != "active":
@@ -819,6 +827,12 @@ class ExternalDispatchHub:
                 "connector_disabled",
                 f"Connector '{conn.slug}' is '{conn.status}' and cannot dispatch external calls.",
             )
+        agent_policy = (
+            AgentPolicy.model_validate_json(str(agt_row["policy_json"]))
+            if agt_row is not None
+            else AgentPolicy()
+        )
+        allowed_hosts = effective_allowed_hosts(comp.policy, agent_policy)
         bound_secrets = _resolve_connector_secrets(
             db=db,
             secret_service=secret_service,
@@ -834,4 +848,5 @@ class ExternalDispatchHub:
             bound_secrets=bound_secrets,
             secret_headers=secret_headers,
             scrubber=scrubber,
+            allowed_hosts=allowed_hosts,
         )
