@@ -17,13 +17,31 @@ if TYPE_CHECKING:
     from sourdough.platform.db.runtime import SqlReadHandle, SqlWriteHandle
 
 
+_HEADER_CONTEXT_SCRUB_KEYS: frozenset[str] = frozenset({"authorization", "proxy-authorization"})
+
+
+def _scrub_header_value(key: str, val: str, scrubber: SecretScrubber) -> str:
+    prefix = f"{key}: "
+    combined = f"{prefix}{val}"
+    scrubbed_combined = scrubber.scrub_text(combined)
+    if scrubbed_combined.startswith(prefix):
+        return scrubbed_combined[len(prefix) :]
+    return scrubber.scrub_text(val)
+
+
 def _scrub_json_value(value: object, scrubber: SecretScrubber) -> object:
     if isinstance(value, str):
         return scrubber.scrub_text(value)
     if isinstance(value, dict):
-        return {
-            scrubber.scrub_text(str(k)): _scrub_json_value(v, scrubber) for k, v in value.items()
-        }
+        out: dict[str, object] = {}
+        for k, v in value.items():
+            raw_k = str(k)
+            clean_k = scrubber.scrub_text(raw_k)
+            if isinstance(v, str) and raw_k.lower() in _HEADER_CONTEXT_SCRUB_KEYS:
+                out[clean_k] = _scrub_header_value(raw_k, v, scrubber)
+            else:
+                out[clean_k] = _scrub_json_value(v, scrubber)
+        return out
     if isinstance(value, (list, tuple)):
         return [_scrub_json_value(item, scrubber) for item in value]
     return value

@@ -7,7 +7,14 @@ from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from sourdough.foundation.clock import Clock, format_utc
-from sourdough.foundation.errors import ConflictError
+from sourdough.foundation.errors import ConflictError, ValidationError
+
+_MIN_TTL_BY_SCOPE: dict[str, int] = {
+    "auth_nonce": 180,
+    "api": 86_400,
+    "webhook": 86_400,
+    "spend": 86_400,
+}
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -40,6 +47,12 @@ def insert_idempotency_key_once(
     response_json: str | None = None,
 ) -> bool:
     """Atomically insert `(scope_kind, dedupe_key)` returning True strictly if freshly inserted."""
+    min_ttl = _MIN_TTL_BY_SCOPE.get(scope_kind, 1)
+    if ttl_seconds < min_ttl:
+        raise ValidationError(
+            "invalid_idempotency_ttl",
+            f"Idempotency TTL for scope '{scope_kind}' must be >= {min_ttl}s.",
+        )
     now = clock.now_utc()
     now_iso = format_utc(now)
     expires_iso = format_utc(now + timedelta(seconds=ttl_seconds))

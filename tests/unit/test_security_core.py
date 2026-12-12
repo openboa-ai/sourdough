@@ -151,9 +151,9 @@ def test_audit_scrubbing_cursor_pagination_and_idempotency_lifecycle(
             )
 
             insert_idempotency_key_once(
-                tx, scope_kind="auth_nonce", dedupe_key="n-exp", ttl_seconds=10, clock=clock
+                tx, scope_kind="auth_nonce", dedupe_key="n-exp", ttl_seconds=180, clock=clock
             )
-            clock.advance(timedelta(seconds=20))
+            clock.advance(timedelta(seconds=185))
             assert gc_expired_idempotency_keys(tx, clock=clock) >= 1
     finally:
         db.close()
@@ -298,9 +298,24 @@ def test_proposals_state_machine_taste_precedents_and_bounded_expiry(
                 outcome="succeeded",
                 trace_id="trc_pem",
                 clock=clock,
-                details={"raw": f"{pem_header}\nabc123truncated"},
+                details={
+                    "raw": f"{pem_header}\nabc123truncated",
+                    "headers": {"Authorization": "token opaquecredential123456"},
+                },
             )
             assert "BEGIN PRIVATE KEY" not in pem_ev.details_json
+            assert "opaquecredential123456" not in pem_ev.details_json
+
+            # Scope-specific minimum idempotency TTLs reject short/nonpositive values.
+            for bad_scope, bad_ttl in (("auth_nonce", 60), ("api", 300), ("spend", 0)):
+                with pytest.raises(ValidationError):
+                    insert_idempotency_key_once(
+                        tx,
+                        scope_kind=bad_scope,
+                        dedupe_key=f"bad-{bad_scope}",
+                        ttl_seconds=bad_ttl,
+                        clock=clock,
+                    )
             pem_prop = create_proposal(
                 tx,
                 task_id=tsk_id,
