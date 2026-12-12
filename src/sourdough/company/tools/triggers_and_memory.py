@@ -322,20 +322,19 @@ def _safe_page_watermark(
     has_more: bool,
     next_row: Mapping[str, object] | None,
     ts_key: str,
-    fallback_since: str,
     until: str,
-) -> str:
-    """Return latest exclusive timestamp safely covered without skipping tied-timestamp rows."""
+) -> str | None:
+    """Return latest exclusive timestamp strictly before any unfinished tie group, or None."""
     if not has_more:
         return until
     if not rows or next_row is None:
-        return fallback_since
+        return None
     next_ts = str(next_row[ts_key])
     for row in reversed(rows):
         row_ts = str(row[ts_key])
         if row_ts < next_ts:
             return row_ts
-    return fallback_since
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -343,7 +342,7 @@ class _TraceSlice:
     rows: list[dict[str, object]]
     has_more: bool
     next_cursor: str | None
-    watermark: str
+    watermark: str | None
 
 
 def _build_slice(
@@ -352,7 +351,6 @@ def _build_slice(
     limit: int,
     ts_key: str,
     cursor_fn: object,
-    fallback_since: str,
     until: str,
 ) -> _TraceSlice:
     has_more = len(raw_rows) > limit
@@ -365,7 +363,6 @@ def _build_slice(
         has_more=has_more,
         next_row=dict(raw_rows[limit]) if has_more else None,
         ts_key=ts_key,
-        fallback_since=fallback_since,
         until=until,
     )
     return _TraceSlice(rows=rows, has_more=has_more, next_cursor=next_cursor, watermark=wm)
@@ -528,7 +525,6 @@ class TraceQueryTool(BaseCompanyTool):
                 limit=limit,
                 ts_key="updated_at",
                 cursor_fn=lambda r: f"{r['updated_at']!s}|{r['task_id']!s}",
-                fallback_since=tasks_c[0] if tasks_c else since,
                 until=until,
             ),
             "proposals": _build_slice(
@@ -536,7 +532,6 @@ class TraceQueryTool(BaseCompanyTool):
                 limit=limit,
                 ts_key="resolved_at",
                 cursor_fn=lambda r: f"{r['resolved_at']!s}|{r['proposal_id']!s}",
-                fallback_since=props_c[0] if props_c else since,
                 until=until,
             ),
             "external_actions": _build_slice(
@@ -544,7 +539,6 @@ class TraceQueryTool(BaseCompanyTool):
                 limit=limit,
                 ts_key="reconciled_at",
                 cursor_fn=lambda r: f"{r['reconciled_at']!s}|{r['external_action_id']!s}",
-                fallback_since=ea_c[0] if ea_c else since,
                 until=until,
             ),
             "findings": _build_slice(
@@ -552,7 +546,6 @@ class TraceQueryTool(BaseCompanyTool):
                 limit=limit,
                 ts_key="resolved_at",
                 cursor_fn=lambda r: f"{r['resolved_at']!s}|{r['finding_id']!s}",
-                fallback_since=fnd_c[0] if fnd_c else since,
                 until=until,
             ),
             "steering_notes": _build_slice(
@@ -560,7 +553,6 @@ class TraceQueryTool(BaseCompanyTool):
                 limit=limit,
                 ts_key="created_at",
                 cursor_fn=lambda r: f"{r['created_at']!s}|{r['session_id']!s}|{r['event_seq']!s}",
-                fallback_since=steer_c[0] if steer_c else since,
                 until=until,
             ),
         }
@@ -594,7 +586,16 @@ class TraceQueryTool(BaseCompanyTool):
             ctx=ctx, since=since, until=until, limit=limit, cursors=cursors
         )
         has_more = any(s.has_more for s in slices.values())
-        harvested_until = min(s.watermark for s in slices.values()) if has_more else until
+        watermarks = [s.watermark for s in slices.values()]
+        advance_wm: str | None = (
+            until
+            if not has_more
+            else (
+                min(w for w in watermarks if w is not None)
+                if all(w is not None for w in watermarks)
+                else None
+            )
+        )
         next_cursors = {k: s.next_cursor for k, s in slices.items() if s.next_cursor is not None}
 
         self._record_learning_harvest_progress(
@@ -602,7 +603,7 @@ class TraceQueryTool(BaseCompanyTool):
             since=since,
             cursors=cursors,
             next_cursors=next_cursors,
-            harvested_until=harvested_until,
+            harvested_until=advance_wm,
             harvest_complete=(not has_more),
         )
 
@@ -614,7 +615,7 @@ class TraceQueryTool(BaseCompanyTool):
                 "findings": [cast("JsonValue", r) for r in slices["findings"].rows],
                 "steering_notes": [cast("JsonValue", r) for r in slices["steering_notes"].rows],
                 "window_end_at": until,
-                "harvested_until": harvested_until,
+                "harvested_until": advance_wm,
                 "has_more": has_more,
                 "has_more_tasks": slices["tasks"].has_more,
                 "has_more_proposals": slices["proposals"].has_more,
@@ -658,7 +659,7 @@ class TraceQueryTool(BaseCompanyTool):
         since: str,
         cursors: Mapping[str, str | None],
         next_cursors: Mapping[str, str],
-        harvested_until: str,
+        harvested_until: str | None,
         harvest_complete: bool,
     ) -> None:
         with self.deps.db.write_tx() as tx:
@@ -690,14 +691,17 @@ class TraceQueryTool(BaseCompanyTool):
             ):
                 return
             window_end = str(lctx["window_end_at"]) if lctx.get("window_end_at") else None
-            clamped = (
-                min(harvested_until, window_end) if window_end is not None else harvested_until
-            )
-            if not prev_wm or clamped > prev_wm:
-                lctx["harvested_watermark_at"] = clamped
+            if harvested_until is not None:
+                clamped = (
+                    min(harvested_until, window_end) if window_end is not None else harvested_until
+                )
+                if not prev_wm or clamped > prev_wm:
+                    lctx["harvested_watermark_at"] = clamped
             lctx["next_cursors"] = dict(next_cursors)
-            effective_wm = str(lctx.get("harvested_watermark_at") or clamped)
-            reached_window_end = window_end is None or effective_wm >= window_end
+            effective_wm = str(lctx.get("harvested_watermark_at") or "")
+            reached_window_end = window_end is None or (
+                bool(effective_wm) and effective_wm >= window_end
+            )
             lctx["harvest_complete"] = bool(harvest_complete and reached_window_end)
             now_iso = format_utc(self.deps.clock.now_utc())
             tx.execute(
