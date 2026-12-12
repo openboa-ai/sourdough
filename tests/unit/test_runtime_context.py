@@ -436,3 +436,103 @@ def test_context_pinned_snapshot_invalid_yaml_date_partial_scan_and_dulwich_mtim
     )
     assert "1970-01-01" not in real_idx
     assert real_idx.index("memory/undated.md") < real_idx.index("memory/dated-old.md")
+
+
+def test_events_to_messages_orders_resumed_tool_result_before_proposal_resolution() -> None:
+    """Resumed tool_result MUST serialize before intervening proposal_resolution for Anthropic."""
+    from sourdough.adapters.llm_gateway import _build_anthropic_payload
+    from sourdough.foundation.ports import LlmRequest
+
+    git = _StubGit(files={})
+    ses = _make_session()
+    events = (
+        SessionEventRecord(
+            session_id="ses_01",
+            event_seq=1,
+            event_type="turn_input",
+            provenance="human_judgment",
+            payload_json='{"text": "Send invoice"}',
+            provider_opaque_json=None,
+            blob_ref=None,
+            cost_micros=0,
+            created_at="2026-12-01T00:00:00.000000Z",
+        ),
+        SessionEventRecord(
+            session_id="ses_01",
+            event_seq=2,
+            event_type="llm_output",
+            provenance="internal_workspace",
+            payload_json=(
+                '{"text": "Calling external invoice tool.", '
+                '"tool_calls": [{"tool_call_id": "tc_hold_1", "name": "external_write", '
+                '"arguments": {"amount": 500}}]}'
+            ),
+            provider_opaque_json=None,
+            blob_ref=None,
+            cost_micros=10,
+            created_at="2026-12-01T00:00:01.000000Z",
+        ),
+        SessionEventRecord(
+            session_id="ses_01",
+            event_seq=3,
+            event_type="proposal_resolution",
+            provenance="human_judgment",
+            payload_json=(
+                '{"proposal_id": "prp_1", "decision": "approved", '
+                '"resolution_note": "Approved, include receipt number."}'
+            ),
+            provider_opaque_json=None,
+            blob_ref=None,
+            cost_micros=0,
+            created_at="2026-12-01T00:00:02.000000Z",
+        ),
+        SessionEventRecord(
+            session_id="ses_01",
+            event_seq=4,
+            event_type="tool_result",
+            provenance="untrusted_external",
+            payload_json='{"tool_call_id": "tc_hold_1", "status": "confirmed"}',
+            provider_opaque_json=None,
+            blob_ref=None,
+            cost_micros=0,
+            created_at="2026-12-01T00:00:03.000000Z",
+        ),
+    )
+    msgs = assemble_session_messages(
+        company_id="cmp_1",
+        session=ses,
+        agent_slug="ops",
+        agent_role_summary="Ops",
+        events=events,
+        git=git,  # type: ignore[arg-type]
+        connectors=(),
+        recent_proposals=(),
+        config=RuntimeConfig(),
+        now_utc_iso="2026-12-01T00:01:00.000000Z",
+    )
+    roles = [m.role for m in msgs]
+    assert roles == ["system", "user", "assistant", "tool", "user", "user"]
+    assert msgs[3].tool_call_id == "tc_hold_1"
+    assert "Approved, include receipt number." in msgs[4].content
+
+    payload = _build_anthropic_payload(
+        LlmRequest(
+            adapter_kind="anthropic-native",
+            model="claude-sonnet-4",
+            messages=msgs,
+            tools=(),
+            max_output_tokens=256,
+            api_key="test-key",
+        )
+    )
+    conv = payload["messages"]
+    assert isinstance(conv, list)
+    # Final user turn after assistant(tool_use) MUST start with tool_result BEFORE text blocks!
+    last_turn = conv[-1]
+    assert isinstance(last_turn, dict)
+    assert last_turn["role"] == "user"
+    blocks = last_turn["content"]
+    assert isinstance(blocks, list)
+    block_types = [b["type"] for b in blocks if isinstance(b, dict)]
+    assert block_types[0] == "tool_result"
+    assert block_types[1:] == ["text", "text"]

@@ -426,6 +426,46 @@ def _compatible_opaque_json(
     return None
 
 
+def _append_journal_event_message(
+    ev: SessionEventRecord,
+    parsed: Mapping[str, JsonValue],
+    active_adapter_kind: str | None,
+    msgs: list[LlmMessage],
+    pending_tool_ids: set[str],
+    deferred_user: list[LlmMessage],
+) -> None:
+    if ev.event_type == "compaction":
+        msgs.extend(deferred_user)
+        deferred_user.clear()
+        pending_tool_ids.clear()
+        msgs.append(LlmMessage(role="user", content=f"[Compaction Checkpoint]\n{ev.payload_json}"))
+    elif ev.event_type in {"turn_input", "proposal_resolution", "system_notice"}:
+        text = str(parsed.get("text") or parsed.get("message") or ev.payload_json)
+        (deferred_user if pending_tool_ids else msgs).append(LlmMessage(role="user", content=text))
+    elif ev.event_type == "llm_output":
+        msgs.extend(deferred_user)
+        deferred_user.clear()
+        raw_calls = parsed.get("tool_calls")
+        calls = _parse_tool_calls(raw_calls if isinstance(raw_calls, list) else [])
+        pending_tool_ids.clear()
+        pending_tool_ids.update(c.tool_call_id for c in calls)
+        msgs.append(
+            LlmMessage(
+                role="assistant",
+                content=str(parsed.get("text") or ""),
+                tool_calls=calls,
+                provider_opaque_json=_compatible_opaque_json(ev, parsed, active_adapter_kind),
+            ),
+        )
+    elif ev.event_type == "tool_result":
+        cid = str(parsed.get("tool_call_id") or "")
+        msgs.append(LlmMessage(role="tool", content=ev.payload_json, tool_call_id=cid))
+        pending_tool_ids.discard(cid)
+        if not pending_tool_ids and deferred_user:
+            msgs.extend(deferred_user)
+            deferred_user.clear()
+
+
 def _events_to_messages(
     events: Sequence[SessionEventRecord],
     *,
@@ -437,36 +477,15 @@ def _events_to_messages(
         if ev.event_type == "compaction":
             start_idx = idx
     msgs: list[LlmMessage] = []
+    pending_tool_ids: set[str] = set()
+    deferred_user: list[LlmMessage] = []
     for ev in events[start_idx:]:
         parsed = _parse_json_object(ev.payload_json)
-        if parsed is None:
-            continue
-        if ev.event_type == "compaction":
-            msgs.append(
-                LlmMessage(role="user", content=f"[Compaction Checkpoint]\n{ev.payload_json}"),
+        if parsed is not None:
+            _append_journal_event_message(
+                ev, parsed, active_adapter_kind, msgs, pending_tool_ids, deferred_user
             )
-        elif ev.event_type in {"turn_input", "proposal_resolution", "system_notice"}:
-            text = str(parsed.get("text") or parsed.get("message") or ev.payload_json)
-            msgs.append(LlmMessage(role="user", content=text))
-        elif ev.event_type == "llm_output":
-            raw_calls = parsed.get("tool_calls")
-            calls = _parse_tool_calls(raw_calls if isinstance(raw_calls, list) else [])
-            msgs.append(
-                LlmMessage(
-                    role="assistant",
-                    content=str(parsed.get("text") or ""),
-                    tool_calls=calls,
-                    provider_opaque_json=_compatible_opaque_json(ev, parsed, active_adapter_kind),
-                ),
-            )
-        elif ev.event_type == "tool_result":
-            msgs.append(
-                LlmMessage(
-                    role="tool",
-                    content=ev.payload_json,
-                    tool_call_id=str(parsed.get("tool_call_id") or ""),
-                ),
-            )
+    msgs.extend(deferred_user)
     return msgs
 
 

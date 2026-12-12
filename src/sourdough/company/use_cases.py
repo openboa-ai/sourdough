@@ -65,7 +65,7 @@ from sourdough.security.proposals import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from sourdough.foundation.ports import GitProvider, SandboxProvider
     from sourdough.foundation.scrubbing import SecretScrubber
@@ -142,8 +142,7 @@ def resolve_proposal_use_case(
         decision=decision,
         resolution_note=resolution_note,
         cancel_task=cancel_task,
-        member_id=caller.member.member_id,
-        device_id=caller.device.device_id,
+        caller=caller,
         trace_id=trace_id,
         clock=clock,
         scrubber=scrubber,
@@ -166,10 +165,39 @@ def resolve_proposal_use_case(
     return resolved
 
 
+def _validate_rejection_preconditions(
+    prop: ProposalRecord,
+    *,
+    expected_payload_sha256: str,
+    caller: AuthenticatedCaller,
+    now_iso: str,
+) -> None:
+    if prop.action_kind == "deadlock_reconcile":
+        raise ValidationError(
+            "deadlock_requires_reconcile", "Use /external-actions/{id}/reconcile."
+        )
+    if prop.required_role == "owner" and caller.member.role != "owner":
+        raise AuthorizationError(
+            "owner_role_required", f"Proposal '{prop.proposal_id}' requires owner."
+        )
+    if caller.member.role == "viewer":
+        raise AuthorizationError("viewer_cannot_resolve", "Viewers cannot resolve proposals.")
+    if prop.status != "pending" or prop.consumed_at is not None:
+        raise ConflictError(
+            "proposal_already_resolved", f"Proposal '{prop.proposal_id}' is '{prop.status}'."
+        )
+    if prop.payload_sha256 != expected_payload_sha256.lower():
+        raise ConflictError("proposal_payload_mismatch", "payload_sha256 mismatch.")
+    if prop.expires_at <= now_iso:
+        raise ConflictError("proposal_expired", f"Proposal '{prop.proposal_id}' has expired.")
+
+
 def _fence_proposal_cancel_in_tx(
     tx: SqlWriteHandle,
     *,
     proposal_id: str,
+    expected_payload_sha256: str,
+    caller: AuthenticatedCaller,
     cancel_task: bool,
     fence_holder: str,
     now_iso: str,
@@ -177,8 +205,11 @@ def _fence_proposal_cancel_in_tx(
     sandboxes_to_destroy: list[str],
 ) -> tuple[str | None, dict[str, int], tuple[TaskMergeProbeTarget, ...]]:
     prop = get_proposal(tx, proposal_id)
+    _validate_rejection_preconditions(
+        prop, expected_payload_sha256=expected_payload_sha256, caller=caller, now_iso=now_iso
+    )
     will_cancel = prop.action_kind == "deadlock_retry" or cancel_task
-    if not will_cancel or prop.status != "pending":
+    if not will_cancel:
         return None, {}, ()
     root = get_task(tx, prop.task_id)
     if root.status == "done":
@@ -224,6 +255,8 @@ def _resolve_rejected_proposal_fenced(
             fenced_task_id, fenced_epochs, targets = _fence_proposal_cancel_in_tx(
                 tx,
                 proposal_id=proposal_id,
+                expected_payload_sha256=expected_payload_sha256,
+                caller=caller,
                 cancel_task=cancel_task,
                 fence_holder=fence_holder,
                 now_iso=now_iso,
@@ -432,35 +465,6 @@ def _seed_revision_session_handoff(
     )
 
 
-def _cancel_task_for_proposal_in_tx(
-    tx: SqlWriteHandle,
-    *,
-    task_id: str,
-    member_id: str,
-    device_id: str | None,
-    trace_id: str,
-    clock: Clock,
-    scrubber: SecretScrubber | None,
-    landed_merge_probes: Mapping[str, LandedMergeProbe] | None,
-    branches_to_delete: list[str] | None,
-    sandboxes_to_destroy: list[str] | None,
-) -> None:
-    _, cancelled_sbx = cancel_task_cascade(
-        tx,
-        task_id=task_id,
-        actor_type="member",
-        actor_id=member_id,
-        device_id=device_id,
-        trace_id=trace_id,
-        clock=clock,
-        landed_merge_probes=landed_merge_probes,
-        branches_to_delete=branches_to_delete,
-        scrubber=scrubber,
-    )
-    if sandboxes_to_destroy is not None:
-        sandboxes_to_destroy.extend(cancelled_sbx)
-
-
 def _apply_proposal_downstream_effects(
     tx: SqlWriteHandle,
     *,
@@ -468,8 +472,7 @@ def _apply_proposal_downstream_effects(
     decision: str,
     resolution_note: str | None,
     cancel_task: bool,
-    member_id: str,
-    device_id: str | None,
+    caller: AuthenticatedCaller,
     trace_id: str,
     clock: Clock,
     scrubber: SecretScrubber | None,
@@ -478,8 +481,25 @@ def _apply_proposal_downstream_effects(
     sandboxes_to_destroy: list[str] | None = None,
 ) -> None:
     now_iso = format_utc(clock.now_utc())
-    if prop.action_kind == "gated_merge":
-        if decision == "approved":
+
+    def _cancel_root() -> None:
+        _, cancelled_sbx = cancel_task_cascade(
+            tx,
+            task_id=prop.task_id,
+            actor_type="member",
+            actor_id=caller.member.member_id,
+            device_id=caller.device.device_id,
+            trace_id=trace_id,
+            clock=clock,
+            landed_merge_probes=landed_merge_probes,
+            branches_to_delete=branches_to_delete,
+            scrubber=scrubber,
+        )
+        if sandboxes_to_destroy is not None:
+            sandboxes_to_destroy.extend(cancelled_sbx)
+
+    if prop.action_kind in {"gated_merge", "deadlock_retry"}:
+        if prop.action_kind == "gated_merge" and decision == "approved":
             return
         if decision == "steered":
             tx.execute(
@@ -507,19 +527,8 @@ def _apply_proposal_downstream_effects(
                 scrubber=scrubber,
             )
             return
-        if cancel_task:
-            _cancel_task_for_proposal_in_tx(
-                tx,
-                task_id=prop.task_id,
-                member_id=member_id,
-                device_id=device_id,
-                trace_id=trace_id,
-                clock=clock,
-                scrubber=scrubber,
-                landed_merge_probes=landed_merge_probes,
-                branches_to_delete=branches_to_delete,
-                sandboxes_to_destroy=sandboxes_to_destroy,
-            )
+        if prop.action_kind == "deadlock_retry" or cancel_task:
+            _cancel_root()
         else:
             tx.execute(
                 "UPDATE tasks SET status = 'blocked', version = version + 1, updated_at = ? "
@@ -528,48 +537,32 @@ def _apply_proposal_downstream_effects(
             )
         return
 
-    if prop.action_kind == "deadlock_retry":
-        if decision == "rejected":
-            _cancel_task_for_proposal_in_tx(
-                tx,
-                task_id=prop.task_id,
-                member_id=member_id,
-                device_id=device_id,
-                trace_id=trace_id,
-                clock=clock,
-                scrubber=scrubber,
-                landed_merge_probes=landed_merge_probes,
-                branches_to_delete=branches_to_delete,
-                sandboxes_to_destroy=sandboxes_to_destroy,
-            )
-            return
-        task = get_task(tx, prop.task_id)
-        tx.execute(
-            "UPDATE tasks SET status = 'running', merge_rebase_attempts = 0, "
-            "version = version + 1, updated_at = ? WHERE task_id = ?;",
-            (now_iso, task.task_id),
-        )
-        ses = create_session(
-            tx,
-            task_id=task.task_id,
-            agent_id=task.owner_agent_id,
-            priority_lane=1,
-            isolation_scope="standard",
-            clock=clock,
-        )
-        _seed_revision_session_handoff(
-            tx,
-            task=task,
-            prior_session_id=prop.session_id,
-            new_session_id=ses.session_id,
-            prop=prop,
-            resolution_note=resolution_note,
-            clock=clock,
-            scrubber=scrubber,
-        )
-        return
-
     # Mid-session stops (`external_action` | `strategic_choice`):
+    _apply_mid_session_proposal_resolution(
+        tx,
+        prop,
+        decision,
+        resolution_note,
+        now_iso,
+        clock,
+        scrubber,
+        _cancel_root,
+        cancel_task=cancel_task,
+    )
+
+
+def _apply_mid_session_proposal_resolution(
+    tx: SqlWriteHandle,
+    prop: ProposalRecord,
+    decision: str,
+    resolution_note: str | None,
+    now_iso: str,
+    clock: Clock,
+    scrubber: SecretScrubber | None,
+    cancel_root: Callable[[], None],
+    *,
+    cancel_task: bool,
+) -> None:
     if decision in {"steered", "rejected"}:
         tx.execute(
             "UPDATE external_actions SET status = 'cancelled', updated_at = ? "
@@ -597,18 +590,7 @@ def _apply_proposal_downstream_effects(
             (now_iso, prop.session_id),
         )
     if cancel_task and decision == "rejected":
-        _cancel_task_for_proposal_in_tx(
-            tx,
-            task_id=prop.task_id,
-            member_id=member_id,
-            device_id=device_id,
-            trace_id=trace_id,
-            clock=clock,
-            scrubber=scrubber,
-            landed_merge_probes=landed_merge_probes,
-            branches_to_delete=branches_to_delete,
-            sandboxes_to_destroy=sandboxes_to_destroy,
-        )
+        cancel_root()
     else:
         tx.execute(
             "UPDATE tasks SET status = 'running', version = version + 1, updated_at = ? "
