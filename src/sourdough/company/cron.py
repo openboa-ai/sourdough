@@ -215,6 +215,40 @@ def _matching_cron_utc_for_wall_time(
     return min(matches) if matches else None
 
 
+def _collect_cron_day_matches(
+    sched: CronSchedule,
+    cur_date: date,
+    *,
+    tz: ZoneInfo,
+    base_utc: datetime,
+) -> list[datetime]:
+    if cur_date.month not in sched.months or not _cron_day_matches(sched, cur_date):
+        return []
+    day_matches: list[datetime] = []
+    for hr in sched.hours:
+        max_hr_utc = max(
+            datetime(
+                cur_date.year, cur_date.month, cur_date.day, hr, 59, tzinfo=tz, fold=fold
+            ).astimezone(UTC)
+            for fold in (0, 1)
+        )
+        if max_hr_utc <= base_utc:
+            continue
+        for mn in sched.minutes:
+            matched = _matching_cron_utc_for_wall_time(
+                year=cur_date.year,
+                month=cur_date.month,
+                day=cur_date.day,
+                hour=hr,
+                minute=mn,
+                tz=tz,
+                base_utc=base_utc,
+            )
+            if matched is not None:
+                day_matches.append(matched)
+    return day_matches
+
+
 def next_cron_utc(expr: str, tz_name: str, *, after_utc: datetime) -> datetime:
     """Compute next real UTC firing instant strictly after `after_utc` for `expr` in `tz_name`."""
     sched = parse_cron_expression(expr)
@@ -234,30 +268,13 @@ def next_cron_utc(expr: str, tz_name: str, *, after_utc: datetime) -> datetime:
         if not _cron_day_matches(sched, cur_date):
             cur_date += timedelta(days=1)
             continue
-        day_matches: list[datetime] = []
-        for hr in sched.hours:
-            max_hr_utc = max(
-                datetime(
-                    cur_date.year, cur_date.month, cur_date.day, hr, 59, tzinfo=tz, fold=fold
-                ).astimezone(UTC)
-                for fold in (0, 1)
-            )
-            if max_hr_utc <= base_utc:
-                continue
-            for mn in sched.minutes:
-                matched = _matching_cron_utc_for_wall_time(
-                    year=cur_date.year,
-                    month=cur_date.month,
-                    day=cur_date.day,
-                    hour=hr,
-                    minute=mn,
-                    tz=tz,
-                    base_utc=base_utc,
-                )
-                if matched is not None:
-                    day_matches.append(matched)
+        day_matches = _collect_cron_day_matches(sched, cur_date, tz=tz, base_utc=base_utc)
         if day_matches:
-            return min(day_matches)
+            # Midnight DST rollbacks can cause local date D+1 to precede D in UTC; check D+1 too.
+            next_day_matches = _collect_cron_day_matches(
+                sched, cur_date + timedelta(days=1), tz=tz, base_utc=base_utc
+            )
+            return min((*day_matches, *next_day_matches))
         cur_date += timedelta(days=1)
     raise ValidationError(
         "cron_unreachable",

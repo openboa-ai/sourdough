@@ -8,7 +8,7 @@ import tarfile
 from typing import TYPE_CHECKING
 
 from sourdough.foundation.clock import Clock, format_utc
-from sourdough.foundation.errors import PayloadTooLargeError, ValidationError
+from sourdough.foundation.errors import ConflictError, PayloadTooLargeError, ValidationError
 from sourdough.foundation.ids import generate_uuidv7_str
 from sourdough.platform.db.runtime import CompanyDatabase
 from sourdough.platform.sovereignty import get_company
@@ -17,7 +17,9 @@ if TYPE_CHECKING:
     import pathlib
 
     from sourdough.foundation.ports import BlobStore, GitProvider, SecretStore
+    from sourdough.platform.db.runtime import SqlReadHandle
 
+_BUNDLE_SCHEMA_VERSION = 1
 _EXPORT_QUERY_LIMIT = 5_000
 _EXPORT_PRECEDENTS_LIMIT = 200
 _EXPORT_BLOB_PAGE_LIMIT = 200
@@ -135,6 +137,36 @@ def _add_tar_bytes(tar: tarfile.TarFile, name: str, data: bytes) -> None:
     tar.addfile(info, io.BytesIO(data))
 
 
+def _assert_snapshot_quiescent(ro: SqlReadHandle) -> int:
+    """Enforce paused company and zero executing/unknown actions; return audit watermark."""
+    company = get_company(ro)
+    if not company.paused:
+        raise ConflictError(
+            "snapshot_requires_paused_company",
+            "Snapshot export requires company.paused == 1.",
+        )
+    active_row = ro.fetchone(
+        "SELECT COUNT(*) AS cnt FROM external_actions WHERE status IN ('executing', 'unknown');"
+    )
+    if active_row is not None and int(active_row["cnt"] or 0) > 0:
+        raise ConflictError(
+            "snapshot_has_active_external_actions",
+            "Snapshot export requires zero executing or unknown external actions.",
+        )
+    wm_row = ro.fetchone("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM audit_log;")
+    return int(wm_row["max_seq"] or 0) if wm_row is not None else 0
+
+
+def _assert_snapshot_unchanged(db: CompanyDatabase, expected_watermark: int | None) -> None:
+    with db.read_conn() as ro_after:
+        after_wm = _assert_snapshot_quiescent(ro_after)
+    if expected_watermark is not None and after_wm != expected_watermark:
+        raise ConflictError(
+            "snapshot_state_mutated_during_export",
+            "Company state changed during snapshot export; retry while paused.",
+        )
+
+
 def export_company_bundle_to_file(
     *,
     company_id: str,
@@ -157,8 +189,11 @@ def export_company_bundle_to_file(
     git_tmp = tmp_dir / f"git_{company_id}_{run_id}.tar.gz"
     snap_path = tmp_dir / f"snap_{company_id}_{run_id}.db"
 
+    snapshot_watermark: int | None = None
     with db.read_conn() as ro:
         company = get_company(ro)
+        if mode == "snapshot":
+            snapshot_watermark = _assert_snapshot_quiescent(ro)
         agents_page = ro.fetch_bounded(
             "SELECT agent_id, slug, name, role_summary, model_preference, sandbox_image, "
             "policy_json, status FROM agents ORDER BY agent_id ASC;",
@@ -167,6 +202,12 @@ def export_company_bundle_to_file(
         connectors_page = ro.fetch_bounded(
             "SELECT connector_id, slug, kind, config_json, status FROM connectors "
             "ORDER BY connector_id ASC;",
+            max_rows=_EXPORT_QUERY_LIMIT,
+        )
+        triggers_page = ro.fetch_bounded(
+            "SELECT trigger_id, owner_agent_id, connector_id, priority_lane, kind, "
+            "spec_json, pace_limits_json, status FROM triggers "
+            "WHERE status <> 'cancelled' ORDER BY trigger_id ASC;",
             max_rows=_EXPORT_QUERY_LIMIT,
         )
         secrets_page = ro.fetch_bounded(
@@ -181,11 +222,13 @@ def export_company_bundle_to_file(
         )
     agents = agents_page.items
     connectors = connectors_page.items
+    triggers = triggers_page.items
     secret_names = [str(r["name"]) for r in secrets_page.items]
     precedents = precedents_page.items
     coverage_complete = (
         agents_page.coverage_complete
         and connectors_page.coverage_complete
+        and triggers_page.coverage_complete
         and secrets_page.coverage_complete
         and precedents_page.coverage_complete
     )
@@ -211,6 +254,7 @@ def export_company_bundle_to_file(
                 if mode == "snapshot":
                     db.online_backup(snap_path)
                     CompanyDatabase.verify_snapshot_integrity(snap_path)
+                    _assert_snapshot_unchanged(db, snapshot_watermark)
                     tar.add(str(snap_path), arcname="state.db")
                 default_agent_slug = next(
                     (
@@ -221,8 +265,8 @@ def export_company_bundle_to_file(
                     ),
                     None,
                 )
-                manifest = {
-                    "format": "sourdough-bundle-v2",
+                company_doc = {
+                    "bundle_schema_version": _BUNDLE_SCHEMA_VERSION,
                     "mode": mode,
                     "exported_at": format_utc(clock.now_utc()),
                     "coverage_complete": coverage_complete,
@@ -235,14 +279,23 @@ def export_company_bundle_to_file(
                     },
                     "agents": [dict(a) for a in agents],
                     "connectors": [dict(c) for c in connectors],
+                    "triggers": [dict(t) for t in triggers],
                     "secret_names_awaiting_rebind": secret_names,
                     "taste_precedents": [dict(p) for p in precedents],
-                    "durable_blobs": durable_blobs_meta,
+                }
+                artifacts_doc = {
+                    "bundle_schema_version": _BUNDLE_SCHEMA_VERSION,
+                    "artifacts": durable_blobs_meta,
                 }
                 _add_tar_bytes(
                     tar,
-                    "manifest.json",
-                    json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8"),
+                    "company.json",
+                    json.dumps(company_doc, indent=2, sort_keys=True).encode("utf-8"),
+                )
+                _add_tar_bytes(
+                    tar,
+                    "artifacts_manifest.json",
+                    json.dumps(artifacts_doc, indent=2, sort_keys=True).encode("utf-8"),
                 )
     except BaseException:
         bundle_path.unlink(missing_ok=True)

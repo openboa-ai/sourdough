@@ -57,6 +57,13 @@ def test_cron_parser_validates_fields_steps_ranges_sunday_and_rejects_bad_inputs
         "0 9 */2 * *", "UTC", after_utc=datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
     ) == datetime(2026, 12, 3, 9, 0, tzinfo=UTC)
 
+    # Midnight DST rollback: Nov 2 00:00 (03:00Z) precedes Nov 1 23:30 (03:30Z after rollback).
+    assert next_cron_utc(
+        "0,30 0,23 * * *",
+        "America/Goose_Bay",
+        after_utc=datetime(2008, 11, 2, 2, 45, tzinfo=UTC),
+    ) == datetime(2008, 11, 2, 3, 0, tzinfo=UTC)
+
     with pytest.raises(ValidationError) as tz_err:
         validate_cron_spec({"cron": "0 9 * * *", "timezone": "Mars/Olympus"})
     assert tz_err.value.code == "invalid_timezone"
