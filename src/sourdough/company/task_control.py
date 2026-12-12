@@ -29,7 +29,7 @@ from sourdough.security.audit import append_audit_event
 from sourdough.security.proposals import cancel_pending_proposals_for_task, get_proposal
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from sourdough.foundation.ports import GitProvider
     from sourdough.foundation.scrubbing import SecretScrubber
@@ -829,6 +829,7 @@ def cancel_task_coordinated(
     branches_to_delete: list[str] | None = None,
     sandboxes_to_destroy: list[str] | None = None,
     scrubber: SecretScrubber | None = None,
+    caller_lease_check: Callable[[SqlWriteHandle], None] | None = None,
 ) -> tuple[TaskRecord, tuple[str, ...]]:
     """Three-phase cancel: fence writers -> off-lock Git probe -> atomic converge/cancel."""
     fenced_sandboxes: list[str] = []
@@ -838,6 +839,8 @@ def cancel_task_coordinated(
         now_iso = format_utc(now)
         fence_until_iso = format_utc(now + timedelta(seconds=_CANCEL_FENCE_TTL_SECONDS))
         with db.write_tx() as tx:
+            if caller_lease_check is not None:
+                caller_lease_check(tx)
             root = get_task(tx, task_id)
             if root.status == "done":
                 combined = tuple(dict.fromkeys(fenced_sandboxes))
@@ -867,6 +870,8 @@ def cancel_task_coordinated(
 
         try:
             with db.write_tx() as tx:
+                if caller_lease_check is not None:
+                    caller_lease_check(tx)
                 _assert_cancel_fence_intact_in_tx(
                     tx,
                     task_id=task_id,

@@ -366,8 +366,16 @@ def test_task_and_session_tools_lifecycle_attestation_wait_and_egress_lock(tmp_p
             assert len(agents_out.payload["agents"]) == 2  # type: ignore[arg-type]
             with pytest.raises(ValidationError):
                 await t_create.execute(ctx, {"title": "Bad", "spinoff": "false"})
+            with pytest.raises(ValidationError, match="acceptance_criteria"):
+                await t_create.execute(ctx, {"title": "No criteria", "acceptance_criteria": "   "})
             child_t = await t_create.execute(
-                ctx, {"title": "Subtask", "description": "Work", "owner_agent_id": rev.agent_id}
+                ctx,
+                {
+                    "title": "Subtask",
+                    "description": "Work",
+                    "acceptance_criteria": "Unit checks pass on subtask branch.",
+                    "owner_agent_id": rev.agent_id,
+                },
             )
             child_tid = str(child_t.payload["task_id"])
             q_all = await t_query.execute(ctx, {"limit": 10})

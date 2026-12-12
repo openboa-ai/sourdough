@@ -83,6 +83,11 @@ class TaskCreateTool(BaseCompanyTool):
         title = str_arg(arguments, "title")
         desc = str_arg(arguments, "description", "")
         criteria = opt_str_arg(arguments, "acceptance_criteria")
+        if criteria is None:
+            raise ValidationError(
+                "missing_acceptance_criteria",
+                "task_create requires non-empty verifiable acceptance_criteria.",
+            )
         owner_id = opt_str_arg(arguments, "owner_agent_id") or ctx.agent_id
         review_branch = opt_str_arg(arguments, "review_branch")
 
@@ -268,6 +273,9 @@ class TaskCancelTool(BaseCompanyTool):
                 branches_to_delete=branches,
                 sandboxes_to_destroy=sandboxes,
                 scrubber=self.deps.scrubber,
+                caller_lease_check=lambda tx: assert_live_session_lease(
+                    tx, ctx, clock=self.deps.clock
+                ),
             )
         finally:
             for branch in dict.fromkeys(branches):
