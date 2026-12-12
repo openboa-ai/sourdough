@@ -343,13 +343,15 @@ class CompanyNodeSupervisor:
         month_prefix = month_str[:7]
         company = get_company(tx)
 
+        monthly_dedupe_key = f"critical:operating_budget.monthly_exhausted:{month_prefix}"
         tx.execute(
             "UPDATE findings SET status = 'dismissed', resolved_at = ?, updated_at = ? "
             "WHERE status = 'open' "
             "AND dedupe_key LIKE 'critical:operating_budget.monthly_exhausted:%' "
             "AND dedupe_key <> ?;",
-            (now_iso, now_iso, f"critical:operating_budget.monthly_exhausted:{month_prefix}"),
+            (now_iso, now_iso, monthly_dedupe_key),
         )
+        monthly_exhausted = False
         if company.policy.monthly_budget_micros is not None:
             m_win = get_budget_window(
                 tx,
@@ -359,6 +361,7 @@ class CompanyNodeSupervisor:
                 scope_ref="",
             )
             if m_win.spent_micros >= company.policy.monthly_budget_micros:
+                monthly_exhausted = True
                 cap_micros = company.policy.monthly_budget_micros
                 record_finding(
                     tx,
@@ -366,10 +369,16 @@ class CompanyNodeSupervisor:
                     title=f"Monthly operating budget reached ({month_prefix})",
                     summary=f"Spent {m_win.spent_micros} of {cap_micros} micros.",
                     evidence_refs=(f"budget_window:monthly:{month_str}",),
-                    dedupe_key=f"critical:operating_budget.monthly_exhausted:{month_prefix}",
+                    dedupe_key=monthly_dedupe_key,
                     dedupe_across_resolved=True,
                     clock=self._clock,
                 )
+        if not monthly_exhausted:
+            tx.execute(
+                "UPDATE findings SET status = 'dismissed', resolved_at = ?, updated_at = ? "
+                "WHERE status = 'open' AND dedupe_key = ?;",
+                (now_iso, now_iso, monthly_dedupe_key),
+            )
 
         cursor_tid = ""
         while True:
