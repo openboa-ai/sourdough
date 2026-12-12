@@ -22,6 +22,10 @@ from sourdough.platform.sovereignty import insert_company_bootstrap
 
 if TYPE_CHECKING:
     import pathlib
+    from collections.abc import Mapping, Sequence
+
+    from sourdough.foundation.types import CoverageResult
+    from sourdough.platform.db.runtime import SqlParam
 
 
 def test_presence_priority_states_and_briefing_coverage(tmp_path: pathlib.Path) -> None:
@@ -362,5 +366,212 @@ def test_first_time_briefing_7d_default_deadlock_stability_and_agent_budget_wind
             assert agent_wins[0]["daily_operating_budget_micros"] == 500_000
             assert agent_wins[0]["daily_operating_spent_micros"] == 450_000
             assert agent_wins[0]["daily_operating_reserved_micros"] == 10_000
+    finally:
+        db.close()
+
+
+def test_presence_and_briefing_consistent_wal_read_snapshot(tmp_path: pathlib.Path) -> None:
+    """Mid-projection WAL commits MUST NOT produce a torn `quiet` state on `read_conn()`."""
+    from sourdough.platform.db.runtime import SqlReadHandle
+
+    cid = new_id("company")
+    clock = FixedClock(datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC))
+    now_iso = format_utc(clock.now_utc())
+    db = CompanyDatabase(tmp_path / "companies" / cid)
+    try:
+        agt_id = new_id("agent")
+        tsk_id = new_id("task")
+        ses_id = new_id("session")
+        with db.write_tx() as tx:
+            _, owner, _ = insert_company_bootstrap(
+                tx,
+                company_id=cid,
+                slug="acme",
+                name="Acme",
+                policy=CompanyPolicy(),
+                node_public_key_ed25519="node-pub",
+                owner_recovery_key_sha256=sha256_hex("rec-pub"),
+                owner_display_name="Founder",
+                owner_device_name="Laptop",
+                owner_device_kind="browser",
+                owner_public_key_ed25519="owner-pub",
+                relay_url=None,
+                clock=clock,
+            )
+            tx.execute(
+                "INSERT INTO agents (agent_id, slug, name, role_summary, status, model_preference, "
+                "policy_json, version, created_at, updated_at) "
+                "VALUES (?, 'ops', 'Ops', '', 'active', 'm1', '{}', 1, ?, ?);",
+                (agt_id, now_iso, now_iso),
+            )
+            tx.execute(
+                "INSERT INTO tasks (task_id, title, description, status, priority_lane, "
+                "owner_agent_id, git_branch, base_commit_sha, version, created_at, updated_at) "
+                "VALUES (?, 'Ship', '', 'running', 2, ?, 'task/t1', ?, 1, ?, ?);",
+                (tsk_id, agt_id, "a" * 40, now_iso, now_iso),
+            )
+            tx.execute(
+                "INSERT INTO sessions (session_id, task_id, agent_id, status, isolation_scope, "
+                "priority_lane, depth, created_at, updated_at) "
+                "VALUES (?, ?, ?, 'running', 'standard', 2, 0, ?, ?);",
+                (ses_id, tsk_id, agt_id, now_iso, now_iso),
+            )
+
+        committed = False
+
+        class _RacingReadHandle(SqlReadHandle):
+            def fetch_bounded(
+                self,
+                sql: str,
+                params: Sequence[SqlParam] | Mapping[str, SqlParam] = (),
+                *,
+                max_rows: int,
+            ) -> CoverageResult[dict[str, SqlParam]]:
+                nonlocal committed
+                res = super().fetch_bounded(sql, params, max_rows=max_rows)
+                if not committed and "FROM proposals" in sql:
+                    committed = True
+                    with db.write_tx() as wtx:
+                        wtx.execute(
+                            "INSERT INTO proposals (proposal_id, task_id, session_id, stop_kind, "
+                            "action_kind, required_role, summary, proposed_action_json, "
+                            "payload_sha256, status, expires_at, created_at) "
+                            "VALUES (?, ?, ?, 'authority_expansion', 'gated_merge', 'operator', "
+                            "'Approve', '{}', ?, 'pending', ?, ?);",
+                            (
+                                new_id("proposal"),
+                                tsk_id,
+                                ses_id,
+                                "b" * 64,
+                                format_utc(clock.now_utc() + timedelta(hours=1)),
+                                now_iso,
+                            ),
+                        )
+                        wtx.execute(
+                            "UPDATE tasks SET status = 'waiting_human' WHERE task_id = ?;",
+                            (tsk_id,),
+                        )
+                        wtx.execute(
+                            "UPDATE sessions SET status = 'waiting_proposal' WHERE session_id = ?;",
+                            (ses_id,),
+                        )
+                return res
+
+        with db.read_conn() as ro:
+            racing = _RacingReadHandle(ro._conn)
+            snap_before = compute_presence(racing, clock=clock)
+            assert committed is True
+            # Must stay pinned to the pre-write WAL snapshot (working), NEVER torn quiet!
+            assert snap_before.presence == "working"
+            assert snap_before.working_sessions_count == 1
+            assert ro._conn.in_transaction is False
+
+            # Next read on the same connection observes the post-write snapshot cleanly.
+            snap_after = compute_presence(ro, clock=clock)
+            assert snap_after.presence == "waiting_on_you"
+            assert "pending_proposals" in snap_after.reasons
+            assert ro._conn.in_transaction is False
+
+            # Nested read_snapshot inside compute_briefing exits cleanly with no open tx.
+            briefing = compute_briefing(ro, member_id=owner.member_id, clock=clock)
+            assert briefing["presence"] == "waiting_on_you"
+            assert ro._conn.in_transaction is False
+    finally:
+        db.close()
+
+
+def test_briefing_retry_lookup_uses_materialized_cte_and_deduplicates_retries(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Retry stability query MUST materialize once (no correlated subquery) and avoid row bloat."""
+    cid = new_id("company")
+    clock = FixedClock(datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC))
+    now_iso = format_utc(clock.now_utc())
+    recent_iso = format_utc(clock.now_utc() - timedelta(hours=1))
+    since_iso = format_utc(clock.now_utc() - timedelta(days=7))
+    db = CompanyDatabase(tmp_path / "companies" / cid)
+    try:
+        with db.write_tx() as tx:
+            _, owner, _ = insert_company_bootstrap(
+                tx,
+                company_id=cid,
+                slug="acme",
+                name="Acme",
+                policy=CompanyPolicy(),
+                node_public_key_ed25519="node-pub",
+                owner_recovery_key_sha256=sha256_hex("rec-pub"),
+                owner_display_name="Founder",
+                owner_device_name="Laptop",
+                owner_device_kind="browser",
+                owner_public_key_ed25519="owner-pub",
+                relay_url=None,
+                clock=clock,
+            )
+            agt_id = new_id("agent")
+            t_id = new_id("task")
+            ses_id = new_id("session")
+            tx.execute(
+                "INSERT INTO agents (agent_id, slug, name, role_summary, status, model_preference, "
+                "policy_json, version, created_at, updated_at) "
+                "VALUES (?, 'ops', 'Ops', '', 'active', 'm1', '{}', 1, ?, ?);",
+                (agt_id, now_iso, now_iso),
+            )
+            tx.execute(
+                "INSERT INTO tasks (task_id, title, description, status, priority_lane, "
+                "owner_agent_id, git_branch, base_commit_sha, rollback_ref, "
+                "merge_receipt_json, human_interventions_count, completed_at, "
+                "version, created_at, updated_at) "
+                "VALUES (?, 'MultiRetry', '', 'done', 2, ?, 'task/mr', ?, ?, "
+                '\'{"checks_executed": 1, "checks_passed": 1}\', 0, ?, 1, ?, ?);',
+                (t_id, agt_id, "a" * 40, "b" * 40, recent_iso, recent_iso, recent_iso),
+            )
+            tx.execute(
+                "INSERT INTO sessions (session_id, task_id, agent_id, status, isolation_scope, "
+                "priority_lane, depth, created_at, updated_at) "
+                "VALUES (?, ?, ?, 'completed', 'standard', 2, 0, ?, ?);",
+                (ses_id, t_id, agt_id, recent_iso, recent_iso),
+            )
+            for _ in range(2):
+                tx.execute(
+                    "INSERT INTO proposals (proposal_id, task_id, session_id, stop_kind, "
+                    "action_kind, required_role, summary, proposed_action_json, payload_sha256, "
+                    "status, expires_at, created_at, resolved_at) "
+                    "VALUES (?, ?, ?, 'unresolvable_deadlock', 'deadlock_retry', 'operator', "
+                    "'Retry', '{}', ?, 'expired', ?, ?, ?);",
+                    (
+                        new_id("proposal"),
+                        t_id,
+                        ses_id,
+                        "c" * 64,
+                        now_iso,
+                        recent_iso,
+                        now_iso,
+                    ),
+                )
+
+            briefing = compute_briefing(tx, member_id=owner.member_id, clock=clock)
+            vitals = briefing["vital_signs"]
+            assert isinstance(vitals, dict)
+            stab = vitals["stability_rate"]
+            assert isinstance(stab, dict)
+            assert stab["sample_size"] == 1
+            assert stab["value"] == 0.0
+            assert stab["deadlock_retry_count"] == 2
+
+        with db.read_conn() as ro:
+            plan_rows = ro._conn.execute(
+                "EXPLAIN QUERY PLAN "
+                "WITH retry_tasks AS MATERIALIZED ("
+                "  SELECT DISTINCT task_id FROM proposals "
+                "  WHERE action_kind = 'deadlock_retry' AND created_at > ? AND created_at <= ?"
+                ") "
+                "SELECT COUNT(*) FROM tasks t "
+                "LEFT JOIN retry_tasks rt ON rt.task_id = t.task_id "
+                "WHERE t.status = 'done' AND t.completed_at > ? AND t.completed_at <= ?;",
+                (since_iso, now_iso, since_iso, now_iso),
+            ).fetchall()
+            plan_text = "\n".join(str(r["detail"]) for r in plan_rows)
+            assert "CORRELATED" not in plan_text.upper()
+            assert "MATERIALIZE retry_tasks" in plan_text
     finally:
         db.close()

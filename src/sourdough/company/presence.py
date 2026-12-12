@@ -322,35 +322,36 @@ def compute_presence(
     now_iso = format_utc(now)
     month_str = utc_month_start_str(now)
     month_prefix = month_str[:7]
-    reasons, queue, truncated = _collect_waiting_reasons_and_queue(
-        handle,
-        month_str=month_str,
-        month_prefix=month_prefix,
-    )
+    with handle.read_snapshot() as snap:
+        reasons, queue, truncated = _collect_waiting_reasons_and_queue(
+            snap,
+            month_str=month_str,
+            month_prefix=month_prefix,
+        )
 
-    # Evaluate Working counts
-    run_row = handle.fetchone(
-        "SELECT COUNT(*) AS c FROM sessions s JOIN agents a ON a.agent_id = s.agent_id "
-        "WHERE a.status = 'active' AND ("
-        "  s.status = 'running' "
-        "  OR (s.status = 'queued' AND (s.not_before_at IS NULL OR s.not_before_at <= ?))"
-        ");",
-        (now_iso,),
-    )
-    working_sessions = int(run_row["c"] or 0) if run_row is not None else 0
+        # Evaluate Working counts within the exact same WAL snapshot.
+        run_row = snap.fetchone(
+            "SELECT COUNT(*) AS c FROM sessions s JOIN agents a ON a.agent_id = s.agent_id "
+            "WHERE a.status = 'active' AND ("
+            "  s.status = 'running' "
+            "  OR (s.status = 'queued' AND (s.not_before_at IS NULL OR s.not_before_at <= ?))"
+            ");",
+            (now_iso,),
+        )
+        working_sessions = int(run_row["c"] or 0) if run_row is not None else 0
 
-    ful_row = handle.fetchone(
-        "SELECT COUNT(*) AS c FROM proposals p "
-        "JOIN tasks t ON t.task_id = p.task_id "
-        "JOIN agents a ON a.agent_id = t.owner_agent_id "
-        "WHERE p.fulfillment_status = 'pending' AND a.status = 'active';",
-    )
-    pending_fulfillments = int(ful_row["c"] or 0) if ful_row is not None else 0
+        ful_row = snap.fetchone(
+            "SELECT COUNT(*) AS c FROM proposals p "
+            "JOIN tasks t ON t.task_id = p.task_id "
+            "JOIN agents a ON a.agent_id = t.owner_agent_id "
+            "WHERE p.fulfillment_status = 'pending' AND a.status = 'active';",
+        )
+        pending_fulfillments = int(ful_row["c"] or 0) if ful_row is not None else 0
 
-    exec_row = handle.fetchone(
-        "SELECT COUNT(*) AS c FROM external_actions WHERE status = 'executing';",
-    )
-    executing_actions = int(exec_row["c"] or 0) if exec_row is not None else 0
+        exec_row = snap.fetchone(
+            "SELECT COUNT(*) AS c FROM external_actions WHERE status = 'executing';",
+        )
+        executing_actions = int(exec_row["c"] or 0) if exec_row is not None else 0
 
     dedup_reasons = tuple(dict.fromkeys(reasons))
     if dedup_reasons:
@@ -376,73 +377,74 @@ def compute_budget_summary(
     clock: Clock,
 ) -> dict[str, object]:
     """Return exact integer UTC `budget_windows` summary (`GET /budget`)."""
-    company = get_company(handle)
     now = clock.now_utc()
     day_str = utc_date_str(now)
     month_str = utc_month_start_str(now)
 
-    op_daily = get_budget_window(
-        handle, period_kind="daily", window_date=day_str, scope_kind="operating", scope_ref=""
-    )
-    op_monthly = get_budget_window(
-        handle, period_kind="monthly", window_date=month_str, scope_kind="operating", scope_ref=""
-    )
-    fin_auto_daily = get_budget_window(
-        handle,
-        period_kind="daily",
-        window_date=day_str,
-        scope_kind="autonomous_financial",
-        scope_ref="",
-    )
-    fin_auto_monthly = get_budget_window(
-        handle,
-        period_kind="monthly",
-        window_date=month_str,
-        scope_kind="autonomous_financial",
-        scope_ref="",
-    )
-    fin_appr_daily = get_budget_window(
-        handle,
-        period_kind="daily",
-        window_date=day_str,
-        scope_kind="approved_financial",
-        scope_ref="",
-    )
-    agents_page = handle.fetch_bounded(
-        "SELECT agent_id, slug, status, policy_json FROM agents ORDER BY slug ASC;",
-        max_rows=_PRESENCE_QUERY_LIMIT,
-    )
-    agent_daily_windows: list[dict[str, object]] = []
-    for row in agents_page.items:
-        agent_id = str(row["agent_id"])
-        agent_policy = _parse_agent_budget_policy(row["policy_json"])
-        ag_op = get_budget_window(
-            handle,
-            period_kind="daily",
-            window_date=day_str,
-            scope_kind="operating",
-            scope_ref=agent_id,
+    with handle.read_snapshot() as snap:
+        company = get_company(snap)
+        op_daily = get_budget_window(
+            snap, period_kind="daily", window_date=day_str, scope_kind="operating", scope_ref=""
         )
-        ag_fin = get_budget_window(
-            handle,
+        op_monthly = get_budget_window(
+            snap, period_kind="monthly", window_date=month_str, scope_kind="operating", scope_ref=""
+        )
+        fin_auto_daily = get_budget_window(
+            snap,
             period_kind="daily",
             window_date=day_str,
             scope_kind="autonomous_financial",
-            scope_ref=agent_id,
+            scope_ref="",
         )
-        agent_daily_windows.append(
-            {
-                "agent_id": agent_id,
-                "slug": str(row["slug"]),
-                "status": str(row["status"]),
-                "daily_operating_budget_micros": agent_policy.daily_operating_budget_micros,
-                "daily_operating_spent_micros": ag_op.spent_micros,
-                "daily_operating_reserved_micros": ag_op.reserved_micros,
-                "daily_financial_limit_micros": agent_policy.daily_financial_limit_micros,
-                "daily_autonomous_financial_spent_micros": ag_fin.spent_micros,
-                "daily_autonomous_financial_reserved_micros": ag_fin.reserved_micros,
-            }
+        fin_auto_monthly = get_budget_window(
+            snap,
+            period_kind="monthly",
+            window_date=month_str,
+            scope_kind="autonomous_financial",
+            scope_ref="",
         )
+        fin_appr_daily = get_budget_window(
+            snap,
+            period_kind="daily",
+            window_date=day_str,
+            scope_kind="approved_financial",
+            scope_ref="",
+        )
+        agents_page = snap.fetch_bounded(
+            "SELECT agent_id, slug, status, policy_json FROM agents ORDER BY slug ASC;",
+            max_rows=_PRESENCE_QUERY_LIMIT,
+        )
+        agent_daily_windows: list[dict[str, object]] = []
+        for row in agents_page.items:
+            agent_id = str(row["agent_id"])
+            agent_policy = _parse_agent_budget_policy(row["policy_json"])
+            ag_op = get_budget_window(
+                snap,
+                period_kind="daily",
+                window_date=day_str,
+                scope_kind="operating",
+                scope_ref=agent_id,
+            )
+            ag_fin = get_budget_window(
+                snap,
+                period_kind="daily",
+                window_date=day_str,
+                scope_kind="autonomous_financial",
+                scope_ref=agent_id,
+            )
+            agent_daily_windows.append(
+                {
+                    "agent_id": agent_id,
+                    "slug": str(row["slug"]),
+                    "status": str(row["status"]),
+                    "daily_operating_budget_micros": agent_policy.daily_operating_budget_micros,
+                    "daily_operating_spent_micros": ag_op.spent_micros,
+                    "daily_operating_reserved_micros": ag_op.reserved_micros,
+                    "daily_financial_limit_micros": agent_policy.daily_financial_limit_micros,
+                    "daily_autonomous_financial_spent_micros": ag_fin.spent_micros,
+                    "daily_autonomous_financial_reserved_micros": ag_fin.reserved_micros,
+                }
+            )
     return {
         "utc_date": day_str,
         "utc_month": month_str[:7],
@@ -471,27 +473,89 @@ def compute_briefing(
     since_override: str | None = None,
 ) -> dict[str, object]:
     """Compute `$0`-LLM deterministic structural delta & 4 honest vital signs (`GET /briefing`)."""
-    member = get_member(handle, member_id)
     now = clock.now_utc()
     now_iso = format_utc(now)
     default_since = format_utc(now - timedelta(days=_DEFAULT_BRIEFING_LOOKBACK_DAYS))
-    since_iso = (
-        _canonicalize_utc_input(since_override, field_name="since_override")
-        if since_override is not None
-        else (member.last_visited_at or default_since)
-    )
+    with handle.read_snapshot() as snap:
+        member = get_member(snap, member_id)
+        since_iso = (
+            _canonicalize_utc_input(since_override, field_name="since_override")
+            if since_override is not None
+            else (member.last_visited_at or default_since)
+        )
 
-    presence = compute_presence(handle, clock=clock)
-    budget = compute_budget_summary(handle, clock=clock)
+        presence = compute_presence(snap, clock=clock)
+        budget = compute_budget_summary(snap, clock=clock)
 
-    done_page = handle.fetch_bounded(
-        "SELECT task_id, title, priority_lane, rollback_ref, reverted_at, merge_receipt_json, "
-        "human_interventions_count, completed_at FROM tasks "
-        "WHERE status = 'done' AND completed_at > ? AND completed_at <= ? "
-        "ORDER BY completed_at DESC;",
-        (since_iso, now_iso),
-        max_rows=100,
-    )
+        done_page = snap.fetch_bounded(
+            "SELECT task_id, title, priority_lane, rollback_ref, reverted_at, merge_receipt_json, "
+            "human_interventions_count, completed_at FROM tasks "
+            "WHERE status = 'done' AND completed_at > ? AND completed_at <= ? "
+            "ORDER BY completed_at DESC;",
+            (since_iso, now_iso),
+            max_rows=100,
+        )
+        killed_page = snap.fetch_bounded(
+            "SELECT task_id, title, updated_at FROM tasks "
+            "WHERE status = 'cancelled' AND updated_at > ? AND updated_at <= ? "
+            "ORDER BY updated_at DESC;",
+            (since_iso, now_iso),
+            max_rows=50,
+        )
+        findings_page = snap.fetch_bounded(
+            "SELECT finding_id, kind, title, summary, evidence_refs_json, created_at "
+            "FROM findings WHERE status = 'open' ORDER BY created_at DESC;",
+            max_rows=50,
+        )
+        # Pre-aggregate retry task IDs once per window (O(P + T) vs O(T * P) correlated scan).
+        done_stats_row = snap.fetchone(
+            "WITH retry_tasks AS MATERIALIZED ("
+            "  SELECT DISTINCT task_id FROM proposals "
+            "  WHERE action_kind = 'deadlock_retry' AND created_at > ? AND created_at <= ?"
+            ") "
+            "SELECT "
+            "  COUNT(*) AS total_done, "
+            "  COALESCE(SUM(CASE WHEN t.human_interventions_count = 0 THEN 1 ELSE 0 END), 0) "
+            "    AS autonomous_done, "
+            "  COALESCE(SUM(CASE WHEN t.reverted_at IS NOT NULL THEN 1 ELSE 0 END), 0) "
+            "    AS reverted_count, "
+            "  COALESCE(SUM(CASE "
+            "    WHEN t.reverted_at IS NOT NULL OR rt.task_id IS NOT NULL "
+            "    THEN 1 ELSE 0 END), 0) AS unstable_done, "
+            "  COALESCE(SUM(CASE "
+            "    WHEN t.rollback_ref IS NOT NULL "
+            "     AND json_valid(t.merge_receipt_json) = 1 "
+            "     AND json_type(t.merge_receipt_json, '$.checks_executed') = 'integer' "
+            "     AND CAST(json_extract(t.merge_receipt_json, '$.checks_executed') AS INTEGER) > 0 "
+            "    THEN 1 ELSE 0 END), 0) AS verified_count "
+            "FROM tasks t "
+            "LEFT JOIN retry_tasks rt ON rt.task_id = t.task_id "
+            "WHERE t.status = 'done' AND t.completed_at > ? AND t.completed_at <= ?;",
+            (since_iso, now_iso, since_iso, now_iso),
+        )
+        window_reverts_row = snap.fetchone(
+            "SELECT COUNT(*) AS c FROM tasks "
+            "WHERE reverted_at IS NOT NULL AND reverted_at > ? AND reverted_at <= ?;",
+            (since_iso, now_iso),
+        )
+        prop_count_row = snap.fetchone(
+            "SELECT "
+            "  COUNT(*) AS c, "
+            "  COALESCE(SUM(CASE WHEN action_kind = 'deadlock_retry' THEN 1 ELSE 0 END), 0) "
+            "    AS deadlock_retries "
+            "FROM proposals WHERE created_at > ? AND created_at <= ?;",
+            (since_iso, now_iso),
+        )
+        spend_row = snap.fetchone(
+            "SELECT COALESCE(SUM(cost_micros), 0) AS s FROM audit_log "
+            "WHERE event_name IN ("
+            "  'spend.operating.settled', "
+            "  'spend.sandbox.settled', "
+            "  'spend.crash_conservative_settle'"
+            ") AND created_at > ? AND created_at <= ?;",
+            (since_iso, now_iso),
+        )
+
     done_rows = done_page.items
     check_verified: list[dict[str, object]] = []
     unchecked_merges: list[dict[str, object]] = []
@@ -527,44 +591,6 @@ def compute_briefing(
             if isinstance(aref, dict)
         )
 
-    killed_page = handle.fetch_bounded(
-        "SELECT task_id, title, updated_at FROM tasks "
-        "WHERE status = 'cancelled' AND updated_at > ? AND updated_at <= ? "
-        "ORDER BY updated_at DESC;",
-        (since_iso, now_iso),
-        max_rows=50,
-    )
-    findings_page = handle.fetch_bounded(
-        "SELECT finding_id, kind, title, summary, evidence_refs_json, created_at "
-        "FROM findings WHERE status = 'open' ORDER BY created_at DESC;",
-        max_rows=50,
-    )
-    # Full-window SQL counts keep vital signs exact even when displayed done tasks cap at 100.
-    done_stats_row = handle.fetchone(
-        "SELECT "
-        "  COUNT(*) AS total_done, "
-        "  COALESCE(SUM(CASE WHEN human_interventions_count = 0 THEN 1 ELSE 0 END), 0) "
-        "    AS autonomous_done, "
-        "  COALESCE(SUM(CASE WHEN reverted_at IS NOT NULL THEN 1 ELSE 0 END), 0) "
-        "    AS reverted_count, "
-        "  COALESCE(SUM(CASE "
-        "    WHEN reverted_at IS NOT NULL OR EXISTS ("
-        "      SELECT 1 FROM proposals p "
-        "      WHERE p.task_id = tasks.task_id "
-        "        AND p.action_kind = 'deadlock_retry' "
-        "        AND p.created_at > ? AND p.created_at <= ?"
-        "    ) "
-        "    THEN 1 ELSE 0 END), 0) AS unstable_done, "
-        "  COALESCE(SUM(CASE "
-        "    WHEN rollback_ref IS NOT NULL "
-        "     AND json_valid(merge_receipt_json) = 1 "
-        "     AND json_type(merge_receipt_json, '$.checks_executed') = 'integer' "
-        "     AND CAST(json_extract(merge_receipt_json, '$.checks_executed') AS INTEGER) > 0 "
-        "    THEN 1 ELSE 0 END), 0) AS verified_count "
-        "FROM tasks "
-        "WHERE status = 'done' AND completed_at > ? AND completed_at <= ?;",
-        (since_iso, now_iso, since_iso, now_iso),
-    )
     total_done = int(done_stats_row["total_done"] or 0) if done_stats_row is not None else 0
     autonomous_done = (
         int(done_stats_row["autonomous_done"] or 0) if done_stats_row is not None else 0
@@ -573,37 +599,15 @@ def compute_briefing(
     unstable_done = int(done_stats_row["unstable_done"] or 0) if done_stats_row is not None else 0
     verified_count = int(done_stats_row["verified_count"] or 0) if done_stats_row is not None else 0
 
-    window_reverts_row = handle.fetchone(
-        "SELECT COUNT(*) AS c FROM tasks "
-        "WHERE reverted_at IS NOT NULL AND reverted_at > ? AND reverted_at <= ?;",
-        (since_iso, now_iso),
-    )
     window_reverts_count = (
         int(window_reverts_row["c"] or 0) if window_reverts_row is not None else 0
     )
     prior_cohort_reverts = max(0, window_reverts_count - reverted_count)
     effective_instability = unstable_done + prior_cohort_reverts
 
-    prop_count_row = handle.fetchone(
-        "SELECT "
-        "  COUNT(*) AS c, "
-        "  COALESCE(SUM(CASE WHEN action_kind = 'deadlock_retry' THEN 1 ELSE 0 END), 0) "
-        "    AS deadlock_retries "
-        "FROM proposals WHERE created_at > ? AND created_at <= ?;",
-        (since_iso, now_iso),
-    )
     proposals_in_window = int(prop_count_row["c"] or 0) if prop_count_row is not None else 0
     deadlock_retry_count = (
         int(prop_count_row["deadlock_retries"] or 0) if prop_count_row is not None else 0
-    )
-    spend_row = handle.fetchone(
-        "SELECT COALESCE(SUM(cost_micros), 0) AS s FROM audit_log "
-        "WHERE event_name IN ("
-        "  'spend.operating.settled', "
-        "  'spend.sandbox.settled', "
-        "  'spend.crash_conservative_settle'"
-        ") AND created_at > ? AND created_at <= ?;",
-        (since_iso, now_iso),
     )
     window_spend_micros = int(spend_row["s"] or 0) if spend_row is not None else 0
 
