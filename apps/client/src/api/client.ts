@@ -402,9 +402,11 @@ export class SovereignApiClient {
     return parseBriefing(await this.companyGet(companyId, "briefing", signal));
   }
 
-  async ackBriefing(companyId: string): Promise<string> {
+  async ackBriefing(companyId: string, ackAt?: string): Promise<string> {
     return readString(
-      await this.companyPost(companyId, "briefing/ack", { body: {} }),
+      await this.companyPost(companyId, "briefing/ack", {
+        body: ackAt ? { ack_at: ackAt } : {},
+      }),
       "last_visited_at",
     );
   }

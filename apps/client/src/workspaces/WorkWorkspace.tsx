@@ -21,19 +21,21 @@ import type { SessionEventItem, SessionItem, TaskItem, TriggerItem } from "../ap
 import { formatMicrosUsd, formatUtcShort } from "../state/format";
 import { useSovereignNode } from "../state/nodeStore";
 
-interface WorkCursorList<T> {
-  readonly items: readonly T[];
-  readonly isPending: boolean;
-  readonly isError: boolean;
-  readonly error: Error | null;
-  readonly hasMore: boolean;
-  readonly loadingMore: boolean;
-  readonly refetch: () => void;
-  readonly loadMore: () => void;
-}
-
 const INITIAL_CURSOR: string | null = null;
 const EMPTY_PAGE = { items: [], next_cursor: null, has_more: false } as const;
+const TASK_TONE: Readonly<Record<string, "success" | "warning" | "danger" | "neutral">> = {
+  done: "success",
+  waiting_human: "warning",
+  blocked: "warning",
+  cancelled: "danger",
+};
+const SESSION_TONE: Readonly<Record<string, "success" | "warning" | "danger" | "neutral">> = {
+  completed: "success",
+  waiting_proposal: "warning",
+  waiting_async: "warning",
+  failed: "danger",
+  cancelled: "danger",
+};
 
 function useWorkCursorList<T>(
   companyId: string | null,
@@ -43,7 +45,7 @@ function useWorkCursorList<T>(
     cid: string,
     opts: { cursor: string | null; limit: number; signal: AbortSignal },
   ) => Promise<CursorPage<T>>,
-): WorkCursorList<T> {
+) {
   const query = useInfiniteQuery({
     queryKey,
     enabled: enabled && companyId !== null,
@@ -65,6 +67,7 @@ function useWorkCursorList<T>(
     loadMore: () => void query.fetchNextPage(),
   };
 }
+type WorkCursorList<T> = ReturnType<typeof useWorkCursorList<T>>;
 
 function WorkQueryGate<T>(p: {
   readonly query: WorkCursorList<T>;
@@ -82,25 +85,23 @@ function WorkQueryGate<T>(p: {
           </Button>
         }
       >
-        {p.query.error?.message ?? `Failed to load ${p.label} from Sovereign Node.`}
+        {p.query.error?.message ?? `Failed to load ${p.label}.`}
       </Notice>
     );
   }
-  if (p.query.isPending) {
-    return (
-      <Surface variant="raised" className="sd-panel">
-        <Text variant="meta">{`Loading ${p.label}…`}</Text>
-      </Surface>
-    );
-  }
-  return <>{p.children}</>;
+  return p.query.isPending ? (
+    <Surface variant="raised" className="sd-panel">
+      <Text variant="meta">{`Loading ${p.label}…`}</Text>
+    </Surface>
+  ) : (
+    <>{p.children}</>
+  );
 }
 
 function WorkPaginationFooter<T>(p: { readonly query: WorkCursorList<T>; readonly label: string }) {
-  if (!p.query.hasMore) return null;
-  return (
+  return p.query.hasMore ? (
     <Inline justify="between" align="center" wrap gap={8}>
-      <Text variant="meta">{`Partial coverage: more ${p.label} available.`}</Text>
+      <Text variant="meta">{`More ${p.label} available.`}</Text>
       <Button
         emphasis="quiet"
         size="compact"
@@ -110,15 +111,10 @@ function WorkPaginationFooter<T>(p: { readonly query: WorkCursorList<T>; readonl
         {`Load more ${p.label}`}
       </Button>
     </Inline>
-  );
+  ) : null;
 }
 
-function taskTone(status: string): "success" | "warning" | "danger" | "neutral" {
-  if (status === "done") return "success";
-  if (status === "waiting_human" || status === "blocked") return "warning";
-  if (status === "cancelled") return "danger";
-  return "neutral";
-}
+const taskTone = (s: string) => TASK_TONE[s] ?? "neutral";
 
 function TasksTab(p: {
   readonly tasksQ: WorkCursorList<TaskItem>;
@@ -131,7 +127,6 @@ function TasksTab(p: {
   const [steerTaskId, setSteerTaskId] = useState<string | null>(null);
   const [steerText, setSteerText] = useState("");
   const [steerBusy, setSteerBusy] = useState(false);
-
   const submitSteer = async () => {
     if (steerBusy || !steerTaskId || !steerText.trim()) return;
     setSteerBusy(true);
@@ -144,7 +139,6 @@ function TasksTab(p: {
       setSteerBusy(false);
     }
   };
-
   return (
     <Stack gap={12}>
       {steerTaskId ? (
@@ -173,7 +167,6 @@ function TasksTab(p: {
           </Inline>
         </Surface>
       ) : null}
-
       <Surface variant="raised" className="sd-panel">
         {p.tasksQ.items.length === 0 ? (
           <EmptyResult
@@ -235,24 +228,11 @@ function TasksTab(p: {
   );
 }
 
-function sessionTone(status: string): "success" | "warning" | "danger" | "neutral" {
-  if (status === "completed") return "success";
-  if (status === "waiting_proposal" || status === "waiting_async") return "warning";
-  if (status === "failed" || status === "cancelled") return "danger";
-  return "neutral";
-}
+const sessionTone = (s: string) => SESSION_TONE[s] ?? "neutral";
+const shortSessionLabel = (id: string) =>
+  id.length <= 16 ? id : `${id.slice(0, 8)}…${id.slice(-6)}`;
 
-function shortSessionLabel(sessionId: string): string {
-  if (sessionId.length <= 16) return sessionId;
-  return `${sessionId.slice(0, 8)}…${sessionId.slice(-6)}`;
-}
-
-function SessionsTab({
-  sessionsQ,
-  selectedSessionId,
-  eventsQ,
-  onSelectSession,
-}: {
+function SessionsTab(p: {
   readonly sessionsQ: WorkCursorList<SessionItem>;
   readonly selectedSessionId: string | null;
   readonly eventsQ: WorkCursorList<SessionEventItem>;
@@ -261,40 +241,39 @@ function SessionsTab({
   return (
     <div className="sd-split-pane">
       <Surface variant="raised" className="sd-panel">
-        {sessionsQ.items.length === 0 ? (
+        {p.sessionsQ.items.length === 0 ? (
           <EmptyResult title="No sessions" description="Sessions spawn when tasks run." />
         ) : (
           <Stack gap={12}>
             <List label="Durable sessions" divided>
-              {sessionsQ.items.map((s) => (
+              {p.sessionsQ.items.map((s) => (
                 <ListRow
                   key={s.session_id}
                   title={shortSessionLabel(s.session_id)}
                   description={`${s.isolation_scope} · ${String(s.turn_count)} turns · ${formatMicrosUsd(s.cost_micros)}`}
                   inlineMeta={<Badge tone={sessionTone(s.status)}>{s.status}</Badge>}
-                  current={s.session_id === selectedSessionId}
-                  onActivate={() => onSelectSession(s.session_id)}
+                  current={s.session_id === p.selectedSessionId}
+                  onActivate={() => p.onSelectSession(s.session_id)}
                 />
               ))}
             </List>
-            <WorkPaginationFooter query={sessionsQ} label="sessions" />
+            <WorkPaginationFooter query={p.sessionsQ} label="sessions" />
           </Stack>
         )}
       </Surface>
-
       <Surface variant="raised" className="sd-panel">
         <Stack gap={8}>
           <Heading level={4}>
-            {selectedSessionId ? `Journal: ${selectedSessionId}` : "Session Journal"}
+            {p.selectedSessionId ? `Journal: ${p.selectedSessionId}` : "Session Journal"}
           </Heading>
-          {selectedSessionId === null ? (
+          {p.selectedSessionId === null ? (
             <Text variant="meta">
               Select a session to inspect append-only events (non-hijacking read order).
             </Text>
           ) : (
-            <WorkQueryGate query={eventsQ} label="session events">
+            <WorkQueryGate query={p.eventsQ} label="session events">
               <List label="Session events" divided>
-                {eventsQ.items.map((ev) => (
+                {p.eventsQ.items.map((ev) => (
                   <ListRow
                     key={`${ev.session_id}:${String(ev.event_seq)}`}
                     title={`#${String(ev.event_seq)} ${ev.event_type}`}
@@ -302,7 +281,7 @@ function SessionsTab({
                   />
                 ))}
               </List>
-              <WorkPaginationFooter query={eventsQ} label="session events" />
+              <WorkPaginationFooter query={p.eventsQ} label="session events" />
             </WorkQueryGate>
           )}
         </Stack>
@@ -311,12 +290,7 @@ function SessionsTab({
   );
 }
 
-function TriggersTab({
-  triggersQ,
-  isPaused,
-  isDisconnected,
-  onTriggerAction,
-}: {
+function TriggersTab(p: {
   readonly triggersQ: WorkCursorList<TriggerItem>;
   readonly isPaused: boolean;
   readonly isDisconnected: boolean;
@@ -324,7 +298,7 @@ function TriggersTab({
 }) {
   return (
     <Surface variant="raised" className="sd-panel">
-      {triggersQ.items.length === 0 ? (
+      {p.triggersQ.items.length === 0 ? (
         <EmptyResult
           title="No triggers configured"
           description="Default P3 learning triggers are provisioned automatically with each Agent."
@@ -332,7 +306,7 @@ function TriggersTab({
       ) : (
         <Stack gap={12}>
           <List label="Scheduled triggers" divided>
-            {triggersQ.items.map((tr) => (
+            {p.triggersQ.items.map((tr) => (
               <ListRow
                 key={tr.trigger_id}
                 title={`${tr.kind} (P${String(tr.priority_lane)}) · ${tr.trigger_id.slice(0, 14)}`}
@@ -345,17 +319,20 @@ function TriggersTab({
                     <Button
                       emphasis="soft"
                       size="compact"
-                      disabled={isPaused || isDisconnected}
-                      onClick={() => onTriggerAction(tr.trigger_id, "fire")}
+                      disabled={p.isPaused || p.isDisconnected}
+                      onClick={() => p.onTriggerAction(tr.trigger_id, "fire")}
                     >
                       Fire
                     </Button>
                     <Button
                       emphasis="quiet"
                       size="compact"
-                      disabled={isDisconnected}
+                      disabled={p.isDisconnected}
                       onClick={() =>
-                        onTriggerAction(tr.trigger_id, tr.status === "active" ? "pause" : "resume")
+                        p.onTriggerAction(
+                          tr.trigger_id,
+                          tr.status === "active" ? "pause" : "resume",
+                        )
                       }
                     >
                       {tr.status === "active" ? "Pause" : "Resume"}
@@ -365,7 +342,7 @@ function TriggersTab({
               />
             ))}
           </List>
-          <WorkPaginationFooter query={triggersQ} label="triggers" />
+          <WorkPaginationFooter query={p.triggersQ} label="triggers" />
         </Stack>
       )}
     </Surface>
@@ -377,11 +354,9 @@ export function WorkWorkspace() {
   const [tab, setTab] = useState("tasks");
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [workNotice, setWorkNotice] = useState<string | null>(null);
-
   const companyId = activeCompany?.company_id ?? null;
   const isPaused = activeCompany?.paused ?? false;
   const isDisconnected = connectionStatus === "disconnected";
-
   const tasksQ = useWorkCursorList<TaskItem>(
     companyId,
     ["company", companyId, "tasks"],
@@ -409,16 +384,14 @@ export function WorkWorkspace() {
     true,
     (c, o) => client.listTriggers(c, o),
   );
-
   if (!activeCompany) {
     return <EmptyResult title="No active company" description="Select a company to view work." />;
   }
-
   const runWorkAction = (promise: Promise<unknown>, fallback: string) =>
     void promise
       .then(() => refreshAll())
       .catch((err: unknown) => setWorkNotice(err instanceof Error ? err.message : fallback));
-
+  const cid = activeCompany.company_id;
   return (
     <Stack gap={16} className="sd-surface-stack">
       {workNotice ? (
@@ -426,7 +399,6 @@ export function WorkWorkspace() {
           {workNotice}
         </Notice>
       ) : null}
-
       <Tabs
         label="Work views"
         value={tab}
@@ -445,7 +417,7 @@ export function WorkWorkspace() {
                   onSteer={async (taskId, message) => {
                     setWorkNotice(null);
                     try {
-                      await client.steerTask(activeCompany.company_id, taskId, message);
+                      await client.steerTask(cid, taskId, message);
                       await refreshAll();
                       return true;
                     } catch (err: unknown) {
@@ -453,15 +425,8 @@ export function WorkWorkspace() {
                       return false;
                     }
                   }}
-                  onCancel={(id) =>
-                    runWorkAction(client.cancelTask(activeCompany.company_id, id), "Cancel failed.")
-                  }
-                  onUndo={(id) =>
-                    runWorkAction(
-                      client.undoTask(activeCompany.company_id, id, null),
-                      "Undo failed.",
-                    )
-                  }
+                  onCancel={(id) => runWorkAction(client.cancelTask(cid, id), "Cancel failed.")}
+                  onUndo={(id) => runWorkAction(client.undoTask(cid, id, null), "Undo failed.")}
                 />
               </WorkQueryGate>
             ),
@@ -492,10 +457,7 @@ export function WorkWorkspace() {
                   isPaused={isPaused}
                   isDisconnected={isDisconnected}
                   onTriggerAction={(id, action) =>
-                    runWorkAction(
-                      client.triggerAction(activeCompany.company_id, id, action),
-                      "Trigger action failed.",
-                    )
+                    runWorkAction(client.triggerAction(cid, id, action), "Trigger action failed.")
                   }
                 />
               </WorkQueryGate>
