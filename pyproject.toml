@@ -41,6 +41,9 @@ dev = [
     "types-PyYAML>=6.0",
 ]
 
+[project.scripts]
+sourdough-server = "sourdough.server:main"
+
 [tool.setuptools]
 package-dir = {"" = "src"}
 

@@ -26,6 +26,11 @@ from sourdough.foundation.clock import FixedClock
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.errors import AuthorizationError, RateLimitError, ValidationError
 from sourdough.security.crypto import generate_ed25519_keypair
+from sourdough.server import (
+    _SourdoughUvicornServer,
+    build_runtime_config_from_argv,
+    build_uvicorn_config,
+)
 from tests.fakes.llm import ScriptedLlmGateway
 from tests.fakes.sandbox import InProcessSandboxProvider
 
@@ -170,3 +175,39 @@ def test_tar_extraction_rejects_symlinks_and_relay_tunnel_enforces_scope(tmp_pat
         await node.graceful_shutdown()
 
     asyncio.run(_run())
+
+
+def test_server_env_fallbacks_and_bounded_shutdown_signal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify deployment env var fallbacks, CLI precedence, and bounded SIGTERM shutdown."""
+    monkeypatch.setenv("SOURDOUGH_HOST", "127.0.0.1")
+    monkeypatch.setenv("SOURDOUGH_PORT", "4399")
+    monkeypatch.setenv("SOURDOUGH_DATA_DIR", str(tmp_path / "envdata"))
+    monkeypatch.setenv("SOURDOUGH_DEFAULT_RELAY_URL", "wss://env-relay.example.com/ws")
+    monkeypatch.setenv("SOURDOUGH_HOST_BOOTSTRAP_RELAY_URL", "wss://boot-relay.example.com/ws")
+
+    cfg_env, _ = build_runtime_config_from_argv([])
+    assert cfg_env.port == 4399
+    assert cfg_env.data_dir == tmp_path / "envdata"
+    assert cfg_env.default_relay_url == "wss://env-relay.example.com/ws"
+    assert cfg_env.host_bootstrap_relay_url == "wss://boot-relay.example.com/ws"
+
+    cfg_cli, _ = build_runtime_config_from_argv(
+        ["--port", "4321", "--default-relay-url", "wss://cli-relay.example.com/ws"]
+    )
+    assert cfg_cli.port == 4321
+    assert cfg_cli.default_relay_url == "wss://cli-relay.example.com/ws"
+
+    node = _build_node(tmp_path)
+    app = create_app(node)
+    uv_cfg = build_uvicorn_config(app, node.config)
+    assert uv_cfg.proxy_headers is False
+    assert uv_cfg.timeout_graceful_shutdown is not None
+    assert 1 <= uv_cfg.timeout_graceful_shutdown <= node.config.graceful_drain_seconds
+
+    server = _SourdoughUvicornServer(uv_cfg, on_exit_signal=node.request_shutdown)
+    assert node._stop_event.is_set() is False
+    server.handle_exit(15, None)
+    assert node._stop_event.is_set() is True
+    asyncio.run(node.graceful_shutdown())
