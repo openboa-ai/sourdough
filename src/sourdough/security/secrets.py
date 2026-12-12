@@ -186,6 +186,68 @@ class SecretService:
             return self._id_generator("secret").split("_", 1)[-1]
         return generate_uuidv7_str()
 
+    def _prepare_pending_secret_tx(
+        self,
+        tx: SqlWriteHandle,
+        *,
+        name: str,
+        connector_id: str | None,
+        authorize_in_tx: Callable[[SqlWriteHandle], None] | None,
+        resolve_resume_id_in_tx: Callable[[SqlWriteHandle], str | None] | None,
+        on_pending_in_tx: Callable[[SqlWriteHandle, str], None] | None,
+        on_committed_in_tx: Callable[[SqlWriteHandle, SecretRecord], None] | None,
+    ) -> tuple[SecretRecord | None, str, str, int]:
+        if authorize_in_tx is not None:
+            authorize_in_tx(tx)
+        resume_id = resolve_resume_id_in_tx(tx) if resolve_resume_id_in_tx is not None else None
+        secret_id = resume_id or self._new_secret_id()
+        handle = f"{secret_id}@v1_{self._new_handle_suffix()}"
+        now = self._clock.now_utc()
+        now_iso = format_utc(now)
+        delete_after = format_utc(now + timedelta(seconds=_PENDING_HANDLE_TTL_SECONDS))
+        pending_entry = SupersededRefEntry(handle, "pending", delete_after)
+        existing_row = (
+            tx.fetchone("SELECT * FROM secrets WHERE secret_id = ?;", (secret_id,))
+            if resume_id is not None
+            else None
+        )
+        if existing_row is not None:
+            existing = _row_to_secret(existing_row)
+            if existing.status == "active":
+                if on_committed_in_tx is not None:
+                    on_committed_in_tx(tx, existing)
+                return existing, secret_id, handle, existing.version
+            if existing.status != "pending":
+                raise ConflictError(
+                    "secret_version_conflict",
+                    f"In-flight secret '{secret_id}' transitioned to '{existing.status}'.",
+                )
+            next_sup = (*existing.superseded_refs, pending_entry)
+            tx.execute(
+                "UPDATE secrets SET superseded_refs_json = ?, updated_at = ? WHERE secret_id = ?;",
+                (_dump_superseded(next_sup), now_iso, secret_id),
+            )
+            if on_pending_in_tx is not None:
+                on_pending_in_tx(tx, secret_id)
+            return None, secret_id, handle, existing.version
+        tx.execute(
+            "INSERT INTO secrets ("
+            "secret_id, name, connector_id, status, store_ref, superseded_refs_json, "
+            "version, revoked_at, created_at, updated_at"
+            ") VALUES (?, ?, ?, 'pending', NULL, ?, 1, NULL, ?, ?);",
+            (
+                secret_id,
+                name.strip(),
+                connector_id,
+                _dump_superseded((pending_entry,)),
+                now_iso,
+                now_iso,
+            ),
+        )
+        if on_pending_in_tx is not None:
+            on_pending_in_tx(tx, secret_id)
+        return None, secret_id, handle, 1
+
     def create_secret(
         self,
         *,
@@ -196,36 +258,29 @@ class SecretService:
         trace_id: str,
         connector_id: str | None = None,
         authorize_in_tx: Callable[[SqlWriteHandle], None] | None = None,
+        resolve_resume_id_in_tx: Callable[[SqlWriteHandle], str | None] | None = None,
+        on_pending_in_tx: Callable[[SqlWriteHandle, str], None] | None = None,
         on_committed_in_tx: Callable[[SqlWriteHandle, SecretRecord], None] | None = None,
     ) -> SecretRecord:
         """Write-ahead create secret (`pending -> SecretStore.put -> active`) crash-safely."""
         if not name.strip() or not plaintext:
             raise ValidationError("invalid_secret", "Secret name and value must be non-empty.")
-        secret_id = self._new_secret_id()
-        handle = f"{secret_id}@v1_{self._new_handle_suffix()}"
-        now = self._clock.now_utc()
-        now_iso = format_utc(now)
-        delete_after = format_utc(now + timedelta(seconds=_PENDING_HANDLE_TTL_SECONDS))
-        pending_entry = (SupersededRefEntry(handle, "pending", delete_after),)
 
-        # Tx 1: write-ahead pending metadata row before touching SecretStore.
+        # Tx 1: write-ahead pending metadata row (or resume an in-flight pending row) before put().
         with self._db.write_tx() as tx:
-            if authorize_in_tx is not None:
-                authorize_in_tx(tx)
-            tx.execute(
-                "INSERT INTO secrets ("
-                "secret_id, name, connector_id, status, store_ref, superseded_refs_json, "
-                "version, revoked_at, created_at, updated_at"
-                ") VALUES (?, ?, ?, 'pending', NULL, ?, 1, NULL, ?, ?);",
-                (
-                    secret_id,
-                    name.strip(),
-                    connector_id,
-                    _dump_superseded(pending_entry),
-                    now_iso,
-                    now_iso,
-                ),
+            already_active, secret_id, handle, expected_pending_version = (
+                self._prepare_pending_secret_tx(
+                    tx,
+                    name=name,
+                    connector_id=connector_id,
+                    authorize_in_tx=authorize_in_tx,
+                    resolve_resume_id_in_tx=resolve_resume_id_in_tx,
+                    on_pending_in_tx=on_pending_in_tx,
+                    on_committed_in_tx=on_committed_in_tx,
+                )
             )
+            if already_active is not None:
+                return already_active
 
         # External vault write outside SQLite Tx.
         self._store.put(self._company_id, handle, plaintext)
@@ -244,8 +299,8 @@ class SecretService:
             updated = tx.execute(
                 "UPDATE secrets SET status = 'active', store_ref = ?, "
                 "superseded_refs_json = '[]', version = version + 1, updated_at = ? "
-                "WHERE secret_id = ? AND status = 'pending' AND version = 1;",
-                (handle, now2, secret_id),
+                "WHERE secret_id = ? AND status = 'pending' AND version = ?;",
+                (handle, now2, secret_id, expected_pending_version),
             )
             if updated != 1:
                 raced = True

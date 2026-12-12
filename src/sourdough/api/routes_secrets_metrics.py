@@ -103,12 +103,13 @@ class _IdempotentReplayError(Exception):
 
 def _lookup_secret_idempotency(
     tx: SqlWriteHandle, *, dedupe_key: str, req_sha: str, node: NodeRuntime
-) -> dict[str, object] | None:
+) -> tuple[dict[str, object] | None, str | None]:
+    """Return `(completed_receipt, pending_secret_id)` for an active API idempotency key."""
     existing = get_active_idempotency_key(
         tx, scope_kind="api", dedupe_key=dedupe_key, clock=node.clock
     )
     if existing is None:
-        return None
+        return None, None
     if existing.request_sha256 != req_sha:
         raise ConflictError(
             "idempotency_key_conflict", "Idempotency-Key reused with a different request payload."
@@ -116,8 +117,40 @@ def _lookup_secret_idempotency(
     if existing.response_json is not None:
         parsed = json.loads(existing.response_json)
         if isinstance(parsed, dict):
-            return parsed
-    return None
+            if existing.response_status is not None:
+                return parsed, None
+            pending_id = parsed.get("pending_secret_id")
+            if isinstance(pending_id, str) and pending_id:
+                return None, pending_id
+    return None, None
+
+
+def _upsert_secret_idempotency(
+    tx: SqlWriteHandle,
+    *,
+    dedupe_key: str,
+    req_sha: str,
+    response_status: int | None,
+    payload: dict[str, object],
+    node: NodeRuntime,
+) -> None:
+    payload_json = json.dumps(payload, sort_keys=True)
+    inserted = insert_idempotency_key_once(
+        tx,
+        scope_kind="api",
+        dedupe_key=dedupe_key,
+        ttl_seconds=86_400,
+        clock=node.clock,
+        request_sha256=req_sha,
+        response_status=response_status,
+        response_json=payload_json,
+    )
+    if not inserted:
+        tx.execute(
+            "UPDATE idempotency_keys SET response_status = ?, response_json = ? "
+            "WHERE scope_kind = 'api' AND dedupe_key = ?;",
+            (response_status, payload_json, dedupe_key),
+        )
 
 
 @secrets_metrics_router.get("/secrets", response_model=PagedListResponse)
@@ -159,6 +192,62 @@ async def get_secrets_route(
     return PagedListResponse(items=items, next_cursor=next_cursor, has_more=page.has_more)
 
 
+def _build_secret_idempotency_hooks(
+    *,
+    caller: AuthenticatedCaller,
+    dedupe_key: str,
+    req_sha: str,
+    node: NodeRuntime,
+) -> tuple[
+    Callable[[SqlWriteHandle], None],
+    Callable[[SqlWriteHandle], str | None],
+    Callable[[SqlWriteHandle, str], None],
+    Callable[[SqlWriteHandle, SecretRecord], None],
+]:
+    owner_guard = _make_owner_tx_guard(caller)
+
+    def _auth_and_idem(tx: SqlWriteHandle) -> None:
+        owner_guard(tx)
+        if dedupe_key:
+            replay, _ = _lookup_secret_idempotency(
+                tx, dedupe_key=dedupe_key, req_sha=req_sha, node=node
+            )
+            if replay is not None:
+                raise _IdempotentReplayError(replay)
+
+    def _resolve_resume_id(tx: SqlWriteHandle) -> str | None:
+        if not dedupe_key:
+            return None
+        _, pending_id = _lookup_secret_idempotency(
+            tx, dedupe_key=dedupe_key, req_sha=req_sha, node=node
+        )
+        return pending_id
+
+    def _record_pending(tx: SqlWriteHandle, pending_secret_id: str) -> None:
+        if dedupe_key:
+            _upsert_secret_idempotency(
+                tx,
+                dedupe_key=dedupe_key,
+                req_sha=req_sha,
+                response_status=None,
+                payload={"pending_secret_id": pending_secret_id},
+                node=node,
+            )
+
+    def _record_idem(tx: SqlWriteHandle, created: SecretRecord) -> None:
+        if dedupe_key:
+            _upsert_secret_idempotency(
+                tx,
+                dedupe_key=dedupe_key,
+                req_sha=req_sha,
+                response_status=201,
+                payload=secret_to_dict(created),
+                node=node,
+            )
+
+    return _auth_and_idem, _resolve_resume_id, _record_pending, _record_idem
+
+
 @secrets_metrics_router.post("/secrets", status_code=201)
 async def post_secret_route(
     company_id: str,
@@ -184,35 +273,14 @@ async def post_secret_route(
             else ""
         )
         if dedupe_key:
-            cached = _lookup_secret_idempotency(
+            cached, _ = _lookup_secret_idempotency(
                 tx, dedupe_key=dedupe_key, req_sha=req_sha, node=node
             )
             if cached is not None:
                 return JSONResponse(status_code=201, content=cached)
-    owner_guard = _make_owner_tx_guard(caller)
-
-    def _auth_and_idem(tx: SqlWriteHandle) -> None:
-        owner_guard(tx)
-        if dedupe_key:
-            replay = _lookup_secret_idempotency(
-                tx, dedupe_key=dedupe_key, req_sha=req_sha, node=node
-            )
-            if replay is not None:
-                raise _IdempotentReplayError(replay)
-
-    def _record_idem(tx: SqlWriteHandle, created: SecretRecord) -> None:
-        if dedupe_key:
-            insert_idempotency_key_once(
-                tx,
-                scope_kind="api",
-                dedupe_key=dedupe_key,
-                ttl_seconds=86_400,
-                clock=node.clock,
-                request_sha256=req_sha,
-                response_status=201,
-                response_json=json.dumps(secret_to_dict(created), sort_keys=True),
-            )
-
+    auth_and_idem, resolve_resume_id, record_pending, record_idem = _build_secret_idempotency_hooks(
+        caller=caller, dedupe_key=dedupe_key, req_sha=req_sha, node=node
+    )
     try:
         rec = mounted.secret_service.create_secret(
             name=body.name,
@@ -221,8 +289,10 @@ async def post_secret_route(
             actor_id=caller.member.member_id,
             device_id=caller.device.device_id,
             trace_id=ctx.trace_id,
-            authorize_in_tx=_auth_and_idem,
-            on_committed_in_tx=_record_idem,
+            authorize_in_tx=auth_and_idem,
+            resolve_resume_id_in_tx=resolve_resume_id,
+            on_pending_in_tx=record_pending,
+            on_committed_in_tx=record_idem,
         )
     except _IdempotentReplayError as replay:
         return JSONResponse(status_code=201, content=replay.payload)
