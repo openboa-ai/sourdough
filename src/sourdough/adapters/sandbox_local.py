@@ -88,16 +88,19 @@ class _PersistedSandboxMeta(BaseModel):
     containers: tuple[str, ...] = ()
 
 
-def _write_sandbox_meta(root: pathlib.Path, meta: _PersistedSandboxMeta) -> None:
-    meta_path = root / _META_FILENAME
-    tmp_path = root / f"{_META_FILENAME}.{generate_uuidv7_str()}.tmp"
+def _write_atomic_text(target: pathlib.Path, content: str) -> None:
+    tmp_path = target.parent / f"{target.name}.{generate_uuidv7_str()}.tmp"
     try:
-        tmp_path.write_text(meta.model_dump_json(), encoding="utf-8")
-        tmp_path.replace(meta_path)
+        tmp_path.write_text(content, encoding="utf-8")
+        tmp_path.replace(target)
     except OSError:
         with contextlib.suppress(OSError):
             tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _write_sandbox_meta(root: pathlib.Path, meta: _PersistedSandboxMeta) -> None:
+    _write_atomic_text(root / _META_FILENAME, meta.model_dump_json())
 
 
 def _read_sandbox_meta(root: pathlib.Path) -> _PersistedSandboxMeta | None:
@@ -110,13 +113,16 @@ def _read_sandbox_meta(root: pathlib.Path) -> _PersistedSandboxMeta | None:
         return None
 
 
-_DEFAULT_FALLBACK_CONTAINER_USER: Final[str] = "65534:65534"
+_FALLBACK_CONTAINER_UID: Final[int] = 65534
+_FALLBACK_CONTAINER_GID: Final[int] = 65534
+_DEFAULT_FALLBACK_CONTAINER_USER: Final[str] = (
+    f"{_FALLBACK_CONTAINER_UID}:{_FALLBACK_CONTAINER_GID}"
+)
 
 
 def _resolve_container_user() -> str:
     """Return non-root `uid:gid` matching host ownership, falling back to `65534:65534`."""
-    uid = os.geteuid()
-    gid = os.getegid()
+    uid, gid = os.geteuid(), os.getegid()
     return f"{uid}:{gid}" if uid > 0 else _DEFAULT_FALLBACK_CONTAINER_USER
 
 
@@ -196,20 +202,43 @@ _SANDBOX_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _XFS_UNSAFE_PATH_CHARS = frozenset({" ", "\t", "\n", "\r", "'", '"', ";", "\x00"})
 
 
+def _chmod_tree_owner_writable(root: pathlib.Path) -> None:
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        if cur.is_symlink():
+            continue
+        with contextlib.suppress(OSError):
+            cur.chmod(0o700)
+        try:
+            scandir_ctx = os.scandir(cur)
+        except OSError:
+            continue
+        with scandir_ctx as entries:
+            for entry in entries:
+                with contextlib.suppress(OSError):
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(pathlib.Path(entry.path))
+                    elif not entry.is_symlink():
+                        pathlib.Path(entry.path).chmod(0o600)
+
+
 def _rmtree_force_writable(root: pathlib.Path) -> None:
     """Recursively remove `root`, restoring owner RWX on unwritable non-symlink directories."""
-
-    def _onexc(func: Callable[..., object], raw_path: str, _exc: BaseException) -> None:
-        target = pathlib.Path(raw_path)
-        for node in (target.parent, target):
-            with contextlib.suppress(OSError):
-                if not node.is_symlink():
-                    node.chmod(0o700 if node.is_dir() else 0o600)
+    if not root.is_symlink() and root.exists():
+        _chmod_tree_owner_writable(root)
         with contextlib.suppress(OSError):
-            func(raw_path)
+            shutil.rmtree(root)
 
-    with contextlib.suppress(OSError):
-        shutil.rmtree(root, onexc=_onexc)
+
+def _grant_fallback_access(path: pathlib.Path, *, owned_mode: int, fallback_mode: int) -> None:
+    if path.is_symlink():
+        return
+    try:
+        os.chown(path, _FALLBACK_CONTAINER_UID, _FALLBACK_CONTAINER_GID, follow_symlinks=False)
+        path.chmod(owned_mode)
+    except OSError:
+        path.chmod(fallback_mode)
 
 
 def _make_workspace_tree_sandbox_writable(
@@ -217,45 +246,38 @@ def _make_workspace_tree_sandbox_writable(
     files: Mapping[str, bytes],
     synced_modes: Mapping[str, int],
 ) -> None:
-    """Grant container sandbox UID write access to `/workspace` while preserving exec bits."""
-    workspace_dir.chmod(0o777)
-    chmodded_dirs: set[pathlib.Path] = {workspace_dir}
+    """Grant fallback sandbox UID ownership (or writable fallback mode) over `/workspace`."""
+    _grant_fallback_access(workspace_dir, owned_mode=0o700, fallback_mode=0o777)
+    seen_dirs: set[pathlib.Path] = {workspace_dir}
     for rel in files:
         cur = workspace_dir
-        parts = rel.split("/")
-        for parent_part in parts[:-1]:
+        for parent_part in rel.split("/")[:-1]:
             cur = cur / parent_part
-            if cur in chmodded_dirs or cur.is_symlink() or not cur.is_dir():
+            if cur in seen_dirs or cur.is_symlink() or not cur.is_dir():
                 continue
-            cur.chmod(0o777)
-            chmodded_dirs.add(cur)
+            _grant_fallback_access(cur, owned_mode=0o700, fallback_mode=0o777)
+            seen_dirs.add(cur)
         target = workspace_dir / rel
         if not target.is_symlink() and target.is_file():
             is_exec = bool(synced_modes.get(rel, 0o644) & 0o111)
-            target.chmod(0o777 if is_exec else 0o666)
+            _grant_fallback_access(
+                target,
+                owned_mode=0o755 if is_exec else 0o644,
+                fallback_mode=0o777 if is_exec else 0o666,
+            )
 
 
 def _remove_sandbox_dir(root: pathlib.Path) -> None:
     if root.is_symlink():
         root.unlink(missing_ok=True)
         return
-    if not root.exists():
-        return
-    blobs_dir = root / "blobs"
-    if blobs_dir.exists() and not blobs_dir.is_symlink():
-        for child in blobs_dir.iterdir():
-            with contextlib.suppress(OSError):
-                if not child.is_symlink():
-                    child.chmod(0o644)
     _rmtree_force_writable(root)
 
 
 def _validate_sandbox_id(sandbox_id: str, work_root: pathlib.Path) -> pathlib.Path:
     if not _SANDBOX_ID_RE.fullmatch(sandbox_id) or ".." in sandbox_id:
         raise ValidationError("invalid_sandbox_id", f"Invalid sandbox_id: {sandbox_id!r}")
-    root_resolved = work_root.resolve()
-    candidate = (work_root / sandbox_id).resolve()
-    if candidate.parent != root_resolved:
+    if (work_root / sandbox_id).resolve().parent != work_root.resolve():
         raise ValidationError(
             "invalid_sandbox_id", f"Sandbox path escapes work_root: {sandbox_id!r}"
         )
@@ -276,9 +298,7 @@ def _find_xfs_project_quota_mount(work_root: pathlib.Path) -> str | None:
     if not mounts_file.is_file():
         return None
     resolved = str(work_root.resolve())
-    best_mp = ""
-    best_opts: set[str] = set()
-    best_fs = ""
+    best_mp, best_fs, best_opts = "", "", set[str]()
     try:
         text = mounts_file.read_text(encoding="utf-8", errors="ignore")
     except OSError:
@@ -288,18 +308,9 @@ def _find_xfs_project_quota_mount(work_root: pathlib.Path) -> str | None:
         if len(parts) < 4:
             continue
         mp = _unescape_proc_mount_path(parts[1])
-        fstype, opts_raw = parts[2], parts[3]
         if (resolved == mp or resolved.startswith(mp.rstrip("/") + "/")) and len(mp) > len(best_mp):
-            best_mp = mp
-            best_fs = fstype
-            best_opts = set(opts_raw.split(","))
-    if best_fs == "xfs" and bool(best_opts & {"prjquota", "pquota"}):
-        return best_mp
-    return None
-
-
-def _mount_has_xfs_project_quota(work_root: pathlib.Path) -> bool:
-    return _find_xfs_project_quota_mount(work_root) is not None
+            best_mp, best_fs, best_opts = mp, parts[2], set(parts[3].split(","))
+    return best_mp if best_fs == "xfs" and bool(best_opts & {"prjquota", "pquota"}) else None
 
 
 _XFS_PROJ_ID_BASE: Final[int] = 10_000
@@ -310,20 +321,23 @@ _XFS_REGISTRY_LOCK: Final[str] = ".sourdough-xfs-projects.lock"
 
 def _query_xfs_used_project_ids(mp: str) -> set[int]:
     """Query active numeric XFS project IDs on mount `mp` via `xfs_quota report`."""
-    cmd = ["xfs_quota", "-x", "-c", "report -p -n -N", mp]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=15.0, check=False)
+    res = subprocess.run(
+        ["xfs_quota", "-x", "-c", "report -p -n -N", mp],
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+        check=False,
+    )
     if res.returncode != 0:
         raise ServiceUnavailableError(
             "sandbox_disk_quota_report_failed",
             f"Failed to query active XFS project IDs on {mp}: {res.stderr.strip()[:200]}",
         )
-    used: set[int] = set()
-    for line in res.stdout.splitlines():
-        parts = line.split()
-        token = parts[0].lstrip("#") if parts else ""
-        if token.isdigit():
-            used.add(int(token))
-    return used
+    return {
+        int(tok)
+        for line in res.stdout.splitlines()
+        if (parts := line.split()) and (tok := parts[0].lstrip("#")).isdigit()
+    }
 
 
 def _load_xfs_registry(registry_path: pathlib.Path) -> dict[str, int]:
@@ -343,27 +357,15 @@ def _load_xfs_registry(registry_path: pathlib.Path) -> dict[str, int]:
 
 
 def _select_collision_free_xfs_proj_id(root_str: str, used_ids: set[int]) -> int:
-    digest = hashlib.sha256(root_str.encode("utf-8")).digest()
-    start = int.from_bytes(digest[:4], "big") % _XFS_PROJ_ID_SPAN
+    start = (
+        int.from_bytes(hashlib.sha256(root_str.encode("utf-8")).digest()[:4], "big")
+        % _XFS_PROJ_ID_SPAN
+    )
     for offset in range(_XFS_PROJ_ID_SPAN):
         candidate = _XFS_PROJ_ID_BASE + ((start + offset) % _XFS_PROJ_ID_SPAN)
         if candidate not in used_ids:
             return candidate
-    raise ServiceUnavailableError(
-        "sandbox_disk_quota_exhausted",
-        "No free XFS project quota IDs remain in configured range.",
-    )
-
-
-def _write_xfs_registry(reg_path: pathlib.Path, registry: Mapping[str, int]) -> None:
-    tmp_reg = reg_path.parent / f"{_XFS_REGISTRY_FILENAME}.{generate_uuidv7_str()}.tmp"
-    try:
-        tmp_reg.write_text(json.dumps(registry, sort_keys=True), encoding="utf-8")
-        tmp_reg.replace(reg_path)
-    except OSError:
-        with contextlib.suppress(OSError):
-            tmp_reg.unlink(missing_ok=True)
-        raise
+    raise ServiceUnavailableError("sandbox_disk_quota_exhausted", "No free XFS project IDs remain.")
 
 
 class XfsProjectQuotaEnforcer:
@@ -393,8 +395,7 @@ class XfsProjectQuotaEnforcer:
                 "Work root is not backed by an XFS prjquota/pquota mount.",
             )
         reg_path = resolved.parent / _XFS_REGISTRY_FILENAME
-        lock_path = resolved.parent / _XFS_REGISTRY_LOCK
-        with lock_path.open("a+", encoding="utf-8") as lock_fh:
+        with (resolved.parent / _XFS_REGISTRY_LOCK).open("a+", encoding="utf-8") as lock_fh:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
             registry = _load_xfs_registry(reg_path)
             proj_id = registry.get(root_str)
@@ -417,7 +418,7 @@ class XfsProjectQuotaEnforcer:
                     f"Failed to apply hard disk quota on sandbox root: {res.stderr.strip()[:200]}",
                 )
             registry[root_str] = proj_id
-            _write_xfs_registry(reg_path, registry)
+            _write_atomic_text(reg_path, json.dumps(registry, sort_keys=True))
 
 
 def _step_scandir_entry(
@@ -504,19 +505,13 @@ async def _forward_cancel_token(source: CancellationToken, target: CancellationT
     target.cancel(reason)
 
 
-_CONTAINER_ABSENT_MARKERS: Final[tuple[str, ...]] = (
-    "no such container",
-    "no such object",
-    "no container with name or id",
-)
-
-
 def _is_container_absent_stderr(rc: int | None, stderr_lower: str) -> bool:
-    if rc is None or rc == 0 or rc == 127:
+    if rc in (None, 0, 127):
         return False
-    if any(marker in stderr_lower for marker in _CONTAINER_ABSENT_MARKERS):
-        return True
-    return "container" in stderr_lower and "not found" in stderr_lower
+    return any(
+        m in stderr_lower
+        for m in ("no such container", "no such object", "no container with name or id")
+    ) or ("container" in stderr_lower and "not found" in stderr_lower)
 
 
 class LocalOciSandboxProvider:
@@ -537,15 +532,14 @@ class LocalOciSandboxProvider:
         self._work_root = work_root
         self._runtime_bin = runtime_bin
         self._isolation_mode: Literal["local_oci", "gvisor"] = isolation_mode
+        default_rt = "runsc" if isolation_mode == "gvisor" else None
         self._oci_runtime_flag: str | None = (
-            oci_runtime_flag
-            if oci_runtime_flag is not None
-            else ("runsc" if isolation_mode == "gvisor" else None)
+            oci_runtime_flag if oci_runtime_flag is not None else default_rt
         )
         self._require_hard_disk_quota = (
             require_hard_disk_quota
             if require_hard_disk_quota is not None
-            else (isolation_mode == "gvisor")
+            else isolation_mode == "gvisor"
         )
         self._require_digest_pinned_image = require_digest_pinned_image
         self._disk_quota_enforcer: DiskQuotaEnforcer = (
@@ -616,17 +610,18 @@ class LocalOciSandboxProvider:
         blobs = root / "blobs"
         tmp = root / "tmp"
         root_owned_host = os.geteuid() == 0
-        writable_dir_mode = 0o777 if root_owned_host else 0o700
         try:
             root.mkdir(parents=True, exist_ok=False)
             root.chmod(0o700)
-            for d, mode in (
-                (ws, writable_dir_mode),
-                (blobs, 0o755 if root_owned_host else 0o700),
-                (tmp, writable_dir_mode),
-            ):
+            for d in (ws, blobs, tmp):
                 d.mkdir(parents=False, exist_ok=False)
-                d.chmod(mode)
+            if root_owned_host:
+                _grant_fallback_access(ws, owned_mode=0o700, fallback_mode=0o777)
+                _grant_fallback_access(tmp, owned_mode=0o700, fallback_mode=0o777)
+                blobs.chmod(0o755)
+            else:
+                for d in (ws, blobs, tmp):
+                    d.chmod(0o700)
             if self._require_hard_disk_quota:
                 await asyncio.to_thread(
                     self._disk_quota_enforcer.apply_quota, root, spec.max_disk_bytes
@@ -915,18 +910,20 @@ class LocalOciSandboxProvider:
                 )
 
     def _collect_orphan_candidates(self) -> dict[str, tuple[str | None, float]]:
-        now_mono = time.monotonic()
-        now_wall = time.time()
+        now_mono, now_wall = time.monotonic(), time.time()
         candidates: dict[str, tuple[str | None, float]] = {
-            sbx_id: (rec.handle.company_id, now_mono - rec.created_monotonic)
-            for sbx_id, rec in list(self._sandboxes.items())
+            sid: (rec.handle.company_id, now_mono - rec.created_monotonic)
+            for sid, rec in list(self._sandboxes.items())
         }
         if not self._work_root.is_dir():
             return candidates
         for entry in sorted(self._work_root.iterdir(), key=lambda p: p.name):
-            if entry.is_symlink() or not entry.is_dir() or entry.name in candidates:
-                continue
-            if not _SANDBOX_ID_RE.fullmatch(entry.name):
+            if (
+                entry.is_symlink()
+                or not entry.is_dir()
+                or entry.name in candidates
+                or not _SANDBOX_ID_RE.fullmatch(entry.name)
+            ):
                 continue
             meta = _read_sandbox_meta(entry)
             if meta is not None:

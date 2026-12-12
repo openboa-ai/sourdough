@@ -608,11 +608,48 @@ async def test_local_oci_missing_binary_abnormal_cli_exit_xfs_collision_and_incr
     )
     assert _is_container_absent_stderr(1, "error: no such object: sd-1") is True
 
-    # 1b. Root-owned host falls back to explicit non-root 65534:65534 (never omits --user)!
+    # 1b. Root-owned host falls back to explicit non-root 65534:65534, chowns synced files,
+    #     and _rmtree_force_writable removes unreadable 0o000 nested directories on Python 3.14!
     with monkeypatch.context() as mp_root:
         mp_root.setattr(os, "geteuid", lambda: 0)
         mp_root.setattr(os, "getegid", lambda: 0)
         assert sandbox_local_mod._resolve_container_user() == "65534:65534"
+
+    chowned: list[tuple[str, int, int, bool]] = []
+
+    def _fake_chown(
+        path: object,
+        uid: int,
+        gid: int,
+        *,
+        follow_symlinks: bool = True,
+    ) -> None:
+        chowned.append((str(path), uid, gid, follow_symlinks))
+
+    ws_owned = tmp_path / "ws_owned"
+    (ws_owned / "bin").mkdir(parents=True)
+    (ws_owned / "bin" / "go.sh").write_bytes(b"#!/bin/sh\n")
+    with monkeypatch.context() as mp_chown:
+        mp_chown.setattr(os, "chown", _fake_chown)
+        sandbox_local_mod._make_workspace_tree_sandbox_writable(
+            ws_owned,
+            {"bin/go.sh": b"#!/bin/sh\n"},
+            {"bin/go.sh": 0o755},
+        )
+    assert any(
+        p.endswith("bin/go.sh") and uid == 65534 and gid == 65534 and not fl
+        for p, uid, gid, fl in chowned
+    )
+    assert (ws_owned / "bin" / "go.sh").stat().st_mode & 0o777 == 0o755
+
+    locked_tree = tmp_path / "locked_tree"
+    nested = locked_tree / "sub"
+    nested.mkdir(parents=True)
+    (nested / "secret.txt").write_text("x", encoding="utf-8")
+    (nested / "secret.txt").chmod(0o400)
+    nested.chmod(0o000)
+    sandbox_local_mod._rmtree_force_writable(locked_tree)
+    assert not locked_tree.exists()
 
     prov_missing = LocalOciSandboxProvider(
         work_root=tmp_path / "missing_rt",
