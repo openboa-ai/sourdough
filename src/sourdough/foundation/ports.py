@@ -14,6 +14,7 @@ if TYPE_CHECKING:
         ActionRisk,
         BlobTier,
         CancellationToken,
+        CursorPage,
         IsolationScope,
         JsonObject,
         LlmAdapterKind,
@@ -322,8 +323,9 @@ class BlobStore(Protocol):
         *,
         tier: BlobTier | None = None,
         limit: int = 200,
-    ) -> tuple[BlobMetadata, ...]:
-        """List stored blobs for a company within `limit`."""
+        cursor: str | None = None,
+    ) -> CursorPage[BlobMetadata]:
+        """List stored blobs for a company within `limit` with honest cursor pagination."""
 
     def reap_ephemeral(self, company_id: str, *, cutoff_utc_iso: str) -> int:
         """Delete ephemeral blobs older than `cutoff_utc_iso` and return count deleted."""
