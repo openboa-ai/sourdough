@@ -253,3 +253,61 @@ def test_blob_store_list_blobs_cursor_pagination_and_honest_truncation(
         store.list_blobs(cid, limit=0)
     with pytest.raises(ValidationError):
         store.list_blobs(cid, cursor="!!!not-valid-base64!!!")
+
+
+def test_blob_store_delete_and_reap_purge_superseded_cross_tier_generations(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Interrupted cross-tier replace must never resurrect an older generation on delete or reap."""
+    store = LocalBlobStore(tmp_path)
+    cid = new_id("company")
+
+    for mode in ("delete", "reap"):
+        bid = f"blb_cross_{mode}"
+        store.put(
+            cid,
+            b"old-artifact-v1",
+            tier="artifacts",
+            content_type="text/plain",
+            provenance="internal_workspace",
+            blob_id=bid,
+            created_at="2026-10-01T00:00:00.000000Z",
+            max_blob_bytes=1024,
+            max_company_blob_bytes=8192,
+        )
+        art_dir = tmp_path / "companies" / cid / "blobs" / "artifacts"
+        v1_meta = art_dir / f"{bid}.meta.json"
+        v1_bins = list(art_dir.glob(f"{bid}.*.bin"))
+        assert len(v1_bins) == 1
+        saved_meta = v1_meta.read_bytes()
+        saved_bin_name = v1_bins[0].name
+        saved_bin = v1_bins[0].read_bytes()
+
+        # Replace into ephemeral tier, then restore v1 pair to simulate crash before old cleanup.
+        store.put(
+            cid,
+            b"new-ephemeral-v2",
+            tier="ephemeral",
+            content_type="text/plain",
+            provenance="internal_workspace",
+            blob_id=bid,
+            created_at="2026-10-02T00:00:00.000000Z",
+            max_blob_bytes=1024,
+            max_company_blob_bytes=8192,
+        )
+        v1_meta.write_bytes(saved_meta)
+        (art_dir / saved_bin_name).write_bytes(saved_bin)
+
+        assert store.get(cid, bid)[0] == b"new-ephemeral-v2"
+
+        if mode == "delete":
+            assert store.delete(cid, bid) is True
+        else:
+            assert store.reap_ephemeral(cid, cutoff_utc_iso="2026-11-01T00:00:00.000000Z") == 1
+
+        with pytest.raises(NotFoundError):
+            store.get(cid, bid)
+        assert not v1_meta.exists()
+        assert not (art_dir / saved_bin_name).exists()
+
+    assert store.list_blobs(cid, limit=10).items == ()

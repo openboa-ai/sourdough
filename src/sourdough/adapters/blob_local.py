@@ -293,13 +293,13 @@ class LocalBlobStore:
                 staged_bin.unlink(missing_ok=True)
                 raise
 
-            # Clean up superseded files only after new metadata is durably committed.
-            if existing is not None:
-                old_bin, old_meta, _, _ = existing
-                if old_bin != staged_bin:
-                    old_bin.unlink(missing_ok=True)
-                if old_meta != meta_path:
-                    old_meta.unlink(missing_ok=True)
+            # Clean up superseded files across both tiers only after new metadata is committed.
+            self._purge_blob_files(
+                company_id,
+                chosen_id,
+                keep_bin=staged_bin,
+                keep_meta=meta_path,
+            )
 
             updated_index = [e for e in index if e.blob_id != chosen_id]
             updated_index.append(
@@ -369,17 +369,52 @@ class LocalBlobStore:
 
         return _iter_chunks(), meta
 
+    def _purge_blob_files(
+        self,
+        company_id: str,
+        blob_id: str,
+        *,
+        keep_bin: pathlib.Path | None = None,
+        keep_meta: pathlib.Path | None = None,
+        delete_last_meta: pathlib.Path | None = None,
+    ) -> None:
+        """Delete all metadata and payload generations for `blob_id` across both tiers.
+
+        When `delete_last_meta` is set, older/superseded tier pairs are removed before the
+        active winning pair so a mid-delete crash can never resurrect an older generation.
+        """
+        safe_bid = _safe_segment(blob_id, "blob_id")
+        root = self._company_blobs_dir(company_id)
+        deferred: tuple[pathlib.Path, pathlib.Path] | None = None
+
+        for tier_name in _VALID_TIERS:
+            tier_dir = root / tier_name
+            if not tier_dir.exists():
+                continue
+            meta_path = tier_dir / f"{safe_bid}.meta.json"
+            if meta_path == keep_meta or not meta_path.is_file():
+                continue
+            if delete_last_meta is not None and meta_path == delete_last_meta:
+                deferred = (tier_dir, meta_path)
+                continue
+            _unlink_meta_and_referenced_bin(tier_dir, meta_path, keep_bin=keep_bin)
+
+        if deferred is not None:
+            _unlink_meta_and_referenced_bin(deferred[0], deferred[1], keep_bin=keep_bin)
+
+        for tier_name in _VALID_TIERS:
+            _unlink_orphan_bins(root / tier_name, safe_bid, keep_bin=keep_bin)
+
     def delete(self, company_id: str, blob_id: str) -> bool:
-        """Delete a blob idempotently."""
+        """Delete a blob idempotently across both tiers without resurrecting older generations."""
         with self._lock_for(company_id):
             located = self._locate(company_id, blob_id)
             if located is None:
                 return False
-            bin_path, meta_path, _, _ = located
+            _bin_path, meta_path, _, _ = located
             index = self._load_or_rebuild_index(company_id)
             self._index_path(company_id).unlink(missing_ok=True)
-            meta_path.unlink(missing_ok=True)
-            bin_path.unlink(missing_ok=True)
+            self._purge_blob_files(company_id, blob_id, delete_last_meta=meta_path)
             updated = [e for e in index if e.blob_id != blob_id]
             self._save_index(company_id, updated)
             return True
@@ -431,9 +466,11 @@ class LocalBlobStore:
                     if meta_path.is_file():
                         if deleted == 0:
                             self._index_path(company_id).unlink(missing_ok=True)
-                        _, bin_name, _ = _meta_from_json(meta_path.read_bytes())
-                        meta_path.unlink(missing_ok=True)
-                        (root / "ephemeral" / bin_name).unlink(missing_ok=True)
+                        self._purge_blob_files(
+                            company_id,
+                            entry.blob_id,
+                            delete_last_meta=meta_path,
+                        )
                         deleted += 1
                 else:
                     remaining.append(entry)
@@ -521,6 +558,40 @@ def _decode_blob_cursor(cursor: str) -> tuple[str, str]:
     if not isinstance(created_at, str) or not isinstance(blob_id, str) or not blob_id:
         raise ValidationError("invalid_cursor", "Malformed blob pagination cursor.")
     return created_at, blob_id
+
+
+def _unlink_orphan_bins(
+    tier_dir: pathlib.Path,
+    safe_bid: str,
+    *,
+    keep_bin: pathlib.Path | None = None,
+) -> None:
+    if not tier_dir.exists():
+        return
+    for candidate in tier_dir.glob(f"{safe_bid}.*.bin"):
+        if candidate != keep_bin:
+            candidate.unlink(missing_ok=True)
+    legacy_bin = tier_dir / f"{safe_bid}.bin"
+    if legacy_bin != keep_bin:
+        legacy_bin.unlink(missing_ok=True)
+
+
+def _unlink_meta_and_referenced_bin(
+    tier_dir: pathlib.Path,
+    meta_path: pathlib.Path,
+    *,
+    keep_bin: pathlib.Path | None = None,
+) -> None:
+    ref_bin_name = ""
+    try:
+        _, ref_bin_name, _ = _meta_from_json(meta_path.read_bytes())
+    except OSError, ValidationError, InvariantViolationError:
+        ref_bin_name = ""
+    meta_path.unlink(missing_ok=True)
+    if ref_bin_name:
+        ref_bin = tier_dir / ref_bin_name
+        if ref_bin != keep_bin:
+            ref_bin.unlink(missing_ok=True)
 
 
 def _atomic_write_bytes(path: pathlib.Path, data: bytes) -> None:
