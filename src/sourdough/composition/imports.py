@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import gzip
 import io
 import json
 import pathlib
@@ -13,6 +14,11 @@ from typing import TYPE_CHECKING
 from pydantic import ValidationError as PydanticValidationError
 
 from sourdough.company.agents import create_agent
+from sourdough.company.triggers import (
+    create_trigger,
+    pause_trigger,
+    update_trigger,
+)
 from sourdough.foundation.clock import Clock, format_utc
 from sourdough.foundation.errors import (
     AuthorizationError,
@@ -27,7 +33,9 @@ from sourdough.foundation.types import (
     AgentPolicy,
     CompanyPolicy,
     ConnectorKind,
+    PriorityLane,
     Provenance,
+    TriggerKind,
     sha256_hex,
 )
 from sourdough.platform.db.runtime import CompanyDatabase, SqlWriteHandle
@@ -69,8 +77,50 @@ def _read_tar_member_bounded(
     return bytes(buf)
 
 
+class _BoundedDecompressedStream(io.RawIOBase):
+    """Streaming decompressed byte budget enforced underneath tar header/PAX parsing."""
+
+    def __init__(self, stream: io.BufferedIOBase | io.RawIOBase, *, max_bytes: int) -> None:
+        super().__init__()
+        self._stream = stream
+        self._remaining = max_bytes
+
+    def readable(self) -> bool:
+        return True
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            chunks: list[bytes] = []
+            while True:
+                piece = self._stream.read(min(_TAR_READ_CHUNK_BYTES, self._remaining + 1))
+                if not piece:
+                    break
+                if len(piece) > self._remaining:
+                    raise PayloadTooLargeError(
+                        "import_bundle_decompressed_too_large",
+                        "Decompressed import bundle exceeds maximum allowed size.",
+                    )
+                self._remaining -= len(piece)
+                chunks.append(piece)
+            return b"".join(chunks)
+        data = self._stream.read(min(size, self._remaining + 1))
+        if not data:
+            return b""
+        if len(data) > self._remaining:
+            raise PayloadTooLargeError(
+                "import_bundle_decompressed_too_large",
+                "Decompressed import bundle exceeds maximum allowed size.",
+            )
+        self._remaining -= len(data)
+        return data
+
+    def close(self) -> None:
+        self._stream.close()
+        super().close()
+
+
 def _validate_tar_member_key(member: tarfile.TarInfo, out: Mapping[str, bytes]) -> str | None:
-    if member.issym() or member.islnk() or member.isdev():
+    if member.issym() or member.islnk() or member.isdev() or member.isfifo():
         raise ValidationError(
             "unsafe_bundle_member", "Import bundle contains forbidden symlink or device."
         )
@@ -100,30 +150,35 @@ def safe_extract_tar_members(
     total_bytes = 0
     member_count = 0
     try:
-        with tarfile.open(fileobj=io.BytesIO(bundle_bytes), mode="r:gz") as tar:
-            while (member := tar.next()) is not None:
-                member_count += 1
-                if member_count > max_members:
-                    raise PayloadTooLargeError(
-                        "import_bundle_too_many_members",
-                        f"Import bundle exceeds {max_members} archive entries.",
-                    )
-                norm_key = _validate_tar_member_key(member, out)
-                if norm_key is None:
-                    continue
-                if member.size < 0 or member.size > max_total_bytes - total_bytes:
-                    raise PayloadTooLargeError(
-                        "import_bundle_decompressed_too_large",
-                        "Decompressed import bundle exceeds maximum allowed size.",
-                    )
-                fh = tar.extractfile(member)
-                if fh is not None:
-                    data = _read_tar_member_bounded(
-                        fh, remaining_budget=max_total_bytes - total_bytes
-                    )
-                    total_bytes += len(data)
-                    out[norm_key] = data
-    except (tarfile.TarError, EOFError, OSError) as exc:
+        raw_gz = gzip.GzipFile(fileobj=io.BytesIO(bundle_bytes), mode="rb")
+        bounded = _BoundedDecompressedStream(raw_gz, max_bytes=max_total_bytes)
+        try:
+            with tarfile.open(fileobj=bounded, mode="r|") as tar:
+                while (member := tar.next()) is not None:
+                    member_count += 1
+                    if member_count > max_members:
+                        raise PayloadTooLargeError(
+                            "import_bundle_too_many_members",
+                            f"Import bundle exceeds {max_members} archive entries.",
+                        )
+                    norm_key = _validate_tar_member_key(member, out)
+                    if norm_key is None:
+                        continue
+                    if member.size < 0 or member.size > max_total_bytes - total_bytes:
+                        raise PayloadTooLargeError(
+                            "import_bundle_decompressed_too_large",
+                            "Decompressed import bundle exceeds maximum allowed size.",
+                        )
+                    fh = tar.extractfile(member)
+                    if fh is not None:
+                        data = _read_tar_member_bounded(
+                            fh, remaining_budget=max_total_bytes - total_bytes
+                        )
+                        total_bytes += len(data)
+                        out[norm_key] = data
+        finally:
+            bounded.close()
+    except (tarfile.TarError, gzip.BadGzipFile, EOFError, OSError) as exc:
         raise ValidationError(
             "invalid_bundle_archive", f"Import bundle is not a valid gzip tar archive: {exc}"
         ) from exc
@@ -271,6 +326,127 @@ def _restore_declarative_agents(
     return id_map, slug_map
 
 
+def _parse_json_obj_field(
+    item: Mapping[str, object], json_key: str, obj_key: str
+) -> dict[str, object]:
+    raw_json = item.get(json_key)
+    if isinstance(raw_json, str) and raw_json.strip():
+        try:
+            parsed = json.loads(raw_json)
+        except json.JSONDecodeError as exc:
+            raise ValidationError(
+                "invalid_bundle_json", f"Malformed exported {json_key}: {exc}"
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise ValidationError("invalid_bundle_json", f"Exported {json_key} must be an object.")
+        return dict(parsed)
+    raw_obj = item.get(obj_key)
+    return dict(raw_obj) if isinstance(raw_obj, dict) else {}
+
+
+def _parse_trigger_kind(raw: object) -> TriggerKind:
+    if raw == "cron":
+        return "cron"
+    if raw == "timer":
+        return "timer"
+    if raw == "event":
+        return "event"
+    raise ValidationError("invalid_trigger_kind", f"Unsupported trigger kind: {raw!r}")
+
+
+def _parse_priority_lane(raw: object) -> PriorityLane:
+    if raw == 1:
+        return 1
+    if raw == 3:
+        return 3
+    return 2
+
+
+def _restore_single_declarative_trigger(
+    tx: SqlWriteHandle,
+    *,
+    item: Mapping[str, object],
+    agent_id_map: Mapping[str, str],
+    connector_id_map: Mapping[str, str],
+    clock: Clock,
+) -> bool:
+    status = str(item.get("status") or "active")
+    if status in {"cancelled", "fired"}:
+        return False
+    old_agent = item.get("owner_agent_id")
+    if not isinstance(old_agent, str) or old_agent not in agent_id_map:
+        return False
+    new_agent_id = agent_id_map[old_agent]
+    spec = _parse_json_obj_field(item, "spec_json", "spec")
+    pace = _parse_json_obj_field(item, "pace_limits_json", "pace_limits")
+    kind = _parse_trigger_kind(item.get("kind"))
+    if spec.get("task_template") == "learning":
+        cur_row = tx.fetchone(
+            "SELECT trigger_id, version FROM triggers WHERE owner_agent_id = ? "
+            "AND json_extract(spec_json, '$.task_template') = 'learning' LIMIT 1;",
+            (new_agent_id,),
+        )
+        if cur_row is not None:
+            tid = str(cur_row["trigger_id"])
+            update_trigger(
+                tx,
+                trigger_id=tid,
+                expected_version=int(str(cur_row["version"])),
+                spec=spec,
+                pace_limits=pace,
+                clock=clock,
+                caller_role="owner",
+            )
+            if status in {"paused", "circuit_broken"}:
+                pause_trigger(tx, trigger_id=tid, clock=clock)
+            return True
+    old_conn = item.get("connector_id")
+    new_conn = connector_id_map.get(old_conn, old_conn) if isinstance(old_conn, str) else None
+    raw_next = item.get("next_fire_at")
+    next_fire = str(raw_next) if isinstance(raw_next, str) and raw_next.strip() else None
+    if kind == "timer" and next_fire is None:
+        return False
+    created = create_trigger(
+        tx,
+        owner_agent_id=new_agent_id,
+        kind=kind,
+        priority_lane=_parse_priority_lane(item.get("priority_lane")),
+        connector_id=new_conn,
+        spec=spec,
+        pace_limits=pace,
+        next_fire_at=next_fire,
+        clock=clock,
+    )
+    if status in {"paused", "circuit_broken"}:
+        pause_trigger(tx, trigger_id=created.trigger_id, clock=clock)
+    return True
+
+
+def _restore_declarative_triggers(
+    tx: SqlWriteHandle,
+    *,
+    raw_triggers: object,
+    agent_id_map: Mapping[str, str],
+    connector_id_map: Mapping[str, str],
+    clock: Clock,
+) -> int:
+    """Restore exported operational & tuned learning triggers with remapped IDs and status."""
+    if not isinstance(raw_triggers, list):
+        return 0
+    return sum(
+        1
+        for item in raw_triggers
+        if isinstance(item, dict)
+        and _restore_single_declarative_trigger(
+            tx,
+            item=item,
+            agent_id_map=agent_id_map,
+            connector_id_map=connector_id_map,
+            clock=clock,
+        )
+    )
+
+
 def _resolve_imported_default_agent_id(
     *,
     old_default_id: str | None,
@@ -366,11 +542,18 @@ def _assert_snapshot_caller_is_owner(
 def _reset_snapshot_state_in_tx(
     tx: SqlWriteHandle,
     *,
+    expected_company_id: str,
     mounted: MountedCompany,
     caller_fp: str,
     now_iso: str,
 ) -> str:
     old_comp = get_company(tx)
+    if old_comp.company_id != expected_company_id:
+        raise ValidationError(
+            "snapshot_company_id_mismatch",
+            f"Snapshot state.db company_id '{old_comp.company_id}' does not match "
+            f"manifest company_id '{expected_company_id}'.",
+        )
     owner_check = tx.fetchone(
         "SELECT m.role, m.status FROM member_devices d "
         "JOIN members m ON m.member_id = d.member_id "
@@ -475,7 +658,11 @@ def _import_snapshot(
         now_iso = format_utc(clock.now_utc())
         with mounted.db.write_tx() as tx:
             old_pub = _reset_snapshot_state_in_tx(
-                tx, mounted=mounted, caller_fp=caller_fp, now_iso=now_iso
+                tx,
+                expected_company_id=company_id,
+                mounted=mounted,
+                caller_fp=caller_fp,
+                now_iso=now_iso,
             )
         mounted_map[company_id] = mounted
     except Exception:
@@ -619,6 +806,13 @@ def _import_declarative(
                 device_id=owner_d.device_id,
                 trace_id=trace_id,
             )
+            restored_triggers = _restore_declarative_triggers(
+                tx,
+                raw_triggers=manifest.get("triggers"),
+                agent_id_map=agent_id_map,
+                connector_id_map=conn_id_map,
+                clock=clock,
+            )
             new_default_agent_id = _resolve_imported_default_agent_id(
                 old_default_id=base_policy.default_agent_id,
                 default_agent_slug=comp_meta.get("default_agent_slug"),
@@ -652,6 +846,7 @@ def _import_declarative(
         "slug": comp.slug,
         "paused": True,
         "restored_connectors": restored_connectors,
+        "restored_triggers": restored_triggers,
         "restored_durable_blobs": restored_blobs,
         "owner_member_id": owner_m.member_id,
         "owner_recovery_private_key_ed25519": rec_kp.private_key_b64u,
