@@ -62,7 +62,7 @@ _TERMINAL_SESSION_STATUSES: Final[frozenset[str]] = frozenset({"completed", "fai
 _DESCENDANT_SCAN_CAP: Final[int] = 200
 _EXPIRED_WAIT_SWEEP_CAP: Final[int] = 500
 _DEFAULT_MAX_BLOB_BYTES: Final[int] = 128 * 1024 * 1024
-_DEFAULT_MAX_COMPANY_BLOB_BYTES: Final[int] = 1024 * 1024 * 1024
+_DEFAULT_MAX_COMPANY_BLOB_BYTES: Final[int] = 10 * 1024 * 1024 * 1024
 _JSON_OBJECT_ADAPTER: Final[TypeAdapter[dict[str, JsonValue]]] = TypeAdapter(dict[str, JsonValue])
 _JSON_VALUE_ADAPTER: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 
@@ -249,6 +249,8 @@ def transition_session_terminal(
     clock: Clock,
     expected_lease_epoch: int | None = None,
     max_child_result_bytes: int = 8192,
+    max_blob_bytes: int = _DEFAULT_MAX_BLOB_BYTES,
+    max_company_blob_bytes: int = _DEFAULT_MAX_COMPANY_BLOB_BYTES,
     scrubber: SecretScrubber | None = None,
     blob_store: BlobStore | None = None,
     company_id: str | None = None,
@@ -321,6 +323,8 @@ def transition_session_terminal(
             session_id=current.parent_session_id,
             clock=clock,
             max_child_result_bytes=max_child_result_bytes,
+            max_blob_bytes=max_blob_bytes,
+            max_company_blob_bytes=max_company_blob_bytes,
             scrubber=scrubber,
             blob_store=blob_store,
             company_id=company_id,
@@ -554,6 +558,8 @@ def evaluate_waiting_session(
     session_id: str,
     clock: Clock,
     max_child_result_bytes: int = 8192,
+    max_blob_bytes: int = _DEFAULT_MAX_BLOB_BYTES,
+    max_company_blob_bytes: int = _DEFAULT_MAX_COMPANY_BLOB_BYTES,
     scrubber: SecretScrubber | None = None,
     blob_store: BlobStore | None = None,
     company_id: str | None = None,
@@ -575,17 +581,15 @@ def evaluate_waiting_session(
     raw_until = spec.get("until_at")
     until_at = str(raw_until) if isinstance(raw_until, str) and raw_until else None
 
-    targets, ready_flags, result_provenance = inspect_wait_targets(
+    # Check readiness first without materializing or spilling blobs until the barrier will wake!
+    _probe_targets, ready_flags, _probe_prov = inspect_wait_targets(
         tx,
         waiting_session=ses,
         child_session_ids=child_sids,
         child_task_ids=child_tids,
         max_child_result_bytes=max_child_result_bytes,
         now_utc_iso=now_iso,
-        scrubber=scrubber,
-        blob_store=blob_store,
-        company_id=company_id,
-        pre_spilled_blobs=pre_spilled_blobs,
+        materialize_outputs=False,
     )
     until_ready = until_at is not None and until_at <= now_iso
     timed_out = ses.wait_expires_at is not None and ses.wait_expires_at <= now_iso
@@ -597,6 +601,21 @@ def evaluate_waiting_session(
     if not is_satisfied and not timed_out:
         return False
 
+    targets, _ready_flags2, result_provenance = inspect_wait_targets(
+        tx,
+        waiting_session=ses,
+        child_session_ids=child_sids,
+        child_task_ids=child_tids,
+        max_child_result_bytes=max_child_result_bytes,
+        max_blob_bytes=max_blob_bytes,
+        max_company_blob_bytes=max_company_blob_bytes,
+        now_utc_iso=now_iso,
+        scrubber=scrubber,
+        blob_store=blob_store,
+        company_id=company_id,
+        pre_spilled_blobs=pre_spilled_blobs,
+        materialize_outputs=True,
+    )
     wait_call_id = str(spec.get("wait_tool_call_id") or "")
     status_label = "ready" if is_satisfied else "timed_out"
     append_session_event(
@@ -630,6 +649,8 @@ def _build_spilled_child_preview(
     content_type: str,
     provenance: Provenance,
     max_child_result_bytes: int,
+    max_blob_bytes: int,
+    max_company_blob_bytes: int,
     now_utc_iso: str,
     existing_blob_id: str | None,
     blob_store: BlobStore | None,
@@ -645,8 +666,8 @@ def _build_spilled_child_preview(
             content_type=content_type,
             provenance=provenance,
             created_at=now_utc_iso,
-            max_blob_bytes=_DEFAULT_MAX_BLOB_BYTES,
-            max_company_blob_bytes=_DEFAULT_MAX_COMPANY_BLOB_BYTES,
+            max_blob_bytes=max_blob_bytes,
+            max_company_blob_bytes=max_company_blob_bytes,
         )
         blob_id = meta.blob_id
     shell: dict[str, JsonValue] = {
@@ -667,18 +688,21 @@ def _build_spilled_child_preview(
     return shell
 
 
-def _project_blind_child_output(
+def _project_schema_child_output(
     raw_text: str,
     *,
     limits_json: str | None,
+    provenance: Provenance,
     max_child_result_bytes: int,
+    max_blob_bytes: int,
+    max_company_blob_bytes: int,
     now_utc_iso: str,
     existing_blob_id: str | None,
     scrubber: SecretScrubber | None = None,
     blob_store: BlobStore | None = None,
     company_id: str | None = None,
 ) -> JsonValue:
-    """Validate and project raw `workspace_blind` child output, spilling oversized valid JSON."""
+    """Validate and project structured child output, bounding oversized payloads and errors."""
     schema = _extract_blind_output_schema(limits_json)
     parsed_raw: object = raw_text
     stripped = raw_text.strip()
@@ -688,20 +712,23 @@ def _project_blind_child_output(
         except PydanticValidationError:
             parsed_raw = raw_text
     try:
-        projected = project_workspace_blind_output(
+        projected: JsonValue = project_workspace_blind_output(
             parsed_raw,
             output_schema=schema,
             scrubber=scrubber,
         )
     except ValidationError as exc:
-        return {"projection_error": exc.code, "message": exc.message}
+        err_msg = scrubber.scrub_text(exc.message) if scrubber is not None else exc.message
+        projected = {"projection_error": exc.code, "message": err_msg}
     encoded = canonical_json_dumps(projected)
     if len(encoded.encode("utf-8")) > max_child_result_bytes:
         return _build_spilled_child_preview(
             encoded,
             content_type="application/json",
-            provenance="untrusted_external",
+            provenance=provenance,
             max_child_result_bytes=max_child_result_bytes,
+            max_blob_bytes=max_blob_bytes,
+            max_company_blob_bytes=max_company_blob_bytes,
             now_utc_iso=now_utc_iso,
             existing_blob_id=existing_blob_id,
             blob_store=blob_store,
@@ -717,17 +744,24 @@ def _format_child_session_output(
     limits_json: str | None,
     target_prov: Provenance,
     max_child_result_bytes: int,
+    max_blob_bytes: int,
+    max_company_blob_bytes: int,
     now_utc_iso: str,
     existing_blob_id: str | None,
     scrubber: SecretScrubber | None,
     blob_store: BlobStore | None,
     company_id: str | None,
 ) -> JsonValue:
-    if scope == "workspace_blind":
-        return _project_blind_child_output(
+    if scope == "workspace_blind" or (
+        scope == "read_only" and _extract_blind_output_schema(limits_json) is not None
+    ):
+        return _project_schema_child_output(
             raw_text,
             limits_json=limits_json,
+            provenance="untrusted_external" if scope == "workspace_blind" else target_prov,
             max_child_result_bytes=max_child_result_bytes,
+            max_blob_bytes=max_blob_bytes,
+            max_company_blob_bytes=max_company_blob_bytes,
             now_utc_iso=now_utc_iso,
             existing_blob_id=existing_blob_id,
             scrubber=scrubber,
@@ -741,6 +775,8 @@ def _format_child_session_output(
             content_type="text/plain; charset=utf-8",
             provenance=target_prov,
             max_child_result_bytes=max_child_result_bytes,
+            max_blob_bytes=max_blob_bytes,
+            max_company_blob_bytes=max_company_blob_bytes,
             now_utc_iso=now_utc_iso,
             existing_blob_id=existing_blob_id,
             blob_store=blob_store,
@@ -756,11 +792,14 @@ def inspect_wait_targets(
     child_session_ids: Sequence[str],
     child_task_ids: Sequence[str],
     max_child_result_bytes: int = 8192,
+    max_blob_bytes: int = _DEFAULT_MAX_BLOB_BYTES,
+    max_company_blob_bytes: int = _DEFAULT_MAX_COMPANY_BLOB_BYTES,
     now_utc_iso: str = "1970-01-01T00:00:00.000000Z",
     scrubber: SecretScrubber | None = None,
     blob_store: BlobStore | None = None,
     company_id: str | None = None,
     pre_spilled_blobs: Mapping[str, str] | None = None,
+    materialize_outputs: bool = True,
 ) -> tuple[list[dict[str, JsonValue]], list[bool], Provenance]:
     """Inspect owned direct children, enforcing barrier ownership, scope, and BlobStore spill."""
     if child_task_ids and waiting_session.isolation_scope != "standard":
@@ -796,7 +835,7 @@ def inspect_wait_targets(
         )
         target_prov: Provenance = "untrusted_external" if child_untrusted else "internal_workspace"
         output_val: JsonValue = ""
-        if ready:
+        if ready and materialize_outputs:
             raw_text, ev_blob_ref = _latest_assistant_output(tx, csid)
             pre_blob = pre_spilled_blobs.get(csid) if pre_spilled_blobs is not None else None
             output_val = _format_child_session_output(
@@ -805,6 +844,8 @@ def inspect_wait_targets(
                 limits_json=limits_json,
                 target_prov=target_prov,
                 max_child_result_bytes=max_child_result_bytes,
+                max_blob_bytes=max_blob_bytes,
+                max_company_blob_bytes=max_company_blob_bytes,
                 now_utc_iso=now_utc_iso,
                 existing_blob_id=pre_blob or ev_blob_ref,
                 scrubber=scrubber,
@@ -876,6 +917,8 @@ def sweep_expired_waiting_sessions(
     *,
     clock: Clock,
     max_child_result_bytes: int = 8192,
+    max_blob_bytes: int = _DEFAULT_MAX_BLOB_BYTES,
+    max_company_blob_bytes: int = _DEFAULT_MAX_COMPANY_BLOB_BYTES,
     scrubber: SecretScrubber | None = None,
     blob_store: BlobStore | None = None,
     company_id: str | None = None,
@@ -898,6 +941,8 @@ def sweep_expired_waiting_sessions(
             session_id=str(row["session_id"]),
             clock=clock,
             max_child_result_bytes=max_child_result_bytes,
+            max_blob_bytes=max_blob_bytes,
+            max_company_blob_bytes=max_company_blob_bytes,
             scrubber=scrubber,
             blob_store=blob_store,
             company_id=company_id,
