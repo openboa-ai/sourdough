@@ -21,7 +21,6 @@ import {
   type ApiErrorBody,
   type AuditItem,
   type BriefingResponse,
-  type CompanyPolicyDto,
   type CompanySummary,
   type ConnectorItem,
   type DeviceItem,
@@ -137,9 +136,7 @@ export class SovereignApiClient {
   }
 
   private resolveIdentity(): Promise<DeviceKeyIdentity> {
-    return this.customIdentity !== undefined
-      ? Promise.resolve(this.customIdentity)
-      : getOrCreateDeviceIdentity();
+    return this.customIdentity ? Promise.resolve(this.customIdentity) : getOrCreateDeviceIdentity();
   }
 
   private async signedHeaders(params: {
@@ -152,16 +149,16 @@ export class SovereignApiClient {
     const id = await this.resolveIdentity();
     const ts = String(Math.floor(Date.now() / 1000));
     const nonce = randomNonceB64u(16);
-    const bodyHash = await sha256Hex(params.bodyText);
-    const frame = buildCanonicalHttpPayload({
-      scope: params.scope,
-      method: params.method,
-      pathAndQuery: params.pathAndQuery,
-      timestampS: ts,
-      nonce,
-      bodySha256: bodyHash,
-    });
-    const sig = await id.signBytes(frame);
+    const sig = await id.signBytes(
+      buildCanonicalHttpPayload({
+        scope: params.scope,
+        method: params.method,
+        pathAndQuery: params.pathAndQuery,
+        timestampS: ts,
+        nonce,
+        bodySha256: await sha256Hex(params.bodyText),
+      }),
+    );
     return {
       "X-Sourdough-Key-Fingerprint": id.fingerprintSha256,
       "X-Sourdough-Timestamp": ts,
@@ -276,9 +273,7 @@ export class SovereignApiClient {
     const { fetchUrl, signedPathAndQuery } = this.normalizeRequestUrl(params.pathAndQuery);
     const bodyText = params.body !== undefined ? JSON.stringify(params.body) : "";
     const extra: Record<string, string> = { ...(params.headers ?? {}) };
-    if (params.body !== undefined) {
-      extra["Content-Type"] = "application/json";
-    }
+    if (params.body !== undefined) extra["Content-Type"] = "application/json";
     const hdrs = await this.signedHeaders({
       scope: params.scope,
       method: params.method,
@@ -302,9 +297,7 @@ export class SovereignApiClient {
         parsed = { raw: text };
       }
     }
-    if (!resp.ok) {
-      throw new SovereignApiError(resp.status, parseErrorBody(parsed, resp.status));
-    }
+    if (!resp.ok) throw new SovereignApiError(resp.status, parseErrorBody(parsed, resp.status));
     return isPlainObject(parsed) ? parsed : {};
   }
 
@@ -379,10 +372,7 @@ export class SovereignApiClient {
     readonly slug: string;
     readonly name: string;
     readonly ownerDisplayName: string;
-  }): Promise<{
-    readonly company: CompanySummary;
-    readonly ownerRecoveryPrivateKey: string;
-  }> {
+  }): Promise<{ readonly company: CompanySummary; readonly ownerRecoveryPrivateKey: string }> {
     const id = await this.resolveIdentity();
     const stepUp = await this.stepUpEnrollmentProvider(id.publicKeyB64u);
     const raw = await this.requestJson({
@@ -402,9 +392,8 @@ export class SovereignApiClient {
           : {}),
       },
     });
-    const compObj = isPlainObject(raw.company) ? raw.company : {};
     return {
-      company: parseCompanySummary(compObj),
+      company: parseCompanySummary(isPlainObject(raw.company) ? raw.company : {}),
       ownerRecoveryPrivateKey: readString(raw, "owner_recovery_private_key_ed25519"),
     };
   }
@@ -816,38 +805,48 @@ export class SovereignApiClient {
     companyId: string,
     query: string,
     signal?: AbortSignal,
-  ): Promise<readonly WorkspaceSearchHit[]> {
-    const qs = new URLSearchParams({ query }).toString();
-    const raw = await this.companyGet(companyId, `workspace/search?${qs}`, signal);
-    return readObjectList(raw, "results").map((h) => ({
-      path: readString(h, "path"),
-      line_number: readNumber(h, "line_number"),
-      snippet: readString(h, "snippet"),
-      score: readNumber(h, "score"),
-      expired: readBool(h, "expired"),
-    }));
+  ): Promise<{
+    readonly results: readonly WorkspaceSearchHit[];
+    readonly coverage_complete: boolean;
+    readonly has_more: boolean;
+  }> {
+    const raw = await this.companyGet(
+      companyId,
+      `workspace/search?${new URLSearchParams({ query }).toString()}`,
+      signal,
+    );
+    return {
+      results: readObjectList(raw, "results").map((h) => ({
+        path: readString(h, "path"),
+        line_number: readNumber(h, "line_number"),
+        snippet: readString(h, "snippet"),
+        score: readNumber(h, "score"),
+        expired: readBool(h, "expired"),
+      })),
+      coverage_complete: readBool(raw, "coverage_complete", true),
+      has_more: readBool(raw, "has_more", false),
+    };
   }
 
   async getPolicy(companyId: string, signal?: AbortSignal): Promise<PolicyEnvelope> {
     const raw = await this.companyGet(companyId, "policy", signal);
     const pol = isPlainObject(raw.policy) ? raw.policy : {};
-    const policy: CompanyPolicyDto = {
-      daily_budget_micros: readNumber(pol, "daily_budget_micros", 50_000_000),
-      monthly_budget_micros: readOptNumber(pol, "monthly_budget_micros"),
-      max_task_cost_micros: readNumber(pol, "max_task_cost_micros", 25_000_000),
-      financial_auto_limit_micros: readNumber(pol, "financial_auto_limit_micros", 0),
-      daily_financial_limit_micros: readNumber(pol, "daily_financial_limit_micros", 0),
-      monthly_financial_limit_micros: readOptNumber(pol, "monthly_financial_limit_micros"),
-      max_concurrent_sessions: readNumber(pol, "max_concurrent_sessions", 4),
-      default_agent_id: readOptString(pol, "default_agent_id"),
-      default_sandbox_image: readString(pol, "default_sandbox_image", "sourdough-sandbox:local"),
-      allowed_connectors: [...readStringList(pol, "allowed_connectors")],
-      allowed_hosts: [...readStringList(pol, "allowed_hosts")],
-    };
     return {
       company_id: readString(raw, "company_id", companyId),
       version: readNumber(raw, "version", 1),
-      policy,
+      policy: {
+        daily_budget_micros: readNumber(pol, "daily_budget_micros", 50_000_000),
+        monthly_budget_micros: readOptNumber(pol, "monthly_budget_micros"),
+        max_task_cost_micros: readNumber(pol, "max_task_cost_micros", 25_000_000),
+        financial_auto_limit_micros: readNumber(pol, "financial_auto_limit_micros", 0),
+        daily_financial_limit_micros: readNumber(pol, "daily_financial_limit_micros", 0),
+        monthly_financial_limit_micros: readOptNumber(pol, "monthly_financial_limit_micros"),
+        max_concurrent_sessions: readNumber(pol, "max_concurrent_sessions", 4),
+        default_agent_id: readOptString(pol, "default_agent_id"),
+        default_sandbox_image: readString(pol, "default_sandbox_image", "sourdough-sandbox:local"),
+        allowed_connectors: [...readStringList(pol, "allowed_connectors")],
+        allowed_hosts: [...readStringList(pol, "allowed_hosts")],
+      },
     };
   }
 
@@ -987,13 +986,9 @@ export class SovereignApiClient {
       }
       handlers.onConnected();
       await this.consumeEventStreamBody(resp.body, handlers.onEvent, signal);
-      if (!signal.aborted) {
-        handlers.onDisconnect();
-      }
+      if (!signal.aborted) handlers.onDisconnect();
     } catch {
-      if (!signal.aborted) {
-        handlers.onDisconnect();
-      }
+      if (!signal.aborted) handlers.onDisconnect();
     }
   }
 }
