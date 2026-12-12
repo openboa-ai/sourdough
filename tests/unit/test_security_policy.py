@@ -282,3 +282,27 @@ def test_policy_fail_closed_financial_evidence_overrides_slug_allowlist_and_dele
         ),
     )
     assert v_ro_allowed_exception.decision == "allow"
+
+    # 7. workspace_blind denies workspace/connector reads when scope contract omitted.
+    blind_actor = ActorContext(
+        agent_id="agt_3",
+        agent_slug="researcher",
+        isolation_scope="workspace_blind",
+        task_id="tsk_1",
+    )
+    v_blind_read = evaluate_policy(
+        comp,
+        agent_pol,
+        blind_actor,
+        ActionIntent(action_risk="read", tool_name="workspace_read", target_path="README.md"),
+    )
+    assert v_blind_read.decision == "deny"
+    assert v_blind_read.reason_code == "workspace_blind_access_denied"
+    v_blind_conn = evaluate_policy(
+        comp,
+        agent_pol,
+        blind_actor,
+        ActionIntent(action_risk="read", tool_name="fetch", connector_slug="stripe"),
+    )
+    assert v_blind_conn.decision == "deny"
+    assert v_blind_conn.reason_code == "workspace_blind_access_denied"

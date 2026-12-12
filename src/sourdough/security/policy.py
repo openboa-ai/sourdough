@@ -394,6 +394,10 @@ def evaluate_policy(
     if (
         action.allowed_isolation_scopes is not None
         and actor.isolation_scope not in action.allowed_isolation_scopes
+    ) or (
+        action.allowed_isolation_scopes is None
+        and action.action_risk != "read"
+        and actor.isolation_scope != "standard"
     ):
         return PolicyVerdict(
             decision="deny",
@@ -450,6 +454,17 @@ def _evaluate_read(
             )
         return PolicyVerdict(decision="allow", reason_code="open_web_workspace_blind_allowed")
 
+    if actor.isolation_scope == "workspace_blind" and (
+        action.allowed_isolation_scopes is None
+        or action.target_path is not None
+        or _has_connector_ref(action)
+    ):
+        return PolicyVerdict(
+            decision="deny",
+            reason_code="workspace_blind_access_denied",
+            remediation="workspace_blind sessions have zero workspace or connector access.",
+        )
+
     if _has_connector_ref(action) and not _is_connector_allowed(
         company_policy,
         agent_policy,
@@ -492,12 +507,6 @@ def _evaluate_internal_write(
     actor: ActorContext,
     action: ActionIntent,
 ) -> PolicyVerdict:
-    if action.allowed_isolation_scopes is None and actor.isolation_scope != "standard":
-        return PolicyVerdict(
-            decision="deny",
-            reason_code="isolation_scope_denied",
-            remediation="Internal writes are forbidden outside standard isolation scope.",
-        )
     if action.target_path is None:
         return PolicyVerdict(decision="allow", reason_code="internal_write_allowed")
     gate = classify_workspace_path(
