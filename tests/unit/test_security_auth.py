@@ -175,9 +175,11 @@ def test_ed25519_auth_replay_webauthn_uv_stepup_and_owner_recovery(tmp_path: pat
                     config=RuntimeConfig(env="development"),
                     is_loopback_client=True,
                     clock=clock,
+                    expected_rp_id="sourdough.local",
+                    expected_origin="https://sourdough.local",
                 )
 
-            # Valid UP=1 & UV=1 with sign_count=1 succeeds and updates sign_count!
+            # Missing RP/origin bindings MUST fail closed BEFORE consuming the challenge!
             chg_ok = mint_step_up_challenge(
                 tx,
                 caller=caller,
@@ -193,6 +195,27 @@ def test_ed25519_auth_replay_webauthn_uv_stepup_and_owner_recovery(tmp_path: pat
                 flags=0x05,  # UP=1 & UV=1
                 sign_count=1,
             )
+            with pytest.raises(StepUpRequiredError, match="RP ID and origin bindings"):
+                verify_and_consume_step_up(
+                    tx,
+                    caller=caller,
+                    headers=SignedRequestHeaders(
+                        owner_kp.fingerprint_sha256,
+                        ts_s,
+                        "n3_missing_rp",
+                        "sig",
+                        step_up_challenge_id=chg_ok.challenge_id,
+                        step_up_assertion=good_assertion,
+                    ),
+                    method="PUT",
+                    path_and_query=path,
+                    body=body,
+                    config=RuntimeConfig(env="development"),
+                    is_loopback_client=True,
+                    clock=clock,
+                )
+
+            # Valid UP=1 & UV=1 with trusted RP+origin bindings succeeds on unconsumed chg_ok!
             verified = verify_and_consume_step_up(
                 tx,
                 caller=caller,
@@ -210,6 +233,8 @@ def test_ed25519_auth_replay_webauthn_uv_stepup_and_owner_recovery(tmp_path: pat
                 config=RuntimeConfig(env="development"),
                 is_loopback_client=True,
                 clock=clock,
+                expected_rp_id="sourdough.local",
+                expected_origin="https://sourdough.local",
             )
             assert verified.step_up_verified is True
 

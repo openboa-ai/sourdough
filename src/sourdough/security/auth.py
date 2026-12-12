@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING
+
+from pydantic import BaseModel, ConfigDict
+from pydantic import ValidationError as PydanticValidationError
 
 from sourdough.foundation.clock import Clock, format_utc
 from sourdough.foundation.errors import (
@@ -96,6 +98,70 @@ class StepUpChallenge:
     nonce: str
     canonical_digest_sha256: str
     expires_at: str
+
+
+class _StepUpChallengeMetaCodec(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    company_id: str
+    member_id: str
+    device_id: str
+    challenge_id: str
+    nonce: str
+    method: str
+    path_and_query: str
+    body_sha256: str
+    confirm_slug_header: str
+    canonical_digest_sha256: str
+
+
+class _WebAuthnVerifiedCodec(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    sign_count: int
+    rp_id_hash_hex: str
+    origin: str
+    assertion: str
+
+
+class _LocalDevVerifiedCodec(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    local_dev_signature: str
+
+
+class _StepUpEnvelopeCodec(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    domain: str
+    company_id: str
+    member_id: str
+    device_id: str
+    credential_kind: StepUpCredentialKind
+    challenge_id: str
+    nonce: str
+    method: str
+    path_and_query: str
+    body_sha256: str
+    confirm_slug_header: str
+    canonical_digest_sha256: str
+    verified: _WebAuthnVerifiedCodec | _LocalDevVerifiedCodec
+
+
+class _ResolutionSigningEnvelopeCodec(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    domain: str
+    scope: str
+    method: str
+    path_and_query: str
+    timestamp: str
+    nonce: str
+    body_sha256: str
+    raw_body: str
+    canonical_signing_frame: str
+    http_signature_ed25519: str
+    step_up: _StepUpEnvelopeCodec | None = None
 
 
 def _validate_timestamp_window(timestamp_s: str, clock: Clock) -> int:
@@ -264,18 +330,18 @@ def mint_step_up_challenge(
     )
     now = clock.now_utc()
     expires_iso = format_utc(now + timedelta(seconds=_STEP_UP_CHALLENGE_TTL_SECONDS))
-    meta = {
-        "company_id": caller.company_id,
-        "member_id": caller.member.member_id,
-        "device_id": caller.device.device_id,
-        "challenge_id": challenge_id,
-        "nonce": nonce,
-        "method": method.upper(),
-        "path_and_query": path_and_query,
-        "body_sha256": body_sha256.lower(),
-        "confirm_slug_header": confirm_slug_header,
-        "canonical_digest_sha256": digest,
-    }
+    meta = _StepUpChallengeMetaCodec(
+        company_id=caller.company_id,
+        member_id=caller.member.member_id,
+        device_id=caller.device.device_id,
+        challenge_id=challenge_id,
+        nonce=nonce,
+        method=method.upper(),
+        path_and_query=path_and_query,
+        body_sha256=body_sha256.lower(),
+        confirm_slug_header=confirm_slug_header,
+        canonical_digest_sha256=digest,
+    )
     insert_idempotency_key_once(
         tx,
         scope_kind="step_up_challenge",
@@ -283,7 +349,7 @@ def mint_step_up_challenge(
         ttl_seconds=_STEP_UP_CHALLENGE_TTL_SECONDS,
         clock=clock,
         request_sha256=digest,
-        response_json=json.dumps(meta, sort_keys=True),
+        response_json=meta.model_dump_json(),
     )
     return StepUpChallenge(
         challenge_id=challenge_id,
@@ -291,6 +357,24 @@ def mint_step_up_challenge(
         canonical_digest_sha256=digest,
         expires_at=expires_iso,
     )
+
+
+def _has_trusted_webauthn_bindings(
+    *,
+    expected_rp_id: str | None,
+    expected_rp_ids: frozenset[str] | None,
+    expected_origin: str | None,
+    expected_origins: frozenset[str] | None,
+) -> bool:
+    has_rp = bool(
+        (expected_rp_id and expected_rp_id.strip())
+        or (expected_rp_ids and any(r.strip() for r in expected_rp_ids))
+    )
+    has_origin = bool(
+        (expected_origin and expected_origin.strip())
+        or (expected_origins and any(o.strip() for o in expected_origins))
+    )
+    return has_rp and has_origin
 
 
 def verify_and_consume_step_up(
@@ -319,6 +403,15 @@ def verify_and_consume_step_up(
         )
     if not headers.step_up_challenge_id or not headers.step_up_assertion:
         raise StepUpRequiredError
+    if dev.step_up_credential_kind == "webauthn_uv" and not _has_trusted_webauthn_bindings(
+        expected_rp_id=expected_rp_id,
+        expected_rp_ids=expected_rp_ids,
+        expected_origin=expected_origin,
+        expected_origins=expected_origins,
+    ):
+        raise StepUpRequiredError(
+            "WebAuthn step-up verification requires trusted RP ID and origin bindings."
+        )
 
     record = consume_idempotency_key(
         tx,
@@ -329,10 +422,11 @@ def verify_and_consume_step_up(
     if record is None or record.response_json is None:
         raise StepUpRequiredError("Step-up challenge is missing, expired, or already consumed.")
 
-    challenge_meta = json.loads(record.response_json)
-    if not isinstance(challenge_meta, dict):
-        raise StepUpRequiredError("Step-up challenge metadata is malformed.")
-    step_up_nonce = str(challenge_meta.get("nonce", ""))
+    try:
+        challenge_meta = _StepUpChallengeMetaCodec.model_validate_json(record.response_json)
+    except PydanticValidationError as exc:
+        raise StepUpRequiredError("Step-up challenge metadata is malformed.") from exc
+    step_up_nonce = challenge_meta.nonce
     body_sha = sha256_hex(body)
     expected_digest = canonical_stepup_digest(
         company_id=caller.company_id,
@@ -346,18 +440,16 @@ def verify_and_consume_step_up(
         confirm_slug_header=headers.confirm_slug,
     )
     if (
-        challenge_meta.get("company_id") != caller.company_id
-        or challenge_meta.get("device_id") != dev.device_id
-        or challenge_meta.get("member_id") != caller.member.member_id
-        or not constant_time_hex_eq(
-            str(challenge_meta.get("canonical_digest_sha256", "")), expected_digest
-        )
+        challenge_meta.company_id != caller.company_id
+        or challenge_meta.device_id != dev.device_id
+        or challenge_meta.member_id != caller.member.member_id
+        or not constant_time_hex_eq(challenge_meta.canonical_digest_sha256, expected_digest)
     ):
         raise StepUpRequiredError(
             "Step-up challenge does not match request target or signer device."
         )
 
-    envelope = _verify_step_up_credential(
+    verified = _verify_step_up_credential(
         tx,
         device=dev,
         assertion=headers.step_up_assertion,
@@ -370,27 +462,27 @@ def verify_and_consume_step_up(
         expected_origin=expected_origin,
         expected_origins=expected_origins,
     )
-    envelope_payload = {
-        "domain": "sourdough-stepup-v1",
-        "company_id": caller.company_id,
-        "member_id": caller.member.member_id,
-        "device_id": dev.device_id,
-        "credential_kind": dev.step_up_credential_kind,
-        "challenge_id": headers.step_up_challenge_id,
-        "nonce": step_up_nonce,
-        "method": method.upper(),
-        "path_and_query": path_and_query,
-        "body_sha256": body_sha,
-        "confirm_slug_header": headers.confirm_slug,
-        "canonical_digest_sha256": expected_digest,
-        "verified": envelope,
-    }
+    envelope_payload = _StepUpEnvelopeCodec(
+        domain="sourdough-stepup-v1",
+        company_id=caller.company_id,
+        member_id=caller.member.member_id,
+        device_id=dev.device_id,
+        credential_kind=dev.step_up_credential_kind,
+        challenge_id=headers.step_up_challenge_id,
+        nonce=step_up_nonce,
+        method=method.upper(),
+        path_and_query=path_and_query,
+        body_sha256=body_sha,
+        confirm_slug_header=headers.confirm_slug,
+        canonical_digest_sha256=expected_digest,
+        verified=verified,
+    )
     return AuthenticatedCaller(
         company_id=caller.company_id,
         member=caller.member,
         device=caller.device,
         step_up_verified=True,
-        step_up_envelope_json=json.dumps(envelope_payload, sort_keys=True),
+        step_up_envelope_json=envelope_payload.model_dump_json(),
     )
 
 
@@ -415,21 +507,28 @@ def build_resolution_signing_envelope(
         nonce=nonce,
         body_sha256=body_sha256,
     ).decode("utf-8")
-    payload: dict[str, object] = {
-        "domain": "sourdough-http-v1",
-        "scope": company_id,
-        "method": method.upper(),
-        "path_and_query": path_and_query,
-        "timestamp": timestamp_s,
-        "nonce": nonce,
-        "body_sha256": body_sha256,
-        "raw_body": raw_body.decode("utf-8"),
-        "canonical_signing_frame": canonical_frame,
-        "http_signature_ed25519": http_signature_ed25519,
-    }
+    step_up_model: _StepUpEnvelopeCodec | None = None
     if step_up_envelope_json is not None:
-        payload["step_up"] = json.loads(step_up_envelope_json)
-    return json.dumps(payload, sort_keys=True)
+        try:
+            step_up_model = _StepUpEnvelopeCodec.model_validate_json(step_up_envelope_json)
+        except PydanticValidationError as exc:
+            raise ValidationError(
+                "invalid_step_up_envelope", "Step-up signing envelope JSON is malformed."
+            ) from exc
+    envelope = _ResolutionSigningEnvelopeCodec(
+        domain="sourdough-http-v1",
+        scope=company_id,
+        method=method.upper(),
+        path_and_query=path_and_query,
+        timestamp=timestamp_s,
+        nonce=nonce,
+        body_sha256=body_sha256,
+        raw_body=raw_body.decode("utf-8"),
+        canonical_signing_frame=canonical_frame,
+        http_signature_ed25519=http_signature_ed25519,
+        step_up=step_up_model,
+    )
+    return envelope.model_dump_json(exclude_none=True)
 
 
 def _verify_step_up_credential(
@@ -445,7 +544,7 @@ def _verify_step_up_credential(
     expected_rp_ids: frozenset[str] | None,
     expected_origin: str | None,
     expected_origins: frozenset[str] | None,
-) -> dict[str, object]:
+) -> _WebAuthnVerifiedCodec | _LocalDevVerifiedCodec:
     if device.step_up_public_key_cose is None:
         raise StepUpRequiredError("Device missing step-up public key material.")
     if device.step_up_credential_kind == "webauthn_uv":
@@ -476,12 +575,12 @@ def _verify_step_up_credential(
             new_sign_count=res.new_sign_count,
             clock=clock,
         )
-        return {
-            "sign_count": res.new_sign_count,
-            "rp_id_hash_hex": res.rp_id_hash_hex,
-            "origin": res.origin,
-            "assertion": assertion,
-        }
+        return _WebAuthnVerifiedCodec(
+            sign_count=res.new_sign_count,
+            rp_id_hash_hex=res.rp_id_hash_hex,
+            origin=res.origin,
+            assertion=assertion,
+        )
 
     if device.step_up_credential_kind == "local_dev_key":
         if (
@@ -504,7 +603,7 @@ def _verify_step_up_credential(
             assertion,
         ):
             raise StepUpRequiredError("Local dev step-up signature verification failed.")
-        return {"local_dev_signature": assertion}
+        return _LocalDevVerifiedCodec(local_dev_signature=assertion)
 
     raise StepUpRequiredError("Unsupported step-up credential kind.")
 
@@ -532,9 +631,7 @@ def _validate_recovery_step_up_distinct(request: OwnerRecoveryRequest) -> None:
     norm_rec = request.recovery_public_key_ed25519.strip().rstrip("=")
     norm_stepup = request.step_up_public_key_cose.strip().rstrip("=")
     cose_ed = extract_cose_ed25519_public_key_b64u(request.step_up_public_key_cose)
-    if norm_stepup == norm_rec or (
-        cose_ed is not None and cose_ed.strip().rstrip("=") == norm_rec
-    ):
+    if norm_stepup == norm_rec or (cose_ed is not None and cose_ed.strip().rstrip("=") == norm_rec):
         raise ValidationError(
             "distinct_step_up_key_required",
             "Step-up credential key must be distinct from the offline owner recovery key.",
