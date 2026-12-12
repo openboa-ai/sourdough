@@ -485,7 +485,9 @@ def _validate_projected_field(
         if not isinstance(val, bool):
             raise ValidationError("projection_type_error", f"Field '{name}' must be boolean.")
         enum_vals = spec.get("enum")
-        if isinstance(enum_vals, list) and val not in enum_vals:
+        if isinstance(enum_vals, list) and not any(
+            isinstance(e, bool) and e is val for e in enum_vals
+        ):
             raise ValidationError("projection_enum_error", f"Field '{name}' not in allowed enum.")
         return val
     raise ValidationError(

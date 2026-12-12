@@ -297,3 +297,9 @@ def test_dns_timeout_ipv6_loopback_null_projection_scrub_order_and_half_open_pro
             {"endpoint": "https://api.example.com/v1"},
             {"path": "/files/caf%E9.txt"},
         )
+    # Boolean enum must reject numeric 1/0 entries (JSON Schema distinguishes bool vs int).
+    with pytest.raises(ValidationError, match="allowed enum"):
+        project_workspace_blind_output(
+            {"ok": True},
+            output_schema={"properties": {"ok": {"type": "boolean", "enum": [1]}}},
+        )
