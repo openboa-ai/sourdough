@@ -1,0 +1,543 @@
+"""Contract tests for `LlmGateway` exact integer costing and rate-card fail-closed behavior."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from sourdough.adapters.llm_gateway import (
+    ModelRateCard,
+    ProviderNativeLlmGateway,
+    calculate_exact_cost_micros,
+)
+from sourdough.foundation.errors import ValidationError
+from sourdough.foundation.ports import (
+    LlmMessage,
+    LlmRequest,
+    LlmResponse,
+    LlmToolCall,
+    LlmToolSchema,
+)
+from sourdough.foundation.types import CancellationToken
+from tests.fakes.llm import ScriptedLlmGateway
+
+
+def test_llm_gateway_exact_integer_costing_and_unknown_model_fail_closed() -> None:
+    """Rate card uses exact Decimal ROUND_CEILING (>=1 if >0) and rejects unknown models."""
+    rate = ModelRateCard(input_micros_per_1m=250_000, output_micros_per_1m=2_000_000)
+    # 1 input token -> 0.25 micros -> ROUND_CEILING => 1 micro!
+    assert calculate_exact_cost_micros(rate=rate, input_tokens=1, output_tokens=0) == 1
+    assert calculate_exact_cost_micros(rate=rate, input_tokens=0, output_tokens=0) == 0
+    assert (
+        calculate_exact_cost_micros(
+            rate=rate, input_tokens=1_000_000, output_tokens=500_000, native_search_calls=2
+        )
+        == 250_000 + 1_000_000 + 20_000
+    )
+
+    gw = ProviderNativeLlmGateway()
+    req = LlmRequest(
+        model="gpt-6-luna",
+        messages=(LlmMessage(role="user", content="hello"),),
+        max_output_tokens=1000,
+    )
+    assert gw.estimate_max_cost_micros(req) > 0
+
+    unknown_req = LlmRequest(model="unknown-free-model", messages=(LlmMessage("user", "hi"),))
+    with pytest.raises(ValidationError) as err:
+        gw.estimate_max_cost_micros(unknown_req)
+    assert err.value.code == "unknown_model_rate_card"
+
+    # Scripted fake streams deltas and honors CancellationToken cleanly.
+    chunks: list[str] = []
+
+    async def _run() -> None:
+        fake = ScriptedLlmGateway(
+            [LlmResponse("Hello streaming world!", (), 10, 5, 100)],
+        )
+
+        async def _cb(c: str) -> None:
+            chunks.append(c)
+
+        r1 = await fake.complete(req, on_delta=_cb)
+        assert r1.text == "Hello streaming world!"
+        assert "".join(chunks) == "Hello streaming world!"
+
+        tok = CancellationToken()
+        tok.cancel()
+        r2 = await fake.complete(req, cancel_token=tok)
+        assert r2.aborted is True
+
+    asyncio.run(_run())
+
+
+def test_llm_gateway_tool_dispatch_and_replay_across_all_four_provider_protocols() -> None:
+    """Verify native tool declarations, call parsing, and tool-result replay on all 4 adapters."""
+    captured: list[tuple[str, dict[str, object]]] = []
+    next_response: list[dict[str, object]] = []
+
+    class _MockProviderHandler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            body = json.loads(raw.decode("utf-8"))
+            captured.append((self.path, body if isinstance(body, dict) else {}))
+            payload = next_response.pop(0)
+            encoded = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockProviderHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    host, port = srv.server_address[:2]
+    host_str = host.decode("ascii") if isinstance(host, bytes) else str(host)
+    base = f"http://{host_str}:{port}"
+
+    tool_schema = LlmToolSchema(
+        name="workspace_write",
+        description="Write a file",
+        input_schema={"type": "object", "properties": {"path": {"type": "string"}}},
+    )
+    replay_messages = (
+        LlmMessage(role="system", content="You are an autonomous operator."),
+        LlmMessage(role="user", content="Write report.md"),
+        LlmMessage(
+            role="assistant",
+            content="Writing file now.",
+            tool_calls=(
+                LlmToolCall(
+                    tool_call_id="call_abc",
+                    name="workspace_write",
+                    arguments={"path": "report.md"},
+                ),
+            ),
+        ),
+        LlmMessage(
+            role="tool",
+            content='{"status":"ok","path":"report.md"}',
+            tool_call_id="call_abc",
+        ),
+    )
+    gw = ProviderNativeLlmGateway()
+    try:
+        # 1. OpenAI Responses API (`openai-native`)
+        next_response.append(
+            {
+                "output": [
+                    {
+                        "type": "function_call",
+                        "call_id": "call_done_1",
+                        "name": "task_complete",
+                        "arguments": '{"summary":"done"}',
+                    }
+                ],
+                "usage": {"input_tokens": 20, "output_tokens": 10},
+            }
+        )
+        r_resp = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="gpt-6-luna",
+                    messages=replay_messages,
+                    tools=(tool_schema,),
+                    adapter_kind="openai-native",
+                    api_key="test-openai-val",
+                    base_url=f"{base}/v1",
+                )
+            )
+        )
+        assert len(r_resp.tool_calls) == 1
+        assert r_resp.tool_calls[0].name == "task_complete"
+        path1, body1 = captured[-1]
+        assert path1 == "/v1/responses"
+        inp1 = body1["input"]
+        assert isinstance(inp1, list)
+        assert any(
+            isinstance(item, dict)
+            and item.get("type") == "function_call"
+            and item.get("call_id") == "call_abc"
+            and item.get("name") == "workspace_write"
+            for item in inp1
+        )
+        assert any(
+            isinstance(item, dict)
+            and item.get("type") == "function_call_output"
+            and item.get("call_id") == "call_abc"
+            and "report.md" in str(item.get("output"))
+            for item in inp1
+        )
+
+        # 2. OpenAI Chat Completions (`openai-compat`)
+        next_response.append(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_chat_2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "task_complete",
+                                        "arguments": '{"summary":"done"}',
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+            }
+        )
+        r_chat = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="gpt-4o-mini",
+                    messages=replay_messages,
+                    tools=(tool_schema,),
+                    adapter_kind="openai-compat",
+                    api_key="test-compat-val",
+                    base_url=f"{base}/v1",
+                )
+            )
+        )
+        assert len(r_chat.tool_calls) == 1
+        assert r_chat.tool_calls[0].tool_call_id == "call_chat_2"
+        path2, body2 = captured[-1]
+        assert path2 == "/v1/chat/completions"
+        msgs2 = body2["messages"]
+        assert isinstance(msgs2, list)
+        assert any(
+            isinstance(m, dict)
+            and m.get("role") == "assistant"
+            and isinstance(m.get("tool_calls"), list)
+            and len(m["tool_calls"]) == 1
+            for m in msgs2
+        )
+        assert any(
+            isinstance(m, dict) and m.get("role") == "tool" and m.get("tool_call_id") == "call_abc"
+            for m in msgs2
+        )
+
+        # 3. Anthropic Messages API (`anthropic-native`)
+        next_response.append(
+            {
+                "content": [
+                    {"type": "text", "text": "Finishing up."},
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_01",
+                        "name": "task_complete",
+                        "input": {"summary": "done"},
+                    },
+                ],
+                "usage": {"input_tokens": 30, "output_tokens": 15},
+            }
+        )
+        r_anth = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="claude-sonnet-4",
+                    messages=replay_messages,
+                    tools=(tool_schema,),
+                    adapter_kind="anthropic-native",
+                    api_key="test-anthropic-val",
+                    base_url=f"{base}/v1",
+                )
+            )
+        )
+        assert r_anth.text == "Finishing up."
+        assert len(r_anth.tool_calls) == 1
+        assert r_anth.tool_calls[0].tool_call_id == "toolu_01"
+        assert r_anth.tool_calls[0].name == "task_complete"
+        assert r_anth.tool_calls[0].arguments == {"summary": "done"}
+        path3, body3 = captured[-1]
+        assert path3 == "/v1/messages"
+        tools3 = body3.get("tools")
+        assert isinstance(tools3, list)
+        assert len(tools3) == 1
+        msgs3 = body3["messages"]
+        assert isinstance(msgs3, list)
+        # Verify tool_use in assistant turn and tool_result in user turn!
+        assert any(
+            isinstance(m, dict)
+            and m.get("role") == "assistant"
+            and isinstance(m.get("content"), list)
+            and any(
+                isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id") == "call_abc"
+                for b in m["content"]
+            )
+            for m in msgs3
+        )
+        assert any(
+            isinstance(m, dict)
+            and m.get("role") == "user"
+            and isinstance(m.get("content"), list)
+            and any(
+                isinstance(b, dict)
+                and b.get("type") == "tool_result"
+                and b.get("tool_use_id") == "call_abc"
+                for b in m["content"]
+            )
+            for m in msgs3
+        )
+
+        # 4. Google Gemini (`google-native`)
+        next_response.append(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {"text": "Calling completion."},
+                                {
+                                    "functionCall": {
+                                        "id": "gcall_1",
+                                        "name": "task_complete",
+                                        "args": {"summary": "done"},
+                                    }
+                                },
+                            ],
+                        }
+                    }
+                ],
+                "usageMetadata": {"promptTokenCount": 25, "candidatesTokenCount": 12},
+            }
+        )
+        r_goog = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="gemini-2.5-flash",
+                    messages=replay_messages,
+                    tools=(tool_schema,),
+                    adapter_kind="google-native",
+                    api_key="test-google-val",
+                    base_url=f"{base}/v1beta",
+                )
+            )
+        )
+        assert r_goog.text == "Calling completion."
+        assert len(r_goog.tool_calls) == 1
+        assert r_goog.tool_calls[0].tool_call_id == "gcall_1"
+        assert r_goog.tool_calls[0].name == "task_complete"
+        assert r_goog.tool_calls[0].arguments == {"summary": "done"}
+        path4, body4 = captured[-1]
+        assert path4 == "/v1beta/models/gemini-2.5-flash:generateContent"
+        tools4 = body4.get("tools")
+        assert isinstance(tools4, list)
+        assert len(tools4) == 1
+        assert "systemInstruction" in body4
+        contents4 = body4["contents"]
+        assert isinstance(contents4, list)
+        assert any(
+            isinstance(c, dict)
+            and c.get("role") == "model"
+            and isinstance(c.get("parts"), list)
+            and any(isinstance(p, dict) and "functionCall" in p for p in c["parts"])
+            for c in contents4
+        )
+        assert any(
+            isinstance(c, dict)
+            and c.get("role") == "user"
+            and isinstance(c.get("parts"), list)
+            and any(
+                isinstance(p, dict)
+                and isinstance(p.get("functionResponse"), dict)
+                and p["functionResponse"].get("name") == "workspace_write"
+                for p in c["parts"]
+            )
+            for c in contents4
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=3.0)
+
+
+def test_provider_native_web_search_and_bounded_response_streaming() -> None:
+    """Native search tools attach per provider and oversized/gzipped bodies raise 413."""
+    import gzip
+    import http.server
+    import json
+    import threading
+
+    from sourdough.foundation.errors import PayloadTooLargeError
+
+    captured: list[tuple[str, dict[str, object]]] = []
+    mode_queue: list[tuple[str, bytes]] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            captured.append((self.path, json.loads(raw.decode("utf-8"))))
+            kind, payload_bytes = mode_queue.pop(0)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            if kind == "gzip":
+                self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(payload_bytes)))
+            self.end_headers()
+            self.wfile.write(payload_bytes)
+
+        def log_message(self, _fmt: str, *_args: object) -> None:
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{port}"
+    gw = ProviderNativeLlmGateway(max_response_bytes=2048)
+    web_schema = LlmToolSchema(
+        name="web_search",
+        description="Search the web.",
+        input_schema={"type": "object", "properties": {"query": {"type": "string"}}},
+    )
+    msgs = (LlmMessage(role="user", content="Find sqlite wal docs"),)
+    try:
+        # 1. OpenAI Responses native web_search_preview + search cost billing
+        mode_queue.append(
+            (
+                "plain",
+                json.dumps(
+                    {
+                        "output": [
+                            {"type": "web_search_call", "id": "ws_1"},
+                            {"type": "message", "content": [{"text": "WAL mode docs"}]},
+                        ],
+                        "usage": {"input_tokens": 10, "output_tokens": 5},
+                    }
+                ).encode("utf-8"),
+            )
+        )
+        r_oa = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="gpt-6-luna",
+                    messages=msgs,
+                    tools=(web_schema,),
+                    adapter_kind="openai-native",
+                    api_key="test-oa",
+                    base_url=f"{base}/v1",
+                    enable_native_web_search=True,
+                    max_native_search_calls=3,
+                )
+            )
+        )
+        assert r_oa.cost_micros >= 10_000
+        assert captured[-1][1].get("max_tool_calls") == 3
+        oa_tools = captured[-1][1]["tools"]
+        assert isinstance(oa_tools, list)
+        assert any(isinstance(t, dict) and t.get("type") == "web_search_preview" for t in oa_tools)
+
+        # 2. Anthropic native web_search_20250305 deduplicates custom `web_search` tool name
+        mode_queue.append(
+            (
+                "plain",
+                json.dumps(
+                    {
+                        "content": [{"type": "text", "text": "Anthropic search result"}],
+                        "usage": {
+                            "input_tokens": 10,
+                            "output_tokens": 5,
+                            "server_tool_use": {"web_search_requests": 1},
+                        },
+                    }
+                ).encode("utf-8"),
+            )
+        )
+        r_an = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="claude-sonnet-4",
+                    messages=msgs,
+                    tools=(web_schema,),
+                    adapter_kind="anthropic-native",
+                    api_key="test-an",
+                    base_url=f"{base}/v1",
+                    enable_native_web_search=True,
+                    max_native_search_calls=3,
+                )
+            )
+        )
+        assert r_an.cost_micros >= 10_000
+        an_tools = captured[-1][1]["tools"]
+        assert isinstance(an_tools, list)
+        assert len(an_tools) == 1
+        assert isinstance(an_tools[0], dict)
+        assert an_tools[0].get("type") == "web_search_20250305"
+        assert an_tools[0].get("max_uses") == 3
+
+        # 3. Google Gemini omits unbounded native googleSearch and keeps metered `web_search` tool
+        mode_queue.append(
+            (
+                "plain",
+                json.dumps(
+                    {
+                        "candidates": [
+                            {
+                                "content": {"role": "model", "parts": [{"text": "Gemini reply"}]},
+                            }
+                        ],
+                        "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5},
+                    }
+                ).encode("utf-8"),
+            )
+        )
+        r_gg = asyncio.run(
+            gw.complete(
+                LlmRequest(
+                    model="gemini-2.5-flash",
+                    messages=msgs,
+                    tools=(web_schema,),
+                    adapter_kind="google-native",
+                    api_key="test-gg",
+                    base_url=f"{base}/v1beta",
+                    enable_native_web_search=True,
+                    max_native_search_calls=3,
+                )
+            )
+        )
+        assert r_gg.cost_micros >= 1
+        gg_tools = captured[-1][1]["tools"]
+        assert isinstance(gg_tools, list)
+        assert not any(isinstance(t, dict) and "googleSearch" in t for t in gg_tools)
+        assert any(isinstance(t, dict) and "functionDeclarations" in t for t in gg_tools)
+
+        # 4. Tiny gzipped body expanding beyond max_response_bytes (2048) is rejected mid-stream!
+        huge_json = json.dumps({"output_text": "Z" * 100_000}).encode("utf-8")
+        gz_bomb = gzip.compress(huge_json)
+        assert len(gz_bomb) < 1024
+        mode_queue.append(("gzip", gz_bomb))
+        with pytest.raises(PayloadTooLargeError) as exc_info:
+            asyncio.run(
+                gw.complete(
+                    LlmRequest(
+                        model="gpt-6-luna",
+                        messages=msgs,
+                        adapter_kind="openai-native",
+                        api_key="test-oa",
+                        base_url=f"{base}/v1",
+                    )
+                )
+            )
+        assert exc_info.value.code == "llm_response_too_large"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=3.0)

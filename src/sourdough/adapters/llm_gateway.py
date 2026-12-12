@@ -1,0 +1,765 @@
+"""Provider-native `LlmGateway` adapter (`anthropic`, `openai`, `google`, `openai-compat`)."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+from dataclasses import dataclass
+from decimal import ROUND_CEILING, Decimal
+from typing import TYPE_CHECKING
+
+import httpx
+
+from sourdough.foundation.errors import (
+    PayloadTooLargeError,
+    ServiceUnavailableError,
+    ValidationError,
+)
+from sourdough.foundation.ports import (
+    LlmMessage,
+    LlmRequest,
+    LlmResponse,
+    LlmToolCall,
+    StreamDeltaCallback,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+    from sourdough.foundation.types import CancellationToken, JsonValue
+
+
+@dataclass(frozen=True, slots=True)
+class ModelRateCard:
+    """Exact USD micro-units per 1M tokens and per native search call."""
+
+    input_micros_per_1m: int
+    output_micros_per_1m: int
+    native_search_micros: int = 10_000
+
+
+DEFAULT_RATE_CARDS: dict[str, ModelRateCard] = {
+    "gpt-6-luna": ModelRateCard(input_micros_per_1m=250_000, output_micros_per_1m=2_000_000),
+    "gpt-6.2-sol": ModelRateCard(input_micros_per_1m=2_500_000, output_micros_per_1m=15_000_000),
+    "gpt-4o-mini": ModelRateCard(input_micros_per_1m=150_000, output_micros_per_1m=600_000),
+    "claude-sonnet-4": ModelRateCard(
+        input_micros_per_1m=3_000_000, output_micros_per_1m=15_000_000
+    ),
+    "gemini-2.5-flash": ModelRateCard(input_micros_per_1m=150_000, output_micros_per_1m=600_000),
+    "test-model": ModelRateCard(input_micros_per_1m=100_000, output_micros_per_1m=200_000),
+}
+
+
+def calculate_exact_cost_micros(
+    *,
+    rate: ModelRateCard,
+    input_tokens: int,
+    output_tokens: int,
+    native_search_calls: int = 0,
+) -> int:
+    """Compute exact integer USD micro-units using `Decimal` `ROUND_CEILING` (`>= 1` if > 0)."""
+    in_cost = (Decimal(max(0, input_tokens)) * Decimal(rate.input_micros_per_1m)) / Decimal(
+        1_000_000
+    )
+    out_cost = (Decimal(max(0, output_tokens)) * Decimal(rate.output_micros_per_1m)) / Decimal(
+        1_000_000,
+    )
+    search_cost = Decimal(max(0, native_search_calls)) * Decimal(rate.native_search_micros)
+    total = in_cost + out_cost + search_cost
+    if total <= 0:
+        return 0
+    return max(1, int(total.to_integral_value(rounding=ROUND_CEILING)))
+
+
+def supports_bounded_native_web_search(adapter_kind: str) -> bool:
+    """Return True strictly for providers that enforce a server-side search-call cap."""
+    return adapter_kind in {"openai-native", "anthropic-native"}
+
+
+class ProviderNativeLlmGateway:
+    """HTTP-native async `LlmGateway` supporting all four canonical provider protocols."""
+
+    def __init__(
+        self,
+        *,
+        rate_cards: Mapping[str, ModelRateCard] | None = None,
+        timeout_seconds: float = 120.0,
+        max_response_bytes: int = 10 * 1024 * 1024,
+    ) -> None:
+        """Initialize provider-native LLM gateway with explicit rate cards and response cap."""
+        self._rates: dict[str, ModelRateCard] = dict(DEFAULT_RATE_CARDS)
+        if rate_cards is not None:
+            self._rates.update(rate_cards)
+        self._timeout = timeout_seconds
+        self._max_response_bytes = max(1024, max_response_bytes)
+
+    def _rate_for(self, model: str) -> ModelRateCard:
+        rate = self._rates.get(model)
+        if rate is None:
+            raise ValidationError(
+                "unknown_model_rate_card",
+                f"No rate card configured for model '{model}'; refusing to record $0 cost.",
+            )
+        return rate
+
+    def estimate_max_cost_micros(self, request: LlmRequest) -> int:
+        """Compute conservative worst-case `call_max_micros` including messages & tool schemas."""
+        rate = self._rate_for(request.model)
+        msg_chars = sum(
+            32
+            + len(m.content)
+            + len(m.tool_call_id or "")
+            + sum(
+                24
+                + len(tc.tool_call_id)
+                + len(tc.name)
+                + len(json.dumps(dict(tc.arguments), sort_keys=True))
+                for tc in m.tool_calls
+            )
+            for m in request.messages
+        )
+        tool_chars = sum(
+            64
+            + len(t.name)
+            + len(t.description)
+            + len(json.dumps(dict(t.input_schema), sort_keys=True))
+            for t in request.tools
+        )
+        bounded_native = (
+            request.enable_native_web_search
+            and request.max_native_search_calls > 0
+            and supports_bounded_native_web_search(request.adapter_kind)
+        )
+        search_framing = 256 if bounded_native else 0
+        est_input_tokens = max(1, math.ceil((msg_chars + tool_chars + search_framing) / 3))
+        search_calls = request.max_native_search_calls if bounded_native else 0
+        return calculate_exact_cost_micros(
+            rate=rate,
+            input_tokens=est_input_tokens,
+            output_tokens=request.max_output_tokens,
+            native_search_calls=search_calls,
+        )
+
+    async def complete(
+        self,
+        request: LlmRequest,
+        *,
+        cancel_token: CancellationToken | None = None,
+        on_delta: StreamDeltaCallback | None = None,
+    ) -> LlmResponse:
+        """Dispatch provider-native request outside DB transactions (`max_retries = 0`)."""
+        rate = self._rate_for(request.model)
+        if cancel_token is not None and cancel_token.is_cancelled:
+            return LlmResponse(
+                text="", tool_calls=(), input_tokens=0, output_tokens=0, cost_micros=0, aborted=True
+            )
+        if not request.api_key:
+            raise ServiceUnavailableError(
+                "llm_api_key_missing",
+                f"No active API key resolved for model '{request.model}'.",
+            )
+        if request.adapter_kind == "anthropic-native":
+            resp = await self._call_anthropic(request, rate)
+        elif request.adapter_kind == "google-native":
+            resp = await self._call_google(request, rate)
+        else:
+            resp = await self._call_openai(request, rate)
+        if on_delta is not None and resp.text:
+            await on_delta(resp.text)
+        return resp
+
+    async def _post_json_bounded(
+        self,
+        *,
+        url: str,
+        headers: Mapping[str, str],
+        payload: Mapping[str, object],
+        error_prefix: str,
+    ) -> dict[str, object]:
+        """Stream provider HTTP response under strict decompressed byte cap before JSON parsing."""
+        async with (
+            httpx.AsyncClient(timeout=self._timeout) as client,
+            client.stream("POST", url, headers=headers, json=payload) as resp,
+        ):
+            if resp.status_code >= 400:
+                raise ServiceUnavailableError(
+                    "llm_upstream_error", f"{error_prefix} HTTP {resp.status_code}"
+                )
+            raw_len = resp.headers.get("content-length")
+            if (
+                raw_len is not None
+                and raw_len.isdigit()
+                and int(raw_len) > self._max_response_bytes
+            ):
+                raise PayloadTooLargeError(
+                    "llm_response_too_large",
+                    f"{error_prefix} response exceeds {self._max_response_bytes} bytes.",
+                )
+            buf = bytearray()
+            async for chunk in resp.aiter_bytes(chunk_size=16_384):
+                if len(buf) + len(chunk) > self._max_response_bytes:
+                    raise PayloadTooLargeError(
+                        "llm_response_too_large",
+                        f"{error_prefix} response exceeds {self._max_response_bytes} bytes.",
+                    )
+                buf.extend(chunk)
+        try:
+            parsed = json.loads(buf.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ServiceUnavailableError(
+                "llm_invalid_json", f"{error_prefix} returned invalid JSON."
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise ServiceUnavailableError(
+                "llm_invalid_json", f"{error_prefix} returned non-object JSON payload."
+            )
+        return parsed
+
+    async def _call_openai(self, request: LlmRequest, rate: ModelRateCard) -> LlmResponse:
+        base = (
+            request.base_url or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1"
+        ).rstrip("/")
+        url = (
+            f"{base}/responses"
+            if request.adapter_kind == "openai-native"
+            else f"{base}/chat/completions"
+        )
+        headers = {
+            "Authorization": f"Bearer {request.api_key}",
+            "Content-Type": "application/json",
+        }
+        payload: dict[str, object]
+        if request.adapter_kind == "openai-native":
+            payload = _build_openai_responses_payload(request)
+        else:
+            payload = _build_openai_chat_payload(request)
+        data = await self._post_json_bounded(
+            url=url, headers=headers, payload=payload, error_prefix="LLM"
+        )
+        raw_usage = data.get("usage")
+        usage = raw_usage if isinstance(raw_usage, dict) else {}
+        in_tok = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+        out_tok = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+        text, calls = _parse_openai_output(data)
+        search_calls = _count_openai_native_search_calls(data)
+        return LlmResponse(
+            text=text,
+            tool_calls=calls,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cost_micros=calculate_exact_cost_micros(
+                rate=rate,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                native_search_calls=search_calls,
+            ),
+        )
+
+    async def _call_anthropic(self, request: LlmRequest, rate: ModelRateCard) -> LlmResponse:
+        base = (request.base_url or "https://api.anthropic.com/v1").rstrip("/")
+        headers = {
+            "x-api-key": str(request.api_key),
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+        }
+        payload = _build_anthropic_payload(request)
+        data = await self._post_json_bounded(
+            url=f"{base}/messages", headers=headers, payload=payload, error_prefix="Anthropic"
+        )
+        raw_usage = data.get("usage")
+        usage = raw_usage if isinstance(raw_usage, dict) else {}
+        in_tok = int(usage.get("input_tokens") or 0)
+        out_tok = int(usage.get("output_tokens") or 0)
+        text, calls = _parse_anthropic_output(data)
+        search_calls = _count_anthropic_native_search_calls(data)
+        return LlmResponse(
+            text=text,
+            tool_calls=calls,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cost_micros=calculate_exact_cost_micros(
+                rate=rate,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                native_search_calls=search_calls,
+            ),
+        )
+
+    async def _call_google(self, request: LlmRequest, rate: ModelRateCard) -> LlmResponse:
+        base = (request.base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+        url = f"{base}/models/{request.model}:generateContent"
+        headers = {
+            "x-goog-api-key": str(request.api_key),
+            "Content-Type": "application/json",
+        }
+        payload = _build_google_payload(request)
+        data = await self._post_json_bounded(
+            url=url, headers=headers, payload=payload, error_prefix="Google"
+        )
+        raw_meta = data.get("usageMetadata")
+        meta = raw_meta if isinstance(raw_meta, dict) else {}
+        in_tok = int(meta.get("promptTokenCount") or 0)
+        out_tok = int(meta.get("candidatesTokenCount") or 0)
+        text, calls = _parse_google_output(data)
+        search_calls = _count_google_native_search_calls(data)
+        return LlmResponse(
+            text=text,
+            tool_calls=calls,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cost_micros=calculate_exact_cost_micros(
+                rate=rate,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                native_search_calls=search_calls,
+            ),
+        )
+
+
+def _to_json_value(val: object) -> JsonValue:
+    if val is None or isinstance(val, (bool, int, float, str)):
+        return val
+    if isinstance(val, list):
+        return [_to_json_value(item) for item in val]
+    if isinstance(val, dict):
+        return {str(k): _to_json_value(v) for k, v in val.items()}
+    return str(val)
+
+
+def _safe_json_object(raw: object) -> dict[str, JsonValue]:
+    if isinstance(raw, dict):
+        return {str(k): _to_json_value(v) for k, v in raw.items()}
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
+        if isinstance(parsed, dict):
+            return {str(k): _to_json_value(v) for k, v in parsed.items()}
+    return {}
+
+
+def _serialize_openai_responses_input(
+    messages: Sequence[LlmMessage],
+) -> list[dict[str, object]]:
+    items: list[dict[str, object]] = []
+    for m in messages:
+        if m.role == "assistant":
+            if m.content:
+                items.append({"role": "assistant", "content": m.content})
+            items.extend(
+                {
+                    "type": "function_call",
+                    "call_id": tc.tool_call_id,
+                    "name": tc.name,
+                    "arguments": json.dumps(dict(tc.arguments), sort_keys=True),
+                }
+                for tc in m.tool_calls
+            )
+        elif m.role == "tool":
+            items.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": m.tool_call_id or "",
+                    "output": m.content,
+                }
+            )
+        else:
+            items.append({"role": m.role, "content": m.content})
+    return items
+
+
+def _build_openai_responses_payload(request: LlmRequest) -> dict[str, object]:
+    use_native_search = request.enable_native_web_search and request.max_native_search_calls > 0
+    tools: list[dict[str, object]] = [
+        {
+            "type": "function",
+            "name": t.name,
+            "description": t.description,
+            "parameters": dict(t.input_schema),
+        }
+        for t in request.tools
+        if not (use_native_search and t.name == "web_search")
+    ]
+    payload: dict[str, object] = {
+        "model": request.model,
+        "store": False,
+        "max_output_tokens": request.max_output_tokens,
+        "input": _serialize_openai_responses_input(request.messages),
+        "tools": tools,
+    }
+    if use_native_search:
+        tools.append({"type": "web_search_preview"})
+        payload["max_tool_calls"] = request.max_native_search_calls
+    return payload
+
+
+def _serialize_openai_chat_messages(
+    messages: Sequence[LlmMessage],
+) -> list[dict[str, object]]:
+    out: list[dict[str, object]] = []
+    for m in messages:
+        if m.role == "assistant":
+            msg: dict[str, object] = {
+                "role": "assistant",
+                "content": m.content if (m.content or not m.tool_calls) else None,
+            }
+            if m.tool_calls:
+                msg["tool_calls"] = [
+                    {
+                        "id": tc.tool_call_id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.name,
+                            "arguments": json.dumps(dict(tc.arguments), sort_keys=True),
+                        },
+                    }
+                    for tc in m.tool_calls
+                ]
+            out.append(msg)
+        elif m.role == "tool":
+            out.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": m.tool_call_id or "",
+                    "content": m.content,
+                }
+            )
+        else:
+            out.append({"role": m.role, "content": m.content})
+    return out
+
+
+def _build_openai_chat_payload(request: LlmRequest) -> dict[str, object]:
+    return {
+        "model": request.model,
+        "max_tokens": request.max_output_tokens,
+        "messages": _serialize_openai_chat_messages(request.messages),
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": dict(t.input_schema),
+                },
+            }
+            for t in request.tools
+        ],
+    }
+
+
+def _append_anthropic_turn(
+    conv: list[dict[str, object]],
+    role: str,
+    blocks: list[dict[str, object]],
+) -> None:
+    if conv and conv[-1]["role"] == role:
+        prev_content = conv[-1]["content"]
+        if isinstance(prev_content, list):
+            prev_content.extend(blocks)
+            return
+        conv[-1]["content"] = [{"type": "text", "text": str(prev_content)}, *blocks]
+        return
+    conv.append({"role": role, "content": blocks})
+
+
+def _build_anthropic_payload(request: LlmRequest) -> dict[str, object]:
+    sys_parts: list[str] = []
+    conv: list[dict[str, object]] = []
+    for m in request.messages:
+        if m.role == "system":
+            sys_parts.append(m.content)
+        elif m.role == "assistant":
+            blocks: list[dict[str, object]] = []
+            if m.content:
+                blocks.append({"type": "text", "text": m.content})
+            blocks.extend(
+                {
+                    "type": "tool_use",
+                    "id": tc.tool_call_id,
+                    "name": tc.name,
+                    "input": dict(tc.arguments),
+                }
+                for tc in m.tool_calls
+            )
+            if not blocks:
+                blocks.append({"type": "text", "text": ""})
+            _append_anthropic_turn(conv, "assistant", blocks)
+        elif m.role == "tool":
+            _append_anthropic_turn(
+                conv,
+                "user",
+                [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": m.tool_call_id or "",
+                        "content": m.content,
+                    }
+                ],
+            )
+        else:
+            _append_anthropic_turn(conv, "user", [{"type": "text", "text": m.content}])
+
+    payload: dict[str, object] = {
+        "model": request.model,
+        "max_tokens": request.max_output_tokens,
+        "system": "\n\n".join(sys_parts),
+        "messages": conv,
+    }
+    use_native_search = request.enable_native_web_search and request.max_native_search_calls > 0
+    tools_list: list[dict[str, object]] = [
+        {
+            "name": t.name,
+            "description": t.description,
+            "input_schema": dict(t.input_schema),
+        }
+        for t in request.tools
+        if not (use_native_search and t.name == "web_search")
+    ]
+    if use_native_search:
+        tools_list.append(
+            {
+                "type": "web_search_20250305",
+                "name": "web_search",
+                "max_uses": request.max_native_search_calls,
+            }
+        )
+    if tools_list:
+        payload["tools"] = tools_list
+    return payload
+
+
+def _parse_anthropic_output(data: Mapping[str, object]) -> tuple[str, tuple[LlmToolCall, ...]]:
+    text_parts: list[str] = []
+    calls: list[LlmToolCall] = []
+    blocks = data.get("content")
+    if isinstance(blocks, list):
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "text" and isinstance(block.get("text"), str):
+                text_parts.append(str(block["text"]))
+            elif btype == "tool_use":
+                calls.append(
+                    LlmToolCall(
+                        tool_call_id=str(block.get("id", "")),
+                        name=str(block.get("name", "")),
+                        arguments=_safe_json_object(block.get("input")),
+                    )
+                )
+    return "".join(text_parts), tuple(calls)
+
+
+def _append_google_turn(
+    contents: list[dict[str, object]],
+    role: str,
+    parts: list[dict[str, object]],
+) -> None:
+    if contents and contents[-1]["role"] == role:
+        prev_parts = contents[-1]["parts"]
+        if isinstance(prev_parts, list):
+            prev_parts.extend(parts)
+            return
+    contents.append({"role": role, "parts": parts})
+
+
+def _google_assistant_parts(
+    m: LlmMessage,
+    call_id_to_name: dict[str, str],
+) -> list[dict[str, object]]:
+    parts: list[dict[str, object]] = []
+    if m.content:
+        parts.append({"text": m.content})
+    for tc in m.tool_calls:
+        call_id_to_name[tc.tool_call_id] = tc.name
+        fc: dict[str, object] = {"name": tc.name, "args": dict(tc.arguments)}
+        if tc.tool_call_id:
+            fc["id"] = tc.tool_call_id
+        parts.append({"functionCall": fc})
+    return parts or [{"text": ""}]
+
+
+def _google_tool_part(
+    m: LlmMessage,
+    call_id_to_name: Mapping[str, str],
+) -> dict[str, object]:
+    parsed = _safe_json_object(m.content)
+    response_body: Mapping[str, object] = parsed if parsed else {"output": m.content}
+    fn_name = call_id_to_name.get(m.tool_call_id or "", "")
+    if not fn_name and isinstance(parsed.get("tool"), str):
+        fn_name = str(parsed["tool"])
+    fr: dict[str, object] = {
+        "name": fn_name or "tool_result",
+        "response": response_body,
+    }
+    if m.tool_call_id:
+        fr["id"] = m.tool_call_id
+    return {"functionResponse": fr}
+
+
+def _build_google_payload(request: LlmRequest) -> dict[str, object]:
+    sys_parts: list[str] = []
+    contents: list[dict[str, object]] = []
+    call_id_to_name: dict[str, str] = {}
+    for m in request.messages:
+        if m.role == "system":
+            sys_parts.append(m.content)
+        elif m.role == "assistant":
+            _append_google_turn(contents, "model", _google_assistant_parts(m, call_id_to_name))
+        elif m.role == "tool":
+            _append_google_turn(contents, "user", [_google_tool_part(m, call_id_to_name)])
+        else:
+            _append_google_turn(contents, "user", [{"text": m.content}])
+
+    payload: dict[str, object] = {
+        "contents": contents,
+        "generationConfig": {"maxOutputTokens": request.max_output_tokens},
+    }
+    if sys_parts:
+        payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(sys_parts)}]}
+    google_tools: list[dict[str, object]] = []
+    if request.tools:
+        google_tools.append(
+            {
+                "functionDeclarations": [
+                    {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": dict(t.input_schema),
+                    }
+                    for t in request.tools
+                ]
+            }
+        )
+    # Gemini `googleSearch` grounding does not enforce a server-side per-request query cap,
+    # so omit unbounded native grounding and rely on the metered `web_search` function tool.
+    if google_tools:
+        payload["tools"] = google_tools
+    return payload
+
+
+def _parse_google_output(data: Mapping[str, object]) -> tuple[str, tuple[LlmToolCall, ...]]:
+    text_parts: list[str] = []
+    calls: list[LlmToolCall] = []
+    candidates = data.get("candidates")
+    if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
+        content = candidates[0].get("content")
+        parts = content.get("parts") if isinstance(content, dict) else None
+        if isinstance(parts, list):
+            for idx, part in enumerate(parts):
+                if not isinstance(part, dict):
+                    continue
+                if isinstance(part.get("text"), str):
+                    text_parts.append(str(part["text"]))
+                fc = part.get("functionCall")
+                if isinstance(fc, dict):
+                    calls.append(
+                        LlmToolCall(
+                            tool_call_id=str(fc.get("id") or f"google_call_{idx}"),
+                            name=str(fc.get("name", "")),
+                            arguments=_safe_json_object(fc.get("args")),
+                        )
+                    )
+    return "".join(text_parts), tuple(calls)
+
+
+def _parse_chat_choices(choices: list[object]) -> tuple[str, tuple[LlmToolCall, ...]]:
+    text_parts: list[str] = []
+    calls: list[LlmToolCall] = []
+    first = choices[0]
+    msg = first.get("message", {}) if isinstance(first, dict) else {}
+    if not isinstance(msg, dict):
+        return "", ()
+    if isinstance(msg.get("content"), str):
+        text_parts.append(msg["content"])
+    for tc in msg.get("tool_calls") or ():
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function", {})
+        args_raw = fn.get("arguments", "{}") if isinstance(fn, dict) else "{}"
+        calls.append(
+            LlmToolCall(
+                tool_call_id=str(tc.get("id", "")),
+                name=str(fn.get("name", "")) if isinstance(fn, dict) else "",
+                arguments=_safe_json_object(args_raw),
+            ),
+        )
+    return "".join(text_parts), tuple(calls)
+
+
+def _parse_responses_items(data: Mapping[str, object]) -> tuple[str, tuple[LlmToolCall, ...]]:
+    text_parts: list[str] = []
+    calls: list[LlmToolCall] = []
+    output_items = data.get("output")
+    if isinstance(output_items, list):
+        for item in output_items:
+            if not isinstance(item, dict):
+                continue
+            item_type = item.get("type")
+            if item_type == "function_call":
+                calls.append(
+                    LlmToolCall(
+                        tool_call_id=str(item.get("call_id") or item.get("id") or ""),
+                        name=str(item.get("name", "")),
+                        arguments=_safe_json_object(item.get("arguments")),
+                    ),
+                )
+            elif item_type == "message":
+                text_parts.extend(
+                    part["text"]
+                    for part in (item.get("content") or ())
+                    if isinstance(part, dict) and isinstance(part.get("text"), str)
+                )
+    if not text_parts and isinstance(data.get("output_text"), str):
+        text_parts.append(str(data["output_text"]))
+    return "".join(text_parts), tuple(calls)
+
+
+def _parse_openai_output(data: Mapping[str, object]) -> tuple[str, tuple[LlmToolCall, ...]]:
+    choices = data.get("choices")
+    if isinstance(choices, list) and choices:
+        return _parse_chat_choices(choices)
+    return _parse_responses_items(data)
+
+
+def _count_openai_native_search_calls(data: Mapping[str, object]) -> int:
+    output_items = data.get("output")
+    if not isinstance(output_items, list):
+        return 0
+    return sum(
+        1
+        for item in output_items
+        if isinstance(item, dict) and item.get("type") == "web_search_call"
+    )
+
+
+def _count_anthropic_native_search_calls(data: Mapping[str, object]) -> int:
+    usage = data.get("usage")
+    if isinstance(usage, dict):
+        srv = usage.get("server_tool_use")
+        if isinstance(srv, dict) and isinstance(srv.get("web_search_requests"), int):
+            return max(0, int(srv["web_search_requests"]))
+    blocks = data.get("content")
+    if not isinstance(blocks, list):
+        return 0
+    return sum(
+        1
+        for b in blocks
+        if isinstance(b, dict)
+        and b.get("type") == "server_tool_use"
+        and b.get("name") == "web_search"
+    )
+
+
+def _count_google_native_search_calls(data: Mapping[str, object]) -> int:
+    candidates = data.get("candidates")
+    if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+        return 0
+    grounding = candidates[0].get("groundingMetadata")
+    if not isinstance(grounding, dict):
+        return 0
+    queries = grounding.get("webSearchQueries")
+    return len(queries) if isinstance(queries, list) else 0
