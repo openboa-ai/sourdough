@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 from typing import TYPE_CHECKING
 
 from sourdough.company.agents import get_agent
@@ -49,8 +48,6 @@ if TYPE_CHECKING:
     from sourdough.foundation.ports import BlobStore, GitDiffResult, GitProvider, SandboxProvider
     from sourdough.platform.db.runtime import CompanyDatabase, SqlReadHandle, SqlWriteHandle
     from sourdough.runtime.sessions import SessionRecord
-
-_LOGGER = logging.getLogger(__name__)
 
 
 class MergeGateService:
@@ -173,11 +170,20 @@ class MergeGateService:
         )
 
     async def _destroy_sandboxes(self, sandbox_ids: Sequence[str]) -> None:
-        for sbx_id in dict.fromkeys(sandbox_ids):
-            try:
-                await self._sandbox.destroy(sbx_id)
-            except OSError, RuntimeError, ValueError:
-                _LOGGER.warning("Failed to destroy retired sandbox '%s'", sbx_id, exc_info=True)
+        await self._check_runner.destroy_sandboxes(sandbox_ids)
+
+    @staticmethod
+    def _assert_no_active_children(handle: SqlReadHandle | SqlWriteHandle, task_id: str) -> None:
+        active_children = handle.fetchone(
+            "SELECT COUNT(*) AS c FROM tasks WHERE parent_task_id = ? "
+            "AND status NOT IN ('done', 'cancelled');",
+            (task_id,),
+        )
+        if active_children is not None and int(active_children["c"] or 0) > 0:
+            raise ConflictError(
+                "dependent_child_tasks_active",
+                "Complete or cancel all dependent child tasks before calling task_complete.",
+            )
 
     @staticmethod
     def _assert_not_cancelled(cancel_token: CancellationToken | None) -> None:
@@ -253,6 +259,7 @@ class MergeGateService:
             self._assert_live_owning_session(
                 ro, task=task, session_id=session_id, agent_id=agent_id, lease_epoch=lease_epoch
             )
+            self._assert_no_active_children(ro, task.task_id)
         receipt = MergeReceipt(
             checks_executed=0,
             checks_passed=0,
@@ -424,16 +431,7 @@ class MergeGateService:
             agent = get_agent(ro, agent_id)
             if agent.status != "active":
                 raise ConflictError("agent_not_active", f"Agent '{agent.slug}' is not active.")
-            active_children = ro.fetchone(
-                "SELECT COUNT(*) AS c FROM tasks WHERE parent_task_id = ? "
-                "AND status NOT IN ('done', 'cancelled');",
-                (task_id,),
-            )
-            if active_children is not None and int(active_children["c"] or 0) > 0:
-                raise ConflictError(
-                    "dependent_child_tasks_active",
-                    "Complete or cancel all dependent child tasks before calling task_complete.",
-                )
+            self._assert_no_active_children(ro, task_id)
             return (
                 task,
                 agent.name,
@@ -816,6 +814,7 @@ class MergeGateService:
             live_agent = get_agent(tx, agent_id)
             if live_agent.status != "active":
                 raise ConflictError("agent_not_active", f"Agent '{live_agent.slug}' is not active.")
+            self._assert_no_active_children(tx, live_task.task_id)
             live_gate = evaluate_diff_gates_with_handle(
                 tx,
                 company_id=self._company_id,
@@ -908,6 +907,7 @@ class MergeGateService:
         live_agent = get_agent(handle, live_task.owner_agent_id)
         if live_agent.status != "active":
             raise ConflictError("agent_not_active", f"Agent '{live_agent.slug}' is not active.")
+        self._assert_no_active_children(handle, live_task.task_id)
         live_gate = evaluate_diff_gates_with_handle(
             handle,
             company_id=self._company_id,
