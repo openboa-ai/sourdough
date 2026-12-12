@@ -335,3 +335,61 @@ def test_git_archive_config_counts_toward_budget_and_init_race_returns_winner(
     monkeypatch.setattr(git_loser, "_resolve_commit_oid", _raced_resolve)
     assert git_loser.init_company_repo(cid_race) == winner_sha
     assert calls == 2
+
+
+def test_git_import_rejects_dangling_refs_and_search_bounds_traversal(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify truncated archive with dangling ref fails staging and search stays bounded."""
+    import io
+    import tarfile
+
+    from sourdough.foundation.errors import ValidationError
+
+    git = DulwichGitProvider(tmp_path / "integrity")
+    cid_src = new_id("company")
+    sha0 = git.init_company_repo(cid_src)
+    assert sha0 is not None
+    # Export valid archive, then strip all loose/pack objects while keeping refs/heads/main.
+    valid_archive = git.export_archive(cid_src)
+    stripped_buf = io.BytesIO()
+    with (
+        tarfile.open(fileobj=io.BytesIO(valid_archive), mode="r:gz") as src_tar,
+        tarfile.open(fileobj=stripped_buf, mode="w:gz") as dst_tar,
+    ):
+        for member in src_tar.getmembers():
+            if "/objects/" in member.name and member.isreg():
+                continue
+            fh = src_tar.extractfile(member) if member.isreg() else None
+            dst_tar.addfile(member, fh)
+
+    cid_dst = new_id("company")
+    with pytest.raises(ValidationError) as corrupt_err:
+        git.import_archive(cid_dst, stripped_buf.getvalue())
+    assert corrupt_err.value.code == "invalid_workspace_archive"
+    # Destination repo was never installed, so a valid import into cid_dst still succeeds!
+    assert git.import_archive(cid_dst, valid_archive) == sha0
+
+    # Add two files under docs/ and verify bounded search with path_prefix + max_files=1.
+    sha1 = git.commit_tree(
+        cid_dst,
+        "main",
+        sha0,
+        (
+            FileChange(path="docs/a.md", content=b"needle one\n"),
+            FileChange(path="docs/b.md", content=b"needle two\n"),
+            FileChange(path="other/c.md", content=b"needle three\n"),
+        ),
+        author_name="Owner",
+        author_email="o@local",
+        message="seed search files",
+    )
+    assert sha1 != sha0
+    res_capped = git.search(cid_dst, "main", "needle", path_prefix="docs", max_files=1)
+    assert len(res_capped.results) == 1
+    assert res_capped.results[0].path == "docs/a.md"
+    assert res_capped.coverage_complete is False
+
+    res_single = git.search(cid_dst, "main", "needle", path_prefix="docs/b.md", max_files=1)
+    assert [h.path for h in res_single.results] == ["docs/b.md"]
+    assert res_single.coverage_complete is True

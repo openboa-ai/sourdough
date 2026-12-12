@@ -7,15 +7,17 @@ import lzma
 import pathlib
 import posixpath
 import shutil
+import stat
 import tarfile
 import tempfile
 import threading
+import time
 import zlib
 from typing import TYPE_CHECKING
 
 from dulwich.errors import FileFormatException, NotGitRepository, ObjectFormatException
 from dulwich.graph import find_merge_base
-from dulwich.objects import Blob, Commit, ObjectID
+from dulwich.objects import Blob, Commit, ObjectID, Tag, Tree
 from dulwich.refs import Ref, check_ref_format
 from dulwich.repo import Repo
 
@@ -29,7 +31,6 @@ from sourdough.adapters.git_dulwich_ops import (
     _collect_tree_files,
     _diff_digest,
     _extract_authoritative_merge_id,
-    _filter_paths,
     _is_ancestor,
     _make_commit,
     _merge_file_trees,
@@ -308,19 +309,35 @@ class DulwichGitProvider:
             try:
                 commit = self._require_commit(repo, ref)
                 head_sha = commit.id.decode("ascii")
-                files = _collect_tree_files(repo, commit.tree)
-                candidates = _filter_paths(sorted(files), prefix)
-                hits, coverage_complete = _scan_search_candidates(
+                deadline = time.monotonic() + (max(1, timeout_ms) / 1000.0)
+                files, candidates, traversal_complete = _collect_search_candidates_bounded(
+                    repo,
+                    commit.tree,
+                    prefix=prefix,
+                    max_files=max(1, max_files),
+                    deadline=deadline,
+                )
+                remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+                if time.monotonic() > deadline:
+                    return GitSearchResult(
+                        results=(),
+                        ref=ref,
+                        head_commit_sha=head_sha,
+                        has_more=False,
+                        coverage_complete=False,
+                    )
+                hits, scan_complete = _scan_search_candidates(
                     repo,
                     files,
                     candidates,
                     query=query,
                     mode=mode,
-                    max_files=max_files,
+                    max_files=max(1, max_files),
                     max_bytes=max_bytes,
-                    timeout_ms=timeout_ms,
+                    timeout_ms=remaining_ms,
                     now_utc_iso=now_utc_iso,
                 )
+                coverage_complete = traversal_complete and scan_complete
                 hits.sort(key=lambda h: (-h.score, h.path, h.line_number))
                 bounded_limit = max(1, limit)
                 has_more = len(hits) > bounded_limit
@@ -969,8 +986,137 @@ def _extract_bare_repo_archive(
         ) from exc
 
 
+def _resolve_search_subtree(
+    repo: Repo,
+    root_tree_oid: ObjectID,
+    *,
+    prefix: str,
+    deadline: float,
+) -> tuple[str, ObjectID | None, tuple[int, ObjectID] | None, bool]:
+    """Descend directly to the tree or single file matching `prefix` within `deadline`."""
+    if not prefix:
+        return "", root_tree_oid, None, True
+    cur_oid = root_tree_oid
+    parts = prefix.split("/")
+    for idx, seg in enumerate(parts):
+        if time.monotonic() > deadline:
+            return "", None, None, False
+        tree_obj = repo.object_store[cur_oid]
+        if not isinstance(tree_obj, Tree):
+            return "", None, None, True
+        seg_bytes = seg.encode("utf-8", errors="surrogateescape")
+        try:
+            mode, entry_oid = tree_obj[seg_bytes]
+        except KeyError:
+            return "", None, None, True
+        if idx == len(parts) - 1:
+            if stat.S_ISDIR(mode):
+                return prefix, entry_oid, None, True
+            if stat.S_ISREG(mode):
+                return prefix, None, (mode, entry_oid), True
+            return "", None, None, True
+        if not stat.S_ISDIR(mode):
+            return "", None, None, True
+        cur_oid = entry_oid
+    return "", None, None, True
+
+
+def _walk_search_tree_bounded(
+    repo: Repo,
+    start_prefix: str,
+    start_oid: ObjectID,
+    *,
+    max_files: int,
+    deadline: float,
+) -> tuple[dict[str, tuple[int, ObjectID]], list[str], bool]:
+    files: dict[str, tuple[int, ObjectID]] = {}
+    candidates: list[str] = []
+    stack: list[tuple[str, int, ObjectID]] = [(start_prefix, stat.S_IFDIR, start_oid)]
+    while stack:
+        if time.monotonic() > deadline:
+            return files, candidates, False
+        cur_path, cur_mode, cur_oid = stack.pop()
+        if stat.S_ISDIR(cur_mode):
+            tree_obj = repo.object_store[cur_oid]
+            if not isinstance(tree_obj, Tree):
+                continue
+            entries = sorted(
+                tree_obj.items(),
+                key=lambda item: item.path.decode("utf-8", errors="surrogateescape"),
+            )
+            for item in reversed(entries):
+                name = item.path.decode("utf-8", errors="surrogateescape")
+                full_path = f"{cur_path}/{name}" if cur_path else name
+                stack.append((full_path, item.mode, item.sha))
+        elif stat.S_ISREG(cur_mode):
+            if len(candidates) >= max_files:
+                return files, candidates, False
+            files[cur_path] = (cur_mode, cur_oid)
+            candidates.append(cur_path)
+    return files, candidates, True
+
+
+def _collect_search_candidates_bounded(
+    repo: Repo,
+    root_tree_oid: ObjectID,
+    *,
+    prefix: str,
+    max_files: int,
+    deadline: float,
+) -> tuple[dict[str, tuple[int, ObjectID]], list[str], bool]:
+    """Traverse only the `prefix`-relevant Git subtree under shared file cap and wall deadline."""
+    start_prefix, start_oid, single_file, resolved_ok = _resolve_search_subtree(
+        repo,
+        root_tree_oid,
+        prefix=prefix,
+        deadline=deadline,
+    )
+    if not resolved_ok:
+        return {}, [], False
+    if single_file is not None:
+        return {start_prefix: single_file}, [start_prefix], True
+    if start_oid is None:
+        return {}, [], True
+    return _walk_search_tree_bounded(
+        repo,
+        start_prefix,
+        start_oid,
+        max_files=max_files,
+        deadline=deadline,
+    )
+
+
+def _verify_reachable_git_objects(repo: Repo, *, max_git_objects: int) -> None:
+    """Walk all refs in `repo` and verify every reachable commit/tree/tag/blob exists and loads."""
+    visited: set[ObjectID] = set()
+    pending: list[ObjectID] = list(repo.refs.as_dict().values())
+    while pending:
+        oid = pending.pop()
+        if oid in visited:
+            continue
+        visited.add(oid)
+        if len(visited) > max_git_objects:
+            raise PayloadTooLargeError(
+                "import_git_objects_exceeded",
+                f"Imported Git repository exceeds {max_git_objects} Git objects.",
+            )
+        obj = repo.object_store[oid]
+        if isinstance(obj, Commit):
+            pending.append(obj.tree)
+            pending.extend(obj.parents)
+        elif isinstance(obj, Tree):
+            pending.extend(entry.sha for entry in obj.items() if entry.mode != 0o160000)
+        elif isinstance(obj, Tag):
+            pending.append(obj.object[1])
+        elif not isinstance(obj, Blob):
+            raise ValidationError(
+                "invalid_workspace_archive",
+                f"Unsupported Git object type in imported archive: {type(obj).__name__}",
+            )
+
+
 def _verify_git_object_count_bounded(repo_path: pathlib.Path, *, max_git_objects: int) -> None:
-    """Count Git objects in imported bare repo, rejecting archives exceeding `max_git_objects`."""
+    """Validate imported bare repo object count AND reachability of all referenced Git objects."""
     try:
         repo = Repo(str(repo_path), bare=True)
     except (
@@ -990,7 +1136,9 @@ def _verify_git_object_count_bounded(repo_path: pathlib.Path, *, max_git_objects
                     "import_git_objects_exceeded",
                     f"Imported Git repository exceeds {max_git_objects} Git objects.",
                 )
+        _verify_reachable_git_objects(repo, max_git_objects=max_git_objects)
     except (
+        KeyError,
         OSError,
         NotGitRepository,
         FileFormatException,
