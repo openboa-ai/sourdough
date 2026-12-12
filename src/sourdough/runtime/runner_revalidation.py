@@ -6,7 +6,7 @@ import urllib.parse
 from typing import TYPE_CHECKING, Protocol
 
 from sourdough.foundation.clock import Clock, format_utc, utc_date_str, utc_month_start_str
-from sourdough.foundation.errors import SourdoughError
+from sourdough.foundation.errors import AuthorizationError, SourdoughError
 from sourdough.foundation.types import (
     ActionRisk,
     AgentPolicy,
@@ -137,7 +137,13 @@ def _resolve_revalidation_target(
     if conn is not None:
         raw_dest = resolve_connector_destination_url(conn.kind, conn.config)
         ep_host = urllib.parse.urlsplit(raw_dest).hostname if raw_dest else None
-        return (ep_host.lower() if ep_host else None), False
+        norm_host = ep_host.lower() if ep_host else None
+        if norm_host is not None and norm_host not in eff_hosts:
+            raise AuthorizationError(
+                "host_not_allowlisted",
+                f"Connector destination host '{norm_host}' is not in live allowed_hosts.",
+            )
+        return norm_host, False
     if call.name == "web_fetch":
         raw_url = call.arguments.get("url")
         if isinstance(raw_url, str) and raw_url.strip():
@@ -380,10 +386,27 @@ def revalidate_approved_held_action_in_tx(
     if agt_row is None or str(agt_row["status"]) != "active":
         return ("agent_inactive", "Acting agent is no longer active."), ""
 
-    if call.name in {"session_spawn_child", "session_message"}:
-        return revalidate_approved_blind_child_in_tx(tx, ses=ses, call=call, config=config), ""
-
     agent_policy = AgentPolicy.model_validate_json(str(agt_row["policy_json"]))
+    if call.name in {"session_spawn_child", "session_message"}:
+        child_denial = revalidate_approved_blind_child_in_tx(tx, ses=ses, call=call, config=config)
+        if child_denial is not None:
+            return child_denial, ""
+        child_intent = ActionIntent(action_risk=ea.action_risk, tool_name=call.name)
+        return (
+            _evaluate_live_policy_for_held_action(
+                tx,
+                ses=ses,
+                ea=ea,
+                prop=prop,
+                agent_slug=agent_slug,
+                company_policy=company_policy,
+                agent_policy=agent_policy,
+                intent=child_intent,
+                clock=clock,
+            ),
+            "",
+        )
+
     conn, conn_slug, conn_denial = _resolve_active_connector_in_tx(tx, connector_id=ea.connector_id)
     if conn_denial is not None:
         return conn_denial, conn_slug
