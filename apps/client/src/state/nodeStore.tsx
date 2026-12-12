@@ -45,6 +45,32 @@ export interface NodeContextValue {
 
 const SSE_INITIAL_RETRY_MS = 1_000;
 const SSE_MAX_RETRY_MS = 15_000;
+const MAX_COMPANY_PAGES = 20;
+
+async function fetchAllAuthorizedCompanies(
+  client: SovereignApiClient,
+  signal: AbortSignal,
+): Promise<readonly CompanySummary[]> {
+  const all: CompanySummary[] = [];
+  const seenIds = new Set<string>();
+  const seenCursors = new Set<string>();
+  let cursor: string | undefined;
+  for (let pageIndex = 0; pageIndex < MAX_COMPANY_PAGES; pageIndex += 1) {
+    const page = await client.listCompanies(cursor === undefined ? { signal } : { cursor, signal });
+    for (const item of page.items) {
+      if (!seenIds.has(item.company_id)) {
+        seenIds.add(item.company_id);
+        all.push(item);
+      }
+    }
+    if (!page.has_more || page.next_cursor === null || seenCursors.has(page.next_cursor)) {
+      break;
+    }
+    seenCursors.add(page.next_cursor);
+    cursor = page.next_cursor;
+  }
+  return all;
+}
 
 function waitAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
   if (signal.aborted) return Promise.resolve(false);
@@ -233,9 +259,9 @@ function NodeStateInner({
     enabled: bootstrapDone,
     queryFn: async ({ signal }) => {
       try {
-        const page = await client.listCompanies({ signal });
+        const items = await fetchAllAuthorizedCompanies(client, signal);
         setLastSyncedAt(new Date().toISOString());
-        return page.items;
+        return items;
       } catch (err: unknown) {
         if (err instanceof SovereignApiError && (err.status === 401 || err.status === 403)) {
           setAuthNotice(
