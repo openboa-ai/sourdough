@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import re
+import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -40,7 +41,7 @@ from sourdough.security.gateway import (
 
 if TYPE_CHECKING:
     from sourdough.foundation.config import RuntimeConfig
-    from sourdough.foundation.types import JsonObject
+    from sourdough.foundation.types import IsolationScope, JsonObject
 
 _FORBIDDEN_BROWSER_TOOLS: frozenset[str] = frozenset({"browser_evaluate", "browser_run_code"})
 _VALID_BROWSER_EGRESS_MODES: frozenset[str] = frozenset(
@@ -59,7 +60,22 @@ _MCP_ACCEPT_HEADER = "application/json, text/event-stream"
 _MAX_MANIFEST_RESPONSE_BYTES = 1_048_576
 _MAX_MANIFEST_TOOLS = 512
 
-BrowserEgressVerifier = Callable[[ConnectorRecord, str], Awaitable[bool]]
+BrowserEgressVerifier = Callable[
+    [ConnectorRecord, str, "IsolationScope", frozenset[str]], Awaitable[bool]
+]
+
+
+@dataclass(frozen=True, slots=True)
+class BrowserEgressPolicy:
+    """Host-attested fetch-boundary egress policy enforced by an Isolated Browser runtime."""
+
+    enforced_allowed_hosts: frozenset[str] | None = None
+
+    def normalized_hosts(self) -> frozenset[str] | None:
+        """Return lowercase enforced host allowlist or None for open-web public-only isolation."""
+        if self.enforced_allowed_hosts is None:
+            return None
+        return frozenset(h.strip().lower() for h in self.enforced_allowed_hosts if h.strip())
 
 
 @dataclass(frozen=True, slots=True)
@@ -603,14 +619,13 @@ async def _dispatch_mcp_tool(
     tool_name: str,
     arguments: JsonObject,
     secret_headers: Mapping[str, str],
-    live_tools_manifest: Sequence[Mapping[str, object]] | None,
+    deadline_monotonic: float | None = None,
 ) -> McpCallResult:
     clean_tool = _validate_tool_name(tool_name)
     endpoint = connector.config.get("endpoint")
     if not isinstance(endpoint, str) or not endpoint.strip():
         raise ValidationError("missing_mcp_endpoint", "MCP connector requires an endpoint URL.")
-    if live_tools_manifest is None:
-        _ = _extract_valid_pinned_sha(connector)
+    _ = _extract_valid_pinned_sha(connector)
     dispatched_flag = [False]
     session_teardown_slot: list[tuple[str, dict[str, str], dict[str, object]]] = []
     timeout = httpx.Timeout(
@@ -623,7 +638,12 @@ async def _dispatch_mcp_tool(
         timeout=timeout, follow_redirects=False, trust_env=False, transport=transport
     ) as client:
         try:
-            async with asyncio.timeout(config.gateway_total_timeout_seconds):
+            rem = (
+                max(0.0, deadline_monotonic - time.monotonic())
+                if deadline_monotonic is not None
+                else config.gateway_total_timeout_seconds
+            )
+            async with asyncio.timeout(rem):
                 pinned = await _resolve_outbound_url_async(
                     endpoint,
                     config=config,
@@ -654,7 +674,6 @@ async def _dispatch_mcp_tool(
                     ip_url=ip_url,
                     headers=session_headers,
                     extensions=extensions,
-                    live_tools_manifest=live_tools_manifest,
                 )
                 if clean_tool not in tool_names:
                     raise ValidationError(
@@ -719,18 +738,8 @@ async def _verify_live_manifest(
     ip_url: str,
     headers: Mapping[str, str],
     extensions: Mapping[str, object],
-    live_tools_manifest: Sequence[Mapping[str, object]] | None,
 ) -> tuple[str, frozenset[str]]:
-    """Verify live MCP `tools/list` matches pinned `tool_manifest_sha256` on every call."""
-    if live_tools_manifest is not None:
-        verified = verify_mcp_manifest_pin(connector, live_tools_manifest)
-        names = frozenset(
-            str(item["name"]).strip()
-            for item in live_tools_manifest
-            if isinstance(item.get("name"), str) and str(item["name"]).strip()
-        )
-        return verified, names
-
+    """Always verify live session `tools/list` against pinned `tool_manifest_sha256`."""
     _ = _extract_valid_pinned_sha(connector)
     list_resp, _ = await _post_jsonrpc_bounded(
         client,
@@ -771,7 +780,6 @@ class McpConnectorDriver:
         tool_name: str,
         arguments: JsonObject,
         secret_headers: Mapping[str, str],
-        live_tools_manifest: Sequence[Mapping[str, object]] | None = None,
     ) -> McpCallResult:
         """Initialize Streamable HTTP session, verify live manifest pin, and execute MCP tool."""
         if is_browser_mcp_connector(connector):
@@ -787,7 +795,6 @@ class McpConnectorDriver:
             tool_name=tool_name,
             arguments=arguments,
             secret_headers=secret_headers,
-            live_tools_manifest=live_tools_manifest,
         )
 
 
@@ -800,16 +807,17 @@ class IsolatedBrowserDriver:
         config: RuntimeConfig,
         transport: httpx.AsyncBaseTransport | None = None,
         resolver: DnsResolver | None = None,
-        verified_egress_endpoints: Collection[str] = (),
+        verified_egress_policies: Mapping[str, BrowserEgressPolicy] = {},
         egress_verifier: BrowserEgressVerifier | None = None,
     ) -> None:
         """Initialize browser driver; defaults fail closed unless host verifies runtime egress."""
         self._config = config
         self._transport = transport
         self._resolver = resolver
-        self._verified_egress_endpoints = frozenset(
-            _canonical_endpoint_key(ep, config=config) for ep in verified_egress_endpoints
-        )
+        self._verified_egress_policies: dict[str, BrowserEgressPolicy] = {
+            _canonical_endpoint_key(ep, config=config): policy
+            for ep, policy in verified_egress_policies.items()
+        }
         self._egress_verifier = egress_verifier
 
     def assert_tool_allowed(self, tool_name: str) -> str:
@@ -822,8 +830,14 @@ class IsolatedBrowserDriver:
             )
         return clean
 
-    async def _assert_runtime_egress_enforced(self, connector: ConnectorRecord) -> None:
-        """Fail closed unless browser runtime has host-verified L3/L4 or proxy egress isolation."""
+    async def _assert_runtime_egress_enforced(
+        self,
+        connector: ConnectorRecord,
+        *,
+        isolation_scope: IsolationScope,
+        normalized_allowed_hosts: frozenset[str],
+    ) -> None:
+        """Fail closed unless browser runtime enforces SSRF + session host allowlist at fetch."""
         mode = connector.config.get("egress_isolation")
         if not isinstance(mode, str) or mode not in _VALID_BROWSER_EGRESS_MODES:
             raise AuthorizationError(
@@ -831,23 +845,39 @@ class IsolatedBrowserDriver:
                 "Isolated Browser requires explicit connector egress_isolation "
                 "('l3_l4_egress_filter' or 'ssrf_pinning_proxy').",
             )
+        if isolation_scope != "workspace_blind" and not normalized_allowed_hosts:
+            raise AuthorizationError(
+                "browser_standard_allowlist_required",
+                "Non-blind browser sessions require non-empty allowed_hosts enforced at fetch.",
+            )
         endpoint = connector.config.get("endpoint")
         if not isinstance(endpoint, str) or not endpoint.strip():
             raise ValidationError("missing_mcp_endpoint", "MCP connector requires an endpoint URL.")
         canonical_ep = _canonical_endpoint_key(endpoint, config=self._config)
         if self._egress_verifier is not None:
-            if not await self._egress_verifier(connector, canonical_ep):
+            if not await self._egress_verifier(
+                connector, canonical_ep, isolation_scope, normalized_allowed_hosts
+            ):
                 raise AuthorizationError(
                     "browser_egress_isolation_unverified",
-                    "Browser runtime egress verifier rejected endpoint isolation status.",
+                    "Browser runtime egress verifier rejected isolation or host allowlist.",
                 )
             return
-        if canonical_ep not in self._verified_egress_endpoints:
+        policy = self._verified_egress_policies.get(canonical_ep)
+        if policy is None:
             raise AuthorizationError(
                 "browser_egress_isolation_unverified",
                 "Isolated Browser endpoint is not bound to a host-verified L3/L4 egress filter "
                 "or SSRF-pinning proxy enforcing redirects, subresources, and WebSockets.",
             )
+        if isolation_scope != "workspace_blind" or normalized_allowed_hosts:
+            enforced = policy.normalized_hosts()
+            if enforced is None or not enforced or not enforced.issubset(normalized_allowed_hosts):
+                raise AuthorizationError(
+                    "browser_host_allowlist_unenforced",
+                    "Browser runtime must enforce session allowed_hosts across all navigations, "
+                    "redirects, subresources, and WebSockets.",
+                )
 
     async def invoke_tool(
         self,
@@ -855,33 +885,51 @@ class IsolatedBrowserDriver:
         connector: ConnectorRecord,
         tool_name: str,
         arguments: JsonObject,
-        live_tools_manifest: Sequence[Mapping[str, object]] | None = None,
+        isolation_scope: IsolationScope = "workspace_blind",
+        allowed_hosts: Collection[str] = (),
     ) -> McpCallResult:
-        """Dispatch a zero-secret browser call after runtime egress verification & URL preflight."""
+        """Dispatch a zero-secret browser call under one shared deadline & fetch-boundary policy."""
         if not is_browser_mcp_connector(connector):
             raise AuthorizationError(
                 "browser_connector_required",
                 f"Connector '{connector.slug}' is not marked as an Isolated Browser MCP.",
             )
-        await self._assert_runtime_egress_enforced(connector)
         clean_tool = self.assert_tool_allowed(tool_name)
-        urls_to_check: list[str] = []
-        _collect_browser_urls_recursive(arguments, out=urls_to_check)
+        normalized_allowed = frozenset(h.strip().lower() for h in allowed_hosts if h.strip())
+        deadline = time.monotonic() + self._config.gateway_total_timeout_seconds
         try:
             async with asyncio.timeout(self._config.gateway_total_timeout_seconds):
+                await self._assert_runtime_egress_enforced(
+                    connector,
+                    isolation_scope=isolation_scope,
+                    normalized_allowed_hosts=normalized_allowed,
+                )
+                urls_to_check: list[str] = []
+                _collect_browser_urls_recursive(arguments, out=urls_to_check)
                 for dest_url in dict.fromkeys(urls_to_check):
-                    await _resolve_outbound_url_async(
+                    pinned = await _resolve_outbound_url_async(
                         dest_url,
                         config=self._config,
                         resolver=self._resolver,
                         allow_loopback_http=False,
                     )
+                    if normalized_allowed and pinned.host.lower() not in normalized_allowed:
+                        raise AuthorizationError(
+                            "browser_host_not_allowed",
+                            f"Browser URL host '{pinned.host}' is outside session allowed_hosts.",
+                        )
         except TimeoutError as exc:
             raise ServiceUnavailableError(
                 "gateway_timeout",
-                f"Browser URL validation exceeded {self._config.gateway_total_timeout_seconds}s.",
+                f"Browser pre-dispatch exceeded {self._config.gateway_total_timeout_seconds}s.",
                 retryable=True,
             ) from exc
+        if deadline - time.monotonic() <= 0:
+            raise ServiceUnavailableError(
+                "gateway_timeout",
+                f"Browser call exceeded deadline ({self._config.gateway_total_timeout_seconds}s).",
+                retryable=True,
+            )
         return await _dispatch_mcp_tool(
             config=self._config,
             transport=self._transport,
@@ -890,5 +938,5 @@ class IsolatedBrowserDriver:
             tool_name=clean_tool,
             arguments=arguments,
             secret_headers={},
-            live_tools_manifest=live_tools_manifest,
+            deadline_monotonic=deadline,
         )

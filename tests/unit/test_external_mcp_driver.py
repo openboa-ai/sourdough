@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 import httpx
 import pytest
 from external.drivers.http_connector import read_bounded_http_body
-from external.drivers.mcp import IsolatedBrowserDriver, McpConnectorDriver
+from external.drivers.mcp import BrowserEgressPolicy, IsolatedBrowserDriver, McpConnectorDriver
 
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.errors import (
@@ -279,7 +279,7 @@ def test_isolated_browser_denies_js_eval_unverified_egress_and_ssrf() -> None:
     browser = IsolatedBrowserDriver(
         config=_cfg(),
         resolver=_public_dns,
-        verified_egress_endpoints=("https://browser.example.com/rpc",),
+        verified_egress_policies={"https://browser.example.com/rpc": BrowserEgressPolicy()},
     )
     non_browser = _make_connector(
         config={"endpoint": "https://mcp.example.com/rpc", "tool_manifest_sha256": pin}
@@ -447,8 +447,12 @@ def test_mcp_incremental_sse_non_retryable_corrupt_gzip_and_browser_prose() -> N
         },
     )
 
-    async def _always_verified(_c: ConnectorRecord, ep: str) -> bool:
-        return ep == "https://browser.example.com:443/rpc"
+    async def _always_verified(
+        _c: ConnectorRecord, ep: str, scope: str, hosts: frozenset[str]
+    ) -> bool:
+        return (
+            ep == "https://browser.example.com:443/rpc" and scope == "workspace_blind" and not hosts
+        )
 
     browser = IsolatedBrowserDriver(
         config=_cfg(),
@@ -731,3 +735,122 @@ def test_http_and_sse_coalesce_tiny_fragments_bounded_memory() -> None:
         tracemalloc.stop()
     assert res.is_error is False
     assert sse_peak < 3_500_000
+
+
+def test_browser_enforces_standard_host_allowlist_and_verifier_deadline() -> None:
+    """Standard sessions require runtime-enforced allowed_hosts & bounded verifier deadline."""
+    manifest = [
+        {"name": "browser_navigate", "description": "Go", "inputSchema": {"type": "object"}}
+    ]
+    pin = compute_tool_manifest_sha256(manifest)
+    conn = _make_connector(
+        slug="isolated-browser",
+        config={
+            "endpoint": "https://browser.example.com/rpc",
+            "tool_manifest_sha256": pin,
+            "driver": "browser",
+            "egress_isolation": "ssrf_pinning_proxy",
+        },
+    )
+    open_web_browser = IsolatedBrowserDriver(
+        config=_cfg(),
+        resolver=_public_dns,
+        verified_egress_policies={"https://browser.example.com/rpc": BrowserEgressPolicy()},
+    )
+    # 1. standard session with empty allowed_hosts fails closed!
+    with pytest.raises(AuthorizationError) as no_hosts:
+        asyncio.run(
+            open_web_browser.invoke_tool(
+                connector=conn,
+                tool_name="browser_navigate",
+                arguments={"url": "https://docs.example.com"},
+                isolation_scope="standard",
+                allowed_hosts=(),
+            )
+        )
+    assert no_hosts.value.code == "browser_standard_allowlist_required"
+
+    # 2. standard session against open-web runtime (no host allowlist enforced at fetch) fails!
+    with pytest.raises(AuthorizationError) as unenforced:
+        asyncio.run(
+            open_web_browser.invoke_tool(
+                connector=conn,
+                tool_name="browser_navigate",
+                arguments={"url": "https://docs.example.com"},
+                isolation_scope="standard",
+                allowed_hosts=("docs.example.com",),
+            )
+        )
+    assert unenforced.value.code == "browser_host_allowlist_unenforced"
+
+    # 3. Runtime allowlist wider than session allowed_hosts fails closed!
+    wide_browser = IsolatedBrowserDriver(
+        config=_cfg(),
+        resolver=_public_dns,
+        verified_egress_policies={
+            "https://browser.example.com/rpc": BrowserEgressPolicy(
+                enforced_allowed_hosts=frozenset({"docs.example.com", "evil.example.com"})
+            )
+        },
+    )
+    with pytest.raises(AuthorizationError) as too_wide:
+        asyncio.run(
+            wide_browser.invoke_tool(
+                connector=conn,
+                tool_name="browser_navigate",
+                arguments={"url": "https://docs.example.com"},
+                isolation_scope="standard",
+                allowed_hosts=("docs.example.com",),
+            )
+        )
+    assert too_wide.value.code == "browser_host_allowlist_unenforced"
+
+    # 4. Narrow host-enforced runtime rejects out-of-allowlist URL preflight cleanly!
+    strict_browser = IsolatedBrowserDriver(
+        config=_cfg(),
+        resolver=_public_dns,
+        verified_egress_policies={
+            "https://browser.example.com/rpc": BrowserEgressPolicy(
+                enforced_allowed_hosts=frozenset({"docs.example.com"})
+            )
+        },
+    )
+    with pytest.raises(AuthorizationError) as bad_host:
+        asyncio.run(
+            strict_browser.invoke_tool(
+                connector=conn,
+                tool_name="browser_navigate",
+                arguments={"url": "https://other.example.com"},
+                isolation_scope="standard",
+                allowed_hosts=("docs.example.com",),
+            )
+        )
+    assert bad_host.value.code == "browser_host_not_allowed"
+
+    # 5. Stalled live egress_verifier is bounded by gateway_total_timeout_seconds!
+    async def _stalled_verifier(
+        _c: ConnectorRecord, _ep: str, _scope: str, _hosts: frozenset[str]
+    ) -> bool:
+        await asyncio.sleep(30)
+        return True
+
+    fast_cfg = RuntimeConfig(
+        env="development",
+        max_response_bytes=4096,
+        gateway_connect_timeout_seconds=0.1,
+        gateway_read_timeout_seconds=0.1,
+        gateway_total_timeout_seconds=0.1,
+    )
+    stalled_browser = IsolatedBrowserDriver(
+        config=fast_cfg, resolver=_public_dns, egress_verifier=_stalled_verifier
+    )
+    with pytest.raises(ServiceUnavailableError) as stalled_err:
+        asyncio.run(
+            stalled_browser.invoke_tool(
+                connector=conn,
+                tool_name="browser_navigate",
+                arguments={"url": "https://docs.example.com"},
+            )
+        )
+    assert stalled_err.value.code == "gateway_timeout"
+    assert stalled_err.value.retryable is True

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from external.drivers import (
+    BrowserEgressPolicy,
     ChannelConnectorDriver,
     GitHttpsDriver,
     HttpConnectorDriver,
@@ -12,6 +13,7 @@ from external.drivers import (
 )
 
 __all__ = (
+    "BrowserEgressPolicy",
     "ChannelConnectorDriver",
     "GitHttpsDriver",
     "HttpConnectorDriver",
