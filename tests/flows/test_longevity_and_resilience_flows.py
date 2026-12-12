@@ -21,7 +21,7 @@ from sourdough.company.tools import CompanyToolDependencies, build_company_tool_
 from sourdough.company.triggers import evaluate_p3_learning_lane_and_deferral, list_triggers
 from sourdough.foundation.clock import FixedClock, format_utc
 from sourdough.foundation.config import RuntimeConfig
-from sourdough.foundation.errors import AuthenticationError, StepUpRequiredError
+from sourdough.foundation.errors import AuthenticationError, ConflictError, StepUpRequiredError
 from sourdough.foundation.ids import new_id
 from sourdough.foundation.ports import FileChange
 from sourdough.foundation.scrubbing import SecretScrubber
@@ -412,20 +412,68 @@ def test_concurrent_merge_cas_disjoint_succeeds_and_conflict_reattempts(
     )
     assert r1.status == "merged"
 
-    # Second disjoint branch merges cleanly on top of advanced `main` via 3-way ephemeral merge!
-    r2 = asyncio.run(
-        merge_gate.run_task_complete(
-            task_id=t2.task_id,
-            session_id=s2.session_id,
-            agent_id=agent_id,
-            lease_epoch=s2_epoch,
-            summary="Ship B",
-            artifact_refs=(),
-            trace_id="trc_m2",
+    # Inject a real CAS race right before t2's first merge_branch on `main`
+    # so Dulwich raises `git_cas_conflict` and MergeGateService's disjoint retry path executes!
+    orig_merge = git.merge_branch
+    cas_conflicts = 0
+    injected_race = False
+
+    def _raced_merge(
+        company_id: str,
+        branch: str,
+        expected_main_sha: str,
+        merge_id: str,
+        *,
+        author_name: str,
+        author_email: str,
+        message: str,
+    ) -> str:
+        nonlocal cas_conflicts, injected_race
+        if not injected_race:
+            injected_race = True
+            git.commit_tree(
+                company_id,
+                "main",
+                expected_main_sha,
+                [FileChange(path="workspace/concurrent.txt", content=b"raced\n")],
+                author_name="Ops",
+                author_email="ops@sourdough.local",
+                message="Concurrent disjoint commit on main",
+            )
+        try:
+            return orig_merge(
+                company_id,
+                branch,
+                expected_main_sha,
+                merge_id,
+                author_name=author_name,
+                author_email=author_email,
+                message=message,
+            )
+        except ConflictError as exc:
+            if exc.code == "git_cas_conflict":
+                cas_conflicts += 1
+            raise
+
+    git.merge_branch = _raced_merge  # type: ignore[method-assign]
+    try:
+        r2 = asyncio.run(
+            merge_gate.run_task_complete(
+                task_id=t2.task_id,
+                session_id=s2.session_id,
+                agent_id=agent_id,
+                lease_epoch=s2_epoch,
+                summary="Ship B",
+                artifact_refs=(),
+                trace_id="trc_m2",
+            )
         )
-    )
+    finally:
+        git.merge_branch = orig_merge  # type: ignore[method-assign]
+    assert cas_conflicts == 1
     assert r2.status == "merged"
     assert git.read_file(company_id, "main", "workspace/a.txt") == b"alpha\n"
+    assert git.read_file(company_id, "main", "workspace/concurrent.txt") == b"raced\n"
     assert git.read_file(company_id, "main", "workspace/b.txt") == b"beta\n"
 
     # Now create two conflicting tasks editing the exact same path `workspace/shared.txt`
@@ -534,11 +582,16 @@ def test_noise_e2ee_tunnel_roundtrip_and_tamper_rejection(psk: bytes | None) -> 
     assert b"briefing" not in ct
     assert resp_transport.decrypt_frame(ct) == b"GET /api/v1/companies/cmp_1/briefing"
 
-    # Flip 1 bit in ciphertext -> blind-relay tampering MUST fail closed!
-    tampered = bytearray(ct)
+    # Encrypt a fresh frame (nonce 1) and flip 1 bit BEFORE its first decryption -> tamper fails!
+    ct_fresh = init_transport.encrypt_frame(b"POST /api/v1/companies/cmp_1/pause")
+    tampered = bytearray(ct_fresh)
     tampered[-1] ^= 0x01
     with pytest.raises(AuthenticationError):
         resp_transport.decrypt_frame(bytes(tampered))
+
+    # Replaying an already-consumed frame (nonce 0) also fails closed!
+    with pytest.raises(AuthenticationError):
+        resp_transport.decrypt_frame(ct)
 
 
 @settings(max_examples=50, deadline=None)
