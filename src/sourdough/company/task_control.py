@@ -115,8 +115,6 @@ def _list_child_task_ids_for_cancel(
     while True:
         rows = handle.fetch_bounded(
             "SELECT rowid, task_id FROM tasks WHERE parent_task_id = ? "
-            "AND (status NOT IN ('done', 'cancelled') "
-            "     OR (status = 'cancelled' AND rollback_ref IS NULL)) "
             "AND rowid > ? ORDER BY rowid ASC LIMIT ?;",
             (parent_task_id, last_rowid, _PAGE_BATCH_SIZE + 1),
             max_rows=_PAGE_BATCH_SIZE,
@@ -160,6 +158,8 @@ def collect_cancel_merge_targets(
     """Collect all subtree merge-reconciliation candidates (including unconfirmed cancelled)."""
     targets: list[TaskMergeProbeTarget] = []
     for task in _collect_cancel_subtree_tasks(handle, task_id):
+        if task.status == "done" or (task.status == "cancelled" and task.rollback_ref is not None):
+            continue
         approved = _list_approved_gated_merge_proposals(handle, task)
         targets.append(
             TaskMergeProbeTarget(
@@ -271,7 +271,6 @@ def _load_persisted_merge_gate_receipt(
                 continue
             if (
                 expected_diff_digest is not None
-                and parsed.diff_digest_sha256 is not None
                 and parsed.diff_digest_sha256 != expected_diff_digest
             ):
                 continue
@@ -577,10 +576,11 @@ def cancel_task_cascade(
     landed_merge_probes: Mapping[str, LandedMergeProbe] | None = None,
     branches_to_delete: list[str] | None = None,
     scrubber: SecretScrubber | None = None,
+    _is_root: bool = True,
 ) -> tuple[TaskRecord, tuple[str, ...]]:
     """Pure-SQLite cascade cancel or landed-merge convergence using precomputed Git probes."""
     current = get_task(tx, task_id)
-    if current.status == "done":
+    if _is_root and current.status == "done":
         return current, ()
 
     now_iso = format_utc(clock.now_utc())
@@ -598,8 +598,12 @@ def cancel_task_cascade(
             landed_merge_probes=landed_merge_probes,
             branches_to_delete=branches_to_delete,
             scrubber=scrubber,
+            _is_root=False,
         )
         sandboxes.extend(child_sbx)
+
+    if current.status == "done":
+        return current, tuple(sandboxes)
 
     probe = _resolve_verified_probe_in_tx(tx, task=current, landed_merge_probes=landed_merge_probes)
     if probe is not None and probe.landed_sha is not None:
