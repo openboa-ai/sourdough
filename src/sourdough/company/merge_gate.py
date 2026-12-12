@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from sourdough.foundation.config import RuntimeConfig
     from sourdough.foundation.ports import BlobStore, GitDiffResult, GitProvider, SandboxProvider
     from sourdough.platform.db.runtime import CompanyDatabase, SqlReadHandle, SqlWriteHandle
+    from sourdough.runtime.sessions import SessionRecord
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -186,15 +187,14 @@ class MergeGateService:
                 cancel_token.reason or "Task completion cancelled before landing.",
             )
 
-    def _assert_live_owning_session(
-        self,
+    @staticmethod
+    def _assert_owning_session_identity(
         handle: SqlReadHandle | SqlWriteHandle,
         *,
         task: TaskRecord,
         session_id: str,
         agent_id: str,
-        lease_epoch: int,
-    ) -> None:
+    ) -> SessionRecord:
         ses = get_session(handle, session_id)
         if (
             ses.task_id != task.task_id
@@ -208,6 +208,20 @@ class MergeGateService:
                 f"Session '{session_id}' is not the owning top-level standard session for "
                 f"task '{task.task_id}'.",
             )
+        return ses
+
+    def _assert_live_owning_session(
+        self,
+        handle: SqlReadHandle | SqlWriteHandle,
+        *,
+        task: TaskRecord,
+        session_id: str,
+        agent_id: str,
+        lease_epoch: int,
+    ) -> None:
+        ses = self._assert_owning_session_identity(
+            handle, task=task, session_id=session_id, agent_id=agent_id
+        )
         now_iso = format_utc(self._clock.now_utc())
         if (
             ses.status != "running"
@@ -267,7 +281,55 @@ class MergeGateService:
             self._git.delete_branch(self._company_id, task.git_branch)
         return MergeGateOutcome(status="zero_diff", commit_sha=None, receipt=receipt)
 
-    async def _try_step0_converge_or_zero_diff(
+    async def _try_converge_already_landed_merge(
+        self,
+        *,
+        task: TaskRecord,
+        session_id: str,
+        agent_id: str,
+        artifact_refs: Sequence[ArtifactRef],
+        trace_id: str,
+        tool_call_id: str | None = None,
+    ) -> MergeGateOutcome | None:
+        already_landed = find_merge_commit_complete(
+            self._git, self._company_id, task.task_id, task.base_commit_sha
+        )
+        if already_landed is None:
+            return None
+        with self._db.read_conn() as ro:
+            persisted = _load_persisted_merge_gate_receipt(
+                ro, task_id=task.task_id, merge_id=task.task_id
+            )
+        if persisted is not None:
+            receipt = persisted.model_copy(
+                update={
+                    "commit_sha": already_landed,
+                    "artifact_refs": persisted.artifact_refs or tuple(artifact_refs),
+                }
+            )
+        elif task.merge_receipt_json:
+            receipt = MergeReceipt.model_validate_json(task.merge_receipt_json).model_copy(
+                update={"commit_sha": already_landed}
+            )
+        else:
+            receipt = MergeReceipt(
+                checks_executed=0,
+                checks_passed=0,
+                commit_sha=already_landed,
+                artifact_refs=tuple(artifact_refs),
+                coverage_complete=False,
+            )
+        return await self._finalize_landed_autonomous_merge(
+            task=task,
+            session_id=session_id,
+            agent_id=agent_id,
+            landed_sha=already_landed,
+            receipt=receipt,
+            trace_id=trace_id,
+            tool_call_id=tool_call_id,
+        )
+
+    async def _try_step0_zero_diff_or_branch_head(
         self,
         *,
         task: TaskRecord,
@@ -279,54 +341,6 @@ class MergeGateService:
         tool_call_id: str | None = None,
         cancel_token: CancellationToken | None = None,
     ) -> tuple[MergeGateOutcome | None, str | None]:
-        already_landed = find_merge_commit_complete(
-            self._git, self._company_id, task.task_id, task.base_commit_sha
-        )
-        if already_landed is not None:
-            with self._db.read_conn() as ro:
-                persisted = _load_persisted_merge_gate_receipt(
-                    ro, task_id=task.task_id, merge_id=task.task_id
-                )
-            if persisted is not None:
-                receipt = persisted.model_copy(
-                    update={
-                        "commit_sha": already_landed,
-                        "artifact_refs": persisted.artifact_refs or tuple(artifact_refs),
-                    }
-                )
-            elif task.merge_receipt_json:
-                receipt = MergeReceipt.model_validate_json(task.merge_receipt_json).model_copy(
-                    update={"commit_sha": already_landed}
-                )
-            else:
-                receipt = MergeReceipt(
-                    checks_executed=0,
-                    checks_passed=0,
-                    commit_sha=already_landed,
-                    artifact_refs=tuple(artifact_refs),
-                    coverage_complete=False,
-                )
-            _, sandboxes = commit_task_done_lease_independent(
-                self._db,
-                task=task,
-                session_id=session_id,
-                agent_id=agent_id,
-                commit_sha=already_landed,
-                receipt=receipt,
-                trace_id=trace_id,
-                clock=self._clock,
-                tool_call_id=tool_call_id,
-                scrubber=self._scrubber,
-                blob_store=self._blob_store,
-                company_id=self._company_id,
-            )
-            await self._destroy_sandboxes(sandboxes)
-            self._git.delete_branch(self._company_id, task.git_branch)
-            return (
-                MergeGateOutcome(status="merged", commit_sha=already_landed, receipt=receipt),
-                None,
-            )
-
         self._assert_not_cancelled(cancel_token)
         branch_head = self._git.head_sha(self._company_id, task.git_branch)
         if branch_head is None:
@@ -686,6 +700,24 @@ class MergeGateService:
         cancel_token: CancellationToken | None = None,
     ) -> MergeGateOutcome:
         """Execute unified Merge Gate inside `task_complete`."""
+        # Step 0a: Converge any already-landed merge on `main` BEFORE live execution preconditions
+        # (expired lease, paused company/agent, or child-task gates must never block recovery).
+        with self._db.read_conn() as ro:
+            initial_task = get_task(ro, task_id)
+            self._assert_owning_session_identity(
+                ro, task=initial_task, session_id=session_id, agent_id=agent_id
+            )
+        converged = await self._try_converge_already_landed_merge(
+            task=initial_task,
+            session_id=session_id,
+            agent_id=agent_id,
+            artifact_refs=artifact_refs,
+            trace_id=trace_id,
+            tool_call_id=tool_call_id,
+        )
+        if converged is not None:
+            return converged
+
         task, agent_name, agent_slug, agent_sbx_img, agent_pol, comp_pol = (
             self._preflight_task_complete_read(
                 task_id=task_id,
@@ -694,7 +726,7 @@ class MergeGateService:
                 lease_epoch=lease_epoch,
             )
         )
-        fast_outcome, branch_head = await self._try_step0_converge_or_zero_diff(
+        fast_outcome, branch_head = await self._try_step0_zero_diff_or_branch_head(
             task=task,
             session_id=session_id,
             agent_id=agent_id,

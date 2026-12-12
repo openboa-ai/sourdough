@@ -936,3 +936,87 @@ def test_merge_gate_hardening_invariants(tmp_path: Path) -> None:
             db.close()
 
     asyncio.run(_run())
+
+
+def test_run_task_complete_recovers_landed_merge_even_when_paused_and_lease_expired(
+    tmp_path: Path,
+) -> None:
+    """Crash recovery settles already-landed merges before checking live lease or company pause."""
+
+    async def _run() -> None:
+        cid = new_id("company")
+        clock = FixedClock(datetime(2026, 6, 1, 10, 0, tzinfo=UTC))
+        cfg = RuntimeConfig()
+        db = CompanyDatabase(tmp_path / "companies" / cid)
+        git = DulwichGitProvider(tmp_path / "git")
+        head0 = git.init_company_repo(cid)
+        assert head0 is not None
+        try:
+            member_id, _dev, agent_id = _boot(db, cid=cid, clock=clock)
+            sbx = _StubSandbox()
+            mg = MergeGateService(
+                company_id=cid, db=db, git=git, sandbox=sbx, config=cfg, clock=clock
+            )
+            gctx = prepare_task_creation_git_context(git, company_id=cid)
+            with db.write_tx() as tx:
+                task, _ = create_task(
+                    tx,
+                    git_context=gctx,
+                    title="Crash after land",
+                    description="Recover landed merge",
+                    clock=clock,
+                    config=cfg,
+                    actor_type="member",
+                    actor_id=member_id,
+                    trace_id="trc_land_rec",
+                )
+                ses = claim_next_runnable_session(
+                    tx, worker_id="w1", lease_ttl_seconds=60, max_concurrent_sessions=4, clock=clock
+                )
+                assert ses is not None
+            git.create_branch(cid, task.git_branch, head0)
+            branch_sha = git.commit_tree(
+                cid,
+                task.git_branch,
+                head0,
+                (FileChange(path="docs/recovered.md", content=b"# Landed before crash\n"),),
+                message="work",
+                author_name="eng",
+                author_email="eng@sourdough.local",
+            )
+            landed_sha = git.merge_branch(
+                cid,
+                branch_sha,
+                head0,
+                task.task_id,
+                author_name="eng",
+                author_email="eng@sourdough.local",
+                message=f"Task {task.task_id}: Crash after land",
+            )
+            # Simulate crash: lease expired AND company paused before SQLite settlement!
+            clock.advance(timedelta(seconds=300))
+            with db.write_tx() as tx:
+                tx.execute("UPDATE company SET paused = 1;")
+                tx.execute(
+                    "UPDATE sessions SET status = 'queued', lease_epoch = lease_epoch + 1 "
+                    "WHERE session_id = ?;",
+                    (ses.session_id,),
+                )
+            outcome = await mg.run_task_complete(
+                task_id=task.task_id,
+                session_id=ses.session_id,
+                agent_id=agent_id,
+                lease_epoch=ses.lease_epoch,
+                summary="Recover landed commit",
+                trace_id="trc_land_rec_2",
+            )
+            assert outcome.status == "merged"
+            assert outcome.commit_sha == landed_sha
+            with db.read_conn() as ro:
+                settled = get_task(ro, task.task_id)
+                assert settled.status == "done"
+                assert settled.rollback_ref == landed_sha
+        finally:
+            db.close()
+
+    asyncio.run(_run())
