@@ -50,6 +50,17 @@ def _effective_session_max_cost_micros(ses: SessionRecord, default_max: int) -> 
     return default_max
 
 
+def _effective_session_max_duration_ms(ses: SessionRecord, default_wall_clock_seconds: int) -> int:
+    default_ms = max(0, default_wall_clock_seconds * 1000)
+    parsed = parse_runner_json_object(ses.limits_json)
+    if parsed is None:
+        return default_ms
+    raw = parsed.get("max_duration_ms")
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return min(default_ms, raw)
+    return default_ms
+
+
 def _task_tree_spend_micros(tx: SqlWriteHandle, task_id: str) -> int:
     spend_row = tx.fetchone(
         "SELECT COALESCE(SUM(cost_micros + active_reservation_micros), 0) AS s "
@@ -147,28 +158,32 @@ def _merge_prior_handoff_lists(
                 blob_refs.append(bs)
 
 
-def _collect_open_work(tx: SqlWriteHandle, *, ses: SessionRecord) -> list[dict[str, str]]:
-    prop_rows = tx.fetch_bounded(
+def _collect_open_work(
+    tx: SqlWriteHandle,
+    *,
+    ses: SessionRecord,
+) -> tuple[list[dict[str, str]], bool, bool, bool]:
+    prop_page = tx.fetch_bounded(
         "SELECT proposal_id, action_kind, status FROM proposals "
         "WHERE task_id = ? AND status = 'pending' ORDER BY created_at ASC;",
         (ses.task_id,),
         max_rows=20,
-    ).items
-    ea_rows = tx.fetch_bounded(
+    )
+    ea_page = tx.fetch_bounded(
         "SELECT external_action_id, action_risk, status FROM external_actions "
         "WHERE session_id = ? AND status IN ('held', 'executing', 'unknown') "
         "ORDER BY created_at ASC;",
         (ses.session_id,),
         max_rows=20,
-    ).items
-    return [
+    )
+    items = [
         {
             "kind": "proposal",
             "id": str(r["proposal_id"]),
             "action_kind": str(r["action_kind"]),
             "status": str(r["status"]),
         }
-        for r in prop_rows
+        for r in prop_page.items
     ] + [
         {
             "kind": "external_action",
@@ -176,15 +191,17 @@ def _collect_open_work(tx: SqlWriteHandle, *, ses: SessionRecord) -> list[dict[s
             "action_risk": str(r["action_risk"]),
             "status": str(r["status"]),
         }
-        for r in ea_rows
+        for r in ea_page.items
     ]
+    coverage_complete = prop_page.coverage_complete and ea_page.coverage_complete
+    return items, coverage_complete, prop_page.has_more, ea_page.has_more
 
 
 def _collect_handoff_context(
     tx: SqlWriteHandle,
     *,
     ses: SessionRecord,
-) -> tuple[list[str], list[str], list[str], list[dict[str, str]]]:
+) -> tuple[list[str], list[str], list[str], list[dict[str, str]], bool, bool, bool]:
     prior_events = list_all_session_events(tx, session_id=ses.session_id)
     steering_notes: list[str] = []
     progress_notes: list[str] = []
@@ -197,7 +214,9 @@ def _collect_handoff_context(
             continue
         if ev.event_type == "compaction" and parsed.get("kind") == "shift_handoff":
             _merge_prior_handoff_lists(parsed, steering_notes, blob_refs)
-        elif ev.event_type == "proposal_resolution":
+        elif ev.event_type == "proposal_resolution" or (
+            ev.event_type == "turn_input" and ev.provenance == "human_judgment"
+        ):
             note = str(parsed.get("text") or parsed.get("resolution_note") or "").strip()
             if note:
                 steering_notes.append(note[:512])
@@ -205,8 +224,16 @@ def _collect_handoff_context(
             txt = str(parsed.get("text") or "").strip()
             if txt:
                 progress_notes.append(txt[:512])
-    open_work = _collect_open_work(tx, ses=ses)
-    return steering_notes[-5:], progress_notes[-3:], blob_refs[-10:], open_work
+    open_work, open_work_complete, has_more_props, has_more_eas = _collect_open_work(tx, ses=ses)
+    return (
+        steering_notes[-5:],
+        progress_notes[-3:],
+        blob_refs[-10:],
+        open_work,
+        open_work_complete,
+        has_more_props,
+        has_more_eas,
+    )
 
 
 def perform_shift_rollover_in_tx(
@@ -232,7 +259,15 @@ def perform_shift_rollover_in_tx(
         if task_row is not None and task_row["acceptance_criteria"] is not None
         else None
     )
-    steering_notes, progress_notes, blob_refs, open_work = _collect_handoff_context(tx, ses=ses)
+    (
+        steering_notes,
+        progress_notes,
+        blob_refs,
+        open_work,
+        open_work_complete,
+        has_more_proposals,
+        has_more_external_actions,
+    ) = _collect_handoff_context(tx, ses=ses)
 
     handoff: dict[str, object] = {
         "kind": "shift_handoff",
@@ -244,6 +279,15 @@ def perform_shift_rollover_in_tx(
         "recent_progress": progress_notes,
         "blob_refs": blob_refs,
         "open_work": open_work,
+        "open_work_coverage_complete": open_work_complete,
+        "open_work_has_more_proposals": has_more_proposals,
+        "open_work_has_more_external_actions": has_more_external_actions,
+        "open_work_truncated_note": (
+            "Open work list was truncated at 20 items per kind; query task/session state "
+            "for remaining pending proposals or external actions."
+            if not open_work_complete
+            else None
+        ),
         "git_branch": branch,
         "head_commit_sha": head_sha,
         "previous_session_id": ses.session_id,
@@ -533,7 +577,10 @@ async def check_ceilings_or_rollover(
             over_cost = (ses.cost_micros + ses.active_reservation_micros) >= eff_max_cost
             eff_max_turns = effective_session_max_turns(ses, limits.max_turns)
             over_turns = ses.turn_count >= eff_max_turns
-            over_wall = (ses.active_duration_ms // 1000) >= limits.max_wall_clock_seconds
+            eff_max_duration_ms = _effective_session_max_duration_ms(
+                ses, limits.max_wall_clock_seconds
+            )
+            over_wall = ses.active_duration_ms >= eff_max_duration_ms
             if not (over_cost or over_turns or over_wall or had_thrash):
                 return None
 
