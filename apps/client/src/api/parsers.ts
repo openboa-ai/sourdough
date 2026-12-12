@@ -45,7 +45,7 @@ export function parseCompanySummary(raw: JsonObject): CompanySummary {
     company_id: readString(raw, "company_id"),
     slug: readString(raw, "slug"),
     name: readString(raw, "name"),
-    status: readString(raw, "status", "active"),
+    status: readString(raw, "status", "active") === "deleted" ? "deleted" : "active",
     paused: readBool(raw, "paused"),
     node_public_key_ed25519: readString(raw, "node_public_key_ed25519"),
     node_id: readString(raw, "node_id"),

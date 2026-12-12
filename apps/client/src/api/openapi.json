@@ -370,6 +370,13 @@
         "title": "CompanyPolicy",
         "type": "object"
       },
+      "CompanyStatus": {
+        "enum": [
+          "active",
+          "deleted"
+        ],
+        "type": "string"
+      },
       "CompanySummaryDto": {
         "additionalProperties": false,
         "description": "Sovereign company summary + live 3-state Presence.",
@@ -424,8 +431,7 @@
             "type": "string"
           },
           "status": {
-            "title": "Status",
-            "type": "string"
+            "$ref": "#/components/schemas/CompanyStatus"
           },
           "updated_at": {
             "title": "Updated At",
@@ -479,6 +485,13 @@
         ],
         "title": "ConnectorRateLimit",
         "type": "object"
+      },
+      "ConnectorStatus": {
+        "enum": [
+          "active",
+          "disabled"
+        ],
+        "type": "string"
       },
       "CreateAgentRequest": {
         "additionalProperties": false,
@@ -870,15 +883,6 @@
         ],
         "type": "string"
       },
-      "FindingStatus": {
-        "enum": [
-          "open",
-          "acknowledged",
-          "promoted",
-          "dismissed"
-        ],
-        "type": "string"
-      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -1155,7 +1159,7 @@
       },
       "ReconcileExternalActionRequest": {
         "additionalProperties": false,
-        "description": "Manual reconciliation for an `unknown` External Action.",
+        "description": "Manual reconciliation or upstream status lookup for an `unknown` External Action.",
         "properties": {
           "evidence_note": {
             "anyOf": [
@@ -1169,8 +1173,19 @@
             "title": "Evidence Note"
           },
           "manual_outcome": {
-            "title": "Manual Outcome",
-            "type": "string"
+            "anyOf": [
+              {
+                "enum": [
+                  "confirmed",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Manual Outcome"
           },
           "upstream_ref": {
             "anyOf": [
@@ -1184,9 +1199,6 @@
             "title": "Upstream Ref"
           }
         },
-        "required": [
-          "manual_outcome"
-        ],
         "title": "ReconcileExternalActionRequest",
         "type": "object"
       },
@@ -1360,7 +1372,7 @@
       },
       "ResolveProposalRequest": {
         "additionalProperties": false,
-        "description": "Human decision (`approved | steered | rejected`) bound to `payload_sha256`.",
+        "description": "Human decision (`approve | steer | reject`) bound to `payload_sha256`.",
         "properties": {
           "cancel_task": {
             "default": false,
@@ -1368,6 +1380,11 @@
             "type": "boolean"
           },
           "decision": {
+            "enum": [
+              "approve",
+              "steer",
+              "reject"
+            ],
             "title": "Decision",
             "type": "string"
           },
@@ -1676,13 +1693,12 @@
           "status": {
             "anyOf": [
               {
-                "type": "string"
+                "$ref": "#/components/schemas/ConnectorStatus"
               },
               {
                 "type": "null"
               }
-            ],
-            "title": "Status"
+            ]
           },
           "version": {
             "anyOf": [
@@ -1715,7 +1731,12 @@
             "title": "Resolution Note"
           },
           "status": {
-            "$ref": "#/components/schemas/FindingStatus"
+            "enum": [
+              "acknowledged",
+              "dismissed"
+            ],
+            "title": "Status",
+            "type": "string"
           }
         },
         "required": [
@@ -1974,8 +1995,38 @@
   "paths": {
     "/api/v1/companies": {
       "get": {
-        "description": "Return strictly mounted active companies where caller holds an active Device key.",
+        "description": "Return cursor-paginated mounted active companies where caller holds an active Device key.",
         "operationId": "list_companies_route_api_v1_companies_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -1986,6 +2037,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "List Companies Route",
@@ -2138,7 +2199,7 @@
     },
     "/api/v1/companies/{company_id}/agents": {
       "get": {
-        "description": "List persistent company agents.",
+        "description": "List cursor-paginated persistent company agents.",
         "operationId": "get_agents_route_api_v1_companies__company_id__agents_get",
         "parameters": [
           {
@@ -2158,6 +2219,34 @@
               "default": false,
               "title": "Include Retired",
               "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
             }
           }
         ],
@@ -2839,7 +2928,7 @@
     },
     "/api/v1/companies/{company_id}/connectors": {
       "get": {
-        "description": "List registered external Connectors.",
+        "description": "List cursor-paginated registered external Connectors ordered by slug.",
         "operationId": "get_connectors_route_api_v1_companies__company_id__connectors_get",
         "parameters": [
           {
@@ -2849,6 +2938,34 @@
             "schema": {
               "title": "Company Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
             }
           }
         ],
@@ -3139,7 +3256,7 @@
     },
     "/api/v1/companies/{company_id}/devices": {
       "get": {
-        "description": "List paired Ed25519 devices inside the company.",
+        "description": "List cursor-paginated paired Ed25519 devices inside the company.",
         "operationId": "get_devices_route_api_v1_companies__company_id__devices_get",
         "parameters": [
           {
@@ -3149,6 +3266,34 @@
             "schema": {
               "title": "Company Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
             }
           }
         ],
@@ -3324,7 +3469,7 @@
     },
     "/api/v1/companies/{company_id}/external-actions": {
       "get": {
-        "description": "List External Actions newest-first.",
+        "description": "List cursor-paginated External Actions newest-first.",
         "operationId": "get_external_actions_route_api_v1_companies__company_id__external_actions_get",
         "parameters": [
           {
@@ -3350,6 +3495,22 @@
                 }
               ],
               "title": "Status"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
             }
           },
           {
@@ -3505,7 +3666,7 @@
     },
     "/api/v1/companies/{company_id}/findings": {
       "get": {
-        "description": "List company Findings.",
+        "description": "List cursor-paginated company Findings newest-first.",
         "operationId": "get_findings_route_api_v1_companies__company_id__findings_get",
         "parameters": [
           {
@@ -3531,6 +3692,22 @@
                 }
               ],
               "title": "Status"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
             }
           },
           {
@@ -3751,7 +3928,7 @@
     },
     "/api/v1/companies/{company_id}/members": {
       "get": {
-        "description": "List company members.",
+        "description": "List cursor-paginated company members.",
         "operationId": "get_members_route_api_v1_companies__company_id__members_get",
         "parameters": [
           {
@@ -3761,6 +3938,34 @@
             "schema": {
               "title": "Company Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
             }
           }
         ],
@@ -3929,6 +4134,22 @@
               ],
               "title": "Window Start At"
             }
+          },
+          {
+            "in": "query",
+            "name": "window_end_at",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Window End At"
+            }
           }
         ],
         "responses": {
@@ -4010,7 +4231,7 @@
     },
     "/api/v1/companies/{company_id}/pairing-invites": {
       "get": {
-        "description": "List pairing invites (metadata only; never exposing raw tokens).",
+        "description": "List cursor-paginated pairing invites (metadata only; never exposing raw tokens).",
         "operationId": "get_invites_route_api_v1_companies__company_id__pairing_invites_get",
         "parameters": [
           {
@@ -4020,6 +4241,34 @@
             "schema": {
               "title": "Company Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
             }
           }
         ],
@@ -4829,7 +5078,7 @@
     },
     "/api/v1/companies/{company_id}/secrets": {
       "get": {
-        "description": "List metadata-only company Secrets (owner only; zero plaintext).",
+        "description": "List cursor-paginated metadata-only company Secrets (owner only; zero plaintext).",
         "operationId": "get_secrets_route_api_v1_companies__company_id__secrets_get",
         "parameters": [
           {
@@ -4839,6 +5088,34 @@
             "schema": {
               "title": "Company Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
             }
           }
         ],
@@ -4870,7 +5147,7 @@
         ]
       },
       "post": {
-        "description": "Create write-only Secret in encrypted vault (owner step-up).",
+        "description": "Create write-only Secret in encrypted vault (owner step-up, Idempotency-Key safe).",
         "operationId": "post_secret_route_api_v1_companies__company_id__secrets_post",
         "parameters": [
           {
@@ -5031,7 +5308,7 @@
     },
     "/api/v1/companies/{company_id}/sessions": {
       "get": {
-        "description": "List durable Sessions.",
+        "description": "List cursor-paginated durable Sessions newest-first.",
         "operationId": "get_sessions_route_api_v1_companies__company_id__sessions_get",
         "parameters": [
           {
@@ -5057,6 +5334,22 @@
                 }
               ],
               "title": "Task Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
             }
           },
           {
@@ -5202,7 +5495,7 @@
     },
     "/api/v1/companies/{company_id}/sessions/{session_id}/events": {
       "get": {
-        "description": "Read bounded append-only `session_events` journal.",
+        "description": "Read bounded cursor-paginated append-only `session_events` journal.",
         "operationId": "get_session_events_route_api_v1_companies__company_id__sessions__session_id__events_get",
         "parameters": [
           {
@@ -5232,6 +5525,22 @@
               "minimum": 0,
               "title": "After Seq",
               "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
             }
           },
           {
@@ -5277,7 +5586,7 @@
     },
     "/api/v1/companies/{company_id}/tasks": {
       "get": {
-        "description": "List company tasks newest-first.",
+        "description": "List cursor-paginated company tasks newest-first.",
         "operationId": "get_tasks_route_api_v1_companies__company_id__tasks_get",
         "parameters": [
           {
@@ -5319,6 +5628,22 @@
                 }
               ],
               "title": "Owner Agent Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
             }
           },
           {
@@ -5698,7 +6023,7 @@
     },
     "/api/v1/companies/{company_id}/triggers": {
       "get": {
-        "description": "List company Triggers.",
+        "description": "List cursor-paginated company Triggers newest-first.",
         "operationId": "get_triggers_route_api_v1_companies__company_id__triggers_get",
         "parameters": [
           {
@@ -5724,6 +6049,34 @@
                 }
               ],
               "title": "Owner Agent Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
             }
           }
         ],
@@ -5962,7 +6315,7 @@
     },
     "/api/v1/companies/{company_id}/triggers/{trigger_id}/fire": {
       "post": {
-        "description": "Manually fire an active Trigger spawning its Task immediately.",
+        "description": "Manually fire an active Trigger atomically with firing bookkeeping and idempotency.",
         "operationId": "post_fire_trigger_api_v1_companies__company_id__triggers__trigger_id__fire_post",
         "parameters": [
           {
