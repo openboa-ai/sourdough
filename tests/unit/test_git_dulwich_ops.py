@@ -33,6 +33,9 @@ def test_expiry_instant_overlap_surgical_edit_and_unterminated_three_way_merge()
     meta = parse_markdown_frontmatter("---\nexpires_at: 2026-12-12T23:59:59Z\n---\nbody\n")
     assert _is_expired_memory("memory/notes.md", meta.expires_at, "2026-12-12T00:00:00Z") is False
     assert _is_expired_memory("memory/notes.md", meta.expires_at, "2026-12-13T00:00:00Z") is True
+    # Invalid YAML date like Feb 30 falls back cleanly without raising ValueError.
+    bad_meta = parse_markdown_frontmatter("---\nexpires_at: 2026-02-30\n---\nbody\n")
+    assert bad_meta.expires_at is None
 
     # Overlapping self-similar target `aa` inside `aaa` MUST raise ConflictError.
     with pytest.raises(ConflictError):

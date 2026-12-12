@@ -176,7 +176,7 @@ def parse_markdown_frontmatter(text: str) -> _ParsedFrontmatter:
         return _ParsedFrontmatter(None, None, None, None)
     try:
         loaded = yaml.safe_load(match.group(1))
-    except yaml.YAMLError:
+    except yaml.YAMLError, ValueError:
         return _ParsedFrontmatter(None, None, None, None)
     if not isinstance(loaded, dict):
         return _ParsedFrontmatter(None, None, None, None)
@@ -452,14 +452,19 @@ def _unified_diff_for_entry(
         head_lines = head_bytes.decode("utf-8").splitlines(keepends=True)
     except UnicodeDecodeError:
         return f"Binary files a/{entry.path} and b/{entry.path} differ\n"
-    return "".join(
-        difflib.unified_diff(
-            base_lines,
-            head_lines,
-            fromfile=f"a/{entry.path}",
-            tofile=f"b/{entry.path}",
-        ),
+    raw_diff = difflib.unified_diff(
+        base_lines,
+        head_lines,
+        fromfile=f"a/{entry.path}",
+        tofile=f"b/{entry.path}",
     )
+    rendered: list[str] = []
+    for line in raw_diff:
+        if line.endswith("\n"):
+            rendered.append(line)
+        else:
+            rendered.append(f"{line}\n\\ No newline at end of file\n")
+    return "".join(rendered)
 
 
 def _score_ranked_doc(
