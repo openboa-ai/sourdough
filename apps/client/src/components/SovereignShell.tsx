@@ -237,7 +237,7 @@ function TopBar({
             emphasis={isPaused ? "filled" : "soft"}
             tone={isPaused ? "brand" : "danger"}
             size="compact"
-            disabled={isDisconnected}
+            disabled={isDisconnected && isPaused}
             pending={pauseBusy}
             onClick={onTogglePause}
           >

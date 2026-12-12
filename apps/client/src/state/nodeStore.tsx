@@ -47,6 +47,24 @@ const SSE_INITIAL_RETRY_MS = 1_000;
 const SSE_MAX_RETRY_MS = 15_000;
 const MAX_COMPANY_PAGES = 20;
 
+function deriveConnectionStatus(params: {
+  readonly sseStatus: ConnectionStatus;
+  readonly companiesError: boolean;
+  readonly companiesReady: boolean;
+  readonly activeCompanyId: string | null;
+  readonly briefingError: boolean;
+  readonly briefingReady: boolean;
+}): ConnectionStatus {
+  if (params.companiesError || params.briefingError || params.sseStatus === "disconnected") {
+    return "disconnected";
+  }
+  if (params.sseStatus === "live") return "live";
+  if (params.companiesReady && (params.activeCompanyId === null || params.briefingReady)) {
+    return "live";
+  }
+  return "connecting";
+}
+
 async function fetchAllAuthorizedCompanies(
   client: SovereignApiClient,
   signal: AbortSignal,
@@ -188,11 +206,10 @@ function NodeStateInner({
 }) {
   const queryClient = useQueryClient();
   const sseAbortRef = useRef<AbortController | null>(null);
-  const sseDisconnectedRef = useRef<boolean>(false);
   const [route, setRoute] = useState<ParsedRoute>(() => readCurrentRoute());
   const prevRouteSlugRef = useRef<string | null>(route.slug);
   const [selectedCompanyId, setSelectedCompanyId] = useState<string | null>(null);
-  const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>("connecting");
+  const [sseStatus, setSseStatus] = useState<ConnectionStatus>("connecting");
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [appearance, setAppearance] = useState<Appearance>("light");
@@ -211,7 +228,7 @@ function NodeStateInner({
           queryClient.clear();
           setLastSyncedAt(null);
           setAuthNotice(null);
-          setConnectionStatus("connecting");
+          setSseStatus("connecting");
           setSelectedCompanyId(null);
         }
         setRoute(next);
@@ -269,7 +286,6 @@ function NodeStateInner({
           );
           return [];
         }
-        setConnectionStatus("disconnected");
         throw err;
       }
     },
@@ -297,45 +313,46 @@ function NodeStateInner({
       try {
         const res = await client.getBriefing(activeCompanyId, signal);
         setLastSyncedAt(res.as_of || new Date().toISOString());
-        if (!sseDisconnectedRef.current) {
-          setConnectionStatus("live");
-        }
         return res;
       } catch (err: unknown) {
         if (err instanceof SovereignApiError && (err.status === 401 || err.status === 403)) {
           queryClient.clear();
           setSelectedCompanyId(null);
           setAuthNotice("Device authorization revoked or expired.");
-        } else {
-          setConnectionStatus("disconnected");
         }
         throw err;
       }
     },
   });
 
+  const connectionStatus = deriveConnectionStatus({
+    sseStatus,
+    companiesError: companiesQuery.isError,
+    companiesReady: companiesQuery.isSuccess,
+    activeCompanyId,
+    briefingError: briefingQuery.isError,
+    briefingReady: briefingQuery.isSuccess,
+  });
+
   // Live signed fetch() SSE stream with abort-aware bounded-backoff reconnect & fresh signatures
   useEffect(() => {
-    if (activeCompanyId === null) return;
+    if (activeCompanyId === null) {
+      setSseStatus("connecting");
+      return;
+    }
     const controller = new AbortController();
     sseAbortRef.current = controller;
-    sseDisconnectedRef.current = false;
+    setSseStatus("connecting");
     void runCompanyEventStreamLoop({
       client,
       queryClient,
       companyId: activeCompanyId,
       baseUrl,
       signal: controller.signal,
-      onLive: () => {
-        sseDisconnectedRef.current = false;
-        setConnectionStatus("live");
-      },
-      onDisconnected: () => {
-        sseDisconnectedRef.current = true;
-        setConnectionStatus("disconnected");
-      },
+      onLive: () => setSseStatus("live"),
+      onDisconnected: () => setSseStatus("disconnected"),
       onAuthRevoked: () => {
-        sseDisconnectedRef.current = true;
+        setSseStatus("disconnected");
         queryClient.clear();
         setSelectedCompanyId(null);
         setAuthNotice("Device authorization revoked or expired.");
@@ -358,7 +375,7 @@ function NodeStateInner({
       queryClient.clear();
       setLastSyncedAt(null);
       setAuthNotice(null);
-      setConnectionStatus("connecting");
+      setSseStatus("connecting");
       setSelectedCompanyId(company.company_id);
       prevRouteSlugRef.current = company.slug;
       navigateToRoute(company.slug, "briefing");
