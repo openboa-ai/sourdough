@@ -7,6 +7,7 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from fastapi import Request
 from fastapi.responses import JSONResponse
 
 from sourdough.foundation.errors import (
@@ -35,8 +36,6 @@ from sourdough.security.idempotency import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from fastapi import Request
-
     from sourdough.api.context import MountedCompany, NodeRuntime
     from sourdough.foundation.config import RuntimeConfig
     from sourdough.platform.db.runtime import SqlWriteHandle
@@ -44,6 +43,8 @@ if TYPE_CHECKING:
 
 def get_node(request: Request) -> NodeRuntime:
     """Resolve the active `NodeRuntime` mounted on `request.app.state.node`."""
+    if not isinstance(request, Request):
+        raise ValidationError("invalid_request", "Expected FastAPI Request instance.")
     node: NodeRuntime = request.app.state.node
     return node
 
@@ -70,9 +71,17 @@ class VerifiedRequestContext:
 
 
 def extract_raw_path_and_query(request: Request) -> str:
-    """Return canonical `<path>` or `<path>?<raw_query>` matching `sourdough-http-v1`."""
-    path = request.url.path
-    query = request.url.query
+    """Return canonical `<raw_path>` or `<raw_path>?<raw_query>` matching `sourdough-http-v1`."""
+    raw_path_bytes = request.scope.get("raw_path")
+    if isinstance(raw_path_bytes, (bytes, bytearray)) and raw_path_bytes:
+        path = bytes(raw_path_bytes).split(b"?", 1)[0].decode("latin-1")
+    else:
+        path = request.url.path
+    raw_query_bytes = request.scope.get("query_string")
+    if isinstance(raw_query_bytes, (bytes, bytearray)):
+        query = bytes(raw_query_bytes).decode("latin-1")
+    else:
+        query = request.url.query
     return f"{path}?{query}" if query else path
 
 
