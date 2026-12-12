@@ -131,6 +131,11 @@ def _enforce_agent_spinoff_quotas_in_tx(
             "origin_session_required",
             "Agent spinoff tasks require origin_session_id for per-session quota enforcement.",
         )
+    if tx.fetchone("SELECT 1 FROM sessions WHERE session_id = ?;", (origin_session_id,)) is None:
+        raise ValidationError(
+            "invalid_origin_session",
+            f"Unknown origin_session_id '{origin_session_id}'.",
+        )
     ses_cnt = tx.fetchone(
         "SELECT COUNT(*) AS c FROM audit_log "
         "WHERE event_name = 'task.created' "
@@ -196,6 +201,11 @@ def _resolve_lineage_and_quotas_in_tx(
         )
 
     if origin_task_id is None:
+        if actor_type == "agent":
+            raise ValidationError(
+                "agent_task_requires_lineage",
+                "Agent-created independent tasks require origin_task_id and origin_session_id.",
+            )
         return 0, priority_lane, None, 0, False
 
     origin = get_task(tx, origin_task_id)
