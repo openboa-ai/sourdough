@@ -509,6 +509,7 @@ async def test_local_oci_container_name_uniqueness_user_mapping_and_mandatory_me
         container_user="10001:10001",
     )
     assert "--user=10001:10001" in cmd_nonroot
+    assert "--log-driver=none" in cmd_nonroot
     if os.geteuid() > 0:
         cmd_default = _build_oci_run_command(
             runtime_bin="docker",
@@ -528,6 +529,7 @@ async def test_local_oci_container_name_uniqueness_user_mapping_and_mandatory_me
             require_digest_pinned_image=False,
         )
         assert f"--user={os.geteuid()}:{os.getegid()}" in cmd_default
+        assert "--log-driver=none" in cmd_default
 
     ws_fallback = tmp_path / "ws_fb"
     (ws_fallback / "nested").mkdir(parents=True)
@@ -605,6 +607,12 @@ async def test_local_oci_missing_binary_abnormal_cli_exit_xfs_collision_and_incr
         is True
     )
     assert _is_container_absent_stderr(1, "error: no such object: sd-1") is True
+
+    # 1b. Root-owned host falls back to explicit non-root 65534:65534 (never omits --user)!
+    with monkeypatch.context() as mp_root:
+        mp_root.setattr(os, "geteuid", lambda: 0)
+        mp_root.setattr(os, "getegid", lambda: 0)
+        assert sandbox_local_mod._resolve_container_user() == "65534:65534"
 
     prov_missing = LocalOciSandboxProvider(
         work_root=tmp_path / "missing_rt",

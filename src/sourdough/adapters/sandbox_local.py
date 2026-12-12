@@ -110,13 +110,14 @@ def _read_sandbox_meta(root: pathlib.Path) -> _PersistedSandboxMeta | None:
         return None
 
 
-def _resolve_container_user() -> str | None:
-    """Return non-root `uid:gid` matching host server ownership, or None when host is root."""
+_DEFAULT_FALLBACK_CONTAINER_USER: Final[str] = "65534:65534"
+
+
+def _resolve_container_user() -> str:
+    """Return non-root `uid:gid` matching host ownership, falling back to `65534:65534`."""
     uid = os.geteuid()
     gid = os.getegid()
-    if uid > 0:
-        return f"{uid}:{gid}"
-    return None
+    return f"{uid}:{gid}" if uid > 0 else _DEFAULT_FALLBACK_CONTAINER_USER
 
 
 def _build_oci_run_command(
@@ -150,8 +151,9 @@ def _build_oci_run_command(
         "run",
         "--rm",
         f"--name={container_name}",
+        "--log-driver=none",
         *([f"--runtime={oci_runtime_flag}"] if oci_runtime_flag is not None else []),
-        *([f"--user={effective_user}"] if effective_user is not None else []),
+        f"--user={effective_user}",
         "--network=none",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
@@ -613,7 +615,7 @@ class LocalOciSandboxProvider:
         ws = root / "workspace"
         blobs = root / "blobs"
         tmp = root / "tmp"
-        root_owned_host = _resolve_container_user() is None
+        root_owned_host = os.geteuid() == 0
         writable_dir_mode = 0o777 if root_owned_host else 0o700
         try:
             root.mkdir(parents=True, exist_ok=False)
@@ -672,7 +674,7 @@ class LocalOciSandboxProvider:
             deleted_paths=deleted_paths,
             file_modes=file_modes,
         )
-        if _resolve_container_user() is None:
+        if os.geteuid() == 0:
             _make_workspace_tree_sandbox_writable(rec.workspace_dir, files, rec.synced_modes)
         for mount in readonly_blobs:
             bpath = _assert_path_confined_no_symlinks(rec.blobs_dir, mount.blob_id)

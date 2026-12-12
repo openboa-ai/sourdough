@@ -28,7 +28,7 @@ Single-command offline-capable local deployment mounting one or more physically 
   - **`GitProvider`:** Local bare Git repository (`Dulwich`) under `<company_dir>/workspace.git/`.
   - **`BlobStore`:** Local content-addressed directory under `<company_dir>/blobs/` (`artifacts/` + 30d-TTL `ephemeral/`).
   - **`RemoteTransport`:** Loopback `DirectTransport` (`127.0.0.1`) + optional outbound `E2eeRelayTransport` (`WSS 443`).
-  - **`SandboxProvider`:** Hardened local Docker OCI container (`--network=none`; fails closed on `sandbox_exec` if unavailable).
+  - **`SandboxProvider`:** Hardened local Docker OCI container (`--network=none`, `--log-driver=none`, explicit non-root `--user`, persisted `.sourdough-sandbox-meta.json` crash recovery; fails closed on `sandbox_exec` if unavailable).
   - **`SecretStore`:** Local OS keyring (`keyring`) or per-company AES-256-GCM vault (`<company_dir>/vault.enc`, mode `0600`).
   - **`LlmGateway`:** Direct official async provider SDKs (`anthropic-native`, `openai-native`, `google-native`, `openai-compat`) via company BYOK `Secrets` or user-configured OpenAI-compatible endpoints.
   - *Isolated Browser (Optional Standard MCP `Connector`):* Official `@playwright/mcp` in an isolated zero-workspace, zero-secret container with L3/L4 non-public-IP egress blocking and per-session browser context teardown.
@@ -40,7 +40,7 @@ Runs the unmodified `sourdough-server` image 24/7 inside user-owned infrastructu
   - **`GitProvider`:** Local bare Git volume (`Dulwich`) + optional encrypted remote Git/object-store mirror.
   - **`BlobStore`:** Persistent volume or user-owned S3-compatible object store (scaling datasets independently of local VM disk).
   - **`RemoteTransport`:** Direct HTTPS behind user TLS/overlay proxy (`DirectTransport`) AND/OR outbound-only `E2eeRelayTransport` (`WSS 443`, zero open inbound ports).
-  - **`SandboxProvider`:** Host-isolated air-gapped **MicroVM or user-space-kernel** runtime (`network = off`; shared-kernel standard containers fail closed at startup in `ENV=production`). **NEVER mount `/var/run/docker.sock` inside the secret-holding `sourdough-server` container** (`PRINCIPLES.md` #4).
+  - **`SandboxProvider`:** Host-isolated air-gapped **MicroVM or user-space-kernel (`gvisor` / `runsc`)** runtime (`network = off`, `--log-driver=none`, explicit non-root `--user` with `65534:65534` fallback on root-owned hosts; shared-kernel standard containers fail closed at startup in `ENV=production`). When using the built-in `LocalOciSandboxProvider` in `gvisor` mode, host provisioning MUST install `runsc` and `xfs_quota` and back `work_root` with an XFS filesystem mounted with `prjquota`/`pquota` (for per-sandbox hard disk quotas tracked in `.sourdough-xfs-projects.json`), unless an alternate `DiskQuotaEnforcer` is wired; persisted `.sourdough-sandbox-meta.json` files allow `destroy`/`reap_orphans` to verify container removal across restarts fail-closed. **NEVER mount `/var/run/docker.sock` inside the secret-holding `sourdough-server` container** (`PRINCIPLES.md` #4).
   - **`SecretStore`:** Local AEAD vault (`vault.enc`) or pluggable customer KMS/vault adapter implementing `SecretStore`.
   - **`LlmGateway`:** Identical official async provider SDKs via company BYOK `Secrets` or user-configured/in-VPC endpoints.
 
