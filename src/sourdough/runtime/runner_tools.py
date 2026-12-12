@@ -274,9 +274,15 @@ async def _run_parallel_read_batch(
     recent_fail_sigs: list[str],
 ) -> tuple[ToolOutcome, tuple[LlmToolCall, ...]] | None:
     """Execute one contiguous batch of stateless `read` tools concurrently and persist in order."""
-    outcomes = await asyncio.gather(
-        *(_run_single_tool(dctx, tc=tc, tool=tool) for tc, tool in batch)
-    )
+    tasks = [asyncio.create_task(_run_single_tool(dctx, tc=tc, tool=tool)) for tc, tool in batch]
+    try:
+        outcomes = await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
     for pos, ((tc, _), outcome) in enumerate(zip(batch, outcomes, strict=True)):
         if outcome.yield_kind not in {"proposal", "async_wait"}:
             _persist_tool_outcome(dctx, tc=tc, outcome=outcome, recent_fail_sigs=recent_fail_sigs)
