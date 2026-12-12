@@ -833,3 +833,42 @@ def test_cli_open_keeps_bootstrap_token_out_of_argv_and_stdout(
     now_iso = format_utc(SystemClock().now_utc())
     assert store.consume_bootstrap_token(sha256_hex(token), now_iso=now_iso) is True
     assert store.consume_bootstrap_token(sha256_hex(token), now_iso=now_iso) is False
+
+
+def test_cli_pair_keeps_invite_tokens_out_of_argv_and_enforces_0600_files(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `sourdough pair` rejects raw argv tokens and requires stdin or a 0600 file."""
+    import io
+    import sys
+
+    from sourdough.cli import _build_parser, _read_private_secret
+
+    parser = _build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["pair", "--accept-token", "raw-secret-in-argv"])
+
+    loose_file = tmp_path / "loose.tok"
+    loose_file.write_text("tok_loose\n", encoding="utf-8")
+    loose_file.chmod(0o644)
+    with pytest.raises(SystemExit, match="0600"):
+        _read_private_secret(
+            file_arg=str(loose_file), from_stdin=False, label="Pairing invite token"
+        )
+
+    strict_file = tmp_path / "strict.tok"
+    strict_file.write_text("tok_strict_0600\n", encoding="utf-8")
+    strict_file.chmod(0o600)
+    assert (
+        _read_private_secret(
+            file_arg=str(strict_file), from_stdin=False, label="Pairing invite token"
+        )
+        == "tok_strict_0600"
+    )
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO("tok_from_stdin\n"))
+    assert (
+        _read_private_secret(file_arg=None, from_stdin=True, label="Pairing invite token")
+        == "tok_from_stdin"
+    )

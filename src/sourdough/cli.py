@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import html
 import json
 import os
 import pathlib
+import stat
 import sys
 import time
 import urllib.parse
@@ -590,14 +592,53 @@ def _dispatch_proposal_cli(
     )
 
 
+def _read_private_secret(
+    *,
+    file_arg: str | None,
+    from_stdin: bool,
+    label: str,
+) -> str:
+    """Read a sensitive token/key from stdin or a non-symlink 0600 file (never CLI argv)."""
+    if from_stdin or file_arg == "-":
+        raw = getpass.getpass(f"{label}: ") if sys.stdin.isatty() else sys.stdin.read()
+        value = raw.strip()
+        if not value:
+            raise SystemExit(f"Empty {label} received from stdin.")
+        return value
+    if not file_arg:
+        raise SystemExit(f"Missing {label} input (use stdin or a 0600 file).")
+    p = pathlib.Path(file_arg)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(p), flags)
+    except OSError as exc:
+        raise SystemExit(f"Cannot safely open {label} file {p}: {exc}") from exc
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise SystemExit(f"{label} path {p} must be a regular file.")
+        if os.name == "posix" and (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+            raise SystemExit(
+                f"{label} file {p} must have strict 0600 permissions (no group/other)."
+            )
+        value = fh.read().strip()
+    if not value:
+        raise SystemExit(f"{label} file {p} is empty.")
+    return value
+
+
 def _dispatch_pair_cli(
     args: argparse.Namespace,
     client: SignedApiClient,
     cid: str,
     data_dir: pathlib.Path,
 ) -> tuple[int, dict[str, object]]:
-    if args.accept_token:
-        token = str(args.accept_token).strip()
+    if args.accept or args.accept_token_file:
+        token = _read_private_secret(
+            file_arg=args.accept_token_file,
+            from_stdin=bool(args.accept),
+            label="Pairing invite token",
+        )
         step_up_fields = resolve_step_up_enrollment(
             base_url=client.base_url,
             data_dir=data_dir,
@@ -655,7 +696,11 @@ def _dispatch_recover_cli(
         public_key_cose=args.step_up_public_key_cose,
         require_owner_credential=True,
     )
-    rec_priv = pathlib.Path(str(args.recovery_key)).read_text(encoding="utf-8").strip()
+    rec_priv = _read_private_secret(
+        file_arg=str(args.recovery_key),
+        from_stdin=False,
+        label="Owner recovery key",
+    )
     rec_pub = ed25519_public_from_private(rec_priv)
     body = {
         "recovery_public_key_ed25519": rec_pub,
@@ -708,6 +753,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sourdough",
         description="Sourdough Sovereign Node & AI-Native Company OS CLI.",
+        allow_abbrev=False,
     )
     parser.add_argument(
         "--data-dir",
@@ -793,9 +839,22 @@ def _build_parser() -> argparse.ArgumentParser:
     p_prp.add_argument("--note", default=None)
 
     p_pair = sub.add_parser(
-        "pair", parents=[common, stepup_enroll], help="Create or redeem pairing invites."
+        "pair",
+        parents=[common, stepup_enroll],
+        help="Create or redeem pairing invites.",
+        allow_abbrev=False,
     )
-    p_pair.add_argument("--accept-token", default=None)
+    pair_accept = p_pair.add_mutually_exclusive_group()
+    pair_accept.add_argument(
+        "--accept",
+        action="store_true",
+        help="Redeem pairing invite token via hidden prompt or stdin (never argv).",
+    )
+    pair_accept.add_argument(
+        "--accept-token-file",
+        default=None,
+        help="Redeem pairing invite token from a mode-0600 file or '-' for stdin.",
+    )
     p_pair.add_argument("--member", default=None)
     p_pair.add_argument("--role", default=None)
     p_pair.add_argument("--display-name", default=None)
