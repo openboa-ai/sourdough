@@ -42,7 +42,10 @@ from sourdough.runtime.runner_helpers import (
     infer_adapter_kind,
     make_budget_fitter,
 )
-from sourdough.runtime.runner_rollover import fail_top_level_session_in_tx
+from sourdough.runtime.runner_rollover import (
+    fail_task_tree_budget_exhausted_in_tx,
+    fail_top_level_session_in_tx,
+)
 from sourdough.runtime.sessions import (
     SessionEventRecord,
     SessionRecord,
@@ -68,6 +71,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from sourdough.foundation.config import RuntimeConfig
+    from sourdough.foundation.ports import BlobStore
     from sourdough.foundation.scrubbing import SecretScrubber, StreamingScrubber
     from sourdough.platform.db.runtime import CompanyDatabase, SqlWriteHandle
     from sourdough.runtime.runner_revalidation import SandboxDestroyer
@@ -79,17 +83,25 @@ _NATIVE_SEARCH_ADAPTERS: frozenset[LlmAdapterKind] = frozenset(
 )
 
 
+def _aborted_response(
+    *, cost_micros: int = 0, input_tokens: int = 0, output_tokens: int = 0
+) -> LlmResponse:
+    return LlmResponse(
+        text="",
+        tool_calls=(),
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cost_micros=cost_micros,
+        aborted=True,
+    )
+
+
 def _record_monthly_exhaustion_signal_in_tx(
-    tx: SqlWriteHandle,
-    *,
-    session_id: str,
-    trace_id: str,
-    clock: Clock,
+    tx: SqlWriteHandle, *, session_id: str, trace_id: str, clock: Clock
 ) -> None:
     """Emit monthly exhaustion audit event & deduplicated open anomaly finding for founder."""
     now = clock.now_utc()
-    now_iso = format_utc(now)
-    month_str = utc_month_start_str(now)
+    now_iso, month_str = format_utc(now), utc_month_start_str(now)
     append_audit_event(
         tx,
         actor_type="system",
@@ -101,30 +113,29 @@ def _record_monthly_exhaustion_signal_in_tx(
         clock=clock,
         details={"session_id": session_id, "window_date": month_str},
     )
-    dedupe_key = f"company_monthly_exhausted:{month_str}"
-    existing = tx.fetchone(
-        "SELECT finding_id FROM findings WHERE dedupe_key = ? AND status = 'open' LIMIT 1;",
-        (dedupe_key,),
+    dedupe_key = f"critical:operating_budget.monthly_exhausted:{month_str[:7]}"
+    if tx.fetchone(
+        "SELECT 1 FROM findings WHERE dedupe_key = ? AND status = 'open' LIMIT 1;", (dedupe_key,)
+    ):
+        return
+    summary = (
+        "Company monthly operating budget cannot fit new LLM turns; sessions are "
+        "deferred until next UTC month start or policy adjustment."
     )
-    if existing is None:
-        tx.execute(
-            "INSERT INTO findings ("
-            "finding_id, kind, dedupe_key, title, summary, evidence_refs_json, "
-            "status, created_at, updated_at"
-            ") VALUES (?, 'anomaly', ?, ?, ?, ?, 'open', ?, ?);",
-            (
-                new_id("finding"),
-                dedupe_key,
-                f"Company monthly operating budget exhausted ({month_str[:7]})",
-                (
-                    "Company monthly operating budget cannot fit new LLM turns; sessions are "
-                    "deferred until next UTC month start or policy adjustment."
-                ),
-                canonical_json_dumps([session_id]),
-                now_iso,
-                now_iso,
-            ),
-        )
+    tx.execute(
+        "INSERT INTO findings (finding_id, kind, dedupe_key, title, summary, "
+        "evidence_refs_json, status, created_at, updated_at) "
+        "VALUES (?, 'anomaly', ?, ?, ?, ?, 'open', ?, ?);",
+        (
+            new_id("finding"),
+            dedupe_key,
+            f"Company monthly operating budget exhausted ({month_str[:7]})",
+            summary,
+            canonical_json_dumps([session_id]),
+            now_iso,
+            now_iso,
+        ),
+    )
 
 
 def _park_running_sessions_for_deferral_in_tx(
@@ -142,11 +153,7 @@ def _park_running_sessions_for_deferral_in_tx(
         "status = 'running'" if scope_agent_id is None else "agent_id = ? AND status = 'running'"
     )
     sel_params: tuple[str, ...] = () if scope_agent_id is None else (scope_agent_id,)
-    upd_params: tuple[str | None, ...] = (
-        (wait_spec, not_before_at, now_iso)
-        if scope_agent_id is None
-        else (wait_spec, not_before_at, now_iso, scope_agent_id)
-    )
+    upd_params: tuple[str | None, ...] = (wait_spec, not_before_at, now_iso, *sel_params)
     rows = tx.fetch_bounded(
         f"SELECT session_id, sandbox_id FROM sessions WHERE {where};", sel_params, max_rows=500
     ).items
@@ -221,14 +228,11 @@ def _handle_reservation_shortfall_in_tx(
             "UPDATE sessions SET wait_spec_json = ? WHERE session_id = ?;",
             (CONTENTION_DEFERRAL_WAIT_SPEC_JSON, ses.session_id),
         )
-        return (
-            SessionYield(
-                kind="contention_backoff",
-                session_id=ses.session_id,
-                reason="temporary_reservation_contention",
-            ),
-            sandboxes,
-        )
+        return SessionYield(
+            kind="contention_backoff",
+            session_id=ses.session_id,
+            reason="temporary_reservation_contention",
+        ), sandboxes
     if res.kind in {
         "company_daily_exhausted",
         "company_monthly_exhausted",
@@ -238,51 +242,35 @@ def _handle_reservation_shortfall_in_tx(
             _record_monthly_exhaustion_signal_in_tx(
                 tx, session_id=ses.session_id, trace_id=trace_id, clock=clock
             )
-        scope_agt = ses.agent_id if res.kind == "agent_daily_exhausted" else None
         parked_sbx = _park_running_sessions_for_deferral_in_tx(
             tx,
-            scope_agent_id=scope_agt,
+            scope_agent_id=ses.agent_id if res.kind == "agent_daily_exhausted" else None,
             defer_kind=res.kind,
             not_before_at=res.defer_until_utc,
             clock=clock,
         )
-        return (
-            SessionYield(kind="budget_exhausted", session_id=ses.session_id, reason=res.kind),
-            parked_sbx,
+        return SessionYield(
+            kind="budget_exhausted", session_id=ses.session_id, reason=res.kind
+        ), parked_sbx
+    if res.kind == "task_cap_exhausted":
+        return fail_task_tree_budget_exhausted_in_tx(
+            tx, ses=ses, lease_epoch=lease_epoch, trace_id=trace_id, clock=clock, scrubber=scrubber
         )
-    target_ses, target_epoch = ses, lease_epoch
-    if res.kind == "task_cap_exhausted" and ses.parent_session_id is not None:
-        root_row = tx.fetchone(
-            "SELECT session_id FROM sessions WHERE task_id = ? AND parent_session_id IS NULL "
-            "AND status IN ('queued', 'running', 'waiting_proposal', 'waiting_async') LIMIT 1;",
-            (ses.task_id,),
-        )
-        if root_row is not None:
-            root_id = str(root_row["session_id"])
-            tx.execute(
-                "UPDATE sessions SET status = 'running' "
-                "WHERE session_id = ? AND status <> 'running';",
-                (root_id,),
-            )
-            target_ses = get_session(tx, root_id)
-            target_epoch = target_ses.lease_epoch
-    if target_ses.parent_session_id is not None:
+    if ses.parent_session_id is not None:
         _, term_sbx = transition_session_terminal(
             tx,
-            session_id=target_ses.session_id,
+            session_id=ses.session_id,
             target_status="failed",
             trace_id=trace_id,
             clock=clock,
-            expected_lease_epoch=target_epoch,
+            expected_lease_epoch=lease_epoch,
             scrubber=scrubber,
         )
-        return SessionYield(
-            kind="failed", session_id=target_ses.session_id, reason=res.kind
-        ), term_sbx
+        return SessionYield(kind="failed", session_id=ses.session_id, reason=res.kind), term_sbx
     return fail_top_level_session_in_tx(
         tx,
-        ses=target_ses,
-        lease_epoch=target_epoch,
+        ses=ses,
+        lease_epoch=lease_epoch,
         reason=res.kind,
         trace_id=trace_id,
         clock=clock,
@@ -303,35 +291,28 @@ def _check_top_level_task_owner(
 
 
 async def _destroy_sandboxes(
-    sandbox: SandboxDestroyer | None,
-    sandbox_ids: tuple[str, ...],
+    sandbox: SandboxDestroyer | None, sandbox_ids: tuple[str, ...]
 ) -> None:
-    if sandbox is None:
-        return
-    for sbx_id in sandbox_ids:
-        await sandbox.destroy(sbx_id)
+    if sandbox is not None:
+        for sbx_id in sandbox_ids:
+            await sandbox.destroy(sbx_id)
+
+
+type _TurnSnapshot = tuple[
+    SessionRecord,
+    str,
+    str,
+    str,
+    AgentPolicy,
+    tuple[SessionEventRecord, ...],
+    tuple[ConnectorRecord, ...],
+    tuple[ProposalRecord, ...],
+]
 
 
 def _read_turn_snapshot(
-    db: CompanyDatabase,
-    *,
-    session_id: str,
-    lease_epoch: int,
-    config: RuntimeConfig,
-) -> (
-    SessionYield
-    | str
-    | tuple[
-        SessionRecord,
-        str,
-        str,
-        str,
-        AgentPolicy,
-        tuple[SessionEventRecord, ...],
-        tuple[ConnectorRecord, ...],
-        tuple[ProposalRecord, ...],
-    ]
-):
+    db: CompanyDatabase, *, session_id: str, lease_epoch: int, config: RuntimeConfig
+) -> SessionYield | str | _TurnSnapshot:
     """Read immutable pre-turn snapshot; return SessionYield, pause reason, or payload."""
     with db.read_conn() as ro:
         company = get_company(ro)
@@ -373,24 +354,31 @@ def _exceeds_live_concurrency_caps(
     agent_policy: AgentPolicy,
     now_iso: str,
 ) -> bool:
-    comp_row = tx.fetchone(
+    c_row = tx.fetchone(
         "SELECT COUNT(*) AS c FROM sessions "
         "WHERE status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at >= ?);",
         (now_iso,),
     )
-    comp_running = int(comp_row["c"] or 0) if comp_row is not None else 0
-    if comp_running > company_policy.max_concurrent_sessions:
+    if (int(c_row["c"] or 0) if c_row else 0) > company_policy.max_concurrent_sessions:
         return True
-    if agent_policy.max_concurrent_sessions is not None:
-        agt_row = tx.fetchone(
-            "SELECT COUNT(*) AS c FROM sessions WHERE agent_id = ? AND status = 'running' "
-            "AND (lease_expires_at IS NULL OR lease_expires_at >= ?);",
-            (agent_id, now_iso),
-        )
-        agt_running = int(agt_row["c"] or 0) if agt_row is not None else 0
-        if agt_running > agent_policy.max_concurrent_sessions:
-            return True
-    return False
+    if agent_policy.max_concurrent_sessions is None:
+        return False
+    a_row = tx.fetchone(
+        "SELECT COUNT(*) AS c FROM sessions WHERE agent_id = ? AND status = 'running' "
+        "AND (lease_expires_at IS NULL OR lease_expires_at >= ?);",
+        (agent_id, now_iso),
+    )
+    return (int(a_row["c"] or 0) if a_row else 0) > agent_policy.max_concurrent_sessions
+
+
+def _park_for_pre_turn_fence(
+    tx: SqlWriteHandle, *, ses: SessionRecord, lease_epoch: int, reason: str, clock: Clock
+) -> tuple[SessionYield, tuple[str, ...]]:
+    sbx = (ses.sandbox_id,) if ses.sandbox_id is not None else ()
+    park_session_queued(
+        tx, session_id=ses.session_id, expected_lease_epoch=lease_epoch, clock=clock
+    )
+    return SessionYield(kind="paused", session_id=ses.session_id, reason=reason), sbx
 
 
 def _reserve_turn_in_tx(
@@ -422,21 +410,14 @@ def _reserve_turn_in_tx(
         live_agt = tx.fetchone(
             "SELECT status, policy_json FROM agents WHERE agent_id = ?;", (live_ses.agent_id,)
         )
-        if (
-            live_agt is None
-            or str(live_agt["status"]) != "active"
-            or not _check_top_level_task_owner(tx, ses=live_ses)
-        ):
-            sbx = (live_ses.sandbox_id,) if live_ses.sandbox_id is not None else ()
-            park_session_queued(
-                tx, session_id=session_id, expected_lease_epoch=lease_epoch, clock=clock
+        if live_agt is None or str(live_agt["status"]) != "active":
+            return _park_for_pre_turn_fence(
+                tx, ses=live_ses, lease_epoch=lease_epoch, reason="agent_paused", clock=clock
             )
-            reason = (
-                "agent_paused"
-                if (live_agt is None or str(live_agt["status"]) != "active")
-                else "task_owner_changed"
+        if not _check_top_level_task_owner(tx, ses=live_ses):
+            return _park_for_pre_turn_fence(
+                tx, ses=live_ses, lease_epoch=lease_epoch, reason="task_owner_changed", clock=clock
             )
-            return SessionYield(kind="paused", session_id=session_id, reason=reason), sbx
 
         live_agent_policy = AgentPolicy.model_validate_json(str(live_agt["policy_json"]))
         now_iso = format_utc(clock.now_utc())
@@ -447,16 +428,25 @@ def _reserve_turn_in_tx(
             agent_policy=live_agent_policy,
             now_iso=now_iso,
         ):
-            sbx = (live_ses.sandbox_id,) if live_ses.sandbox_id is not None else ()
-            park_session_queued(
-                tx, session_id=session_id, expected_lease_epoch=lease_epoch, clock=clock
+            return _park_for_pre_turn_fence(
+                tx,
+                ses=live_ses,
+                lease_epoch=lease_epoch,
+                reason="concurrency_cap_narrowed",
+                clock=clock,
             )
-            return (
-                SessionYield(
-                    kind="paused", session_id=session_id, reason="concurrency_cap_narrowed"
-                ),
-                sbx,
-            )
+
+        if live_ses.lease_expires_at is not None and live_ses.lease_expires_at <= now_iso:
+            return SessionYield(kind="paused", session_id=session_id, reason="lease_expired"), ()
+        if live_ses.lease_holder is not None and not renew_session_lease(
+            tx,
+            session_id=session_id,
+            lease_holder=live_ses.lease_holder,
+            lease_epoch=lease_epoch,
+            lease_ttl_seconds=config.lease_ttl_seconds,
+            clock=clock,
+        ):
+            return SessionYield(kind="paused", session_id=session_id, reason="lease_expired"), ()
 
         res = reserve_operating_budget(
             tx,
@@ -482,15 +472,6 @@ def _reserve_turn_in_tx(
                 trace_id=trace_id,
                 clock=clock,
                 scrubber=scrubber,
-            )
-        if live_ses.lease_holder is not None:
-            renew_session_lease(
-                tx,
-                session_id=session_id,
-                lease_holder=live_ses.lease_holder,
-                lease_epoch=lease_epoch,
-                lease_ttl_seconds=config.lease_ttl_seconds,
-                clock=clock,
             )
         return (
             PreparedTurn(
@@ -629,17 +610,7 @@ async def _await_llm_or_cancel(
             with contextlib.suppress(asyncio.CancelledError):
                 await llm_task
             # NEVER fabricate zero spend when usage is unknown: flag conservative settlement!
-            return (
-                LlmResponse(
-                    text="",
-                    tool_calls=(),
-                    input_tokens=0,
-                    output_tokens=0,
-                    cost_micros=0,
-                    aborted=True,
-                ),
-                True,
-            )
+            return _aborted_response(), True
     finally:
         for task in (llm_task, cancel_task):
             if not task.done():
@@ -669,12 +640,7 @@ async def invoke_llm_for_turn(
 ) -> tuple[LlmResponse, SourdoughError | None]:
     """Stream model response with scrubbed deltas; preserve partial/unknown spend on abort."""
     if cancel_token.is_cancelled:
-        return (
-            LlmResponse(
-                text="", tool_calls=(), input_tokens=0, output_tokens=0, cost_micros=0, aborted=True
-            ),
-            None,
-        )
+        return _aborted_response(), None
     stream_scrub: StreamingScrubber | None = None
     delta_cb: StreamDeltaCallback | None = None
     if on_stream_delta is not None:
@@ -691,18 +657,17 @@ async def invoke_llm_for_turn(
             llm, request=request, cancel_token=cancel_token, delta_cb=delta_cb
         )
     except SourdoughError as exc:
-        partial_cost, partial_in, partial_out = _extract_partial_cost_from_error(exc)
-        return (
-            LlmResponse(
-                text="",
-                tool_calls=(),
-                input_tokens=partial_in,
-                output_tokens=partial_out,
-                cost_micros=partial_cost,
-                aborted=True,
-            ),
-            exc,
+        p_cost, p_in, p_out = _extract_partial_cost_from_error(exc)
+        err_out: SourdoughError = (
+            ServiceUnavailableError(
+                exc.code, exc.message, details={**exc.details, "usage_unknown": True}
+            )
+            if exc.code == "llm_usage_missing" and not exc.details.get("usage_unknown")
+            else exc
         )
+        return _aborted_response(
+            cost_micros=p_cost, input_tokens=p_in, output_tokens=p_out
+        ), err_out
     else:
         if usage_unknown:
             return (
@@ -723,15 +688,31 @@ async def invoke_llm_for_turn(
             await on_stream_delta(tail)
 
 
+def _reload_live_policies_in_tx(
+    tx: SqlWriteHandle, prep: PreparedTurn
+) -> tuple[CompanyPolicy, AgentPolicy]:
+    live_comp = get_company(tx).policy
+    row = tx.fetchone(
+        "SELECT policy_json FROM agents WHERE agent_id = ?;", (prep.session.agent_id,)
+    )
+    live_agt = (
+        AgentPolicy.model_validate_json(str(row["policy_json"]))
+        if row is not None and row["policy_json"]
+        else prep.agent_policy
+    )
+    return live_comp, live_agt
+
+
 def _apply_scope_budget_deferral_if_exhausted(
     tx: SqlWriteHandle, *, prep: PreparedTurn, trace_id: str, clock: Clock
 ) -> tuple[SessionYield | None, tuple[str, ...]]:
+    live_comp, live_agt = _reload_live_policies_in_tx(tx, prep)
     exhausted = _classify_post_settle_exhaustion(
         tx,
         agent_id=prep.session.agent_id,
         window_date=prep.window_date,
-        company_policy=prep.company_policy,
-        agent_policy=prep.agent_policy,
+        company_policy=live_comp,
+        agent_policy=live_agt,
         clock=clock,
     )
     if exhausted is None:
@@ -764,6 +745,9 @@ def _apply_prose_only_guard_in_tx(
     trace_id: str,
     clock: Clock,
     scrubber: SecretScrubber | None = None,
+    blob_store: BlobStore | None = None,
+    company_id: str | None = None,
+    config: RuntimeConfig | None = None,
 ) -> tuple[CommittedLlmTurn | SessionYield, tuple[str, ...]]:
     """Enforce `harness.md` §2.4 prose-only completion guard for child vs. top-level sessions."""
     sid = prep.session.session_id
@@ -787,7 +771,14 @@ def _apply_prose_only_guard_in_tx(
             trace_id=trace_id,
             clock=clock,
             expected_lease_epoch=prep.lease_epoch,
+            max_child_result_bytes=config.max_child_result_bytes if config else 8192,
+            max_blob_bytes=config.max_blob_bytes if config else 128 * 1024 * 1024,
+            max_company_blob_bytes=config.max_company_blob_bytes
+            if config
+            else 10 * 1024 * 1024 * 1024,
             scrubber=scrubber,
+            blob_store=blob_store,
+            company_id=company_id,
         )
         _, defer_sbx = _apply_scope_budget_deferral_if_exhausted(
             tx, prep=prep, trace_id=trace_id, clock=clock
@@ -807,6 +798,9 @@ def _apply_prose_only_guard_in_tx(
             trace_id=trace_id,
             clock=clock,
             scrubber=scrubber,
+            blob_store=blob_store,
+            company_id=company_id,
+            config=config,
         )
         _, defer_sbx = _apply_scope_budget_deferral_if_exhausted(
             tx, prep=prep, trace_id=trace_id, clock=clock
@@ -849,6 +843,9 @@ async def commit_llm_turn(
     usage_unknown: bool = False,
     sandbox: SandboxDestroyer | None = None,
     scrubber: SecretScrubber | None = None,
+    blob_store: BlobStore | None = None,
+    company_id: str | None = None,
+    config: RuntimeConfig | None = None,
 ) -> CommittedLlmTurn | SessionYield:
     """Single BEGIN IMMEDIATE: idempotent spend settle -> fence llm_output -> scope deferral."""
     result: CommittedLlmTurn | SessionYield
@@ -953,47 +950,49 @@ async def commit_llm_turn(
                         trace_id=trace_id,
                         clock=clock,
                         scrubber=scrubber,
+                        blob_store=blob_store,
+                        company_id=company_id,
+                        config=config,
                     )
-                elif (
-                    _classify_post_settle_exhaustion(
+                else:
+                    live_comp_pol, live_agt_pol = _reload_live_policies_in_tx(tx, prep)
+                    if _classify_post_settle_exhaustion(
                         tx,
                         agent_id=prep.session.agent_id,
                         window_date=prep.window_date,
-                        company_policy=prep.company_policy,
-                        agent_policy=prep.agent_policy,
+                        company_policy=live_comp_pol,
+                        agent_policy=live_agt_pol,
                         clock=clock,
-                    )
-                    is not None
-                ):
-                    for tc in llm_resp.tool_calls:
-                        append_session_event(
-                            tx,
-                            session_id=prep.session.session_id,
-                            event_type="tool_result",
-                            provenance="internal_workspace",
-                            payload={
-                                "tool_call_id": tc.tool_call_id,
-                                "status": "deferred_due_to_budget_deferral",
-                            },
-                            clock=clock,
-                            expected_lease_epoch=prep.lease_epoch,
-                            require_running=True,
-                            scrubber=scrubber,
+                    ):
+                        for tc in llm_resp.tool_calls:
+                            append_session_event(
+                                tx,
+                                session_id=prep.session.session_id,
+                                event_type="tool_result",
+                                provenance="internal_workspace",
+                                payload={
+                                    "tool_call_id": tc.tool_call_id,
+                                    "status": "deferred_due_to_budget_deferral",
+                                },
+                                clock=clock,
+                                expected_lease_epoch=prep.lease_epoch,
+                                require_running=True,
+                                scrubber=scrubber,
+                            )
+                        defer_y, sandboxes_to_destroy = _apply_scope_budget_deferral_if_exhausted(
+                            tx, prep=prep, trace_id=trace_id, clock=clock
                         )
-                    defer_yield, sandboxes_to_destroy = _apply_scope_budget_deferral_if_exhausted(
-                        tx, prep=prep, trace_id=trace_id, clock=clock
-                    )
-                    result = defer_yield or SessionYield(
-                        kind="budget_exhausted",
-                        session_id=prep.session.session_id,
-                        reason="post_append_budget_deferral",
-                    )
-                else:
-                    result = CommittedLlmTurn(
-                        llm_event_seq=ev.event_seq,
-                        tool_calls=llm_resp.tool_calls,
-                        next_prose_count=0,
-                    )
+                        result = defer_y or SessionYield(
+                            kind="budget_exhausted",
+                            session_id=prep.session.session_id,
+                            reason="post_append_budget_deferral",
+                        )
+                    else:
+                        result = CommittedLlmTurn(
+                            llm_event_seq=ev.event_seq,
+                            tool_calls=llm_resp.tool_calls,
+                            next_prose_count=0,
+                        )
 
     await _destroy_sandboxes(sandbox, sandboxes_to_destroy)
     return result

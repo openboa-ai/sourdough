@@ -588,7 +588,7 @@ def test_idempotent_commit_conservative_cancel_monthly_finding_and_caps(tmp_path
             assert get_session(ro, c2.session_id).status == "queued"
             f_row = ro.fetchone(
                 "SELECT kind, status FROM findings "
-                "WHERE dedupe_key = 'company_monthly_exhausted:2026-06-01';"
+                "WHERE dedupe_key = 'critical:operating_budget.monthly_exhausted:2026-06';"
             )
             assert f_row is not None
             assert f_row["kind"] == "anomaly"
