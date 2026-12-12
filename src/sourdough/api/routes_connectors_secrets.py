@@ -38,16 +38,24 @@ from sourdough.company.triggers import (
     resolve_max_fires_per_day,
     resolve_min_interval_seconds,
 )
-from sourdough.foundation.clock import format_utc, parse_utc, utc_date_str, utc_month_start_str
+from sourdough.foundation.clock import (
+    FixedClock,
+    format_utc,
+    parse_utc,
+    utc_date_str,
+    utc_month_start_str,
+)
 from sourdough.foundation.errors import (
     AuthenticationError,
     AuthorizationError,
     ConflictError,
     NotFoundError,
     PayloadTooLargeError,
+    ValidationError,
 )
 from sourdough.foundation.ids import new_trace_id
 from sourdough.platform.sovereignty import get_company
+from sourdough.security.audit import append_audit_event
 from sourdough.security.budget import get_budget_window
 from sourdough.security.gateway import (
     connector_destination_fingerprint,
@@ -57,7 +65,7 @@ from sourdough.security.gateway import (
     update_connector,
 )
 from sourdough.security.idempotency import insert_idempotency_key_once
-from sourdough.security.secrets import list_secrets
+from sourdough.security.secrets import get_secret
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -77,12 +85,57 @@ _RISK_RANK: dict[str, int] = {
 }
 
 
+def _risk_map_non_widening(old_raw: object, new_raw: object) -> bool:
+    old_map = {str(k): str(v) for k, v in old_raw.items()} if isinstance(old_raw, dict) else {}
+    new_map = {str(k): str(v) for k, v in new_raw.items()} if isinstance(new_raw, dict) else {}
+    for action in set(old_map) | set(new_map):
+        old_rank = _RISK_RANK.get(old_map.get(action, "external_write"), 2)
+        new_rank = _RISK_RANK.get(new_map.get(action, "external_write"), 2)
+        if new_rank < old_rank:
+            return False
+    return True
+
+
+def _http_ops_non_widening(
+    current_cfg: Mapping[str, object], new_cfg: Mapping[str, object]
+) -> bool:
+    old_m = str(current_cfg.get("method") or "").strip().upper()
+    new_m = str(new_cfg.get("method") or "").strip().upper()
+    if old_m and new_m != old_m:
+        return False
+    old_ops = current_cfg.get("operations")
+    new_ops = new_cfg.get("operations")
+    old_map = {str(k): v for k, v in old_ops.items()} if isinstance(old_ops, dict) else {}
+    new_map = {str(k): v for k, v in new_ops.items()} if isinstance(new_ops, dict) else {}
+    if not set(new_map).issubset(set(old_map)):
+        return False
+    for op_name, new_spec in new_map.items():
+        old_spec = old_map.get(op_name)
+        if not isinstance(old_spec, dict) or not isinstance(new_spec, dict):
+            return False
+        o_rank = _RISK_RANK.get(str(old_spec.get("risk") or "external_write"), 2)
+        n_rank = _RISK_RANK.get(str(new_spec.get("risk") or "external_write"), 2)
+        if n_rank < o_rank:
+            return False
+        om = str(old_spec.get("method") or "").strip().upper()
+        nm = str(new_spec.get("method") or "").strip().upper()
+        if om and nm != om:
+            return False
+        opref = str(old_spec.get("path_prefix") or "").strip()
+        npref = str(new_spec.get("path_prefix") or "").strip()
+        if opref and (not npref or not npref.startswith(opref)):
+            return False
+        if old_spec.get("allow_body") is False and new_spec.get("allow_body") is not False:
+            return False
+    return True
+
+
 def _is_non_widening_connector_patch(
     kind: ConnectorKind,
     current_cfg: Mapping[str, object],
     new_cfg: Mapping[str, object],
 ) -> bool:
-    """Return True iff `new_cfg` preserves destination and never widens hosts or risk."""
+    """Return True iff `new_cfg` preserves destination and never widens hosts, ops, or risk."""
     if connector_destination_fingerprint(kind, new_cfg) != connector_destination_fingerprint(
         kind, current_cfg
     ):
@@ -97,16 +150,13 @@ def _is_non_widening_connector_patch(
             return False
     elif new_hosts is not None and not isinstance(new_hosts, list):
         return False
-    cur_ov = current_cfg.get("action_risk_overrides")
-    new_ov = new_cfg.get("action_risk_overrides")
-    cur_map = {str(k): str(v) for k, v in cur_ov.items()} if isinstance(cur_ov, dict) else {}
-    new_map = {str(k): str(v) for k, v in new_ov.items()} if isinstance(new_ov, dict) else {}
-    for action in set(cur_map) | set(new_map):
-        old_rank = _RISK_RANK.get(cur_map.get(action, "external_write"), 2)
-        new_rank = _RISK_RANK.get(new_map.get(action, "external_write"), 2)
-        if new_rank < old_rank:
-            return False
-    return True
+    if not _risk_map_non_widening(
+        current_cfg.get("action_risks"), new_cfg.get("action_risks")
+    ) or not _risk_map_non_widening(
+        current_cfg.get("action_risk_overrides"), new_cfg.get("action_risk_overrides")
+    ):
+        return False
+    return kind != "http" or _http_ops_non_widening(current_cfg, new_cfg)
 
 
 connectors_secrets_router = APIRouter(
@@ -161,6 +211,18 @@ async def post_connector_route(
             conn = create_connector(
                 tx, slug=body.slug, kind=body.kind, config=cfg, clock=node.clock
             )
+            append_audit_event(
+                tx,
+                actor_type="member",
+                actor_id=caller.member.member_id,
+                device_id=caller.device.device_id,
+                event_name="connector.created",
+                target_ref=conn.connector_id,
+                outcome="succeeded",
+                trace_id=ctx.trace_id,
+                clock=node.clock,
+                details={"slug": conn.slug, "kind": conn.kind},
+            )
             return connector_to_dict(conn)
 
         result = run_idempotent_post(
@@ -182,7 +244,7 @@ async def patch_connector_route(
     ctx = await read_verified_context(request)
     expected_ver = parse_if_match_version(request, body.version)
     with mounted.db.write_tx() as tx:
-        authenticate_company_in_tx(
+        caller = authenticate_company_in_tx(
             tx,
             mounted=mounted,
             node=node,
@@ -234,6 +296,18 @@ async def patch_connector_route(
             status=st,
             clock=node.clock,
         )
+        append_audit_event(
+            tx,
+            actor_type="member",
+            actor_id=caller.member.member_id,
+            device_id=caller.device.device_id,
+            event_name="connector.updated",
+            target_ref=connector_id,
+            outcome="succeeded",
+            trace_id=ctx.trace_id,
+            clock=node.clock,
+            details={"version": updated.version, "status": updated.status},
+        )
     return JSONResponse(content=connector_to_dict(updated))
 
 
@@ -246,7 +320,7 @@ async def post_disable_connector(
     mounted = get_mounted_or_404(node, company_id)
     ctx = await read_verified_context(request)
     with mounted.db.write_tx() as tx:
-        authenticate_company_in_tx(
+        caller = authenticate_company_in_tx(
             tx, mounted=mounted, node=node, ctx=ctx, required_roles=_OWNER_ONLY
         )
         cur = get_connector(tx, connector_id)
@@ -255,6 +329,17 @@ async def post_disable_connector(
             connector_id=connector_id,
             expected_version=cur.version,
             status="disabled",
+            clock=node.clock,
+        )
+        append_audit_event(
+            tx,
+            actor_type="member",
+            actor_id=caller.member.member_id,
+            device_id=caller.device.device_id,
+            event_name="connector.disabled",
+            target_ref=connector_id,
+            outcome="succeeded",
+            trace_id=ctx.trace_id,
             clock=node.clock,
         )
     return JSONResponse(content=connector_to_dict(updated))
@@ -269,7 +354,7 @@ async def delete_connector_route(
     mounted = get_mounted_or_404(node, company_id)
     ctx = await read_verified_context(request)
     with mounted.db.write_tx() as tx:
-        authenticate_company_in_tx(
+        caller = authenticate_company_in_tx(
             tx, mounted=mounted, node=node, ctx=ctx, required_roles=_OWNER_ONLY
         )
         sec_hit = tx.fetchone(
@@ -298,6 +383,17 @@ async def delete_connector_route(
             (now_iso, connector_id),
         )
         tx.execute("DELETE FROM connectors WHERE connector_id = ?;", (connector_id,))
+        append_audit_event(
+            tx,
+            actor_type="member",
+            actor_id=caller.member.member_id,
+            device_id=caller.device.device_id,
+            event_name="connector.deleted",
+            target_ref=connector_id,
+            outcome="succeeded",
+            trace_id=ctx.trace_id,
+            clock=node.clock,
+        )
     return JSONResponse(content={"connector_id": connector_id, "deleted": True})
 
 
@@ -417,6 +513,19 @@ def _parse_json_payload(raw_body: bytes) -> dict[str, object] | None:
     return dict(parsed) if isinstance(parsed, dict) else None
 
 
+async def _read_bounded_webhook_body(request: Request, *, max_bytes: int) -> bytes:
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(buf) + len(chunk) > max_bytes:
+            raise PayloadTooLargeError(
+                "webhook_payload_too_large", "Inbound webhook body exceeds max_webhook_body_bytes."
+            )
+        buf.extend(chunk)
+    return bytes(buf)
+
+
 @connectors_secrets_router.post("/connectors/{connector_id}/webhook", status_code=202)
 async def post_connector_webhook(
     company_id: str, connector_id: str, request: Request
@@ -424,11 +533,9 @@ async def post_connector_webhook(
     """Inbound channel webhook authenticated strictly via constant-time HMAC + timestamp."""
     node = get_node(request)
     mounted = get_mounted_or_404(node, company_id)
-    raw_body = await request.body()
-    if len(raw_body) > node.config.max_webhook_body_bytes:
-        raise PayloadTooLargeError(
-            "webhook_payload_too_large", "Inbound webhook body exceeds max_webhook_body_bytes."
-        )
+    raw_body = await _read_bounded_webhook_body(
+        request, max_bytes=node.config.max_webhook_body_bytes
+    )
     ts_hdr = (request.headers.get("x-sourdough-webhook-timestamp") or "").strip()
     sig_hdr = (request.headers.get("x-sourdough-webhook-signature") or "").strip()
     conn_slug, secret_val = _load_webhook_channel_secret(
@@ -577,7 +684,9 @@ def _verify_hmac_timestamp(
     signed = f"{ts_val}.".encode("ascii") + raw_body
     expected = hmac.new(shared_secret.encode("utf-8"), signed, hashlib.sha256).hexdigest()
     provided = signature_header.removeprefix("sha256=").lower()
-    if not hmac.compare_digest(expected, provided):
+    if not provided.isascii() or not hmac.compare_digest(
+        expected.encode("ascii"), provided.encode("ascii")
+    ):
         raise AuthenticationError("invalid_webhook_auth", "Webhook authentication failed.")
     return ts_val
 
@@ -588,18 +697,47 @@ def _verify_hmac_timestamp(
 
 
 @connectors_secrets_router.get("/secrets", response_model=PagedListResponse)
-async def get_secrets_route(company_id: str, request: Request) -> PagedListResponse:
-    """List metadata-only company Secrets (owner only; zero plaintext)."""
+async def get_secrets_route(
+    company_id: str,
+    request: Request,
+    cursor: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> PagedListResponse:
+    """List cursor-paginated metadata-only company Secrets (owner only; zero plaintext)."""
     node = get_node(request)
     mounted = get_mounted_or_404(node, company_id)
     ctx = await read_verified_context(request)
+    cur_pair: tuple[str, str] | None = None
+    if cursor is not None:
+        ts, sep, sid = cursor.partition("|")
+        if not sep or not ts or not sid:
+            raise ValidationError("invalid_cursor", f"Malformed pagination cursor: {cursor!r}")
+        cur_pair = (ts, sid)
     with mounted.db.write_tx() as tx:
         authenticate_company_in_tx(
             tx, mounted=mounted, node=node, ctx=ctx, required_roles=_OWNER_ONLY
         )
-        page = list_secrets(tx, include_revoked=True)
-        items = [secret_to_dict(s) for s in page.items]
-    return PagedListResponse(items=items, has_more=page.has_more)
+        if cur_pair is not None:
+            page = tx.fetch_bounded(
+                "SELECT secret_id, created_at FROM secrets "
+                "WHERE created_at < ? OR (created_at = ? AND secret_id < ?) "
+                "ORDER BY created_at DESC, secret_id DESC;",
+                (cur_pair[0], cur_pair[0], cur_pair[1]),
+                max_rows=limit,
+            )
+        else:
+            page = tx.fetch_bounded(
+                "SELECT secret_id, created_at FROM secrets "
+                "ORDER BY created_at DESC, secret_id DESC;",
+                max_rows=limit,
+            )
+        items = [secret_to_dict(get_secret(tx, str(r["secret_id"]))) for r in page.items]
+    next_cursor = (
+        f"{page.items[-1]['created_at']!s}|{page.items[-1]['secret_id']!s}"
+        if (page.has_more and page.items)
+        else None
+    )
+    return PagedListResponse(items=items, next_cursor=next_cursor, has_more=page.has_more)
 
 
 @connectors_secrets_router.post("/secrets", status_code=201)
@@ -705,21 +843,46 @@ async def get_metrics_route(
     company_id: str,
     request: Request,
     window_start_at: str | None = Query(default=None),
+    window_end_at: str | None = Query(default=None),
 ) -> JSONResponse:
     """Return honest time-windowed autonomy, outcome breakout, and spend metrics."""
     node = get_node(request)
     mounted = get_mounted_or_404(node, company_id)
     ctx = await read_verified_context(request)
+    eff_clock = node.clock
+    eff_since = window_start_at
+    if window_end_at is not None:
+        try:
+            end_dt = parse_utc(window_end_at)
+        except ValueError as exc:
+            raise ValidationError(
+                "invalid_metrics_window", f"Invalid window_end_at timestamp: {window_end_at!r}"
+            ) from exc
+        if window_start_at is not None:
+            try:
+                start_dt = parse_utc(window_start_at)
+            except ValueError as exc:
+                raise ValidationError(
+                    "invalid_metrics_window",
+                    f"Invalid window_start_at timestamp: {window_start_at!r}",
+                ) from exc
+            if end_dt < start_dt:
+                raise ValidationError(
+                    "invalid_metrics_window", "window_end_at must be >= window_start_at."
+                )
+        else:
+            eff_since = format_utc(end_dt - timedelta(days=7))
+        eff_clock = FixedClock(end_dt)
     with mounted.db.write_tx() as tx:
         caller = authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
         briefing = compute_briefing(
             tx,
             member_id=caller.member.member_id,
-            clock=node.clock,
-            since_override=window_start_at,
+            clock=eff_clock,
+            since_override=eff_since,
         )
-        since_iso = str(briefing["window_start_at"])
-        end_iso = str(briefing["window_end_at"])
+        since_iso = str(briefing["since"])
+        end_iso = str(briefing["as_of"])
         counts_row = tx.fetchone(
             "SELECT "
             "  COALESCE(SUM(CASE "
