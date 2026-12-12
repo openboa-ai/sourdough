@@ -291,6 +291,9 @@ class CompanyNodeSupervisor:
             woken_waits = sweep_expired_waiting_sessions(
                 tx,
                 clock=self._clock,
+                max_child_result_bytes=self._config.max_child_result_bytes,
+                max_blob_bytes=self._config.max_blob_bytes,
+                max_company_blob_bytes=self._config.max_company_blob_bytes,
                 blob_store=self._blob_store,
                 company_id=self._company_id,
             )
@@ -303,7 +306,7 @@ class CompanyNodeSupervisor:
         swept_secrets = self._secrets.sweep_orphaned_and_revoked()
         reaped_blobs = self._blob_store.reap_ephemeral(
             self._company_id,
-            cutoff_utc_iso=format_utc(now - timedelta(hours=24)),
+            cutoff_utc_iso=format_utc(now - timedelta(days=30)),
         )
         reaped_sbx = await self._reap_orphan_sandboxes()
 
@@ -383,7 +386,7 @@ class CompanyNodeSupervisor:
         cursor_tid = ""
         while True:
             page = tx.fetch_bounded(
-                "SELECT trigger_id, consecutive_failures FROM triggers "
+                "SELECT trigger_id FROM triggers "
                 "WHERE status = 'active' AND consecutive_failures > 0 AND trigger_id > ? "
                 "ORDER BY trigger_id ASC;",
                 (cursor_tid,),
@@ -392,18 +395,7 @@ class CompanyNodeSupervisor:
             for row in page.items:
                 tid = str(row["trigger_id"])
                 cursor_tid = tid
-                raw_fail = row["consecutive_failures"]
-                failures = raw_fail if isinstance(raw_fail, int) else int(str(raw_fail or 0))
-                if check_and_trip_circuit_breaker(tx, trigger_id=tid, clock=self._clock):
-                    record_finding(
-                        tx,
-                        kind="anomaly",
-                        title=f"Trigger '{tid}' circuit-broken",
-                        summary=f"Trigger reached {failures} consecutive failures.",
-                        evidence_refs=(tid,),
-                        dedupe_key=f"critical:trigger.circuit_broken:{tid}",
-                        clock=self._clock,
-                    )
+                check_and_trip_circuit_breaker(tx, trigger_id=tid, clock=self._clock)
             if not page.has_more:
                 break
 
