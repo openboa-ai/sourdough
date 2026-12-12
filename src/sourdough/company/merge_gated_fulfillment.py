@@ -336,7 +336,7 @@ class StandingCheckRunner:
                         has_global=has_global,
                         budget_outcome=budget_out,
                     )
-                if res.cancelled or eff_token.is_cancelled:
+                if eff_token.is_cancelled:
                     return StandingCheckRunResult(
                         executed,
                         passed,
@@ -346,11 +346,14 @@ class StandingCheckRunner:
                         was_cancelled=True,
                     )
                 executed += 1
-                if res.exit_code != 0 or res.timed_out:
+                if res.exit_code != 0 or res.timed_out or res.cancelled:
+                    detail_tag = ", cancelled" if res.cancelled else ""
                     return StandingCheckRunResult(
                         executed,
                         passed,
-                        failed_check=f"{chk.name} (exit={res.exit_code}): {res.stderr[:400]}",
+                        failed_check=(
+                            f"{chk.name} (exit={res.exit_code}{detail_tag}): {res.stderr[:400]}"
+                        ),
                         watched_globs=tuple(watched_globs),
                         has_global=has_global,
                     )
@@ -489,23 +492,15 @@ class GatedMergeFulfiller:
             )
 
     def _is_fulfillment_lease_valid(
-        self,
-        handle: SqlReadHandle | SqlWriteHandle,
-        *,
-        proposal_id: str,
-        task_id: str,
-        owner_agent_id: str,
-        epoch: int,
+        self, handle: SqlReadHandle | SqlWriteHandle, proposal_id: str, task: TaskRecord, epoch: int
     ) -> bool:
         now_iso = format_utc(self._clock.now_utc())
         live_comp = get_company(handle)
         if live_comp.status != "active" or live_comp.paused:
             return False
-        live_task = get_task(handle, task_id)
-        if live_task.status != "waiting_human":
+        if get_task(handle, task.task_id).status != "waiting_human":
             return False
-        live_agent = get_agent(handle, owner_agent_id)
-        if live_agent.status != "active":
+        if get_agent(handle, task.owner_agent_id).status != "active":
             return False
         live_prop = get_proposal(handle, proposal_id)
         return (
@@ -514,6 +509,18 @@ class GatedMergeFulfiller:
             and live_prop.fulfillment_lease_epoch == epoch
             and live_prop.fulfillment_lease_expires_at is not None
             and live_prop.fulfillment_lease_expires_at > now_iso
+        )
+
+    def _handle_stale(self, prop: ProposalRecord, task_id: str, epoch: int, trace_id: str) -> None:
+        handle_stale_gated_merge(
+            self._db,
+            prop=prop,
+            task_id=task_id,
+            lease_epoch=epoch,
+            config=self._config,
+            trace_id=trace_id,
+            clock=self._clock,
+            scrubber=self._scrubber,
         )
 
     def _prepare_gated_check_ref(
@@ -534,16 +541,7 @@ class GatedMergeFulfiller:
             return approved_head, None
         intervening = self._git.diff(self._company_id, base_main_sha, live_main)
         if paths_overlap_or_touch_checks(intervening.changed_paths, changed_paths, ()):
-            handle_stale_gated_merge(
-                self._db,
-                prop=prop,
-                task_id=task.task_id,
-                lease_epoch=lease_epoch,
-                config=self._config,
-                trace_id=trace_id,
-                clock=self._clock,
-                scrubber=self._scrubber,
-            )
+            self._handle_stale(prop, task.task_id, lease_epoch, trace_id)
             return None
         ephemeral = f"sourdough/check-{prop.proposal_id}-{lease_epoch}-{generate_uuidv7_str()}"
         self._git.create_branch(self._company_id, ephemeral, approved_head)
@@ -562,16 +560,7 @@ class GatedMergeFulfiller:
             raise
         if combined.has_conflicts:
             self._git.delete_branch(self._company_id, ephemeral)
-            handle_stale_gated_merge(
-                self._db,
-                prop=prop,
-                task_id=task.task_id,
-                lease_epoch=lease_epoch,
-                config=self._config,
-                trace_id=trace_id,
-                clock=self._clock,
-                scrubber=self._scrubber,
-            )
+            self._handle_stale(prop, task.task_id, lease_epoch, trace_id)
             return None
         return ephemeral, ephemeral
 
@@ -638,13 +627,7 @@ class GatedMergeFulfiller:
         error_msg: str,
     ) -> None:
         with self._db.write_tx() as tx:
-            if not self._is_fulfillment_lease_valid(
-                tx,
-                proposal_id=prop.proposal_id,
-                task_id=task.task_id,
-                owner_agent_id=task.owner_agent_id,
-                epoch=epoch,
-            ):
+            if not self._is_fulfillment_lease_valid(tx, prop.proposal_id, task, epoch):
                 return
             fail_gated_merge_deadlock_in_tx(
                 tx,
@@ -673,13 +656,7 @@ class GatedMergeFulfiller:
             }
         )
         with self._db.write_tx() as tx:
-            if not self._is_fulfillment_lease_valid(
-                tx,
-                proposal_id=prop.proposal_id,
-                task_id=task.task_id,
-                owner_agent_id=task.owner_agent_id,
-                epoch=epoch,
-            ):
+            if not self._is_fulfillment_lease_valid(tx, prop.proposal_id, task, epoch):
                 return False
             append_session_event(
                 tx,
@@ -715,13 +692,7 @@ class GatedMergeFulfiller:
         attempts_used = 0
         while attempts_used < remaining_attempts:
             with self._db.read_conn() as ro:
-                if not self._is_fulfillment_lease_valid(
-                    ro,
-                    proposal_id=prop.proposal_id,
-                    task_id=task.task_id,
-                    owner_agent_id=task.owner_agent_id,
-                    epoch=epoch,
-                ):
+                if not self._is_fulfillment_lease_valid(ro, prop.proposal_id, task, epoch):
                     return None, None, attempts_used
             attempts_used += 1
             try:
@@ -736,16 +707,7 @@ class GatedMergeFulfiller:
                 )
             except ConflictError as exc:
                 if exc.code == "merge_conflict":
-                    handle_stale_gated_merge(
-                        self._db,
-                        prop=prop,
-                        task_id=task.task_id,
-                        lease_epoch=epoch,
-                        config=self._config,
-                        trace_id=trace_id,
-                        clock=self._clock,
-                        scrubber=self._scrubber,
-                    )
+                    self._handle_stale(prop, task.task_id, epoch, trace_id)
                     return None, None, attempts_used
                 if exc.code != "git_cas_conflict":
                     raise
@@ -756,16 +718,7 @@ class GatedMergeFulfiller:
                 if paths_overlap_or_touch_checks(
                     intervening.changed_paths, changed_paths, (), has_global_checks=False
                 ):
-                    handle_stale_gated_merge(
-                        self._db,
-                        prop=prop,
-                        task_id=task.task_id,
-                        lease_epoch=epoch,
-                        config=self._config,
-                        trace_id=trace_id,
-                        clock=self._clock,
-                        scrubber=self._scrubber,
-                    )
+                    self._handle_stale(prop, task.task_id, epoch, trace_id)
                     return None, None, attempts_used
                 if paths_overlap_or_touch_checks(
                     intervening.changed_paths,
@@ -859,6 +812,33 @@ class GatedMergeFulfiller:
             return None
         return check_res
 
+    async def _finish_landed_gated_merge(
+        self,
+        *,
+        prop: ProposalRecord,
+        task: TaskRecord,
+        commit_sha: str,
+        trace_id: str,
+        checks_executed: int | None = None,
+        checks_passed: int | None = None,
+    ) -> str:
+        _, retired_sbx = complete_gated_merge_db(
+            self._db,
+            prop=prop,
+            task=task,
+            commit_sha=commit_sha,
+            trace_id=trace_id,
+            clock=self._clock,
+            checks_executed=checks_executed,
+            checks_passed=checks_passed,
+            scrubber=self._scrubber,
+            blob_store=self._blob_store,
+            company_id=self._company_id,
+        )
+        await self._check_runner.destroy_sandboxes(retired_sbx)
+        self._git.delete_branch(self._company_id, task.git_branch)
+        return commit_sha
+
     async def fulfill_approved_gated_merge(
         self,
         *,
@@ -895,20 +875,9 @@ class GatedMergeFulfiller:
             self._git, self._company_id, proposal_id, base_main_sha
         )
         if existing_sha is not None:
-            _, retired_sbx = complete_gated_merge_db(
-                self._db,
-                prop=prop,
-                task=task,
-                commit_sha=existing_sha,
-                trace_id=trace_id,
-                clock=self._clock,
-                scrubber=self._scrubber,
-                blob_store=self._blob_store,
-                company_id=self._company_id,
+            return await self._finish_landed_gated_merge(
+                prop=prop, task=task, commit_sha=existing_sha, trace_id=trace_id
             )
-            await self._check_runner.destroy_sandboxes(retired_sbx)
-            self._git.delete_branch(self._company_id, task.git_branch)
-            return existing_sha
 
         remaining_cas = max(1, self._config.max_cas_retries)
         live_main = self._git.head_sha(self._company_id, "main") or base_main_sha
@@ -941,59 +910,88 @@ class GatedMergeFulfiller:
             if check_res is None:
                 return None
 
-            landed_sha, reverify_main, used = self._cas_land_gated_merge_round(
-                prop=prop,
-                task=task,
-                agent_name=agent_name,
-                agent_slug=agent_slug,
-                epoch=epoch,
-                approved_head=approved_head,
-                initial_main=live_main,
-                changed_paths=changed_paths,
-                watched_globs=check_res.watched_globs,
-                has_global_checks=check_res.has_global,
-                remaining_attempts=remaining_cas,
-                trace_id=trace_id,
-            )
+            try:
+                landed_sha, reverify_main, used = self._cas_land_gated_merge_round(
+                    prop=prop,
+                    task=task,
+                    agent_name=agent_name,
+                    agent_slug=agent_slug,
+                    epoch=epoch,
+                    approved_head=approved_head,
+                    initial_main=live_main,
+                    changed_paths=changed_paths,
+                    watched_globs=check_res.watched_globs,
+                    has_global_checks=check_res.has_global,
+                    remaining_attempts=remaining_cas,
+                    trace_id=trace_id,
+                )
+            except pre_landing_errs as exc:
+                return await self._reconcile_or_settle_cas_error(
+                    prop=prop,
+                    task=task,
+                    epoch=epoch,
+                    base_main_sha=base_main_sha,
+                    check_res=check_res,
+                    trace_id=trace_id,
+                    error=exc,
+                    probe_errs=pre_landing_errs,
+                )
             remaining_cas -= used
             if landed_sha is not None:
-                _, retired_sbx = complete_gated_merge_db(
-                    self._db,
+                return await self._finish_landed_gated_merge(
                     prop=prop,
                     task=task,
                     commit_sha=landed_sha,
                     trace_id=trace_id,
-                    clock=self._clock,
                     checks_executed=check_res.checks_run,
                     checks_passed=check_res.checks_passed,
-                    scrubber=self._scrubber,
-                    blob_store=self._blob_store,
-                    company_id=self._company_id,
                 )
-                await self._check_runner.destroy_sandboxes(retired_sbx)
-                self._git.delete_branch(self._company_id, task.git_branch)
-                return landed_sha
             if reverify_main is None:
                 break
             live_main = reverify_main
 
+        self._settle_stale_if_leased(prop=prop, task=task, epoch=epoch, trace_id=trace_id)
+        return None
+
+    def _settle_stale_if_leased(
+        self, *, prop: ProposalRecord, task: TaskRecord, epoch: int, trace_id: str
+    ) -> None:
         with self._db.read_conn() as ro:
-            still_valid = self._is_fulfillment_lease_valid(
-                ro,
-                proposal_id=proposal_id,
-                task_id=task.task_id,
-                owner_agent_id=task.owner_agent_id,
-                epoch=epoch,
-            )
+            still_valid = self._is_fulfillment_lease_valid(ro, prop.proposal_id, task, epoch)
         if still_valid:
-            handle_stale_gated_merge(
-                self._db,
-                prop=prop,
-                task_id=task.task_id,
-                lease_epoch=epoch,
-                config=self._config,
-                trace_id=trace_id,
-                clock=self._clock,
-                scrubber=self._scrubber,
+            self._handle_stale(prop, task.task_id, epoch, trace_id)
+
+    async def _reconcile_or_settle_cas_error(
+        self,
+        *,
+        prop: ProposalRecord,
+        task: TaskRecord,
+        epoch: int,
+        base_main_sha: str,
+        check_res: StandingCheckRunResult,
+        trace_id: str,
+        error: Exception,
+        probe_errs: tuple[type[Exception], ...],
+    ) -> str | None:
+        try:
+            maybe_sha = find_merge_commit_complete(
+                self._git, self._company_id, prop.proposal_id, base_main_sha
             )
+        except probe_errs:
+            return None
+        if maybe_sha is not None:
+            return await self._finish_landed_gated_merge(
+                prop=prop,
+                task=task,
+                commit_sha=maybe_sha,
+                trace_id=trace_id,
+                checks_executed=check_res.checks_run,
+                checks_passed=check_res.checks_passed,
+            )
+        self._settle_pre_landing_error_if_leased(
+            prop=prop,
+            task=task,
+            epoch=epoch,
+            error_msg=f"Approved merge landing error: {error}",
+        )
         return None
