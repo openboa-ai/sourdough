@@ -30,6 +30,7 @@ function CharterTab({
   liveHead,
   content,
   draft,
+  saving,
   isDisconnected,
   onChange,
   onReload,
@@ -38,6 +39,7 @@ function CharterTab({
   readonly liveHead: string | null;
   readonly content: string;
   readonly draft: CharterDraftState | null;
+  readonly saving: boolean;
   readonly isDisconnected: boolean;
   readonly onChange: (nextVal: string) => void;
   readonly onReload: () => void;
@@ -58,6 +60,7 @@ function CharterTab({
           hiddenLabel
           rows={14}
           value={content}
+          disabled={isDisconnected || saving}
           onChange={(e) => onChange(e.target.value)}
         />
         {isStale ? (
@@ -68,14 +71,15 @@ function CharterTab({
         ) : null}
         <Inline justify="end" gap={8}>
           {draft !== null ? (
-            <Button emphasis="quiet" size="compact" onClick={onReload}>
+            <Button emphasis="quiet" size="compact" disabled={saving} onClick={onReload}>
               Reload Latest
             </Button>
           ) : null}
           <Button
             emphasis="filled"
             tone="brand"
-            disabled={isDisconnected || draft === null || !draft.baseHead}
+            disabled={isDisconnected || saving || draft === null || !draft.baseHead}
+            pending={saving}
             onClick={onSave}
           >
             Commit Charter
@@ -90,6 +94,7 @@ export function CompanyWorkspace() {
   const { client, activeCompany, connectionStatus, refreshAll } = useSovereignNode();
   const [tab, setTab] = useState("charter");
   const [charterDraft, setCharterDraft] = useState<CharterDraftState | null>(null);
+  const [charterSaving, setCharterSaving] = useState(false);
   const [selectedPath, setSelectedPath] = useState("COMPANY.md");
   const [searchTerm, setSearchTerm] = useState("");
   const [agentSlug, setAgentSlug] = useState("");
@@ -156,20 +161,24 @@ export function CompanyWorkspace() {
   const treeEntries = treeQuery.data?.entries ?? [];
 
   const handleSaveCharter = async () => {
-    if (charterDraft === null || !charterDraft.baseHead) return;
+    if (charterSaving || charterDraft === null || !charterDraft.baseHead) return;
+    const submitted = charterDraft;
+    setCharterSaving(true);
     setStatusNote(null);
     try {
       await client.putWorkspaceFile(activeCompany.company_id, {
         path: "COMPANY.md",
-        content: charterDraft.content,
-        expected_head_sha: charterDraft.baseHead,
+        content: submitted.content,
+        expected_head_sha: submitted.baseHead,
         message: "Refine COMPANY.md charter",
       });
-      setCharterDraft(null);
+      setCharterDraft((cur) => (cur === submitted ? null : cur));
       setStatusNote("Charter committed atomically to main.");
       await refreshAll();
     } catch (err: unknown) {
       setStatusNote(err instanceof Error ? err.message : "Charter commit failed.");
+    } finally {
+      setCharterSaving(false);
     }
   };
 
@@ -214,6 +223,7 @@ export function CompanyWorkspace() {
                 liveHead={liveCharterHead}
                 content={charterContent}
                 draft={charterDraft}
+                saving={charterSaving}
                 isDisconnected={isDisconnected}
                 onChange={(nextVal) =>
                   setCharterDraft((prev) => ({

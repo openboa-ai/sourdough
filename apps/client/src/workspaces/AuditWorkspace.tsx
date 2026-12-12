@@ -221,14 +221,18 @@ function ExternalActionsTab({
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
 
+  const selectAction = (id: string | null) => {
+    setSelectedId(id);
+    setUpstreamRef("");
+    setNote("");
+  };
+
   const submit = async (outcome: "confirmed" | "failed") => {
     if (!selectedId) return;
     setBusy(true);
     try {
       await onReconcile({ actionId: selectedId, outcome, upstreamRef, note });
-      setSelectedId(null);
-      setUpstreamRef("");
-      setNote("");
+      selectAction(null);
     } finally {
       setBusy(false);
     }
@@ -275,7 +279,7 @@ function ExternalActionsTab({
               >
                 Confirm Failed
               </Button>
-              <Button emphasis="quiet" onClick={() => setSelectedId(null)}>
+              <Button emphasis="quiet" onClick={() => selectAction(null)}>
                 Cancel
               </Button>
             </ButtonGroup>
@@ -305,7 +309,7 @@ function ExternalActionsTab({
                         tone="brand"
                         size="compact"
                         disabled={disconnected}
-                        onClick={() => setSelectedId(ea.external_action_id)}
+                        onClick={() => selectAction(ea.external_action_id)}
                       >
                         Reconcile
                       </Button>
@@ -348,13 +352,21 @@ function AuditLogTab({ query }: { readonly query: CursorListState<AuditItem> }) 
       </Surface>
 
       <Surface variant="raised" className="sd-panel">
-        {visible.length === 0 ? (
-          <EmptyResult
-            title="No matching audit entries"
-            description="All sensitive state transitions, approvals, and policy blocks are written to the append-only ledger."
-          />
-        ) : (
-          <Stack gap={12}>
+        <Stack gap={12}>
+          {visible.length === 0 ? (
+            <EmptyResult
+              title={
+                query.hasMore && needle.length > 0
+                  ? "No matching audit entries in loaded pages"
+                  : "No matching audit entries"
+              }
+              description={
+                query.hasMore && needle.length > 0
+                  ? "More audit entries exist on older pages. Load more below to continue searching."
+                  : "All sensitive state transitions, approvals, and policy blocks are written to the append-only ledger."
+              }
+            />
+          ) : (
             <List label="Append-only audit ledger" divided>
               {visible.map((ev) => (
                 <ListRow
@@ -377,9 +389,9 @@ function AuditLogTab({ query }: { readonly query: CursorListState<AuditItem> }) 
                 />
               ))}
             </List>
-            <PaginationFooter query={query} label="audit entries" />
-          </Stack>
-        )}
+          )}
+          <PaginationFooter query={query} label="audit entries" />
+        </Stack>
       </Surface>
     </Stack>
   );
