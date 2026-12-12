@@ -368,7 +368,7 @@ class SecretService:
             current = get_secret(tx, secret_id)
             now_iso = format_utc(self._clock.now_utc())
             old_ref = current.store_ref
-            prior_refs = tuple(e.store_ref for e in current.superseded_refs)
+            prior_entries = current.superseded_refs
             tx.execute(
                 "UPDATE secrets SET status = 'revoked', revoked_at = COALESCE(revoked_at, ?), "
                 "version = version + 1, updated_at = ? WHERE secret_id = ?;",
@@ -389,19 +389,26 @@ class SecretService:
             )
         if self._on_revoked is not None:
             self._on_revoked(secret_id)
-        purged_handles: set[str] = set()
+        deleted_refs: set[str] = set()
+        prunable_superseded: set[str] = set()
         if old_ref is not None:
             self._store.delete(self._company_id, old_ref)
-            purged_handles.add(old_ref)
-        for ref in prior_refs:
-            if ref not in purged_handles:
-                self._store.delete(self._company_id, ref)
-                purged_handles.add(ref)
-        if purged_handles:
+            deleted_refs.add(old_ref)
+        for entry in prior_entries:
+            if entry.store_ref not in deleted_refs:
+                self._store.delete(self._company_id, entry.store_ref)
+                deleted_refs.add(entry.store_ref)
+            # Retain in-flight 'pending' handles until delete_after_at expires so a racing
+            # SecretStore.put that lands after revocation remains discoverable by the sweeper.
+            if entry.status != "pending":
+                prunable_superseded.add(entry.store_ref)
+        if old_ref is not None or prunable_superseded:
             with self._db.write_tx() as tx:
                 live = get_secret(tx, secret_id)
                 remaining = tuple(
-                    e for e in live.superseded_refs if e.store_ref not in purged_handles
+                    e
+                    for e in live.superseded_refs
+                    if e.status == "pending" or e.store_ref not in prunable_superseded
                 )
                 tx.execute(
                     "UPDATE secrets SET store_ref = CASE WHEN store_ref = ? THEN NULL "
