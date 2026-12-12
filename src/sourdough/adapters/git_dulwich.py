@@ -799,6 +799,7 @@ class DulwichGitProvider:
         author_email: str,
         message: str,
         parent_number: int = 1,
+        merge_id: str | None = None,
     ) -> str:
         """Non-destructively CAS-revert `commit_sha` on `main`, raising 409 on conflict."""
         with self._lock_for(company_id):
@@ -830,6 +831,7 @@ class DulwichGitProvider:
                     author_name=author_name,
                     author_email=author_email,
                     message=message,
+                    authoritative_merge_id=merge_id,
                 )
                 if not repo.refs.set_if_equals(main_ref, expected_oid, revert_commit.id):
                     raise ConflictError(
@@ -849,6 +851,7 @@ class DulwichGitProvider:
         author_name: str,
         author_email: str,
         message: str,
+        merge_id: str | None = None,
     ) -> str:
         """Create non-force atomic CAS commit on `main` restoring `target_commit_sha`'s tree."""
         with self._lock_for(company_id):
@@ -866,6 +869,7 @@ class DulwichGitProvider:
                     author_name=author_name,
                     author_email=author_email,
                     message=message,
+                    authoritative_merge_id=merge_id,
                 )
                 if not repo.refs.set_if_equals(main_ref, expected_oid, commit.id):
                     raise ConflictError(
