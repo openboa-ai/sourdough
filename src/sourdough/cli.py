@@ -1,0 +1,873 @@
+"""L6 `sourdough` CLI: single-command local node (`up`) + thin Ed25519-signed API client."""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import pathlib
+import sys
+import time
+import urllib.parse
+import webbrowser
+from datetime import timedelta
+from typing import TYPE_CHECKING
+
+from sourdough.composition.cli_client import (
+    CliIdentity,
+    SignedApiClient,
+    load_cli_profile,
+    load_or_create_cli_identity,
+    resolve_step_up_enrollment,
+    save_cli_profile,
+    write_file_0600,
+)
+from sourdough.foundation.clock import SystemClock, format_utc
+from sourdough.foundation.config import RuntimeConfig
+from sourdough.foundation.types import sha256_hex
+from sourdough.platform.db.runtime import CompanyDatabase
+from sourdough.platform.sovereignty import HostOperatorStore
+from sourdough.security.crypto import (
+    canonical_pair_signing_payload,
+    canonical_recover_signing_payload,
+    ed25519_public_from_private,
+    random_token_b64u,
+    sign_ed25519,
+)
+from sourdough.server import build_server_app, run_uvicorn_server
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+__all__ = (
+    "CliIdentity",
+    "SignedApiClient",
+    "load_cli_profile",
+    "load_or_create_cli_identity",
+    "main",
+    "save_cli_profile",
+)
+
+
+def _print_result(data: object, *, as_json: bool) -> None:
+    if as_json or isinstance(data, dict):
+        print(json.dumps(data, indent=2, sort_keys=True))
+    else:
+        print(str(data))
+
+
+def _resolve_company_id(args: argparse.Namespace, data_dir: pathlib.Path) -> str:
+    explicit = getattr(args, "company", None)
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    prof = load_cli_profile(data_dir)
+    cid = prof.get("company_id", "").strip()
+    if not cid:
+        raise SystemExit(
+            "No active company selected. Pass --company <id> or run `sourdough company use <id>`."
+        )
+    return cid
+
+
+def _cmd_up(args: argparse.Namespace, data_dir: pathlib.Path) -> int:
+    raw_env = (os.environ.get("ENV") or os.environ.get("SOURDOUGH_ENV") or "development").strip()
+    if raw_env == "production":
+        raise SystemExit(
+            "`sourdough up` is for local development only; "
+            "run `sourdough-server` with explicit production isolation flags for ENV=production."
+        )
+    if raw_env not in {"development", "test"}:
+        raise SystemExit(f"Unsupported ENV value: {raw_env!r}")
+    ident = load_or_create_cli_identity(data_dir)
+    host_store = HostOperatorStore(data_dir)
+    host_store.add_operator_key(ident.public_key_b64u)
+    bind_host = str(args.host)
+    cfg = RuntimeConfig(
+        env="test" if raw_env == "test" else "development",
+        data_dir=data_dir,
+        host=bind_host,
+        port=int(args.port),
+        single_company=bool(args.single_company),
+        execution_suspended=bool(args.execution_suspended),
+        allow_local_dev_stepup=bind_host in {"127.0.0.1", "::1", "localhost"},
+    )
+    repo_dist = pathlib.Path(__file__).resolve().parents[2] / "apps" / "client" / "dist"
+    app, node = build_server_app(cfg, static_client_dir=repo_dist if repo_dist.is_dir() else None)
+    print(f"Sourdough Sovereign Node listening on http://{cfg.host}:{cfg.port}")
+    run_uvicorn_server(app, cfg, on_exit_signal=node.request_shutdown)
+    return 0
+
+
+def _require_str_arg(value: object, flag: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise SystemExit(f"Missing required argument: {flag}")
+    return value.strip()
+
+
+def _write_private_open_launcher(data_dir: pathlib.Path, target_url: str) -> pathlib.Path:
+    """Write a mode-0600 HTML redirect inside a mode-0700 dir so tokens never enter argv/stdout."""
+    launch_dir = data_dir / "launch"
+    if launch_dir.is_symlink():
+        raise SystemExit(f"Refusing to use symlinked launch directory: {launch_dir}")
+    launch_dir.mkdir(parents=True, exist_ok=True)
+    launch_dir.chmod(0o700)
+    cutoff = time.time() - 120.0
+    for old in launch_dir.glob("open-*.html"):
+        try:
+            if not old.is_symlink() and old.stat().st_mtime < cutoff:
+                old.unlink(missing_ok=True)
+        except OSError:
+            continue
+    launch_file = launch_dir / f"open-{random_token_b64u(12)}.html"
+    meta_url = html.escape(target_url, quote=True)
+    js_url = json.dumps(target_url).replace("<", "\\u003c")
+    launcher_html = (
+        "<!doctype html>\n"
+        '<html lang="en">\n'
+        "<head>\n"
+        '  <meta charset="utf-8">\n'
+        '  <meta name="referrer" content="no-referrer">\n'
+        '  <meta http-equiv="Cache-Control" content="no-store">\n'
+        f'  <meta http-equiv="refresh" content="0;url={meta_url}">\n'
+        "  <title>Opening Sourdough</title>\n"
+        "</head>\n"
+        "<body>\n"
+        f"  <script>window.location.replace({js_url});</script>\n"
+        "  <p>Opening Sourdough…</p>\n"
+        "</body>\n"
+        "</html>\n"
+    )
+    write_file_0600(launch_file, launcher_html)
+    return launch_file
+
+
+def _cmd_open(args: argparse.Namespace, data_dir: pathlib.Path) -> int:
+    profile = load_cli_profile(data_dir)
+    base_url = str(args.url or profile.get("url") or "http://127.0.0.1:4310").rstrip("/")
+    parsed = urllib.parse.urlparse(base_url)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or parsed.hostname not in {"127.0.0.1", "::1", "localhost"}
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise SystemExit("`sourdough open` only mints bootstrap tokens for clean loopback URLs.")
+    token = random_token_b64u(32)
+    clock = SystemClock()
+    host_store = HostOperatorStore(data_dir)
+    host_store.mint_bootstrap_token(
+        sha256_hex(token),
+        expires_iso=format_utc(clock.now_utc() + timedelta(seconds=60)),
+    )
+    target = f"{base_url}/#bootstrap-token={urllib.parse.quote(token, safe='')}"
+    launch_file = _write_private_open_launcher(data_dir, target)
+    launch_uri = launch_file.as_uri()
+    if args.json:
+        _print_result(
+            {
+                "url": base_url,
+                "launch_file": str(launch_file),
+                "launch_uri": launch_uri,
+                "expires_in_seconds": 60,
+            },
+            as_json=True,
+        )
+    else:
+        print(f"{base_url} (private 0600 launcher: {launch_file})")
+        if not args.no_browser:
+            webbrowser.open(launch_uri)
+    return 0
+
+
+def _cmd_migrate(args: argparse.Namespace, data_dir: pathlib.Path) -> int:
+    companies_dir = data_dir / "companies"
+    migrated: list[str] = []
+    if companies_dir.is_dir():
+        for entry in sorted(companies_dir.iterdir()):
+            if entry.is_dir() and (entry / "state.db").is_file():
+                db = CompanyDatabase(entry)
+                db.close()
+                migrated.append(entry.name)
+    _print_result({"migrated_companies": migrated}, as_json=bool(args.json))
+    return 0
+
+
+def _cmd_company(args: argparse.Namespace, client: SignedApiClient, data_dir: pathlib.Path) -> int:
+    action = str(args.company_cmd)
+    if action == "list":
+        code, data = client.request_json("GET", "/api/v1/companies", scope="host")
+        _print_result(data, as_json=bool(args.json))
+        return 0 if code == 200 else 1
+    if action == "create":
+        step_up_fields = resolve_step_up_enrollment(
+            base_url=client.base_url,
+            data_dir=data_dir,
+            requested_kind=str(args.step_up_kind),
+            credential_id=args.step_up_credential_id,
+            public_key_cose=args.step_up_public_key_cose,
+            require_owner_credential=True,
+        )
+        code, data = client.request_json(
+            "POST",
+            "/api/v1/companies",
+            scope="host",
+            json_body={
+                "slug": str(args.slug),
+                "name": str(args.name),
+                "owner_display_name": str(args.owner_name),
+                "owner_device_name": "Local CLI",
+                "owner_device_kind": "cli",
+                **step_up_fields,
+            },
+        )
+        company_obj = data.get("company")
+        if code == 201 and isinstance(company_obj, dict):
+            prof = load_cli_profile(data_dir)
+            prof["company_id"] = str(company_obj.get("company_id", ""))
+            prof["url"] = client.base_url
+            save_cli_profile(data_dir, prof)
+        _print_result(data, as_json=bool(args.json))
+        return 0 if code == 201 else 1
+    if action == "use":
+        prof = load_cli_profile(data_dir)
+        prof["company_id"] = str(args.company_id)
+        prof["url"] = client.base_url
+        save_cli_profile(data_dir, prof)
+        _print_result({"active_company_id": prof["company_id"]}, as_json=bool(args.json))
+        return 0
+    if action == "import":
+        raw = pathlib.Path(str(args.bundle)).read_bytes()
+        code, data = client.request_json(
+            "POST", "/api/v1/companies/import", scope="host", raw_body=raw
+        )
+        _print_result(data, as_json=bool(args.json))
+        return 0 if code == 201 else 1
+    return _cmd_company_instance(args, action, client, data_dir)
+
+
+def _cmd_company_instance(
+    args: argparse.Namespace,
+    action: str,
+    client: SignedApiClient,
+    data_dir: pathlib.Path,
+) -> int:
+    cid = _resolve_company_id(args, data_dir)
+    if action == "status":
+        code, data = client.request_json("GET", f"/api/v1/companies/{cid}", scope=cid)
+    elif action == "pause":
+        code, data = client.request_json(
+            "POST",
+            f"/api/v1/companies/{cid}/pause",
+            scope=cid,
+            json_body={"reason": str(args.reason or "CLI pause")},
+        )
+    elif action == "resume":
+        code, data = client.request_json(
+            "POST",
+            f"/api/v1/companies/{cid}/resume",
+            scope=cid,
+            json_body={"reason": str(args.reason or "CLI resume")},
+            step_up_company_id=cid,
+        )
+    elif action == "delete":
+        code, data = client.request_json(
+            "DELETE",
+            f"/api/v1/companies/{cid}",
+            scope=cid,
+            step_up_company_id=cid,
+            confirm_slug=str(args.confirm_slug),
+        )
+    elif action == "export":
+        mode = str(args.mode)
+        code, raw = client.request_bytes(
+            "GET", f"/api/v1/companies/{cid}/export?mode={mode}", scope=cid
+        )
+        if code == 200:
+            out_path = pathlib.Path(str(args.output))
+            write_file_0600(out_path, raw)
+            data = {"exported": str(out_path), "bytes": len(raw), "mode": mode}
+        else:
+            data = {"error": raw.decode("utf-8", errors="replace")}
+    elif action == "move":
+        return _cmd_company_move(args, cid, client)
+    else:
+        raise SystemExit(f"Unsupported company action: {action}")
+    _print_result(data, as_json=bool(args.json))
+    return 0 if code in {200, 201, 202} else 1
+
+
+def _cmd_company_move(args: argparse.Namespace, cid: str, source: SignedApiClient) -> int:
+    """Split-brain-safe move: pause source -> export snapshot -> import paused on target."""
+    p_code, p_data = source.request_json(
+        "POST",
+        f"/api/v1/companies/{cid}/pause",
+        scope=cid,
+        json_body={"reason": "Guided move to target node"},
+    )
+    if p_code != 200:
+        _print_result(p_data, as_json=bool(args.json))
+        return 1
+    e_code, bundle = source.request_bytes(
+        "GET", f"/api/v1/companies/{cid}/export?mode=snapshot", scope=cid
+    )
+    if e_code != 200:
+        _print_result({"error": bundle.decode("utf-8", errors="replace")}, as_json=bool(args.json))
+        return 1
+    target = SignedApiClient(base_url=str(args.to), identity=source.identity)
+    try:
+        i_code, i_data = target.request_json(
+            "POST", "/api/v1/companies/import", scope="host", raw_body=bundle
+        )
+        _print_result(
+            {"paused_source": cid, "target": str(args.to), "import_receipt": i_data},
+            as_json=bool(args.json),
+        )
+        return 0 if i_code == 201 else 1
+    finally:
+        target.close()
+
+
+def _cmd_raw_api(
+    args: argparse.Namespace,
+    client: SignedApiClient,
+    data_dir: pathlib.Path,
+) -> int:
+    scope = "host" if str(args.scope) == "host" else _resolve_company_id(args, data_dir)
+    req_path = str(args.path)
+    if not req_path.startswith("/"):
+        raise SystemExit("API path must start with '/'.")
+    body_obj: dict[str, object] | None = None
+    if args.body:
+        try:
+            parsed_body = json.loads(args.body)
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"Invalid --body JSON: {exc}") from exc
+        if not isinstance(parsed_body, dict):
+            raise SystemExit("--body must be a JSON object.")
+        body_obj = {str(k): v for k, v in parsed_body.items()}
+    code, data = client.request_json(
+        str(args.method),
+        req_path,
+        scope=scope,
+        json_body=body_obj,
+        step_up_company_id=scope if (args.step_up and scope != "host") else None,
+    )
+    _print_result(data, as_json=bool(args.json))
+    return 0 if 200 <= code < 300 else 1
+
+
+def _cmd_resource_api(
+    args: argparse.Namespace,
+    client: SignedApiClient,
+    data_dir: pathlib.Path,
+) -> int:
+    cmd = str(args.cmd)
+    if cmd == "api":
+        return _cmd_raw_api(args, client, data_dir)
+
+    cid = _resolve_company_id(args, data_dir)
+    if cmd == "briefing":
+        if args.ack:
+            code, data = client.request_json(
+                "POST", f"/api/v1/companies/{cid}/briefing/ack", scope=cid, json_body={}
+            )
+        else:
+            q = f"?since={urllib.parse.quote(args.since, safe='')}" if args.since else ""
+            code, data = client.request_json(
+                "GET", f"/api/v1/companies/{cid}/briefing{q}", scope=cid
+            )
+    elif cmd == "budget":
+        code, data = client.request_json("GET", f"/api/v1/companies/{cid}/budget", scope=cid)
+    elif cmd == "metrics":
+        code, data = client.request_json("GET", f"/api/v1/companies/{cid}/metrics", scope=cid)
+    elif cmd == "audit":
+        code, data = client.request_json("GET", f"/api/v1/companies/{cid}/audit", scope=cid)
+    elif cmd == "policy":
+        if args.policy_file:
+            payload = json.loads(pathlib.Path(str(args.policy_file)).read_text(encoding="utf-8"))
+            code, data = client.request_json(
+                "PUT",
+                f"/api/v1/companies/{cid}/policy",
+                scope=cid,
+                json_body=payload,
+                step_up_company_id=cid,
+            )
+        else:
+            code, data = client.request_json("GET", f"/api/v1/companies/{cid}/policy", scope=cid)
+    else:
+        return _cmd_domain_subcommand(cmd, args, client, cid, data_dir)
+    _print_result(data, as_json=bool(args.json))
+    return 0 if 200 <= code < 300 else 1
+
+
+def _cmd_domain_subcommand(
+    cmd: str,
+    args: argparse.Namespace,
+    client: SignedApiClient,
+    cid: str,
+    data_dir: pathlib.Path,
+) -> int:
+    if cmd == "agent":
+        sub = str(args.sub)
+        if sub == "list":
+            code, data = client.request_json("GET", f"/api/v1/companies/{cid}/agents", scope=cid)
+        elif sub == "create":
+            code, data = client.request_json(
+                "POST",
+                f"/api/v1/companies/{cid}/agents",
+                scope=cid,
+                json_body={
+                    "slug": _require_str_arg(args.slug, "--slug"),
+                    "name": _require_str_arg(args.name, "--name"),
+                    "role_summary": str(args.role or ""),
+                    "model_preference": str(args.model),
+                },
+                step_up_company_id=cid,
+            )
+        else:
+            agent_id = _require_str_arg(args.agent_id, "--agent-id")
+            code, data = client.request_json(
+                "POST", f"/api/v1/companies/{cid}/agents/{agent_id}/{sub}", scope=cid
+            )
+    elif cmd == "task":
+        code, data = _dispatch_task_cli(args, client, cid)
+    elif cmd == "proposal":
+        code, data = _dispatch_proposal_cli(args, client, cid)
+    elif cmd == "member":
+        code, data = _dispatch_member_cli(args, client, cid)
+    elif cmd == "device":
+        code, data = _dispatch_device_cli(args, client, cid)
+    elif cmd == "pair":
+        code, data = _dispatch_pair_cli(args, client, cid, data_dir)
+    elif cmd == "recover":
+        code, data = _dispatch_recover_cli(args, client, cid, data_dir)
+    else:
+        code, data = client.request_json("GET", f"/api/v1/companies/{cid}/{cmd}s", scope=cid)
+    _print_result(data, as_json=bool(args.json))
+    return 0 if 200 <= code < 300 else 1
+
+
+def _request_with_conditional_step_up(
+    client: SignedApiClient,
+    method: str,
+    path_and_query: str,
+    *,
+    company_id: str,
+    json_body: dict[str, object] | None = None,
+) -> tuple[int, dict[str, object]]:
+    code, data = client.request_json(
+        method,
+        path_and_query,
+        scope=company_id,
+        json_body=json_body,
+    )
+    err = data.get("error")
+    if code == 403 and isinstance(err, dict) and err.get("code") == "step_up_required":
+        return client.request_json(
+            method,
+            path_and_query,
+            scope=company_id,
+            json_body=json_body,
+            step_up_company_id=company_id,
+        )
+    return code, data
+
+
+def _dispatch_member_cli(
+    args: argparse.Namespace, client: SignedApiClient, cid: str
+) -> tuple[int, dict[str, object]]:
+    sub = str(args.sub or "list")
+    if sub == "list":
+        return client.request_json("GET", f"/api/v1/companies/{cid}/members", scope=cid)
+    member_id = _require_str_arg(args.member_id, "--member-id")
+    if sub == "role":
+        role = _require_str_arg(args.role, "--role")
+        return client.request_json(
+            "PATCH",
+            f"/api/v1/companies/{cid}/members/{member_id}",
+            scope=cid,
+            json_body={"role": role},
+            step_up_company_id=cid,
+        )
+    return client.request_json(
+        "DELETE",
+        f"/api/v1/companies/{cid}/members/{member_id}",
+        scope=cid,
+        step_up_company_id=cid,
+    )
+
+
+def _dispatch_device_cli(
+    args: argparse.Namespace, client: SignedApiClient, cid: str
+) -> tuple[int, dict[str, object]]:
+    sub = str(args.sub or "list")
+    if sub == "list":
+        return client.request_json("GET", f"/api/v1/companies/{cid}/devices", scope=cid)
+    device_id = _require_str_arg(args.device_id, "--device-id")
+    return _request_with_conditional_step_up(
+        client,
+        "DELETE",
+        f"/api/v1/companies/{cid}/devices/{device_id}",
+        company_id=cid,
+    )
+
+
+def _dispatch_task_cli(
+    args: argparse.Namespace, client: SignedApiClient, cid: str
+) -> tuple[int, dict[str, object]]:
+    sub = str(args.sub)
+    if sub == "list":
+        return client.request_json("GET", f"/api/v1/companies/{cid}/tasks", scope=cid)
+    if sub == "create":
+        return client.request_json(
+            "POST",
+            f"/api/v1/companies/{cid}/tasks",
+            scope=cid,
+            json_body={
+                "title": _require_str_arg(args.title, "--title"),
+                "description": str(args.description or ""),
+                "owner_agent_id": args.agent,
+            },
+        )
+    task_id = _require_str_arg(args.task_id, "--task-id")
+    if sub == "steer":
+        return client.request_json(
+            "POST",
+            f"/api/v1/companies/{cid}/tasks/{task_id}/steer",
+            scope=cid,
+            json_body={"message": _require_str_arg(args.message, "--message")},
+        )
+    if sub == "undo":
+        return _request_with_conditional_step_up(
+            client,
+            "POST",
+            f"/api/v1/companies/{cid}/tasks/{task_id}/undo",
+            company_id=cid,
+            json_body={"reason": args.reason},
+        )
+    if sub == "cancel":
+        return client.request_json(
+            "POST", f"/api/v1/companies/{cid}/tasks/{task_id}/cancel", scope=cid
+        )
+    return client.request_json("GET", f"/api/v1/companies/{cid}/tasks/{task_id}", scope=cid)
+
+
+def _dispatch_proposal_cli(
+    args: argparse.Namespace, client: SignedApiClient, cid: str
+) -> tuple[int, dict[str, object]]:
+    sub = str(args.sub)
+    if sub == "list":
+        return client.request_json("GET", f"/api/v1/companies/{cid}/proposals", scope=cid)
+    proposal_id = _require_str_arg(args.proposal_id, "--proposal-id")
+    if sub == "show":
+        return client.request_json(
+            "GET", f"/api/v1/companies/{cid}/proposals/{proposal_id}", scope=cid
+        )
+    get_code, prop = client.request_json(
+        "GET", f"/api/v1/companies/{cid}/proposals/{proposal_id}", scope=cid
+    )
+    if get_code != 200:
+        return get_code, prop
+    payload: dict[str, object] = {
+        "decision": sub,
+        "payload_sha256": str(prop.get("payload_sha256", "")),
+        "resolution_note": args.note,
+    }
+    if sub == "approve":
+        return _request_with_conditional_step_up(
+            client,
+            "POST",
+            f"/api/v1/companies/{cid}/proposals/{proposal_id}/resolve",
+            company_id=cid,
+            json_body=payload,
+        )
+    return client.request_json(
+        "POST",
+        f"/api/v1/companies/{cid}/proposals/{proposal_id}/resolve",
+        scope=cid,
+        json_body=payload,
+    )
+
+
+def _dispatch_pair_cli(
+    args: argparse.Namespace,
+    client: SignedApiClient,
+    cid: str,
+    data_dir: pathlib.Path,
+) -> tuple[int, dict[str, object]]:
+    if args.accept_token:
+        token = str(args.accept_token).strip()
+        step_up_fields = resolve_step_up_enrollment(
+            base_url=client.base_url,
+            data_dir=data_dir,
+            requested_kind=str(args.step_up_kind),
+            credential_id=args.step_up_credential_id,
+            public_key_cose=args.step_up_public_key_cose,
+            require_owner_credential=False,
+        )
+        pop = canonical_pair_signing_payload(
+            company_id=cid,
+            invite_token_sha256=sha256_hex(token),
+            new_device_public_key_ed25519=client.identity.public_key_b64u,
+        )
+        sig = sign_ed25519(client.identity.private_key_b64u, pop)
+        pair_body = json.dumps(
+            {
+                "token": token,
+                "device_name": "Paired CLI",
+                "device_kind": "cli",
+                "new_device_public_key_ed25519": client.identity.public_key_b64u,
+                "proof_of_possession_ed25519": sig,
+                **step_up_fields,
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+        return client.post_unsigned(
+            f"/api/v1/companies/{cid}/pair",
+            raw_body=pair_body,
+            headers={"Content-Type": "application/json"},
+        )
+    return _request_with_conditional_step_up(
+        client,
+        "POST",
+        f"/api/v1/companies/{cid}/pairing-invites",
+        company_id=cid,
+        json_body={
+            "target_member_id": args.member,
+            "invited_role": args.role,
+            "invited_display_name": args.display_name,
+        },
+    )
+
+
+def _dispatch_recover_cli(
+    args: argparse.Namespace,
+    client: SignedApiClient,
+    cid: str,
+    data_dir: pathlib.Path,
+) -> tuple[int, dict[str, object]]:
+    step_up_fields = resolve_step_up_enrollment(
+        base_url=client.base_url,
+        data_dir=data_dir,
+        requested_kind=str(args.step_up_kind),
+        credential_id=args.step_up_credential_id,
+        public_key_cose=args.step_up_public_key_cose,
+        require_owner_credential=True,
+    )
+    rec_priv = pathlib.Path(str(args.recovery_key)).read_text(encoding="utf-8").strip()
+    rec_pub = ed25519_public_from_private(rec_priv)
+    body = {
+        "recovery_public_key_ed25519": rec_pub,
+        "target_owner_member_id": str(args.member),
+        "new_device_public_key_ed25519": client.identity.public_key_b64u,
+        "device_name": "Recovered CLI",
+        "device_kind": "cli",
+        "revoke_all_other_devices": bool(args.revoke_others),
+        **step_up_fields,
+    }
+    raw = json.dumps(body, sort_keys=True).encode("utf-8")
+    ts = str(int(time.time()))
+    nonce = random_token_b64u(16)
+    payload = canonical_recover_signing_payload(
+        company_id=cid,
+        target_owner_member_id=str(args.member),
+        timestamp_s=ts,
+        nonce=nonce,
+        body_sha256=sha256_hex(raw),
+    )
+    sig = sign_ed25519(rec_priv, payload)
+    return client.post_unsigned(
+        f"/api/v1/companies/{cid}/recover",
+        raw_body=raw,
+        headers={
+            "Content-Type": "application/json",
+            "X-Sourdough-Timestamp": ts,
+            "X-Sourdough-Nonce": nonce,
+            "X-Sourdough-Signature": sig,
+        },
+    )
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--data-dir", type=pathlib.Path, default=argparse.SUPPRESS)
+    common.add_argument("--url", default=argparse.SUPPRESS)
+    common.add_argument("--company", default=argparse.SUPPRESS)
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    stepup_enroll = argparse.ArgumentParser(add_help=False)
+    stepup_enroll.add_argument(
+        "--step-up-kind",
+        choices=["auto", "webauthn_uv", "local_dev_key", "none"],
+        default="auto",
+    )
+    stepup_enroll.add_argument("--step-up-credential-id", default=None)
+    stepup_enroll.add_argument("--step-up-public-key-cose", default=None)
+
+    parser = argparse.ArgumentParser(
+        prog="sourdough",
+        description="Sourdough Sovereign Node & AI-Native Company OS CLI.",
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=pathlib.Path,
+        default=pathlib.Path.home() / ".sourdough",
+    )
+    parser.add_argument("--url", default=None)
+    parser.add_argument("--company", default=None)
+    parser.add_argument("--json", action="store_true")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_up = sub.add_parser(
+        "up", parents=[common], help="Start local Sovereign Node daemon and static Web UI."
+    )
+    p_up.add_argument("--host", default="127.0.0.1")
+    p_up.add_argument("--port", type=int, default=4310)
+    p_up.add_argument("--single-company", action="store_true")
+    p_up.add_argument("--execution-suspended", action="store_true")
+
+    p_open = sub.add_parser(
+        "open", parents=[common], help="Open local Web UI with single-use 60s #fragment token."
+    )
+    p_open.add_argument("--no-browser", action="store_true")
+
+    sub.add_parser(
+        "migrate",
+        parents=[common],
+        help="Apply additive SQLite schema migrations across local companies.",
+    )
+
+    p_co = sub.add_parser("company", parents=[common], help="Manage isolated sovereign companies.")
+    co_sub = p_co.add_subparsers(dest="company_cmd", required=True)
+    co_sub.add_parser("list", parents=[common])
+    p_co_create = co_sub.add_parser("create", parents=[common, stepup_enroll])
+    p_co_create.add_argument("--slug", required=True)
+    p_co_create.add_argument("--name", required=True)
+    p_co_create.add_argument("--owner-name", default="Founder")
+    p_co_use = co_sub.add_parser("use", parents=[common])
+    p_co_use.add_argument("company_id")
+    co_sub.add_parser("status", parents=[common])
+    p_co_pause = co_sub.add_parser("pause", parents=[common])
+    p_co_pause.add_argument("--reason", default="CLI pause")
+    p_co_resume = co_sub.add_parser("resume", parents=[common])
+    p_co_resume.add_argument("--reason", required=True)
+    p_co_del = co_sub.add_parser("delete", parents=[common])
+    p_co_del.add_argument("--confirm-slug", required=True)
+    p_co_exp = co_sub.add_parser("export", parents=[common])
+    p_co_exp.add_argument("--mode", choices=["declarative", "snapshot"], default="declarative")
+    p_co_exp.add_argument("--output", required=True)
+    p_co_imp = co_sub.add_parser("import", parents=[common])
+    p_co_imp.add_argument("bundle")
+    p_co_move = co_sub.add_parser("move", parents=[common])
+    p_co_move.add_argument("--to", required=True)
+
+    p_brief = sub.add_parser(
+        "briefing", parents=[common], help="View $0-LLM Since Last Visit briefing."
+    )
+    p_brief.add_argument("--since", default=None)
+    p_brief.add_argument("--ack", action="store_true")
+
+    p_agt = sub.add_parser("agent", parents=[common], help="Manage persistent agents.")
+    p_agt.add_argument("sub", choices=["list", "create", "pause", "resume", "retire"])
+    p_agt.add_argument("--agent-id", default=None)
+    p_agt.add_argument("--slug", default=None)
+    p_agt.add_argument("--name", default=None)
+    p_agt.add_argument("--role", default="")
+    p_agt.add_argument("--model", default="gpt-6-luna")
+
+    p_tsk = sub.add_parser("task", parents=[common], help="Manage tasks.")
+    p_tsk.add_argument("sub", choices=["list", "create", "show", "steer", "cancel", "undo"])
+    p_tsk.add_argument("--task-id", default=None)
+    p_tsk.add_argument("--title", default=None)
+    p_tsk.add_argument("--description", default="")
+    p_tsk.add_argument("--agent", default=None)
+    p_tsk.add_argument("--message", default=None)
+    p_tsk.add_argument("--reason", default=None)
+
+    p_prp = sub.add_parser(
+        "proposal", parents=[common], help="Inspect and resolve Human Stop proposals."
+    )
+    p_prp.add_argument("sub", choices=["list", "show", "approve", "steer", "reject"])
+    p_prp.add_argument("--proposal-id", default=None)
+    p_prp.add_argument("--note", default=None)
+
+    p_pair = sub.add_parser(
+        "pair", parents=[common, stepup_enroll], help="Create or redeem pairing invites."
+    )
+    p_pair.add_argument("--accept-token", default=None)
+    p_pair.add_argument("--member", default=None)
+    p_pair.add_argument("--role", default=None)
+    p_pair.add_argument("--display-name", default=None)
+
+    p_rec = sub.add_parser(
+        "recover",
+        parents=[common, stepup_enroll],
+        help="Recover owner device via offline Owner Recovery Key.",
+    )
+    p_rec.add_argument("--member", required=True)
+    p_rec.add_argument("--recovery-key", required=True)
+    p_rec.add_argument("--revoke-others", action="store_true")
+
+    p_pol = sub.add_parser(
+        "policy", parents=[common], help="Inspect or replace 5-axis company policy."
+    )
+    p_pol.add_argument("--policy-file", default=None)
+
+    p_mem = sub.add_parser("member", parents=[common], help="List, change role, or remove members.")
+    p_mem.add_argument("sub", nargs="?", default="list", choices=["list", "role", "remove"])
+    p_mem.add_argument("--member-id", default=None)
+    p_mem.add_argument("--role", choices=["owner", "operator", "viewer"], default=None)
+
+    p_dev = sub.add_parser("device", parents=[common], help="List or revoke paired devices.")
+    p_dev.add_argument("sub", nargs="?", default="list", choices=["list", "revoke"])
+    p_dev.add_argument("--device-id", default=None)
+
+    for simple in (
+        "budget",
+        "audit",
+        "metrics",
+        "session",
+        "trigger",
+        "finding",
+        "connector",
+        "secret",
+    ):
+        sub.add_parser(simple, parents=[common], help=f"Inspect company {simple}s.")
+
+    p_api = sub.add_parser(
+        "api", parents=[common], help="Send a raw Ed25519-signed request to `/api/v1`."
+    )
+    p_api.add_argument("method")
+    p_api.add_argument("path")
+    p_api.add_argument("--scope", default="company")
+    p_api.add_argument("--body", default=None)
+    p_api.add_argument("--step-up", action="store_true")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Execute one `sourdough` CLI command."""
+    args = _build_parser().parse_args(list(argv) if argv is not None else None)
+    data_dir = pathlib.Path(args.data_dir)
+    if args.cmd == "up":
+        return _cmd_up(args, data_dir)
+    if args.cmd == "open":
+        return _cmd_open(args, data_dir)
+    if args.cmd == "migrate":
+        return _cmd_migrate(args, data_dir)
+
+    ident = load_or_create_cli_identity(data_dir)
+    profile = load_cli_profile(data_dir)
+    target_url = str(args.url or profile.get("url") or "http://127.0.0.1:4310")
+    client = SignedApiClient(base_url=target_url, identity=ident)
+    try:
+        if args.cmd == "company":
+            return _cmd_company(args, client, data_dir)
+        return _cmd_resource_api(args, client, data_dir)
+    finally:
+        client.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
