@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Query, Request
@@ -34,6 +35,7 @@ from sourdough.api.serializers import (
     task_to_dict,
     trigger_to_dict,
 )
+from sourdough.company.agents import get_agent
 from sourdough.company.findings import (
     get_finding,
     list_findings,
@@ -71,7 +73,15 @@ from sourdough.security.idempotency import get_active_idempotency_key
 from sourdough.security.proposals import get_proposal, list_proposals
 
 if TYPE_CHECKING:
-    from sourdough.foundation.types import FindingStatus, MemberRole, ProposalStatus, Provenance
+    from sourdough.company.triggers import TriggerRecord
+    from sourdough.foundation.types import (
+        FindingStatus,
+        JsonValue,
+        MemberRole,
+        ProposalStatus,
+        Provenance,
+    )
+    from sourdough.platform.db.runtime import SqlWriteHandle
 
 proposals_triggers_router = APIRouter(prefix="/api/v1/companies/{company_id}", tags=["company-os"])
 
@@ -217,6 +227,46 @@ def _parse_keyset_cursor(cursor: str | None) -> tuple[str, str] | None:
     return ts, eid
 
 
+def _advance_trigger_after_manual_fire(
+    tx: SqlWriteHandle, *, tr: TriggerRecord, now: datetime
+) -> None:
+    now_iso = format_utc(now)
+    day_str = utc_date_str(now)
+    fires_today = current_fires_today(tr, day_str) + 1
+    if tr.kind == "timer":
+        tx.execute(
+            "UPDATE triggers SET status = 'fired', fires_today = ?, "
+            "fires_window_date = ?, last_fired_at = ?, next_fire_at = NULL, "
+            "coalesced_since = NULL, updated_at = ? WHERE trigger_id = ?;",
+            (fires_today, day_str, now_iso, now_iso, tr.trigger_id),
+        )
+        return
+    if tr.kind == "cron":
+        comp = get_company(tx)
+        max_day = resolve_max_fires_per_day(
+            tr,
+            default_learning_max=comp.policy.learning_bounds.max_learning_fires_per_day,
+        )
+        next_fire = (
+            compute_next_cron_fire_on_or_after_utc_day(tr, now)
+            if (max_day is not None and fires_today >= max_day)
+            else compute_next_cron_fire_for_trigger(tr, now)
+        )
+        tx.execute(
+            "UPDATE triggers SET fires_today = ?, fires_window_date = ?, "
+            "last_fired_at = ?, next_fire_at = ?, coalesced_since = NULL, "
+            "updated_at = ? WHERE trigger_id = ?;",
+            (fires_today, day_str, now_iso, next_fire, now_iso, tr.trigger_id),
+        )
+        return
+    tx.execute(
+        "UPDATE triggers SET fires_today = ?, fires_window_date = ?, "
+        "last_fired_at = ?, coalesced_since = NULL, updated_at = ? "
+        "WHERE trigger_id = ?;",
+        (fires_today, day_str, now_iso, now_iso, tr.trigger_id),
+    )
+
+
 @proposals_triggers_router.post("/triggers/{trigger_id}/fire", status_code=201)
 async def post_fire_trigger(company_id: str, trigger_id: str, request: Request) -> JSONResponse:
     """Manually fire an active Trigger atomically with firing bookkeeping and idempotency."""
@@ -253,6 +303,25 @@ async def post_fire_trigger(company_id: str, trigger_id: str, request: Request) 
                     "trigger_not_active",
                     f"Trigger '{trigger_id}' has status '{tr.status}' and cannot be fired.",
                 )
+            active_row = tx.fetchone(
+                "SELECT task_id FROM tasks WHERE trigger_id = ? "
+                "AND status NOT IN ('done', 'cancelled') LIMIT 1;",
+                (tr.trigger_id,),
+            )
+            if active_row is not None:
+                raise ConflictError(
+                    "trigger_task_already_active",
+                    f"Trigger '{trigger_id}' already has an active task "
+                    f"'{active_row['task_id']!s}'.",
+                )
+            now = node.clock.now_utc()
+            learning_ctx: dict[str, JsonValue] | None = None
+            if tr.is_learning_trigger:
+                agent = get_agent(tx, tr.owner_agent_id)
+                learning_ctx = {
+                    "window_end_at": format_utc(now - timedelta(seconds=60)),
+                    "launch_model_preference": agent.model_preference,
+                }
             title = str(tr.spec.get("title") or f"Trigger run ({tr.trigger_id})")
             desc = str(tr.spec.get("description") or "Manual trigger fire.")
             raw_prov = tr.spec.get("initial_prompt_provenance")
@@ -267,6 +336,7 @@ async def post_fire_trigger(company_id: str, trigger_id: str, request: Request) 
                 owner_agent_id=tr.owner_agent_id,
                 priority_lane=tr.priority_lane,
                 trigger_id=tr.trigger_id,
+                learning_context=learning_ctx,
                 clock=node.clock,
                 config=node.config,
                 actor_type="member",
@@ -276,41 +346,7 @@ async def post_fire_trigger(company_id: str, trigger_id: str, request: Request) 
                 initial_prompt_provenance=initial_prov,
                 scrubber=mounted.scrubber,
             )
-            now = node.clock.now_utc()
-            now_iso = format_utc(now)
-            day_str = utc_date_str(now)
-            fires_today = current_fires_today(tr, day_str) + 1
-            if tr.kind == "timer":
-                tx.execute(
-                    "UPDATE triggers SET status = 'fired', fires_today = ?, "
-                    "fires_window_date = ?, last_fired_at = ?, next_fire_at = NULL, "
-                    "coalesced_since = NULL, updated_at = ? WHERE trigger_id = ?;",
-                    (fires_today, day_str, now_iso, now_iso, tr.trigger_id),
-                )
-            elif tr.kind == "cron":
-                comp = get_company(tx)
-                max_day = resolve_max_fires_per_day(
-                    tr,
-                    default_learning_max=comp.policy.learning_bounds.max_learning_fires_per_day,
-                )
-                next_fire = (
-                    compute_next_cron_fire_on_or_after_utc_day(tr, now)
-                    if (max_day is not None and fires_today >= max_day)
-                    else compute_next_cron_fire_for_trigger(tr, now)
-                )
-                tx.execute(
-                    "UPDATE triggers SET fires_today = ?, fires_window_date = ?, "
-                    "last_fired_at = ?, next_fire_at = ?, coalesced_since = NULL, "
-                    "updated_at = ? WHERE trigger_id = ?;",
-                    (fires_today, day_str, now_iso, next_fire, now_iso, tr.trigger_id),
-                )
-            else:
-                tx.execute(
-                    "UPDATE triggers SET fires_today = ?, fires_window_date = ?, "
-                    "last_fired_at = ?, coalesced_since = NULL, updated_at = ? "
-                    "WHERE trigger_id = ?;",
-                    (fires_today, day_str, now_iso, now_iso, tr.trigger_id),
-                )
+            _advance_trigger_after_manual_fire(tx, tr=tr, now=now)
             out = task_to_dict(task)
             out["session_id"] = ses.session_id
             return out
