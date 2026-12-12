@@ -250,8 +250,24 @@ def _is_path_or_ancestor_ignored(
 
 
 def _load_gitignore_rules(dir_path: pathlib.Path, *, rel_dir: str) -> list[_IgnoreRule]:
-    """Read and parse a regular `.gitignore` inside `dir_path`, failing closed on cap excess."""
+    """Read and parse a regular `.gitignore` inside `dir_path`, failing closed on errors/caps."""
     gitignore = dir_path / ".gitignore"
+    try:
+        lst = gitignore.lstat()
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise ServiceUnavailableError(
+            "sandbox_gitignore_unreadable",
+            f".gitignore at '{rel_dir or '.'}' could not be accessed: {exc}",
+        ) from exc
+    if stat.S_ISDIR(lst.st_mode):
+        return []
+    if not stat.S_ISREG(lst.st_mode):
+        raise ServiceUnavailableError(
+            "sandbox_gitignore_unreadable",
+            f".gitignore at '{rel_dir or '.'}' is not a regular file.",
+        )
     try:
         gi_raw = _read_regular_nofollow(gitignore, max_bytes=_MAX_GITIGNORE_BYTES)
     except PayloadTooLargeError as exc:
@@ -259,8 +275,16 @@ def _load_gitignore_rules(dir_path: pathlib.Path, *, rel_dir: str) -> list[_Igno
             "sandbox_gitignore_too_large",
             f".gitignore at '{rel_dir or '.'}' exceeds {_MAX_GITIGNORE_BYTES} bytes.",
         ) from exc
+    except OSError as exc:
+        raise ServiceUnavailableError(
+            "sandbox_gitignore_unreadable",
+            f".gitignore at '{rel_dir or '.'}' could not be read: {exc}",
+        ) from exc
     if gi_raw is None:
-        return []
+        raise ServiceUnavailableError(
+            "sandbox_gitignore_unreadable",
+            f".gitignore at '{rel_dir or '.'}' could not be safely read.",
+        )
     gi_lines = gi_raw.decode("utf-8", errors="ignore").splitlines()
     if len(gi_lines) > _MAX_GITIGNORE_PATTERNS:
         raise PayloadTooLargeError(

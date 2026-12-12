@@ -285,6 +285,30 @@ def test_sandbox_fs_dir_symlink_descendants_backslash_brackets_gitignore_caps_an
         capture_workspace_diff_from_dir(ws_lines, baseline_files={})
     assert exc_lines.value.code == "sandbox_gitignore_too_many_lines"
 
+    # 4b. Unreadable (mode-000) or non-regular (symlink) `.gitignore` fails capture closed!
+    ws_sym_gi = tmp_path / "ws_sym_gi"
+    ws_sym_gi.mkdir()
+    (ws_sym_gi / "rules.txt").write_text("*.log\n", encoding="utf-8")
+    (ws_sym_gi / ".gitignore").symlink_to(ws_sym_gi / "rules.txt")
+    (ws_sym_gi / "secret.log").write_bytes(b"excluded")
+    with pytest.raises(ServiceUnavailableError) as exc_sym_gi:
+        capture_workspace_diff_from_dir(ws_sym_gi, baseline_files={})
+    assert exc_sym_gi.value.code == "sandbox_gitignore_unreadable"
+
+    if os.geteuid() != 0:
+        ws_unreadable_gi = tmp_path / "ws_unreadable_gi"
+        ws_unreadable_gi.mkdir()
+        gi_file = ws_unreadable_gi / ".gitignore"
+        gi_file.write_text("*.log\n", encoding="utf-8")
+        (ws_unreadable_gi / "secret.log").write_bytes(b"excluded")
+        gi_file.chmod(0o000)
+        try:
+            with pytest.raises(ServiceUnavailableError) as exc_unr_gi:
+                capture_workspace_diff_from_dir(ws_unreadable_gi, baseline_files={})
+            assert exc_unr_gi.value.code == "sandbox_gitignore_unreadable"
+        finally:
+            gi_file.chmod(0o644)
+
     # 5. Incremental sync deleting `a/b.txt` when `a` is already a file succeeds cleanly!
     ws_sync = tmp_path / "ws_sync"
     ws_sync.mkdir()
