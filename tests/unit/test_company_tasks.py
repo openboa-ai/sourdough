@@ -28,6 +28,7 @@ from sourdough.foundation.ports import FileChange
 from sourdough.foundation.types import AgentPolicy, CompanyPolicy, sha256_hex
 from sourdough.platform.db.runtime import CompanyDatabase
 from sourdough.platform.sovereignty import insert_company_bootstrap
+from sourdough.runtime.runner_rollover import perform_shift_rollover_in_tx
 from sourdough.runtime.sessions import (
     append_session_event,
     claim_next_runnable_session,
@@ -519,5 +520,30 @@ def test_owner_handoff_preserves_consumed_human_steering_after_llm_output(
             assert len(comp) == 1
             assert "Must keep v1 wire compatibility" in comp[0].payload_json
             assert "Working on handler" in comp[0].payload_json
+
+        # Subsequent shift rollover on the new owner's session preserves handed-off steering!
+        with db.write_tx() as tx:
+            claimed = claim_next_runnable_session(
+                tx,
+                worker_id="w_roll",
+                lease_ttl_seconds=120,
+                max_concurrent_sessions=4,
+                clock=clock,
+            )
+            assert claimed is not None
+            cont, _ = perform_shift_rollover_in_tx(
+                tx,
+                ses=claimed,
+                lease_epoch=claimed.lease_epoch,
+                branch=t1.git_branch,
+                head_sha=main0,
+                trace_id="trc_s5",
+                clock=clock,
+            )
+        with db.read_conn() as ro:
+            cont_evs = list_all_session_events(ro, session_id=cont.session_id)
+            cont_comp = [e for e in cont_evs if e.event_type == "compaction"]
+            assert len(cont_comp) == 1
+            assert "Must keep v1 wire compatibility" in cont_comp[0].payload_json
     finally:
         db.close()

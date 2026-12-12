@@ -293,7 +293,8 @@ def _seed_handoff_session_events_in_tx(
     carry_prov: Provenance = "untrusted_external" if has_untrusted else "internal_workspace"
     if has_untrusted or prior_progress or prior_checkpoint or pending_inputs:
         carryover_payload: dict[str, JsonValue] = {
-            "kind": "task_handoff_carryover",
+            "kind": "shift_handoff",
+            "handoff_reason": "owner_handoff",
             "task_id": task.task_id,
             "task_title": eff_title[:512],
             "task_description": eff_description[:4096],
