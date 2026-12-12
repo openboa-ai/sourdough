@@ -209,10 +209,9 @@ def probe_landed_merges(
     company_id: str,
     targets: Sequence[TaskMergeProbeTarget],
 ) -> dict[str, LandedMergeProbe]:
-    """Scan `main` outside SQLite locks, rescanning if `main` moves during probing."""
+    """Scan `main` outside SQLite locks, failing closed if `main` keeps moving across rescans."""
     if not targets:
         return {}
-    probes: dict[str, LandedMergeProbe] = {}
     for _ in range(_MAX_GIT_HEAD_RESCAN_ATTEMPTS):
         head_before = git.head_sha(company_id, "main")
         probes = {
@@ -222,7 +221,10 @@ def probe_landed_merges(
         head_after = git.head_sha(company_id, "main")
         if head_after == head_before:
             return probes
-    return probes
+    raise ConflictError(
+        "merge_reconciliation_required",
+        "main branch advanced during all cancellation merge-reconciliation probe attempts.",
+    )
 
 
 def _load_persisted_merge_gate_receipt(
@@ -502,6 +504,13 @@ def _converge_landed_merge_before_cancel(
             "WHERE proposal_id = ?;",
             (matched_proposal_id,),
         )
+    tx.execute(
+        "UPDATE proposals SET fulfillment_status = 'cancelled', "
+        "fulfillment_lease_holder = NULL, fulfillment_lease_expires_at = NULL, "
+        "fulfillment_lease_epoch = fulfillment_lease_epoch + 1 "
+        "WHERE task_id = ? AND fulfillment_status = 'pending';",
+        (task.task_id,),
+    )
     cancel_pending_proposals_for_task(tx, task_id=task.task_id, clock=clock)
     _cancel_held_external_actions_for_task(tx, task_id=task.task_id, now_iso=now_iso)
     tx.execute(
@@ -666,15 +675,23 @@ def _fence_subtree_for_cancel_in_tx(
     for task in tasks:
         if task.status in {"done", "cancelled"}:
             continue
-        sbx_rows = tx.fetch_bounded(
-            "SELECT sandbox_id FROM sessions WHERE task_id = ? AND sandbox_id IS NOT NULL "
-            "AND status = 'running';",
-            (task.task_id,),
-            max_rows=_PAGE_BATCH_SIZE,
-        ).items
-        fenced_sandboxes.extend(
-            str(row["sandbox_id"]) for row in sbx_rows if row["sandbox_id"] is not None
-        )
+        last_rowid = 0
+        while True:
+            sbx_rows = tx.fetch_bounded(
+                "SELECT rowid, sandbox_id FROM sessions "
+                "WHERE task_id = ? AND sandbox_id IS NOT NULL "
+                "AND status = 'running' AND rowid > ? ORDER BY rowid ASC LIMIT ?;",
+                (task.task_id, last_rowid, _PAGE_BATCH_SIZE + 1),
+                max_rows=_PAGE_BATCH_SIZE,
+            ).items
+            if not sbx_rows:
+                break
+            for row in sbx_rows:
+                last_rowid = int(row["rowid"] or last_rowid)
+                if row["sandbox_id"] is not None:
+                    fenced_sandboxes.append(str(row["sandbox_id"]))
+            if len(sbx_rows) < _PAGE_BATCH_SIZE:
+                break
         tx.execute(
             "UPDATE sessions SET lease_epoch = lease_epoch + 1, "
             "not_before_at = CASE WHEN status = 'queued' THEN ("
