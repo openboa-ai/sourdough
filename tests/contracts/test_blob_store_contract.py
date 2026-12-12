@@ -161,6 +161,54 @@ def test_blob_store_failed_replace_preserves_prior_commit_and_bounded_reads(
     assert len(page.items) == 2
     assert page.has_more is True
     assert parsed_count == 2
+    monkeypatch.setattr(blob_mod, "_meta_from_json", real_parse)
+
+    # Interrupted index write after metadata commit must reconcile automatically on next call!
+    cid_idx = new_id("company")
+    store.put(
+        cid_idx,
+        b"12345",
+        tier="artifacts",
+        content_type="text/plain",
+        provenance="internal_workspace",
+        created_at="2026-12-01T10:00:00.000000Z",
+        max_blob_bytes=10,
+        max_company_blob_bytes=10,
+    )
+
+    def _fail_on_index(path: pathlib.Path, data: bytes) -> None:
+        if path.name == "index.json":
+            raise OSError("simulated_crash_during_index_save")
+        real_atomic_write(path, data)
+
+    monkeypatch.setattr(blob_mod, "_atomic_write_bytes", _fail_on_index)
+    with pytest.raises(OSError, match="simulated_crash_during_index_save"):
+        store.put(
+            cid_idx,
+            b"67890",
+            tier="artifacts",
+            content_type="text/plain",
+            provenance="internal_workspace",
+            created_at="2026-12-01T10:00:01.000000Z",
+            max_blob_bytes=10,
+            max_company_blob_bytes=10,
+        )
+    monkeypatch.setattr(blob_mod, "_atomic_write_bytes", real_atomic_write)
+
+    # Next list_blobs reconciles both committed blobs and quota blocks any extra byte!
+    reconciled = store.list_blobs(cid_idx, tier="artifacts", limit=10)
+    assert len(reconciled.items) == 2
+    with pytest.raises(PayloadTooLargeError):
+        store.put(
+            cid_idx,
+            b"X",
+            tier="artifacts",
+            content_type="text/plain",
+            provenance="internal_workspace",
+            created_at="2026-12-01T10:00:02.000000Z",
+            max_blob_bytes=10,
+            max_company_blob_bytes=10,
+        )
 
 
 def test_blob_store_list_blobs_cursor_pagination_and_honest_truncation(

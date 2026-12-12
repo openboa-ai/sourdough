@@ -275,6 +275,10 @@ class LocalBlobStore:
             staged_bin = tier_dir / bin_name
             meta_path = tier_dir / f"{chosen_id}.meta.json"
 
+            # Invalidate index BEFORE publishing metadata so any crash before the new index
+            # is written triggers automatic rebuild from committed metadata on next access.
+            self._index_path(company_id).unlink(missing_ok=True)
+
             # Stage new generation bytes first without disturbing any prior committed pair.
             _atomic_write_bytes(staged_bin, data)
             try:
@@ -372,9 +376,10 @@ class LocalBlobStore:
             if located is None:
                 return False
             bin_path, meta_path, _, _ = located
+            index = self._load_or_rebuild_index(company_id)
+            self._index_path(company_id).unlink(missing_ok=True)
             meta_path.unlink(missing_ok=True)
             bin_path.unlink(missing_ok=True)
-            index = self._load_or_rebuild_index(company_id)
             updated = [e for e in index if e.blob_id != blob_id]
             self._save_index(company_id, updated)
             return True
@@ -424,6 +429,8 @@ class LocalBlobStore:
                 if entry.tier == "ephemeral" and entry.created_at < cutoff_utc_iso:
                     meta_path = root / "ephemeral" / f"{entry.blob_id}.meta.json"
                     if meta_path.is_file():
+                        if deleted == 0:
+                            self._index_path(company_id).unlink(missing_ok=True)
                         _, bin_name, _ = _meta_from_json(meta_path.read_bytes())
                         meta_path.unlink(missing_ok=True)
                         (root / "ephemeral" / bin_name).unlink(missing_ok=True)
