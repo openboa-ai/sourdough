@@ -519,12 +519,12 @@ def verify_node_x25519_cert(
 
 
 def _hkdf2(ck: bytes, ikm: bytes) -> tuple[bytes, bytes]:
-    out = HKDF(algorithm=hashes.SHA256(), length=64, salt=ck, info=b"sourdough-noise").derive(ikm)
+    out = HKDF(algorithm=hashes.SHA256(), length=64, salt=ck, info=b"").derive(ikm)
     return out[:32], out[32:64]
 
 
 def _hkdf3(ck: bytes, ikm: bytes) -> tuple[bytes, bytes, bytes]:
-    out = HKDF(algorithm=hashes.SHA256(), length=96, salt=ck, info=b"sourdough-noise").derive(ikm)
+    out = HKDF(algorithm=hashes.SHA256(), length=96, salt=ck, info=b"").derive(ikm)
     return out[:32], out[32:64], out[64:96]
 
 
@@ -601,7 +601,8 @@ class _NoiseSymmetricState:
         self.ck = h
         self.key: bytes | None = None
         self.nonce = 0
-        # Pre-message `<- s` for Noise_NK / Noise_NKpsk2
+        # Noise §5.3: MixHash(prologue) before pre-message `<- s` for Noise_NK / Noise_NKpsk2.
+        self.mix_hash(b"")
         self.mix_hash(responder_static_pub)
 
     def mix_hash(self, data: bytes) -> None:

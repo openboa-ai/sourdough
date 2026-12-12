@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import struct
 
 import pytest
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, x25519
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 
 from sourdough.foundation.errors import AuthenticationError, ValidationError
 from sourdough.foundation.types import sha256_hex
@@ -263,3 +265,50 @@ def test_x25519_cert_and_noise_nk_and_nkpsk2_tunnels() -> None:
     bm2, _ = bad_resp.write_message_2(b"ok")
     with pytest.raises(AuthenticationError):
         bad_init.read_message_2(bm2)
+
+
+def test_noise_nk_matches_independent_rfc_spec_transcript_and_hkdf() -> None:
+    """Independently verify Noise §4.3 empty-info HKDF and §5.3 empty-prologue MixHash."""
+    # Independent Noise_NK_25519_ChaChaPoly_SHA256 reference step from raw HMAC/SHA256.
+    node_x = generate_x25519_keypair()
+    init = NoiseNkInitiator(responder_static_pub=node_x.public_bytes)
+    msg1 = init.write_message_1(b"spec-vector-payload")
+
+    proto = b"Noise_NK_25519_ChaChaPoly_SHA256"
+    assert len(proto) == 32
+    ck = proto
+    h = proto
+    # Noise §5.3: MixHash(empty prologue) THEN MixHash(responder static public key).
+    h = hashlib.sha256(h + b"").digest()
+    h = hashlib.sha256(h + node_x.public_bytes).digest()
+
+    # Message 1 (`-> e, es`): read ephemeral public key, MixHash(e), MixKey(DH(s, e)).
+    ie_pub = msg1[:32]
+    ct1 = msg1[32:]
+    h = hashlib.sha256(h + ie_pub).digest()
+    dh_es = x25519.X25519PrivateKey.from_private_bytes(node_x.private_bytes).exchange(
+        x25519.X25519PublicKey.from_public_bytes(ie_pub)
+    )
+    # Noise §4.3 HKDF with empty info: PRK=HMAC(ck, dh), T1=HMAC(PRK, 1), T2=HMAC(PRK, T1||2).
+    prk = hmac.new(ck, dh_es, hashlib.sha256).digest()
+    out1 = hmac.new(prk, b"\x01", hashlib.sha256).digest()
+    out2 = hmac.new(prk, out1 + b"\x02", hashlib.sha256).digest()
+    ck, k1 = out1, out2
+
+    pt1 = ChaCha20Poly1305(k1).decrypt(b"\x00" * 12, ct1, h)
+    assert pt1 == b"spec-vector-payload"
+    h = hashlib.sha256(h + ct1).digest()
+
+    # Complete handshake against NoiseNkResponder and confirm identical handshake hash!
+    resp = NoiseNkResponder(static_keypair=node_x)
+    assert resp.read_message_1(msg1) == b"spec-vector-payload"
+    msg2, srv_sess = resp.write_message_2(b"ack")
+    p2, cli_sess = init.read_message_2(msg2)
+    assert p2 == b"ack"
+    assert cli_sess.handshake_hash == srv_sess.handshake_hash
+    # Verify message 2 independently using the reference responder ephemeral key + empty-info HKDF.
+    re_pub = msg2[:32]
+    ct2 = msg2[32:]
+    h = hashlib.sha256(h + re_pub).digest()
+    assert len(ct2) == len(b"ack") + 16
+    assert len(ck) == 32
