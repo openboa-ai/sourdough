@@ -661,11 +661,22 @@ async def post_connector_webhook(
                 continue
             if max_per_day is not None and fires_so_far >= max_per_day:
                 continue
+            configured_title = str(tr.spec.get("title") or "").strip()
+            configured_desc = str(tr.spec.get("description") or "").strip()
+            task_title = mounted.scrubber.scrub_text(
+                configured_title or f"Inbound event from {conn_slug}"
+            )
+            task_desc = (
+                f"{mounted.scrubber.scrub_text(configured_desc)}\n\n"
+                f"[Untrusted Webhook Payload from {conn_slug}]\n{scrubbed_description}"
+                if configured_desc
+                else scrubbed_description
+            )
             task, _ = create_task(
                 tx,
                 git_context=git_ctx,
-                title=f"Inbound event from {conn_slug}",
-                description=scrubbed_description,
+                title=task_title,
+                description=task_desc,
                 owner_agent_id=tr.owner_agent_id,
                 priority_lane=tr.priority_lane,
                 trigger_id=tr.trigger_id,
