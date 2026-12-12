@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 from datetime import timedelta
 from typing import TYPE_CHECKING
@@ -34,8 +35,10 @@ from sourdough.company.tasks import TaskRecord, get_task
 from sourdough.company.triggers import compute_next_cron_fire_for_trigger, get_trigger
 from sourdough.foundation.clock import Clock, format_utc
 from sourdough.foundation.errors import (
+    AuthenticationError,
     AuthorizationError,
     ConflictError,
+    NotFoundError,
     SourdoughError,
     StepUpRequiredError,
     ValidationError,
@@ -43,6 +46,7 @@ from sourdough.foundation.errors import (
 from sourdough.platform.sovereignty import (
     CompanyRecord,
     get_company,
+    get_member,
     mark_company_deleted_and_revoke_all,
     set_company_paused,
 )
@@ -76,6 +80,33 @@ if TYPE_CHECKING:
 _DELETE_SESSION_BATCH = 200
 
 
+def _refresh_authenticated_caller_in_tx(
+    tx: SqlWriteHandle, caller: AuthenticatedCaller
+) -> AuthenticatedCaller:
+    """Reload live member & device state inside the mutation transaction before authorizing."""
+    try:
+        live_member = get_member(tx, caller.member.member_id)
+    except NotFoundError as exc:
+        raise AuthenticationError(
+            "device_revoked", "Authenticated member or device is no longer active."
+        ) from exc
+    dev = tx.fetchone(
+        "SELECT revoked_at FROM member_devices WHERE device_id = ?;",
+        (caller.device.device_id,),
+    )
+    if live_member.status != "active" or dev is None or dev["revoked_at"] is not None:
+        raise AuthenticationError(
+            "device_revoked", "Authenticated member or device is no longer active."
+        )
+    keep_step_up = caller.step_up_verified and live_member.role == "owner"
+    return dataclasses.replace(
+        caller,
+        member=live_member,
+        step_up_verified=keep_step_up,
+        step_up_envelope_json=caller.step_up_envelope_json if keep_step_up else None,
+    )
+
+
 def resolve_proposal_use_case(
     tx: SqlWriteHandle,
     *,
@@ -95,6 +126,7 @@ def resolve_proposal_use_case(
     sandboxes_to_destroy: list[str] | None = None,
 ) -> ProposalRecord:
     """Coordinate Proposal CAS + step-up check + Pause rules + Task/Session wakeup in one Tx."""
+    caller = _refresh_authenticated_caller_in_tx(tx, caller)
     company = get_company(tx)
     if company.paused and decision in {"approved", "steered"}:
         raise ConflictError(
@@ -204,6 +236,7 @@ def _fence_proposal_cancel_in_tx(
     fence_until_iso: str,
     sandboxes_to_destroy: list[str],
 ) -> tuple[str | None, dict[str, int], tuple[TaskMergeProbeTarget, ...]]:
+    caller = _refresh_authenticated_caller_in_tx(tx, caller)
     prop = get_proposal(tx, proposal_id)
     _validate_rejection_preconditions(
         prop, expected_payload_sha256=expected_payload_sha256, caller=caller, now_iso=now_iso

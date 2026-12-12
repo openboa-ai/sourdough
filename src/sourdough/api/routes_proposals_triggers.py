@@ -65,6 +65,7 @@ from sourdough.foundation.errors import (
     AuthenticationError,
     AuthorizationError,
     ConflictError,
+    RateLimitError,
     ValidationError,
 )
 from sourdough.foundation.types import sha256_hex
@@ -310,6 +311,39 @@ def _advance_trigger_after_manual_fire(
     )
 
 
+def _assert_manual_fire_eligible(
+    tx: SqlWriteHandle, *, trigger_id: str, now: datetime
+) -> TriggerRecord:
+    tr = get_trigger(tx, trigger_id)
+    if tr.status != "active":
+        raise ConflictError(
+            "trigger_not_active",
+            f"Trigger '{trigger_id}' has status '{tr.status}' and cannot be fired.",
+        )
+    active_row = tx.fetchone(
+        "SELECT task_id FROM tasks WHERE trigger_id = ? "
+        "AND status NOT IN ('done', 'cancelled') LIMIT 1;",
+        (tr.trigger_id,),
+    )
+    if active_row is not None:
+        raise ConflictError(
+            "trigger_task_already_active",
+            f"Trigger '{trigger_id}' already has an active task '{active_row['task_id']!s}'.",
+        )
+    comp = get_company(tx)
+    fires_today = current_fires_today(tr, utc_date_str(now))
+    max_per_day = resolve_max_fires_per_day(
+        tr,
+        default_learning_max=comp.policy.learning_bounds.max_learning_fires_per_day,
+    )
+    if max_per_day is not None and fires_today >= max_per_day:
+        raise RateLimitError(
+            "trigger_daily_cap_exceeded",
+            f"Trigger '{trigger_id}' reached its daily limit of {max_per_day} fire(s).",
+        )
+    return tr
+
+
 @proposals_triggers_router.post("/triggers/{trigger_id}/fire", status_code=201)
 async def post_fire_trigger(company_id: str, trigger_id: str, request: Request) -> JSONResponse:
     """Manually fire an active Trigger atomically with firing bookkeeping and idempotency."""
@@ -341,24 +375,8 @@ async def post_fire_trigger(company_id: str, trigger_id: str, request: Request) 
         _revalidate_caller_in_tx(tx, caller=caller, required_roles=_OPERATOR_OR_OWNER)
 
         def _do() -> dict[str, object]:
-            tr = get_trigger(tx, trigger_id)
-            if tr.status != "active":
-                raise ConflictError(
-                    "trigger_not_active",
-                    f"Trigger '{trigger_id}' has status '{tr.status}' and cannot be fired.",
-                )
-            active_row = tx.fetchone(
-                "SELECT task_id FROM tasks WHERE trigger_id = ? "
-                "AND status NOT IN ('done', 'cancelled') LIMIT 1;",
-                (tr.trigger_id,),
-            )
-            if active_row is not None:
-                raise ConflictError(
-                    "trigger_task_already_active",
-                    f"Trigger '{trigger_id}' already has an active task "
-                    f"'{active_row['task_id']!s}'.",
-                )
             now = node.clock.now_utc()
+            tr = _assert_manual_fire_eligible(tx, trigger_id=trigger_id, now=now)
             learning_ctx: dict[str, JsonValue] | None = None
             if tr.is_learning_trigger:
                 agent = get_agent(tx, tr.owner_agent_id)
