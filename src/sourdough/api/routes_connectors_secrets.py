@@ -833,7 +833,8 @@ def _verify_hmac_timestamp(
     if not (timestamp_header and signature_header and shared_secret):
         raise AuthenticationError("invalid_webhook_auth", "Webhook authentication failed.")
     if (
-        not timestamp_header.isascii()
+        len(timestamp_header) > 15
+        or not timestamp_header.isascii()
         or not timestamp_header.isdigit()
         or (len(timestamp_header) > 1 and timestamp_header.startswith("0"))
     ):
