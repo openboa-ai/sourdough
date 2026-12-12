@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Query, Request
@@ -41,11 +42,15 @@ from sourdough.company.findings import (
 )
 from sourdough.company.tasks import create_task, prepare_task_creation_git_context
 from sourdough.company.triggers import (
+    compute_next_cron_fire_for_trigger,
+    compute_next_cron_fire_on_or_after_utc_day,
     create_trigger,
+    current_fires_today,
     delete_trigger,
     get_trigger,
     list_triggers,
     pause_trigger,
+    resolve_max_fires_per_day,
     resume_trigger,
     update_trigger,
 )
@@ -53,12 +58,16 @@ from sourdough.company.use_cases import (
     reconcile_external_action_use_case,
     resolve_proposal_coordinated,
 )
+from sourdough.foundation.clock import format_utc, utc_date_str
 from sourdough.foundation.errors import (
     AuthorizationError,
     ConflictError,
     ValidationError,
 )
+from sourdough.foundation.types import sha256_hex
+from sourdough.platform.sovereignty import get_company
 from sourdough.security.gateway import get_external_action, list_external_actions
+from sourdough.security.idempotency import get_active_idempotency_key
 from sourdough.security.proposals import get_proposal, list_proposals
 
 if TYPE_CHECKING:
@@ -199,45 +208,117 @@ async def patch_trigger_route(
     return JSONResponse(content=trigger_to_dict(tr))
 
 
+def _parse_keyset_cursor(cursor: str | None) -> tuple[str, str] | None:
+    if cursor is None:
+        return None
+    ts, sep, eid = cursor.partition("|")
+    if not sep or not ts or not eid:
+        raise ValidationError("invalid_cursor", f"Malformed pagination cursor: {cursor!r}")
+    return ts, eid
+
+
 @proposals_triggers_router.post("/triggers/{trigger_id}/fire", status_code=201)
 async def post_fire_trigger(company_id: str, trigger_id: str, request: Request) -> JSONResponse:
-    """Manually fire an active Trigger spawning its Task immediately."""
+    """Manually fire an active Trigger atomically with firing bookkeeping and idempotency."""
     node = get_node(request)
     mounted = get_mounted_or_404(node, company_id)
     ctx = await read_verified_context(request)
+    header_key = (request.headers.get("idempotency-key") or "").strip()
     with mounted.db.write_tx() as tx:
         caller = authenticate_company_in_tx(
             tx, mounted=mounted, node=node, ctx=ctx, required_roles=_OPERATOR_OR_OWNER
         )
+        if header_key:
+            dedupe_key = f"{caller.member.member_id}:{ctx.method}:{request.url.path}:{header_key}"
+            existing = get_active_idempotency_key(
+                tx, scope_kind="api", dedupe_key=dedupe_key, clock=node.clock
+            )
+            if existing is not None:
+                if existing.request_sha256 != sha256_hex(ctx.body):
+                    raise ConflictError(
+                        "idempotency_key_conflict",
+                        "Idempotency-Key reused with a different request payload.",
+                    )
+                if existing.response_json is not None:
+                    cached = json.loads(existing.response_json)
+                    if isinstance(cached, dict):
+                        return JSONResponse(status_code=201, content=cached)
     git_ctx = prepare_task_creation_git_context(mounted.git, company_id=company_id)
     with mounted.db.write_tx() as tx:
-        tr = get_trigger(tx, trigger_id)
-        title = str(tr.spec.get("title") or f"Trigger run ({tr.trigger_id})")
-        desc = str(tr.spec.get("description") or "Manual trigger fire.")
-        raw_prov = tr.spec.get("initial_prompt_provenance")
-        initial_prov: Provenance | None = (
-            "untrusted_external" if raw_prov == "untrusted_external" else None
+
+        def _do() -> dict[str, object]:
+            tr = get_trigger(tx, trigger_id)
+            if tr.status != "active":
+                raise ConflictError(
+                    "trigger_not_active",
+                    f"Trigger '{trigger_id}' has status '{tr.status}' and cannot be fired.",
+                )
+            title = str(tr.spec.get("title") or f"Trigger run ({tr.trigger_id})")
+            desc = str(tr.spec.get("description") or "Manual trigger fire.")
+            raw_prov = tr.spec.get("initial_prompt_provenance")
+            initial_prov: Provenance | None = (
+                "untrusted_external" if raw_prov == "untrusted_external" else None
+            )
+            task, ses = create_task(
+                tx,
+                git_context=git_ctx,
+                title=title,
+                description=desc,
+                owner_agent_id=tr.owner_agent_id,
+                priority_lane=tr.priority_lane,
+                trigger_id=tr.trigger_id,
+                clock=node.clock,
+                config=node.config,
+                actor_type="member",
+                actor_id=caller.member.member_id,
+                device_id=caller.device.device_id,
+                trace_id=ctx.trace_id,
+                initial_prompt_provenance=initial_prov,
+                scrubber=mounted.scrubber,
+            )
+            now = node.clock.now_utc()
+            now_iso = format_utc(now)
+            day_str = utc_date_str(now)
+            fires_today = current_fires_today(tr, day_str) + 1
+            if tr.kind == "timer":
+                tx.execute(
+                    "UPDATE triggers SET status = 'fired', fires_today = ?, "
+                    "fires_window_date = ?, last_fired_at = ?, next_fire_at = NULL, "
+                    "coalesced_since = NULL, updated_at = ? WHERE trigger_id = ?;",
+                    (fires_today, day_str, now_iso, now_iso, tr.trigger_id),
+                )
+            elif tr.kind == "cron":
+                comp = get_company(tx)
+                max_day = resolve_max_fires_per_day(
+                    tr,
+                    default_learning_max=comp.policy.learning_bounds.max_learning_fires_per_day,
+                )
+                next_fire = (
+                    compute_next_cron_fire_on_or_after_utc_day(tr, now)
+                    if (max_day is not None and fires_today >= max_day)
+                    else compute_next_cron_fire_for_trigger(tr, now)
+                )
+                tx.execute(
+                    "UPDATE triggers SET fires_today = ?, fires_window_date = ?, "
+                    "last_fired_at = ?, next_fire_at = ?, coalesced_since = NULL, "
+                    "updated_at = ? WHERE trigger_id = ?;",
+                    (fires_today, day_str, now_iso, next_fire, now_iso, tr.trigger_id),
+                )
+            else:
+                tx.execute(
+                    "UPDATE triggers SET fires_today = ?, fires_window_date = ?, "
+                    "last_fired_at = ?, coalesced_since = NULL, updated_at = ? "
+                    "WHERE trigger_id = ?;",
+                    (fires_today, day_str, now_iso, now_iso, tr.trigger_id),
+                )
+            out = task_to_dict(task)
+            out["session_id"] = ses.session_id
+            return out
+
+        result = run_idempotent_post(
+            tx, request=request, caller=caller, ctx=ctx, node=node, execute=_do
         )
-        task, ses = create_task(
-            tx,
-            git_context=git_ctx,
-            title=title,
-            description=desc,
-            owner_agent_id=tr.owner_agent_id,
-            priority_lane=tr.priority_lane,
-            trigger_id=tr.trigger_id,
-            clock=node.clock,
-            config=node.config,
-            actor_type="member",
-            actor_id=caller.member.member_id,
-            device_id=caller.device.device_id,
-            trace_id=ctx.trace_id,
-            initial_prompt_provenance=initial_prov,
-            scrubber=mounted.scrubber,
-        )
-    out = task_to_dict(task)
-    out["session_id"] = ses.session_id
-    return JSONResponse(status_code=201, content=out)
+    return JSONResponse(status_code=201, content=result)
 
 
 @proposals_triggers_router.post("/triggers/{trigger_id}/pause")
@@ -466,17 +547,25 @@ async def get_findings_route(
     company_id: str,
     request: Request,
     status: str | None = Query(default=None),
+    cursor: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
 ) -> PagedListResponse:
-    """List company Findings."""
+    """List cursor-paginated company Findings newest-first."""
     node = get_node(request)
     mounted = get_mounted_or_404(node, company_id)
     ctx = await read_verified_context(request)
+    cur = _parse_keyset_cursor(cursor)
     with mounted.db.write_tx() as tx:
         authenticate_company_in_tx(tx, mounted=mounted, node=node, ctx=ctx)
-        page = list_findings(tx, status=_opt_finding_status(status), limit=limit)
+        page = list_findings(tx, status=_opt_finding_status(status), after_cursor=cur, limit=limit)
+    next_cursor = (
+        f"{page.items[-1].created_at}|{page.items[-1].finding_id}"
+        if (page.has_more and page.items)
+        else None
+    )
     return PagedListResponse(
         items=[finding_to_dict(f) for f in page.items],
+        next_cursor=next_cursor,
         has_more=page.has_more,
     )
 
@@ -521,6 +610,7 @@ async def patch_finding_route(
             trace_id=ctx.trace_id,
             clock=node.clock,
             resolution_note=body.resolution_note,
+            scrubber=mounted.scrubber,
         )
     return JSONResponse(content=finding_to_dict(fnd))
 
