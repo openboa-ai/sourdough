@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -27,16 +28,17 @@ from sourdough.api.schemas import (
     UpdateConnectorRequest,
 )
 from sourdough.api.serializers import connector_to_dict, secret_to_dict
+from sourdough.company.agents import get_agent
 from sourdough.company.presence import compute_briefing
 from sourdough.company.tasks import create_task, prepare_task_creation_git_context
 from sourdough.company.triggers import (
     TriggerRecord,
     current_fires_today,
-    list_triggers,
+    get_trigger,
     resolve_max_fires_per_day,
     resolve_min_interval_seconds,
 )
-from sourdough.foundation.clock import format_utc, parse_utc, utc_date_str
+from sourdough.foundation.clock import format_utc, parse_utc, utc_date_str, utc_month_start_str
 from sourdough.foundation.errors import (
     AuthenticationError,
     AuthorizationError,
@@ -46,6 +48,7 @@ from sourdough.foundation.errors import (
 )
 from sourdough.foundation.ids import new_trace_id
 from sourdough.platform.sovereignty import get_company
+from sourdough.security.budget import get_budget_window
 from sourdough.security.gateway import (
     connector_destination_fingerprint,
     create_connector,
@@ -57,12 +60,54 @@ from sourdough.security.idempotency import insert_idempotency_key_once
 from sourdough.security.secrets import list_secrets
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from sourdough.api.context import MountedCompany
-    from sourdough.foundation.types import ConnectorStatus, MemberRole
+    from sourdough.foundation.types import CompanyPolicy, ConnectorKind, ConnectorStatus, MemberRole
     from sourdough.platform.db.runtime import SqlWriteHandle
 
 _OWNER_ONLY: frozenset[MemberRole] = frozenset({"owner"})
 _WEBHOOK_MAX_SKEW_SECONDS = 300
+_RISK_RANK: dict[str, int] = {
+    "read": 0,
+    "internal_write": 1,
+    "external_write": 2,
+    "irreversible": 3,
+    "financial": 4,
+}
+
+
+def _is_non_widening_connector_patch(
+    kind: ConnectorKind,
+    current_cfg: Mapping[str, object],
+    new_cfg: Mapping[str, object],
+) -> bool:
+    """Return True iff `new_cfg` preserves destination and never widens hosts or risk."""
+    if connector_destination_fingerprint(kind, new_cfg) != connector_destination_fingerprint(
+        kind, current_cfg
+    ):
+        return False
+    cur_hosts = current_cfg.get("allowed_hosts")
+    new_hosts = new_cfg.get("allowed_hosts")
+    if isinstance(cur_hosts, list):
+        if not isinstance(new_hosts, list):
+            return False
+        cur_set = {str(h).strip().lower() for h in cur_hosts}
+        if not {str(h).strip().lower() for h in new_hosts}.issubset(cur_set):
+            return False
+    elif new_hosts is not None and not isinstance(new_hosts, list):
+        return False
+    cur_ov = current_cfg.get("action_risk_overrides")
+    new_ov = new_cfg.get("action_risk_overrides")
+    cur_map = {str(k): str(v) for k, v in cur_ov.items()} if isinstance(cur_ov, dict) else {}
+    new_map = {str(k): str(v) for k, v in new_ov.items()} if isinstance(new_ov, dict) else {}
+    for action in set(cur_map) | set(new_map):
+        old_rank = _RISK_RANK.get(cur_map.get(action, "external_write"), 2)
+        new_rank = _RISK_RANK.get(new_map.get(action, "external_write"), 2)
+        if new_rank < old_rank:
+            return False
+    return True
+
 
 connectors_secrets_router = APIRouter(
     prefix="/api/v1/companies/{company_id}", tags=["workspace-security"]
@@ -146,12 +191,20 @@ async def patch_connector_route(
             require_step_up=True,
         )
         comp = get_company(tx)
-        if comp.paused and (body.config is not None or body.status != "disabled"):
-            raise ConflictError(
-                "company_paused",
-                "Only disabling a connector is permitted while company is paused.",
-            )
         current = get_connector(tx, connector_id)
+        if comp.paused:
+            if body.status == "active":
+                raise ConflictError(
+                    "company_paused",
+                    "Cannot re-enable a connector while company is paused.",
+                )
+            if body.config is not None and not _is_non_widening_connector_patch(
+                current.kind, current.config, body.config
+            ):
+                raise ConflictError(
+                    "company_paused",
+                    "Only disabling, narrowing, or manifest re-pinning is permitted while paused.",
+                )
         if body.config is not None and (
             connector_destination_fingerprint(current.kind, body.config)
             != connector_destination_fingerprint(current.kind, current.config)
@@ -274,6 +327,96 @@ def _load_webhook_channel_secret(
     return conn.slug, secret_val
 
 
+def _webhook_matches_trigger(
+    spec: Mapping[str, object],
+    payload: Mapping[str, object] | None,
+    raw_text: str,
+) -> bool:
+    ev_types = spec.get("event_types")
+    ev_single = spec.get("event_type") or spec.get("event")
+    if isinstance(ev_types, list) or isinstance(ev_single, str):
+        allowed = {str(x) for x in ev_types} if isinstance(ev_types, list) else {str(ev_single)}
+        if payload is None:
+            return False
+        got = payload.get("event_type") or payload.get("event") or payload.get("type")
+        if str(got) not in allowed:
+            return False
+    match_obj = spec.get("match") or spec.get("filter")
+    if isinstance(match_obj, dict):
+        if payload is None:
+            return False
+        for key, expected in match_obj.items():
+            actual = payload.get(str(key))
+            if isinstance(expected, list):
+                if actual not in expected:
+                    return False
+            elif actual != expected:
+                return False
+    needle = spec.get("contains")
+    return not (isinstance(needle, str) and needle and needle not in raw_text)
+
+
+def _iter_active_connector_event_triggers(
+    tx: SqlWriteHandle, *, connector_id: str
+) -> list[TriggerRecord]:
+    out: list[TriggerRecord] = []
+    after_id = ""
+    while True:
+        page = tx.fetch_bounded(
+            "SELECT trigger_id FROM triggers "
+            "WHERE kind = 'event' AND connector_id = ? AND status = 'active' AND trigger_id > ? "
+            "ORDER BY trigger_id ASC;",
+            (connector_id, after_id),
+            max_rows=200,
+        )
+        out.extend(get_trigger(tx, str(r["trigger_id"])) for r in page.items)
+        if not page.has_more or not page.items:
+            break
+        after_id = str(page.items[-1]["trigger_id"])
+    return out
+
+
+def _is_webhook_budget_exhausted(
+    tx: SqlWriteHandle,
+    *,
+    policy: CompanyPolicy,
+    agent_id: str,
+    agent_daily_cap: int | None,
+    day_str: str,
+    month_str: str,
+) -> bool:
+    d_win = get_budget_window(
+        tx, period_kind="daily", window_date=day_str, scope_kind="operating", scope_ref=""
+    )
+    if (d_win.spent_micros + d_win.reserved_micros) >= policy.daily_budget_micros:
+        return True
+    if policy.monthly_budget_micros is not None:
+        m_win = get_budget_window(
+            tx, period_kind="monthly", window_date=month_str, scope_kind="operating", scope_ref=""
+        )
+        if (m_win.spent_micros + m_win.reserved_micros) >= policy.monthly_budget_micros:
+            return True
+    if agent_daily_cap is not None:
+        a_win = get_budget_window(
+            tx,
+            period_kind="daily",
+            window_date=day_str,
+            scope_kind="operating",
+            scope_ref=agent_id,
+        )
+        if (a_win.spent_micros + a_win.reserved_micros) >= agent_daily_cap:
+            return True
+    return False
+
+
+def _parse_json_payload(raw_body: bytes) -> dict[str, object] | None:
+    try:
+        parsed = json.loads(raw_body.decode("utf-8"))
+    except UnicodeDecodeError, json.JSONDecodeError:
+        return None
+    return dict(parsed) if isinstance(parsed, dict) else None
+
+
 @connectors_secrets_router.post("/connectors/{connector_id}/webhook", status_code=202)
 async def post_connector_webhook(
     company_id: str, connector_id: str, request: Request
@@ -299,6 +442,8 @@ async def post_connector_webhook(
         now_epoch=int(node.clock.now_utc().timestamp()),
     )
     dedupe = hashlib.sha256(f"{connector_id}:{verified_ts}:".encode("ascii") + raw_body).hexdigest()
+    raw_text = raw_body.decode("utf-8", errors="replace")
+    parsed_payload = _parse_json_payload(raw_body)
     git_ctx = prepare_task_creation_git_context(mounted.git, company_id=company_id)
     with mounted.db.write_tx() as tx:
         comp = get_company(tx)
@@ -313,17 +458,28 @@ async def post_connector_webhook(
         )
         if not fresh:
             return JSONResponse(status_code=202, content={"accepted": True, "duplicate": True})
-        trigs = [
-            t
-            for t in list_triggers(tx, kind="event", limit=500).items
-            if t.connector_id == connector_id and t.status == "active"
-        ]
+        trigs = _iter_active_connector_event_triggers(tx, connector_id=connector_id)
         now_dt = node.clock.now_utc()
         now_iso = format_utc(now_dt)
         day_str = utc_date_str(now_dt)
+        month_str = utc_month_start_str(now_dt)
         spawned: list[str] = []
         coalesced: list[str] = []
         for tr in trigs:
+            if not _webhook_matches_trigger(tr.spec, parsed_payload, raw_text):
+                continue
+            agent = get_agent(tx, tr.owner_agent_id)
+            if agent.status != "active":
+                continue
+            if _is_webhook_budget_exhausted(
+                tx,
+                policy=comp.policy,
+                agent_id=agent.agent_id,
+                agent_daily_cap=agent.policy.daily_operating_budget_micros,
+                day_str=day_str,
+                month_str=month_str,
+            ):
+                continue
             fires_so_far = current_fires_today(tr, day_str)
             max_per_day = resolve_max_fires_per_day(
                 tr,
@@ -344,18 +500,11 @@ async def post_connector_webhook(
                 continue
             if max_per_day is not None and fires_so_far >= max_per_day:
                 continue
-            ag_row = tx.fetchone(
-                "SELECT status FROM agents WHERE agent_id = ?;", (tr.owner_agent_id,)
-            )
-            if ag_row is None or str(ag_row["status"]) != "active":
-                continue
             task, _ = create_task(
                 tx,
                 git_context=git_ctx,
                 title=f"Inbound event from {conn_slug}",
-                description=mounted.scrubber.scrub_text(
-                    raw_body.decode("utf-8", errors="replace")[:4000]
-                ),
+                description=mounted.scrubber.scrub_text(raw_text[:4000]),
                 owner_agent_id=tr.owner_agent_id,
                 priority_lane=tr.priority_lane,
                 trigger_id=tr.trigger_id,
@@ -569,24 +718,38 @@ async def get_metrics_route(
             clock=node.clock,
             since_override=window_start_at,
         )
+        since_iso = str(briefing["window_start_at"])
+        end_iso = str(briefing["window_end_at"])
+        counts_row = tx.fetchone(
+            "SELECT "
+            "  COALESCE(SUM(CASE "
+            "    WHEN rollback_ref IS NOT NULL "
+            "     AND json_valid(merge_receipt_json) = 1 "
+            "     AND json_type(merge_receipt_json, '$.checks_executed') = 'integer' "
+            "     AND CAST(json_extract(merge_receipt_json, '$.checks_executed') AS INTEGER) > 0 "
+            "    THEN 1 ELSE 0 END), 0) AS verified_cnt, "
+            "  COALESCE(SUM(CASE "
+            "    WHEN rollback_ref IS NOT NULL AND NOT ("
+            "     json_valid(merge_receipt_json) = 1 "
+            "     AND json_type(merge_receipt_json, '$.checks_executed') = 'integer' "
+            "     AND CAST(json_extract(merge_receipt_json, '$.checks_executed') AS INTEGER) > 0) "
+            "    THEN 1 ELSE 0 END), 0) AS unchecked_cnt, "
+            "  COALESCE(SUM(CASE WHEN rollback_ref IS NULL THEN 1 ELSE 0 END), 0) AS zero_diff_cnt "
+            "FROM tasks WHERE status = 'done' AND completed_at > ? AND completed_at <= ?;",
+            (since_iso, end_iso),
+        )
     return JSONResponse(
         content={
             "vital_signs": briefing["vital_signs"],
             "budget": briefing["budget"],
-            "check_verified_merges_count": len(
-                briefing["check_verified_merges"]
-                if isinstance(briefing["check_verified_merges"], list)
-                else []
-            ),
-            "unchecked_merges_count": len(
-                briefing["unchecked_merges"]
-                if isinstance(briefing["unchecked_merges"], list)
-                else []
-            ),
-            "zero_diff_completions_count": len(
-                briefing["zero_diff_completions"]
-                if isinstance(briefing["zero_diff_completions"], list)
-                else []
-            ),
+            "check_verified_merges_count": int(counts_row["verified_cnt"] or 0)
+            if counts_row is not None
+            else 0,
+            "unchecked_merges_count": int(counts_row["unchecked_cnt"] or 0)
+            if counts_row is not None
+            else 0,
+            "zero_diff_completions_count": int(counts_row["zero_diff_cnt"] or 0)
+            if counts_row is not None
+            else 0,
         },
     )
