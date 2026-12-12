@@ -95,6 +95,45 @@ def _parse_delete_flag(arguments: JsonObject) -> bool:
     return raw_delete
 
 
+def _apply_and_scrub_surgical_edits(
+    path: str,
+    original: bytes,
+    edits: tuple[SurgicalEdit, ...],
+    *,
+    scrubber: SecretScrubber,
+) -> bytes:
+    try:
+        text = original.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValidationError(
+            "binary_file_edit",
+            f"Cannot apply surgical text edits to binary file: {path}",
+            details={"path": path},
+        ) from exc
+    for edit in edits:
+        if not edit.old_text:
+            raise ValidationError(
+                "empty_edit_target",
+                f"Surgical edit old_text must not be empty for {path}",
+                details={"path": path},
+            )
+        first = text.find(edit.old_text)
+        if first == -1:
+            raise ConflictError(
+                "edit_not_found",
+                f"Surgical edit target not found in {path}",
+                details={"path": path},
+            )
+        if text.find(edit.old_text, first + 1) != -1:
+            raise ConflictError(
+                "ambiguous_edit",
+                f"Surgical edit target matched multiple locations in {path}",
+                details={"path": path},
+            )
+        text = text[:first] + edit.new_text + text[first + len(edit.old_text) :]
+    return scrubber.scrub_text(text).encode("utf-8")
+
+
 def _build_file_change(
     path: str,
     arguments: JsonObject,
@@ -132,7 +171,7 @@ def _build_file_change(
             edits.append(
                 SurgicalEdit(
                     old_text=str(item["old_text"]),
-                    new_text=scrubber.scrub_text(str(item["new_text"])),
+                    new_text=str(item["new_text"]),
                 )
             )
         return FileChange(path=path, edits=tuple(edits))
@@ -183,6 +222,15 @@ class WorkspaceWriteTool(BaseCompanyTool):
             )
         branch_head = self.deps.git.head_sha(self.deps.company_id, task.git_branch)
         expected = branch_head or task.base_commit_sha
+        if change.edits:
+            original = self.deps.git.read_file(self.deps.company_id, expected, path)
+            assembled = _apply_and_scrub_surgical_edits(
+                path,
+                original,
+                change.edits,
+                scrubber=self.deps.scrubber,
+            )
+            change = FileChange(path=path, content=assembled)
         with self.deps.db.read_conn() as ro:
             assert_live_session_lease(ro, ctx, clock=self.deps.clock)
         new_sha = self.deps.git.commit_tree(
