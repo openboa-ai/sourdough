@@ -163,17 +163,6 @@ class SessionRunner:
             on_sandbox_teardown=self._on_sandbox_teardown,
         )
 
-    def _has_approved_held_external_action(self, session_id: str) -> bool:
-        with self._db.read_conn() as ro:
-            row = ro.fetchone(
-                "SELECT 1 FROM external_actions ea "
-                "JOIN proposals p ON p.proposal_id = ea.proposal_id "
-                "WHERE ea.session_id = ? AND ea.status = 'held' AND p.status = 'approved' "
-                "LIMIT 1;",
-                (session_id,),
-            )
-            return row is not None
-
     async def run_until_yield(
         self,
         *,
@@ -230,14 +219,6 @@ class SessionRunner:
     ) -> SessionYield | None:
         if token.is_cancelled:
             return SessionYield(kind="paused", session_id=session_id, reason="cancelled")
-        if self._external_dispatcher is None and self._has_approved_held_external_action(
-            session_id
-        ):
-            return SessionYield(
-                kind="paused",
-                session_id=session_id,
-                reason="external_dispatcher_unconfigured",
-            )
         return await converge_interrupted_tool_calls(
             self._db,
             git=self._git,
