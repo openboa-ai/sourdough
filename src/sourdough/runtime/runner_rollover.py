@@ -20,6 +20,7 @@ from sourdough.runtime.sessions import (
     SessionRecord,
     append_session_event,
     create_session,
+    evaluate_waiting_session,
     get_session,
     list_all_session_events,
     park_session_queued,
@@ -155,6 +156,7 @@ def _merge_prior_handoff_lists(
     parsed: Mapping[str, JsonValue],
     steering_notes: list[str],
     blob_refs: list[str],
+    child_results: list[dict[str, object]],
 ) -> None:
     raw_steer = parsed.get("steering_notes")
     if isinstance(raw_steer, list):
@@ -165,6 +167,61 @@ def _merge_prior_handoff_lists(
             bs = str(b).strip()
             if bs and bs not in blob_refs:
                 blob_refs.append(bs)
+    raw_children = parsed.get("child_results")
+    if isinstance(raw_children, list):
+        child_results.extend(dict(item) for item in raw_children if isinstance(item, dict))
+
+
+def _summarize_wait_target(
+    target: Mapping[str, JsonValue],
+    blob_refs: list[str],
+) -> dict[str, object]:
+    output = target.get("output")
+    blob_id: str | None = None
+    preview_raw = ""
+    if isinstance(output, dict):
+        raw_bid = output.get("blob_id")
+        if isinstance(raw_bid, str) and raw_bid.strip():
+            blob_id = raw_bid.strip()
+            if blob_id not in blob_refs:
+                blob_refs.append(blob_id)
+        raw_preview = output.get("preview")
+        preview_raw = (
+            raw_preview.strip()
+            if isinstance(raw_preview, str) and raw_preview.strip()
+            else canonical_json_dumps(output)
+        )
+    elif output is not None:
+        preview_raw = str(output).strip()
+    entry: dict[str, object] = {
+        "kind": str(target.get("kind") or ""),
+        "id": str(target.get("id") or ""),
+        "target_status": str(target.get("target_status") or ""),
+        "ready": bool(target.get("ready")),
+    }
+    if blob_id is not None:
+        entry["blob_id"] = blob_id
+    if preview_raw:
+        entry["output_preview"] = preview_raw[:512]
+    rollback_ref = target.get("rollback_ref")
+    if isinstance(rollback_ref, str) and rollback_ref.strip():
+        entry["rollback_ref"] = rollback_ref.strip()
+    return entry
+
+
+def _collect_wait_targets(
+    parsed: Mapping[str, JsonValue],
+    child_results: list[dict[str, object]],
+    blob_refs: list[str],
+) -> None:
+    raw_targets = parsed.get("targets")
+    if not isinstance(raw_targets, list):
+        return
+    child_results.extend(
+        _summarize_wait_target(target, blob_refs)
+        for target in raw_targets
+        if isinstance(target, dict)
+    )
 
 
 def _collect_open_work(
@@ -212,11 +269,21 @@ def _collect_handoff_context(
     tx: SqlWriteHandle,
     *,
     ses: SessionRecord,
-) -> tuple[list[str], list[str], list[str], list[dict[str, str]], bool, bool, bool]:
+) -> tuple[
+    list[str],
+    list[str],
+    list[str],
+    list[dict[str, object]],
+    list[dict[str, str]],
+    bool,
+    bool,
+    bool,
+]:
     prior_events = list_all_session_events(tx, session_id=ses.session_id)
     steering_notes: list[str] = []
     progress_notes: list[str] = []
     blob_refs: list[str] = []
+    child_results: list[dict[str, object]] = []
     for ev in prior_events:
         if ev.blob_ref and ev.blob_ref not in blob_refs:
             blob_refs.append(ev.blob_ref)
@@ -224,7 +291,9 @@ def _collect_handoff_context(
         if parsed is None:
             continue
         if ev.event_type == "compaction" and parsed.get("kind") == "shift_handoff":
-            _merge_prior_handoff_lists(parsed, steering_notes, blob_refs)
+            _merge_prior_handoff_lists(parsed, steering_notes, blob_refs, child_results)
+        elif ev.event_type == "tool_result":
+            _collect_wait_targets(parsed, child_results, blob_refs)
         elif ev.event_type == "proposal_resolution" or (
             ev.event_type == "turn_input" and ev.provenance == "human_judgment"
         ):
@@ -240,6 +309,7 @@ def _collect_handoff_context(
         steering_notes[-5:],
         progress_notes[-3:],
         blob_refs[-10:],
+        child_results[-10:],
         open_work,
         open_work_complete,
         has_more_props,
@@ -277,6 +347,7 @@ def perform_shift_rollover_in_tx(
         steering_notes,
         progress_notes,
         blob_refs,
+        child_results,
         open_work,
         open_work_complete,
         has_more_proposals,
@@ -292,6 +363,7 @@ def perform_shift_rollover_in_tx(
         "steering_notes": steering_notes,
         "recent_progress": progress_notes,
         "blob_refs": blob_refs,
+        "child_results": child_results,
         "open_work": open_work,
         "open_work_coverage_complete": open_work_complete,
         "open_work_has_more_proposals": has_more_proposals,
@@ -466,6 +538,48 @@ def _terminate_session_with_bounds(
     )
 
 
+def _wake_waiting_parent_task_sessions(
+    tx: SqlWriteHandle,
+    *,
+    parent_task_id: str,
+    clock: Clock,
+    scrubber: SecretScrubber | None = None,
+    blob_store: BlobStore | None = None,
+    company_id: str | None = None,
+    config: RuntimeConfig | None = None,
+) -> None:
+    """Re-evaluate `waiting_async` sessions of a parent task after a child task terminates."""
+    page = tx.fetch_bounded(
+        "SELECT session_id FROM sessions "
+        "WHERE task_id = ? AND status = 'waiting_async' ORDER BY session_id ASC;",
+        (parent_task_id,),
+        max_rows=64,
+    )
+    for row in page.items:
+        sid = str(row["session_id"])
+        if config is not None:
+            evaluate_waiting_session(
+                tx,
+                session_id=sid,
+                clock=clock,
+                max_child_result_bytes=config.max_child_result_bytes,
+                max_blob_bytes=config.max_blob_bytes,
+                max_company_blob_bytes=config.max_company_blob_bytes,
+                scrubber=scrubber,
+                blob_store=blob_store,
+                company_id=company_id,
+            )
+        else:
+            evaluate_waiting_session(
+                tx,
+                session_id=sid,
+                clock=clock,
+                scrubber=scrubber,
+                blob_store=blob_store,
+                company_id=company_id,
+            )
+
+
 def fail_top_level_session_in_tx(
     tx: SqlWriteHandle,
     *,
@@ -482,12 +596,15 @@ def fail_top_level_session_in_tx(
     """Auto-cancel P3 learning tasks cleanly or escalate non-P3 tasks to `deadlock_retry`."""
     now_iso = format_utc(clock.now_utc())
     task_row = tx.fetchone(
-        "SELECT priority_lane, trigger_id, title FROM tasks WHERE task_id = ?;",
+        "SELECT priority_lane, trigger_id, title, parent_task_id FROM tasks WHERE task_id = ?;",
         (ses.task_id,),
     )
     task_lane = int(task_row["priority_lane"] or 2) if task_row is not None else 2
     trigger_id = str(task_row["trigger_id"]) if (task_row and task_row["trigger_id"]) else None
     task_title = str(task_row["title"]) if task_row is not None else ses.task_id
+    parent_task_id = (
+        str(task_row["parent_task_id"]) if (task_row and task_row["parent_task_id"]) else None
+    )
 
     # Lock ordering top-down: triggers -> tasks -> sessions.
     if trigger_id is not None:
@@ -511,6 +628,16 @@ def fail_top_level_session_in_tx(
             company_id=company_id,
             config=config,
         )
+        if parent_task_id is not None:
+            _wake_waiting_parent_task_sessions(
+                tx,
+                parent_task_id=parent_task_id,
+                clock=clock,
+                scrubber=scrubber,
+                blob_store=blob_store,
+                company_id=company_id,
+                config=config,
+            )
         return (
             SessionYield(kind="failed", session_id=ses.session_id, reason="p3_auto_cancelled"),
             sandboxes,
