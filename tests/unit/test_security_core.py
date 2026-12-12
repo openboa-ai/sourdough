@@ -372,5 +372,32 @@ def test_proposals_state_machine_taste_precedents_and_bounded_expiry(
                     resolution_note=None,
                     clock=clock,
                 )
+            # Zero-valued financial action IS explicitly approvable (only None or <0 rejected).
+            zero_fin = create_proposal(
+                tx,
+                task_id=tsk_id,
+                session_id=ses_id,
+                stop_kind="financial_threshold",
+                action_kind="external_action",
+                required_role="owner",
+                summary="Zero-dollar quote",
+                proposed_action={"action_risk": "financial", "amount_micros": 0},
+                clock=clock,
+                ttl_seconds=60,
+            )
+            approved_zero = transition_proposal_human_decision(
+                tx,
+                proposal_id=zero_fin.proposal_id,
+                decision="approved",
+                expected_payload_sha256=zero_fin.payload_sha256,
+                caller_role="owner",
+                member_id=mem_id,
+                device_id=dev_id,
+                signed_envelope_json='{"decision":"approved"}',
+                signature_ed25519="sig_test_b64u",
+                resolution_note=None,
+                clock=clock,
+            )
+            assert approved_zero.status == "approved"
     finally:
         db.close()

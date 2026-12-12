@@ -415,11 +415,11 @@ def _enforce_role_and_action_guards(
     if decision == "approved" and prop.action_kind == "external_action":
         action = _parse_proposed_external_action(prop.proposed_action_json)
         if action.action_risk == "financial" and (
-            action.amount_micros is None or action.amount_micros <= 0
+            action.amount_micros is None or action.amount_micros < 0
         ):
             raise ValidationError(
                 "financial_amount_required",
-                "Financial action missing positive amount_micros cannot be approved; steer/reject.",
+                "Financial action missing non-negative amount_micros cannot be approved.",
             )
 
 
