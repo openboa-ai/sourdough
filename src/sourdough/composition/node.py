@@ -708,6 +708,10 @@ class SourdoughNode:
         self._stop_event.clear()
         self._bg_task = asyncio.create_task(self._run_supervisor_loop())
 
+    def request_shutdown(self) -> None:
+        """Halt supervisor admission immediately when termination signal arrives."""
+        self._stop_event.set()
+
     async def _release_remaining_sessions_on_shutdown(self, mounted: MountedCompany) -> None:
         now_iso = format_utc(self._clock.now_utc())
         sbx_ids: list[str] = []
