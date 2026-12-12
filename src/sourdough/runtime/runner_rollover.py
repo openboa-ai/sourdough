@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import TYPE_CHECKING, Final
 
 from sourdough.foundation.clock import Clock, format_utc
@@ -21,15 +22,17 @@ from sourdough.runtime.sessions import (
     create_session,
     get_session,
     list_all_session_events,
+    park_session_queued,
     transition_session_terminal,
 )
+from sourdough.security.budget import CONTENTION_DEFERRAL_WAIT_SPEC_JSON
 from sourdough.security.proposals import create_proposal
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from sourdough.foundation.config import RuntimeConfig
-    from sourdough.foundation.ports import GitProvider, SandboxProvider
+    from sourdough.foundation.ports import BlobStore, GitProvider, SandboxProvider
     from sourdough.foundation.scrubbing import SecretScrubber
     from sourdough.foundation.types import JsonValue
     from sourdough.platform.db.runtime import CompanyDatabase, SqlWriteHandle
@@ -38,6 +41,7 @@ _AFFIRMATIVE_TOOL_PROGRESS_STATUSES: Final[frozenset[str]] = frozenset(
     {"ok", "succeeded", "completed", "confirmed", "ready"}
 )
 _DEFAULT_TRIGGER_BREAKER_THRESHOLD: Final[int] = 5
+_CONTENTION_BACKOFF_SECONDS: Final[int] = 5
 
 
 def _effective_session_max_cost_micros(ses: SessionRecord, default_max: int) -> int:
@@ -61,13 +65,17 @@ def _effective_session_max_duration_ms(ses: SessionRecord, default_wall_clock_se
     return default_ms
 
 
-def _task_tree_spend_micros(tx: SqlWriteHandle, task_id: str) -> int:
+def _task_tree_spend_breakdown(tx: SqlWriteHandle, task_id: str) -> tuple[int, int]:
+    """Return `(settled_micros, reserved_micros)` summed across all sessions of a task."""
     spend_row = tx.fetchone(
-        "SELECT COALESCE(SUM(cost_micros + active_reservation_micros), 0) AS s "
+        "SELECT COALESCE(SUM(cost_micros), 0) AS settled, "
+        "COALESCE(SUM(active_reservation_micros), 0) AS reserved "
         "FROM sessions WHERE task_id = ?;",
         (task_id,),
     )
-    return int(spend_row["s"] or 0) if spend_row is not None else 0
+    if spend_row is None:
+        return 0, 0
+    return int(spend_row["settled"] or 0), int(spend_row["reserved"] or 0)
 
 
 def _session_start_head_sha(
@@ -136,7 +144,8 @@ def can_perform_shift_rollover(
         return False
 
     company = get_company(tx)
-    if _task_tree_spend_micros(tx, ses.task_id) >= company.policy.max_task_cost_micros:
+    settled_micros, reserved_micros = _task_tree_spend_breakdown(tx, ses.task_id)
+    if settled_micros + reserved_micros >= company.policy.max_task_cost_micros:
         return False
 
     return _has_verified_forward_progress(tx, ses=ses, head_sha=head_sha)
@@ -170,10 +179,12 @@ def _collect_open_work(
         max_rows=20,
     )
     ea_page = tx.fetch_bounded(
-        "SELECT external_action_id, action_risk, status FROM external_actions "
-        "WHERE session_id = ? AND status IN ('held', 'executing', 'unknown') "
-        "ORDER BY created_at ASC;",
-        (ses.session_id,),
+        "SELECT ea.external_action_id, ea.action_risk, ea.status "
+        "FROM external_actions ea "
+        "JOIN sessions s ON ea.session_id = s.session_id "
+        "WHERE s.task_id = ? AND ea.status IN ('held', 'executing', 'unknown') "
+        "ORDER BY ea.created_at ASC;",
+        (ses.task_id,),
         max_rows=20,
     )
     items = [
@@ -246,6 +257,9 @@ def perform_shift_rollover_in_tx(
     trace_id: str,
     clock: Clock,
     scrubber: SecretScrubber | None = None,
+    blob_store: BlobStore | None = None,
+    company_id: str | None = None,
+    config: RuntimeConfig | None = None,
 ) -> tuple[SessionRecord, tuple[str, ...]]:
     """Persist `shift_handoff` compaction, complete old session, and queue continuation session."""
     task_row = tx.fetchone(
@@ -304,7 +318,7 @@ def perform_shift_rollover_in_tx(
         require_running=True,
         scrubber=scrubber,
     )
-    _, sandboxes_to_destroy = transition_session_terminal(
+    _, sandboxes_to_destroy = _terminate_session_with_bounds(
         tx,
         session_id=ses.session_id,
         target_status="completed",
@@ -312,6 +326,9 @@ def perform_shift_rollover_in_tx(
         clock=clock,
         expected_lease_epoch=lease_epoch,
         scrubber=scrubber,
+        blob_store=blob_store,
+        company_id=company_id,
+        config=config,
     )
     untrusted_hit = tx.fetchone(
         "SELECT 1 AS h FROM session_events "
@@ -407,6 +424,48 @@ def _find_active_root_session(tx: SqlWriteHandle, task_id: str) -> SessionRecord
     return get_session(tx, str(row["session_id"])) if row is not None else None
 
 
+def _terminate_session_with_bounds(
+    tx: SqlWriteHandle,
+    *,
+    session_id: str,
+    target_status: str,
+    trace_id: str,
+    clock: Clock,
+    expected_lease_epoch: int | None,
+    scrubber: SecretScrubber | None = None,
+    blob_store: BlobStore | None = None,
+    company_id: str | None = None,
+    config: RuntimeConfig | None = None,
+) -> tuple[SessionRecord, tuple[str, ...]]:
+    """Invoke `transition_session_terminal` threading configured blob and child-result bounds."""
+    if config is not None:
+        return transition_session_terminal(
+            tx,
+            session_id=session_id,
+            target_status="completed" if target_status == "completed" else "failed",
+            trace_id=trace_id,
+            clock=clock,
+            expected_lease_epoch=expected_lease_epoch,
+            max_child_result_bytes=config.max_child_result_bytes,
+            max_blob_bytes=config.max_blob_bytes,
+            max_company_blob_bytes=config.max_company_blob_bytes,
+            scrubber=scrubber,
+            blob_store=blob_store,
+            company_id=company_id,
+        )
+    return transition_session_terminal(
+        tx,
+        session_id=session_id,
+        target_status="completed" if target_status == "completed" else "failed",
+        trace_id=trace_id,
+        clock=clock,
+        expected_lease_epoch=expected_lease_epoch,
+        scrubber=scrubber,
+        blob_store=blob_store,
+        company_id=company_id,
+    )
+
+
 def fail_top_level_session_in_tx(
     tx: SqlWriteHandle,
     *,
@@ -416,6 +475,9 @@ def fail_top_level_session_in_tx(
     trace_id: str,
     clock: Clock,
     scrubber: SecretScrubber | None = None,
+    blob_store: BlobStore | None = None,
+    company_id: str | None = None,
+    config: RuntimeConfig | None = None,
 ) -> tuple[SessionYield, tuple[str, ...]]:
     """Auto-cancel P3 learning tasks cleanly or escalate non-P3 tasks to `deadlock_retry`."""
     now_iso = format_utc(clock.now_utc())
@@ -437,7 +499,7 @@ def fail_top_level_session_in_tx(
             "version = version + 1, updated_at = ? WHERE task_id = ?;",
             (now_iso, now_iso, ses.task_id),
         )
-        _, sandboxes = transition_session_terminal(
+        _, sandboxes = _terminate_session_with_bounds(
             tx,
             session_id=ses.session_id,
             target_status="failed",
@@ -445,6 +507,9 @@ def fail_top_level_session_in_tx(
             clock=clock,
             expected_lease_epoch=lease_epoch,
             scrubber=scrubber,
+            blob_store=blob_store,
+            company_id=company_id,
+            config=config,
         )
         return (
             SessionYield(kind="failed", session_id=ses.session_id, reason="p3_auto_cancelled"),
@@ -456,7 +521,7 @@ def fail_top_level_session_in_tx(
         "WHERE task_id = ?;",
         (now_iso, ses.task_id),
     )
-    _, sandboxes = transition_session_terminal(
+    _, sandboxes = _terminate_session_with_bounds(
         tx,
         session_id=ses.session_id,
         target_status="failed",
@@ -464,6 +529,9 @@ def fail_top_level_session_in_tx(
         clock=clock,
         expected_lease_epoch=lease_epoch,
         scrubber=scrubber,
+        blob_store=blob_store,
+        company_id=company_id,
+        config=config,
     )
     prop = create_proposal(
         tx,
@@ -496,6 +564,9 @@ def fail_task_tree_budget_exhausted_in_tx(
     trace_id: str,
     clock: Clock,
     scrubber: SecretScrubber | None = None,
+    blob_store: BlobStore | None = None,
+    company_id: str | None = None,
+    config: RuntimeConfig | None = None,
 ) -> tuple[SessionYield, tuple[str, ...]]:
     """Fail the active root session (cascading all descendants) on shared task-tree exhaustion."""
     if ses.parent_session_id is None:
@@ -507,6 +578,9 @@ def fail_task_tree_budget_exhausted_in_tx(
             trace_id=trace_id,
             clock=clock,
             scrubber=scrubber,
+            blob_store=blob_store,
+            company_id=company_id,
+            config=config,
         )
     root = _find_active_root_session(tx, ses.task_id)
     if root is not None:
@@ -518,8 +592,11 @@ def fail_task_tree_budget_exhausted_in_tx(
             trace_id=trace_id,
             clock=clock,
             scrubber=scrubber,
+            blob_store=blob_store,
+            company_id=company_id,
+            config=config,
         )
-    _, sandboxes = transition_session_terminal(
+    _, sandboxes = _terminate_session_with_bounds(
         tx,
         session_id=ses.session_id,
         target_status="failed",
@@ -527,6 +604,9 @@ def fail_task_tree_budget_exhausted_in_tx(
         clock=clock,
         expected_lease_epoch=lease_epoch,
         scrubber=scrubber,
+        blob_store=blob_store,
+        company_id=company_id,
+        config=config,
     )
     return SessionYield(
         kind="failed", session_id=ses.session_id, reason="task_budget_exhausted"
@@ -548,6 +628,7 @@ async def check_ceilings_or_rollover(
     had_thrash: bool,
     trace_id: str,
     scrubber: SecretScrubber | None = None,
+    blob_store: BlobStore | None = None,
 ) -> SessionYield | None:
     """Enforce task-tree/session cost, turn/wall/thrash ceilings, grace turns, or rollover."""
     with db.read_conn() as ro:
@@ -563,7 +644,8 @@ async def check_ceilings_or_rollover(
         if ses.status != "running" or ses.lease_epoch != lease_epoch:
             return SessionYield(kind="paused", session_id=session_id, reason="lease_lost")
         company = get_company(tx)
-        if _task_tree_spend_micros(tx, ses.task_id) >= company.policy.max_task_cost_micros:
+        settled_task_micros, reserved_task_micros = _task_tree_spend_breakdown(tx, ses.task_id)
+        if settled_task_micros >= company.policy.max_task_cost_micros:
             outcome, sandboxes_to_destroy = fail_task_tree_budget_exhausted_in_tx(
                 tx,
                 ses=ses,
@@ -571,6 +653,30 @@ async def check_ceilings_or_rollover(
                 trace_id=trace_id,
                 clock=clock,
                 scrubber=scrubber,
+                blob_store=blob_store,
+                company_id=company_id,
+                config=config,
+            )
+        elif settled_task_micros + reserved_task_micros >= company.policy.max_task_cost_micros:
+            defer_until = format_utc(
+                clock.now_utc() + timedelta(seconds=_CONTENTION_BACKOFF_SECONDS)
+            )
+            park_session_queued(
+                tx,
+                session_id=ses.session_id,
+                expected_lease_epoch=lease_epoch,
+                clock=clock,
+                not_before_at=defer_until,
+            )
+            tx.execute(
+                "UPDATE sessions SET wait_spec_json = ? WHERE session_id = ?;",
+                (CONTENTION_DEFERRAL_WAIT_SPEC_JSON, ses.session_id),
+            )
+            sandboxes_to_destroy = (ses.sandbox_id,) if ses.sandbox_id is not None else ()
+            outcome = SessionYield(
+                kind="contention_backoff",
+                session_id=session_id,
+                reason="temporary_reservation_contention",
             )
         else:
             eff_max_cost = _effective_session_max_cost_micros(ses, limits.max_session_cost_micros)
@@ -585,7 +691,7 @@ async def check_ceilings_or_rollover(
                 return None
 
             if ses.parent_session_id is not None:
-                _, sandboxes_to_destroy = transition_session_terminal(
+                _, sandboxes_to_destroy = _terminate_session_with_bounds(
                     tx,
                     session_id=session_id,
                     target_status="failed",
@@ -593,6 +699,9 @@ async def check_ceilings_or_rollover(
                     clock=clock,
                     expected_lease_epoch=lease_epoch,
                     scrubber=scrubber,
+                    blob_store=blob_store,
+                    company_id=company_id,
+                    config=config,
                 )
                 reason = "child_cost_ceiling" if over_cost else "child_ceiling"
                 outcome = SessionYield(kind="failed", session_id=session_id, reason=reason)
@@ -634,6 +743,9 @@ async def check_ceilings_or_rollover(
                         trace_id=trace_id,
                         clock=clock,
                         scrubber=scrubber,
+                        blob_store=blob_store,
+                        company_id=company_id,
+                        config=config,
                     )
                     outcome = SessionYield(
                         kind="rolled_over",
@@ -650,6 +762,9 @@ async def check_ceilings_or_rollover(
                         trace_id=trace_id,
                         clock=clock,
                         scrubber=scrubber,
+                        blob_store=blob_store,
+                        company_id=company_id,
+                        config=config,
                     )
             else:
                 reason = (
@@ -665,6 +780,9 @@ async def check_ceilings_or_rollover(
                     trace_id=trace_id,
                     clock=clock,
                     scrubber=scrubber,
+                    blob_store=blob_store,
+                    company_id=company_id,
+                    config=config,
                 )
 
     for sbx in sandboxes_to_destroy:
