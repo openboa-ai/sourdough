@@ -88,11 +88,13 @@ def test_bootstrap_and_company_tunnel_scope_and_promotion_predicates() -> None:
     assert is_device_authenticated_company_exchange(cid, health_req, ok_resp) is False
     assert is_authenticated_bootstrap_exchange(health_req, ok_resp) is False
 
-    # Unauthenticated endpoints (/pair, /recover, /webhook) NEVER promote!
+    # Unauthenticated endpoints (/pair, /recover, /webhook), even percent-encoded, never promote!
     for path in (
         f"/api/v1/companies/{cid}/pair",
+        f"/api/v1/companies/{cid}/%70air",
         f"/api/v1/companies/{cid}/recover",
         f"/api/v1/companies/{cid}/connectors/gh/webhook",
+        f"/api/v1/companies/{cid}/connectors/gh/%77ebhook",
     ):
         req = json.dumps({"method": "POST", "path": path, "headers": signed_headers}).encode(
             "utf-8"
@@ -237,5 +239,88 @@ def test_empty_host_bootstrap_relay_attaches_and_detaches_on_mount(tmp_path: Pat
 
         await mgr.shutdown(drain_seconds=1.0)
         db.close()
+
+    asyncio.run(_run())
+
+
+def test_purge_shutdown_and_self_reconfigure_do_not_leak_or_deadlock(tmp_path: Path) -> None:
+    """Verify detach-then-shutdown closes transports and in-tunnel relay swap never deadlocks."""
+    cfg = RuntimeConfig(data_dir=tmp_path, host="127.0.0.1")
+    clock = FixedClock(datetime(2026, 6, 1, 10, 0, tzinfo=UTC))
+    kp = generate_ed25519_keypair()
+    links: list[_FakeRelayLink] = []
+
+    class _FakeSupervisor:
+        def __init__(self) -> None:
+            self.transport: object = None
+
+        def set_transport(self, transport: object) -> None:
+            self.transport = transport
+
+    class _FakeMounted:
+        def __init__(self, priv: str, pub: str) -> None:
+            self.node_private_key_ed25519 = priv
+            self.node_public_key_ed25519 = pub
+            self.supervisor = _FakeSupervisor()
+
+    mounted: dict[str, MountedCompany] = {
+        "cmp_1": _FakeMounted(kp.private_key_b64u, kp.public_key_b64u),  # type: ignore[dict-item]
+    }
+    stop_ev = asyncio.Event()
+
+    async def _dial(url: str, headers: Mapping[str, str]) -> RelayLink:
+        _ = (url, headers)
+        link = _FakeRelayLink()
+        link.emit_hello()
+        links.append(link)
+        return link
+
+    mgr_holder: list[RelayLifecycleManager] = []
+
+    async def _reconfig_asgi(scope: Scope, receive: Receive, send: Send) -> None:
+        _ = (scope, receive)
+        # Reconfigure the company relay from INSIDE the active relay's own request handler!
+        await mgr_holder[0].configure_company_relay("cmp_1", "wss://relay-new.example.com/ws")
+        msg_start: Message = {
+            "type": "http.response.start",
+            "status": 200,
+            "headers": [(b"content-type", b"application/json")],
+        }
+        msg_body: Message = {"type": "http.response.body", "body": b'{"ok":true}'}
+        await send(msg_start)
+        await send(msg_body)
+
+    async def _run() -> None:
+        mgr = RelayLifecycleManager(
+            data_dir=tmp_path,
+            config=cfg,
+            clock=clock,
+            dialer=_dial,
+            mounted=mounted,
+            asgi_app_getter=lambda: _reconfig_asgi,
+            stop_event=stop_ev,
+        )
+        mgr_holder.append(mgr)
+        await mgr.configure_company_relay("cmp_1", "wss://relay-old.example.com/ws")
+        old_transport = mgr.active_company_transports["cmp_1"]
+        assert len(links) == 1
+
+        # Invoke old_transport's tunnel handler directly (simulating PUT /relay over the relay)
+        req_bytes = json.dumps(
+            {"method": "PUT", "path": "/api/v1/companies/cmp_1/relay", "headers": {}}
+        ).encode("utf-8")
+        resp_bytes = await asyncio.wait_for(
+            old_transport._tunnel_handler(req_bytes, "h" * 64),
+            timeout=1.5,
+        )
+        assert json.loads(resp_bytes.decode("utf-8"))["status_code"] == 200
+        assert mgr.active_company_transports["cmp_1"] is not old_transport
+        assert len(links) == 2
+
+        # Purge followed immediately by shutdown must still stop the detached replacement transport!
+        mgr.detach_company_for_purge("cmp_1")
+        await mgr.shutdown(drain_seconds=1.0)
+        assert links[0].closed is True
+        assert links[1].closed is True
 
     asyncio.run(_run())

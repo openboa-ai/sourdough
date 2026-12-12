@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import logging
 import os
@@ -42,6 +43,9 @@ if TYPE_CHECKING:
     from sourdough.foundation.config import RuntimeConfig
 
 _LOGGER = logging.getLogger(__name__)
+_CURRENT_RELAY_TRANSPORT: contextvars.ContextVar[E2eeRelayTransport | None] = (
+    contextvars.ContextVar("sourdough_current_relay_transport", default=None)
+)
 
 _REQUIRED_DEVICE_AUTH_HEADERS = frozenset(
     {
@@ -128,7 +132,8 @@ def is_device_authenticated_company_exchange(
     bound_path = validate_relay_tunnel_path(company_id, str(req.get("path") or ""))
     if bound_path is None:
         return False
-    parts = [seg for seg in urllib.parse.urlsplit(bound_path).path.split("/") if seg]
+    decoded_path = urllib.parse.unquote(urllib.parse.urlsplit(bound_path).path)
+    parts = [seg for seg in decoded_path.split("/") if seg]
     if (
         parts[:4] != ["api", "v1", "companies", company_id]
         or (len(parts) == 5 and parts[4] in {"pair", "recover"})
@@ -273,7 +278,9 @@ class RelayLifecycleManager:
         self._bootstrap_transport: E2eeRelayTransport | None = None
         self._bootstrap_attaching = False
         self._bootstrap_detaching = False
-        self._cleanup_tasks: set[asyncio.Task[None]] = set()
+        self._attach_tasks: set[asyncio.Task[None]] = set()
+        self._teardown_tasks: set[asyncio.Task[None]] = set()
+        self._retiring_transports: set[E2eeRelayTransport] = set()
 
     @property
     def active_company_transports(self) -> Mapping[str, E2eeRelayTransport]:
@@ -285,24 +292,55 @@ class RelayLifecycleManager:
         """Return active empty-host bootstrap relay transport, if attached."""
         return self._bootstrap_transport
 
-    def _track_task(self, coro: Coroutine[object, object, None]) -> None:
+    def _track_attach_task(self, coro: Coroutine[object, object, None]) -> None:
         task: asyncio.Task[None] = asyncio.create_task(coro)
-        self._cleanup_tasks.add(task)
-        task.add_done_callback(self._cleanup_tasks.discard)
+        self._attach_tasks.add(task)
+        task.add_done_callback(self._attach_tasks.discard)
+
+    def _track_teardown_task(self, coro: Coroutine[object, object, None]) -> None:
+        task: asyncio.Task[None] = asyncio.create_task(coro)
+        self._teardown_tasks.add(task)
+        task.add_done_callback(self._teardown_tasks.discard)
+
+    async def _stop_retiring_transport(
+        self, transport: E2eeRelayTransport, drain_seconds: float
+    ) -> None:
+        try:
+            await transport.stop(drain_seconds=drain_seconds)
+        except (SourdoughError, httpx.HTTPError, OSError, RuntimeError) as exc:
+            _LOGGER.warning("Relay transport teardown failed: %s", exc)
+        finally:
+            self._retiring_transports.discard(transport)
+
+    def _schedule_transport_stop(
+        self, transport: E2eeRelayTransport, *, drain_seconds: float
+    ) -> None:
+        self._retiring_transports.add(transport)
+        with contextlib.suppress(RuntimeError):
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(self._stop_retiring_transport(transport, drain_seconds))
+            self._teardown_tasks.add(task)
+            task.add_done_callback(self._teardown_tasks.discard)
 
     def _build_company_transport(
         self, company_id: str, mounted: MountedCompany, relay_url: str
     ) -> E2eeRelayTransport:
         promoted_frames: deque[tuple[int, str]] = deque(maxlen=64)
+        transport_holder: list[E2eeRelayTransport] = []
 
         async def _tunnel_handler(request_bytes: bytes, handshake_hash: str) -> bytes:
-            resp = await dispatch_tunnel_request(
-                asgi_app=self._asgi_app_getter(),
-                max_response_bytes=self._config.max_response_bytes,
-                company_id=company_id,
-                request_bytes=request_bytes,
-                handshake_hash=handshake_hash,
-            )
+            current = transport_holder[0] if transport_holder else None
+            token = _CURRENT_RELAY_TRANSPORT.set(current)
+            try:
+                resp = await dispatch_tunnel_request(
+                    asgi_app=self._asgi_app_getter(),
+                    max_response_bytes=self._config.max_response_bytes,
+                    company_id=company_id,
+                    request_bytes=request_bytes,
+                    handshake_hash=handshake_hash,
+                )
+            finally:
+                _CURRENT_RELAY_TRANSPORT.reset(token)
             if is_device_authenticated_company_exchange(company_id, request_bytes, resp):
                 promoted_frames.append((id(resp), sha256_hex(resp)))
             return resp
@@ -314,7 +352,7 @@ class RelayLifecycleManager:
             promoted_frames.remove(marker)
             return True
 
-        return E2eeRelayTransport(
+        transport = E2eeRelayTransport(
             relay_url=relay_url,
             node_keypair=Ed25519Keypair(
                 private_key_b64u=mounted.node_private_key_ed25519,
@@ -325,6 +363,8 @@ class RelayLifecycleManager:
             tunnel_handler=_tunnel_handler,
             session_auth_predicate=_session_auth_predicate,
         )
+        transport_holder.append(transport)
+        return transport
 
     def _build_bootstrap_transport(self, relay_url: str) -> E2eeRelayTransport:
         bootstrap_kp = load_or_create_ed25519_key(self._data_dir / "host_bootstrap.key")
@@ -366,7 +406,11 @@ class RelayLifecycleManager:
         mounted = self._mounted.get(company_id)
         existing = self._relay_transports.pop(company_id, None)
         if existing is not None:
-            await existing.stop(drain_seconds=2.0)
+            if _CURRENT_RELAY_TRANSPORT.get() is existing:
+                self._schedule_transport_stop(existing, drain_seconds=2.0)
+            else:
+                self._retiring_transports.add(existing)
+                await self._stop_retiring_transport(existing, drain_seconds=2.0)
         if mounted is not None:
             mounted.supervisor.set_transport(None)
         if self._relay_gen.get(company_id, 0) != expected_gen or self._stop_event.is_set():
@@ -385,7 +429,8 @@ class RelayLifecycleManager:
             or self._mounted.get(company_id) is not mounted
             or self._relay_urls.get(company_id) != relay_url
         ):
-            await transport.stop(drain_seconds=1.0)
+            self._retiring_transports.add(transport)
+            await self._stop_retiring_transport(transport, drain_seconds=1.0)
             return
         self._relay_transports[company_id] = transport
         mounted.supervisor.set_transport(transport)
@@ -409,11 +454,7 @@ class RelayLifecycleManager:
         self._relay_attaching.discard(company_id)
         active = self._relay_transports.pop(company_id, None)
         if active is not None:
-            with contextlib.suppress(RuntimeError):
-                loop = asyncio.get_running_loop()
-                task = loop.create_task(active.stop(drain_seconds=1.0))
-                self._cleanup_tasks.add(task)
-                task.add_done_callback(self._cleanup_tasks.discard)
+            self._schedule_transport_stop(active, drain_seconds=1.0)
 
     async def _attach_reconciled_company_relay(self, company_id: str, expected_gen: int) -> None:
         try:
@@ -453,7 +494,8 @@ class RelayLifecycleManager:
                 transport = self._build_bootstrap_transport(relay_url)
                 await transport.start()
                 if self._stop_event.is_set() or self._mounted:
-                    await transport.stop(drain_seconds=1.0)
+                    self._retiring_transports.add(transport)
+                    await self._stop_retiring_transport(transport, drain_seconds=1.0)
                     return
                 self._bootstrap_transport = transport
         except (SourdoughError, httpx.HTTPError, OSError, RuntimeError) as exc:
@@ -467,9 +509,8 @@ class RelayLifecycleManager:
                 existing = self._bootstrap_transport
                 self._bootstrap_transport = None
                 if existing is not None:
-                    await existing.stop(drain_seconds=2.0)
-        except (SourdoughError, httpx.HTTPError, OSError, RuntimeError) as exc:
-            _LOGGER.warning("Bootstrap relay detach failed: %s", exc)
+                    self._retiring_transports.add(existing)
+                    await self._stop_retiring_transport(existing, drain_seconds=2.0)
         finally:
             self._bootstrap_detaching = False
 
@@ -484,12 +525,12 @@ class RelayLifecycleManager:
                 and not self._stop_event.is_set()
             ):
                 self._bootstrap_attaching = True
-                self._track_task(self._attach_bootstrap_relay(bootstrap_url))
+                self._track_attach_task(self._attach_bootstrap_relay(bootstrap_url))
             return
 
         if self._bootstrap_transport is not None and not self._bootstrap_detaching:
             self._bootstrap_detaching = True
-            self._track_task(self._detach_bootstrap_relay())
+            self._track_teardown_task(self._detach_bootstrap_relay())
 
         for cid, mounted in list(self._mounted.items()):
             if cid in self._relay_transports or cid in self._relay_attaching:
@@ -499,25 +540,36 @@ class RelayLifecycleManager:
                 relay_url = get_company(ro).relay_url
             if relay_url:
                 self._relay_attaching.add(cid)
-                self._track_task(self._attach_reconciled_company_relay(cid, expected_gen))
+                self._track_attach_task(self._attach_reconciled_company_relay(cid, expected_gen))
 
     async def shutdown(self, *, drain_seconds: float) -> None:
-        """Stop bootstrap & company relay transports and settle pending relay tasks cleanly."""
+        """Stop bootstrap & company relay transports and let pending teardowns finish cleanly."""
         self._stop_event.set()
-        for pending in list(self._cleanup_tasks):
+        step_timeout = min(drain_seconds, 2.0)
+        for pending in list(self._attach_tasks):
             pending.cancel()
-        if self._cleanup_tasks:
+        if self._attach_tasks:
             with contextlib.suppress(TimeoutError, asyncio.CancelledError):
                 await asyncio.wait_for(
-                    asyncio.gather(*list(self._cleanup_tasks), return_exceptions=True),
-                    timeout=min(drain_seconds, 2.0),
+                    asyncio.gather(*list(self._attach_tasks), return_exceptions=True),
+                    timeout=step_timeout,
                 )
-            self._cleanup_tasks.clear()
+            self._attach_tasks.clear()
         if self._bootstrap_transport is not None:
             existing_boot = self._bootstrap_transport
             self._bootstrap_transport = None
-            await existing_boot.stop(drain_seconds=min(drain_seconds, 2.0))
+            await existing_boot.stop(drain_seconds=step_timeout)
         for transport in list(self._relay_transports.values()):
-            await transport.stop(drain_seconds=min(drain_seconds, 2.0))
+            await transport.stop(drain_seconds=step_timeout)
         self._relay_transports.clear()
         self._relay_urls.clear()
+        if self._teardown_tasks:
+            with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+                await asyncio.wait_for(
+                    asyncio.gather(*list(self._teardown_tasks), return_exceptions=True),
+                    timeout=step_timeout,
+                )
+        for retiring in list(self._retiring_transports):
+            await self._stop_retiring_transport(retiring, drain_seconds=step_timeout)
+        self._teardown_tasks.clear()
+        self._retiring_transports.clear()
