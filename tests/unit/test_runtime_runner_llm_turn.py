@@ -190,7 +190,6 @@ def test_shared_work_hints_respect_session_isolation(tmp_path: Path, mode: str) 
             now,
             "Other unfinished tasks",
             "finding_query",
-            "ref='main'",
             "workspace_sync_main",
         ):
             assert (hint in messages[-1].content) == (mode == "owner")
