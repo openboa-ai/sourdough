@@ -23,6 +23,11 @@ if TYPE_CHECKING:
 
 _MAX_PENDING: Final = 1024
 _MAX_PENDING_BYTES: Final = 16 * 1024 * 1024
+_MAX_PENDING_PER_TRIGGER: Final = 256
+_MAX_PENDING_BYTES_PER_TRIGGER: Final = 4 * 1024 * 1024
+_MAX_PENDING_PER_SOURCE: Final = 256
+_MAX_PENDING_BYTES_PER_SOURCE: Final = 4 * 1024 * 1024
+_MAX_RETAINED_BYTES: Final = 64 * 1024 * 1024
 _BATCH_SIZE: Final = 4
 _BATCH_BYTES: Final = 16 * 1024
 _HEADER: Final = (
@@ -41,19 +46,72 @@ class InputBatch:
     text: str
 
 
+def _reap_terminal_retained_inputs(
+    tx: SqlWriteHandle, *, needed_bytes: int, current_retained_bytes: int
+) -> int:
+    """Reap oldest delivered inputs from terminal tasks until total retained storage fits."""
+    retained = current_retained_bytes
+    while retained + needed_bytes > _MAX_RETAINED_BYTES:
+        candidates = tx.fetch_bounded(
+            "SELECT i.input_id, length(CAST(i.body AS BLOB)) AS size "
+            "FROM trigger_inputs i JOIN tasks t ON t.task_id = i.delivered_task_id "
+            "WHERE i.delivered_task_id IS NOT NULL AND t.status IN ('done', 'cancelled') "
+            "ORDER BY i.input_id ASC;",
+            max_rows=200,
+        ).items
+        if not candidates:
+            break
+        reap_ids: list[int] = []
+        for row in candidates:
+            reap_ids.append(int(row["input_id"] or 0))
+            retained -= int(row["size"] or 0)
+            if retained + needed_bytes <= _MAX_RETAINED_BYTES:
+                break
+        placeholders = ",".join("?" for _ in reap_ids)
+        tx.execute(
+            f"DELETE FROM trigger_inputs WHERE input_id IN ({placeholders});",
+            tuple(reap_ids),
+        )
+    return retained
+
+
 def store_trigger_input(
     tx: SqlWriteHandle, *, trigger_id: str, source: str, body: str, now_iso: str
 ) -> None:
-    """Store one scrubbed input within the company's shared backlog limit."""
+    """Store one scrubbed input within partitioned per-trigger, per-source, and retained caps."""
+    body_bytes = len(body.encode())
     usage = tx.fetchone(
-        "SELECT COUNT(*) AS n, SUM(length(CAST(body AS BLOB))) AS size "
-        "FROM trigger_inputs WHERE delivered_task_id IS NULL;"
+        "SELECT COUNT(*) AS n, COALESCE(SUM(length(CAST(body AS BLOB))), 0) AS size, "
+        "COALESCE(SUM(CASE WHEN trigger_id = ? THEN 1 ELSE 0 END), 0) AS trigger_n, "
+        "COALESCE(SUM(CASE WHEN trigger_id = ? THEN length(CAST(body AS BLOB)) ELSE 0 END), 0) "
+        "AS trigger_size, "
+        "COALESCE(SUM(CASE WHEN source = ? THEN 1 ELSE 0 END), 0) AS source_n, "
+        "COALESCE(SUM(CASE WHEN source = ? THEN length(CAST(body AS BLOB)) ELSE 0 END), 0) "
+        "AS source_size "
+        "FROM trigger_inputs WHERE delivered_task_id IS NULL;",
+        (trigger_id, trigger_id, source, source),
     )
     if usage and (
         int(usage["n"] or 0) >= _MAX_PENDING
-        or int(usage["size"] or 0) + len(body.encode()) > _MAX_PENDING_BYTES
+        or int(usage["size"] or 0) + body_bytes > _MAX_PENDING_BYTES
+        or int(usage["trigger_n"] or 0) >= _MAX_PENDING_PER_TRIGGER
+        or int(usage["trigger_size"] or 0) + body_bytes > _MAX_PENDING_BYTES_PER_TRIGGER
+        or int(usage["source_n"] or 0) >= _MAX_PENDING_PER_SOURCE
+        or int(usage["source_size"] or 0) + body_bytes > _MAX_PENDING_BYTES_PER_SOURCE
     ):
         raise RateLimitError("event_backlog_full", "Pending event storage is full. Retry later.")
+    retained_row = tx.fetchone(
+        "SELECT COALESCE(SUM(length(CAST(body AS BLOB))), 0) AS size FROM trigger_inputs;"
+    )
+    retained_bytes = int(retained_row["size"] or 0) if retained_row else 0
+    if retained_bytes + body_bytes > _MAX_RETAINED_BYTES:
+        retained_bytes = _reap_terminal_retained_inputs(
+            tx, needed_bytes=body_bytes, current_retained_bytes=retained_bytes
+        )
+        if retained_bytes + body_bytes > _MAX_RETAINED_BYTES:
+            raise RateLimitError(
+                "event_storage_full", "Retained event storage is full. Retry later."
+            )
     tx.execute(
         "INSERT INTO trigger_inputs(trigger_id,source,received_at,body) VALUES (?,?,?,?);",
         (trigger_id, source, now_iso, body),
