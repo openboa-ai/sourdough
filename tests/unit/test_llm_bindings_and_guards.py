@@ -559,7 +559,7 @@ async def test_cli_web_search_never_steals_cross_provider_env_and_escape_survive
             company_sink=runner2._company_sink,
             usage_unknown=True,
             llm_err=CliToolEscapeError(
-                "escaped", observed_event="cmd: curl -H dynamic-company-secret-token-xyz"
+                "escaped", observed_event=("p" * 185) + "dynamic-company-secret-token-xyz"
             ),
             scrubber=m2.scrubber,
         )
@@ -573,10 +573,10 @@ async def test_cli_web_search_never_steals_cross_provider_env_and_escape_survive
                 ("security.cli_tool_escape_blocked",),
             )
             assert aud is not None
-            assert "dynamic-company-secret-token-xyz" not in str(aud["details_json"])
+            assert "dynamic-company" not in str(aud["details_json"])
             findings = list_findings(ro).items
             assert any(f.dedupe_key == f"critical:cli_tool_escape:{s2}" for f in findings)
-            assert all("dynamic-company-secret-token-xyz" not in f.summary for f in findings)
+            assert all("dynamic-company" not in f.summary for f in findings)
     finally:
         await node2.graceful_shutdown()
 

@@ -180,5 +180,5 @@ class CliToolEscapeError(SourdoughError):
             remediation=remediation,
             http_status=403,
             retryable=False,
-            details={"usage_unknown": True, "observed_event": observed_event[:200]},
+            details={"usage_unknown": True, "observed_event": observed_event},
         )
