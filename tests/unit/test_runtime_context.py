@@ -632,3 +632,134 @@ def test_events_to_messages_orders_resumed_tool_result_before_proposal_resolutio
     block_types = [b["type"] for b in blocks if isinstance(b, dict)]
     assert block_types[0] == "tool_result"
     assert block_types[1:] == ["text", "text"]
+
+
+def test_context_turn1_base_diff_and_universal_turns_remaining_meter() -> None:
+    """Turn 1 surfaces `main` diffs since task start and meter always reports `turns_remaining`."""
+    from sourdough.runtime.context import WorkSnapshot
+
+    v1, v2 = "1" * 40, "2" * 40
+    git = _StubGit(
+        files={},
+        head_commit=v2,
+        snapshots={
+            v1: {"workspace/bulletins/B1.md": b"batch 1"},
+            v2: {"workspace/bulletins/B1.md": b"batch 1", "workspace/bulletins/B2.md": b"batch 2"},
+        },
+    )
+    work = WorkSnapshot(base_commit_sha=v1, other_work=False, recent_open_findings=False)
+    # 1. Ordinary top-level Turn 1 sees changed paths since task start + universal turns_remaining.
+    top_turn1 = assemble_session_messages(
+        company_id="cmp_1",
+        session=replace(_make_session(scope="standard"), turn_count=0),
+        agent_slug="ops",
+        agent_role_summary="Ops",
+        events=(),
+        git=git,  # type: ignore[arg-type]
+        connectors=(),
+        recent_proposals=(),
+        config=RuntimeConfig(),
+        now_utc_iso="2026-12-01T12:00:00.000000Z",
+        pinned_main_sha=v2,
+        work=work,
+        max_turns=10,
+    )
+    assert "Batch independent read-only tool calls in parallel" in top_turn1[0].content
+    assert "turns_remaining=10/10" in top_turn1[-1].content
+    assert "Low turn budget" not in top_turn1[-1].content
+    assert "(changed since task start)" in top_turn1[-1].content
+    assert "workspace/bulletins/B2.md" in top_turn1[-1].content
+    assert f"workspace_diff base_ref={v1} head_ref={v2}" in top_turn1[-1].content
+
+    # 2. Low-budget warning fires strictly on top-level sessions with <= 2 turns left.
+    top_low = assemble_session_messages(
+        company_id="cmp_1",
+        session=replace(_make_session(scope="standard"), turn_count=8),
+        agent_slug="ops",
+        agent_role_summary="Ops",
+        events=(),
+        git=git,  # type: ignore[arg-type]
+        connectors=(),
+        recent_proposals=(),
+        config=RuntimeConfig(),
+        now_utc_iso="2026-12-01T12:00:00.000000Z",
+        pinned_main_sha=v2,
+        work=work,
+        max_turns=10,
+    )
+    assert top_turn1[0].content == top_low[0].content  # Static KV-cache prefix stays identical.
+    assert "turns_remaining=2/10" in top_low[-1].content
+    assert "Low turn budget (2 left including this reply)" in top_low[-1].content
+
+    # 3. Grace turn (turn_count >= eff_max) must NOT emit contradictory `0 left` finalize nudge.
+    top_grace = assemble_session_messages(
+        company_id="cmp_1",
+        session=replace(_make_session(scope="standard"), turn_count=10),
+        agent_slug="ops",
+        agent_role_summary="Ops",
+        events=(),
+        git=git,  # type: ignore[arg-type]
+        connectors=(),
+        recent_proposals=(),
+        config=RuntimeConfig(),
+        now_utc_iso="2026-12-01T12:00:00.000000Z",
+        pinned_main_sha=v2,
+        work=work,
+        max_turns=10,
+    )
+    assert "turns_remaining=0/10" in top_grace[-1].content
+    assert "Low turn budget" not in top_grace[-1].content
+
+    # 4. Identical trees (e.g., commit + revert) suppress empty `Changed paths []` noise.
+    v3 = "3" * 40
+    git_reverted = _StubGit(
+        files={},
+        head_commit=v3,
+        snapshots={
+            v1: {"workspace/bulletins/B1.md": b"batch 1"},
+            v3: {"workspace/bulletins/B1.md": b"batch 1"},
+        },
+    )
+    top_reverted = assemble_session_messages(
+        company_id="cmp_1",
+        session=replace(_make_session(scope="standard"), turn_count=0),
+        agent_slug="ops",
+        agent_role_summary="Ops",
+        events=(),
+        git=git_reverted,  # type: ignore[arg-type]
+        connectors=(),
+        recent_proposals=(),
+        config=RuntimeConfig(),
+        now_utc_iso="2026-12-01T12:00:00.000000Z",
+        pinned_main_sha=v3,
+        work=work,
+        max_turns=10,
+    )
+    assert "Changed paths" not in top_reverted[-1].content
+    assert "workspace_diff" not in top_reverted[-1].content
+
+    # 5. fresh_context child omits Turn-1 diff, WorkSnapshot notice, & honors limits_json max_turns.
+    fresh_child = assemble_session_messages(
+        company_id="cmp_1",
+        session=replace(
+            _make_session(scope="read_only", fresh_context=True, limits_json='{"max_turns": 4}'),
+            parent_session_id="ses_parent",
+            turn_count=3,
+        ),
+        agent_slug="ops",
+        agent_role_summary="Ops",
+        events=(),
+        git=git,  # type: ignore[arg-type]
+        connectors=(),
+        recent_proposals=(),
+        config=RuntimeConfig(),
+        now_utc_iso="2026-12-01T12:00:00.000000Z",
+        pinned_main_sha=v2,
+        work=work,
+        max_turns=10,
+    )
+    assert "workspace_diff" not in fresh_child[-1].content
+    assert "workspace_sync_main" not in fresh_child[-1].content
+    assert "turns_remaining=1/4" in fresh_child[-1].content
+    assert "Child turns left including this reply: 1." in fresh_child[-1].content
+    assert "Low turn budget" not in fresh_child[-1].content

@@ -296,9 +296,14 @@ def _assert_follow_up(
             ]
             if case in {"edit", "combined"}:
                 assert successor.description == correction
+                assert "Published assignment: Release — Publish V1 to version.txt" in texts[0]
+                assert (
+                    f"Updated assignment ({successor.task_id}): Release — {correction}" in texts[0]
+                )
                 assert "Task updated (description)" in texts[1]
                 assert f"task_query(task_id='{successor.task_id}')" in texts[1]
             else:
+                assert "Published assignment: Release" in texts[0]
                 assert texts[1:] == [correction]
                 assert events[1].input_kind == "carried_forward"
             if case == "combined":
@@ -335,3 +340,24 @@ def _reclaim_after_expiry(
         assert reclaimed.session_id == session.session_id
         assert reclaimed.lease_epoch > session.lease_epoch
         return reclaimed
+
+
+def test_successor_opening_text_scrubs_boundary_secret_even_without_scrubber() -> None:
+    """Static credentials straddling the truncation boundary must scrub even if `scrubber=None`."""
+    from sourdough.company.task_publication import _successor_opening_text
+
+    secret = "sk" + "-ant-" + "1234567890abcdef1234567890"
+    prefix = "A" * 218
+    text = _successor_opening_text(
+        origin_task_id="tsk_orig",
+        commit_sha="a" * 40,
+        next_task_id="tsk_next",
+        submitted_title="Release",
+        submitted_description=f"{prefix} {secret} tail",
+        current_title="Release",
+        current_description="Updated scope",
+        edited=True,
+        scrubber=None,
+    )
+    assert "sk-ant-" not in text
+    assert "[REDACTED:secret]" in text
