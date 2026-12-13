@@ -802,7 +802,7 @@ def test_merge_gate_hardening_invariants(tmp_path: Path) -> None:
 
             # 2. Budget fit (500 micros -> 5s timeout) + global-check concurrent retry + teardown!
             git.create_branch(cid, t_a.git_branch, main1)
-            git.commit_tree(
+            selected_head = git.commit_tree(
                 cid,
                 t_a.git_branch,
                 main1,
@@ -840,6 +840,7 @@ def test_merge_gate_hardening_invariants(tmp_path: Path) -> None:
                 agent_id=agent_id,
                 lease_epoch=ses_a.lease_epoch,
                 summary="Merged with fit & retry",
+                expected_head_commit_sha=selected_head,
                 trace_id="trc_fit",
             )
             assert out_a.status == "merged"
@@ -1073,6 +1074,7 @@ def test_run_task_complete_recovers_landed_merge_even_when_paused_and_lease_expi
                 agent_id=agent_id,
                 lease_epoch=ses.lease_epoch,
                 summary="Recover landed commit",
+                expected_head_commit_sha="0" * 40,
                 artifact_refs=(ArtifactRef(title="Unrecorded", kind="file", path="missing.md"),),
                 trace_id="trc_land_rec_2",
             )

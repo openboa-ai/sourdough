@@ -106,7 +106,7 @@ def _workspace_and_sandbox_tools(deps: CompanyToolDependencies) -> list[Tool]:
         ),
         WorkspaceWriteTool(
             name="workspace_write",
-            description="Write, surgically edit, or delete a file on the task branch.",
+            description="Write, edit, or delete a file on the current task branch.",
             input_schema=_tool_schema(
                 {
                     "path": {"type": "string", "description": "Repository-relative file path."},
@@ -170,7 +170,10 @@ def _workspace_and_sandbox_tools(deps: CompanyToolDependencies) -> list[Tool]:
         ),
         WorkspaceDiffTool(
             name="workspace_diff",
-            description="Compute three-dot Git diff between base_ref and head_ref.",
+            description=(
+                "Compare Git revisions. Defaults to the task draft or assigned review target "
+                "against main. Use diff_digest_sha256 for peer review."
+            ),
             input_schema=_tool_schema(
                 {
                     "base_ref": {"type": "string", "description": "Base ref (default 'main')."},
@@ -210,7 +213,12 @@ def _workspace_and_sandbox_tools(deps: CompanyToolDependencies) -> list[Tool]:
         ),
         SandboxExecTool(
             name="sandbox_exec",
-            description="Run an air-gapped command inside the session's isolated sandbox.",
+            description=(
+                "Run an air-gapped command. By default edits on a writable task update the "
+                "draft even on nonzero exit. To test published main or an explicit commit "
+                "without keeping edits, pass ref. workspace and input_commit_sha identify the "
+                "Git source."
+            ),
             input_schema=_tool_schema(
                 {
                     "argv": {
@@ -224,6 +232,15 @@ def _workspace_and_sandbox_tools(deps: CompanyToolDependencies) -> list[Tool]:
                         "description": "Working directory (default /workspace).",
                     },
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 900},
+                    "ref": {
+                        "type": "string",
+                        "pattern": "^(main|[0-9a-f]{40})$",
+                        "description": (
+                            "Run a disposable copy from published 'main' or a full commit SHA, "
+                            "replacing the warm sandbox. Edits are discarded on exit. Omit ref "
+                            "for cumulative draft edits. Owner only."
+                        ),
+                    },
                     "input_blob_ids": {
                         "type": "array",
                         "description": "Optional blob IDs mounted read-only under /blobs.",
@@ -231,7 +248,10 @@ def _workspace_and_sandbox_tools(deps: CompanyToolDependencies) -> list[Tool]:
                     },
                     "export_paths": {
                         "type": "array",
-                        "description": "Optional /workspace or /tmp files to export as blobs.",
+                        "description": (
+                            "Export /workspace or /tmp files as blobs. A child returns files "
+                            "to its parent by listing their full /workspace/ paths here."
+                        ),
                         "items": {"type": "string"},
                     },
                 },
@@ -453,14 +473,23 @@ def _task_and_session_tools(deps: CompanyToolDependencies) -> list[Tool]:
         TaskCompleteTool(
             name="task_complete",
             description=(
-                "Submit the current branch to the Merge Gate. All dependent tasks must be "
+                "Submit the current task branch, including the last experiment's edits. "
+                "A summary cannot select an earlier version. All dependent tasks must be "
                 "done or cancelled. A blocked child still prevents completion."
             ),
             input_schema=_tool_schema(
                 {
                     "summary": {
                         "type": "string",
-                        "description": "Outcome summary for merge commit.",
+                        "description": "Summary. Share deliverables in artifact_refs.",
+                    },
+                    "expected_head_commit_sha": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{40}$",
+                        "description": (
+                            "On writable tasks, submit only the draft at head_commit_sha from "
+                            "workspace_diff or a write. Omit for peer review tasks."
+                        ),
                     },
                     "artifact_refs": {
                         "type": "array",
@@ -522,7 +551,10 @@ def _task_and_session_tools(deps: CompanyToolDependencies) -> list[Tool]:
         ),
         SessionSpawnChildTool(
             name="session_spawn_child",
-            description="Spawn an isolated read_only or workspace_blind child session.",
+            description=(
+                "Run a subtask in isolation. A read_only child can draft files privately "
+                "and return workspace exports via session_wait. workspace_blind cannot see files."
+            ),
             input_schema=_tool_schema(
                 {
                     "isolation_scope": {
@@ -563,7 +595,9 @@ def _task_and_session_tools(deps: CompanyToolDependencies) -> list[Tool]:
         SessionWaitTool(
             name="session_wait",
             description=(
-                "Park at $0 until the requested conditions are met. A blocked child task "
+                "Park at $0 until ready. Inspect child exports via blob_read and adopt "
+                "with workspace_adopt_export. A failed child may leave partial drafts. "
+                "A blocked child task "
                 "satisfies its wait condition even though its work is unfinished."
             ),
             input_schema=_tool_schema(

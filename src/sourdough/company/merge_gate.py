@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from sourdough.company.agents import get_agent
@@ -29,7 +30,7 @@ from sourdough.company.merge_settlement import (
 from sourdough.company.task_control import _resolve_recovered_merge_receipt
 from sourdough.company.tasks import TaskRecord, WaitOutput, get_task
 from sourdough.foundation.clock import Clock, format_utc
-from sourdough.foundation.errors import ConflictError
+from sourdough.foundation.errors import ConflictError, NotFoundError
 from sourdough.foundation.scrubbing import SecretScrubber
 from sourdough.foundation.types import (
     AgentPolicy,
@@ -50,6 +51,32 @@ if TYPE_CHECKING:
     from sourdough.foundation.ports import BlobStore, GitDiffResult, GitProvider, SandboxProvider
     from sourdough.platform.db.runtime import CompanyDatabase, SqlReadHandle, SqlWriteHandle
     from sourdough.runtime.sessions import SessionRecord
+
+
+@dataclass(frozen=True, slots=True)
+class _TaskDraft:
+    """The task head before integration and its normalized contribution."""
+
+    head: str
+    digest: str
+
+
+def _candidate_changed(expected: str, current: str, *, changes: str = "") -> ConflictError:
+    recovery = (
+        "To keep the earlier files, read them with "
+        f"workspace_read(ref='{expected}') and reapply the intended changes. "
+        if changes
+        else ""
+    )
+    return ConflictError(
+        "task_candidate_changed",
+        f"Cannot submit the selected changes from {expected}. The current draft is {current}.",
+        remediation=(
+            "Submitting the current revision would accept its changes. Inspect workspace_diff. "
+            f"{recovery}Verify the resulting draft before submitting it."
+        ),
+        details={"changes_since_selection": changes} if changes else {},
+    )
 
 
 class MergeGateService:
@@ -361,10 +388,23 @@ class MergeGateService:
             tool_call_id=tool_call_id,
         )
 
-    async def _try_step0_zero_diff_or_branch_head(
+    def _changes_since_selection(self, selected: str, current: str) -> str:
+        """Preview only a direct comparison. Missing or divergent history needs inspection."""
+        try:
+            delta = self._git.diff(self._company_id, selected, current)
+        except NotFoundError, ConflictError:
+            return ""
+        # A three-dot diff compares the two drafts only when the selection is an ancestor.
+        if delta.merge_base_sha != selected:
+            return ""
+        text = delta.unified_diff
+        return text if len(text) <= 2048 else text[:2048] + "\n[truncated]"
+
+    async def _prepare_submission(
         self,
         *,
         task: TaskRecord,
+        expected_head_commit_sha: str | None,
         session_id: str,
         agent_id: str,
         lease_epoch: int,
@@ -372,43 +412,48 @@ class MergeGateService:
         trace_id: str,
         tool_call_id: str | None = None,
         cancel_token: CancellationToken | None = None,
-    ) -> tuple[MergeGateOutcome | None, str | None]:
+    ) -> MergeGateOutcome | _TaskDraft:
         self._assert_not_cancelled(cancel_token)
         branch_head = self._git.head_sha(self._company_id, task.git_branch)
-        if branch_head is None:
-            return (
-                await self._commit_zero_diff(
-                    task=task,
-                    session_id=session_id,
-                    agent_id=agent_id,
-                    lease_epoch=lease_epoch,
-                    diff_digest_sha256=None,
-                    artifact_refs=artifact_refs,
-                    trace_id=trace_id,
-                    tool_call_id=tool_call_id,
-                    candidate_sha=None,
-                    cancel_token=cancel_token,
-                ),
-                None,
-            )
-        diff = self._git.diff(self._company_id, "main", branch_head)
-        if not diff.entries:
-            return (
-                await self._commit_zero_diff(
-                    task=task,
-                    session_id=session_id,
-                    agent_id=agent_id,
-                    lease_epoch=lease_epoch,
-                    diff_digest_sha256=diff.diff_digest_sha256,
-                    artifact_refs=artifact_refs,
-                    trace_id=trace_id,
-                    tool_call_id=tool_call_id,
-                    candidate_sha=branch_head,
-                    cancel_token=cancel_token,
-                ),
-                None,
-            )
-        return None, branch_head
+        current = branch_head or task.base_commit_sha
+        if expected_head_commit_sha is not None and expected_head_commit_sha != current:
+            changes = self._changes_since_selection(expected_head_commit_sha, current)
+            raise _candidate_changed(expected_head_commit_sha, current, changes=changes)
+        digest = None
+        if branch_head is not None:
+            diff = self._git.diff(self._company_id, "main", branch_head)
+            digest = diff.diff_digest_sha256
+            if diff.entries:
+                return _TaskDraft(branch_head, digest)
+        return await self._commit_zero_diff(
+            task=task,
+            session_id=session_id,
+            agent_id=agent_id,
+            lease_epoch=lease_epoch,
+            diff_digest_sha256=digest,
+            artifact_refs=artifact_refs,
+            trace_id=trace_id,
+            tool_call_id=tool_call_id,
+            candidate_sha=branch_head,
+            cancel_token=cancel_token,
+        )
+
+    def _check_selected_draft(
+        self, selected: _TaskDraft, candidate: GitDiffResult, artifacts: Sequence[ArtifactRef]
+    ) -> None:
+        """Allow concurrent main changes while preserving the selected contribution."""
+        if selected.digest != candidate.diff_digest_sha256:
+            raise _candidate_changed(selected.head, candidate.head_ref)
+        if selected.head == candidate.head_ref or not artifacts:
+            return
+        # The digest already covers declared files that were edited by this draft.
+        paths = {ref.path for ref in artifacts if ref.path is not None}
+        paths.difference_update(candidate.changed_paths)
+        if paths:
+            before = self._git.tree_manifest(self._company_id, selected.head)
+            after = self._git.tree_manifest(self._company_id, candidate.head_ref)
+            if [e for e in before if e.path in paths] != [e for e in after if e.path in paths]:
+                raise _candidate_changed(selected.head, candidate.head_ref)
 
     def _reject_diff_gate_failures(
         self,
@@ -574,6 +619,7 @@ class MergeGateService:
         self,
         *,
         task: TaskRecord,
+        selected: _TaskDraft | None,
         session_id: str,
         agent_id: str,
         agent_name: str,
@@ -607,6 +653,8 @@ class MergeGateService:
         if candidate_sha is None:
             return conflict_out, 1
         diff = self._git.diff(self._company_id, pinned_main, candidate_sha)
+        if selected is not None:
+            self._check_selected_draft(selected, diff, artifact_refs)
         if not diff.entries:
             zero_out = await self._commit_zero_diff(
                 task=task,
@@ -727,6 +775,7 @@ class MergeGateService:
         agent_id: str,
         lease_epoch: int,
         summary: str,
+        expected_head_commit_sha: str | None = None,
         artifact_refs: Sequence[ArtifactRef] = (),
         trace_id: str,
         tool_call_id: str | None = None,
@@ -751,8 +800,9 @@ class MergeGateService:
                 lease_epoch=lease_epoch,
             )
         )
-        fast_outcome, branch_head = await self._try_step0_zero_diff_or_branch_head(
+        draft = await self._prepare_submission(
             task=task,
+            expected_head_commit_sha=expected_head_commit_sha,
             session_id=session_id,
             agent_id=agent_id,
             lease_epoch=lease_epoch,
@@ -761,13 +811,16 @@ class MergeGateService:
             tool_call_id=tool_call_id,
             cancel_token=cancel_token,
         )
-        if fast_outcome is not None or branch_head is None:
-            return fast_outcome or MergeGateOutcome(status="zero_diff")
+        if isinstance(draft, MergeGateOutcome):
+            return draft
 
         remaining_cas = max(1, self._config.max_cas_retries)
-        cur_branch_head: str | None = branch_head
+        selected = draft if expected_head_commit_sha is not None else None
+        cur_branch_head: str | None = draft.head
         while remaining_cas > 0:
             if cur_branch_head is None:
+                if selected is not None:
+                    raise _candidate_changed(selected.head, task.base_commit_sha)
                 return await self._commit_zero_diff(
                     task=task,
                     session_id=session_id,
@@ -782,6 +835,7 @@ class MergeGateService:
                 )
             outcome, used = await self._attempt_autonomous_merge_round(
                 task=task,
+                selected=selected,
                 session_id=session_id,
                 agent_id=agent_id,
                 agent_name=agent_name,

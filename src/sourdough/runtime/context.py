@@ -325,8 +325,8 @@ class WorkSnapshot:
             parts.append("Open findings: finding_query")
         if self.base_commit_sha and main and self.base_commit_sha != main:
             parts.append(
-                "Main changed since task start. Branch results may differ. "
-                "workspace_sync_main updates your draft with current main."
+                "Main changed since task start. sandbox_exec(ref='main') tests published files; "
+                "workspace_sync_main updates your draft."
             )
         return "\n" + " · ".join(parts)
 

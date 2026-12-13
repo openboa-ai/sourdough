@@ -877,7 +877,7 @@ def test_sandbox_budget_fitting_recovery_commit_and_contention_parking(tmp_path:
                     (ses.session_id,),
                 )
             with pytest.raises(ConflictError) as exh:
-                await sbx_tool.execute(ctx, {"argv": ["echo", "over"]})
+                await sbx_tool.execute(ctx, {"argv": ["echo", "over"], "ref": "main"})
             assert exh.value.code == "company_daily_exhausted"
             assert git.head_sha(cid, t1.git_branch) is None
             with db.read_conn() as ro:
