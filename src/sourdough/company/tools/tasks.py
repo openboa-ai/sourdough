@@ -10,6 +10,7 @@ from pydantic import TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
 
 from sourdough.company.agents import list_agents
+from sourdough.company.findings import list_findings
 from sourdough.company.task_attestations import (
     record_workspace_attestation,
     verify_attestation_candidate_diff,
@@ -25,6 +26,7 @@ from sourdough.company.tasks import (
 from sourdough.company.tools.base import (
     BaseCompanyTool,
     assert_live_session_lease,
+    assert_work_owner,
     assert_workspace_readable,
     int_arg,
     opt_str_arg,
@@ -49,6 +51,8 @@ from sourdough.runtime.task_results import task_result_fields
 from sourdough.runtime.trigger_inputs import read_task_input
 
 if TYPE_CHECKING:
+    from sourdough.company.findings import FindingRecord
+    from sourdough.foundation.ids import EntityKind
     from sourdough.foundation.types import JsonObject, JsonValue
 
 
@@ -155,14 +159,14 @@ class TaskCreateTool(BaseCompanyTool):
 _TASK_STATUS: Final[TypeAdapter[TaskStatus]] = TypeAdapter(TaskStatus)
 
 
-def _task_cursor(raw: JsonValue) -> tuple[str, str] | None:
+def _query_cursor(raw: JsonValue, kind: EntityKind) -> tuple[str, str] | None:
     if raw is None:
         return None
     if isinstance(raw, str):
-        stamp, _, task_id = raw.partition("|")
-        if is_canonical_utc_str(stamp) and is_valid_id(task_id, "task"):
-            return stamp, task_id
-    raise ValidationError("invalid_cursor", "Expected the cursor returned by task_query.")
+        stamp, _, key = raw.partition("|")
+        if is_canonical_utc_str(stamp) and is_valid_id(key, kind):
+            return stamp, key
+    raise ValidationError("invalid_cursor", f"Expected a valid {kind} cursor.")
 
 
 class TaskQueryTool(BaseCompanyTool):
@@ -231,14 +235,14 @@ class TaskQueryTool(BaseCompanyTool):
                 status=status,
                 owner_agent_id=opt_str_arg(arguments, "owner_agent_id"),
                 parent_task_id=opt_str_arg(arguments, "parent_task_id"),
-                after_cursor=_task_cursor(arguments.get("cursor")),
+                after_cursor=_query_cursor(arguments.get("cursor"), "task"),
                 limit=max(1, min(int_arg(arguments, "limit", 50), 200)),
             )
             untrusted = any_task_has_untrusted_external(ro, tuple(t.task_id for t in page.items))
         items: list[JsonValue] = [
             {
                 "task_id": t.task_id,
-                "title": t.title,
+                "title": self.deps.scrubber.scrub_text(t.title),
                 "status": t.status,
                 "owner_agent_id": t.owner_agent_id,
                 "parent_task_id": t.parent_task_id,
@@ -287,6 +291,67 @@ class TaskInputReadTool(BaseCompanyTool):
                 offset=raw_offset,
             )
         return ToolOutcome(payload=payload, provenance="untrusted_external")
+
+
+class FindingQueryTool(BaseCompanyTool):
+    """List bounded, scrubbed open company findings for active top-level task owners."""
+
+    def _preview(self, finding: FindingRecord, source_agent_id: str | None) -> JsonObject:
+        scrub = self.deps.scrubber.scrub_text
+        title = scrub(finding.title)
+        summary = scrub(finding.summary)
+        refs = [scrub(ref) for ref in finding.evidence_refs[:2]]
+        return {
+            "finding_id": finding.finding_id,
+            "kind": finding.kind,
+            "created_at": finding.created_at,
+            "source_agent_id": source_agent_id,
+            "source_task_id": finding.source_task_id,
+            "title": title[:160],
+            "summary": summary[:500],
+            "evidence_refs": [ref[:160] for ref in refs],
+            "truncated": len(title) > 160
+            or len(summary) > 500
+            or len(finding.evidence_refs) > 2
+            or any(len(ref) > 160 for ref in refs),
+        }
+
+    async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
+        """Return a cursor-paginated page of open company findings with honest provenance."""
+        with self.deps.db.read_conn() as ro, ro.read_snapshot():
+            assert_work_owner(ro, ctx, company_id=self.deps.company_id, clock=self.deps.clock)
+            page = list_findings(
+                ro,
+                status="open",
+                after_cursor=_query_cursor(arguments.get("cursor"), "finding"),
+                limit=max(1, min(int_arg(arguments, "limit", 10), 10)),
+            )
+            sessions = tuple(f.source_session_id for f in page.items if f.source_session_id)
+            authors: dict[str, str] = {}
+            if sessions:
+                params = ",".join("?" for _ in sessions)
+                rows = ro.fetch_bounded(
+                    f"SELECT session_id,agent_id FROM sessions WHERE session_id IN ({params});",
+                    sessions,
+                    max_rows=len(sessions),
+                )
+                authors = {str(r["session_id"]): str(r["agent_id"]) for r in rows.items}
+            source_tasks = tuple(f.source_task_id for f in page.items if f.source_task_id)
+            untrusted = any_task_has_untrusted_external(ro, source_tasks)
+        next_cursor = None
+        if page.has_more and page.items:
+            last = page.items[-1]
+            next_cursor = f"{last.created_at}|{last.finding_id}"
+        return ToolOutcome(
+            payload={
+                "open_findings": [
+                    self._preview(f, authors.get(f.source_session_id or "")) for f in page.items
+                ],
+                "coverage_complete": page.coverage_complete,
+                "next_cursor": next_cursor,
+            },
+            provenance="untrusted_external" if untrusted else "internal_workspace",
+        )
 
 
 class TaskCompleteTool(BaseCompanyTool):

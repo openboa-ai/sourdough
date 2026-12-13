@@ -5,11 +5,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Literal
 
 from sourdough.company.agents import get_agent
-from sourdough.company.tasks import get_task
+from sourdough.company.tasks import advance_unbranched_task_base, get_task
 from sourdough.company.tools.base import (
     BaseCompanyTool,
     assert_live_session_lease,
     assert_session_owns_blob_for_blind,
+    assert_work_owner,
     assert_workspace_readable,
     int_arg,
     opt_str_arg,
@@ -21,11 +22,13 @@ from sourdough.foundation.errors import (
     AuthorizationError,
     ConflictError,
     NotFoundError,
+    ServiceUnavailableError,
     ValidationError,
 )
 from sourdough.foundation.ports import FileChange, SurgicalEdit, ToolContext, ToolOutcome
+from sourdough.foundation.types import canonical_json_dumps
 from sourdough.platform.sovereignty import get_company
-from sourdough.runtime.sessions import append_session_event
+from sourdough.runtime.sessions import append_session_event, get_session
 from sourdough.security.policy import classify_workspace_path
 
 if TYPE_CHECKING:
@@ -301,6 +304,90 @@ class WorkspaceWriteTool(BaseCompanyTool):
         )
         return ToolOutcome(
             payload={"branch": task.git_branch, "head_commit_sha": new_sha, "path": path},
+            provenance="internal_workspace",
+        )
+
+
+class WorkspaceSyncMainTool(BaseCompanyTool):
+    """Merge current `main` into the owning task's private draft and reset any stale sandbox."""
+
+    async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
+        """Advance or 3-way merge `main` into `tasks.git_branch` without publishing."""
+        _ = arguments
+        if ctx.cancel_token is not None and ctx.cancel_token.is_cancelled:
+            raise ConflictError(
+                "workspace_sync_cancelled",
+                ctx.cancel_token.reason or "workspace_sync_main cancelled before dispatch.",
+            )
+        with self.deps.db.read_conn() as ro:
+            assert_work_owner(ro, ctx, company_id=self.deps.company_id, clock=self.deps.clock)
+            agent = get_agent(ro, ctx.agent_id)
+            if agent.status != "active":
+                raise ConflictError("agent_not_active", f"Agent '{agent.slug}' is not active.")
+            task = get_task(ro, ctx.task_id)
+            ses = get_session(ro, ctx.session_id)
+        git, cid = self.deps.git, self.deps.company_id
+        pinned = git.head_sha(cid, "main")
+        if pinned is None:
+            raise ConflictError("workspace_uninitialized", "Company workspace main is missing.")
+        head = git.head_sha(cid, task.git_branch)
+        if head is None:
+            with self.deps.db.write_tx() as tx:
+                assert_live_session_lease(tx, ctx, clock=self.deps.clock)
+                advance_unbranched_task_base(
+                    tx, task_id=task.task_id, new_base_sha=pinned, clock=self.deps.clock
+                )
+            merged_sha = pinned
+        else:
+            with self.deps.db.read_conn() as ro:
+                assert_live_session_lease(ro, ctx, clock=self.deps.clock)
+            merged = git.merge_into_branch(
+                cid,
+                pinned,
+                task.git_branch,
+                head,
+                author_name=agent.name,
+                author_email=f"{agent.slug}@sourdough.local",
+            )
+            if merged.has_conflicts or merged.merged_commit_sha is None:
+                paths = canonical_json_dumps(list(merged.conflicting_paths[:8]))
+                raise ConflictError(
+                    "workspace_merge_conflict",
+                    "Could not merge main into the task draft; the draft was unchanged.",
+                    remediation=(
+                        f"Compare workspace_read at main ref={pinned} and task ref={head}. "
+                        f"Path sample (data): {self.deps.scrubber.scrub_text(paths)[:1024]}"
+                    ),
+                    details={"conflicting_paths": merged.conflicting_paths},
+                )
+            merged_sha = merged.merged_commit_sha
+        stale_sbx = ses.sandbox_id
+        if stale_sbx is not None:
+            with self.deps.db.write_tx() as tx:
+                tx.execute(
+                    "UPDATE sessions SET sandbox_id = NULL, sandbox_created_at = NULL "
+                    "WHERE session_id = ? AND sandbox_id = ?;",
+                    (ctx.session_id, stale_sbx),
+                )
+            cache = self.deps.active_sandboxes
+            if cache is not None:
+                cached = cache.get(ctx.session_id)
+                if cached is not None and cached.handle.sandbox_id == stale_sbx:
+                    cache.pop(ctx.session_id, None)
+            try:
+                await self.deps.sandbox.destroy(stale_sbx)
+            except (OSError, RuntimeError) as exc:
+                raise ServiceUnavailableError(
+                    "sandbox_teardown_unconfirmed",
+                    "Stale sandbox removal was not confirmed after sync; it will not be reused.",
+                ) from exc
+        return ToolOutcome(
+            payload={
+                "branch": task.git_branch,
+                "head_commit_sha": merged_sha,
+                "included_main_sha": pinned,
+                "status": "synced",
+            },
             provenance="internal_workspace",
         )
 

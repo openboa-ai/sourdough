@@ -163,6 +163,28 @@ def assert_live_session_lease(
         )
 
 
+def assert_work_owner(
+    handle: SqlReadHandle | SqlWriteHandle,
+    ctx: ToolContext,
+    *,
+    company_id: str,
+    clock: Clock,
+) -> None:
+    """Restrict shared work context and branch integration to the live task owner."""
+    assert_live_session_lease(handle, ctx, clock=clock)
+    owner = handle.fetchone(
+        "SELECT 1 FROM sessions s JOIN tasks t ON t.task_id=s.task_id "
+        "WHERE s.session_id=? AND s.task_id=? AND s.agent_id=? AND t.owner_agent_id=s.agent_id "
+        "AND t.git_branch=? AND t.review_branch IS NULL AND s.parent_session_id IS NULL "
+        "AND s.isolation_scope='standard' AND s.fresh_context=0;",
+        (ctx.session_id, ctx.task_id, ctx.agent_id, f"task/{ctx.task_id}"),
+    )
+    if ctx.company_id != company_id or ctx.isolation_scope != "standard" or owner is None:
+        raise AuthorizationError(
+            "work_owner_required", "This action requires the owning standard work session."
+        )
+
+
 def persist_tool_result_in_tx(
     tx: SqlWriteHandle,
     deps: CompanyToolDependencies,

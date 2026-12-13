@@ -6,6 +6,8 @@ import asyncio
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+import pytest
+
 from sourdough.adapters.git_dulwich import DulwichGitProvider
 from sourdough.foundation.clock import FixedClock, format_utc
 from sourdough.foundation.config import RuntimeConfig
@@ -82,6 +84,7 @@ def _seed(
     tmp_path: Path,
     *,
     daily_budget_micros: int = 50_000_000,
+    mode: str = "owner",
 ) -> tuple[CompanyDatabase, DulwichGitProvider, FixedClock, str, str, str, str]:
     cid = new_id("company")
     agt_id = new_id("agent")
@@ -127,7 +130,8 @@ def _seed(
             tx,
             task_id=tsk_id,
             agent_id=agt_id,
-            isolation_scope="standard",
+            isolation_scope="read_only" if mode == "read_only" else "standard",
+            fresh_context=mode == "fresh",
             priority_lane=2,
             clock=clock,
         )
@@ -140,6 +144,58 @@ def _seed(
         )
         assert claimed is not None
         return db, git, clock, cid, agt_id, tsk_id, claimed.session_id
+
+
+@pytest.mark.parametrize("mode", ["owner", "fresh", "review", "read_only"])
+def test_shared_work_hints_respect_session_isolation(tmp_path: Path, mode: str) -> None:
+    """Only the owner gets discovery hints, never the underlying text in the prompt."""
+    db, git, clock, cid, agent, task, session = _seed(tmp_path, mode=mode)
+    now = format_utc(clock.now_utc())
+    try:
+        with db.write_tx() as tx:
+            tx.execute(
+                "INSERT INTO findings (finding_id, kind, title, summary, evidence_refs_json, "
+                "status, created_at, updated_at) VALUES (?, 'risk', 'untrusted-finding', "
+                "'untrusted-detail', '[\"ref\"]', 'open', ?, ?);",
+                (new_id("finding"), now, now),
+            )
+            tx.execute(
+                "INSERT INTO tasks (task_id, title, owner_agent_id, git_branch, status, "
+                "created_at, updated_at) VALUES (?, 'untrusted-task', ?, 'task/peer', "
+                "'open', ?, ?);",
+                (new_id("task"), agent, now, now),
+            )
+            tx.execute(
+                "UPDATE tasks SET base_commit_sha=?, review_branch=? WHERE task_id=?;",
+                ("1" * 40, "task/peer" if mode == "review" else None, task),
+            )
+        turn = asyncio.run(
+            prepare_turn_and_reserve(
+                db,
+                company_id=cid,
+                git=git,
+                llm=_FailingPartialLlm(),
+                tools=ToolRegistry(),
+                session_id=session,
+                lease_epoch=1,
+                limits=SessionLimits(),
+                trace_id="trc_context",
+                config=RuntimeConfig(),
+                clock=clock,
+            )
+        )
+        assert isinstance(turn, PreparedTurn)
+        messages = turn.request.messages
+        for hint in (
+            now,
+            "Other unfinished tasks",
+            "finding_query",
+            "workspace_sync_main",
+        ):
+            assert (hint in messages[-1].content) == (mode == "owner")
+        assert all("untrusted-" not in item.content for item in messages)
+    finally:
+        db.close()
 
 
 def test_pre_turn_fence_rejects_task_owner_mismatch_and_destroys_sandbox(tmp_path: Path) -> None:

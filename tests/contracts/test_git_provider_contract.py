@@ -578,3 +578,53 @@ def test_git_export_filters_hooks_rejects_unrelated_diff_and_sha_branch_names(
     with pytest.raises(ValidationError) as branch_err:
         git.create_branch(cid, "a" * 40, sha0)
     assert branch_err.value.code == "invalid_git_ref"
+
+
+def test_same_second_merge_bases_preserve_only_independent_ancestors(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A busy branch can have two common ancestors but only one *best* ancestor."""
+    from dulwich.objects import Commit, Tree
+    from dulwich.refs import Ref
+    from dulwich.repo import Repo as DulwichRepo
+
+    git = DulwichGitProvider(tmp_path)
+    cid = new_id("company")
+    git.init_company_repo(cid, empty=True)
+    with DulwichRepo(str(tmp_path / "companies" / cid / "workspace.git")) as repo:
+        tree = Tree()
+        repo.object_store.add_object(tree)
+
+        def node(name: str, *parents: Commit) -> Commit:
+            commit = Commit()
+            commit.tree = tree.id
+            commit.parents = [p.id for p in parents]
+            commit.author = commit.committer = b"A <a@a>"
+            commit.author_time = commit.commit_time = 1700000000
+            commit.author_timezone = commit.commit_timezone = 0
+            commit.message = name.encode()
+            repo.object_store.add_object(commit)
+            repo.refs[Ref(b"refs/heads/" + name.encode())] = commit.id
+            return commit
+
+        initial = node("O1")
+        main = node("M", node("A", initial))
+        task = node("T", initial)
+        node("C", task, main)
+        later = node("N0", main)
+        crossed = node("X", main, task)
+
+    for ref in ("M", "N0"):
+        assert git.diff(cid, ref, "C").merge_base_sha == main.id.decode()
+    result = git.merge_into_branch(
+        cid, "C", "N0", later.id.decode(), author_name="A", author_email="a@a"
+    )
+    assert result.merged_commit_sha is not None
+    with pytest.raises(ConflictError) as diff_error:
+        git.diff(cid, "X", "C")
+    with pytest.raises(ConflictError) as merge_error:
+        git.merge_into_branch(
+            cid, "C", "X", crossed.id.decode(), author_name="A", author_email="a@a"
+        )
+    assert diff_error.value.code == merge_error.value.code == "criss_cross_merge_ambiguous"
+    assert git.head_sha(cid, "X") == crossed.id.decode()

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, get_args
 
 from sourdough.company.tools.external import ExternalGatewayTool
 from sourdough.company.tools.sandbox import SandboxExecTool
@@ -14,6 +14,7 @@ from sourdough.company.tools.sessions import (
 )
 from sourdough.company.tools.tasks import (
     AgentListTool,
+    FindingQueryTool,
     TaskCancelTool,
     TaskCompleteTool,
     TaskCreateTool,
@@ -36,9 +37,11 @@ from sourdough.company.tools.workspace import (
     WorkspaceListTool,
     WorkspaceReadTool,
     WorkspaceSearchTool,
+    WorkspaceSyncMainTool,
     WorkspaceWriteTool,
 )
 from sourdough.foundation.ports import Tool, ToolRegistry
+from sourdough.foundation.types import TaskStatus
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -124,6 +127,19 @@ def _workspace_and_sandbox_tools(deps: CompanyToolDependencies) -> list[Tool]:
                 },
                 required=("path",),
             ),
+            action_risk="internal_write",
+            provenance_output="internal_workspace",
+            allowed_scopes=_STD,
+            stateful=True,
+            deps=deps,
+        ),
+        WorkspaceSyncMainTool(
+            name="workspace_sync_main",
+            description=(
+                "Merge published main into the owning task's private draft without publishing, "
+                "and discard any stale warm sandbox."
+            ),
+            input_schema=_tool_schema({}),
             action_risk="internal_write",
             provenance_output="internal_workspace",
             allowed_scopes=_STD,
@@ -331,7 +347,10 @@ def _task_and_session_tools(deps: CompanyToolDependencies) -> list[Tool]:
         ),
         TaskCreateTool(
             name="task_create",
-            description="Create a dependent child task or an independent follow-up (spinoff=true).",
+            description=(
+                "Assign work to yourself or a peer from agent_list via owner_agent_id. "
+                "Create a dependent child task or an independent follow-up (spinoff=true)."
+            ),
             input_schema=_tool_schema(
                 {
                     "title": {"type": "string", "description": "Concise task title."},
@@ -352,16 +371,21 @@ def _task_and_session_tools(deps: CompanyToolDependencies) -> list[Tool]:
         TaskQueryTool(
             name="task_query",
             description=(
-                "Find work and published artifacts across the company, including older versions. "
-                "List tasks with filters and cursor, or pass task_id for acceptance criteria "
-                "and merge_receipt.artifact_refs. Check reverted_at and "
-                "merge_receipt.coverage_complete. "
-                "Read files with workspace_read(ref=artifact_commit_sha) or blobs with blob_read."
+                "List current work and owners or inspect one task_id with its recorded receipt. "
+                "Find completed work with status='done', then pass task_id for its receipt. "
+                "Read artifact_refs with workspace_read(ref=artifact_commit_sha) or blob_read. "
+                "For undeclared files at merge_receipt.commit_sha C, inspect that task alone "
+                "with workspace_diff(base_ref=C^1, head_ref=C) and workspace_read(ref=C). "
+                "Reverted or incomplete receipts are historical."
             ),
             input_schema=_tool_schema(
                 {
                     "task_id": {"type": "string", "description": "Optional task ID to fetch."},
-                    "status": {"type": "string", "description": "Filter by task status."},
+                    "status": {
+                        "type": "string",
+                        "enum": list(get_args(TaskStatus.__value__)),
+                        "description": "Filter by task status.",
+                    },
                     "owner_agent_id": {"type": "string"},
                     "parent_task_id": {"type": "string"},
                     "cursor": {
@@ -656,9 +680,33 @@ def _trigger_and_memory_tools(deps: CompanyToolDependencies) -> list[Tool]:
             stateful=True,
             deps=deps,
         ),
+        FindingQueryTool(
+            name="finding_query",
+            description=(
+                "List bounded open company findings for shared work awareness. "
+                "Pass next_cursor back as cursor to paginate. Owner only."
+            ),
+            input_schema=_tool_schema(
+                {
+                    "cursor": {
+                        "type": "string",
+                        "description": "Previous next_cursor for finding pagination.",
+                    },
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 10},
+                }
+            ),
+            action_risk="read",
+            provenance_output="internal_workspace",
+            allowed_scopes=_STD,
+            stateful=False,
+            deps=deps,
+        ),
         FindingRecordTool(
             name="finding_record",
-            description="Record an evidence-backed Finding for company awareness.",
+            description=(
+                "Record an evidence-backed Finding for company awareness. "
+                "It stays open without assigning work. task_create can assign work separately."
+            ),
             input_schema=_tool_schema(
                 {
                     "kind": {

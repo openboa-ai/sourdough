@@ -282,8 +282,9 @@ async def _check_discovery(query: Tool, ctx: ToolContext, report_id: str) -> Non
         ("a" * 40, "b" * 40, "c" * 40, "commit_mismatch"),
     ],
 )
+@pytest.mark.parametrize("declared", [True, False])
 def test_historical_artifacts_need_immutable_revisions(
-    commit: str | None, rollback: str | None, base: str, error: str
+    commit: str | None, rollback: str | None, base: str, error: str, declared: bool
 ) -> None:
     """Even a matching branch name must never act as a versioned read."""
     raw = json.dumps(
@@ -292,7 +293,9 @@ def test_historical_artifacts_need_immutable_revisions(
             "checks_passed": 0,
             "coverage_complete": True,
             "commit_sha": commit,
-            "artifact_refs": [{"title": "Findings", "kind": "report", "path": "work/findings.md"}],
+            "artifact_refs": [{"title": "Findings", "kind": "report", "path": "work/findings.md"}]
+            if declared
+            else [],
         }
     )
     for budget in (None, 8192):
@@ -303,8 +306,12 @@ def test_historical_artifacts_need_immutable_revisions(
             reverted_at=None,
             wait_budget=budget,
         )
-        assert fields["receipt_error"] == error
-        assert fields["artifact_commit_sha"] is fields["merge_receipt"] is None
+        if commit is None and not declared:
+            assert fields["artifact_commit_sha"] is None
+            assert fields["merge_receipt"] is not None
+        else:
+            assert fields["receipt_error"] == error
+            assert fields["artifact_commit_sha"] is fields["merge_receipt"] is None
 
 
 def _check_wait_receipts(

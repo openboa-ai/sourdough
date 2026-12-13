@@ -1416,6 +1416,7 @@ async def test_wait_releases_capacity_before_cleanup_and_survives_fast_resume(
         merge_gate=gate,
         runner=runner,
         event_bus=Events(),
+        is_serving=lambda: True,
         config=cfg,
         clock=clock,
     )
@@ -1458,9 +1459,11 @@ async def test_wait_releases_capacity_before_cleanup_and_survives_fast_resume(
                         get_session(ro, original.session_id).active_duration_ms
                         == parked.active_duration_ms
                     )
-            assert (await supervisor.tick(wait_for_sessions=False)).claimed_sessions == 1
+            else:
+                # The parent is still cleaning up. Admit a second worker for the child.
+                assert (await supervisor.tick(wait_for_sessions=False)).claimed_sessions == 1
             await child_done.wait()
-            assert (await supervisor.tick(wait_for_sessions=False)).claimed_sessions == 1
+            # At the local teardown bound the existing worker can reuse its own slot.
             await resumed.wait()
             assert (await supervisor.tick(wait_for_sessions=False)).claimed_sessions == 0
             assert supervisor.active_session_count() == (2 if cleanup == "after_wake" else 1)

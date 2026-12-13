@@ -111,6 +111,20 @@ class TriggerRecord:
     created_at: str
     updated_at: str
 
+    def task_description(self) -> str:
+        """Keep explicit assignments and give unassigned signals a charter-based purpose."""
+        description = str(self.spec.get("description") or "").strip()
+        if description:
+            return description
+        if self.is_learning_trigger or self.kind == "timer":
+            return "Execute scheduled autonomous trigger task."
+        if self.kind == "cron" and str(self.spec.get("title") or "").strip():
+            return "Carry out the work named in the title in your role under COMPANY.md."
+        return (
+            "Use your role and the goals and taste in COMPANY.md to judge what, if anything, "
+            "is worth doing and how to verify the outcome. You can finish without changes."
+        )
+
     @property
     def is_learning_trigger(self) -> bool:
         """Return True for built-in P3 continual learning triggers."""

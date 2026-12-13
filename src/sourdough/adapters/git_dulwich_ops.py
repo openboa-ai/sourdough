@@ -639,6 +639,25 @@ def _is_ancestor(repo: Repo, ancestor_oid: ObjectID, descendant_oid: ObjectID) -
     return ancestor_oid in bases
 
 
+def _merge_base(repo: Repo, left: ObjectID, right: ObjectID) -> ObjectID | None:
+    """Require a single best common ancestor, independent of timestamp ordering."""
+    bases = find_merge_base(repo, [left, right])
+    if not bases:
+        return None
+    # Same-second commits can leave redundant older ancestors in the result.
+    # A unique best base must descend from every other candidate.
+    best = bases[0]
+    for candidate in bases[1:]:
+        if _is_ancestor(repo, best, candidate):
+            best = candidate
+    if not all(_is_ancestor(repo, candidate, best) for candidate in bases):
+        raise ConflictError(
+            "criss_cross_merge_ambiguous",
+            "Multiple merge bases remain after excluding redundant ancestors.",
+        )
+    return best
+
+
 def _filter_paths(paths: Sequence[str], prefix: str) -> list[str]:
     if not prefix:
         return list(paths)
@@ -904,15 +923,10 @@ def _run_three_way(
     ours_commit: Commit,
     theirs_commit: Commit,
 ) -> tuple[ObjectID, tuple[str, ...]]:
-    bases = find_merge_base(repo, [ours_commit.id, theirs_commit.id])
-    if len(bases) > 1:
-        raise ConflictError(
-            "criss_cross_merge_ambiguous",
-            "Multiple merge bases detected (criss-cross history); refusing ambiguous 3-way merge.",
-        )
+    base_oid = _merge_base(repo, ours_commit.id, theirs_commit.id)
     base_commit: Commit | None = None
-    if bases:
-        raw_base = repo.object_store[bases[0]]
+    if base_oid is not None:
+        raw_base = repo.object_store[base_oid]
         if isinstance(raw_base, Commit):
             base_commit = raw_base
     return _merge_file_trees(

@@ -49,7 +49,7 @@ from sourdough.security.idempotency import gc_expired_idempotency_keys
 from sourdough.security.proposals import mark_expired_proposals
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Callable
 
     from sourdough.company.merge_gate import MergeGateService
     from sourdough.company.tasks import PreparedTaskGitContext
@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     )
     from sourdough.foundation.types import JsonValue, Provenance
     from sourdough.platform.db.runtime import CompanyDatabase, SqlWriteHandle
+    from sourdough.runtime.sessions import SessionRecord
     from sourdough.security.secrets import SecretService
 
 _SANDBOX_SCAN_BATCH = 500
@@ -178,6 +179,7 @@ class CompanyNodeSupervisor:
         config: RuntimeConfig,
         clock: Clock,
         transport: RemoteTransport | None = None,
+        is_serving: Callable[[], bool] | None = None,
         scrubber: SecretScrubber | None = None,
     ) -> None:
         """Initialize sovereign node supervisor for one mounted company."""
@@ -189,6 +191,7 @@ class CompanyNodeSupervisor:
         self._secrets = secret_service
         self._merge_gate = merge_gate
         self._runner = runner
+        self._is_serving = is_serving
         self._bus = event_bus
         self._config = config
         self._clock = clock
@@ -640,16 +643,12 @@ class CompanyNodeSupervisor:
                 "launch_model_preference": agent.model_preference,
             }
 
-        raw_title = trig.spec.get("title")
-        norm_title = str(raw_title).strip() if raw_title is not None else ""
-        title = norm_title or (
+        title = str(trig.spec.get("title") or "").strip() or (
             f"Continual learning ({agent.slug})"
             if trig.is_learning_trigger
             else f"Trigger {trig.trigger_id}"
         )
-        raw_desc = trig.spec.get("description")
-        norm_desc = str(raw_desc).strip() if raw_desc is not None else ""
-        desc = norm_desc or "Execute scheduled autonomous trigger task."
+        desc = trig.task_description()
         raw_prov = trig.spec.get("initial_prompt_provenance")
         initial_prov: Provenance | None = (
             "untrusted_external" if raw_prov == "untrusted_external" else None
@@ -872,15 +871,54 @@ class CompanyNodeSupervisor:
             spawned += 1
         return spawned
 
-    async def _run_claimed_session(self, session_id: str, lease_epoch: int) -> None:
+    def _claim_session(self, worker_id: str, *, reusing_worker: bool) -> SessionRecord | None:
+        if self._config.execution_suspended or (self._is_serving and not self._is_serving()):
+            return None
+        with self._db.write_tx() as tx:
+            limit = get_company(tx).policy.max_concurrent_sessions
+            # Bound attempts still cleaning up. SQLite owns live capacity and priority.
+            projected = len(self._active_session_tasks) + (0 if reusing_worker else 1)
+            if projected > 2 * limit:
+                return None
+            return claim_next_runnable_session(
+                tx,
+                worker_id=worker_id,
+                lease_ttl_seconds=self._config.lease_ttl_seconds,
+                max_concurrent_sessions=limit,
+                clock=self._clock,
+            )
+
+    async def _run_claimed_session(self, claimed: SessionRecord) -> str:
         result = await self._runner.run_until_yield(
-            session_id=session_id,
-            lease_epoch=lease_epoch,
+            session_id=claimed.session_id,
+            lease_epoch=claimed.lease_epoch,
         )
         self._bus.publish(
             "session.yield",
-            {"session_id": session_id, "kind": result.kind, "reason": result.reason},
+            {"session_id": claimed.session_id, "kind": result.kind, "reason": result.reason},
         )
+        return result.kind
+
+    async def _run_worker(self, worker_id: str, claimed: SessionRecord) -> None:
+        """Reuse a released slot while the mounted node is serving and work is ready."""
+        while True:
+            kind = await self._run_claimed_session(claimed)
+            if self._is_serving is None or kind not in (
+                "completed",
+                "waiting_async",
+                "waiting_proposal",
+                "rolled_over",
+            ):
+                return
+            # Let other leases, shutdown and cancellation proceed even for synchronous tools.
+            await asyncio.sleep(0)
+            following = self._claim_session(worker_id, reusing_worker=True)
+            if following is None:
+                return
+            claimed = following
+            task = asyncio.current_task()
+            if task is not None:
+                task.set_name(f"{claimed.session_id}/{claimed.lease_epoch}")
 
     async def _claim_and_dispatch_sessions(
         self,
@@ -890,27 +928,12 @@ class CompanyNodeSupervisor:
     ) -> int:
         self._reap_finished_session_tasks()
         spawned = 0
-        while True:
-            with self._db.write_tx() as tx:
-                limit = get_company(tx).policy.max_concurrent_sessions
-                # SQLite admits live work. Allow one extra cohort of retired attempts for
-                # slow cleanup, bounding local resources even if teardown never returns.
-                if len(self._active_session_tasks) >= 2 * limit:
-                    break
-                claimed = claim_next_runnable_session(
-                    tx,
-                    worker_id=worker_id,
-                    lease_ttl_seconds=self._config.lease_ttl_seconds,
-                    max_concurrent_sessions=limit,
-                    clock=self._clock,
-                )
-            if claimed is None:
-                break
+        while (claimed := self._claim_session(worker_id, reusing_worker=False)) is not None:
             if wait_for_sessions:
-                await self._run_claimed_session(claimed.session_id, claimed.lease_epoch)
+                await self._run_claimed_session(claimed)
                 return 1
             task = asyncio.create_task(
-                self._run_claimed_session(claimed.session_id, claimed.lease_epoch),
+                self._run_worker(worker_id, claimed),
                 name=f"{claimed.session_id}/{claimed.lease_epoch}",
             )
             self._active_session_tasks.add(task)

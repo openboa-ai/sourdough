@@ -576,3 +576,19 @@ def wake_parent_sessions_waiting_on_task(
         )
         for row in rows
     )
+
+
+def advance_unbranched_task_base(
+    tx: SqlWriteHandle,
+    *,
+    task_id: str,
+    new_base_sha: str,
+    clock: Clock,
+) -> None:
+    """Advance `tasks.base_commit_sha` for a branchless task synced to current `main`."""
+    now_iso = format_utc(clock.now_utc())
+    tx.execute(
+        "UPDATE tasks SET base_commit_sha = ?, updated_at = ? "
+        "WHERE task_id = ? AND status NOT IN ('done', 'cancelled');",
+        (new_base_sha, now_iso, task_id),
+    )

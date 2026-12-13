@@ -135,7 +135,7 @@ async def test_arrivals_during_completion_and_wait_reach_the_same_session(
                 owner_agent_id=agent,
                 kind="event",
                 connector_id=channel.connector_id,
-                spec={"title": "Process orders"},
+                spec={"description": "Process orders"} if burst else {},
                 priority_lane=2,
                 clock=clock,
             )
@@ -152,6 +152,8 @@ async def test_arrivals_during_completion_and_wait_reach_the_same_session(
                     scrubber=scrubber,
                 )
 
+        # Cross a full day without a work schedule. The first signal arrives at 00:03 UTC.
+        clock.advance(timedelta(hours=38, minutes=3))
         until = format_utc(clock.now_utc() + timedelta(hours=1))
         early = LlmToolCall("early", "task_complete", {"summary": "Processed A"})
         race = LlmToolCall("race", "session_wait", {"until_at": until})
@@ -236,6 +238,9 @@ async def test_arrivals_during_completion_and_wait_reach_the_same_session(
             clock=clock,
         )
 
+        idle = await supervisor.tick()
+        assert idle.fired_triggers == idle.claimed_sessions == 0
+        assert not llm.requests
         if burst:
             # Four offers, including three interrupted completions with identical arguments.
             _retain("x" * 4000 + "end")
@@ -251,6 +256,7 @@ async def test_arrivals_during_completion_and_wait_reach_the_same_session(
             with db.read_conn() as ro:
                 (completed,) = list_sessions(ro).items
                 assert completed.status == "completed"
+                assert get_task(ro, completed.task_id).description.startswith("Process orders\n")
                 assert ro.fetchone(
                     "SELECT count(*) AS n FROM trigger_inputs WHERE delivered_task_id IS NULL;"
                 ) == {"n": 0}
@@ -281,6 +287,9 @@ async def test_arrivals_during_completion_and_wait_reach_the_same_session(
         assert (await supervisor.tick()).claimed_sessions == 1
         assert len(llm.requests) == 4
         assert _preview(llm.requests[-1]) == ["Order C"]
+        settled = await supervisor.tick()
+        assert settled.fired_triggers == settled.claimed_sessions == 0
+        assert len(llm.requests) == 4
         results = []
         for request in llm.requests[1:]:
             tools = [message for message in request.messages if message.role == "tool"]
@@ -308,6 +317,10 @@ async def test_arrivals_during_completion_and_wait_reach_the_same_session(
             events = list_all_session_events(reader, session_id=parked.session_id)
             inputs = [event for event in events if event.event_type == "turn_input"]
             assert all(event.provenance == "untrusted_external" for event in inputs)
+            launch = json.loads(inputs[0].payload_json)["text"]
+            assert "COMPANY.md" in launch
+            assert "finish without changes" in launch
+            assert "Order A" not in launch
             assert [json.loads(event.payload_json)["text"] for event in inputs[1:]] == [
                 request.messages[-2].content for request in llm.requests
             ]

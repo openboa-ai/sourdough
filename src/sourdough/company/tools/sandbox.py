@@ -417,10 +417,12 @@ class SandboxExecTool(BaseCompanyTool):
                 )
 
         completed_cleanly = not exec_res.timed_out and not exec_res.cancelled
+        input_sha = cached.synced_sha
         if not completed_cleanly:
             await self._reset_session_sandbox(ctx, cached.handle.sandbox_id)
             return ToolOutcome(
                 payload={
+                    "input_commit_sha": input_sha,
                     "exit_code": exec_res.exit_code,
                     "stdout": self.deps.scrubber.scrub_text(exec_res.stdout),
                     "stderr": self.deps.scrubber.scrub_text(exec_res.stderr),
@@ -448,6 +450,7 @@ class SandboxExecTool(BaseCompanyTool):
         )
         return ToolOutcome(
             payload={
+                "input_commit_sha": input_sha,
                 "exit_code": exec_res.exit_code,
                 "stdout": self.deps.scrubber.scrub_text(exec_res.stdout),
                 "stderr": self.deps.scrubber.scrub_text(exec_res.stderr),
