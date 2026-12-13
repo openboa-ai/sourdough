@@ -698,6 +698,7 @@ class ToolContext:
     cancel_token: CancellationToken
     # A wait closes this tool batch in its parking transaction, before cleanup.
     trailing_tool_call_ids: tuple[str, ...] = ()
+    trailing_has_sandbox_export: bool = False
     tool_batch_started_at: float | None = None
 
 
@@ -709,7 +710,7 @@ class ToolOutcome:
     provenance: Provenance
     status: str = "ok"
     blob_ref: str | None = None
-    yield_kind: str | None = None  # None | input | proposal | async_wait | completed
+    yield_kind: str | None = None  # None | input | proposal | async_wait | completed | failed
     yield_proposal_id: str | None = None
 
 

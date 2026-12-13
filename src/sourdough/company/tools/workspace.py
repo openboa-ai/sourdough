@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Literal
 
-from sourdough.company.agents import get_agent
-from sourdough.company.tasks import advance_unbranched_task_base, get_task
+from sourdough.company.agents import AgentRecord, get_agent
+from sourdough.company.tasks import TaskRecord, advance_unbranched_task_base, get_task
 from sourdough.company.tools.base import (
     BaseCompanyTool,
     assert_live_session_lease,
@@ -22,13 +22,19 @@ from sourdough.foundation.errors import (
     AuthorizationError,
     ConflictError,
     NotFoundError,
+    PayloadTooLargeError,
     ServiceUnavailableError,
     ValidationError,
 )
 from sourdough.foundation.ports import FileChange, SurgicalEdit, ToolContext, ToolOutcome
 from sourdough.foundation.types import canonical_json_dumps
 from sourdough.platform.sovereignty import get_company
-from sourdough.runtime.sessions import append_session_event, get_session
+from sourdough.runtime.sessions import (
+    append_session_event,
+    child_workspace_exports,
+    get_session,
+    session_has_untrusted_external,
+)
 from sourdough.security.policy import classify_workspace_path
 
 if TYPE_CHECKING:
@@ -44,7 +50,7 @@ class WorkspaceListTool(BaseCompanyTool):
     async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
         """List bounded tree entries under `path` at `ref`."""
         assert_workspace_readable(ctx)
-        ref = resolve_read_ref(self.deps, ctx.task_id, opt_str_arg(arguments, "ref"))
+        ref = resolve_read_ref(self.deps, ctx, opt_str_arg(arguments, "ref"))
         path = str_arg(arguments, "path", "")
         entries = self.deps.git.list_tree(self.deps.company_id, ref, path)
         items: list[JsonValue] = [
@@ -66,7 +72,7 @@ class WorkspaceReadTool(BaseCompanyTool):
         path = str_arg(arguments, "path")
         if not path:
             raise ValidationError("invalid_workspace_path", "workspace_read requires path.")
-        ref = resolve_read_ref(self.deps, ctx.task_id, opt_str_arg(arguments, "ref"))
+        ref = resolve_read_ref(self.deps, ctx, opt_str_arg(arguments, "ref"))
         now_iso = format_utc(self.deps.clock.now_utc())
         with self.deps.db.read_conn() as ro:
             task = get_task(ro, ctx.task_id)
@@ -239,47 +245,58 @@ def _build_file_change(
     return FileChange(path=path, content=scrubber.scrub_text(content).encode("utf-8"))
 
 
+def _validate_writable_task_path(
+    tool: BaseCompanyTool,
+    ctx: ToolContext,
+    *,
+    path: str,
+    is_delete: bool,
+) -> tuple[AgentRecord, TaskRecord, str]:
+    """Verify standard scope, live lease, active agent, non-review task, and Protected-Path gate."""
+    if ctx.isolation_scope != "standard":
+        raise AuthorizationError(
+            "workspace_write_scope_denied",
+            f"Isolation scope '{ctx.isolation_scope}' cannot mutate workspace files.",
+        )
+    if not path:
+        raise ValidationError("invalid_workspace_path", "Workspace mutation requires path.")
+    with tool.deps.db.read_conn() as ro:
+        assert_live_session_lease(ro, ctx, clock=tool.deps.clock)
+        company = get_company(ro)
+        agent = get_agent(ro, ctx.agent_id)
+        if agent.status != "active":
+            raise ConflictError("agent_not_active", f"Agent '{agent.slug}' is not active.")
+        task = get_task(ro, ctx.task_id)
+    if task.review_branch is not None:
+        raise AuthorizationError(
+            "review_task_read_only",
+            "Peer-review tasks are check-only and cannot mutate workspace files.",
+        )
+    gate = classify_workspace_path(
+        normalized_path=path,
+        acting_agent_slug=ctx.agent_slug,
+        company_policy=company.policy,
+        agent_policy=agent.policy,
+        is_delete=is_delete,
+    )
+    if gate == "hard_denied":
+        raise AuthorizationError(
+            "hard_denied_path",
+            f"Write to '{path}' is unconditionally forbidden for agent '{ctx.agent_slug}'.",
+        )
+    branch_head = tool.deps.git.head_sha(tool.deps.company_id, task.git_branch)
+    return agent, task, branch_head or task.base_commit_sha
+
+
 class WorkspaceWriteTool(BaseCompanyTool):
     """Server-side surgical edit, upsert, or delete on `tasks.git_branch` with path gating."""
 
     async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
         """Apply lease-fenced write to `tasks.git_branch` enforcing Protected-Path gates."""
-        if ctx.isolation_scope != "standard":
-            raise AuthorizationError(
-                "workspace_write_scope_denied",
-                f"Isolation scope '{ctx.isolation_scope}' cannot mutate workspace files.",
-            )
         path = str_arg(arguments, "path")
-        if not path:
-            raise ValidationError("invalid_workspace_path", "workspace_write requires path.")
         delete = _parse_delete_flag(arguments)
+        agent, task, expected = _validate_writable_task_path(self, ctx, path=path, is_delete=delete)
         change = _build_file_change(path, arguments, delete=delete, scrubber=self.deps.scrubber)
-        with self.deps.db.read_conn() as ro:
-            assert_live_session_lease(ro, ctx, clock=self.deps.clock)
-            company = get_company(ro)
-            agent = get_agent(ro, ctx.agent_id)
-            if agent.status != "active":
-                raise ConflictError("agent_not_active", f"Agent '{agent.slug}' is not active.")
-            task = get_task(ro, ctx.task_id)
-        if task.review_branch is not None:
-            raise AuthorizationError(
-                "review_task_read_only",
-                "Peer-review tasks are check-only and cannot mutate workspace files.",
-            )
-        gate = classify_workspace_path(
-            normalized_path=path,
-            acting_agent_slug=ctx.agent_slug,
-            company_policy=company.policy,
-            agent_policy=agent.policy,
-            is_delete=delete,
-        )
-        if gate == "hard_denied":
-            raise AuthorizationError(
-                "hard_denied_path",
-                f"Write to '{path}' is unconditionally forbidden for agent '{ctx.agent_slug}'.",
-            )
-        branch_head = self.deps.git.head_sha(self.deps.company_id, task.git_branch)
-        expected = branch_head or task.base_commit_sha
         if change.edits:
             original = self.deps.git.read_file(self.deps.company_id, expected, path)
             assembled = _apply_and_scrub_surgical_edits(
@@ -305,6 +322,80 @@ class WorkspaceWriteTool(BaseCompanyTool):
         return ToolOutcome(
             payload={"branch": task.git_branch, "head_commit_sha": new_sha, "path": path},
             provenance="internal_workspace",
+        )
+
+
+class WorkspaceAdoptExportTool(BaseCompanyTool):
+    """Adopt one verified `/workspace/` export from a direct `read_only` child into task draft."""
+
+    async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
+        """Verify ownership, snapshot freshness, path policy, and commit the child export."""
+        path = str_arg(arguments, "path")
+        child_id = str_arg(arguments, "session_id")
+        blob_id = str_arg(arguments, "blob_id")
+        if not child_id or not blob_id:
+            raise ValidationError(
+                "invalid_adopt_export",
+                "workspace_adopt_export requires path, session_id, and blob_id.",
+            )
+        agent, task, expected = _validate_writable_task_path(self, ctx, path=path, is_delete=False)
+        with self.deps.db.read_conn() as ro:
+            assert_work_owner(ro, ctx, company_id=self.deps.company_id, clock=self.deps.clock)
+            exports = child_workspace_exports(
+                ro, parent=get_session(ro, ctx.session_id), child_session_id=child_id
+            )
+            entry = next(
+                (item for item in exports if item["path"] == path and item["blob_id"] == blob_id),
+                None,
+            )
+            if entry is None:
+                raise AuthorizationError(
+                    "child_export_unavailable",
+                    "Select a current workspace export from a direct child via session_wait.",
+                )
+            untrusted = session_has_untrusted_external(ro, child_id)
+        base = str(entry["input_commit_sha"])
+        git, company = self.deps.git, self.deps.company_id
+        if base != expected and git.list_tree(company, base, path) != git.list_tree(
+            company, expected, path
+        ):
+            raise ConflictError(
+                "child_export_conflict",
+                f"'{path}' changed since the child snapshot. Review and reconcile the file.",
+            )
+        size = entry["size_bytes"]
+        if not isinstance(size, int) or size > self.deps.config.max_file_bytes:
+            raise PayloadTooLargeError("file_too_large", "The export exceeds max_file_bytes.")
+        data, meta = self.deps.blob_store.get(company, blob_id)
+        if (
+            meta.sha256 != entry["sha256"]
+            or meta.size_bytes != entry["size_bytes"]
+            or self.deps.scrubber.scrub_bytes(data) != data
+        ):
+            raise ConflictError("child_export_changed", "The selected export is no longer exact.")
+        with self.deps.db.read_conn() as ro:
+            assert_live_session_lease(ro, ctx, clock=self.deps.clock)
+        new_sha = git.commit_tree(
+            company,
+            task.git_branch,
+            expected,
+            [FileChange(path=path, content=data)],
+            author_name=agent.name,
+            author_email=f"{agent.slug}@sourdough.local",
+            message=self.deps.scrubber.scrub_text(
+                str_arg(arguments, "message", f"Adopt {path} from {child_id}")
+            ),
+            max_file_bytes=self.deps.config.max_file_bytes,
+            max_commit_diff_bytes=self.deps.config.max_commit_diff_bytes,
+        )
+        return ToolOutcome(
+            payload={
+                "branch": task.git_branch,
+                "head_commit_sha": new_sha,
+                "path": path,
+                "adopted_from": {"session_id": child_id, "blob_id": blob_id},
+            },
+            provenance="untrusted_external" if untrusted else meta.provenance,
         )
 
 
@@ -399,12 +490,20 @@ class WorkspaceDiffTool(BaseCompanyTool):
         """Compute canonical three-dot diff between `base_ref` and `head_ref`."""
         assert_workspace_readable(ctx)
         base_ref = str_arg(arguments, "base_ref", "main")
-        head_ref = resolve_read_ref(self.deps, ctx.task_id, opt_str_arg(arguments, "head_ref"))
-        diff = self.deps.git.diff(self.deps.company_id, base_ref, head_ref)
+        head_ref = resolve_read_ref(self.deps, ctx, opt_str_arg(arguments, "head_ref"))
+        git, cid = self.deps.git, self.deps.company_id
+        base = git.head_sha(cid, base_ref)
+        head = base if head_ref == base_ref else git.head_sha(cid, head_ref)
+        if base is None or head is None:
+            missing = base_ref if base is None else head_ref
+            raise NotFoundError("git_ref_not_found", f"Git ref not found: {missing}")
+        diff = git.diff(cid, base, head)
         return ToolOutcome(
             payload={
                 "base_ref": base_ref,
                 "head_ref": head_ref,
+                "base_commit_sha": base,
+                "head_commit_sha": head,
                 "diff_digest_sha256": diff.diff_digest_sha256,
                 "changed_paths": list(diff.changed_paths),
                 "unified_diff": diff.unified_diff[:16_384],
@@ -421,7 +520,7 @@ class WorkspaceSearchTool(BaseCompanyTool):
         """Run bounded live search directly over Git tree at `ref`."""
         assert_workspace_readable(ctx)
         query = str_arg(arguments, "query")
-        ref = resolve_read_ref(self.deps, ctx.task_id, opt_str_arg(arguments, "ref"))
+        ref = resolve_read_ref(self.deps, ctx, opt_str_arg(arguments, "ref"))
         prefix = str_arg(arguments, "path_prefix", "")
         mode: Literal["ranked", "exact"] = (
             "exact" if str_arg(arguments, "mode", "ranked") == "exact" else "ranked"

@@ -18,7 +18,7 @@ from sourdough.foundation.clock import Clock, format_utc
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.errors import ConflictError, SourdoughError, ValidationError
 from sourdough.platform.sovereignty import get_company
-from sourdough.runtime.runner_rollover import _collect_handoff_context
+from sourdough.runtime.runner_rollover import HandoffContext, collect_handoff_context
 from sourdough.runtime.sessions import (
     append_session_event,
     create_session,
@@ -39,7 +39,6 @@ if TYPE_CHECKING:
     from sourdough.platform.db.runtime import CompanyDatabase, SqlReadHandle, SqlWriteHandle
 
 _PENDING_INPUT_PAGE_SIZE = 100
-_MAX_HANDOFF_PENDING_INPUTS = 1_000
 _MAX_HANDOFF_TASK_SESSIONS = 500
 _ROLLOVER_CHECKPOINT_KEYS: tuple[str, ...] = (
     "steering_notes",
@@ -77,16 +76,6 @@ def prepare_handoff_branch_snapshot(
     return PreparedHandoffSnapshot(
         git_branch=git_branch, branch_exists=True, branch_head_sha=head_sha, diff=diff
     )
-
-
-def _normalize_provenance(raw_prov: str) -> Provenance:
-    if raw_prov == "human_judgment":
-        return "human_judgment"
-    if raw_prov == "untrusted_external":
-        return "untrusted_external"
-    if raw_prov == "trusted_charter":
-        return "trusted_charter"
-    return "internal_workspace"
 
 
 def _extract_latest_progress(tx: SqlReadHandle | SqlWriteHandle, *, task_id: str) -> str:
@@ -208,44 +197,33 @@ def _merge_steering_notes(checkpoint: dict[str, object], durable_steering: list[
 
 
 def _merge_latest_session_handoff_context(
-    tx: SqlWriteHandle, *, session_id: str, checkpoint: dict[str, object]
+    context: HandoffContext, checkpoint: dict[str, object]
 ) -> None:
     """Merge child wait targets, blob refs, and open work from the latest session before cancel."""
-    ses = get_session(tx, session_id)
-    (
-        steering_notes,
-        progress_notes,
-        blob_refs,
-        child_results,
-        open_work,
-        open_work_complete,
-        has_more_proposals,
-        has_more_external_actions,
-    ) = _collect_handoff_context(tx, ses=ses)
-    _merge_steering_notes(checkpoint, steering_notes)
-    if progress_notes and "recent_progress" not in checkpoint:
-        checkpoint["recent_progress"] = progress_notes
-    if blob_refs:
+    _merge_steering_notes(checkpoint, context.steering_notes)
+    if context.progress_notes and "recent_progress" not in checkpoint:
+        checkpoint["recent_progress"] = context.progress_notes
+    if context.blob_refs:
         existing_blobs = checkpoint.get("blob_refs")
         merged_blobs: list[str] = (
             [str(b) for b in existing_blobs if isinstance(b, str) and b.strip()]
             if isinstance(existing_blobs, list)
             else []
         )
-        for bid in blob_refs:
+        for bid in context.blob_refs:
             if bid not in merged_blobs:
                 merged_blobs.append(bid)
         checkpoint["blob_refs"] = merged_blobs[-10:]
-    if child_results:
-        checkpoint["child_results"] = child_results[-10:]
-    if open_work or not open_work_complete:
-        checkpoint["open_work"] = open_work
-        checkpoint["open_work_coverage_complete"] = open_work_complete
-        if has_more_proposals:
+    if context.child_results:
+        checkpoint["child_results"] = context.child_results[-10:]
+    if context.open_work or not context.open_work_complete:
+        checkpoint["open_work"] = context.open_work
+        checkpoint["open_work_coverage_complete"] = context.open_work_complete
+        if context.has_more_proposals:
             checkpoint["open_work_has_more_proposals"] = True
-        if has_more_external_actions:
+        if context.has_more_external_actions:
             checkpoint["open_work_has_more_external_actions"] = True
-        if not open_work_complete:
+        if not context.open_work_complete:
             checkpoint["open_work_truncated_note"] = (
                 "Open work list was truncated at 20 items per kind; query task/session state "
                 "for remaining pending proposals or external actions."
@@ -259,43 +237,22 @@ def _extract_prior_handoff_state(
     progress = _extract_latest_progress(tx, task_id=task_id)
     checkpoint = _extract_latest_compaction_checkpoint(tx, task_id=task_id)
     _merge_steering_notes(checkpoint, _collect_durable_human_steering(tx, task_id=task_id))
-    pending_inputs: list[tuple[Provenance, dict[str, JsonValue]]] = []
     latest_ses = tx.fetchone(
         "SELECT session_id FROM sessions WHERE task_id = ? AND parent_session_id IS NULL "
         "ORDER BY created_at DESC, rowid DESC LIMIT 1;",
         (task_id,),
     )
     if latest_ses is None:
-        return progress, checkpoint, pending_inputs
+        return progress, checkpoint, []
     lsid = str(latest_ses["session_id"])
-    _merge_latest_session_handoff_context(tx, session_id=lsid, checkpoint=checkpoint)
-    last_llm = tx.fetchone(
-        "SELECT MAX(event_seq) AS m FROM session_events "
-        "WHERE session_id = ? AND event_type = 'llm_output';",
-        (lsid,),
-    )
-    cursor_seq = int(last_llm["m"] or 0) if (last_llm and last_llm["m"] is not None) else 0
-    while True:
-        page = tx.fetch_bounded(
-            "SELECT event_seq, provenance, payload_json FROM session_events "
-            "WHERE session_id = ? AND event_type = 'turn_input' AND event_seq > ? "
-            "ORDER BY event_seq ASC;",
-            (lsid, cursor_seq),
-            max_rows=_PENDING_INPUT_PAGE_SIZE,
+    context = collect_handoff_context(tx, ses=get_session(tx, lsid))
+    if context.overflow:
+        raise ConflictError(
+            "handoff_pending_inputs_overflow",
+            "Pending turn inputs exceed handoff carryover bound; cannot drop instructions.",
         )
-        for r in page.items:
-            cursor_seq = int(r["event_seq"] or cursor_seq)
-            payload = json.loads(str(r["payload_json"] or "{}"))
-            if isinstance(payload, dict):
-                pending_inputs.append((_normalize_provenance(str(r["provenance"])), payload))
-        if not page.has_more:
-            break
-        if len(pending_inputs) >= _MAX_HANDOFF_PENDING_INPUTS:
-            raise ConflictError(
-                "handoff_pending_inputs_overflow",
-                "Pending turn inputs exceed handoff carryover bound; cannot drop instructions.",
-            )
-    return progress, checkpoint, pending_inputs
+    _merge_latest_session_handoff_context(context, checkpoint)
+    return progress, checkpoint, context.pending_inputs
 
 
 def _extract_applicable_handoff_schedule(
@@ -382,6 +339,7 @@ def _seed_handoff_session_events_in_tx(
                 provenance=prov,
                 payload=payload,
                 clock=clock,
+                input_kind="carried_forward",
                 scrubber=scrubber,
             )
     else:

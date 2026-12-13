@@ -567,6 +567,7 @@ async def prepare_turn_and_reserve(
     )
     messages = assemble_session_messages(
         pinned_main_sha=company_ref,
+        max_turns=limits.max_turns,
         work=work,
         company_id=company_id,
         session=ses,
@@ -980,7 +981,6 @@ async def commit_llm_turn(
                         "text": llm_resp.text,
                         "adapter_kind": prep.request.adapter_kind,
                         "company_ref": prep.company_ref,
-                        "turn_start_event_seq": prep.turn_start_event_seq,
                         "tool_calls": calls_payload,
                     },
                     clock=clock,

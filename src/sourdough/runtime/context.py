@@ -9,13 +9,16 @@ from types import EllipsisType
 from typing import TYPE_CHECKING, Final
 
 import yaml
-from pydantic import TypeAdapter
-from pydantic import ValidationError as PydanticValidationError
 
 from sourdough.foundation.clock import format_utc, parse_utc
 from sourdough.foundation.errors import NotFoundError
 from sourdough.foundation.ports import GitProvider, LlmMessage, LlmToolCall
 from sourdough.foundation.types import JsonValue, canonical_json_dumps
+from sourdough.runtime.runner_helpers import (
+    effective_session_max_turns,
+    iter_turn_events,
+    parse_runner_json_object,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -30,7 +33,6 @@ _FRONTMATTER_RE: Final[re.Pattern[str]] = re.compile(
 )
 _EPOCH_UTC: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
 _TASTE_STATUSES: Final[frozenset[str]] = frozenset({"approved", "steered", "rejected"})
-_JSON_OBJECT_ADAPTER: Final[TypeAdapter[dict[str, JsonValue]]] = TypeAdapter(dict[str, JsonValue])
 
 
 def _truncate_utf8(text: str, max_bytes: int, notice: str) -> str:
@@ -87,15 +89,6 @@ def _parse_timestamp_utc(raw: str | None) -> datetime | None:
     try:
         return parse_utc(cleaned)
     except ValueError:
-        return None
-
-
-def _parse_json_object(raw: str | None) -> dict[str, JsonValue] | None:
-    if not raw:
-        return None
-    try:
-        return _JSON_OBJECT_ADAPTER.validate_json(raw)
-    except PydanticValidationError:
         return None
 
 
@@ -290,7 +283,7 @@ def _company_snapshot(
         return ""
     notice = f"\n[Company snapshot] workspace_read / workspace_search ref={ref}"
     last = next((ev for ev in reversed(events) if ev.event_type == "llm_output"), None)
-    payload = _parse_json_object(last.payload_json) if last is not None else None
+    payload = parse_runner_json_object(last.payload_json) if last is not None else None
     previous = payload.get("company_ref") if payload else None
     if not (
         isinstance(previous, str)
@@ -338,12 +331,17 @@ class WorkSnapshot:
         return "\n" + " · ".join(parts)
 
 
-def _resource_meter_message(session: SessionRecord, snapshot: str = "") -> LlmMessage:
+def _resource_meter_message(
+    session: SessionRecord, max_turns: int, snapshot: str = ""
+) -> LlmMessage:
     meter = (
         f"[Resource Meter] turn={session.turn_count} "
         f"input_tokens={session.input_tokens} output_tokens={session.output_tokens} "
         f"cost_micros={session.cost_micros} active_elapsed_s={session.active_duration_ms // 1000}"
     )
+    if session.parent_session_id is not None:
+        remaining = effective_session_max_turns(session, max_turns) - session.turn_count
+        meter += f"\nChild turns left including this reply: {max(0, remaining)}."
     meter += snapshot
     # Use role='user' so Anthropic/Google keep the dynamic meter at the prompt tail.
     return LlmMessage(role="user", content=meter)
@@ -364,11 +362,14 @@ def assemble_session_messages(
     active_adapter_kind: str | None = None,
     pinned_main_sha: str | EllipsisType | None = ...,
     work: WorkSnapshot | None = None,
+    max_turns: int | None = None,
 ) -> tuple[LlmMessage, ...]:
     """Assemble a turn, resolving main only when the caller omitted its snapshot."""
+    ceiling = max_turns or config.max_turns_per_session
     if session.isolation_scope == "workspace_blind":
         return _assemble_workspace_blind(
             session=session,
+            max_turns=ceiling,
             events=events,
             active_adapter_kind=active_adapter_kind,
         )
@@ -378,9 +379,17 @@ def assemble_session_messages(
             f"You are persistent Agent `{agent_slug}` in a Sovereign Sourdough Company.\n"
             f"Role: {agent_role_summary or 'Autonomous company operator'}\n"
             f"Scope: `{session.isolation_scope}` (fresh_context={session.fresh_context}).\n"
-            "Call `task_complete` to finish top-level tasks. Never fabricate tool results."
+            "Never fabricate tool results."
         ),
     ]
+    prefix_sections.append(
+        "Call `task_complete` to finish top-level tasks."
+        if session.parent_session_id is None
+        else "Return your result in a final answer. You can edit files in your private sandbox. "
+        "Private paths disappear on exit. To return files, include export_paths "
+        "under /workspace/ in the sandbox_exec call that writes or checks them. "
+        "Only the last export batch after the latest input is eligible."
+    )
     pinned_main_sha = (
         resolve_pinned_main(git, company_id)
         if isinstance(pinned_main_sha, EllipsisType)
@@ -449,19 +458,20 @@ def assemble_session_messages(
         git, company_id, pinned_main_sha, () if session.fresh_context else events
     )
     notice = work.notice(now_utc_iso, pinned_main_sha) if work else ""
-    messages.append(_resource_meter_message(session, notice + snapshot))
+    messages.append(_resource_meter_message(session, ceiling, notice + snapshot))
     return tuple(messages)
 
 
 def _assemble_workspace_blind(
     *,
     session: SessionRecord,
+    max_turns: int,
     events: Sequence[SessionEventRecord],
     active_adapter_kind: str | None = None,
 ) -> tuple[LlmMessage, ...]:
     """Assemble strictly blind open-web research context with ZERO company/workspace data."""
     schema_hint = ""
-    limits = _parse_json_object(session.limits_json)
+    limits = parse_runner_json_object(session.limits_json)
     if limits is not None and limits.get("output_schema") is not None:
         schema_hint = (
             "\nReturn strictly valid JSON matching this output_schema:\n"
@@ -478,7 +488,7 @@ def _assemble_workspace_blind(
     return (
         sys_msg,
         *_events_to_messages(events, active_adapter_kind=active_adapter_kind),
-        _resource_meter_message(session),
+        _resource_meter_message(session, max_turns),
     )
 
 
@@ -548,12 +558,10 @@ def _events_to_messages(
     msgs: list[LlmMessage] = []
     pending_tool_ids: set[str] = set()
     deferred_user: list[LlmMessage] = []
-    for ev in events[start_idx:]:
-        parsed = _parse_json_object(ev.payload_json)
-        if parsed is not None:
-            _append_journal_event_message(
-                ev, parsed, active_adapter_kind, msgs, pending_tool_ids, deferred_user
-            )
+    for ev, parsed in iter_turn_events(events[start_idx:]):
+        _append_journal_event_message(
+            ev, parsed, active_adapter_kind, msgs, pending_tool_ids, deferred_user
+        )
     msgs.extend(deferred_user)
     return msgs
 

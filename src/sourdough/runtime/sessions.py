@@ -23,6 +23,7 @@ from sourdough.foundation.types import (
     SessionStatus,
     canonical_json_dumps,
 )
+from sourdough.runtime.continuity_store import list_verified_child_exports
 from sourdough.runtime.session_store import (
     SessionEventRecord as SessionEventRecord,
 )
@@ -415,6 +416,7 @@ def spawn_child_session_in_tx(
     max_child_depth: int,
     max_children_per_session: int,
     clock: Clock,
+    workspace_sha: str | None = None,
     scrubber: SecretScrubber | None = None,
 ) -> SessionRecord:
     """Create validated child session and seed initial prompt preserving `read_only` taint."""
@@ -451,6 +453,7 @@ def spawn_child_session_in_tx(
         provenance=prompt_prov,
         payload={"text": prompt},
         clock=clock,
+        workspace_sha=workspace_sha,
         scrubber=scrubber,
     )
     return child
@@ -464,6 +467,7 @@ def warm_resume_child_session(
     child_session_id: str,
     message: str,
     clock: Clock,
+    workspace_sha: str | None = None,
     scrubber: SecretScrubber | None = None,
 ) -> SessionRecord:
     """Deliver `session_message` from a running parent to a direct child, warming or waking it."""
@@ -516,6 +520,7 @@ def warm_resume_child_session(
         provenance=msg_prov,
         payload={"text": message, "from_parent_session_id": parent_session_id},
         clock=clock,
+        workspace_sha=workspace_sha,
         scrubber=scrubber,
     )
     if child.status in {"completed", "waiting_async"}:
@@ -770,6 +775,30 @@ def _format_child_session_output(
     return cleaned
 
 
+def child_workspace_exports(
+    tx: SqlReadHandle | SqlWriteHandle,
+    *,
+    parent: SessionRecord,
+    child_session_id: str,
+) -> list[dict[str, JsonValue]]:
+    """Return the complete last export batch only if its issuing turn saw the latest child input."""
+    collected: list[dict[str, JsonValue]] = []
+    after_path: str | None = None
+    while True:
+        page = list_verified_child_exports(
+            tx,
+            parent_session_id=parent.session_id,
+            task_id=parent.task_id,
+            agent_id=parent.agent_id,
+            child_session_id=child_session_id,
+            after_path=after_path,
+        )
+        collected.extend(page.items)
+        if not page.has_more or not page.items:
+            return collected
+        after_path = str(page.items[-1]["path"])
+
+
 def inspect_wait_targets(
     tx: SqlReadHandle | SqlWriteHandle,
     *,
@@ -839,17 +868,20 @@ def inspect_wait_targets(
             )
             if child_untrusted:
                 has_untrusted = True
-        targets.append(
-            {
-                "kind": "session",
-                "id": csid,
-                "target_status": st,
-                "isolation_scope": scope,
-                "provenance": target_prov,
-                "ready": ready,
-                "output": output_val,
-            },
-        )
+        session_target: dict[str, JsonValue] = {
+            "kind": "session",
+            "id": csid,
+            "target_status": st,
+            "isolation_scope": scope,
+            "provenance": target_prov,
+            "ready": ready,
+            "output": output_val,
+        }
+        if materialize_outputs and st in {"completed", "failed"} and scope == "read_only":
+            exports = child_workspace_exports(tx, parent=waiting_session, child_session_id=csid)
+            if exports:
+                session_target.update(exports=exports, partial=st == "failed")
+        targets.append(session_target)
         flags.append(ready)
     for ctid in child_task_ids:
         target = inspect_child_task(

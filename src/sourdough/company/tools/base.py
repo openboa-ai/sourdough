@@ -244,34 +244,41 @@ def assert_session_owns_blob_for_blind(
         "WHERE session_id = ? AND event_type = 'tool_result' AND blob_ref = ? LIMIT 1;",
         (ctx.session_id, blob_id),
     )
-    if direct is not None:
-        return
-    exported = handle.fetchone(
-        "SELECT 1 AS hit FROM session_events e "
-        "WHERE e.session_id = ? AND e.event_type = 'tool_result' "
-        "AND EXISTS ("
-        "  SELECT 1 FROM json_each(json_extract(e.payload_json, '$.result.exported_blobs')) "
-        "  WHERE json_extract(value, '$.blob_id') = ?"
-        ") LIMIT 1;",
-        (ctx.session_id, blob_id),
-    )
-    if exported is None:
+    if direct is None:
         raise AuthorizationError(
             "workspace_blind_blob_denied",
             "workspace_blind sessions may only read blobs created in their own session.",
         )
 
 
+def assigned_workspace_ref(handle: SqlReadHandle | SqlWriteHandle, ctx: ToolContext) -> str | None:
+    """Use the latest assignment the issuing turn actually saw, even during a redirect."""
+    if ctx.isolation_scope != "read_only":
+        return None
+    row = handle.fetchone(
+        "SELECT workspace_sha AS sha FROM session_events "
+        "WHERE session_id = ? AND event_type = 'turn_input' AND event_seq <= COALESCE(("
+        " SELECT turn_start_event_seq FROM session_events "
+        " WHERE session_id = ? AND event_type = 'llm_output' AND event_seq = ?"
+        "), event_seq) ORDER BY event_seq DESC LIMIT 1;",
+        (ctx.session_id, ctx.session_id, ctx.llm_output_event_seq),
+    )
+    return str(row["sha"]) if row and row["sha"] else None
+
+
 def resolve_read_ref(
     deps: CompanyToolDependencies,
-    task_id: str,
+    ctx: ToolContext,
     requested_ref: str | None,
 ) -> str:
-    """Resolve effective Git ref: explicit -> review_branch -> active branch -> pinned base SHA."""
+    """Resolve explicit, assigned, review, active branch or pinned base references in order."""
     if requested_ref:
         return requested_ref
     with deps.db.read_conn() as ro:
-        task = get_task(ro, task_id)
+        assigned = assigned_workspace_ref(ro, ctx)
+        if assigned:
+            return assigned
+        task = get_task(ro, ctx.task_id)
     if task.review_branch:
         return task.review_branch
     if deps.git.head_sha(deps.company_id, task.git_branch) is not None:

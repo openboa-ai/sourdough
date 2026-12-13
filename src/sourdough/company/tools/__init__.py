@@ -37,6 +37,7 @@ from sourdough.company.tools.triggers_and_memory import (
 )
 from sourdough.company.tools.workspace import (
     BlobReadTool,
+    WorkspaceAdoptExportTool,
     WorkspaceDiffTool,
     WorkspaceListTool,
     WorkspaceReadTool,
@@ -70,6 +71,7 @@ __all__ = (
     "TriggerListTool",
     "TriggerScheduleTimerTool",
     "TriggerUpdateTool",
+    "WorkspaceAdoptExportTool",
     "WorkspaceAttestTool",
     "WorkspaceDiffTool",
     "WorkspaceListTool",

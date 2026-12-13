@@ -9,6 +9,7 @@ import httpx
 from sourdough.foundation.clock import Clock, format_utc
 from sourdough.foundation.errors import SourdoughError
 from sourdough.foundation.ports import LlmToolCall, ToolContext
+from sourdough.runtime.continuity_store import retire_exports_if_export_call
 from sourdough.runtime.runner_helpers import (
     ApprovedExternalDispatcher,
     SessionYield,
@@ -124,6 +125,12 @@ async def _repark_pending_proposal_session(
         live = get_session(tx, ses.session_id)
         if live.status == "running" and live.lease_epoch == lease_epoch:
             for trailing in trailing_calls:
+                retire_exports_if_export_call(
+                    tx,
+                    session_id=ses.session_id,
+                    tool_name=trailing.name,
+                    arguments=trailing.arguments,
+                )
                 append_session_event(
                     tx,
                     session_id=ses.session_id,
@@ -543,6 +550,12 @@ async def _reconcile_single_missing_call(
         )
 
     with db.write_tx() as tx:
+        retire_exports_if_export_call(
+            tx,
+            session_id=ses.session_id,
+            tool_name=call.name,
+            arguments=call.arguments,
+        )
         append_session_event(
             tx,
             session_id=ses.session_id,

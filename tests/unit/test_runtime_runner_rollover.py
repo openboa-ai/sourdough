@@ -7,6 +7,8 @@ import json
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+import pytest
+
 from sourdough.adapters.git_dulwich import DulwichGitProvider
 from sourdough.foundation.clock import FixedClock, format_utc
 from sourdough.foundation.config import RuntimeConfig
@@ -39,8 +41,10 @@ class _RecordingSandbox:
         self.destroyed.append(sandbox_id)
 
 
+@pytest.mark.parametrize("overflow", [False, True])
 def test_rollover_destroys_sandbox_enforces_tree_budget_and_p3_auto_cancels(
     tmp_path: pathlib.Path,
+    overflow: bool,
 ) -> None:
     """Verify healthy rollover tears down sandbox, tree-budget cap blocks rollover, & P3 cancels."""
     cid = new_id("company")
@@ -106,6 +110,16 @@ def test_rollover_destroys_sandbox_enforces_tree_budget_and_p3_auto_cancels(
                 (s1.session_id,),
             )
             assert can_perform_shift_rollover(tx, ses=s1, head_sha=progress_head, config=cfg)
+            if overflow:
+                for n in range(1001):
+                    append_session_event(
+                        tx,
+                        session_id=s1.session_id,
+                        event_type="turn_input",
+                        provenance="human_judgment",
+                        payload={"text": str(n)},
+                        clock=clock,
+                    )
             # A wake records targets directly. An immediate wait returns a normal tool result.
             target = {
                 "kind": "session",
@@ -125,7 +139,20 @@ def test_rollover_destroys_sandbox_enforces_tree_budget_and_p3_auto_cancels(
                 },
                 clock=clock,
             )
-            for tool, child in (("session_wait", "child_b"), ("workspace_read", "unrelated")):
+            for tool, child, status in (
+                ("session_wait", "child_b", "ok"),
+                ("session_wait", "child_c", "interrupted_by_input"),
+                ("workspace_read", "unrelated", "ok"),
+            ):
+                draft = (
+                    {
+                        "partial": True,
+                        "exports": [{"blob_id": "blb_draft"}],
+                        "target_status": "failed",
+                    }
+                    if child == "child_c"
+                    else {}
+                )
                 append_session_event(
                     tx,
                     session_id=s1.session_id,
@@ -134,12 +161,12 @@ def test_rollover_destroys_sandbox_enforces_tree_budget_and_p3_auto_cancels(
                         "untrusted_external" if tool == "session_wait" else "internal_workspace"
                     ),
                     payload={
-                        "tool_call_id": f"tc_{tool}",
+                        "tool_call_id": f"tc_{child}",
                         "tool_name": tool,
-                        "status": "ok",
+                        "status": status,
                         "result": {
-                            "status": "already_satisfied",
-                            "targets": [{**target, "id": child}],
+                            "status": "already_satisfied" if status == "ok" else status,
+                            "targets": [{**target, "id": child, **draft}],
                         },
                     },
                     clock=clock,
@@ -163,6 +190,14 @@ def test_rollover_destroys_sandbox_enforces_tree_budget_and_p3_auto_cancels(
             )
         )
         assert y1 is not None
+        if overflow:
+            assert y1.kind == "waiting_proposal"
+            assert y1.reason == "handoff_pending_inputs_overflow"
+            with db.read_conn() as ro:
+                assert get_session(ro, s1.session_id).status == "failed"
+                events = list_all_session_events(ro, session_id=s1.session_id)
+                assert sum(e.event_type == "turn_input" for e in events) == 1001
+            return
         assert y1.kind == "rolled_over"
         assert y1.continuation_session_id is not None
         assert "sbx_roll" in sbx.destroyed
@@ -321,9 +356,12 @@ def test_rollover_destroys_sandbox_enforces_tree_budget_and_p3_auto_cancels(
             assert cont_evs[0].provenance == "untrusted_external"
             assert handoff_payload["blob_refs"] == ["blb_notes"]
             results = handoff_payload["child_results"]
-            assert [item["id"] for item in results] == ["child_a", "child_b"]
+            assert [item["id"] for item in results] == ["child_a", "child_b", "child_c"]
             assert results[1] == {**results[0], "id": "child_b"}
             assert results[1]["output_preview"] == "verified"
+            assert results[2]["export_blob_ids"] == ["blb_draft"]
+            assert results[2]["partial"]
+            assert not results[2]["exports_truncated"]
             assert "open_work" in handoff_payload
     finally:
         db.close()

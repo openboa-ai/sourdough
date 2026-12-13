@@ -33,6 +33,7 @@ from sourdough.company.tools.triggers_and_memory import (
 )
 from sourdough.company.tools.workspace import (
     BlobReadTool,
+    WorkspaceAdoptExportTool,
     WorkspaceDiffTool,
     WorkspaceListTool,
     WorkspaceReadTool,
@@ -126,6 +127,27 @@ def _workspace_and_sandbox_tools(deps: CompanyToolDependencies) -> list[Tool]:
                     "message": {"type": "string", "description": "Commit message summary."},
                 },
                 required=("path",),
+            ),
+            action_risk="internal_write",
+            provenance_output="internal_workspace",
+            allowed_scopes=_STD,
+            stateful=True,
+            deps=deps,
+        ),
+        WorkspaceAdoptExportTool(
+            name="workspace_adopt_export",
+            description=(
+                "Adopt one verified /workspace/ file exported by a direct read_only child "
+                "from session_wait into the current task branch if unchanged since its snapshot."
+            ),
+            input_schema=_tool_schema(
+                {
+                    "path": {"type": "string", "description": "Original exported workspace path."},
+                    "session_id": {"type": "string", "description": "Direct child session ID."},
+                    "blob_id": {"type": "string", "description": "Exported blob ID."},
+                    "message": {"type": "string", "description": "Optional commit message."},
+                },
+                required=("path", "session_id", "blob_id"),
             ),
             action_risk="internal_write",
             provenance_output="internal_workspace",

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import json
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
@@ -20,7 +21,9 @@ from sourdough.company.tasks import (
     list_tasks,
     prepare_task_creation_git_context,
 )
-from sourdough.foundation.clock import FixedClock
+from sourdough.company.tools.triggers_and_memory import _fetch_steering_source
+from sourdough.company.triggers import get_trigger, has_new_learning_outcomes
+from sourdough.foundation.clock import FixedClock, format_utc
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.errors import ConflictError, ValidationError
 from sourdough.foundation.ids import new_id
@@ -28,7 +31,7 @@ from sourdough.foundation.ports import FileChange
 from sourdough.foundation.types import AgentPolicy, CompanyPolicy, sha256_hex
 from sourdough.platform.db.runtime import CompanyDatabase
 from sourdough.platform.sovereignty import insert_company_bootstrap
-from sourdough.runtime.runner_rollover import perform_shift_rollover_in_tx
+from sourdough.runtime.runner_rollover import collect_handoff_context, perform_shift_rollover_in_tx
 from sourdough.runtime.sessions import (
     append_session_event,
     claim_next_runnable_session,
@@ -455,7 +458,7 @@ def test_owner_handoff_preserves_consumed_human_steering_after_llm_output(
                 device_id="dev_1",
                 trace_id="trc_s1",
             )
-            a2, _ = create_agent(
+            a2, learning_id = create_agent(
                 tx,
                 slug="builder2",
                 name="Builder Two",
@@ -480,12 +483,30 @@ def test_owner_handoff_preserves_consumed_human_steering_after_llm_output(
                 device_id="dev_1",
                 trace_id="trc_s3",
             )
-            append_session_event(
+            seen = append_session_event(
                 tx,
                 session_id=s1.session_id,
                 event_type="turn_input",
                 provenance="human_judgment",
                 payload={"text": "Must keep v1 wire compatibility"},
+                clock=clock,
+            )
+            # Physical journal order differs from what this response could see.
+            correction = append_session_event(
+                tx,
+                session_id=s1.session_id,
+                event_type="turn_input",
+                provenance="human_judgment",
+                payload={"text": "More details. " * 60 + "Preserve the checksum."},
+                clock=clock,
+            )
+            append_session_event(
+                tx,
+                session_id=s1.session_id,
+                event_type="turn_input",
+                provenance="untrusted_external",
+                payload={"text": "Evidence already shown", "through_input_id": 77},
+                input_kind="trigger_batch",
                 clock=clock,
             )
             append_session_event(
@@ -494,6 +515,7 @@ def test_owner_handoff_preserves_consumed_human_steering_after_llm_output(
                 event_type="llm_output",
                 provenance="internal_workspace",
                 payload={"text": "Working on handler"},
+                turn_start_event_seq=seen.event_seq,
                 clock=clock,
             )
 
@@ -520,6 +542,12 @@ def test_owner_handoff_preserves_consumed_human_steering_after_llm_output(
             assert len(comp) == 1
             assert "Must keep v1 wire compatibility" in comp[0].payload_json
             assert "Working on handler" in comp[0].payload_json
+            (pending,) = [e for e in evs if e.event_type == "turn_input"]
+            assert pending.provenance == "human_judgment"
+            assert (
+                json.loads(pending.payload_json)["text"]
+                == json.loads(correction.payload_json)["text"]
+            )
 
         # Subsequent shift rollover on the new owner's session preserves handed-off steering!
         with db.write_tx() as tx:
@@ -533,6 +561,7 @@ def test_owner_handoff_preserves_consumed_human_steering_after_llm_output(
             assert claimed is not None
             cont, _ = perform_shift_rollover_in_tx(
                 tx,
+                context=collect_handoff_context(tx, ses=claimed),
                 ses=claimed,
                 lease_epoch=claimed.lease_epoch,
                 branch=t1.git_branch,
@@ -545,5 +574,25 @@ def test_owner_handoff_preserves_consumed_human_steering_after_llm_output(
             cont_comp = [e for e in cont_evs if e.event_type == "compaction"]
             assert len(cont_comp) == 1
             assert "Must keep v1 wire compatibility" in cont_comp[0].payload_json
+            (carried,) = [e for e in cont_evs if e.event_type == "turn_input"]
+            assert carried.payload_json == pending.payload_json
+            # Carryover represents one original decision, never fresh learning work.
+            clock.advance(timedelta(minutes=2))
+            for agent, expected in ((a1, 3), (a2, 0)):
+                notes = _fetch_steering_source(
+                    ro,
+                    agent_id=agent.agent_id,
+                    cursor=None,
+                    since="1970-01-01T00:00:00.000000Z",
+                    until=format_utc(clock.now_utc()),
+                    limit=10,
+                )
+                assert len(notes) == expected
+            assert not has_new_learning_outcomes(
+                ro,
+                trigger=get_trigger(ro, learning_id),
+                agent_model_preference="m",
+                clock=clock,
+            )
     finally:
         db.close()

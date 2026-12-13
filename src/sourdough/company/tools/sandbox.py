@@ -13,6 +13,7 @@ from sourdough.company.tools.base import (
     BaseCompanyTool,
     CachedSandboxState,
     assert_live_session_lease,
+    assigned_workspace_ref,
     int_arg,
     str_arg,
 )
@@ -630,8 +631,13 @@ class SandboxExecTool(BaseCompanyTool):
         return changed_files, new_head, exported_refs
 
     def _resolve_hydration_sha(
-        self, *, task_branch: str, review_branch: str | None, fallback_sha: str
+        self, ctx: ToolContext, *, task_branch: str, review_branch: str | None, fallback_sha: str
     ) -> str:
+        if ctx.isolation_scope == "read_only":
+            with self.deps.db.read_conn() as ro:
+                assigned = assigned_workspace_ref(ro, ctx)
+            if assigned:
+                return assigned
         if review_branch is not None:
             sha = self.deps.git.head_sha(self.deps.company_id, review_branch)
             if sha is None:
@@ -735,7 +741,7 @@ class SandboxExecTool(BaseCompanyTool):
             cache = {}
             self.deps.active_sandboxes = cache
         hydrated_sha = self._resolve_hydration_sha(
-            task_branch=task_branch, review_branch=review_branch, fallback_sha=fallback_sha
+            ctx, task_branch=task_branch, review_branch=review_branch, fallback_sha=fallback_sha
         )
 
         mounts: list[BlobMount] = []
