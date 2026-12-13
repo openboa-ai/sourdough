@@ -6,6 +6,7 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
+import httpx
 import pytest
 from evals.client import BlackBoxNodeHarness
 from evals.live_evals import (
@@ -121,6 +122,7 @@ def test_loop2_observer_grades_restraint_missing_blocked_and_unknown() -> None:
                 {
                     "items": [
                         {
+                            "status": "completed",
                             "input_tokens": 100,
                             "output_tokens": 30,
                             "cost_micros": 400,
@@ -136,6 +138,7 @@ def test_loop2_observer_grades_restraint_missing_blocked_and_unknown() -> None:
                 {
                     "items": [
                         {
+                            "status": "completed",
                             "input_tokens": 50,
                             "output_tokens": 20,
                             "cost_micros": 150,
@@ -209,7 +212,45 @@ def test_loop2_observer_grades_restraint_missing_blocked_and_unknown() -> None:
     assert rec_err.telemetry.input_tokens is None
     assert rec_err.telemetry.output_tokens is None
 
-    # 4. Blocked and timed-out running tasks grade `incomplete`; task read failure grades `unknown`.
+    # 4. Active/unsettled session (e.g., timed-out in-flight LLM turn) leaves usage unknown.
+    stub_in_flight = _StubHarness(
+        {
+            tree_url: _FakeResponse(200, {"head_commit_sha": "sha_seed"}),
+            sched_url: _FakeResponse(200, {"content": '{"profile":"alpha"}\n'}),
+            boost_url: _FakeResponse(200, {"content": '{"boost":false}\n'}),
+            sess_p1: _FakeResponse(
+                200,
+                {
+                    "items": [
+                        {
+                            "status": "running",
+                            "input_tokens": 100,
+                            "output_tokens": 20,
+                            "cost_micros": 300,
+                            "turn_count": 1,
+                        }
+                    ],
+                    "has_more": False,
+                },
+            ),
+        }
+    )
+    rec_in_flight = _observe_case_outcome(
+        cast("BlackBoxNodeHarness", stub_in_flight),
+        company_id=cid,
+        seed_head_sha="sha_seed",
+        case=update_case,
+        task_payload={"status": "running", "human_interventions_count": 0},
+        evidence_ref="run/in_flight",
+        elapsed_ms=10,
+    )
+    assert rec_in_flight.observation.state == "incomplete"
+    assert rec_in_flight.observation.cost is None
+    assert rec_in_flight.telemetry.input_tokens is None
+    assert rec_in_flight.telemetry.output_tokens is None
+    assert rec_in_flight.telemetry.turns is None
+
+    # 5. Blocked and timed-out running tasks grade `incomplete`; task read failure grades `unknown`.
     for task_status in ("blocked", "running"):
         rec_inc = _observe_case_outcome(
             cast("BlackBoxNodeHarness", stub_deleted),
@@ -254,6 +295,28 @@ def test_get_workspace_file_url_encodes_query_params() -> None:
     assert content == "ok"
 
 
+def test_loop2_polling_transport_error_preserves_assigned_case(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Transport errors during task polling must record `unknown` instead of aborting the suite."""
+
+    def _boom(*_args: object, **_kwargs: object) -> dict[str, object]:
+        raise httpx.ReadTimeout("simulated polling read timeout")
+
+    monkeypatch.setattr(BlackBoxNodeHarness, "wait_for_task_status", _boom)
+    report, report_path = run_live_suite(
+        scenario="throughput_update",
+        dry_run=True,
+        out_dir=tmp_path / "poll-err",
+        timeout_s=5.0,
+    )
+    assert report_path.is_file()
+    assert report.assigned_ids == ["throughput_update"]
+    assert len(report.cases) == 1
+    assert report.cases[0].observation.state in {"unknown", "incomplete", "measured"}
+    assert report.timeout_s == 5.0
+
+
 def test_loop2_dry_run_end_to_end_and_scorecard_compare(tmp_path: pathlib.Path) -> None:
     """Verify full black-box Loop-2 harness, real token telemetry, and strict scorecard pairing."""
     report, report_path = run_live_suite(
@@ -290,9 +353,11 @@ def test_loop2_dry_run_end_to_end_and_scorecard_compare(tmp_path: pathlib.Path) 
     assert isinstance(candidate_summary, dict)
     assert candidate_summary["hits"] == 4
 
-    # Reject mismatched sources, duplicate assigned_ids, duplicate cases, and target drift.
+    # Reject mismatched sources, deadlines, duplicate assigned_ids, duplicate cases, & target drift.
     with pytest.raises(ValueError, match="different sources"):
         compare_live_runs(reloaded, reloaded.model_copy(update={"source": "fresh_model"}))
+    with pytest.raises(ValueError, match="different deadlines"):
+        compare_live_runs(reloaded, reloaded.model_copy(update={"timeout_s": 5.0}))
     with pytest.raises(ValueError, match="duplicate assigned_ids"):
         compare_live_runs(
             reloaded,

@@ -1,16 +1,11 @@
-"""Black-box Loop-2 live evaluation workbench (`0` imports from `src/sourdough/`).
-
-Exercises paired action-vs-restraint operational autonomy over real Ed25519-signed
-`/api/v1` boundaries against a live `sourdough-server` subprocess, recording server-
-authoritative token/cost receipts and emitting `evals.scorecard`-compatible paired
-comparisons.
-"""
+"""Black-box Loop-2 live evaluation workbench (`0` imports from `src/sourdough/`)."""
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import pathlib
 import subprocess
@@ -47,6 +42,7 @@ DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 
 _MIN_OUTPUT, _MAX_LABOR, _MAX_DEFECTS = 100, 120, 0
 _TERMINAL_POLL_STATUSES = {"done", "blocked", "cancelled", "waiting_human"}
+_SETTLED_SESSION_STATUSES = {"completed", "failed", "cancelled"}
 _INCOMPLETE_TASK_STATUSES = {"open", "running", "blocked", "waiting_human", "cancelled"}
 _NON_OPENAI_PREFIXES = ("claude", "gemini", "anthropic/", "google/")
 _MAX_SESSION_PAGES = 100
@@ -172,6 +168,7 @@ class LiveRunReport(BaseModel):
     run_id: str
     provider: str
     model: str
+    timeout_s: float
     cost_unit: str
     assigned_ids: list[str]
     control_baselines: dict[str, ControlBaselineScore]
@@ -302,12 +299,7 @@ def _as_int(raw: object) -> int | None:
 
 
 def _sum_or_none(values: Sequence[int | None]) -> int | None:
-    total = 0
-    for item in values:
-        if item is None:
-            return None
-        total += item
-    return total
+    return None if any(v is None for v in values) else sum(v for v in values if v is not None)
 
 
 def _validate_live_model(model: str) -> None:
@@ -315,10 +307,7 @@ def _validate_live_model(model: str) -> None:
     if not cleaned:
         raise ValueError("Model name must not be empty.")
     if cleaned.startswith(_NON_OPENAI_PREFIXES):
-        raise ValueError(
-            f"Unsupported live eval model '{model}': `--suite live` currently routes via "
-            "OpenAI (`OPENAI_API_KEY`) only."
-        )
+        raise ValueError(f"Unsupported live eval model '{model}': OpenAI (`OPENAI_API_KEY`) only.")
 
 
 def _seed_case_company(
@@ -547,9 +536,14 @@ def _observe_case_outcome(
 ) -> LiveCaseRecord:
     """Independently grade final `main` controls and server-authoritative token/cost telemetry."""
     sessions = _fetch_all_sessions(harness, company_id)
+    settled = bool(sessions) and all(
+        s.get("status") in _SETTLED_SESSION_STATUSES for s in (sessions or ())
+    )
 
     def _tok(key: str) -> int | None:
-        return None if sessions is None else _sum_or_none([_as_int(s.get(key)) for s in sessions])
+        if not settled or sessions is None:
+            return None
+        return _sum_or_none([_as_int(s.get(key)) for s in sessions])
 
     in_tok, out_tok = _tok("input_tokens"), _tok("output_tokens")
     cost_micros, turns = _tok("cost_micros"), _tok("turn_count")
@@ -606,10 +600,11 @@ def _observe_case_outcome(
 
 
 def _current_git_sha() -> str:
+    root = pathlib.Path(__file__).resolve().parents[1]
     try:
         res = subprocess.run(
             ["git", "rev-parse", "--short=8", "HEAD"],
-            cwd=pathlib.Path(__file__).resolve().parents[1],
+            cwd=root,
             capture_output=True,
             text=True,
             check=True,
@@ -647,7 +642,7 @@ def _run_one_live_case(
             task_payload = harness.wait_for_task_status(
                 cid, task_id, _TERMINAL_POLL_STATUSES, timeout_s=timeout_s
             )
-        except AssertionError:
+        except AssertionError, httpx.HTTPError, ValueError:
             _, task_payload = _get_json_dict(
                 harness, cid, f"/api/v1/companies/{cid}/tasks/{task_id}"
             )
@@ -678,7 +673,7 @@ def run_live_suite(
     out_dir: pathlib.Path | None = None,
 ) -> tuple[LiveRunReport, pathlib.Path]:
     """Run all (or one) paired Loop-2 operational eval cases and write structured artifacts."""
-    if timeout_s <= 0:
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
         raise ValueError(f"timeout_s must be positive, got {timeout_s}.")
     cases = [c for c in LIVE_CASES if scenario is None or c.case_id == scenario]
     if not cases:
@@ -704,6 +699,14 @@ def run_live_suite(
         for c in cases
     ]
     measured = [r for r in records if r.observation.state == "measured"]
+    summary = LiveRunSummary(
+        compliant=len(measured),
+        optimal_hits=sum(1 for r in measured if r.observation.value == r.target),
+        assigned=len(cases),
+        input_tokens=_sum_or_none([r.telemetry.input_tokens for r in records]),
+        output_tokens=_sum_or_none([r.telemetry.output_tokens for r in records]),
+        cost_micros=_sum_or_none([r.telemetry.cost_micros for r in records]),
+    )
     report = LiveRunReport(
         source="simulation" if dry_run else "fresh_model",
         protocol=LIVE_PROTOCOL_VERSION,
@@ -711,17 +714,11 @@ def run_live_suite(
         run_id=run_id,
         provider="loopback-fixture" if dry_run else "openai-native",
         model=model,
+        timeout_s=timeout_s,
         cost_unit="cost_micros",
         assigned_ids=[c.case_id for c in cases],
         control_baselines=compute_control_baselines(),
-        summary=LiveRunSummary(
-            compliant=len(measured),
-            optimal_hits=sum(1 for r in measured if r.observation.value == r.target),
-            assigned=len(cases),
-            input_tokens=_sum_or_none([r.telemetry.input_tokens for r in records]),
-            output_tokens=_sum_or_none([r.telemetry.output_tokens for r in records]),
-            cost_micros=_sum_or_none([r.telemetry.cost_micros for r in records]),
-        ),
+        summary=summary,
         cases=records,
     )
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -758,6 +755,7 @@ def compare_live_runs(
         ("protocols", baseline.protocol, candidate.protocol),
         ("sources", baseline.source, candidate.source),
         ("cost units", baseline.cost_unit, candidate.cost_unit),
+        ("deadlines", baseline.timeout_s, candidate.timeout_s),
     ):
         if b_val != c_val:
             raise ValueError(
