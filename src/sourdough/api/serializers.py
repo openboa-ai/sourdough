@@ -153,6 +153,8 @@ def session_to_dict(s: SessionRecord) -> dict[str, object]:
         "status": s.status,
         "lease_epoch": s.lease_epoch,
         "turn_count": s.turn_count,
+        "input_tokens": s.input_tokens,
+        "output_tokens": s.output_tokens,
         "cost_micros": s.cost_micros,
         "not_before_at": s.not_before_at,
         "wait_expires_at": s.wait_expires_at,
