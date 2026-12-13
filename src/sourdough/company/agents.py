@@ -504,6 +504,7 @@ def pause_agent(
     )
     tx.execute(
         "UPDATE sessions SET status = 'queued', lease_holder = NULL, lease_expires_at = NULL, "
+        "sandbox_id = NULL, sandbox_created_at = NULL, "
         "lease_epoch = lease_epoch + 1, updated_at = ? "
         "WHERE agent_id = ? AND status = 'running';",
         (now_iso, agent_id),

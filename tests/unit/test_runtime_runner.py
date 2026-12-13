@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING
@@ -235,6 +236,24 @@ def test_session_runner_parallel_reads_blob_spill_and_mid_turn_yield(tmp_path: P
             )
         return ToolOutcome(payload={"ok": tag}, provenance="internal_workspace")
 
+    async def _finished_children(_ctx: ToolContext, _args: JsonObject) -> ToolOutcome:
+        return ToolOutcome(
+            payload={
+                "status": "already_satisfied",
+                "targets": [
+                    {
+                        "kind": "session",
+                        "id": f"child_{n}",
+                        "target_status": "completed",
+                        "ready": True,
+                        "output": "data" * 1500,
+                    }
+                    for n in range(5)
+                ],
+            },
+            provenance="untrusted_external",
+        )
+
     prop_id_box: list[str] = []
 
     async def _yielding_write(ctx: ToolContext, args: JsonObject) -> ToolOutcome:
@@ -272,6 +291,7 @@ def test_session_runner_parallel_reads_blob_spill_and_mid_turn_yield(tmp_path: P
     reg = ToolRegistry(
         tools={
             "fast_read": _FuncTool("fast_read", "read", _slow_read),
+            "session_wait": _FuncTool("session_wait", "read", _finished_children, stateful=True),
             "pay_vendor": _FuncTool("pay_vendor", "external_write", _yielding_write),
         }
     )
@@ -283,6 +303,7 @@ def test_session_runner_parallel_reads_blob_spill_and_mid_turn_yield(tmp_path: P
                 tool_calls=(
                     LlmToolCall(tool_call_id="tc_1", name="fast_read", arguments={"id": "a"}),
                     LlmToolCall(tool_call_id="tc_2", name="fast_read", arguments={"id": "big"}),
+                    LlmToolCall(tool_call_id="tc_wait", name="session_wait", arguments={}),
                     LlmToolCall(tool_call_id="tc_3", name="pay_vendor", arguments={}),
                     LlmToolCall(tool_call_id="tc_4", name="fast_read", arguments={"id": "tail"}),
                 ),
@@ -384,14 +405,21 @@ def test_session_runner_parallel_reads_blob_spill_and_mid_turn_yield(tmp_path: P
             assert p_row is not None
             assert p_row["status"] == "pending"
             evs = list_all_session_events(ro, session_id=claimed.session_id)
-            # llm_output + tc_1 + tc_2(spilled) + tc_4(deferred); pending tc_3 stays unpaired!
-            assert len(evs) == 4
+            # Spilling the group must keep the identities available for a later handoff.
+            assert len(evs) == 5
+            assert evs[3].blob_ref is not None
+            assert evs[3].provenance == "untrusted_external"
+            assert len(evs[3].payload_json.encode()) <= 1024
+            group = json.loads(evs[3].payload_json)
+            assert [t["id"] for t in group["targets"]] == [f"child_{i}" for i in range(5)]
+            raw, _ = blobs.get(cid, evs[3].blob_ref)
+            assert json.loads(raw)["result"]["targets"][4]["output"] == "data" * 1500
             assert evs[2].blob_ref is not None
             assert "synthetic-test-token-value-99" not in evs[2].payload_json
             blob_bytes, _meta = blobs.get(cid, evs[2].blob_ref)
             assert b"synthetic-test-token-value-99" not in blob_bytes
-            assert "tc_3" not in evs[3].payload_json
-            assert "deferred_due_to_proposal_yield" in evs[3].payload_json
+            assert "tc_3" not in evs[4].payload_json
+            assert "deferred_due_to_proposal_yield" in evs[4].payload_json
 
         # Verify stale-epoch teardown NEVER destroys a reclaiming worker's sandbox!
         with db.write_tx() as tx:

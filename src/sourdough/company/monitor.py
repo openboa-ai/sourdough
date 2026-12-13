@@ -193,7 +193,7 @@ class CompanyNodeSupervisor:
         self._transport = transport
         self._last_presence: str | None = None
         self._pending_wake_event_id: str | None = None
-        self._active_session_tasks: dict[str, asyncio.Task[None]] = {}
+        self._active_session_tasks: set[asyncio.Task[None]] = set()
         self._active_merge_tasks: dict[str, asyncio.Task[None]] = {}
 
     def set_transport(self, transport: RemoteTransport | None) -> None:
@@ -201,7 +201,7 @@ class CompanyNodeSupervisor:
         self._transport = transport
 
     def active_session_count(self) -> int:
-        """Return count of currently executing background session worker tasks."""
+        """Count local runners, including attempts still cleaning up after releasing a lease."""
         self._reap_finished_session_tasks()
         return len(self._active_session_tasks)
 
@@ -211,13 +211,19 @@ class CompanyNodeSupervisor:
         return len(self._active_merge_tasks)
 
     def _reap_finished_session_tasks(self) -> None:
-        done_ids = [sid for sid, t in self._active_session_tasks.items() if t.done()]
-        for sid in done_ids:
-            task = self._active_session_tasks.pop(sid)
-            if not task.cancelled():
-                exc = task.exception()
-                if exc is not None:
-                    logging.getLogger(__name__).warning("Session worker %s failed: %s", sid, exc)
+        for task in tuple(self._active_session_tasks):
+            if task.done():
+                self._on_session_done(task)
+
+    def _on_session_done(self, task: asyncio.Task[None]) -> None:
+        # A resumed session may already have a different runner while this one winds down.
+        if task not in self._active_session_tasks:
+            return
+        self._active_session_tasks.remove(task)
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            logging.getLogger(__name__).warning(
+                "Session worker %s failed: %s", task.get_name(), exc
+            )
 
     def _reap_finished_merge_tasks(self) -> None:
         done_ids = [pid for pid, t in self._active_merge_tasks.items() if t.done()]
@@ -234,9 +240,7 @@ class CompanyNodeSupervisor:
         """Wait bounded time for in-flight session & merge tasks, then cancel cleanly."""
         self._reap_finished_session_tasks()
         self._reap_finished_merge_tasks()
-        pending = list(self._active_session_tasks.values()) + list(
-            self._active_merge_tasks.values()
-        )
+        pending = list(self._active_session_tasks) + list(self._active_merge_tasks.values())
         if not pending:
             return
         done, still = await asyncio.wait(pending, timeout=timeout_seconds)
@@ -863,54 +867,35 @@ class CompanyNodeSupervisor:
         worker_id: str,
         wait_for_sessions: bool,
     ) -> int:
-        if wait_for_sessions:
-            with self._db.write_tx() as tx:
-                company = get_company(tx)
-                claimed = claim_next_runnable_session(
-                    tx,
-                    worker_id=worker_id,
-                    lease_ttl_seconds=self._config.lease_ttl_seconds,
-                    max_concurrent_sessions=company.policy.max_concurrent_sessions,
-                    clock=self._clock,
-                )
-            if claimed is None:
-                return 0
-            await self._run_claimed_session(claimed.session_id, claimed.lease_epoch)
-            return 1
-
         self._reap_finished_session_tasks()
         spawned = 0
         while True:
             with self._db.write_tx() as tx:
-                company = get_company(tx)
-                if len(self._active_session_tasks) >= company.policy.max_concurrent_sessions:
+                limit = get_company(tx).policy.max_concurrent_sessions
+                # SQLite admits live work. Allow one extra cohort of retired attempts for
+                # slow cleanup, bounding local resources even if teardown never returns.
+                if len(self._active_session_tasks) >= 2 * limit:
                     break
                 claimed = claim_next_runnable_session(
                     tx,
                     worker_id=worker_id,
                     lease_ttl_seconds=self._config.lease_ttl_seconds,
-                    max_concurrent_sessions=company.policy.max_concurrent_sessions,
+                    max_concurrent_sessions=limit,
                     clock=self._clock,
                 )
             if claimed is None:
                 break
-            sid_bound = claimed.session_id
-            task = asyncio.create_task(self._run_claimed_session(sid_bound, claimed.lease_epoch))
-            self._active_session_tasks[sid_bound] = task
-
-            def _done_cb(_t: asyncio.Task[None], _sid: str = sid_bound) -> None:
-                self._on_session_done(_sid)
-
-            task.add_done_callback(_done_cb)
+            if wait_for_sessions:
+                await self._run_claimed_session(claimed.session_id, claimed.lease_epoch)
+                return 1
+            task = asyncio.create_task(
+                self._run_claimed_session(claimed.session_id, claimed.lease_epoch),
+                name=f"{claimed.session_id}/{claimed.lease_epoch}",
+            )
+            self._active_session_tasks.add(task)
+            task.add_done_callback(self._on_session_done)
             spawned += 1
         return spawned
-
-    def _on_session_done(self, session_id: str) -> None:
-        task = self._active_session_tasks.pop(session_id, None)
-        if task is not None and not task.cancelled():
-            exc = task.exception()
-            if exc is not None:
-                logging.getLogger(__name__).warning("Session worker %s failed: %s", session_id, exc)
 
     async def _reap_orphan_sandboxes(self) -> int:
         active_ids: set[str] = set(self._merge_gate.active_sandbox_ids())

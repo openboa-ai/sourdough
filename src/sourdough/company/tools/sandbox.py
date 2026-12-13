@@ -79,8 +79,6 @@ class SandboxExecTool(BaseCompanyTool):
                 await self.deps.sandbox.destroy(sbx_id)
 
     async def _reset_session_sandbox(self, ctx: ToolContext, sandbox_id: str) -> None:
-        if self.deps.active_sandboxes is not None:
-            self.deps.active_sandboxes.pop(ctx.session_id, None)
         with self.deps.db.write_tx() as tx:
             tx.execute(
                 "UPDATE sessions SET sandbox_id = NULL, sandbox_created_at = NULL "
@@ -374,7 +372,6 @@ class SandboxExecTool(BaseCompanyTool):
                 fallback_sha=task.base_commit_sha,
                 input_blob_ids=input_blob_ids,
             )
-            self._assert_ready_for_dispatch(ctx)
         except BaseException:
             self._release_reservation_if_needed(
                 ctx=ctx, call_id=call_id, window_date=window_date, reserved=reserved
@@ -773,8 +770,8 @@ class SandboxExecTool(BaseCompanyTool):
             else await self._provision_new_sandbox(ctx, spec)
         )
         needs_sync = existing is None or bool(delta_files) or bool(deleted_paths) or bool(mounts)
-        if needs_sync:
-            try:
+        try:
+            if needs_sync:
                 await self.deps.sandbox.sync_in(
                     handle,
                     delta_files,
@@ -783,9 +780,11 @@ class SandboxExecTool(BaseCompanyTool):
                     readonly_blobs=mounts,
                     file_modes=delta_modes,
                 )
-            except BaseException:
-                await self._reset_session_sandbox(ctx, handle.sandbox_id)
-                raise
+            # A replacement worker can publish its sandbox while this sync is in flight.
+            self._assert_ready_for_dispatch(ctx)
+        except BaseException:
+            await self._reset_session_sandbox(ctx, handle.sandbox_id)
+            raise
 
         if mounted_untrusted:
             self._untrusted_sbx_set().add(handle.sandbox_id)

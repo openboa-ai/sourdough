@@ -691,6 +691,9 @@ class ToolContext:
     tool_call_id: str
     trace_id: str
     cancel_token: CancellationToken
+    # A wait closes this tool batch in its parking transaction, before cleanup.
+    trailing_tool_call_ids: tuple[str, ...] = ()
+    tool_batch_started_at: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

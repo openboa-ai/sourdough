@@ -280,12 +280,16 @@ def build_taste_proposals_section(
     return _truncate_utf8(body, max_bytes, "\n... [truncated — use trace_query]")
 
 
-def _resource_meter_message(session: SessionRecord) -> LlmMessage:
+def _resource_meter_message(
+    session: SessionRecord, *, company_ref: str | None = None
+) -> LlmMessage:
     meter = (
         f"[Resource Meter] turn={session.turn_count} "
         f"input_tokens={session.input_tokens} output_tokens={session.output_tokens} "
         f"cost_micros={session.cost_micros} active_elapsed_s={session.active_duration_ms // 1000}"
     )
+    if company_ref is not None:
+        meter += f"\n[Company snapshot] workspace_read / workspace_search ref={company_ref}"
     # Use role='user' so Anthropic/Google keep the dynamic meter at the prompt tail.
     return LlmMessage(role="user", content=meter)
 
@@ -380,7 +384,7 @@ def assemble_session_messages(
     messages: list[LlmMessage] = [LlmMessage(role="system", content="\n\n".join(prefix_sections))]
     messages.extend(_events_to_messages(events, active_adapter_kind=active_adapter_kind))
     # Dynamic resource meter strictly at the TAIL to maximize KV-cache prefix hits.
-    messages.append(_resource_meter_message(session))
+    messages.append(_resource_meter_message(session, company_ref=pinned_main_sha))
     return tuple(messages)
 
 

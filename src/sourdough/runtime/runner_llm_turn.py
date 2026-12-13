@@ -356,7 +356,7 @@ def _exceeds_live_concurrency_caps(
 ) -> bool:
     c_row = tx.fetchone(
         "SELECT COUNT(*) AS c FROM sessions "
-        "WHERE status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at >= ?);",
+        "WHERE status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at > ?);",
         (now_iso,),
     )
     if (int(c_row["c"] or 0) if c_row else 0) > company_policy.max_concurrent_sessions:
@@ -365,7 +365,7 @@ def _exceeds_live_concurrency_caps(
         return False
     a_row = tx.fetchone(
         "SELECT COUNT(*) AS c FROM sessions WHERE agent_id = ? AND status = 'running' "
-        "AND (lease_expires_at IS NULL OR lease_expires_at >= ?);",
+        "AND (lease_expires_at IS NULL OR lease_expires_at > ?);",
         (agent_id, now_iso),
     )
     return (int(a_row["c"] or 0) if a_row else 0) > agent_policy.max_concurrent_sessions

@@ -322,6 +322,7 @@ def test_workspace_blind_isolation_fresh_context_and_cross_provider_opaque_strip
     )
     joined_blind = "\n".join(m.content for m in blind_msgs)
     for forbidden in (
+        git.head_commit,
         "TOP SECRET CHARTER",
         "PRIVATE AGENT MEMORY",
         "Internal metric",
@@ -359,6 +360,7 @@ def test_workspace_blind_isolation_fresh_context_and_cross_provider_opaque_strip
     assistant_same = next(m for m in fresh_msgs if m.role == "assistant")
     assert assistant_same.provider_opaque_json == '{"items":[{"type":"reasoning"}]}'
     assert fresh_msgs[-1].content.startswith("[Resource Meter]")
+    assert f"ref={git.head_commit}" in fresh_msgs[-1].content
 
     # 3. Unknown active_adapter_kind=None MUST drop opaque provider state (portable replay).
     unknown_msgs = assemble_session_messages(
@@ -379,6 +381,46 @@ def test_workspace_blind_isolation_fresh_context_and_cross_provider_opaque_strip
     # Every Git read during assembly MUST use the single pinned commit SHA, never mutable "main".
     assert git.seen_refs
     assert set(git.seen_refs) == {"a" * 40}
+    assert f"ref={git.head_commit}" in unknown_msgs[-1].content
+
+
+def test_company_context_ref_survives_new_commits_without_changing_prefix() -> None:
+    """A later update to main must not redirect reads from a previous index."""
+    path = "memory/stock.md"
+    v1, v2, v3 = ("1" * 40, "2" * 40, "3" * 40)
+    git = _StubGit(
+        files={},
+        head_commit=v1,
+        snapshots={
+            v1: {path: b"Current stock"},
+            v2: {path: b"Current stock", "workspace/other.md": b"Unrelated"},
+            v3: {path: b"New stock"},
+        },
+    )
+    turns = []
+    for commit in (v1, v2):
+        git.head_commit = commit
+        turns.append(
+            assemble_session_messages(
+                company_id="cmp_1",
+                session=_make_session(scope="standard"),
+                agent_slug="ops",
+                agent_role_summary="Ops",
+                events=[],
+                git=git,  # type: ignore[arg-type]
+                connectors=[],
+                recent_proposals=[],
+                config=RuntimeConfig(),
+                now_utc_iso="2026-12-01T12:00:00.000000Z",
+            )
+        )
+    git.head_commit = v3
+    assert turns[0][0].content == turns[1][0].content
+    assert "Current stock" in turns[1][0].content
+    for messages, expected in zip(turns, (v1, v2), strict=True):
+        ref = messages[-1].content.partition("ref=")[2].partition(" ")[0]
+        assert ref == expected
+        assert git.read_file("cmp_1", ref, path) == b"Current stock"
 
 
 def test_context_pinned_snapshot_invalid_yaml_date_partial_scan_and_dulwich_mtime(

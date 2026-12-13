@@ -21,6 +21,7 @@ from sourdough.foundation.ids import new_id
 from sourdough.foundation.types import AgentPolicy, CompanyPolicy, sha256_hex
 from sourdough.platform.db.runtime import CompanyDatabase
 from sourdough.platform.sovereignty import insert_company_bootstrap
+from sourdough.runtime.sessions import get_session
 
 if TYPE_CHECKING:
     import pathlib
@@ -106,9 +107,9 @@ def test_agent_create_narrowing_bounded_list_pause_and_resume(tmp_path: pathlib.
             )
             tx.execute(
                 "INSERT INTO sessions (session_id, task_id, agent_id, status, isolation_scope, "
-                "priority_lane, depth, sandbox_id, created_at, updated_at) "
-                "VALUES (?, ?, ?, 'running', 'standard', 2, 0, 'sbx_live_1', ?, ?);",
-                (ses_id, tsk_id, a1.agent_id, now_iso, now_iso),
+                "priority_lane, depth, sandbox_id, sandbox_created_at, created_at, updated_at) "
+                "VALUES (?, ?, ?, 'running', 'standard', 2, 0, 'sbx_live_1', ?, ?, ?);",
+                (ses_id, tsk_id, a1.agent_id, now_iso, now_iso, now_iso),
             )
             paused, sandboxes = pause_agent(
                 tx,
@@ -120,6 +121,10 @@ def test_agent_create_narrowing_bounded_list_pause_and_resume(tmp_path: pathlib.
             )
             assert paused.status == "paused"
             assert sandboxes == ("sbx_live_1",)
+            queued = get_session(tx, ses_id)
+            assert queued.status == "queued"
+            assert queued.sandbox_id is None
+            assert queued.sandbox_created_at is None
 
             resumed = resume_agent(
                 tx,

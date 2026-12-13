@@ -94,16 +94,6 @@ def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
     return raw[:max_bytes].decode("utf-8", errors="ignore")
 
 
-def _extract_agent_concurrency_cap(policy_json: object) -> int | None:
-    pol = _parse_json_object(policy_json)
-    if pol is None:
-        return None
-    cap = pol.get("max_concurrent_sessions")
-    if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0:
-        return cap
-    return None
-
-
 def claim_next_runnable_session(
     tx: SqlWriteHandle,
     *,
@@ -123,66 +113,46 @@ def claim_next_runnable_session(
 
     active_row = tx.fetchone(
         "SELECT COUNT(*) AS c FROM sessions "
-        "WHERE status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at >= ?);",
+        "WHERE status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at > ?);",
         (now_iso,),
     )
     active_count = int(active_row["c"] or 0) if active_row is not None else 0
     if active_count >= max_concurrent_sessions:
         return None
 
-    candidates = tx.fetch_bounded(
-        "SELECT s.*, a.policy_json AS agent_policy_json FROM sessions s "
+    # The agent capacity predicate must run before LIMIT so a saturated agent cannot
+    # hide other work. Selection and the fenced update share the same writer transaction.
+    row = tx.fetchone(
+        "SELECT s.session_id, s.lease_epoch, s.status FROM sessions s "
         "JOIN agents a ON a.agent_id = s.agent_id "
         "WHERE a.status = 'active' AND ("
         "  (s.status = 'queued' AND (s.not_before_at IS NULL OR s.not_before_at <= ?)) "
-        "  OR (s.status = 'running' AND s.lease_expires_at IS NOT NULL AND s.lease_expires_at < ?)"
+        "  OR (s.status = 'running' AND s.lease_expires_at IS NOT NULL AND s.lease_expires_at <= ?)"
         ") AND ("
         "  json_type(a.policy_json, '$.max_concurrent_sessions') IS NOT 'integer' "
         "  OR CAST(json_extract(a.policy_json, '$.max_concurrent_sessions') AS INTEGER) <= 0 "
         "  OR ("
         "    SELECT COUNT(*) FROM sessions r "
         "    WHERE r.agent_id = s.agent_id AND r.status = 'running' "
-        "    AND (r.lease_expires_at IS NULL OR r.lease_expires_at >= ?)"
+        "    AND (r.lease_expires_at IS NULL OR r.lease_expires_at > ?)"
         "  ) < CAST(json_extract(a.policy_json, '$.max_concurrent_sessions') AS INTEGER)"
         ") "
-        "ORDER BY s.priority_lane ASC, s.depth DESC, s.created_at ASC, s.session_id ASC;",
+        "ORDER BY s.priority_lane ASC, s.depth DESC, s.created_at ASC, s.session_id ASC LIMIT 1;",
         (now_iso, now_iso, now_iso),
-        max_rows=20,
-    ).items
-    for row in candidates:
-        if not _agent_has_concurrency_slot(tx, row=row, now_iso=now_iso):
-            continue
-        sid = str(row["session_id"])
-        old_epoch = int(row["lease_epoch"] or 0)
-        old_status = str(row["status"])
-        claimed = tx.execute(
-            "UPDATE sessions SET status = 'running', lease_holder = ?, "
-            "lease_epoch = lease_epoch + 1, lease_expires_at = ?, not_before_at = NULL, "
-            "updated_at = ? "
-            "WHERE session_id = ? AND status = ? AND lease_epoch = ?;",
-            (worker_id, lease_exp_iso, now_iso, sid, old_status, old_epoch),
-        )
-        if claimed == 1:
-            return get_session(tx, sid)
-    return None
-
-
-def _agent_has_concurrency_slot(
-    tx: SqlWriteHandle,
-    *,
-    row: Mapping[str, str | int | float | bytes | None],
-    now_iso: str,
-) -> bool:
-    agent_cap = _extract_agent_concurrency_cap(row.get("agent_policy_json"))
-    if agent_cap is None:
-        return True
-    cnt_row = tx.fetchone(
-        "SELECT COUNT(*) AS c FROM sessions WHERE agent_id = ? AND status = 'running' "
-        "AND (lease_expires_at IS NULL OR lease_expires_at >= ?);",
-        (str(row["agent_id"]), now_iso),
     )
-    running = int(cnt_row["c"] or 0) if cnt_row is not None else 0
-    return running < agent_cap
+    if row is None:
+        return None
+    sid = str(row["session_id"])
+    # An expired worker may still be mutating its sandbox. Detach it for orphan reaping.
+    claimed = tx.execute(
+        "UPDATE sessions SET status = 'running', lease_holder = ?, "
+        "lease_epoch = lease_epoch + 1, lease_expires_at = ?, not_before_at = NULL, "
+        "sandbox_id = CASE WHEN status = 'queued' THEN sandbox_id END, "
+        "sandbox_created_at = CASE WHEN status = 'queued' THEN sandbox_created_at END, "
+        "updated_at = ? WHERE session_id = ? AND status = ? AND lease_epoch = ?;",
+        (worker_id, lease_exp_iso, now_iso, sid, row["status"], row["lease_epoch"]),
+    )
+    return get_session(tx, sid) if claimed == 1 else None
 
 
 def renew_session_lease(
@@ -202,7 +172,7 @@ def renew_session_lease(
         "UPDATE sessions SET lease_expires_at = ?, updated_at = ? "
         "WHERE session_id = ? AND status = 'running' "
         "AND lease_holder = ? AND lease_epoch = ? "
-        "AND (lease_expires_at IS NULL OR lease_expires_at >= ?);",
+        "AND (lease_expires_at IS NULL OR lease_expires_at > ?);",
         (exp_iso, now_iso, session_id, lease_holder, lease_epoch, now_iso),
     )
     return updated == 1

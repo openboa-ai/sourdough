@@ -28,6 +28,7 @@ from sourdough.company.tools.base import (
     assert_workspace_readable,
     int_arg,
     opt_str_arg,
+    persist_tool_result_in_tx,
     str_arg,
 )
 from sourdough.foundation.clock import is_canonical_utc_str
@@ -137,14 +138,17 @@ class TaskCreateTool(BaseCompanyTool):
                 initial_prompt_provenance=prompt_prov,
                 scrubber=self.deps.scrubber,
             )
-        return ToolOutcome(
-            payload={
-                "task_id": task.task_id,
-                "session_id": ses.session_id,
-                "git_branch": task.git_branch,
-            },
-            provenance="internal_workspace",
-        )
+            return persist_tool_result_in_tx(
+                tx,
+                self.deps,
+                ctx=ctx,
+                tool_name=self.name,
+                result_payload={
+                    "task_id": task.task_id,
+                    "session_id": ses.session_id,
+                    "git_branch": task.git_branch,
+                },
+            )
 
 
 _TASK_STATUS: Final[TypeAdapter[TaskStatus]] = TypeAdapter(TaskStatus)

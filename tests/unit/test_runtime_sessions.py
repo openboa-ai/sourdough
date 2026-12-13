@@ -36,7 +36,10 @@ if TYPE_CHECKING:
     import pathlib
 
 
-def test_session_claim_priority_depth_lease_reclaim_and_agent_cap(tmp_path: pathlib.Path) -> None:
+@pytest.mark.parametrize("elapsed", [30, 45])
+def test_session_claim_priority_depth_lease_reclaim_and_agent_cap(
+    tmp_path: pathlib.Path, elapsed: int
+) -> None:
     """Verify P1/depth-DESC claim ordering, per-agent cap, lease renewal, park, and reclaim."""
     cid = new_id("company")
     clock = FixedClock(datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC))
@@ -77,6 +80,11 @@ def test_session_claim_priority_depth_lease_reclaim_and_agent_cap(tmp_path: path
                 )
             s_p2 = create_session(tx, task_id=t1, agent_id=agt_id, priority_lane=2, clock=clock)
             s_p1 = create_session(tx, task_id=t2, agent_id=agt_id, priority_lane=1, clock=clock)
+            tx.execute(
+                "UPDATE sessions SET sandbox_id = 'sbx_initial', sandbox_created_at = ? "
+                "WHERE session_id = ?;",
+                (now_iso, s_p2.session_id),
+            )
 
             claimed = claim_next_runnable_session(
                 tx,
@@ -125,9 +133,11 @@ def test_session_claim_priority_depth_lease_reclaim_and_agent_cap(tmp_path: path
             )
             assert claimed2 is not None
             assert claimed2.session_id == s_p2.session_id
+            assert claimed2.sandbox_id == "sbx_initial"
+            assert claimed2.sandbox_created_at == now_iso
 
-            # Advance past lease TTL -> expired worker CANNOT renew, and w3 reclaims cleanly!
-            clock.advance(timedelta(seconds=45))
+            # At or after expiry only the next worker can acquire the lease.
+            clock.advance(timedelta(seconds=elapsed))
             assert (
                 renew_session_lease(
                     tx,
@@ -149,6 +159,8 @@ def test_session_claim_priority_depth_lease_reclaim_and_agent_cap(tmp_path: path
             assert reclaimed is not None
             assert reclaimed.session_id == s_p2.session_id
             assert reclaimed.lease_epoch == claimed2.lease_epoch + 1
+            assert reclaimed.sandbox_id is None
+            assert reclaimed.sandbox_created_at is None
 
             # Capped agent owning 25 queued P1 sessions MUST NOT starve an uncapped agent!
             agt_free = new_id("agent")

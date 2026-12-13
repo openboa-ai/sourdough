@@ -214,6 +214,14 @@ def _collect_wait_targets(
     child_results: list[dict[str, object]],
     blob_refs: list[str],
 ) -> None:
+    # Immediate waits use the ordered tool envelope, deferred wakes store targets directly.
+    result = parsed.get("result")
+    if (
+        parsed.get("tool_name") == "session_wait"
+        and parsed.get("status") == "ok"
+        and isinstance(result, dict)
+    ):
+        parsed = result
     raw_targets = parsed.get("targets")
     if not isinstance(raw_targets, list):
         return

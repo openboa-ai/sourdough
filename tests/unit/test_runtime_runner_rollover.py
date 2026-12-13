@@ -54,7 +54,7 @@ def test_rollover_destroys_sandbox_enforces_tree_budget_and_p3_auto_cancels(
         main0 = git.init_company_repo(cid)
         assert main0 is not None
         git.create_branch(cid, "task/t1", main0)
-        git.commit_tree(
+        progress_head = git.commit_tree(
             cid,
             "task/t1",
             main0,
@@ -105,6 +105,45 @@ def test_rollover_destroys_sandbox_enforces_tree_budget_and_p3_auto_cancels(
                 "sandbox_id = 'sbx_roll', cost_micros = 200 WHERE session_id = ?;",
                 (s1.session_id,),
             )
+            assert can_perform_shift_rollover(tx, ses=s1, head_sha=progress_head, config=cfg)
+            # A wake records targets directly. An immediate wait returns a normal tool result.
+            target = {
+                "kind": "session",
+                "target_status": "completed",
+                "ready": True,
+                "output": {"blob_id": "blb_notes", "preview": "verified"},
+            }
+            append_session_event(
+                tx,
+                session_id=s1.session_id,
+                event_type="tool_result",
+                provenance="internal_workspace",
+                payload={
+                    "tool_call_id": "tc_wake",
+                    "status": "ready",
+                    "targets": [{**target, "id": "child_a"}],
+                },
+                clock=clock,
+            )
+            for tool, child in (("session_wait", "child_b"), ("workspace_read", "unrelated")):
+                append_session_event(
+                    tx,
+                    session_id=s1.session_id,
+                    event_type="tool_result",
+                    provenance=(
+                        "untrusted_external" if tool == "session_wait" else "internal_workspace"
+                    ),
+                    payload={
+                        "tool_call_id": f"tc_{tool}",
+                        "tool_name": tool,
+                        "status": "ok",
+                        "result": {
+                            "status": "already_satisfied",
+                            "targets": [{**target, "id": child}],
+                        },
+                    },
+                    clock=clock,
+                )
 
         # 1. Healthy progress under budget rolls over cleanly AND destroys old sandbox!
         y1 = asyncio.run(
@@ -279,7 +318,12 @@ def test_rollover_destroys_sandbox_enforces_tree_budget_and_p3_auto_cancels(
             # Verify handoff payload includes structured blob_refs & open_work fields.
             cont_evs = list_all_session_events(ro, session_id=y1.continuation_session_id)
             handoff_payload = json.loads(cont_evs[0].payload_json)
-            assert "blob_refs" in handoff_payload
+            assert cont_evs[0].provenance == "untrusted_external"
+            assert handoff_payload["blob_refs"] == ["blb_notes"]
+            results = handoff_payload["child_results"]
+            assert [item["id"] for item in results] == ["child_a", "child_b"]
+            assert results[1] == {**results[0], "id": "child_b"}
+            assert results[1]["output_preview"] == "verified"
             assert "open_work" in handoff_payload
     finally:
         db.close()
