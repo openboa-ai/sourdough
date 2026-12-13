@@ -12,6 +12,7 @@ import pytest
 
 from sourdough.adapters.blob_local import LocalBlobStore
 from sourdough.adapters.git_dulwich import DulwichGitProvider
+from sourdough.company.lifecycle_sink import SqlCompanyLifecycleSink
 from sourdough.company.merge_gate import MergeGateService
 from sourdough.foundation.clock import FixedClock, format_utc
 from sourdough.foundation.config import RuntimeConfig
@@ -379,6 +380,7 @@ def test_session_runner_parallel_reads_blob_spill_and_mid_turn_yield(tmp_path: P
             tools=reg,
             config=RuntimeConfig(),
             clock=clock,
+            company_sink=SqlCompanyLifecycleSink(),
             scrubber=SecretScrubber(("synthetic-test-token-value-99",)),
         )
         yielded = asyncio.run(
@@ -496,6 +498,7 @@ def test_session_runner_parallel_reads_blob_spill_and_mid_turn_yield(tmp_path: P
             ),
             config=RuntimeConfig(),
             clock=clock,
+            company_sink=SqlCompanyLifecycleSink(),
         )
         tsk2_id = new_id("task")
         with db.write_tx() as tx:

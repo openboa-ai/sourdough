@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from sourdough.company.lifecycle_sink import SqlCompanyLifecycleSink
 from sourdough.company.tools.registry import build_company_tool_registry
 from sourdough.foundation.errors import AuthorizationError, ConflictError, ValidationError
 from sourdough.foundation.ports import LlmResponse, LlmToolCall
@@ -96,6 +97,7 @@ async def _run(
         recover_task_completion=deps.merge_gate.recover_task_completion,
         config=deps.config,
         clock=deps.clock,
+        company_sink=SqlCompanyLifecycleSink(),
     )
     result = await runner.run_until_yield(
         session_id=child.session_id, lease_epoch=child.lease_epoch
@@ -421,6 +423,7 @@ async def test_interrupted_second_export_in_same_turn_retires_first_export(
         trace_id="trc_recover",
         config=deps.config,
         clock=deps.clock,
+        company_sink=SqlCompanyLifecycleSink(),
         cancel_token=child.cancel_token,
     )
     await _run(deps, child)

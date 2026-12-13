@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+from sourdough.company.lifecycle_sink import SqlCompanyLifecycleSink
 from sourdough.foundation.clock import FixedClock, format_utc
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.ids import new_id
@@ -347,6 +348,7 @@ def test_lease_independent_settlement_and_unknown_parking(tmp_path: Path) -> Non
                 res={"status": "confirmed", "upstream_ref": "ch_999"},
                 trace_id="trc_settle",
                 clock=clock,
+                company_sink=SqlCompanyLifecycleSink(),
                 sandbox=sandbox,
             )
         )
@@ -401,6 +403,7 @@ def test_lease_independent_settlement_and_unknown_parking(tmp_path: Path) -> Non
                 reason="upstream_timeout",
                 trace_id="trc_unk",
                 clock=clock,
+                company_sink=SqlCompanyLifecycleSink(),
                 trailing_calls=(trailing,),
                 sandbox=sandbox,
             )
@@ -495,6 +498,7 @@ def test_fulfill_approved_blind_child_spawn(tmp_path: Path) -> None:
                 reason="late_unknown",
                 trace_id="trc_nopark",
                 clock=clock,
+                company_sink=SqlCompanyLifecycleSink(),
             )
         )
         assert no_park.kind == "paused"

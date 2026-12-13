@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from sourdough.adapters.git_dulwich import DulwichGitProvider
+from sourdough.company.lifecycle_sink import SqlCompanyLifecycleSink
 from sourdough.foundation.clock import FixedClock, format_utc
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.ids import new_id
@@ -181,6 +182,7 @@ def test_rollover_destroys_sandbox_enforces_tree_budget_and_p3_auto_cancels(
                 sandbox=sbx,  # type: ignore[arg-type]
                 config=cfg,
                 clock=clock,
+                company_sink=SqlCompanyLifecycleSink(),
                 session_id=s1.session_id,
                 lease_epoch=1,
                 limits=SessionLimits(max_turns=40),
@@ -217,6 +219,7 @@ def test_rollover_destroys_sandbox_enforces_tree_budget_and_p3_auto_cancels(
                 sandbox=sbx,  # type: ignore[arg-type]
                 config=cfg,
                 clock=clock,
+                company_sink=SqlCompanyLifecycleSink(),
                 session_id=y1.continuation_session_id,
                 lease_epoch=1,
                 limits=SessionLimits(max_turns=40),
@@ -246,6 +249,7 @@ def test_rollover_destroys_sandbox_enforces_tree_budget_and_p3_auto_cancels(
                 sandbox=sbx,  # type: ignore[arg-type]
                 config=cfg,
                 clock=clock,
+                company_sink=SqlCompanyLifecycleSink(),
                 session_id=s_p3.session_id,
                 lease_epoch=1,
                 limits=SessionLimits(max_turns=40),
@@ -325,6 +329,7 @@ def test_rollover_destroys_sandbox_enforces_tree_budget_and_p3_auto_cancels(
                 sandbox=sbx,  # type: ignore[arg-type]
                 config=cfg,
                 clock=clock,
+                company_sink=SqlCompanyLifecycleSink(),
                 session_id=s_brk.session_id,
                 lease_epoch=1,
                 limits=SessionLimits(max_turns=40, max_session_cost_micros=500),

@@ -14,6 +14,7 @@ import pytest
 from sourdough.adapters.blob_local import LocalBlobStore
 from sourdough.adapters.git_dulwich import DulwichGitProvider
 from sourdough.company.agents import create_agent
+from sourdough.company.lifecycle_sink import SqlCompanyLifecycleSink
 from sourdough.company.merge_gate import MergeGateService
 from sourdough.company.merge_settlement import undo_task_merge
 from sourdough.company.tasks import create_task, get_task, prepare_task_creation_git_context
@@ -215,6 +216,7 @@ async def _recover_delegations(
         cancel_token=CancellationToken(),
         config=deps.config,
         clock=clock,
+        company_sink=SqlCompanyLifecycleSink(),
     )
     with deps.db.read_conn() as ro:
         events = list_all_session_events(ro, session_id=ctx.session_id)

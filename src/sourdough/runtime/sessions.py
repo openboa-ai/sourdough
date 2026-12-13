@@ -24,6 +24,7 @@ from sourdough.foundation.types import (
     canonical_json_dumps,
 )
 from sourdough.runtime.continuity_store import list_verified_child_exports
+from sourdough.runtime.session_budget import conservatively_settle_session_reservation
 from sourdough.runtime.session_store import (
     SessionEventRecord as SessionEventRecord,
 )
@@ -55,7 +56,6 @@ from sourdough.runtime.session_store import (
     task_has_untrusted_external as task_has_untrusted_external,
 )
 from sourdough.runtime.task_results import inspect_child_task
-from sourdough.security.budget import conservatively_settle_session_reservation
 from sourdough.security.gateway_egress import project_workspace_blind_output
 
 if TYPE_CHECKING:

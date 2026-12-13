@@ -744,6 +744,32 @@ def check_and_trip_circuit_breaker(
     return False
 
 
+def record_trigger_failure_and_maybe_trip(
+    tx: SqlWriteHandle,
+    *,
+    trigger_id: str,
+    clock: Clock,
+    max_failures: int = _DEFAULT_MAX_CONSECUTIVE_FAILURES,
+    id_generator: Callable[[EntityKind], str] = new_id,
+) -> bool:
+    """Increment `consecutive_failures` and trip the trigger circuit breaker when reached."""
+    now_iso = format_utc(clock.now_utc())
+    updated = tx.execute(
+        "UPDATE triggers SET consecutive_failures = consecutive_failures + 1, "
+        "updated_at = ? WHERE trigger_id = ?;",
+        (now_iso, trigger_id),
+    )
+    if updated == 0:
+        return False
+    return check_and_trip_circuit_breaker(
+        tx,
+        trigger_id=trigger_id,
+        clock=clock,
+        max_failures=max_failures,
+        id_generator=id_generator,
+    )
+
+
 def reset_learning_deferral_counter(
     tx: SqlWriteHandle,
     *,

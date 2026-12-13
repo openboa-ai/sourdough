@@ -46,22 +46,22 @@ from sourdough.foundation.types import (
     sha256_hex,
 )
 from sourdough.platform.sovereignty import get_company
+from sourdough.runtime.session_budget import (
+    CONTENTION_DEFERRAL_WAIT_SPEC_JSON,
+    reserve_operating_budget,
+    settle_operating_spend,
+)
 from sourdough.runtime.sessions import (
     park_session_queued,
     session_has_untrusted_external,
 )
 from sourdough.security.audit import append_audit_event
-from sourdough.security.budget import (
-    CONTENTION_DEFERRAL_WAIT_SPEC_JSON,
-    BudgetReservationOutcome,
-    reserve_operating_budget,
-    settle_operating_spend,
-)
 from sourdough.security.policy import classify_workspace_path
 
 if TYPE_CHECKING:
     from sourdough.company.tasks import TaskRecord
     from sourdough.foundation.types import JsonObject, JsonValue
+    from sourdough.security.budget import BudgetReservationOutcome
 
 
 @dataclass(frozen=True, slots=True)

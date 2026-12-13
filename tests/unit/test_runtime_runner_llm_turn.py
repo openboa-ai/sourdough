@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from sourdough.adapters.git_dulwich import DulwichGitProvider
+from sourdough.company.lifecycle_sink import SqlCompanyLifecycleSink
 from sourdough.foundation.clock import FixedClock, format_utc
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.errors import PayloadTooLargeError
@@ -182,6 +183,7 @@ def test_shared_work_hints_respect_session_isolation(tmp_path: Path, mode: str) 
                 trace_id="trc_context",
                 config=RuntimeConfig(),
                 clock=clock,
+                company_sink=SqlCompanyLifecycleSink(),
             )
         )
         assert isinstance(turn, PreparedTurn)
@@ -233,6 +235,7 @@ def test_pre_turn_fence_rejects_task_owner_mismatch_and_destroys_sandbox(tmp_pat
                 trace_id="trc_owner",
                 config=RuntimeConfig(),
                 clock=clock,
+                company_sink=SqlCompanyLifecycleSink(),
                 sandbox=sbx,
             )
         )
@@ -271,6 +274,7 @@ def test_partial_spend_error_settlement_and_post_append_budget_deferral(tmp_path
                 trace_id="trc_part",
                 config=RuntimeConfig(),
                 clock=clock,
+                company_sink=SqlCompanyLifecycleSink(),
                 sandbox=sbx,
             )
         )
@@ -295,6 +299,7 @@ def test_partial_spend_error_settlement_and_post_append_budget_deferral(tmp_path
                 consecutive_prose_only=0,
                 trace_id="trc_part",
                 clock=clock,
+                company_sink=SqlCompanyLifecycleSink(),
                 sandbox=sbx,
             )
         )
@@ -326,6 +331,7 @@ def test_partial_spend_error_settlement_and_post_append_budget_deferral(tmp_path
                 trace_id="trc_defer",
                 config=RuntimeConfig(),
                 clock=clock,
+                company_sink=SqlCompanyLifecycleSink(),
                 sandbox=sbx,
             )
         )
@@ -346,6 +352,7 @@ def test_partial_spend_error_settlement_and_post_append_budget_deferral(tmp_path
                 consecutive_prose_only=0,
                 trace_id="trc_defer",
                 clock=clock,
+                company_sink=SqlCompanyLifecycleSink(),
                 sandbox=sbx,
             )
         )
@@ -382,6 +389,7 @@ def test_prose_only_guard_child_unseen_input_and_top_level_notice(tmp_path: Path
                 trace_id="trc_prose",
                 config=RuntimeConfig(),
                 clock=clock,
+                company_sink=SqlCompanyLifecycleSink(),
             )
         )
         assert isinstance(prep, PreparedTurn)
@@ -396,6 +404,7 @@ def test_prose_only_guard_child_unseen_input_and_top_level_notice(tmp_path: Path
                 consecutive_prose_only=0,
                 trace_id="trc_prose",
                 clock=clock,
+                company_sink=SqlCompanyLifecycleSink(),
             )
         )
         assert isinstance(out, CommittedLlmTurn)
@@ -440,6 +449,7 @@ def test_prose_only_guard_child_unseen_input_and_top_level_notice(tmp_path: Path
                 trace_id="trc_child",
                 config=RuntimeConfig(),
                 clock=clock,
+                company_sink=SqlCompanyLifecycleSink(),
             )
         )
         assert isinstance(child_prep, PreparedTurn)
@@ -467,6 +477,7 @@ def test_prose_only_guard_child_unseen_input_and_top_level_notice(tmp_path: Path
                 consecutive_prose_only=0,
                 trace_id="trc_child",
                 clock=clock,
+                company_sink=SqlCompanyLifecycleSink(),
             )
         )
         assert isinstance(child_out, CommittedLlmTurn)
@@ -496,6 +507,7 @@ def test_idempotent_commit_conservative_cancel_monthly_finding_and_caps(tmp_path
                 trace_id="trc_idem",
                 config=RuntimeConfig(),
                 clock=clock,
+                company_sink=SqlCompanyLifecycleSink(),
                 sandbox=sbx,
             )
         )
@@ -512,6 +524,7 @@ def test_idempotent_commit_conservative_cancel_monthly_finding_and_caps(tmp_path
                 consecutive_prose_only=0,
                 trace_id="trc_idem",
                 clock=clock,
+                company_sink=SqlCompanyLifecycleSink(),
                 sandbox=sbx,
             )
         )
@@ -524,6 +537,7 @@ def test_idempotent_commit_conservative_cancel_monthly_finding_and_caps(tmp_path
                 consecutive_prose_only=0,
                 trace_id="trc_idem",
                 clock=clock,
+                company_sink=SqlCompanyLifecycleSink(),
                 sandbox=sbx,
             )
         )
@@ -549,6 +563,7 @@ def test_idempotent_commit_conservative_cancel_monthly_finding_and_caps(tmp_path
                 trace_id="trc_unk",
                 config=RuntimeConfig(),
                 clock=clock,
+                company_sink=SqlCompanyLifecycleSink(),
                 sandbox=sbx,
             )
         )
@@ -569,6 +584,7 @@ def test_idempotent_commit_conservative_cancel_monthly_finding_and_caps(tmp_path
                 consecutive_prose_only=0,
                 trace_id="trc_unk",
                 clock=clock,
+                company_sink=SqlCompanyLifecycleSink(),
                 usage_unknown=True,
                 sandbox=sbx,
             )
@@ -633,6 +649,7 @@ def test_idempotent_commit_conservative_cancel_monthly_finding_and_caps(tmp_path
                 trace_id="trc_mon",
                 config=RuntimeConfig(),
                 clock=clock,
+                company_sink=SqlCompanyLifecycleSink(),
                 sandbox=sbx,
             )
         )

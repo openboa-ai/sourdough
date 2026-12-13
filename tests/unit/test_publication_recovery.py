@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
+from sourdough.company.lifecycle_sink import SqlCompanyLifecycleSink
 from sourdough.company.merge_gate import MergeGateService
 from sourdough.company.task_control import cancel_task_coordinated
 from sourdough.company.task_handoff import update_or_handoff_task
@@ -183,6 +184,7 @@ async def test_publication_only_completes_the_submitted_work(tmp_path: Path, cas
             cancel_token=CancellationToken(),
             config=cfg,
             clock=clock,
+            company_sink=SqlCompanyLifecycleSink(),
             sandbox=sandbox,
         )
         assert git.head_sha(cid, "main") == landed

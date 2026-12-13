@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from sourdough.company.event_triggers import retain_event
+from sourdough.company.lifecycle_sink import SqlCompanyLifecycleSink
 from sourdough.company.merge_gate import MergeGateService
 from sourdough.company.merge_settlement import commit_task_done_lease_independent
 from sourdough.company.monitor import CompanyEventBus, CompanyNodeSupervisor
@@ -264,6 +265,7 @@ async def test_arrivals_during_completion_and_wait_reach_the_same_session(
             recover_task_completion=gate.recover_task_completion,
             config=cfg,
             clock=clock,
+            company_sink=SqlCompanyLifecycleSink(),
             on_stream_delta=_during_inference,
         )
         supervisor = CompanyNodeSupervisor(
@@ -469,6 +471,7 @@ async def test_description_edits_reach_the_owner_before_acting_and_during_wait(
             recover_task_completion=gate.recover_task_completion,
             config=cfg,
             clock=clock,
+            company_sink=SqlCompanyLifecycleSink(),
             on_stream_delta=on_delta,
         )
 

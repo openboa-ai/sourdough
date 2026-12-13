@@ -732,3 +732,33 @@ def wake_parent_sessions_waiting_on_task(
         )
         for row in rows
     )
+
+
+def mark_task_waiting_human_in_tx(
+    tx: SqlWriteHandle,
+    *,
+    task_id: str,
+    clock: Clock,
+) -> None:
+    """Park `task_id` in `waiting_human` inside an existing write transaction."""
+    now_iso = format_utc(clock.now_utc())
+    tx.execute(
+        "UPDATE tasks SET status = 'waiting_human', version = version + 1, updated_at = ? "
+        "WHERE task_id = ?;",
+        (now_iso, task_id),
+    )
+
+
+def cancel_p3_task_in_tx(
+    tx: SqlWriteHandle,
+    *,
+    task_id: str,
+    clock: Clock,
+) -> None:
+    """Auto-cancel a failed P3 learning task inside an existing write transaction."""
+    now_iso = format_utc(clock.now_utc())
+    tx.execute(
+        "UPDATE tasks SET status = 'cancelled', completed_at = ?, "
+        "version = version + 1, updated_at = ? WHERE task_id = ?;",
+        (now_iso, now_iso, task_id),
+    )

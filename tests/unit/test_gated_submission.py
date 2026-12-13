@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from sourdough.company.lifecycle_sink import SqlCompanyLifecycleSink
 from sourdough.company.merge_gate import MergeGateService
 from sourdough.company.monitor import CompanyEventBus, CompanyNodeSupervisor
 from sourdough.company.task_handoff import update_or_handoff_task
@@ -131,6 +132,7 @@ async def test_terminal_submission_ends_the_tool_batch(
             recover_task_completion=gate.recover_task_completion,
             config=cfg,
             clock=clock,
+            company_sink=SqlCompanyLifecycleSink(),
         )
         supervisor = CompanyNodeSupervisor(
             company_id=cid,

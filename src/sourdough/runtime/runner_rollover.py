@@ -7,10 +7,10 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Final
 
 from sourdough.foundation.clock import Clock, format_utc
-from sourdough.foundation.ids import new_id
 from sourdough.foundation.types import Provenance, canonical_json_dumps
 from sourdough.platform.sovereignty import get_company
 from sourdough.runtime.runner_helpers import (
+    CompanyLifecycleSink,
     SessionLimits,
     SessionYield,
     count_active_children,
@@ -18,6 +18,7 @@ from sourdough.runtime.runner_helpers import (
     iter_turn_events,
     parse_runner_json_object,
 )
+from sourdough.runtime.session_budget import CONTENTION_DEFERRAL_WAIT_SPEC_JSON
 from sourdough.runtime.sessions import (
     SessionRecord,
     append_session_event,
@@ -28,7 +29,6 @@ from sourdough.runtime.sessions import (
     park_session_queued,
     transition_session_terminal,
 )
-from sourdough.security.budget import CONTENTION_DEFERRAL_WAIT_SPEC_JSON
 from sourdough.security.proposals import create_proposal
 
 if TYPE_CHECKING:
@@ -43,7 +43,6 @@ if TYPE_CHECKING:
 _AFFIRMATIVE_TOOL_PROGRESS_STATUSES: Final[frozenset[str]] = frozenset(
     {"ok", "succeeded", "completed", "confirmed", "ready"}
 )
-_DEFAULT_TRIGGER_BREAKER_THRESHOLD: Final[int] = 5
 _CONTENTION_BACKOFF_SECONDS: Final[int] = 5
 _MAX_HANDOFF_PENDING_INPUTS: Final = 1000
 
@@ -461,61 +460,6 @@ def perform_shift_rollover_in_tx(
     return cont, sandboxes_to_destroy
 
 
-def _increment_and_maybe_trip_trigger_breaker(
-    tx: SqlWriteHandle,
-    *,
-    trigger_id: str,
-    now_iso: str,
-    max_failures: int = _DEFAULT_TRIGGER_BREAKER_THRESHOLD,
-) -> None:
-    """Increment `consecutive_failures` and atomically trip circuit breaker + anomaly finding."""
-    tx.execute(
-        "UPDATE triggers SET consecutive_failures = consecutive_failures + 1, "
-        "updated_at = ? WHERE trigger_id = ?;",
-        (now_iso, trigger_id),
-    )
-    row = tx.fetchone(
-        "SELECT status, consecutive_failures FROM triggers WHERE trigger_id = ?;",
-        (trigger_id,),
-    )
-    if row is None or str(row["status"]) != "active":
-        return
-    failures = int(row["consecutive_failures"] or 0)
-    if failures < max_failures:
-        return
-    reason = f"circuit_breaker:{failures}_failures"
-    tx.execute(
-        "UPDATE triggers SET status = 'paused', paused_reason = ?, "
-        "version = version + 1, updated_at = ? WHERE trigger_id = ?;",
-        (reason, now_iso, trigger_id),
-    )
-    dedupe_key = f"trigger_circuit_breaker:{trigger_id}"
-    existing = tx.fetchone(
-        "SELECT finding_id FROM findings WHERE dedupe_key = ? AND status = 'open' LIMIT 1;",
-        (dedupe_key,),
-    )
-    if existing is None:
-        summary = (
-            f"Trigger '{trigger_id}' paused automatically after "
-            f"{failures} consecutive failures ({reason})."
-        )
-        tx.execute(
-            "INSERT INTO findings ("
-            "finding_id, kind, dedupe_key, title, summary, evidence_refs_json, "
-            "status, created_at, updated_at"
-            ") VALUES (?, 'anomaly', ?, ?, ?, ?, 'open', ?, ?);",
-            (
-                new_id("finding"),
-                dedupe_key,
-                f"Trigger circuit breaker tripped ({trigger_id})",
-                summary,
-                canonical_json_dumps([trigger_id]),
-                now_iso,
-                now_iso,
-            ),
-        )
-
-
 def _find_active_root_session(tx: SqlWriteHandle, task_id: str) -> SessionRecord | None:
     row = tx.fetchone(
         "SELECT session_id FROM sessions "
@@ -619,13 +563,13 @@ def fail_top_level_session_in_tx(
     reason: str,
     trace_id: str,
     clock: Clock,
+    company_sink: CompanyLifecycleSink,
     scrubber: SecretScrubber | None = None,
     blob_store: BlobStore | None = None,
     company_id: str | None = None,
     config: RuntimeConfig | None = None,
 ) -> tuple[SessionYield, tuple[str, ...]]:
     """Auto-cancel P3 learning tasks cleanly or escalate non-P3 tasks to `deadlock_retry`."""
-    now_iso = format_utc(clock.now_utc())
     task_row = tx.fetchone(
         "SELECT priority_lane, trigger_id, title, parent_task_id FROM tasks WHERE task_id = ?;",
         (ses.task_id,),
@@ -639,14 +583,10 @@ def fail_top_level_session_in_tx(
 
     # Lock ordering top-down: triggers -> tasks -> sessions.
     if trigger_id is not None:
-        _increment_and_maybe_trip_trigger_breaker(tx, trigger_id=trigger_id, now_iso=now_iso)
+        company_sink.record_trigger_failure_and_maybe_trip(tx, trigger_id=trigger_id, clock=clock)
 
     if task_lane == 3:
-        tx.execute(
-            "UPDATE tasks SET status = 'cancelled', completed_at = ?, "
-            "version = version + 1, updated_at = ? WHERE task_id = ?;",
-            (now_iso, now_iso, ses.task_id),
-        )
+        company_sink.cancel_p3_task(tx, task_id=ses.task_id, clock=clock)
         _, sandboxes = _terminate_session_with_bounds(
             tx,
             session_id=ses.session_id,
@@ -674,11 +614,7 @@ def fail_top_level_session_in_tx(
             sandboxes,
         )
 
-    tx.execute(
-        "UPDATE tasks SET status = 'waiting_human', version = version + 1, updated_at = ? "
-        "WHERE task_id = ?;",
-        (now_iso, ses.task_id),
-    )
+    company_sink.mark_task_waiting_human(tx, task_id=ses.task_id, clock=clock)
     _, sandboxes = _terminate_session_with_bounds(
         tx,
         session_id=ses.session_id,
@@ -721,6 +657,7 @@ def fail_task_tree_budget_exhausted_in_tx(
     lease_epoch: int,
     trace_id: str,
     clock: Clock,
+    company_sink: CompanyLifecycleSink,
     scrubber: SecretScrubber | None = None,
     blob_store: BlobStore | None = None,
     company_id: str | None = None,
@@ -735,6 +672,7 @@ def fail_task_tree_budget_exhausted_in_tx(
             reason="task_budget_exhausted",
             trace_id=trace_id,
             clock=clock,
+            company_sink=company_sink,
             scrubber=scrubber,
             blob_store=blob_store,
             company_id=company_id,
@@ -749,6 +687,7 @@ def fail_task_tree_budget_exhausted_in_tx(
             reason="task_budget_exhausted",
             trace_id=trace_id,
             clock=clock,
+            company_sink=company_sink,
             scrubber=scrubber,
             blob_store=blob_store,
             company_id=company_id,
@@ -779,6 +718,7 @@ async def check_ceilings_or_rollover(
     sandbox: SandboxProvider,
     config: RuntimeConfig,
     clock: Clock,
+    company_sink: CompanyLifecycleSink,
     session_id: str,
     lease_epoch: int,
     limits: SessionLimits,
@@ -810,6 +750,7 @@ async def check_ceilings_or_rollover(
                 lease_epoch=lease_epoch,
                 trace_id=trace_id,
                 clock=clock,
+                company_sink=company_sink,
                 scrubber=scrubber,
                 blob_store=blob_store,
                 company_id=company_id,
@@ -923,6 +864,7 @@ async def check_ceilings_or_rollover(
                         else "ceiling_exhausted",
                         trace_id=trace_id,
                         clock=clock,
+                        company_sink=company_sink,
                         scrubber=scrubber,
                         blob_store=blob_store,
                         company_id=company_id,
@@ -941,6 +883,7 @@ async def check_ceilings_or_rollover(
                     reason=reason,
                     trace_id=trace_id,
                     clock=clock,
+                    company_sink=company_sink,
                     scrubber=scrubber,
                     blob_store=blob_store,
                     company_id=company_id,

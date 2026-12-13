@@ -15,7 +15,7 @@ from sourdough.foundation.types import (
     JsonObject,
 )
 from sourdough.platform.sovereignty import get_company
-from sourdough.runtime.runner_helpers import SessionYield
+from sourdough.runtime.runner_helpers import CompanyLifecycleSink, SessionYield
 from sourdough.runtime.sessions import (
     SessionRecord,
     append_session_event,
@@ -673,6 +673,7 @@ async def settle_converged_external_outcome(
     res: JsonObject,
     trace_id: str,
     clock: Clock,
+    company_sink: CompanyLifecycleSink,
     trailing_calls: Sequence[LlmToolCall] = (),
     sandbox: SandboxDestroyer | None = None,
     scrubber: SecretScrubber | None = None,
@@ -688,6 +689,7 @@ async def settle_converged_external_outcome(
             reason="approved_external_action_outcome_unknown",
             trace_id=trace_id,
             clock=clock,
+            company_sink=company_sink,
             trailing_calls=trailing_calls,
             sandbox=sandbox,
             scrubber=scrubber,
@@ -787,6 +789,7 @@ async def park_unknown_external_action(
     reason: str,
     trace_id: str,
     clock: Clock,
+    company_sink: CompanyLifecycleSink,
     dispatched_lease_epoch: int | None = None,
     expected_running_epoch: int | None = None,
     trailing_calls: Sequence[LlmToolCall] = (),
@@ -898,10 +901,7 @@ async def park_unknown_external_action(
                 "updated_at = ? WHERE session_id = ? AND lease_epoch = ?;",
                 (now_iso, ses.session_id, live_ses.lease_epoch),
             )
-            tx.execute(
-                "UPDATE tasks SET status = 'waiting_human', updated_at = ? WHERE task_id = ?;",
-                (now_iso, ses.task_id),
-            )
+            company_sink.mark_task_waiting_human(tx, task_id=ses.task_id, clock=clock)
             parked = True
 
     if sandbox is not None and sandbox_to_destroy is not None:

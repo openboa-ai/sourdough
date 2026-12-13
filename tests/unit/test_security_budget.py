@@ -12,14 +12,16 @@ from sourdough.foundation.errors import ValidationError
 from sourdough.foundation.ids import new_id
 from sourdough.foundation.types import AgentPolicy, CompanyPolicy
 from sourdough.platform.db.runtime import CompanyDatabase
-from sourdough.security.budget import (
+from sourdough.runtime.session_budget import (
     CONTENTION_DEFERRAL_WAIT_SPEC_JSON,
     conservatively_settle_session_reservation,
-    get_budget_window,
     reserve_operating_budget,
-    settle_financial_spend,
     settle_operating_spend,
     sweep_expired_and_terminal_reservations,
+)
+from sourdough.security.budget import (
+    get_budget_window,
+    settle_financial_spend,
 )
 
 if TYPE_CHECKING:

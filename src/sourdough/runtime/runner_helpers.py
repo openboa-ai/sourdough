@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 from pydantic import TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
@@ -50,6 +50,50 @@ type PostCommitTeardownHook = Callable[[str], Awaitable[None]]
 type ApprovedExternalDispatcher = Callable[
     [ToolContext, str, str, JsonObject], Awaitable[JsonObject]
 ]
+
+
+class CompanyLifecycleSink(Protocol):
+    """L4 company-owned state transitions injected downward into L3 `SessionRunner`."""
+
+    def mark_task_waiting_human(
+        self,
+        tx: SqlWriteHandle,
+        *,
+        task_id: str,
+        clock: Clock,
+    ) -> None:
+        """Park `task_id` in `waiting_human` inside the caller's write transaction."""
+
+    def cancel_p3_task(
+        self,
+        tx: SqlWriteHandle,
+        *,
+        task_id: str,
+        clock: Clock,
+    ) -> None:
+        """Auto-cancel a failed P3 learning task inside the caller's write transaction."""
+
+    def record_trigger_failure_and_maybe_trip(
+        self,
+        tx: SqlWriteHandle,
+        *,
+        trigger_id: str,
+        clock: Clock,
+    ) -> None:
+        """Increment a trigger's failure count and trip its circuit breaker when reached."""
+
+    def record_open_anomaly_finding(
+        self,
+        tx: SqlWriteHandle,
+        *,
+        dedupe_key: str,
+        title: str,
+        summary: str,
+        evidence_refs: Sequence[str],
+        clock: Clock,
+    ) -> None:
+        """Persist a deduplicated open anomaly finding owned by the company layer."""
+
 
 _JSON_OBJECT_ADAPTER: Final[TypeAdapter[dict[str, JsonValue]]] = TypeAdapter(dict[str, JsonValue])
 

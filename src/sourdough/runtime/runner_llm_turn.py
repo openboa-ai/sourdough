@@ -15,7 +15,7 @@ from sourdough.foundation.clock import (
     utc_month_start_str,
 )
 from sourdough.foundation.errors import ServiceUnavailableError, SourdoughError
-from sourdough.foundation.ids import generate_uuidv7_str, new_id
+from sourdough.foundation.ids import generate_uuidv7_str
 from sourdough.foundation.ports import (
     GitProvider,
     LlmGateway,
@@ -37,6 +37,7 @@ from sourdough.platform.sovereignty import get_company
 from sourdough.runtime.context import WorkSnapshot, assemble_session_messages, resolve_pinned_main
 from sourdough.runtime.runner_helpers import (
     CommittedLlmTurn,
+    CompanyLifecycleSink,
     PreparedTurn,
     SessionLimits,
     SessionYield,
@@ -46,6 +47,11 @@ from sourdough.runtime.runner_helpers import (
 from sourdough.runtime.runner_rollover import (
     fail_task_tree_budget_exhausted_in_tx,
     fail_top_level_session_in_tx,
+)
+from sourdough.runtime.session_budget import (
+    CONTENTION_DEFERRAL_WAIT_SPEC_JSON,
+    reserve_operating_budget,
+    settle_operating_spend,
 )
 from sourdough.runtime.sessions import (
     SessionEventRecord,
@@ -60,11 +66,8 @@ from sourdough.runtime.sessions import (
 from sourdough.runtime.trigger_inputs import InputBatch, pending_inputs, record_input_delivery
 from sourdough.security.audit import append_audit_event
 from sourdough.security.budget import (
-    CONTENTION_DEFERRAL_WAIT_SPEC_JSON,
     BudgetReservationOutcome,
     get_budget_window,
-    reserve_operating_budget,
-    settle_operating_spend,
 )
 from sourdough.security.gateway import ConnectorRecord, list_connectors
 from sourdough.security.proposals import ProposalRecord, list_recent_taste_precedents
@@ -99,11 +102,16 @@ def _aborted_response(
 
 
 def _record_monthly_exhaustion_signal_in_tx(
-    tx: SqlWriteHandle, *, session_id: str, trace_id: str, clock: Clock
+    tx: SqlWriteHandle,
+    *,
+    session_id: str,
+    trace_id: str,
+    clock: Clock,
+    company_sink: CompanyLifecycleSink,
 ) -> None:
     """Emit monthly exhaustion audit event & deduplicated open anomaly finding for founder."""
     now = clock.now_utc()
-    now_iso, month_str = format_utc(now), utc_month_start_str(now)
+    month_str = utc_month_start_str(now)
     append_audit_event(
         tx,
         actor_type="system",
@@ -116,27 +124,17 @@ def _record_monthly_exhaustion_signal_in_tx(
         details={"session_id": session_id, "window_date": month_str},
     )
     dedupe_key = f"critical:operating_budget.monthly_exhausted:{month_str[:7]}"
-    if tx.fetchone(
-        "SELECT 1 FROM findings WHERE dedupe_key = ? AND status = 'open' LIMIT 1;", (dedupe_key,)
-    ):
-        return
     summary = (
         "Company monthly operating budget cannot fit new LLM turns; sessions are "
         "deferred until next UTC month start or policy adjustment."
     )
-    tx.execute(
-        "INSERT INTO findings (finding_id, kind, dedupe_key, title, summary, "
-        "evidence_refs_json, status, created_at, updated_at) "
-        "VALUES (?, 'anomaly', ?, ?, ?, ?, 'open', ?, ?);",
-        (
-            new_id("finding"),
-            dedupe_key,
-            f"Company monthly operating budget exhausted ({month_str[:7]})",
-            summary,
-            canonical_json_dumps([session_id]),
-            now_iso,
-            now_iso,
-        ),
+    company_sink.record_open_anomaly_finding(
+        tx,
+        dedupe_key=dedupe_key,
+        title=f"Company monthly operating budget exhausted ({month_str[:7]})",
+        summary=summary,
+        evidence_refs=(session_id,),
+        clock=clock,
     )
 
 
@@ -214,6 +212,7 @@ def _handle_reservation_shortfall_in_tx(
     res: BudgetReservationOutcome,
     trace_id: str,
     clock: Clock,
+    company_sink: CompanyLifecycleSink,
     scrubber: SecretScrubber | None = None,
 ) -> tuple[SessionYield, tuple[str, ...]]:
     """Map reservation shortfall to marked backoff, scope deferral, child fail, or root fail."""
@@ -242,7 +241,11 @@ def _handle_reservation_shortfall_in_tx(
     }:
         if res.kind == "company_monthly_exhausted":
             _record_monthly_exhaustion_signal_in_tx(
-                tx, session_id=ses.session_id, trace_id=trace_id, clock=clock
+                tx,
+                session_id=ses.session_id,
+                trace_id=trace_id,
+                clock=clock,
+                company_sink=company_sink,
             )
         parked_sbx = _park_running_sessions_for_deferral_in_tx(
             tx,
@@ -256,7 +259,13 @@ def _handle_reservation_shortfall_in_tx(
         ), parked_sbx
     if res.kind == "task_cap_exhausted":
         return fail_task_tree_budget_exhausted_in_tx(
-            tx, ses=ses, lease_epoch=lease_epoch, trace_id=trace_id, clock=clock, scrubber=scrubber
+            tx,
+            ses=ses,
+            lease_epoch=lease_epoch,
+            trace_id=trace_id,
+            clock=clock,
+            company_sink=company_sink,
+            scrubber=scrubber,
         )
     if ses.parent_session_id is not None:
         _, term_sbx = transition_session_terminal(
@@ -276,6 +285,7 @@ def _handle_reservation_shortfall_in_tx(
         reason=res.kind,
         trace_id=trace_id,
         clock=clock,
+        company_sink=company_sink,
         scrubber=scrubber,
     )
 
@@ -421,6 +431,7 @@ def _reserve_turn_in_tx(
     trace_id: str,
     config: RuntimeConfig,
     clock: Clock,
+    company_sink: CompanyLifecycleSink,
     scrubber: SecretScrubber | None = None,
 ) -> tuple[PreparedTurn | SessionYield, tuple[str, ...]]:
     """Atomic Phase 3: reload live policy/concurrency fences, reserve budget, and renew lease."""
@@ -495,6 +506,7 @@ def _reserve_turn_in_tx(
                 res=res,
                 trace_id=trace_id,
                 clock=clock,
+                company_sink=company_sink,
                 scrubber=scrubber,
             )
         return (
@@ -528,6 +540,7 @@ async def prepare_turn_and_reserve(
     trace_id: str,
     config: RuntimeConfig,
     clock: Clock,
+    company_sink: CompanyLifecycleSink,
     llm_key_resolver: Callable[[LlmAdapterKind], str | None] | None = None,
     llm_base_url_resolver: Callable[[LlmAdapterKind], str | None] | None = None,
     sandbox: SandboxDestroyer | None = None,
@@ -619,6 +632,7 @@ async def prepare_turn_and_reserve(
         trace_id=trace_id,
         config=config,
         clock=clock,
+        company_sink=company_sink,
         scrubber=scrubber,
     )
     await _destroy_sandboxes(sandbox, sandboxes_to_destroy)
@@ -748,7 +762,12 @@ def _reload_live_policies_in_tx(
 
 
 def _apply_scope_budget_deferral_if_exhausted(
-    tx: SqlWriteHandle, *, prep: PreparedTurn, trace_id: str, clock: Clock
+    tx: SqlWriteHandle,
+    *,
+    prep: PreparedTurn,
+    trace_id: str,
+    clock: Clock,
+    company_sink: CompanyLifecycleSink,
 ) -> tuple[SessionYield | None, tuple[str, ...]]:
     live_comp, live_agt = _reload_live_policies_in_tx(tx, prep)
     exhausted = _classify_post_settle_exhaustion(
@@ -764,7 +783,11 @@ def _apply_scope_budget_deferral_if_exhausted(
     defer_kind, scope_agent_id, defer_until = exhausted
     if defer_kind == "company_monthly_exhausted":
         _record_monthly_exhaustion_signal_in_tx(
-            tx, session_id=prep.session.session_id, trace_id=trace_id, clock=clock
+            tx,
+            session_id=prep.session.session_id,
+            trace_id=trace_id,
+            clock=clock,
+            company_sink=company_sink,
         )
     sandboxes = _park_running_sessions_for_deferral_in_tx(
         tx,
@@ -788,6 +811,7 @@ def _apply_prose_only_guard_in_tx(
     consecutive_prose_only: int,
     trace_id: str,
     clock: Clock,
+    company_sink: CompanyLifecycleSink,
     scrubber: SecretScrubber | None = None,
     blob_store: BlobStore | None = None,
     company_id: str | None = None,
@@ -803,7 +827,7 @@ def _apply_prose_only_guard_in_tx(
         )
         if unseen is not None:
             defer_yield, defer_sbx = _apply_scope_budget_deferral_if_exhausted(
-                tx, prep=prep, trace_id=trace_id, clock=clock
+                tx, prep=prep, trace_id=trace_id, clock=clock, company_sink=company_sink
             )
             if defer_yield is not None:
                 return defer_yield, defer_sbx
@@ -825,7 +849,7 @@ def _apply_prose_only_guard_in_tx(
             company_id=company_id,
         )
         _, defer_sbx = _apply_scope_budget_deferral_if_exhausted(
-            tx, prep=prep, trace_id=trace_id, clock=clock
+            tx, prep=prep, trace_id=trace_id, clock=clock, company_sink=company_sink
         )
         return (
             SessionYield(kind="completed", session_id=sid, reason="child_final_output"),
@@ -841,13 +865,14 @@ def _apply_prose_only_guard_in_tx(
             reason="repeated_prose_only_turns",
             trace_id=trace_id,
             clock=clock,
+            company_sink=company_sink,
             scrubber=scrubber,
             blob_store=blob_store,
             company_id=company_id,
             config=config,
         )
         _, defer_sbx = _apply_scope_budget_deferral_if_exhausted(
-            tx, prep=prep, trace_id=trace_id, clock=clock
+            tx, prep=prep, trace_id=trace_id, clock=clock, company_sink=company_sink
         )
         return fail_yield, fail_sbx + defer_sbx
 
@@ -868,7 +893,7 @@ def _apply_prose_only_guard_in_tx(
         scrubber=scrubber,
     )
     defer_yield, defer_sbx = _apply_scope_budget_deferral_if_exhausted(
-        tx, prep=prep, trace_id=trace_id, clock=clock
+        tx, prep=prep, trace_id=trace_id, clock=clock, company_sink=company_sink
     )
     if defer_yield is not None:
         return defer_yield, defer_sbx
@@ -884,6 +909,7 @@ async def commit_llm_turn(
     consecutive_prose_only: int,
     trace_id: str,
     clock: Clock,
+    company_sink: CompanyLifecycleSink,
     usage_unknown: bool = False,
     sandbox: SandboxDestroyer | None = None,
     scrubber: SecretScrubber | None = None,
@@ -939,7 +965,7 @@ async def commit_llm_turn(
         )
         if llm_resp.aborted:
             defer_yield, sandboxes_to_destroy = _apply_scope_budget_deferral_if_exhausted(
-                tx, prep=prep, trace_id=trace_id, clock=clock
+                tx, prep=prep, trace_id=trace_id, clock=clock, company_sink=company_sink
             )
             result = defer_yield or SessionYield(
                 kind="paused", session_id=prep.session.session_id, reason="llm_stream_aborted"
@@ -948,7 +974,7 @@ async def commit_llm_turn(
             live = get_session(tx, prep.session.session_id)
             if live.status != "running" or live.lease_epoch != prep.lease_epoch:
                 _, sandboxes_to_destroy = _apply_scope_budget_deferral_if_exhausted(
-                    tx, prep=prep, trace_id=trace_id, clock=clock
+                    tx, prep=prep, trace_id=trace_id, clock=clock, company_sink=company_sink
                 )
                 result = SessionYield(
                     kind="paused",
@@ -1003,6 +1029,7 @@ async def commit_llm_turn(
                         consecutive_prose_only=consecutive_prose_only,
                         trace_id=trace_id,
                         clock=clock,
+                        company_sink=company_sink,
                         scrubber=scrubber,
                         blob_store=blob_store,
                         company_id=company_id,
@@ -1034,7 +1061,11 @@ async def commit_llm_turn(
                                 scrubber=scrubber,
                             )
                         defer_y, sandboxes_to_destroy = _apply_scope_budget_deferral_if_exhausted(
-                            tx, prep=prep, trace_id=trace_id, clock=clock
+                            tx,
+                            prep=prep,
+                            trace_id=trace_id,
+                            clock=clock,
+                            company_sink=company_sink,
                         )
                         result = defer_y or SessionYield(
                             kind="budget_exhausted",

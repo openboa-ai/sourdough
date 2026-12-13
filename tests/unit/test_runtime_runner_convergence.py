@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from sourdough.adapters.git_dulwich import DulwichGitProvider
+from sourdough.company.lifecycle_sink import SqlCompanyLifecycleSink
 from sourdough.company.merge_gate import MergeGateService
 from sourdough.company.task_publication import require_settled_publication
 from sourdough.company.task_steer import steer_task
@@ -285,6 +286,7 @@ def test_interrupted_task_complete_only_settles_an_existing_merge(
                 cancel_token=CancellationToken(),
                 config=RuntimeConfig(),
                 clock=clock,
+                company_sink=SqlCompanyLifecycleSink(),
                 sandbox=sbx,
             )
         )
@@ -377,6 +379,7 @@ def test_converge_approved_held_dispatch_and_pending_repark(tmp_path: Path) -> N
                 cancel_token=CancellationToken(),
                 config=RuntimeConfig(),
                 clock=clock,
+                company_sink=SqlCompanyLifecycleSink(),
                 external_dispatcher=_fake_dispatch,
                 sandbox=sbx,
             )
@@ -482,6 +485,7 @@ def test_converge_approved_held_dispatch_and_pending_repark(tmp_path: Path) -> N
                 cancel_token=CancellationToken(),
                 config=RuntimeConfig(),
                 clock=clock,
+                company_sink=SqlCompanyLifecycleSink(),
                 external_dispatcher=_fake_dispatch,
                 sandbox=sbx,
             )

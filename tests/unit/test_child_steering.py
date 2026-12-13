@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from sourdough.company.lifecycle_sink import SqlCompanyLifecycleSink
 from sourdough.company.tools.registry import build_company_tool_registry
 from sourdough.foundation.clock import format_utc
 from sourdough.foundation.ports import LlmResponse, LlmToolCall
@@ -84,6 +85,7 @@ async def test_redirect_preempts_only_unstarted_actions(
         recover_task_completion=deps.merge_gate.recover_task_completion,
         config=deps.config,
         clock=deps.clock,
+        company_sink=SqlCompanyLifecycleSink(),
         on_stream_delta=during_inference,
     )
     result = await runner.run_until_yield(

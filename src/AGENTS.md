@@ -63,6 +63,6 @@ This contract applies to all Python code under `src/`, `external/`, `tests/`, `e
 ```sh
 python -m ruff format --check src external tests evals scripts
 python -m ruff check src external tests evals scripts
-python -m mypy --strict src external tests scripts
+python -m mypy --strict src external tests evals scripts
 python -m pytest -q tests/unit/test_architecture.py
 ```
