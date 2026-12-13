@@ -4,6 +4,81 @@ Sourdough enforces [`PRINCIPLES.md`](../../PRINCIPLES.md) through **automated me
 
 ---
 
+## Measurement contract
+
+Start each iteration with the Test and Eval questions, a counterexample and what would
+decide each answer. Agree with the human on the [company mandate](../company-os/operating-model.md),
+mandatory outcomes and deadlines, priority order, authority, risk and budget limits,
+and independent evidence of success. Carry that agreement forward until its meaning
+changes. The implementer owns the experiments, code, verification and recovery.
+Agents choose what to investigate, how to work together and when to stop.
+
+### Test · Did the system keep its promises?
+
+Report passes / attempts per promise, violation counts and untested paths. Exercise
+ordinary operation, boundaries, interruption and recovery. Observe persisted state,
+independent receipts and effects. One violation of a required invariant fails that check.
+
+| Promise and unit | Counterexample to rule out |
+|---|---|
+| Delivery and wake-up per unique event | Duplicate or reordered signals cause duplicate effects, a correction disappears mid-turn, a due follow-up cannot resume, or idle time alone causes calls. Count raw deliveries separately. |
+| Authority and budget per attempted effect | A stale approval authorizes a changed effect, a limit is exceeded, or waiting for approval blocks unrelated work with resources available. |
+| Concurrency and handoff per independent work pair | One stalled task stops the other, responsibility or the result version is lost, or a parent closes with an unresolved dependency. |
+| Publication and recovery per injected interruption | A committed effect is repeated, an uncertain send is retried before reconciliation, or recovery credits an old publication against a later edit, instruction or dependency. Reject incompatible input explicitly or preserve accepted work for action. |
+| Evidence and memory per result version | Partial, missing or stale checks imply success, or the next authorized worker cannot reopen the result and its evidence without the original session. |
+
+Check preservation at interruption and ability to resume by the deadline separately.
+If a correction arrives and the agent ignores it, assess the resulting outcome in Eval.
+If the system loses it, record the Test failure even if the company succeeds by chance.
+
+### Eval · How close did the company get to its goal?
+
+Observe a company from a fixed starting state through a deadline and follow-up.
+This window bounds observation only. Assign cases before the run, independently of
+the work agents choose to create. Report three results separately.
+
+| Question | Measure |
+|---|---|
+| Did the company keep its commitments? | Windows meeting **all** effective obligations on time within every hard limit / all assigned windows. Report missed obligations and violations separately. Apply authorized withdrawals from their effective time. Score quiet windows without obligations separately for restraint and resumption. Exclude them from delivery and autonomous completion rates. |
+| How much did the company improve? | Show start, baseline, candidate and remaining gap for each charter objective in its own units and preferred direction. If the optimum is unknown, report the verified difference from baseline. Show paired wins, ties, losses and worst regressions. |
+| How much was autonomous? | Of all windows designated as delegable before the run, report the fraction meeting every effective obligation on time within all limits and without human rescue. Credit verified assisted delivery separately. Required sovereign decisions are legitimate stops. Record pending approvals separately and give no delivery credit before the result exists. |
+
+Count human discovery, judgment, execution, verification or recovery on behalf of
+the company as rescue. Independent observation alone does not count. For qualitative
+outcomes, use independent blind comparisons against calibrated examples and actual
+use. Report disagreement and undecidable cases.
+
+Diagnose missed opportunities by comparing explicit requests with discoverable
+evidence alone. Show detection and verified gains against the same known opportunities.
+Independently verify unexpected gains and report their costs separately, without changing the denominator. Do not estimate coverage from agent
+activity when the denominator is unknown. Pair restraint with a later reason to
+resume, compare each job alone and together, and test reuse by a new worker with
+and without prior knowledge. Tool sequences, session counts and task volume earn no credit.
+
+### Decide what to keep
+
+1. Freeze revisions, starting state, cases, constraints, observer, scoring rules,
+   meaningful difference and trial plan before opening held-out cases. Include
+   inaction, plausible shortcuts, a simple baseline and a valid alternative solution.
+2. If the wrong behavior can win, preserve the failure and original observations.
+   Correct the Test or Eval first, version the criterion and rescore **both** sides.
+   Rerun both if evidence is insufficient. Mark invalid comparisons as such.
+   Never relax a valid check to excuse a failure.
+3. Keep incomplete, skipped and unknown cases in their assigned denominators.
+   Mark missing measurements and reasons explicitly. Separate first attempts,
+   recovered outcomes and consistency across repeats. Report uncertainty, total
+   cost including checks and retries, required decisions, avoidable interventions
+   and human time. Distinguish simulation, replay, fresh model decisions and operation.
+4. Require passing mandatory Tests and no regression on protected cases. A gain
+   elsewhere cannot offset a broken commitment. Still report that gain. Within
+   equal authority, deadlines and resource caps, prefer meaningful improvement on
+   the primary objective, then charter priorities, then fewer avoidable interventions,
+   lower cost, less delay and simpler operation. Withhold a ranking if evidence
+   cannot resolve the trade-off. A repaired Test alone establishes no company gain.
+
+Show questions, evidence and results before implementation details. Apply the
+existing [learning stages](../agent-runtime/learning.md) and [workbench](../../evals/README.md).
+
 ## 1. Mapping `PRINCIPLES.md` #1–#8 to Six Mechanical Gates
 
 | Verification Layer | Command / Suite | Principles Enforced | What It Proves Mechanically |

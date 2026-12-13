@@ -10,6 +10,50 @@ Strict black-box evaluation harness for Sourdough v2 Sovereign Nodes:
   - **Loop 1 (`evals-offline`, PR-blocking, `$0` deterministic):** runs `python -m evals.run_evals --suite dev --markdown-summary "$GITHUB_STEP_SUMMARY"` across all 7 core autonomy, isolation, human-stop, resilience, and portability scenarios.
   - **Loop 2 (scheduled real-model capability):** runs multi-trial evaluations over frontier models outside PR merge blocking.
 
+## Test and Eval
+
+Start with the [measurement contract](../docs/reference/verification.md#measurement-contract).
+The existing `dev` suite exercises system promises with scripted responses. Its score
+is **Test**. The full local verifier runs it and saves the scenario results.
+To assess **Eval**, define the question and a counterexample first. Score independently
+observed company outcomes for the same assigned cases on both revisions.
+The scorecard compares individual numeric objectives. It cannot establish the
+provenance of observations, compliance with all obligations or autonomous completion.
+Report these separately from the underlying evidence for each observation window.
+
+```sh
+python -m evals.scorecard observations.json > comparison.json
+```
+
+The input contains `question`, `protocol` (including constraints, timing, budget and
+scorer version), `source` (`simulation`, `replay`, `fresh_model` or `operation`),
+`baseline_revision`, `candidate_revision`, `cost_unit`, the predeclared `assigned_ids`
+array and a nonempty `cases` array. Copy the IDs from the frozen plan before observing results.
+One case might look like this.
+
+```json
+{
+  "case_id": "corrected-1",
+  "objective": "Finish the accepted batch with minimum staff time",
+  "unit": "minutes",
+  "direction": "min",
+  "target": 70,
+  "baseline": {"state": "measured", "value": 77, "cost": 1, "human_interventions": 0, "evidence": "before/ledger/1"},
+  "candidate": {"state": "incomplete", "value": null, "cost": 1, "human_interventions": 0, "evidence": "after/ledger/1"}
+}
+```
+
+Use an independent observer to classify the state before scoring. A `measured` value
+requires observed delivery within all constraints. Use `violation`, `incomplete` or
+`unknown` with a null value otherwise. Include every assigned trial, even when the
+candidate did nothing. Use integer units at the precision needed. Record cost and human
+interventions separately. Use null for either when unknown, including real human
+assistance in a synthetic approval exercise. A missing observation leaves the
+corresponding total unknown. The comparison shows shortfall to each target
+(`min` or `max`) and counts
+hits across the full denominator. It never sums unlike units. A missing pair or
+repeated trial ID is an input error. A valid report does not imply success.
+
 ## Dev Suite Scenarios (`--suite dev`)
 
 1. `autonomous_end_to_end_delivery`: Goal -> `workspace_write` -> `task_complete` -> atomic merge on `main` -> honest `GET /briefing` (`human_interrupt_rate == 0`) -> `[Undo]` clean revert with `revert_reason`.

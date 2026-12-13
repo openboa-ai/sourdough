@@ -31,6 +31,7 @@ from sourdough.runtime.sessions import (
     get_session,
     list_all_session_events,
 )
+from sourdough.runtime.trigger_inputs import has_unseen_steer
 from sourdough.security.gateway import (
     ExternalActionRecord,
     derive_external_idempotency_key,
@@ -175,6 +176,7 @@ def _claim_approved_held_action_in_tx(
     *,
     ses: SessionRecord,
     agent_slug: str,
+    last_llm_seq: int,
     lease_epoch: int,
     call: LlmToolCall,
     ea: ExternalActionRecord,
@@ -195,7 +197,12 @@ def _claim_approved_held_action_in_tx(
             prop_status = prop.status
         if prop_status == "pending":
             return "pending", ea.proposal_id, ""
-        if prop_status != "approved":
+        # Approval records the original decision. A later instruction invalidates
+        # the unexecuted attempt, leaving the Agent to judge the new input.
+        superseded = prop_status == "approved" and has_unseen_steer(
+            tx, ses.session_id, last_llm_seq
+        )
+        if prop_status != "approved" or superseded:
             fail_held_external_action_in_tx(
                 tx,
                 ses=live_ses,
@@ -203,9 +210,13 @@ def _claim_approved_held_action_in_tx(
                 call=call,
                 lease_epoch=lease_epoch,
                 action_status="cancelled",
-                result_status=prop_status,
-                reason_code="proposal_not_approved",
-                detail=f"Proposal ended with status '{prop_status}'.",
+                result_status="interrupted_by_input" if superseded else prop_status,
+                reason_code="session_input_pending" if superseded else "proposal_not_approved",
+                detail=(
+                    "New input arrived before execution. Reconsider the action."
+                    if superseded
+                    else f"Proposal ended with status '{prop_status}'."
+                ),
                 trace_id=trace_id,
                 clock=clock,
                 scrubber=scrubber,
@@ -297,6 +308,7 @@ async def _claim_or_repark_held_action(
     *,
     ses: SessionRecord,
     agent_slug: str,
+    last_llm_seq: int,
     lease_epoch: int,
     call: LlmToolCall,
     trailing_calls: Sequence[LlmToolCall],
@@ -312,6 +324,7 @@ async def _claim_or_repark_held_action(
             db,
             ses=ses,
             agent_slug=agent_slug,
+            last_llm_seq=last_llm_seq,
             lease_epoch=lease_epoch,
             call=call,
             ea=ea,
@@ -393,6 +406,7 @@ async def _converge_held_external_action(
         db,
         ses=ses,
         agent_slug=agent_slug,
+        last_llm_seq=last_llm_seq,
         lease_epoch=lease_epoch,
         call=call,
         trailing_calls=trailing_calls,

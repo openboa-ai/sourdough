@@ -44,6 +44,7 @@ from sourdough.company.agents import (
 )
 from sourdough.company.task_control import cancel_task_coordinated
 from sourdough.company.task_handoff import handoff_task_coordinated, update_or_handoff_task
+from sourdough.company.task_publication import require_settled_publication
 from sourdough.company.task_steer import steer_task
 from sourdough.company.tasks import (
     WaitOutput,
@@ -689,6 +690,8 @@ async def post_cancel_session(company_id: str, session_id: str, request: Request
         )
         before = get_session(tx, session_id)
         was_terminal = before.status in {"completed", "failed", "cancelled"}
+        if not was_terminal and before.parent_session_id is None:
+            require_settled_publication(tx, before.task_id)
         ses, sandboxes = transition_session_terminal(
             tx,
             session_id=session_id,

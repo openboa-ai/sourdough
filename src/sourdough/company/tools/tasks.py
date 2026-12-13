@@ -45,6 +45,7 @@ from sourdough.foundation.ports import ToolContext, ToolOutcome
 from sourdough.foundation.types import ArtifactRef, PriorityLane, Provenance, TaskStatus
 from sourdough.runtime.session_store import (
     any_task_has_untrusted_external,
+    get_session,
     session_has_untrusted_external,
     task_has_untrusted_external,
 )
@@ -171,7 +172,7 @@ def _query_cursor(raw: JsonValue, kind: EntityKind) -> tuple[str, str] | None:
 
 
 class TaskQueryTool(BaseCompanyTool):
-    """Query one task or a bounded list of tasks in the company workspace."""
+    """Query one task (with recorded merge receipt) or a bounded filtered list of tasks."""
 
     async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
         """Read single task metadata or bounded task page."""
@@ -409,14 +410,19 @@ class TaskCompleteTool(BaseCompanyTool):
                 status="already_persisted",
                 yield_kind="completed",
             )
-        if outcome.status == "gated_proposal":
-            return ToolOutcome(
-                payload={"status": "gated_proposal", "proposal_id": outcome.proposal_id},
-                provenance="internal_workspace",
-                status="already_persisted",
-                yield_kind="proposal",
-                yield_proposal_id=outcome.proposal_id,
-            )
+        if outcome.status in {"gated_proposal", "merge_conflict"}:
+            # A submitted merge completes its session. Exhausted conflicts fail
+            # theirs, even when they also open a proposal for the task.
+            with self.deps.db.read_conn() as ro:
+                status = get_session(ro, ctx.session_id).status
+            if status in {"completed", "failed"}:
+                return ToolOutcome(
+                    payload={"status": outcome.status, "proposal_id": outcome.proposal_id},
+                    provenance="internal_workspace",
+                    status="already_persisted",
+                    yield_kind=status,
+                    yield_proposal_id=outcome.proposal_id,
+                )
         return ToolOutcome(
             payload={"status": outcome.status, "details": json.dumps(outcome.details or {})},
             provenance="internal_workspace",

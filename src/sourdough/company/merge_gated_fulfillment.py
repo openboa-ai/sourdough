@@ -26,7 +26,13 @@ from sourdough.company.merge_settlement import (
     fail_gated_merge_deadlock_in_tx,
     handle_stale_gated_merge,
 )
-from sourdough.company.tasks import TaskRecord, WaitOutput, get_task
+from sourdough.company.tasks import (
+    TaskRecord,
+    WaitOutput,
+    assignment_digest,
+    get_task,
+    has_active_dependents,
+)
 from sourdough.foundation.clock import Clock, format_utc, utc_date_str
 from sourdough.foundation.errors import ConflictError, SourdoughError, ValidationError
 from sourdough.foundation.ids import generate_uuidv7_str
@@ -49,7 +55,7 @@ from sourdough.security.budget import (
 from sourdough.security.proposals import ProposalRecord, get_proposal
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import AsyncIterator, Mapping, Sequence
 
     from sourdough.foundation.config import RuntimeConfig
     from sourdough.foundation.ports import BlobStore
@@ -217,6 +223,30 @@ class StandingCheckRunner:
             file_modes[entry.path] = entry.mode
         return files, file_modes
 
+    @contextlib.asynccontextmanager
+    async def _check_sandbox(
+        self,
+        session_id: str,
+        spec: SandboxSpec,
+        branch_ref: str,
+        files: Mapping[str, bytes],
+        file_modes: Mapping[str, int],
+    ) -> AsyncIterator[SandboxHandle]:
+        """Start each command from the pinned inputs, including after a mutating check."""
+        sandbox_id = f"chk_{generate_uuidv7_str()}"
+        self._active_check_sandboxes.add(sandbox_id)
+        try:
+            handle = await self._sandbox.create(sandbox_id, self._company_id, session_id, spec)
+            await self._sandbox.sync_in(
+                handle, files, (), target_head_sha=branch_ref, file_modes=file_modes
+            )
+            yield handle
+        finally:
+            try:
+                await self._sandbox.destroy(sandbox_id)
+            finally:
+                self._active_check_sandboxes.discard(sandbox_id)
+
     def _check_cancelled_or_paused(
         self,
         *,
@@ -283,10 +313,7 @@ class StandingCheckRunner:
         files, file_modes = self._build_pinned_check_workspace_files(
             pinned_main_sha=pinned_main_sha, branch_ref=branch_ref
         )
-        sbx_id = f"chk_{generate_uuidv7_str()}"
         eff_token = cancel_token if cancel_token is not None else CancellationToken()
-        self._active_check_sandboxes.add(sbx_id)
-        self._active_check_tokens.add(eff_token)
         executed = 0
         passed = 0
         watched_globs: list[str] = []
@@ -298,36 +325,36 @@ class StandingCheckRunner:
             max_disk_bytes=self._config.max_disk_bytes,
             max_pids=self._config.max_pids,
         )
+        self._active_check_tokens.add(eff_token)
         try:
-            handle = await self._sandbox.create(sbx_id, self._company_id, session_id, spec)
-            await self._sandbox.sync_in(
-                handle, files, (), target_head_sha=branch_ref, file_modes=file_modes
-            )
             for chk in matching:
-                stop = self._check_cancelled_or_paused(
-                    cancel_token=eff_token,
-                    prefix=chk.name,
-                    executed=executed,
-                    passed=passed,
-                    watched_globs=watched_globs,
-                    has_global=has_global,
-                )
-                if stop is not None:
-                    return stop
-                watched_globs.extend(chk.path_globs)
-                res, budget_out = await self._exec_metered_standing_check(
-                    handle=handle,
-                    spec=spec,
-                    chk=chk,
-                    task_id=task_id,
-                    session_id=session_id,
-                    agent_id=agent_id,
-                    company_policy=company_policy,
-                    agent_policy=agent_policy,
-                    trace_id=trace_id,
-                    cancel_token=eff_token,
-                    bypass_operating_budget=bypass_operating_budget,
-                )
+                async with self._check_sandbox(
+                    session_id, spec, branch_ref, files, file_modes
+                ) as handle:
+                    stop = self._check_cancelled_or_paused(
+                        cancel_token=eff_token,
+                        prefix=chk.name,
+                        executed=executed,
+                        passed=passed,
+                        watched_globs=watched_globs,
+                        has_global=has_global,
+                    )
+                    if stop is not None:
+                        return stop
+                    watched_globs.extend(chk.path_globs)
+                    res, budget_out = await self._exec_metered_standing_check(
+                        handle=handle,
+                        spec=spec,
+                        chk=chk,
+                        task_id=task_id,
+                        session_id=session_id,
+                        agent_id=agent_id,
+                        company_policy=company_policy,
+                        agent_policy=agent_policy,
+                        trace_id=trace_id,
+                        cancel_token=eff_token,
+                        bypass_operating_budget=bypass_operating_budget,
+                    )
                 if budget_out is not None or res is None:
                     return StandingCheckRunResult(
                         executed,
@@ -348,7 +375,9 @@ class StandingCheckRunner:
                     )
                 executed += 1
                 if res.exit_code != 0 or res.timed_out or res.cancelled:
-                    detail_tag = ", cancelled" if res.cancelled else ""
+                    detail_tag = ", timed out" if res.timed_out else ""
+                    if res.cancelled:
+                        detail_tag += ", cancelled"
                     return StandingCheckRunResult(
                         executed,
                         passed,
@@ -361,10 +390,6 @@ class StandingCheckRunner:
                 passed += 1
         finally:
             self._active_check_tokens.discard(eff_token)
-            try:
-                await self._sandbox.destroy(sbx_id)
-            finally:
-                self._active_check_sandboxes.discard(sbx_id)
         return StandingCheckRunResult(
             executed, passed, watched_globs=tuple(watched_globs), has_global=has_global
         )
@@ -512,12 +537,21 @@ class GatedMergeFulfiller:
             and live_prop.fulfillment_lease_expires_at > now_iso
         )
 
-    def _handle_stale(self, prop: ProposalRecord, task_id: str, epoch: int, trace_id: str) -> None:
+    def _handle_stale(
+        self,
+        prop: ProposalRecord,
+        task_id: str,
+        epoch: int,
+        trace_id: str,
+        *,
+        assignment_changed: bool = False,
+    ) -> None:
         handle_stale_gated_merge(
             self._db,
             prop=prop,
             task_id=task_id,
             lease_epoch=epoch,
+            assignment_changed=assignment_changed,
             config=self._config,
             trace_id=trace_id,
             clock=self._clock,
@@ -673,6 +707,23 @@ class GatedMergeFulfiller:
             )
             return True
 
+    def _can_publish(
+        self,
+        prop: ProposalRecord,
+        task: TaskRecord,
+        epoch: int,
+        assignment: str | None,
+        trace_id: str,
+    ) -> bool:
+        """Check the lease and approved scope together immediately before every Git attempt."""
+        with self._db.read_conn() as ro:
+            if not self._is_fulfillment_lease_valid(ro, prop.proposal_id, task, epoch):
+                return False
+            if not self._assignment_changed(ro, prop, assignment):
+                return True
+        self._handle_stale(prop, task.task_id, epoch, trace_id, assignment_changed=True)
+        return False
+
     def _cas_land_gated_merge_round(
         self,
         *,
@@ -682,6 +733,7 @@ class GatedMergeFulfiller:
         agent_slug: str,
         epoch: int,
         approved_head: str,
+        assignment: str | None,
         initial_main: str,
         changed_paths: tuple[str, ...],
         watched_globs: Sequence[str],
@@ -693,9 +745,8 @@ class GatedMergeFulfiller:
         cur_main = initial_main
         attempts_used = 0
         while attempts_used < remaining_attempts:
-            with self._db.read_conn() as ro:
-                if not self._is_fulfillment_lease_valid(ro, prop.proposal_id, task, epoch):
-                    return None, None, attempts_used
+            if not self._can_publish(prop, task, epoch, assignment, trace_id):
+                return None, None, attempts_used
             attempts_used += 1
             try:
                 sha = self._git.merge_branch(
@@ -735,7 +786,7 @@ class GatedMergeFulfiller:
         return None, None, attempts_used
 
     @staticmethod
-    def _parse_gated_action(prop: ProposalRecord) -> tuple[str, str, tuple[str, ...]]:
+    def _parse_gated_action(prop: ProposalRecord) -> tuple[str, str, tuple[str, ...], str | None]:
         action = json.loads(prop.proposed_action_json)
         if not isinstance(action, dict):
             raise ValidationError("invalid_gated_action", "proposed_action_json must be object")
@@ -743,6 +794,25 @@ class GatedMergeFulfiller:
             str(action["base_main_sha"]),
             str(action["head_commit_sha"]),
             tuple(str(p) for p in action.get("changed_paths", [])),
+            str(action["assignment_sha256"]) if "assignment_sha256" in action else None,
+        )
+
+    @staticmethod
+    def _assignment_changed(
+        ro: SqlReadHandle, prop: ProposalRecord, assignment: str | None
+    ) -> bool:
+        if has_active_dependents(ro, prop.task_id):
+            return True
+        if assignment is not None:
+            return assignment_digest(get_task(ro, prop.task_id)) != assignment
+        # Older proposals did not bind scope. A same-time edit is ambiguous.
+        return (
+            ro.fetchone(
+                "SELECT 1 FROM audit_log WHERE event_name='task.updated' AND target_ref=? "
+                "AND created_at>=? LIMIT 1;",
+                (prop.task_id, prop.created_at),
+            )
+            is not None
         )
 
     async def _run_pre_landing_gated_round(
@@ -760,9 +830,13 @@ class GatedMergeFulfiller:
         base_main_sha: str,
         live_main: str,
         approved_head: str,
+        assignment: str | None,
         changed_paths: tuple[str, ...],
         trace_id: str,
     ) -> tuple[StandingCheckRunResult, tuple[str, ...]] | None:
+        # Return changed scope before spending check or rebase budget on the obsolete draft.
+        if not self._can_publish(prop, task, epoch, assignment, trace_id):
+            return None
         receipt = load_approved_merge_receipt(prop, task)
         # An approved file can be unchanged by this task. Pin it during both main-movement
         # checks without making it count as a changed file for standing checks.
@@ -877,7 +951,7 @@ class GatedMergeFulfiller:
             LookupError,
         )
         try:
-            base_main_sha, approved_head, changed_paths = self._parse_gated_action(prop)
+            base_main_sha, approved_head, changed_paths, assignment = self._parse_gated_action(prop)
         except pre_landing_errs as exc:
             self._settle_pre_landing_error_if_leased(
                 prop=prop,
@@ -912,6 +986,7 @@ class GatedMergeFulfiller:
                     base_main_sha=base_main_sha,
                     live_main=live_main,
                     approved_head=approved_head,
+                    assignment=assignment,
                     changed_paths=changed_paths,
                     trace_id=trace_id,
                 )
@@ -935,6 +1010,7 @@ class GatedMergeFulfiller:
                     agent_slug=agent_slug,
                     epoch=epoch,
                     approved_head=approved_head,
+                    assignment=assignment,
                     initial_main=live_main,
                     changed_paths=guarded_paths,
                     watched_globs=check_res.watched_globs,

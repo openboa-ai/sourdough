@@ -14,6 +14,7 @@ from sourdough.company.merge_checks import (
     load_approved_merge_receipt,
     resolve_learning_watermark,
 )
+from sourdough.company.task_publication import settle_publication_inputs
 from sourdough.company.task_steer import steer_task as steer_task
 from sourdough.company.tasks import (
     TaskRecord,
@@ -558,6 +559,17 @@ def _converge_landed_merge_before_cancel(
         wait_output=wait_output,
         scrubber=scrubber,
     )
+    if matched_proposal_id is None:
+        settle_publication_inputs(
+            tx,
+            task=task,
+            commit_sha=landed_sha,
+            now_iso=now_iso,
+            trace_id=trace_id,
+            clock=clock,
+            scrubber=scrubber,
+            cancelled=True,
+        )
     append_audit_event(
         tx,
         actor_type=actor_type,

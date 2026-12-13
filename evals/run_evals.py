@@ -640,9 +640,10 @@ DEV_SCENARIOS: tuple[tuple[str, ScenarioFn], ...] = (
 def _render_markdown(results: Sequence[EvalResult]) -> str:
     passed = sum(1 for r in results if r.passed)
     lines = [
-        "## Sourdough Loop-1 Offline Black-Box Evals (`$0`)",
+        "## Test · Sourdough Loop 1 scripted contracts (`$0`)",
         "",
-        f"- **Score:** `{passed}/{len(results)}` scenarios passed",
+        f"- **Test** · `{passed}/{len(results)}` scripted scenarios passed",
+        "- **Eval** · Unmeasured here. Scripted contract checks do not measure company outcomes.",
         "",
         "| Scenario | Status | Assertions | Duration | Detail |",
         "|---|---|---:|---:|---|",
@@ -699,6 +700,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     report_path.write_text(
         json.dumps(
             {
+                "kind": "test",
                 "suite": args.suite,
                 "run_id": run_id,
                 "passed": sum(1 for r in results if r.passed),
@@ -720,6 +722,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         encoding="utf-8",
     )
 
+    passed = sum(1 for result in results if result.passed)
+    sys.stdout.write(f"Test {passed}/{len(results)} scripted contracts. Report {report_path}\n")
+    sys.stdout.write("Eval unmeasured by this suite. Use independent outcome evidence.\n")
     md = _render_markdown(results)
     if args.markdown_summary is not None:
         args.markdown_summary.parent.mkdir(parents=True, exist_ok=True)

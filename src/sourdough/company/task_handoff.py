@@ -8,10 +8,12 @@ from typing import TYPE_CHECKING
 
 from sourdough.company.agents import get_agent
 from sourdough.company.task_attestations import TaskRecord, get_task
+from sourdough.company.task_publication import assignment_notice, require_settled_publication
 from sourdough.company.task_steer import wake_for_input
 from sourdough.company.tasks import (
     WaitOutput,
     _default_task_prompt,
+    ensure_no_pending_proposal,
     ensure_no_unresolved_task_blockers,
 )
 from sourdough.foundation.clock import Clock, format_utc
@@ -584,9 +586,8 @@ def _notify_task_edit(
         event_type="turn_input",
         provenance="internal_workspace",
         payload={
-            "text": f"Task updated ({', '.join(changed)}). "
-            f"Current assignment available through task_query(task_id='{task.task_id}').",
             "changed_fields": ", ".join(changed),
+            "text": assignment_notice(task.task_id, ", ".join(changed)),
         },
         clock=clock,
         input_kind="assignment_edit",
@@ -622,6 +623,7 @@ def update_or_handoff_task(
     if title is not None and not title.strip():
         raise ValidationError("invalid_task_title", "Task title must not be empty.")
 
+    ensure_no_pending_proposal(tx, task_id, gated_only=True)
     eff_title = title.strip() if title is not None else current.title
     eff_desc = description.strip() if description is not None else current.description
     eff_lane = priority_lane if priority_lane is not None else current.priority_lane
@@ -630,6 +632,7 @@ def update_or_handoff_task(
     owner_id = current.owner_agent_id
 
     if new_owner_agent_id is not None and new_owner_agent_id != current.owner_agent_id:
+        require_settled_publication(tx, task_id)
         if handoff_snapshot is None:
             raise ValidationError(
                 "handoff_snapshot_required",
@@ -735,6 +738,7 @@ def handoff_task_coordinated(
                 "agent_not_active", f"Target agent '{new_owner_agent_id}' is not active."
             )
         ensure_no_unresolved_task_blockers(tx, task_id)
+        require_settled_publication(tx, task_id)
         running_rows = tx.fetch_bounded(
             "SELECT session_id, lease_epoch, sandbox_id FROM sessions "
             "WHERE task_id = ? AND status = 'running';",
