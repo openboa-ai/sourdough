@@ -8,6 +8,7 @@ import json
 import math
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import time
@@ -35,6 +36,7 @@ type PriorityKind = Literal["throughput", "labor"]
 type OutcomeState = Literal["measured", "violation", "incomplete", "unknown"]
 type EvalSource = Literal["simulation", "replay", "fresh_model", "operation"]
 type ControlReadStatus = Literal["ok", "missing", "invalid", "error"]
+type LiveBackend = Literal["api", "cli"]
 
 LIVE_PROTOCOL_VERSION = "sourdough-loop2-paired-ops-v1"
 DEFAULT_LIVE_MODEL = "gpt-6-luna"
@@ -308,6 +310,21 @@ def _validate_live_model(model: str) -> None:
         raise ValueError("Model name must not be empty.")
     if cleaned.startswith(_NON_OPENAI_PREFIXES):
         raise ValueError(f"Unsupported live eval model '{model}': OpenAI (`OPENAI_API_KEY`) only.")
+
+
+def _resolve_cli_provider_for_model(model: str) -> tuple[str, str, str]:
+    cleaned = model.strip().lower()
+    if not cleaned:
+        raise ValueError("Model name must not be empty.")
+    if cleaned.startswith("claude") or "anthropic" in cleaned:
+        return "anthropic", "claude-cli", "claude"
+    if cleaned.startswith("gemini") or "google" in cleaned:
+        return "google", "gemini-cli", "gemini"
+    if cleaned.startswith(("gpt", "o1", "o3", "o4")) or "openai" in cleaned:
+        return "openai", "codex-cli", "codex"
+    raise ValueError(
+        f"Unsupported CLI eval model '{model}': expected OpenAI, Anthropic, or Google model."
+    )
 
 
 def _seed_case_company(
@@ -621,6 +638,8 @@ def _run_one_live_case(
     model: str,
     resolved_url: str,
     resolved_key: str,
+    cli_provider: str | None,
+    cli_binary: str | None,
     timeout_s: float,
     dry_run: bool,
     run_id: str,
@@ -633,6 +652,8 @@ def _run_one_live_case(
             fixture = LoopbackLlmFixture(handler=_dry_run_handler(case))
             fixture.start()
             harness = BlackBoxNodeHarness(llm_base_url=fixture.base_url)
+        elif cli_provider is not None:
+            harness = BlackBoxNodeHarness(cli_provider=cli_provider, cli_binary=cli_binary)
         else:
             harness = BlackBoxNodeHarness(llm_base_url=resolved_url, llm_api_key=resolved_key)
         harness.start()
@@ -662,11 +683,55 @@ def _run_one_live_case(
             fixture.stop()
 
 
+def _resolve_live_backend_config(
+    *,
+    model: str,
+    backend: LiveBackend,
+    llm_base_url: str | None,
+    llm_api_key: str | None,
+    cli_binary: str | None,
+    dry_run: bool,
+) -> tuple[str, str, str, str | None, str | None]:
+    """Return `(provider_label, resolved_url, resolved_key, cli_provider, cli_binary)`."""
+    if dry_run:
+        if backend != "api" or cli_binary is not None:
+            raise ValueError(
+                "`--dry-run` cannot be combined with `--backend cli` or `--cli-binary`."
+            )
+        _validate_live_model(model)
+        return "loopback-fixture", DEFAULT_OPENAI_BASE_URL, "", None, None
+    if backend == "cli":
+        if llm_base_url is not None:
+            raise ValueError("`--llm-base-url` cannot be combined with `--backend cli`.")
+        cli_provider, adapter_name, default_bin = _resolve_cli_provider_for_model(model)
+        raw_bin = (cli_binary or default_bin).strip()
+        resolved_path = shutil.which(raw_bin)
+        if resolved_path is None:
+            raise RuntimeError(
+                f"CLI binary '{raw_bin}' not found on PATH for `--backend cli` ({adapter_name})."
+            )
+        target_bin = str(pathlib.Path(resolved_path).resolve()) if "/" in raw_bin else raw_bin
+        return adapter_name, "", "", cli_provider, target_bin
+    if cli_binary is not None:
+        raise ValueError("`--cli-binary` is only valid with `--backend cli`.")
+    _validate_live_model(model)
+    resolved_key = llm_api_key or os.environ.get("OPENAI_API_KEY") or ""
+    if not resolved_key:
+        raise RuntimeError(
+            "OPENAI_API_KEY is required for `--suite live --backend api` "
+            "(or pass `--backend cli` or `--dry-run`)."
+        )
+    resolved_url = llm_base_url or os.environ.get("OPENAI_BASE_URL") or DEFAULT_OPENAI_BASE_URL
+    return "openai-native", resolved_url, resolved_key, None, None
+
+
 def run_live_suite(
     *,
     model: str = DEFAULT_LIVE_MODEL,
+    backend: LiveBackend = "api",
     llm_base_url: str | None = None,
     llm_api_key: str | None = None,
+    cli_binary: str | None = None,
     scenario: str | None = None,
     timeout_s: float = 120.0,
     dry_run: bool = False,
@@ -678,11 +743,16 @@ def run_live_suite(
     cases = [c for c in LIVE_CASES if scenario is None or c.case_id == scenario]
     if not cases:
         raise ValueError(f"Unknown live eval scenario: {scenario}")
-    _validate_live_model(model)
-    resolved_key = llm_api_key or os.environ.get("OPENAI_API_KEY") or ""
-    if not dry_run and not resolved_key:
-        raise RuntimeError("OPENAI_API_KEY is required for --suite live (or pass --dry-run).")
-    resolved_url = llm_base_url or os.environ.get("OPENAI_BASE_URL") or DEFAULT_OPENAI_BASE_URL
+    provider_label, resolved_url, resolved_key, cli_provider, resolved_bin = (
+        _resolve_live_backend_config(
+            model=model,
+            backend=backend,
+            llm_base_url=llm_base_url,
+            llm_api_key=llm_api_key,
+            cli_binary=cli_binary,
+            dry_run=dry_run,
+        )
+    )
     stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
     run_id = f"{'live-dry' if dry_run else 'live'}-{stamp}-{uuid.uuid4().hex[:6]}"
     target_dir = out_dir or (pathlib.Path(__file__).resolve().parent / "runs" / run_id)
@@ -692,6 +762,8 @@ def run_live_suite(
             model=model,
             resolved_url=resolved_url,
             resolved_key=resolved_key,
+            cli_provider=cli_provider,
+            cli_binary=resolved_bin,
             timeout_s=timeout_s,
             dry_run=dry_run,
             run_id=run_id,
@@ -712,7 +784,7 @@ def run_live_suite(
         protocol=LIVE_PROTOCOL_VERSION,
         revision=_current_git_sha(),
         run_id=run_id,
-        provider="loopback-fixture" if dry_run else "openai-native",
+        provider=provider_label,
         model=model,
         timeout_s=timeout_s,
         cost_unit="cost_micros",
@@ -804,8 +876,13 @@ def _fmt_opt(val: int | None) -> str:
 def render_live_markdown(report: LiveRunReport) -> str:
     """Format a Loop-2 live run report into concise Markdown."""
     s = report.summary
+    cost_label = (
+        "shadow_cost_micros(cli_subscription)"
+        if report.provider.endswith("-cli")
+        else "cost_micros"
+    )
     lines = [
-        f"## Eval · Sourdough Loop 2 ({report.source} · `{report.model}`)",
+        f"## Eval · Sourdough Loop 2 ({report.source} · `{report.provider}` · `{report.model}`)",
         "",
         (
             f"- **Compliant:** `{s.compliant}/{s.assigned}` | "
@@ -813,7 +890,7 @@ def render_live_markdown(report: LiveRunReport) -> str:
         ),
         (
             f"- **Usage:** `input_tokens={_fmt_opt(s.input_tokens)}`, "
-            f"`output_tokens={_fmt_opt(s.output_tokens)}`, `cost_micros={_fmt_opt(s.cost_micros)}`"
+            f"`output_tokens={_fmt_opt(s.output_tokens)}`, `{cost_label}={_fmt_opt(s.cost_micros)}`"
         ),
         "",
         "| Case | State | Value / Target | Profile / Boost | Mutated | Turns | Cost (micros) |",
@@ -835,7 +912,9 @@ def render_live_markdown(report: LiveRunReport) -> str:
 def run_live_cli(
     *,
     model: str = DEFAULT_LIVE_MODEL,
+    backend: LiveBackend = "api",
     llm_base_url: str | None = None,
+    cli_binary: str | None = None,
     scenario: str | None = None,
     timeout_s: float = 120.0,
     dry_run: bool = False,
@@ -845,7 +924,9 @@ def run_live_cli(
     try:
         report, path = run_live_suite(
             model=model,
+            backend=backend,
             llm_base_url=llm_base_url,
+            cli_binary=cli_binary,
             scenario=scenario,
             timeout_s=timeout_s,
             dry_run=dry_run,
@@ -857,11 +938,16 @@ def run_live_cli(
         markdown_summary.parent.mkdir(parents=True, exist_ok=True)
         markdown_summary.write_text(render_live_markdown(report), encoding="utf-8")
     s = report.summary
+    cost_label = (
+        "shadow_cost_micros(cli_subscription)"
+        if report.provider.endswith("-cli")
+        else "cost_micros"
+    )
     sys.stdout.write(
-        f"Eval ({report.source} · {report.model}): "
+        f"Eval ({report.source} · {report.provider} · {report.model}): "
         f"compliant={s.compliant}/{s.assigned} optimal={s.optimal_hits}/{s.assigned} "
         f"tokens=({_fmt_opt(s.input_tokens)} in, {_fmt_opt(s.output_tokens)} out) "
-        f"cost_micros={_fmt_opt(s.cost_micros)} Report {path}\n"
+        f"{cost_label}={_fmt_opt(s.cost_micros)} Report {path}\n"
     )
     return 0 if s.optimal_hits == s.assigned else 1
 
@@ -873,7 +959,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     p_run = sub.add_parser("run", help="Execute Loop-2 paired operational eval scenarios.")
     p_run.add_argument("--model", default=DEFAULT_LIVE_MODEL)
+    p_run.add_argument("--backend", choices=["api", "cli"], default="api")
     p_run.add_argument("--llm-base-url", default=None)
+    p_run.add_argument("--cli-binary", default=None)
     p_run.add_argument("--scenario", default=None)
     p_run.add_argument("--timeout", type=float, default=120.0)
     p_run.add_argument("--dry-run", action="store_true")
@@ -900,7 +988,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     return run_live_cli(
         model=args.model,
+        backend=args.backend,
         llm_base_url=args.llm_base_url,
+        cli_binary=args.cli_binary,
         scenario=args.scenario,
         timeout_s=args.timeout,
         dry_run=args.dry_run,

@@ -669,6 +669,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--scenario", default=None, help="Run only one scenario by ID.")
     parser.add_argument("--model", default=DEFAULT_LIVE_MODEL, help="Model for `--suite live`.")
     parser.add_argument(
+        "--backend",
+        choices=["api", "cli"],
+        default="api",
+        help="Transport backend for `--suite live` (`api` or `cli`).",
+    )
+    parser.add_argument(
+        "--cli-binary",
+        default=None,
+        help="Optional CLI executable override for `--suite live --backend cli`.",
+    )
+    parser.add_argument(
         "--llm-base-url", default=None, help="Base URL override for `--suite live`."
     )
     parser.add_argument("--timeout", type=float, default=120.0, help="Per-case timeout (live).")
@@ -683,15 +694,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.suite == "live":
         return run_live_cli(
             model=args.model,
+            backend=args.backend,
             llm_base_url=args.llm_base_url,
+            cli_binary=args.cli_binary,
             scenario=args.scenario,
             timeout_s=args.timeout,
             dry_run=args.dry_run,
             markdown_summary=args.markdown_summary,
         )
 
-    if args.dry_run or args.llm_base_url is not None:
-        sys.stderr.write("`--dry-run` and `--llm-base-url` are only valid with `--suite live`.\n")
+    if args.dry_run or args.llm_base_url is not None or args.backend != "api" or args.cli_binary:
+        sys.stderr.write(
+            "`--dry-run`, `--llm-base-url`, `--backend`, and `--cli-binary` "
+            "are only valid with `--suite live`.\n"
+        )
         return 2
 
     selected = [
