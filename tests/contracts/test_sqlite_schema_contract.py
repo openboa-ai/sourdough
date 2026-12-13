@@ -1,7 +1,9 @@
-"""Contract tests proving SQLite WAL schema, 17 STRICT tables, triggers, and node locks."""
+"""Contract tests proving SQLite WAL schema, STRICT tables, triggers, and node locks."""
 
 from __future__ import annotations
 
+import contextlib
+import importlib.resources
 import sqlite3
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -25,9 +27,12 @@ EXPECTED_TABLES: frozenset[str] = frozenset(
         "agents",
         "connectors",
         "triggers",
+        "trigger_inputs",
         "tasks",
+        "task_publications",
         "sessions",
         "session_events",
+        "session_exports",
         "proposals",
         "external_actions",
         "budget_windows",
@@ -45,13 +50,13 @@ def _open_company_db(tmp_path: pathlib.Path, company_id: str) -> CompanyDatabase
 
 
 def test_sqlite_schema_pragmas_strict_tables_and_acyclic_fks(tmp_path: pathlib.Path) -> None:
-    """Verify all 17 STRICT tables, mandatory safety pragmas, and acyclic foreign-key graph."""
+    """Verify all STRICT tables, mandatory safety pragmas, and acyclic foreign-key graph."""
     cid = new_id("company")
     db = _open_company_db(tmp_path, cid)
     try:
         ready, version = db.check_readiness()
         assert ready is True
-        assert version == 1
+        assert version == 2
 
         with db.read_conn() as ro:
             mode = ro.fetchone("PRAGMA journal_mode;")
@@ -95,6 +100,84 @@ def test_sqlite_schema_pragmas_strict_tables_and_acyclic_fks(tmp_path: pathlib.P
                 resolved.update(ready_tables)
     finally:
         db.close()
+
+
+def test_trigger_inputs_upgrade_preserves_work_and_delivery_history(tmp_path: pathlib.Path) -> None:
+    """Upgrade existing work without inventing events and retain receipts on trigger deletion."""
+    initial = importlib.resources.files("sourdough.platform.db") / "migrations" / "0001_initial.sql"
+    stamp = "2026-12-01T12:00:00.123456Z"
+    with contextlib.closing(sqlite3.connect(tmp_path / "state.db")) as old, old:
+        old.executescript(initial.read_text(encoding="utf-8"))
+        old.execute("PRAGMA user_version = 1;")
+        old.execute(
+            "INSERT INTO agents (agent_id, slug, name, model_preference, created_at, updated_at) "
+            "VALUES ('agt_ops', 'ops', 'Ops', 'test-model', ?, ?);",
+            (stamp, stamp),
+        )
+        old.execute(
+            "INSERT INTO connectors (connector_id, slug, kind, config_json, created_at, "
+            "updated_at) VALUES ('con_orders', 'orders', 'channel', '{}', ?, ?);",
+            (stamp, stamp),
+        )
+        old.execute(
+            "INSERT INTO triggers (trigger_id, owner_agent_id, connector_id, kind, spec_json, "
+            "coalesced_since, created_at, updated_at) "
+            "VALUES ('trg_orders', 'agt_ops', 'con_orders', 'event', '{}', ?, ?, ?);",
+            (stamp, stamp, stamp),
+        )
+        old.execute(
+            "INSERT INTO tasks (task_id, trigger_id, owner_agent_id, title, git_branch, "
+            "created_at, updated_at) VALUES ('tsk_orders', 'trg_orders', 'agt_ops', 'Review', "
+            "'task/tsk_orders', ?, ?);",
+            (stamp, stamp),
+        )
+
+    insert = (
+        "INSERT INTO trigger_inputs (trigger_id, source, received_at, body) "
+        "VALUES ('trg_orders', 'orders', ?, ?);"
+    )
+    with contextlib.closing(CompanyDatabase(tmp_path)) as db:
+        assert db.check_readiness() == (True, 2)
+        with db.write_tx() as tx:
+            assert tx.fetchone("SELECT 1 FROM trigger_inputs LIMIT 1;") is None
+            prior = tx.fetchone("SELECT coalesced_since FROM triggers LIMIT 1;")
+            assert prior == {"coalesced_since": stamp}
+            tx.execute(insert, (stamp, "request"))
+            tx.execute(insert, (stamp, "correction"))
+        with pytest.raises(sqlite3.IntegrityError), db.write_tx() as tx:
+            tx.execute(insert, ("2026-12-01T12:00:00Z", "invalid timestamp"))
+        with pytest.raises(sqlite3.IntegrityError), db.write_tx() as tx:
+            tx.execute("DELETE FROM triggers WHERE trigger_id = 'trg_orders';")
+
+    with contextlib.closing(CompanyDatabase(tmp_path)) as reopened, reopened.write_tx() as tx:
+        pending = tx.fetch_bounded(
+            "SELECT body FROM trigger_inputs WHERE trigger_id = 'trg_orders' "
+            "AND delivered_task_id IS NULL ORDER BY input_id;",
+            max_rows=2,
+        )
+        assert pending.coverage_complete
+        assert pending.items == ({"body": "request"}, {"body": "correction"})
+        tx.execute("UPDATE trigger_inputs SET delivered_task_id = 'tsk_orders';")
+        tx.execute("DELETE FROM triggers WHERE trigger_id = 'trg_orders';")
+        retained = tx.fetchone(
+            "SELECT COUNT(*) AS n FROM trigger_inputs WHERE trigger_id IS NULL "
+            "AND delivered_task_id = 'tsk_orders';"
+        )
+        assert retained == {"n": 2}
+        cols = {
+            str(r["name"])
+            for r in tx.fetch_bounded("PRAGMA table_info(session_events);", max_rows=30).items
+        }
+        assert {"input_kind", "turn_start_event_seq", "workspace_sha"} <= cols
+        assert tx.fetchone("SELECT COUNT(*) AS n FROM session_exports;") == {"n": 0}
+        assert tx.fetchone("SELECT COUNT(*) AS n FROM task_publications;") == {"n": 0}
+        plan_rows = tx.fetch_bounded(
+            "EXPLAIN QUERY PLAN UPDATE task_publications SET state = 'settled' "
+            "WHERE session_id = ? AND tool_call_id = ? AND state = 'settling';",
+            ("ses_x", "tc_x"),
+            max_rows=10,
+        ).items
+        assert any("idx_task_publications_settling" in str(r.get("detail", "")) for r in plan_rows)
 
 
 def test_node_lock_prevents_dual_mount_and_backup_verifies_integrity(

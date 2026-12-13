@@ -17,7 +17,7 @@ from sourdough.foundation.types import CoverageResult
 SqlParam = str | int | float | bytes | None
 SqlRow = Mapping[str, SqlParam]
 
-LATEST_SCHEMA_VERSION: Final[int] = 1
+LATEST_SCHEMA_VERSION: Final[int] = 2
 _MIGRATIONS_DIR: Final[pathlib.Path] = pathlib.Path(__file__).resolve().parent / "migrations"
 
 
