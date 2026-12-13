@@ -124,12 +124,46 @@ type PresenceState = Literal["waiting_on_you", "working", "quiet"]
 type ExportMode = Literal["declarative", "snapshot"]
 type BlobTier = Literal["artifacts", "ephemeral"]
 type SearchMode = Literal["ranked", "exact"]
+type LlmProviderName = Literal["anthropic", "openai", "google"]
+type LlmBindingMethod = Literal["api", "cli"]
+type LlmCostBasis = Literal["api_rate_card", "cli_subscription"]
 type LlmAdapterKind = Literal[
     "anthropic-native",
     "openai-native",
     "google-native",
     "openai-compat",
+    "codex-cli",
+    "claude-cli",
+    "gemini-cli",
 ]
+
+_CLI_ADAPTER_KINDS: frozenset[str] = frozenset({"codex-cli", "claude-cli", "gemini-cli"})
+
+
+def is_cli_adapter_kind(adapter_kind: str) -> bool:
+    """Return True strictly for local tool-less CLI `LlmGateway` adapters."""
+    return adapter_kind in _CLI_ADAPTER_KINDS
+
+
+def cli_adapter_for_provider(provider: LlmProviderName) -> LlmAdapterKind:
+    """Map canonical provider family to its local tool-less CLI adapter kind."""
+    if provider == "anthropic":
+        return "claude-cli"
+    if provider == "google":
+        return "gemini-cli"
+    return "codex-cli"
+
+
+def provider_for_adapter_kind(adapter_kind: str) -> LlmProviderName | None:
+    """Return canonical provider family for an `LlmAdapterKind`, or `None` for `openai-compat`."""
+    if adapter_kind in {"anthropic-native", "claude-cli"}:
+        return "anthropic"
+    if adapter_kind in {"openai-native", "codex-cli"}:
+        return "openai"
+    if adapter_kind in {"google-native", "gemini-cli"}:
+        return "google"
+    return None
+
 
 # ---------------------------------------------------------------------------
 # Strict JSON Value Codec & Hashing (zero untyped Any bags)

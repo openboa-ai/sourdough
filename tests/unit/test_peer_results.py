@@ -140,7 +140,10 @@ async def test_free_slot_rechecks_admission_without_waiting_for_maintenance(
         published: list[str] = []
 
         class Workers:
-            async def run_until_yield(self, *, session_id: str, lease_epoch: int) -> SessionYield:
+            async def run_until_yield(
+                self, *, session_id: str, lease_epoch: int, cancel_token: object = None
+            ) -> SessionYield:
+                del cancel_token
                 if session_id == held.session_id:
                     leases.append(
                         ToolContext(

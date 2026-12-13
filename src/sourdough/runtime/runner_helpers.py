@@ -24,6 +24,7 @@ from sourdough.foundation.types import (
     JsonObject,
     JsonValue,
     LlmAdapterKind,
+    is_cli_adapter_kind,
 )
 from sourdough.security.budget import get_budget_window
 
@@ -376,13 +377,21 @@ def make_budget_fitter(
 ) -> tuple[int, int, list[LlmRequest], Callable[[int], int | None]]:
     """Build reservation callback that narrows native web search & `max_output_tokens` near cap."""
     call_max = llm.estimate_max_cost_micros(request)
+    fitted_slot: list[LlmRequest] = [request]
+    if is_cli_adapter_kind(request.adapter_kind):
+        # Local CLI adapters cannot reliably enforce shrunk `max_output_tokens` caps; require full
+        # conservative reservation so a turn never blows past budget ceilings.
+        def _fit_cli(available_micros: int) -> int | None:
+            return call_max if available_micros >= call_max else None
+
+        return call_max, call_max, fitted_slot, _fit_cli
+
     min_out_tokens = max(1, min(64, request.max_output_tokens))
     min_viable_req = replace(
         _request_with_search_budget(request, 0),
         max_output_tokens=min_out_tokens,
     )
     min_viable_cost = llm.estimate_max_cost_micros(min_viable_req)
-    fitted_slot: list[LlmRequest] = [request]
 
     def _fit(available_micros: int) -> int | None:
         fitted = shrink_request_to_budget(

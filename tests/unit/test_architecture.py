@@ -755,3 +755,210 @@ def test_import_cycle_guard_catches_both_import_forms() -> None:
         ),
     }
     assert _find_import_cycles(submod_graph) == [["sourdough.runtime.a", "sourdough.runtime.b"]]
+
+
+_BANNED_SHELL_EXEC_ATTRS: frozenset[str] = frozenset(
+    {
+        "create_subprocess_shell",
+        "subprocess_shell",
+        "system",
+        "popen",
+    }
+)
+_BANNED_PROCESS_EXEC_ATTRS: frozenset[str] = frozenset(
+    {
+        "posix_spawn",
+        "posix_spawnp",
+        "execl",
+        "execle",
+        "execlp",
+        "execlpe",
+        "execv",
+        "execve",
+        "execvp",
+        "execvpe",
+        "spawnl",
+        "spawnle",
+        "spawnlp",
+        "spawnlpe",
+        "spawnv",
+        "spawnve",
+        "spawnvp",
+        "spawnvpe",
+    }
+)
+_ADAPTER_ONLY_SUBPROCESS_ATTRS: frozenset[str] = frozenset(
+    {"create_subprocess_exec", "subprocess_exec"}
+)
+
+
+def _check_subprocess_imports(tree: ast.AST, *, rel_path: str, in_adapters: bool) -> list[str]:
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mod = alias.name
+                if not in_adapters and (
+                    mod in {"subprocess", "asyncio.subprocess", "pty"}
+                    or mod.startswith("subprocess.")
+                ):
+                    violations.append(
+                        f"{rel_path}:{node.lineno}: [Principle #4] `{mod}` import outside "
+                        "adapters/ -> HOW TO FIX: Confine host subprocess execution to adapters/."
+                    )
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            mod = node.module
+            if not in_adapters and (
+                mod in {"subprocess", "asyncio.subprocess", "pty"} or mod.startswith("subprocess.")
+            ):
+                violations.append(
+                    f"{rel_path}:{node.lineno}: [Principle #4] `{mod}` import outside adapters/ "
+                    "-> HOW TO FIX: Confine host subprocess execution strictly to adapters/."
+                )
+            for alias in node.names:
+                name = alias.name
+                if (
+                    (mod == "asyncio" and name == "create_subprocess_shell")
+                    or (
+                        mod == "os"
+                        and name in (_BANNED_SHELL_EXEC_ATTRS | _BANNED_PROCESS_EXEC_ATTRS)
+                    )
+                    or (mod == "pty" and name == "spawn")
+                ):
+                    violations.append(
+                        f"{rel_path}:{node.lineno}: [Principle #4] disallowed import "
+                        f"`from {mod} import {name}` -> HOW TO FIX: Use argv-list "
+                        "`create_subprocess_exec` inside adapters/."
+                    )
+                elif not in_adapters and mod == "asyncio" and name == "create_subprocess_exec":
+                    violations.append(
+                        f"{rel_path}:{node.lineno}: [Principle #4] `create_subprocess_exec` "
+                        "outside adapters/ -> HOW TO FIX: Confine subprocesses to adapters/."
+                    )
+    return violations
+
+
+def _check_subprocess_call(node: ast.Call, *, rel_path: str, in_adapters: bool) -> list[str]:
+    violations: list[str] = []
+    func = node.func
+    attr = (
+        func.attr
+        if isinstance(func, ast.Attribute)
+        else (func.id if isinstance(func, ast.Name) else "")
+    )
+    if attr in _BANNED_SHELL_EXEC_ATTRS or attr in _BANNED_PROCESS_EXEC_ATTRS:
+        violations.append(
+            f"{rel_path}:{node.lineno}: [Principle #4] disallowed process/shell call `{attr}()` "
+            "-> HOW TO FIX: Use argv-list `create_subprocess_exec` inside adapters/."
+        )
+    elif (
+        isinstance(func, ast.Attribute)
+        and isinstance(func.value, ast.Name)
+        and func.value.id == "pty"
+        and attr == "spawn"
+    ):
+        violations.append(
+            f"{rel_path}:{node.lineno}: [Principle #4] `pty.spawn()` call "
+            "-> HOW TO FIX: Use argv-list `create_subprocess_exec` inside adapters/."
+        )
+    elif not in_adapters and attr in _ADAPTER_ONLY_SUBPROCESS_ATTRS:
+        violations.append(
+            f"{rel_path}:{node.lineno}: [Principle #4] `{attr}()` outside adapters/ "
+            "-> HOW TO FIX: Confine host subprocess execution strictly to adapters/."
+        )
+    violations.extend(
+        f"{rel_path}:{node.lineno}: [Principle #4] non-False `shell=` subprocess argument "
+        "-> HOW TO FIX: Omit `shell` or pass literal `shell=False` with an explicit argv list."
+        for kw in node.keywords
+        if kw.arg == "shell"
+        and not (isinstance(kw.value, ast.Constant) and kw.value.value is False)
+    )
+    return violations
+
+
+def _find_subprocess_violations(tree: ast.AST, *, rel_path: str, in_adapters: bool) -> list[str]:
+    violations = _check_subprocess_imports(tree, rel_path=rel_path, in_adapters=in_adapters)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            violations.extend(
+                _check_subprocess_call(node, rel_path=rel_path, in_adapters=in_adapters)
+            )
+    return violations
+
+
+def test_subprocess_confined_to_adapters_and_no_shell_true() -> None:
+    """Confine host subprocess spawning strictly to `adapters/` and forbid shell execution."""
+    violations: list[str] = []
+    adapters_dir = SRC_ROOT / "adapters"
+    for py_file in _iter_py_files(SRC_ROOT) + _iter_py_files(EXTERNAL_ROOT):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        violations.extend(
+            _find_subprocess_violations(
+                tree,
+                rel_path=_rel(py_file),
+                in_adapters=adapters_dir in py_file.parents,
+            )
+        )
+    assert violations == [], "\n".join(violations)
+
+
+def test_subprocess_guard_catches_violations() -> None:
+    """Self-test subprocess confinement, indirect import aliases, and shell-execution bans."""
+    bad_cases: tuple[tuple[str, str, bool], ...] = (
+        ("import subprocess\nsubprocess.run(['echo', 'ok'])", "src/sourdough/cli.py", False),
+        (
+            "import asyncio\nasyncio.create_subprocess_exec('codex')",
+            "src/sourdough/runtime/x.py",
+            False,
+        ),
+        (
+            "from asyncio import create_subprocess_exec as cse\ncse('codex')",
+            "src/sourdough/runtime/x.py",
+            False,
+        ),
+        ("import asyncio.subprocess", "src/sourdough/runtime/x.py", False),
+        (
+            "from asyncio import create_subprocess_shell as css\ncss('sh')",
+            "src/sourdough/adapters/x.py",
+            True,
+        ),
+        ("from os import system as run_sh\nrun_sh('id')", "src/sourdough/adapters/x.py", True),
+        ("from os import popen as p\np('id')", "src/sourdough/adapters/x.py", True),
+        ("loop.subprocess_exec(proto, 'codex')", "src/sourdough/runtime/x.py", False),
+        ("loop.subprocess_shell(proto, 'sh')", "src/sourdough/adapters/x.py", True),
+        ("os.posix_spawn('/bin/sh', ['sh'], {})", "src/sourdough/adapters/x.py", True),
+        ("import pty\npty.spawn('/bin/sh')", "src/sourdough/adapters/x.py", True),
+        (
+            "import subprocess\nsubprocess.run('ls', shell=True)",
+            "src/sourdough/adapters/x.py",
+            True,
+        ),
+        ("import subprocess\nsubprocess.run('ls', shell=1)", "src/sourdough/adapters/x.py", True),
+        (
+            "import subprocess\nsubprocess.run('ls', shell=flag)",
+            "src/sourdough/adapters/x.py",
+            True,
+        ),
+    )
+    for code, rel_path, in_adapters in bad_cases:
+        hits = _find_subprocess_violations(
+            ast.parse(code), rel_path=rel_path, in_adapters=in_adapters
+        )
+        assert hits, f"Expected violation for: {code!r}"
+
+    assert (
+        _find_subprocess_violations(
+            ast.parse("import asyncio\nasyncio.create_subprocess_exec('codex')"),
+            rel_path="src/sourdough/adapters/llm_cli.py",
+            in_adapters=True,
+        )
+        == []
+    )
+    assert (
+        _find_subprocess_violations(
+            ast.parse("import subprocess\nsubprocess.run(['codex'], shell=False)"),
+            rel_path="src/sourdough/adapters/llm_cli.py",
+            in_adapters=True,
+        )
+        == []
+    )

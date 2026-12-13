@@ -35,6 +35,7 @@ from sourdough.foundation.errors import RateLimitError, SourdoughError
 from sourdough.foundation.ids import new_trace_id
 from sourdough.foundation.ports import PushWakeSignal
 from sourdough.foundation.scrubbing import SecretScrubber
+from sourdough.foundation.types import CancellationToken
 from sourdough.platform.sovereignty import get_company
 from sourdough.runtime.session_budget import sweep_expired_and_terminal_reservations
 from sourdough.runtime.sessions import (
@@ -83,7 +84,13 @@ class SessionYieldLike(Protocol):
 class SessionRunnerPort(Protocol):
     """Decoupled execution port satisfied structurally by `SessionRunner`."""
 
-    async def run_until_yield(self, *, session_id: str, lease_epoch: int) -> SessionYieldLike:
+    async def run_until_yield(
+        self,
+        *,
+        session_id: str,
+        lease_epoch: int,
+        cancel_token: CancellationToken | None = None,
+    ) -> SessionYieldLike:
         """Execute one leased session until terminal state or yield boundary."""
 
 
@@ -198,7 +205,15 @@ class CompanyNodeSupervisor:
         self._last_presence: str | None = None
         self._pending_wake_event_id: str | None = None
         self._active_session_tasks: set[asyncio.Task[None]] = set()
+        self._active_session_tokens: set[CancellationToken] = set()
         self._active_merge_tasks: dict[str, asyncio.Task[None]] = {}
+
+    def cancel_active_sessions(self, reason: str = "company_paused") -> int:
+        """Signal all in-flight leased sessions immediately (0ms `Company Pause` kill switch)."""
+        tokens = tuple(self._active_session_tokens)
+        for token in tokens:
+            token.cancel(reason)
+        return len(tokens)
 
     def set_transport(self, transport: RemoteTransport | None) -> None:
         """Attach or detach live outbound `RemoteTransport` for push wake notifications."""
@@ -887,10 +902,16 @@ class CompanyNodeSupervisor:
             )
 
     async def _run_claimed_session(self, claimed: SessionRecord) -> str:
-        result = await self._runner.run_until_yield(
-            session_id=claimed.session_id,
-            lease_epoch=claimed.lease_epoch,
-        )
+        token = CancellationToken()
+        self._active_session_tokens.add(token)
+        try:
+            result = await self._runner.run_until_yield(
+                session_id=claimed.session_id,
+                lease_epoch=claimed.lease_epoch,
+                cancel_token=token,
+            )
+        finally:
+            self._active_session_tokens.discard(token)
         self._bus.publish(
             "session.yield",
             {"session_id": claimed.session_id, "kind": result.kind, "reason": result.reason},
