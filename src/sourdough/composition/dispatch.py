@@ -24,7 +24,13 @@ from sourdough.foundation.errors import (
 )
 from sourdough.foundation.ids import generate_uuidv7_str
 from sourdough.foundation.ports import LlmGateway, LlmMessage, LlmRequest, ToolContext
-from sourdough.foundation.types import AgentPolicy, JsonObject, JsonValue, LlmAdapterKind
+from sourdough.foundation.types import (
+    AgentPolicy,
+    JsonObject,
+    JsonValue,
+    LlmAdapterKind,
+    is_cli_adapter_kind,
+)
 from sourdough.platform.sovereignty import get_company
 from sourdough.runtime.session_budget import reserve_operating_budget, settle_operating_spend
 from sourdough.security.gateway import (
@@ -45,6 +51,7 @@ if TYPE_CHECKING:
     from starlette.types import ASGIApp
 
     from sourdough.foundation.config import RuntimeConfig
+    from sourdough.foundation.ports import LlmTargetResolver
     from sourdough.foundation.scrubbing import SecretScrubber
     from sourdough.platform.db.runtime import CompanyDatabase
     from sourdough.security.secrets import SecretService
@@ -450,6 +457,50 @@ def _find_active_web_search_connector(db: CompanyDatabase) -> ConnectorRecord | 
         return get_connector_by_slug(ro, str(row["slug"]))
 
 
+def _resolve_web_search_model_and_policy(
+    *,
+    db: CompanyDatabase,
+    ctx: ToolContext,
+    llm_target_resolver: LlmTargetResolver | None,
+) -> tuple[str, AgentPolicy]:
+    with db.read_conn() as ro:
+        agt_row = ro.fetchone(
+            "SELECT COALESCE(s.model_override, a.model_preference) AS effective_model, "
+            "a.policy_json "
+            "FROM agents a "
+            "LEFT JOIN sessions s ON s.session_id = ? "
+            "WHERE a.agent_id = ?;",
+            (ctx.session_id, ctx.agent_id),
+        )
+    preferred_model = (
+        str(agt_row["effective_model"])
+        if agt_row is not None and agt_row["effective_model"] is not None
+        else "gpt-4o-mini"
+    )
+    agent_policy = (
+        AgentPolicy.model_validate_json(str(agt_row["policy_json"]))
+        if agt_row is not None
+        else AgentPolicy()
+    )
+    if llm_target_resolver is not None:
+        try:
+            resolved_target = llm_target_resolver(preferred_model)
+        except ValidationError as exc:
+            raise ServiceUnavailableError(
+                "web_search_not_configured",
+                f"Cannot resolve LLM transport for web_search: {exc.message}",
+                remediation="Register an active web_search connector or fix host LLM bindings.",
+            ) from exc
+        if is_cli_adapter_kind(resolved_target.adapter_kind):
+            raise ServiceUnavailableError(
+                "web_search_not_configured",
+                "Local CLI LLM adapters require an active search connector for web_search "
+                "and never fall back to ambient host API keys.",
+                remediation="Register an active web_search connector (MCP or HTTP).",
+            )
+    return preferred_model, agent_policy
+
+
 def _pick_native_search_provider(
     *,
     preferred_model: str,
@@ -577,6 +628,7 @@ class ExternalDispatchHub:
         secret_service: SecretService,
         scrubber: SecretScrubber,
         llm_key_resolver: Callable[[str], str | None],
+        llm_target_resolver: LlmTargetResolver | None = None,
         ctx: ToolContext,
         arguments: JsonObject,
     ) -> JsonObject:
@@ -594,16 +646,10 @@ class ExternalDispatchHub:
                 conn=search_conn,
                 query=query,
             )
-        with db.read_conn() as ro:
-            agt_row = ro.fetchone(
-                "SELECT model_preference, policy_json FROM agents WHERE agent_id = ?;",
-                (ctx.agent_id,),
-            )
-        preferred_model = str(agt_row["model_preference"]) if agt_row is not None else "gpt-4o-mini"
-        agent_policy = (
-            AgentPolicy.model_validate_json(str(agt_row["policy_json"]))
-            if agt_row is not None
-            else AgentPolicy()
+        preferred_model, agent_policy = _resolve_web_search_model_and_policy(
+            db=db,
+            ctx=ctx,
+            llm_target_resolver=llm_target_resolver,
         )
         picked = _pick_native_search_provider(
             preferred_model=preferred_model,
@@ -791,6 +837,7 @@ class ExternalDispatchHub:
         secret_service: SecretService,
         scrubber: SecretScrubber,
         llm_key_resolver: Callable[[str], str | None],
+        llm_target_resolver: LlmTargetResolver | None = None,
         ctx: ToolContext,
         tool_name: str,
         conn_slug: str,
@@ -808,6 +855,7 @@ class ExternalDispatchHub:
                 secret_service=secret_service,
                 scrubber=scrubber,
                 llm_key_resolver=llm_key_resolver,
+                llm_target_resolver=llm_target_resolver,
                 ctx=ctx,
                 arguments=arguments,
             )

@@ -211,6 +211,7 @@ async def post_pause_company(
             tx, mounted=mounted, node=node, ctx=ctx, required_roles=_OPERATOR_OR_OWNER
         )
         check_sandboxes = mounted.merge_gate.cancel_active_checks("company_paused")
+        mounted.supervisor.cancel_active_sessions("company_paused")
         comp, sandboxes = pause_company_use_case(
             tx,
             caller=caller,
@@ -380,6 +381,7 @@ async def delete_company_route(company_id: str, request: Request) -> JSONRespons
             clock=node.clock,
             sandboxes_to_destroy=sandboxes,
         )
+    mounted.supervisor.cancel_active_sessions("company_deleted")
     if sandboxes:
         await node.destroy_sandboxes(company_id, tuple(dict.fromkeys(sandboxes)))
     node.schedule_company_purge(company_id)

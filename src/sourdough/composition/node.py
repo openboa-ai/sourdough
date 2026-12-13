@@ -45,15 +45,19 @@ from sourdough.foundation.errors import (
     ValidationError,
 )
 from sourdough.foundation.ids import new_id
+from sourdough.foundation.ports import ResolvedLlmTarget
 from sourdough.foundation.scrubbing import SecretScrubber
 from sourdough.foundation.types import (
     CompanyPolicy,
     DeviceKind,
     JsonObject,
     StepUpCredentialKind,
+    cli_adapter_for_provider,
+    provider_for_adapter_kind,
     sha256_hex,
 )
 from sourdough.platform.db.runtime import LATEST_SCHEMA_VERSION, CompanyDatabase
+from sourdough.platform.llm_bindings import HostLlmBindingStore
 from sourdough.platform.sovereignty import (
     CompanyRecord,
     DeviceRecord,
@@ -62,11 +66,18 @@ from sourdough.platform.sovereignty import (
     insert_company_bootstrap,
 )
 from sourdough.runtime.runner import SessionRunner
+from sourdough.runtime.runner_helpers import infer_adapter_kind
 from sourdough.security.crypto import generate_ed25519_keypair
 from sourdough.security.gateway import OutboundTrafficGuard
-from sourdough.security.secrets import SecretService, get_active_secret_by_name
+from sourdough.security.secrets import (
+    SecretService,
+    get_active_secret_by_name,
+    has_inactive_secret_by_name,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from starlette.types import ASGIApp
 
     from sourdough.foundation.config import RuntimeConfig
@@ -180,6 +191,7 @@ class SourdoughNode:
             self._data_dir,
             initial_public_keys=config.host_operator_public_keys,
         )
+        self._llm_bindings = HostLlmBindingStore(self._data_dir)
         self._git: GitProvider = git_provider or DulwichGitProvider(
             self._data_dir,
             max_import_bytes=config.max_import_bundle_bytes,
@@ -436,6 +448,89 @@ class SourdoughNode:
                         self._advance_due_cron_triggers(tx)
             self._mounted[company_id] = mounted
 
+    def _resolve_company_secret_key(
+        self,
+        db: CompanyDatabase,
+        secret_service: SecretService,
+        scrubber: SecretScrubber,
+        adapter_kind: str,
+    ) -> tuple[str | None, bool]:
+        sec_name = _PROVIDER_API_KEY_ENV.get(adapter_kind)
+        if sec_name is None:
+            return None, False
+        with db.read_conn() as ro:
+            sec = get_active_secret_by_name(ro, sec_name)
+            if sec is not None:
+                val = secret_service.resolve_active_plaintext(sec.secret_id)
+                scrubber.register(val)
+                return val, False
+            if has_inactive_secret_by_name(ro, sec_name):
+                return None, True
+        return None, False
+
+    def _resolve_company_llm_target(
+        self,
+        db: CompanyDatabase,
+        secret_service: SecretService,
+        scrubber: SecretScrubber,
+        model: str,
+    ) -> ResolvedLlmTarget:
+        native = infer_adapter_kind(model)
+        active_key, has_inactive = self._resolve_company_secret_key(
+            db, secret_service, scrubber, native
+        )
+        if active_key is not None or has_inactive:
+            return ResolvedLlmTarget(native, active_key, self._resolve_default_llm_base_url(native))
+        provider = provider_for_adapter_kind(native)
+        binding = self._llm_bindings.get(provider) if provider is not None else None
+        if binding is not None and binding.method == "cli" and provider is not None:
+            if not self._config.allow_local_cli_llm:
+                raise ValidationError(
+                    "local_cli_llm_disabled",
+                    f"Provider '{provider}' is bound to local CLI in llm.json; "
+                    "start on loopback non-production with --allow-local-cli-llm.",
+                )
+            return ResolvedLlmTarget(
+                cli_adapter_for_provider(provider), None, None, "cli_subscription", binding.binary
+            )
+        env_val = self._resolve_default_llm_key(native)
+        if env_val:
+            scrubber.register(env_val)
+        return ResolvedLlmTarget(native, env_val, self._resolve_default_llm_base_url(native))
+
+    def _resolve_company_http_key(
+        self,
+        db: CompanyDatabase,
+        secret_service: SecretService,
+        scrubber: SecretScrubber,
+        adapter_kind: str,
+    ) -> str | None:
+        active_key, has_inactive = self._resolve_company_secret_key(
+            db, secret_service, scrubber, adapter_kind
+        )
+        if active_key is not None or has_inactive:
+            return active_key
+        provider = provider_for_adapter_kind(adapter_kind)
+        binding = self._llm_bindings.get(provider) if provider is not None else None
+        if binding is not None and binding.method == "cli":
+            return None
+        env_val = self._resolve_default_llm_key(adapter_kind)
+        if env_val:
+            scrubber.register(env_val)
+        return env_val
+
+    def _build_company_llm_resolvers(
+        self,
+        *,
+        db: CompanyDatabase,
+        secret_service: SecretService,
+        scrubber: SecretScrubber,
+    ) -> tuple[Callable[[str], ResolvedLlmTarget], Callable[[str], str | None]]:
+        return (
+            lambda model: self._resolve_company_llm_target(db, secret_service, scrubber, model),
+            lambda kind: self._resolve_company_http_key(db, secret_service, scrubber, kind),
+        )
+
     def _build_mounted_company(
         self,
         company_id: str,
@@ -465,20 +560,9 @@ class SourdoughNode:
             max_subscribers=self._config.max_sse_streams_per_company,
         )
         traffic_guard = OutboundTrafficGuard()
-
-        def _resolve_company_llm_key(provider: str) -> str | None:
-            sec_name = _PROVIDER_API_KEY_ENV.get(provider)
-            if sec_name is not None:
-                with db.read_conn() as ro:
-                    sec = get_active_secret_by_name(ro, sec_name)
-                if sec is not None:
-                    val = secret_service.resolve_active_plaintext(sec.secret_id)
-                    scrubber.register(val)
-                    return val
-            env_val = self._resolve_default_llm_key(provider)
-            if env_val:
-                scrubber.register(env_val)
-            return env_val
+        _resolve_company_llm_target, _resolve_company_http_key = self._build_company_llm_resolvers(
+            db=db, secret_service=secret_service, scrubber=scrubber
+        )
 
         async def _external_exec(
             ctx: ToolContext, tool_name: str, conn_slug: str, arguments: JsonObject
@@ -487,7 +571,8 @@ class SourdoughNode:
                 db=db,
                 secret_service=secret_service,
                 scrubber=scrubber,
-                llm_key_resolver=_resolve_company_llm_key,
+                llm_key_resolver=_resolve_company_http_key,
+                llm_target_resolver=_resolve_company_llm_target,
                 ctx=ctx,
                 tool_name=tool_name,
                 conn_slug=conn_slug,
@@ -529,7 +614,8 @@ class SourdoughNode:
             config=self._config,
             clock=self._clock,
             scrubber=scrubber,
-            llm_key_resolver=_resolve_company_llm_key,
+            llm_target_resolver=_resolve_company_llm_target,
+            llm_key_resolver=_resolve_company_http_key,
             llm_base_url_resolver=self._resolve_default_llm_base_url,
             external_dispatcher=_external_exec,
             on_sandbox_teardown=_evict_sandbox_handle,

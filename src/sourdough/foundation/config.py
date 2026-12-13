@@ -90,6 +90,7 @@ class RuntimeConfig(BaseModel):
     # Security Fail-Closed Flags (unconditionally rejected in ENV=production or non-loopback)
     allow_plain_http_loopback_connectors: bool = False
     allow_local_dev_stepup: bool = True
+    allow_local_cli_llm: bool = False
     tls_certfile: pathlib.Path | None = None
     tls_keyfile: pathlib.Path | None = None
     trusted_tls_proxy_ips: tuple[str, ...] = ()
@@ -283,6 +284,10 @@ class RuntimeConfig(BaseModel):
         if self.allow_local_dev_stepup and (self.env == "production" or not self.is_loopback_bind):
             raise ValueError(
                 "allow_local_dev_stepup is forbidden in ENV=production or on non-loopback binds."
+            )
+        if self.allow_local_cli_llm and (self.env == "production" or not self.is_loopback_bind):
+            raise ValueError(
+                "allow_local_cli_llm is forbidden in ENV=production or on non-loopback binds."
             )
 
     def _check_origins_relays_and_bounds(self) -> None:

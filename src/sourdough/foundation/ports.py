@@ -18,6 +18,7 @@ if TYPE_CHECKING:
         IsolationScope,
         JsonObject,
         LlmAdapterKind,
+        LlmCostBasis,
         Provenance,
         SearchMode,
     )
@@ -627,8 +628,22 @@ class LlmToolCall:
 
 
 @dataclass(frozen=True, slots=True)
+class ResolvedLlmTarget:
+    """Resolved L6 inference transport for one turn (chosen before context assembly & metering)."""
+
+    adapter_kind: LlmAdapterKind
+    api_key: str | None = None
+    base_url: str | None = None
+    cost_basis: LlmCostBasis = "api_rate_card"
+    cli_binary: str | None = None
+
+
+type LlmTargetResolver = Callable[[str], ResolvedLlmTarget]
+
+
+@dataclass(frozen=True, slots=True)
 class LlmRequest:
-    """Bounded, provider-native LLM invocation request."""
+    """Bounded, provider-native or tool-less local CLI LLM invocation request."""
 
     model: str
     messages: tuple[LlmMessage, ...]
@@ -640,6 +655,7 @@ class LlmRequest:
     max_native_search_calls: int = 0
     api_key: str | None = None
     base_url: str | None = None
+    cli_binary: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -654,6 +670,7 @@ class LlmResponse:
     aborted: bool = False
     provider_opaque_json: str | None = None
     native_search_calls: int = 0
+    cost_basis: LlmCostBasis = "api_rate_card"
 
 
 type StreamDeltaCallback = Callable[[str], Awaitable[None]]

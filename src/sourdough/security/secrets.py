@@ -157,6 +157,20 @@ def get_active_secret_by_name(
     return _row_to_secret(row) if row is not None else None
 
 
+def has_inactive_secret_by_name(
+    handle: SqlReadHandle | SqlWriteHandle,
+    name: str,
+) -> bool:
+    """Return True if the company has a revoked/awaiting_rebind/pending secret row for `name`."""
+    row = handle.fetchone(
+        "SELECT 1 FROM secrets "
+        "WHERE name = ? AND status IN ('awaiting_rebind', 'revoked', 'pending') "
+        "LIMIT 1;",
+        (name,),
+    )
+    return row is not None
+
+
 class SecretService:
     """Crash- and race-safe orchestration of SQLite metadata + `SecretStore` ciphertext."""
 

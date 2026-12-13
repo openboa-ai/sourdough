@@ -30,7 +30,7 @@ from sourdough.foundation.ports import (
     LlmToolCall,
     StreamDeltaCallback,
 )
-from sourdough.foundation.types import canonical_json_dumps
+from sourdough.foundation.types import canonical_json_dumps, is_cli_adapter_kind
 
 if TYPE_CHECKING:
     from collections.abc import Coroutine, Sequence
@@ -213,6 +213,12 @@ class ProviderNativeLlmGateway:
         on_delta: StreamDeltaCallback | None = None,
     ) -> LlmResponse:
         """Dispatch provider-native request outside DB transactions (`max_retries = 0`)."""
+        if is_cli_adapter_kind(request.adapter_kind):
+            raise ServiceUnavailableError(
+                "cli_llm_adapter_not_wired",
+                f"Local CLI adapter '{request.adapter_kind}' requires a CLI-capable LlmGateway.",
+                retryable=False,
+            )
         rate = self._rate_for(request.model)
         _validate_reasoning_effort(request.reasoning_effort)
         if cancel_token is not None and cancel_token.is_cancelled:

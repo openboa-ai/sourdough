@@ -43,6 +43,7 @@ if TYPE_CHECKING:
         BlobStore,
         GitProvider,
         LlmGateway,
+        LlmTargetResolver,
         SandboxProvider,
         StreamDeltaCallback,
         ToolRegistry,
@@ -80,6 +81,7 @@ class SessionRunner:
         scrubber: SecretScrubber | None = None,
         on_stream_delta: StreamDeltaCallback | None = None,
         on_sandbox_teardown: PostCommitTeardownHook | None = None,
+        llm_target_resolver: LlmTargetResolver | None = None,
         llm_key_resolver: Callable[[LlmAdapterKind], str | None] | None = None,
         llm_base_url_resolver: Callable[[LlmAdapterKind], str | None] | None = None,
         external_dispatcher: ApprovedExternalDispatcher | None = None,
@@ -100,6 +102,7 @@ class SessionRunner:
         self._scrubber = scrubber or SecretScrubber()
         self._on_stream_delta = on_stream_delta
         self._on_sandbox_teardown = on_sandbox_teardown
+        self._llm_target_resolver = llm_target_resolver
         self._llm_key_resolver = llm_key_resolver
         self._llm_base_url_resolver = llm_base_url_resolver
         self._external_dispatcher = external_dispatcher
@@ -312,10 +315,12 @@ class SessionRunner:
                 config=self._config,
                 clock=self._clock,
                 company_sink=self._company_sink,
+                llm_target_resolver=self._llm_target_resolver,
                 llm_key_resolver=self._llm_key_resolver,
                 llm_base_url_resolver=self._llm_base_url_resolver,
                 sandbox=self._sandbox,
                 scrubber=self._scrubber,
+                blob_store=self._blob_store,
             )
             if isinstance(prep, SessionYield):
                 await self._teardown(session_id, lease_epoch=lease_epoch)
@@ -341,6 +346,7 @@ class SessionRunner:
                 clock=self._clock,
                 company_sink=self._company_sink,
                 usage_unknown=usage_unknown,
+                llm_err=llm_err,
                 sandbox=self._sandbox,
                 scrubber=self._scrubber,
                 blob_store=self._blob_store,

@@ -81,6 +81,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Allow loopback-only local_dev_key step-up outside ENV=production.",
     )
     parser.add_argument(
+        "--allow-local-cli-llm",
+        action="store_true",
+        help=(
+            "Allow loopback-only non-production tool-less CLI LLM adapters for providers "
+            "explicitly bound to method='cli' in <data_dir>/llm.json."
+        ),
+    )
+    parser.add_argument(
         "--tls-certfile",
         type=pathlib.Path,
         default=None,
@@ -266,6 +274,7 @@ def build_runtime_config_from_argv(
             args.default_relay_url, "SOURDOUGH_DEFAULT_RELAY_URL"
         ),
         allow_local_dev_stepup=bool(args.allow_local_dev_stepup),
+        allow_local_cli_llm=bool(args.allow_local_cli_llm),
         sandbox_runtime_kind=sandbox_kind,
         default_sandbox_image=default_image,
         webauthn_rp_id=args.webauthn_rp_id,

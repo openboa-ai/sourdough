@@ -197,7 +197,14 @@ class _StubRunner:
     def __init__(self) -> None:
         self.ran: list[tuple[str, int]] = []
 
-    async def run_until_yield(self, *, session_id: str, lease_epoch: int) -> _FakeYield:
+    async def run_until_yield(
+        self,
+        *,
+        session_id: str,
+        lease_epoch: int,
+        cancel_token: CancellationToken | None = None,
+    ) -> _FakeYield:
+        del cancel_token
         self.ran.append((session_id, lease_epoch))
         return _FakeYield(kind="completed", reason="ok")
 

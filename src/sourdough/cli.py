@@ -5,16 +5,18 @@ from __future__ import annotations
 import argparse
 import getpass
 import html
+import ipaddress
 import json
 import os
 import pathlib
+import shutil
 import stat
 import sys
 import time
 import urllib.parse
 import webbrowser
 from datetime import timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from sourdough.composition.cli_client import (
     CliIdentity,
@@ -28,8 +30,15 @@ from sourdough.composition.cli_client import (
 )
 from sourdough.foundation.clock import SystemClock, format_utc
 from sourdough.foundation.config import RuntimeConfig
-from sourdough.foundation.types import sha256_hex
+from sourdough.foundation.errors import SourdoughError
+from sourdough.foundation.types import LlmProviderName, sha256_hex
 from sourdough.platform.db.runtime import CompanyDatabase
+from sourdough.platform.llm_bindings import (
+    DEFAULT_CLI_BINARIES,
+    HostLlmBindingStore,
+    validate_binding_method,
+    validate_provider_name,
+)
 from sourdough.platform.sovereignty import HostOperatorStore
 from sourdough.security.crypto import (
     canonical_pair_signing_payload,
@@ -74,6 +83,16 @@ def _resolve_company_id(args: argparse.Namespace, data_dir: pathlib.Path) -> str
     return cid
 
 
+def _is_loopback_host(host: str) -> bool:
+    cleaned = host.strip().lower()
+    if cleaned == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
 def _cmd_up(args: argparse.Namespace, data_dir: pathlib.Path) -> int:
     raw_env = (os.environ.get("ENV") or os.environ.get("SOURDOUGH_ENV") or "development").strip()
     if raw_env == "production":
@@ -87,6 +106,12 @@ def _cmd_up(args: argparse.Namespace, data_dir: pathlib.Path) -> int:
     host_store = HostOperatorStore(data_dir)
     host_store.add_operator_key(ident.public_key_b64u)
     bind_host = str(args.host)
+    is_loopback = _is_loopback_host(bind_host)
+    try:
+        has_cli = is_loopback and HostLlmBindingStore(data_dir).has_cli_bindings()
+    except SourdoughError as exc:
+        raise SystemExit(exc.message) from exc
+    allow_cli = bool(args.allow_local_cli_llm) or has_cli
     cfg = RuntimeConfig(
         env="test" if raw_env == "test" else "development",
         data_dir=data_dir,
@@ -94,7 +119,8 @@ def _cmd_up(args: argparse.Namespace, data_dir: pathlib.Path) -> int:
         port=int(args.port),
         single_company=bool(args.single_company),
         execution_suspended=bool(args.execution_suspended),
-        allow_local_dev_stepup=bind_host in {"127.0.0.1", "::1", "localhost"},
+        allow_local_dev_stepup=is_loopback,
+        allow_local_cli_llm=allow_cli,
     )
     repo_dist = pathlib.Path(__file__).resolve().parents[2] / "apps" / "client" / "dist"
     app, node = build_server_app(cfg, static_client_dir=repo_dist if repo_dist.is_dir() else None)
@@ -177,6 +203,75 @@ def _cmd_migrate(args: argparse.Namespace, data_dir: pathlib.Path) -> int:
                 db.close()
                 migrated.append(entry.name)
     _print_result({"migrated_companies": migrated}, as_json=bool(args.json))
+    return 0
+
+
+_LLM_PROVIDER_ENV_VARS: Final[tuple[tuple[LlmProviderName, str], ...]] = (
+    ("anthropic", "ANTHROPIC_API_KEY"),
+    ("google", "GEMINI_API_KEY"),
+    ("openai", "OPENAI_API_KEY"),
+)
+
+
+def _cmd_llm(args: argparse.Namespace, data_dir: pathlib.Path) -> int:
+    store, action = HostLlmBindingStore(data_dir), str(args.llm_cmd)
+    try:
+        if action == "bind":
+            provider = validate_provider_name(str(args.provider))
+            method = validate_binding_method(str(args.method))
+            if method == "api" and args.binary is not None:
+                raise SystemExit("--binary is only valid with --method cli.")
+            b = store.bind(provider, method=method, binary=args.binary)
+            resolved = shutil.which(b.binary) if b.binary else None
+            _print_result(
+                {
+                    "bindings_file": str(store.path),
+                    "provider": b.provider,
+                    "method": b.method,
+                    "binary": b.binary,
+                    "cli_binary_installed": resolved is not None if b.binary else None,
+                    "cli_binary_path": resolved,
+                },
+                as_json=bool(args.json),
+            )
+            return 0
+        if action == "unbind":
+            provider = validate_provider_name(str(args.provider))
+            _print_result(
+                {
+                    "bindings_file": str(store.path),
+                    "provider": provider,
+                    "removed": store.unbind(provider),
+                },
+                as_json=bool(args.json),
+            )
+            return 0
+        bindings = store.list_bindings()
+    except SourdoughError as exc:
+        raise SystemExit(exc.message) from exc
+
+    providers_out: dict[str, object] = {}
+    for p, env_var in _LLM_PROVIDER_ENV_VARS:
+        bound = bindings.get(p)
+        resolved = shutil.which(
+            bound.binary if (bound and bound.binary) else DEFAULT_CLI_BINARIES[p]
+        )
+        providers_out[p] = {
+            "binding": bound.to_dict() if bound is not None else None,
+            "default_cli_binary": DEFAULT_CLI_BINARIES[p],
+            "cli_binary_installed": resolved is not None,
+            "cli_binary_path": resolved,
+            "host_api_key_env": env_var,
+            "host_api_key_env_set": bool(os.environ.get(env_var, "").strip()),
+        }
+    _print_result(
+        {
+            "bindings_file": str(store.path),
+            "has_cli_bindings": any(b.method == "cli" for b in bindings.values()),
+            "providers": providers_out,
+        },
+        as_json=bool(args.json),
+    )
     return 0
 
 
@@ -858,6 +953,23 @@ def _add_opt_flags(p: argparse.ArgumentParser, *flags: str) -> None:
         p.add_argument(flag, default=None)
 
 
+def _register_llm_subparser(
+    sub: argparse._SubParsersAction[argparse.ArgumentParser],
+    common: argparse.ArgumentParser,
+) -> None:
+    p_llm = sub.add_parser(
+        "llm", parents=[common], help="Manage explicit host LLM transport bindings (api|cli)."
+    )
+    llm_sub = p_llm.add_subparsers(dest="llm_cmd", required=True)
+    p_bind = llm_sub.add_parser("bind", parents=[common], help="Bind provider to api or cli.")
+    p_bind.add_argument("provider", choices=["anthropic", "google", "openai"])
+    p_bind.add_argument("--method", required=True, choices=["api", "cli"])
+    p_bind.add_argument("--binary", default=None)
+    p_unbind = llm_sub.add_parser("unbind", parents=[common], help="Remove host provider binding.")
+    p_unbind.add_argument("provider", choices=["anthropic", "google", "openai"])
+    llm_sub.add_parser("status", parents=[common], help="Inspect host LLM bindings and CLI status.")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--data-dir", type=pathlib.Path, default=argparse.SUPPRESS)
@@ -884,10 +996,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--port", type=int, default=4310)
     p_up.add_argument("--single-company", action="store_true")
     p_up.add_argument("--execution-suspended", action="store_true")
+    p_up.add_argument("--allow-local-cli-llm", action="store_true")
 
     p_open = sub.add_parser("open", parents=[common], help="Open local Web UI via 0600 launcher.")
     p_open.add_argument("--no-browser", action="store_true")
     sub.add_parser("migrate", parents=[common], help="Apply additive SQLite migrations.")
+    _register_llm_subparser(sub, common)
 
     p_co = sub.add_parser("company", parents=[common], help="Manage isolated sovereign companies.")
     co_sub = p_co.add_subparsers(dest="company_cmd", required=True)
@@ -982,6 +1096,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_open(args, data_dir)
     if args.cmd == "migrate":
         return _cmd_migrate(args, data_dir)
+    if args.cmd == "llm":
+        return _cmd_llm(args, data_dir)
 
     ident = load_or_create_cli_identity(data_dir)
     profile = load_cli_profile(data_dir)

@@ -14,7 +14,7 @@ from sourdough.foundation.clock import (
     utc_date_str,
     utc_month_start_str,
 )
-from sourdough.foundation.errors import ServiceUnavailableError, SourdoughError
+from sourdough.foundation.errors import ServiceUnavailableError, SourdoughError, ValidationError
 from sourdough.foundation.ids import generate_uuidv7_str
 from sourdough.foundation.ports import (
     GitProvider,
@@ -22,7 +22,9 @@ from sourdough.foundation.ports import (
     LlmMessage,
     LlmRequest,
     LlmResponse,
+    LlmTargetResolver,
     LlmToolSchema,
+    ResolvedLlmTarget,
     StreamDeltaCallback,
     ToolRegistry,
 )
@@ -32,6 +34,7 @@ from sourdough.foundation.types import (
     CompanyPolicy,
     LlmAdapterKind,
     canonical_json_dumps,
+    is_cli_adapter_kind,
 )
 from sourdough.platform.sovereignty import get_company
 from sourdough.runtime.context import WorkSnapshot, assemble_session_messages, resolve_pinned_main
@@ -527,6 +530,103 @@ def _reserve_turn_in_tx(
         )
 
 
+def _fail_session_on_terminal_error_in_tx(
+    tx: SqlWriteHandle,
+    *,
+    ses: SessionRecord,
+    lease_epoch: int,
+    reason: str,
+    trace_id: str,
+    clock: Clock,
+    company_sink: CompanyLifecycleSink,
+    scrubber: SecretScrubber | None = None,
+    blob_store: BlobStore | None = None,
+    company_id: str | None = None,
+    config: RuntimeConfig | None = None,
+) -> tuple[SessionYield, tuple[str, ...]]:
+    live = get_session(tx, ses.session_id)
+    if live.status != "running" or live.lease_epoch != lease_epoch:
+        return SessionYield(kind="paused", session_id=ses.session_id, reason="lease_lost"), ()
+    if live.parent_session_id is not None:
+        _, sandboxes = transition_session_terminal(
+            tx,
+            session_id=ses.session_id,
+            target_status="failed",
+            trace_id=trace_id,
+            clock=clock,
+            expected_lease_epoch=lease_epoch,
+            max_child_result_bytes=config.max_child_result_bytes if config else 8192,
+            max_blob_bytes=config.max_blob_bytes if config else 128 * 1024 * 1024,
+            max_company_blob_bytes=(
+                config.max_company_blob_bytes if config else 10 * 1024 * 1024 * 1024
+            ),
+            scrubber=scrubber,
+            blob_store=blob_store,
+            company_id=company_id,
+        )
+        return SessionYield(kind="failed", session_id=ses.session_id, reason=reason), sandboxes
+    return fail_top_level_session_in_tx(
+        tx,
+        ses=live,
+        lease_epoch=lease_epoch,
+        reason=reason,
+        trace_id=trace_id,
+        clock=clock,
+        company_sink=company_sink,
+        scrubber=scrubber,
+        blob_store=blob_store,
+        company_id=company_id,
+        config=config,
+    )
+
+
+async def _fail_turn_on_config_error(
+    db: CompanyDatabase,
+    *,
+    ses: SessionRecord,
+    lease_epoch: int,
+    model: str,
+    adapter_kind: str,
+    exc: ValidationError,
+    trace_id: str,
+    clock: Clock,
+    company_sink: CompanyLifecycleSink,
+    sandbox: SandboxDestroyer | None,
+    scrubber: SecretScrubber | None,
+    blob_store: BlobStore | None,
+    company_id: str,
+    config: RuntimeConfig,
+) -> SessionYield:
+    sbx_to_drop: tuple[str, ...] = ()
+    with db.write_tx() as tx:
+        append_audit_event(
+            tx,
+            actor_type="system",
+            actor_id="session_runner",
+            event_name=f"llm.config.{exc.code}",
+            target_ref=ses.session_id,
+            outcome="failed",
+            trace_id=trace_id,
+            clock=clock,
+            details={"model": model, "adapter_kind": adapter_kind, "code": exc.code},
+        )
+        fail_yield, sbx_to_drop = _fail_session_on_terminal_error_in_tx(
+            tx,
+            ses=ses,
+            lease_epoch=lease_epoch,
+            reason=exc.code,
+            trace_id=trace_id,
+            clock=clock,
+            company_sink=company_sink,
+            scrubber=scrubber,
+            blob_store=blob_store,
+            company_id=company_id,
+            config=config,
+        )
+    await _destroy_sandboxes(sandbox, sbx_to_drop)
+    return fail_yield
+
+
 async def prepare_turn_and_reserve(
     db: CompanyDatabase,
     *,
@@ -541,10 +641,12 @@ async def prepare_turn_and_reserve(
     config: RuntimeConfig,
     clock: Clock,
     company_sink: CompanyLifecycleSink,
+    llm_target_resolver: LlmTargetResolver | None = None,
     llm_key_resolver: Callable[[LlmAdapterKind], str | None] | None = None,
     llm_base_url_resolver: Callable[[LlmAdapterKind], str | None] | None = None,
     sandbox: SandboxDestroyer | None = None,
     scrubber: SecretScrubber | None = None,
+    blob_store: BlobStore | None = None,
 ) -> PreparedTurn | SessionYield:
     """Three-phase turn prep: snapshot fence -> off-lock Git context -> atomic budget reserve."""
     snap = _read_turn_snapshot(db, session_id=session_id, lease_epoch=lease_epoch, config=config)
@@ -574,7 +676,41 @@ async def prepare_turn_and_reserve(
         incoming,
     ) = snap
     context_max_event_seq = max((ev.event_seq for ev in events), default=0)
-    adapter_kind = infer_adapter_kind(model)
+    adapter_kind: LlmAdapterKind = infer_adapter_kind(model)
+
+    async def _fail_cfg(exc: ValidationError) -> SessionYield:
+        return await _fail_turn_on_config_error(
+            db,
+            ses=ses,
+            lease_epoch=lease_epoch,
+            model=model,
+            adapter_kind=adapter_kind,
+            exc=exc,
+            trace_id=trace_id,
+            clock=clock,
+            company_sink=company_sink,
+            sandbox=sandbox,
+            scrubber=scrubber,
+            blob_store=blob_store,
+            company_id=company_id,
+            config=config,
+        )
+
+    try:
+        target = (
+            llm_target_resolver(model)
+            if llm_target_resolver is not None
+            else ResolvedLlmTarget(
+                adapter_kind=adapter_kind,
+                api_key=llm_key_resolver(adapter_kind) if llm_key_resolver is not None else None,
+                base_url=llm_base_url_resolver(adapter_kind)
+                if llm_base_url_resolver is not None
+                else None,
+            )
+        )
+    except ValidationError as exc:
+        return await _fail_cfg(exc)
+    adapter_kind = target.adapter_kind
     company_ref = (
         resolve_pinned_main(git, company_id) if ses.isolation_scope != "workspace_blind" else None
     )
@@ -609,12 +745,16 @@ async def prepare_turn_and_reserve(
         tools=tool_schemas,
         max_output_tokens=limits.max_output_tokens,
         adapter_kind=adapter_kind,
-        api_key=llm_key_resolver(adapter_kind) if llm_key_resolver is not None else None,
-        base_url=llm_base_url_resolver(adapter_kind) if llm_base_url_resolver is not None else None,
+        api_key=target.api_key,
+        base_url=target.base_url,
+        cli_binary=target.cli_binary,
         enable_native_web_search=enable_native_search,
         max_native_search_calls=_MAX_NATIVE_SEARCH_CALLS_PER_TURN if enable_native_search else 0,
     )
-    call_max, min_viable_cost, fitted_request, fit_fn = make_budget_fitter(llm, request)
+    try:
+        call_max, min_viable_cost, fitted_request, fit_fn = make_budget_fitter(llm, request)
+    except ValidationError as exc:
+        return await _fail_cfg(exc)
     outcome, sandboxes_to_destroy = _reserve_turn_in_tx(
         db,
         session_id=session_id,
@@ -722,7 +862,13 @@ async def invoke_llm_for_turn(
             ServiceUnavailableError(
                 exc.code, exc.message, details={**exc.details, "usage_unknown": True}
             )
-            if exc.code in {"llm_usage_missing", "llm_response_too_large", "llm_invalid_json"}
+            if exc.code
+            in {
+                "llm_usage_missing",
+                "llm_response_too_large",
+                "llm_invalid_json",
+                "cli_tool_escape_blocked",
+            }
             and not exc.details.get("usage_unknown")
             else exc
         )
@@ -900,6 +1046,135 @@ def _apply_prose_only_guard_in_tx(
     return CommittedLlmTurn(llm_event_seq=0, tool_calls=(), next_prose_count=next_count), ()
 
 
+def _record_cli_tool_escape_signal_in_tx(
+    tx: SqlWriteHandle,
+    *,
+    prep: PreparedTurn,
+    llm_err: SourdoughError,
+    trace_id: str,
+    clock: Clock,
+    company_sink: CompanyLifecycleSink,
+    scrubber: SecretScrubber | None,
+) -> None:
+    raw_observed = str(llm_err.details.get("observed_event") or "")
+    scrubbed = scrubber.scrub_text(raw_observed) if scrubber is not None else raw_observed
+    observed = scrubbed[:200]
+    append_audit_event(
+        tx,
+        actor_type="system",
+        actor_id="session_runner",
+        event_name="security.cli_tool_escape_blocked",
+        target_ref=prep.session.session_id,
+        outcome="denied",
+        trace_id=trace_id,
+        clock=clock,
+        details={
+            "adapter_kind": prep.request.adapter_kind,
+            "model": prep.request.model,
+            "call_id": prep.call_id,
+            "observed_event": observed,
+        },
+        scrubber=scrubber,
+    )
+    company_sink.record_open_anomaly_finding(
+        tx,
+        dedupe_key=f"critical:cli_tool_escape:{prep.session.session_id}",
+        title="Local CLI adapter attempted disallowed tool execution",
+        summary=(
+            f"Terminated '{prep.request.adapter_kind}' subprocess for session "
+            f"{prep.session.session_id} after disallowed tool event "
+            f"({observed or 'unknown'})."
+        ),
+        evidence_refs=(prep.session.session_id, prep.session.task_id),
+        clock=clock,
+    )
+
+
+def _handle_aborted_llm_turn_in_tx(
+    tx: SqlWriteHandle,
+    *,
+    prep: PreparedTurn,
+    llm_err: SourdoughError | None,
+    trace_id: str,
+    clock: Clock,
+    company_sink: CompanyLifecycleSink,
+    scrubber: SecretScrubber | None,
+    blob_store: BlobStore | None,
+    company_id: str | None,
+    config: RuntimeConfig | None,
+) -> tuple[SessionYield, tuple[str, ...]]:
+    if llm_err is not None and llm_err.code in {
+        "cli_tool_escape_blocked",
+        "cli_llm_adapter_not_wired",
+    }:
+        if llm_err.code == "cli_tool_escape_blocked":
+            _record_cli_tool_escape_signal_in_tx(
+                tx,
+                prep=prep,
+                llm_err=llm_err,
+                trace_id=trace_id,
+                clock=clock,
+                company_sink=company_sink,
+                scrubber=scrubber,
+            )
+        fail_yield, fail_sbx = _fail_session_on_terminal_error_in_tx(
+            tx,
+            ses=prep.session,
+            lease_epoch=prep.lease_epoch,
+            reason=llm_err.code,
+            trace_id=trace_id,
+            clock=clock,
+            company_sink=company_sink,
+            scrubber=scrubber,
+            blob_store=blob_store,
+            company_id=company_id,
+            config=config,
+        )
+        _, defer_sbx = _apply_scope_budget_deferral_if_exhausted(
+            tx, prep=prep, trace_id=trace_id, clock=clock, company_sink=company_sink
+        )
+        return fail_yield, fail_sbx + defer_sbx
+    defer_yield, sandboxes = _apply_scope_budget_deferral_if_exhausted(
+        tx, prep=prep, trace_id=trace_id, clock=clock, company_sink=company_sink
+    )
+    return (
+        defer_yield
+        or SessionYield(
+            kind="paused", session_id=prep.session.session_id, reason="llm_stream_aborted"
+        ),
+        sandboxes,
+    )
+
+
+def _handle_unsettled_llm_turn_in_tx(
+    tx: SqlWriteHandle,
+    *,
+    prep: PreparedTurn,
+    llm_err: SourdoughError | None,
+    consecutive_prose_only: int,
+    trace_id: str,
+    clock: Clock,
+    company_sink: CompanyLifecycleSink,
+    scrubber: SecretScrubber | None,
+) -> CommittedLlmTurn | SessionYield:
+    if llm_err is not None and llm_err.code == "cli_tool_escape_blocked":
+        _record_cli_tool_escape_signal_in_tx(
+            tx,
+            prep=prep,
+            llm_err=llm_err,
+            trace_id=trace_id,
+            clock=clock,
+            company_sink=company_sink,
+            scrubber=scrubber,
+        )
+        return SessionYield(
+            kind="paused",
+            session_id=prep.session.session_id,
+            reason="cli_tool_escape_blocked",
+        )
+    return CommittedLlmTurn(llm_event_seq=0, tool_calls=(), next_prose_count=consecutive_prose_only)
+
+
 async def commit_llm_turn(
     db: CompanyDatabase,
     *,
@@ -911,6 +1186,7 @@ async def commit_llm_turn(
     clock: Clock,
     company_sink: CompanyLifecycleSink,
     usage_unknown: bool = False,
+    llm_err: SourdoughError | None = None,
     sandbox: SandboxDestroyer | None = None,
     scrubber: SecretScrubber | None = None,
     blob_store: BlobStore | None = None,
@@ -946,8 +1222,15 @@ async def commit_llm_turn(
             event_name=event_name,
         )
         if not settled_now:
-            return CommittedLlmTurn(
-                llm_event_seq=0, tool_calls=(), next_prose_count=consecutive_prose_only
+            return _handle_unsettled_llm_turn_in_tx(
+                tx,
+                prep=prep,
+                llm_err=llm_err,
+                consecutive_prose_only=consecutive_prose_only,
+                trace_id=trace_id,
+                clock=clock,
+                company_sink=company_sink,
+                scrubber=scrubber,
             )
 
         now_iso = format_utc(clock.now_utc())
@@ -964,11 +1247,17 @@ async def commit_llm_turn(
             ),
         )
         if llm_resp.aborted:
-            defer_yield, sandboxes_to_destroy = _apply_scope_budget_deferral_if_exhausted(
-                tx, prep=prep, trace_id=trace_id, clock=clock, company_sink=company_sink
-            )
-            result = defer_yield or SessionYield(
-                kind="paused", session_id=prep.session.session_id, reason="llm_stream_aborted"
+            result, sandboxes_to_destroy = _handle_aborted_llm_turn_in_tx(
+                tx,
+                prep=prep,
+                llm_err=llm_err,
+                trace_id=trace_id,
+                clock=clock,
+                company_sink=company_sink,
+                scrubber=scrubber,
+                blob_store=blob_store,
+                company_id=company_id,
+                config=config,
             )
         else:
             live = get_session(tx, prep.session.session_id)
@@ -1006,6 +1295,11 @@ async def commit_llm_turn(
                     payload={
                         "text": llm_resp.text,
                         "adapter_kind": prep.request.adapter_kind,
+                        "cost_basis": (
+                            "cli_subscription"
+                            if is_cli_adapter_kind(prep.request.adapter_kind)
+                            else llm_resp.cost_basis
+                        ),
                         "company_ref": prep.company_ref,
                         "tool_calls": calls_payload,
                     },

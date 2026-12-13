@@ -27,7 +27,7 @@ Tool Call (Session + isolation_scope + lease_epoch)
 ## 2. Five Mediated Capability Classes
 
 ### 2.1 Model Inference (`LlmGateway`)
-Provider-native async LLM invocation (`anthropic-native`, `openai-native`, `google-native`, `openai-compat`), credential injection, mid-stream `Company Pause` cancellation, opaque provider reasoning pass-through, and exact integer `cost_micros` accounting ([`agent-runtime/harness.md`](../agent-runtime/harness.md#4-llmgateway-port-contract-provider-native--honest-costing)).
+Provider-native async LLM invocation (`anthropic-native`, `openai-native`, `google-native`, `openai-compat`, plus explicitly bound loopback-only non-production tool-less CLI adapters `codex-cli`, `claude-cli`, `gemini-cli`), credential injection, immediate `Company Pause` cancellation, opaque provider reasoning pass-through, and exact integer `cost_micros` accounting (API-equivalent shadow costing for CLI subscriptions; CLI adapters require a configured search `Connector` for `workspace_blind` `web_search` and never fall back to ambient host API keys) ([`agent-runtime/harness.md`](../agent-runtime/harness.md#4-llmgateway-port-contract-provider-native--honest-costing)).
 
 ### 2.2 External `Connectors` (`mcp | http | git | channel`)
 `Connectors` attach any real-world service to a `Company` without hardcoding vertical assumptions into Core:

@@ -155,3 +155,30 @@ class InvariantViolationError(SourdoughError):
 
     default_status = 500
     default_retryable = False
+
+
+class CliToolEscapeError(SourdoughError):
+    """403 non-retryable security stop when a local CLI adapter attempts a host/built-in tool."""
+
+    default_status = 403
+    default_retryable = False
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        observed_event: str = "",
+        remediation: str = (
+            "Inspect audit_log and company findings; disable or upgrade the local CLI binding "
+            "or switch to an HTTP API key."
+        ),
+    ) -> None:
+        """Create canonical `cli_tool_escape_blocked` non-retryable security error."""
+        super().__init__(
+            "cli_tool_escape_blocked",
+            message,
+            remediation=remediation,
+            http_status=403,
+            retryable=False,
+            details={"usage_unknown": True, "observed_event": observed_event},
+        )
