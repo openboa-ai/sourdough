@@ -459,3 +459,299 @@ def test_zero_legacy_or_cloud_vendor_leaks() -> None:
                     "-> HOW TO FIX: Keep Sourdough Core strictly vendor-neutral and v2-native."
                 )
     assert violations == [], "\n".join(violations)
+
+
+TABLE_OWNER_LAYER: dict[str, str] = {
+    "company": "platform",
+    "members": "platform",
+    "member_devices": "platform",
+    "pairing_invites": "platform",
+    "connectors": "security",
+    "secrets": "security",
+    "proposals": "security",
+    "external_actions": "security",
+    "budget_windows": "security",
+    "idempotency_keys": "security",
+    "audit_log": "security",
+    "sessions": "runtime",
+    "session_events": "runtime",
+    "trigger_inputs": "runtime",
+    "session_exports": "runtime",
+    "task_publications": "runtime",
+    "agents": "company",
+    "triggers": "company",
+    "tasks": "company",
+    "findings": "company",
+}
+
+_SQL_DML_TABLE_RE = re.compile(
+    r"\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)"
+    r"\s+(?:[a-z_][a-z0-9_]*\.)?[\"`\[]?([a-z_][a-z0-9_]*)[\"`\]]?",
+    re.IGNORECASE,
+)
+_CREATE_TABLE_RE = re.compile(
+    r"\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[\"`\[]?([a-z_][a-z0-9_]*)[\"`\]]?",
+    re.IGNORECASE,
+)
+_SQL_WRITE_CALL_NAMES: frozenset[str] = frozenset(
+    {"execute", "executemany", "executescript", "fetchone", "fetchall", "fetch_bounded"}
+)
+_SQL_LAYER_RANKS: dict[str, int] = {**LAYER_ORDER, "adapters": 0, "__init__": 0}
+
+
+def _extract_sql_fragments(
+    node: ast.AST,
+    bindings: dict[str, list[str]],
+    *,
+    seen: frozenset[str] = frozenset(),
+) -> list[str]:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    if isinstance(node, ast.JoinedStr):
+        return [
+            v.value for v in node.values if isinstance(v, ast.Constant) and isinstance(v.value, str)
+        ]
+    if isinstance(node, ast.BinOp):
+        return _extract_sql_fragments(node.left, bindings, seen=seen) + _extract_sql_fragments(
+            node.right, bindings, seen=seen
+        )
+    if isinstance(node, ast.Name) and node.id in bindings and node.id not in seen:
+        return list(bindings[node.id])
+    return []
+
+
+def _collect_string_bindings(tree: ast.AST) -> dict[str, list[str]]:
+    bindings: dict[str, list[str]] = {}
+    for node in ast.walk(tree):
+        target: ast.AST | None = None
+        value: ast.AST | None = None
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target, value = node.targets[0], node.value
+        elif isinstance(node, ast.AnnAssign):
+            target, value = node.target, node.value
+        if isinstance(target, ast.Name) and value is not None:
+            frags = _extract_sql_fragments(value, bindings, seen=frozenset({target.id}))
+            if frags:
+                bindings.setdefault(target.id, []).extend(frags)
+    return bindings
+
+
+def _sql_arg_node(call: ast.Call) -> ast.AST | None:
+    if call.args:
+        return call.args[0]
+    for kw in call.keywords:
+        if kw.arg == "sql":
+            return kw.value
+    return None
+
+
+def _find_upward_sql_writes(
+    tree: ast.AST,
+    *,
+    rel_path: str,
+    src_layer: str,
+) -> list[str]:
+    src_rank = _SQL_LAYER_RANKS.get(src_layer)
+    if src_rank is None:
+        return []
+    bindings = _collect_string_bindings(tree)
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if (
+            not isinstance(node, ast.Call)
+            or not isinstance(node.func, ast.Attribute)
+            or node.func.attr not in _SQL_WRITE_CALL_NAMES
+        ):
+            continue
+        arg_node = _sql_arg_node(node)
+        if arg_node is None:
+            continue
+        sql = " ".join(_extract_sql_fragments(arg_node, bindings))
+        for match in _SQL_DML_TABLE_RE.finditer(sql):
+            table = match.group(1).lower()
+            owner_layer = TABLE_OWNER_LAYER.get(table)
+            if owner_layer is not None and src_rank < LAYER_ORDER[owner_layer]:
+                owner_rank = LAYER_ORDER[owner_layer]
+                violations.append(
+                    f"{rel_path}:{node.lineno}: [Principle #3] upward SQL write from L{src_rank} "
+                    f"'{src_layer}' to L{owner_rank} '{owner_layer}' table '{table}' "
+                    "-> HOW TO FIX: Route writes through the owning layer or an injected sink."
+                )
+    return violations
+
+
+def test_table_owner_layer_migration_parity() -> None:
+    """Keep `TABLE_OWNER_LAYER` in exact 1:1 parity with all SQL migration tables."""
+    migrations_dir = SRC_ROOT / "platform" / "db" / "migrations"
+    migration_tables: set[str] = set()
+    for sql_file in sorted(migrations_dir.glob("*.sql")):
+        text = sql_file.read_text(encoding="utf-8")
+        migration_tables.update(m.group(1).lower() for m in _CREATE_TABLE_RE.finditer(text))
+    assert set(TABLE_OWNER_LAYER) == migration_tables
+
+
+def test_zero_upward_cross_layer_sql_writes() -> None:
+    """Forbid lower layers writing SQL directly into higher-layer tables (`PRINCIPLES.md` #3)."""
+    violations: list[str] = []
+    for py_file in _iter_py_files(SRC_ROOT):
+        src_layer = _layer_of(py_file)
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        violations.extend(
+            _find_upward_sql_writes(tree, rel_path=_rel(py_file), src_layer=src_layer)
+        )
+    assert violations == [], "\n".join(violations)
+
+
+def test_upward_sql_write_guard_catches_violations() -> None:
+    """Self-test the SQL ownership AST guard across layers, SQLite DML forms, and bindings."""
+    cases: tuple[tuple[str, str, str, str], ...] = (
+        ("security", 'tx.execute("UPDATE sessions SET cost_micros = 1;")', "sessions", "L2->L3"),
+        (
+            "runtime",
+            'tx.execute("INSERT INTO findings (finding_id) VALUES (?);", ("f1",))',
+            "findings",
+            "L3->L4",
+        ),
+        ("adapters", "tx.execute(\"UPDATE tasks SET status = 'cancelled';\")", "tasks", "adapter"),
+        (
+            "runtime",
+            "tx.fetchone(\"UPDATE tasks SET status = 'cancelled' RETURNING task_id;\")",
+            "tasks",
+            "fetchone returning",
+        ),
+        (
+            "runtime",
+            'tx.execute("REPLACE INTO tasks (task_id) VALUES (?);", ("t1",))',
+            "tasks",
+            "replace into",
+        ),
+        (
+            "runtime",
+            'tx.execute("UPDATE OR IGNORE main.\\"tasks\\" SET status = \'cancelled\';")',
+            "tasks",
+            "update or + schema + quotes",
+        ),
+        (
+            "runtime",
+            'q = "DELETE FROM tasks WHERE task_id = ?;"\ntx.execute(sql=q)',
+            "tasks",
+            "kwarg + local binding",
+        ),
+    )
+    for layer, code, expected_table, label in cases:
+        hits = _find_upward_sql_writes(
+            ast.parse(code),
+            rel_path=f"src/sourdough/{layer}/fake.py",
+            src_layer=layer,
+        )
+        assert len(hits) == 1, f"expected 1 hit for {label}, got {hits}"
+        assert f"table '{expected_table}'" in hits[0]
+
+
+def _module_name_of(py_file: pathlib.Path) -> str:
+    rel = py_file.relative_to(SRC_ROOT.parent).with_suffix("")
+    mod = ".".join(rel.parts)
+    return mod[:-9] if mod.endswith(".__init__") else mod
+
+
+def _extract_module_deps(tree: ast.AST, known_modules: frozenset[str]) -> set[str]:
+    deps: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            deps.update(a.name for a in node.names if a.name in known_modules)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            if node.module in known_modules:
+                deps.add(node.module)
+            deps.update(
+                f"{node.module}.{a.name}"
+                for a in node.names
+                if f"{node.module}.{a.name}" in known_modules
+            )
+    return deps
+
+
+def _pop_scc_component(stack: list[str], on_stack: set[str], root: str) -> list[str]:
+    component: list[str] = []
+    while True:
+        member = stack.pop()
+        on_stack.remove(member)
+        component.append(member)
+        if member == root:
+            return sorted(component)
+
+
+def _find_import_cycles(graph: dict[str, set[str]]) -> list[list[str]]:
+    index_counter = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    stack: list[str] = []
+    on_stack: set[str] = set()
+    cycles: list[list[str]] = []
+
+    def _visit(node: str) -> None:
+        nonlocal index_counter
+        indices[node] = lowlink[node] = index_counter
+        index_counter += 1
+        stack.append(node)
+        on_stack.add(node)
+        for dep in sorted(graph.get(node, ())):
+            if dep not in graph:
+                continue
+            if dep not in indices:
+                _visit(dep)
+                lowlink[node] = min(lowlink[node], lowlink[dep])
+            elif dep in on_stack:
+                lowlink[node] = min(lowlink[node], indices[dep])
+        if lowlink[node] == indices[node]:
+            component = _pop_scc_component(stack, on_stack, node)
+            if len(component) > 1:
+                cycles.append(component)
+
+    for mod in sorted(graph):
+        if mod not in indices:
+            _visit(mod)
+    return cycles
+
+
+def test_zero_intra_layer_import_cycles() -> None:
+    """Enforce zero circular imports across all modules, including within one layer."""
+    py_files = _iter_py_files(SRC_ROOT)
+    mod_to_file = {_module_name_of(p): _rel(p) for p in py_files}
+    known_modules = frozenset(mod_to_file)
+    graph: dict[str, set[str]] = {}
+    for py_file in py_files:
+        mod = _module_name_of(py_file)
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        graph[mod] = _extract_module_deps(tree, known_modules)
+    cycles = _find_import_cycles(graph)
+    violations = [
+        f"{mod_to_file[cycle[0]]}:1: [Principle #3] circular module import "
+        f"({' <-> '.join(cycle)}) "
+        "-> HOW TO FIX: Extract shared contracts downward or inject via a Protocol."
+        for cycle in cycles
+    ]
+    assert violations == [], "\n".join(violations)
+
+
+def test_import_cycle_guard_catches_both_import_forms() -> None:
+    """Self-test intra-layer cycle guard on both `from pkg.mod import x` and `from pkg import m`."""
+    known = frozenset({"sourdough.runtime.a", "sourdough.runtime.b"})
+    direct_graph = {
+        "sourdough.runtime.a": _extract_module_deps(
+            ast.parse("from sourdough.runtime.b import foo"), known
+        ),
+        "sourdough.runtime.b": _extract_module_deps(
+            ast.parse("from sourdough.runtime.a import bar"), known
+        ),
+    }
+    assert _find_import_cycles(direct_graph) == [["sourdough.runtime.a", "sourdough.runtime.b"]]
+
+    submod_graph = {
+        "sourdough.runtime.a": _extract_module_deps(
+            ast.parse("from sourdough.runtime import b"), known
+        ),
+        "sourdough.runtime.b": _extract_module_deps(
+            ast.parse("from sourdough.runtime import a"), known
+        ),
+    }
+    assert _find_import_cycles(submod_graph) == [["sourdough.runtime.a", "sourdough.runtime.b"]]

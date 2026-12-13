@@ -20,6 +20,7 @@ from sourdough.adapters.git_dulwich import DulwichGitProvider
 from sourdough.adapters.secret_vault import LocalAesGcmSecretStore
 from sourdough.company.agents import create_agent, pause_agent
 from sourdough.company.findings import list_findings, resolve_finding
+from sourdough.company.lifecycle_sink import SqlCompanyLifecycleSink
 from sourdough.company.merge_gate import MergeGateService
 from sourdough.company.monitor import CompanyEventBus, CompanyNodeSupervisor
 from sourdough.company.tasks import (
@@ -1404,6 +1405,7 @@ async def test_wait_releases_capacity_before_cleanup_and_survives_fast_resume(
         recover_task_completion=gate.recover_task_completion,
         config=cfg,
         clock=clock,
+        company_sink=SqlCompanyLifecycleSink(),
         on_stream_delta=on_delta,
     )
     supervisor = CompanyNodeSupervisor(

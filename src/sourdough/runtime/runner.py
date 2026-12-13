@@ -14,6 +14,7 @@ from sourdough.foundation.types import CancellationToken, LlmAdapterKind
 from sourdough.runtime.runner_convergence import converge_interrupted_tool_calls
 from sourdough.runtime.runner_helpers import (
     ApprovedExternalDispatcher,
+    CompanyLifecycleSink,
     PostCommitTeardownHook,
     SessionLimits,
     SessionYield,
@@ -50,6 +51,7 @@ if TYPE_CHECKING:
 
 __all__ = (
     "ApprovedExternalDispatcher",
+    "CompanyLifecycleSink",
     "PostCommitTeardownHook",
     "SessionLimits",
     "SessionRunner",
@@ -72,6 +74,7 @@ class SessionRunner:
         sandbox: SandboxProvider,
         tools: ToolRegistry,
         recover_task_completion: TaskCompletionRecovery,
+        company_sink: CompanyLifecycleSink,
         config: RuntimeConfig,
         clock: Clock,
         scrubber: SecretScrubber | None = None,
@@ -91,6 +94,7 @@ class SessionRunner:
         self._sandbox = sandbox
         self._tools = tools
         self._recover_task_completion = recover_task_completion
+        self._company_sink = company_sink
         self._config = config
         self._clock = clock
         self._scrubber = scrubber or SecretScrubber()
@@ -243,6 +247,7 @@ class SessionRunner:
             config=self._config,
             clock=self._clock,
             recover_task_completion=self._recover_task_completion,
+            company_sink=self._company_sink,
             external_dispatcher=self._external_dispatcher,
             sandbox=self._sandbox,
             scrubber=self._scrubber,
@@ -283,6 +288,7 @@ class SessionRunner:
                 trace_id=trace_id,
                 config=self._config,
                 clock=self._clock,
+                company_sink=self._company_sink,
                 scrubber=self._scrubber,
                 blob_store=self._blob_store,
             )
@@ -305,6 +311,7 @@ class SessionRunner:
                 trace_id=trace_id,
                 config=self._config,
                 clock=self._clock,
+                company_sink=self._company_sink,
                 llm_key_resolver=self._llm_key_resolver,
                 llm_base_url_resolver=self._llm_base_url_resolver,
                 sandbox=self._sandbox,
@@ -332,6 +339,7 @@ class SessionRunner:
                 consecutive_prose_only=consecutive_prose_only,
                 trace_id=trace_id,
                 clock=self._clock,
+                company_sink=self._company_sink,
                 usage_unknown=usage_unknown,
                 sandbox=self._sandbox,
                 scrubber=self._scrubber,

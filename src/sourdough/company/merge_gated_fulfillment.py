@@ -46,12 +46,11 @@ from sourdough.foundation.ports import (
 from sourdough.foundation.scrubbing import SecretScrubber
 from sourdough.foundation.types import AgentPolicy, CancellationToken, CompanyPolicy, MergeReceipt
 from sourdough.platform.sovereignty import get_company
-from sourdough.runtime.sessions import append_session_event
-from sourdough.security.budget import (
-    BudgetReservationOutcome,
+from sourdough.runtime.session_budget import (
     reserve_operating_budget,
     settle_operating_spend,
 )
+from sourdough.runtime.sessions import append_session_event
 from sourdough.security.proposals import ProposalRecord, get_proposal
 
 if TYPE_CHECKING:
@@ -60,6 +59,7 @@ if TYPE_CHECKING:
     from sourdough.foundation.config import RuntimeConfig
     from sourdough.foundation.ports import BlobStore
     from sourdough.platform.db.runtime import CompanyDatabase, SqlReadHandle, SqlWriteHandle
+    from sourdough.security.budget import BudgetReservationOutcome
 
 
 @dataclass(frozen=True, slots=True)

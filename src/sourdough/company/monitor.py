@@ -36,15 +36,13 @@ from sourdough.foundation.ids import new_trace_id
 from sourdough.foundation.ports import PushWakeSignal
 from sourdough.foundation.scrubbing import SecretScrubber
 from sourdough.platform.sovereignty import get_company
+from sourdough.runtime.session_budget import sweep_expired_and_terminal_reservations
 from sourdough.runtime.sessions import (
     claim_next_runnable_session,
     sweep_expired_waiting_sessions,
     transition_session_terminal,
 )
-from sourdough.security.budget import (
-    get_budget_window,
-    sweep_expired_and_terminal_reservations,
-)
+from sourdough.security.budget import get_budget_window
 from sourdough.security.idempotency import gc_expired_idempotency_keys
 from sourdough.security.proposals import mark_expired_proposals
 

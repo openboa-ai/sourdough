@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from sourdough.company.agents import create_agent
+from sourdough.company.lifecycle_sink import SqlCompanyLifecycleSink
 from sourdough.company.merge_gate import MergeGateService
 from sourdough.company.monitor import CompanyEventBus, CompanyNodeSupervisor
 from sourdough.company.tasks import create_task, get_task, prepare_task_creation_git_context
@@ -131,6 +132,7 @@ async def test_free_slot_rechecks_admission_without_waiting_for_maintenance(
             recover_task_completion=gate.recover_task_completion,
             config=cfg,
             clock=clock,
+            company_sink=SqlCompanyLifecycleSink(),
         )
         serving = asyncio.Event()
         serving.set()

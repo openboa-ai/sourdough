@@ -6,9 +6,6 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
-from pydantic import ValidationError as PydanticValidationError
-
 from sourdough.foundation.clock import (
     Clock,
     format_utc,
@@ -42,13 +39,6 @@ type ReservationOutcomeKind = Literal[
 
 _CONTENTION_BACKOFF_SECONDS = 5
 _SPEND_IDEMPOTENCY_TTL_SECONDS = 86_400 * 2
-CONTENTION_DEFERRAL_WAIT_SPEC_JSON = '{"deferral_kind":"contention_backoff"}'
-
-
-class _SessionLimitsCodec(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="ignore")
-
-    max_cost_micros: StrictInt | None = Field(default=None, ge=0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +63,22 @@ class BudgetWindowRow:
     scope_ref: str
     spent_micros: int
     reserved_micros: int
+
+
+@dataclass(frozen=True, slots=True)
+class _CapCheck:
+    exhaustion_kind: ReservationOutcomeKind
+    limit: int
+    spent: int
+    reserved: int
+
+    @property
+    def available(self) -> int:
+        return max(0, self.limit - self.spent - self.reserved)
+
+    @property
+    def settled_headroom(self) -> int:
+        return max(0, self.limit - self.spent)
 
 
 def _upsert_window(
@@ -133,181 +139,17 @@ def get_budget_window(
     )
 
 
-def conservatively_settle_session_reservation(
-    tx: SqlWriteHandle,
-    *,
-    session_id: str,
-    agent_id: str,
-    trace_id: str,
-    clock: Clock,
-    reason: str = "spend.crash_conservative_settle",
-    id_generator: Callable[[EntityKind], str] = new_id,
-) -> int:
-    """Conservatively settle any lingering `active_reservation_micros` on a session idempotently."""
-    row = tx.fetchone(
-        "SELECT active_reservation_micros, active_reservation_call_id, "
-        "active_reservation_window_date FROM sessions WHERE session_id = ?;",
-        (session_id,),
-    )
-    if row is None:
-        return 0
-    reserved = int(row["active_reservation_micros"] or 0)
-    call_id = str(row["active_reservation_call_id"]) if row["active_reservation_call_id"] else None
-    window_date = (
-        str(row["active_reservation_window_date"])
-        if row["active_reservation_window_date"]
-        else utc_date_str(clock.now_utc())
-    )
-    if reserved <= 0 or call_id is None:
-        return 0
-    settled = settle_operating_spend(
-        tx,
-        session_id=session_id,
-        agent_id=agent_id,
-        call_id=call_id,
-        exact_cost_micros=reserved,
-        window_date=window_date,
-        trace_id=trace_id,
-        clock=clock,
-        event_name=reason,
-        id_generator=id_generator,
-    )
-    return reserved if settled else 0
-
-
-def reserve_operating_budget(
-    tx: SqlWriteHandle,
-    *,
-    session_id: str,
-    task_id: str,
-    agent_id: str,
-    call_id: str,
-    call_max_micros: int,
-    min_viable_micros: int,
-    company_policy: CompanyPolicy,
-    agent_policy: AgentPolicy,
-    default_session_cost_cap: int,
-    trace_id: str,
-    clock: Clock,
-    fit_call_micros: Callable[[int], int | None] | None = None,
-    id_generator: Callable[[EntityKind], str] = new_id,
-) -> BudgetReservationOutcome:
-    """Atomically reserve worst-case operating spend or classify contention vs. true exhaustion."""
-    # First conservatively settle any lingering prior reservation on this session slot!
-    conservatively_settle_session_reservation(
-        tx,
-        session_id=session_id,
-        agent_id=agent_id,
-        trace_id=trace_id,
-        clock=clock,
-        id_generator=id_generator,
-    )
-
-    now = clock.now_utc()
-    now_iso = format_utc(now)
-    day_str = utc_date_str(now)
-    month_str = utc_month_start_str(now)
-
-    comp_daily = _upsert_window(
-        tx,
-        period_kind="daily",
-        window_date=day_str,
-        scope_kind="operating",
-        scope_ref="",
-        now_iso=now_iso,
-    )
-    comp_monthly = _upsert_window(
-        tx,
-        period_kind="monthly",
-        window_date=month_str,
-        scope_kind="operating",
-        scope_ref="",
-        now_iso=now_iso,
-    )
-    agent_daily = _upsert_window(
-        tx,
-        period_kind="daily",
-        window_date=day_str,
-        scope_kind="operating",
-        scope_ref=agent_id,
-        now_iso=now_iso,
-    )
-
-    # Evaluate every ceiling in strict priority order.
-    caps = _collect_operating_caps(
-        tx,
-        session_id=session_id,
-        task_id=task_id,
-        comp_daily=comp_daily,
-        comp_monthly=comp_monthly,
-        agent_daily=agent_daily,
-        company_policy=company_policy,
-        agent_policy=agent_policy,
-        default_session_cost_cap=default_session_cost_cap,
-    )
-    tightest = min(caps, key=lambda c: c.available)
-    min_req = max(1, min_viable_micros)
-    full_req = max(min_req, call_max_micros)
-    if tightest.available >= full_req:
-        chosen = full_req
-    else:
-        if fit_call_micros is None or tightest.available < min_req:
-            return _classify_shortfall(
-                caps,
-                required_micros=full_req if fit_call_micros is None else min_req,
-                now=now,
-            )
-        fitted = fit_call_micros(tightest.available)
-        if fitted is None or fitted < min_req or fitted > tightest.available:
-            return _classify_shortfall(caps, required_micros=min_req, now=now)
-        chosen = fitted
-
-    # Record reservation atomically on company daily, company monthly, agent daily, and session.
-    _add_reserved(tx, "daily", day_str, "", chosen, now_iso)
-    _add_reserved(tx, "monthly", month_str, "", chosen, now_iso)
-    _add_reserved(tx, "daily", day_str, agent_id, chosen, now_iso)
-
-    tx.execute(
-        "UPDATE sessions SET active_reservation_micros = ?, active_reservation_call_id = ?, "
-        "active_reservation_window_date = ?, updated_at = ? WHERE session_id = ?;",
-        (chosen, call_id, day_str, now_iso, session_id),
-    )
-    return BudgetReservationOutcome(
-        kind="reserved",
-        reserved_micros=chosen,
-        call_id=call_id,
-        window_date=day_str,
-        remaining_micros=tightest.available - chosen,
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class _CapCheck:
-    exhaustion_kind: ReservationOutcomeKind
-    limit: int
-    spent: int
-    reserved: int
-
-    @property
-    def available(self) -> int:
-        return max(0, self.limit - self.spent - self.reserved)
-
-    @property
-    def settled_headroom(self) -> int:
-        return max(0, self.limit - self.spent)
-
-
 def _collect_operating_caps(
-    tx: SqlWriteHandle,
     *,
-    session_id: str,
-    task_id: str,
     comp_daily: BudgetWindowRow,
     comp_monthly: BudgetWindowRow | None,
     agent_daily: BudgetWindowRow,
     company_policy: CompanyPolicy,
     agent_policy: AgentPolicy,
-    default_session_cost_cap: int,
+    task_spent_micros: int,
+    task_reserved_micros: int,
+    session_spent_micros: int,
+    session_cap_micros: int,
 ) -> list[_CapCheck]:
     caps: list[_CapCheck] = [
         _CapCheck(
@@ -335,36 +177,15 @@ def _collect_operating_caps(
                 agent_daily.reserved_micros,
             ),
         )
-
-    task_row = tx.fetchone(
-        "SELECT COALESCE(SUM(cost_micros), 0) AS s, "
-        "COALESCE(SUM(active_reservation_micros), 0) AS r "
-        "FROM sessions WHERE task_id = ?;",
-        (task_id,),
-    )
-    task_spent = int(task_row["s"] or 0) if task_row is not None else 0
-    task_res = int(task_row["r"] or 0) if task_row is not None else 0
     caps.append(
-        _CapCheck("task_cap_exhausted", company_policy.max_task_cost_micros, task_spent, task_res),
+        _CapCheck(
+            "task_cap_exhausted",
+            company_policy.max_task_cost_micros,
+            task_spent_micros,
+            task_reserved_micros,
+        ),
     )
-
-    ses_row = tx.fetchone(
-        "SELECT cost_micros, limits_json FROM sessions WHERE session_id = ?;",
-        (session_id,),
-    )
-    ses_spent = int(ses_row["cost_micros"] or 0) if ses_row is not None else 0
-    ses_cap = default_session_cost_cap
-    if ses_row is not None and ses_row["limits_json"] is not None:
-        try:
-            limits = _SessionLimitsCodec.model_validate_json(str(ses_row["limits_json"]))
-        except PydanticValidationError as exc:
-            raise ValidationError(
-                "invalid_session_limits",
-                f"Session '{session_id}' carries invalid limits_json.",
-            ) from exc
-        if limits.max_cost_micros is not None:
-            ses_cap = min(ses_cap, limits.max_cost_micros)
-    caps.append(_CapCheck("session_cap_exhausted", ses_cap, ses_spent, 0))
+    caps.append(_CapCheck("session_cap_exhausted", session_cap_micros, session_spent_micros, 0))
     return caps
 
 
@@ -423,23 +244,116 @@ def _add_reserved(
     )
 
 
-def settle_operating_spend(
+def reserve_operating_windows(
+    tx: SqlWriteHandle,
+    *,
+    agent_id: str,
+    call_id: str,
+    call_max_micros: int,
+    min_viable_micros: int,
+    company_policy: CompanyPolicy,
+    agent_policy: AgentPolicy,
+    task_spent_micros: int,
+    task_reserved_micros: int,
+    session_spent_micros: int,
+    session_cap_micros: int,
+    clock: Clock,
+    fit_call_micros: Callable[[int], int | None] | None = None,
+) -> BudgetReservationOutcome:
+    """Atomically reserve operating spend in L2 `budget_windows` without mutating L3 `sessions`."""
+    now = clock.now_utc()
+    now_iso = format_utc(now)
+    day_str = utc_date_str(now)
+    month_str = utc_month_start_str(now)
+
+    comp_daily = _upsert_window(
+        tx,
+        period_kind="daily",
+        window_date=day_str,
+        scope_kind="operating",
+        scope_ref="",
+        now_iso=now_iso,
+    )
+    comp_monthly = _upsert_window(
+        tx,
+        period_kind="monthly",
+        window_date=month_str,
+        scope_kind="operating",
+        scope_ref="",
+        now_iso=now_iso,
+    )
+    agent_daily = _upsert_window(
+        tx,
+        period_kind="daily",
+        window_date=day_str,
+        scope_kind="operating",
+        scope_ref=agent_id,
+        now_iso=now_iso,
+    )
+
+    caps = _collect_operating_caps(
+        comp_daily=comp_daily,
+        comp_monthly=comp_monthly,
+        agent_daily=agent_daily,
+        company_policy=company_policy,
+        agent_policy=agent_policy,
+        task_spent_micros=task_spent_micros,
+        task_reserved_micros=task_reserved_micros,
+        session_spent_micros=session_spent_micros,
+        session_cap_micros=session_cap_micros,
+    )
+    tightest = min(caps, key=lambda c: c.available)
+    min_req = max(1, min_viable_micros)
+    full_req = max(min_req, call_max_micros)
+    if tightest.available >= full_req:
+        chosen = full_req
+    else:
+        if fit_call_micros is None or tightest.available < min_req:
+            return _classify_shortfall(
+                caps,
+                required_micros=full_req if fit_call_micros is None else min_req,
+                now=now,
+            )
+        fitted = fit_call_micros(tightest.available)
+        if fitted is None or fitted < min_req or fitted > tightest.available:
+            return _classify_shortfall(caps, required_micros=min_req, now=now)
+        chosen = fitted
+
+    _add_reserved(tx, "daily", day_str, "", chosen, now_iso)
+    _add_reserved(tx, "monthly", month_str, "", chosen, now_iso)
+    _add_reserved(tx, "daily", day_str, agent_id, chosen, now_iso)
+
+    return BudgetReservationOutcome(
+        kind="reserved",
+        reserved_micros=chosen,
+        call_id=call_id,
+        window_date=day_str,
+        remaining_micros=tightest.available - chosen,
+    )
+
+
+def settle_operating_windows(
     tx: SqlWriteHandle,
     *,
     session_id: str,
     agent_id: str,
     call_id: str,
     exact_cost_micros: int,
-    window_date: str,
+    released_micros: int,
+    anchor_day: str,
     trace_id: str,
     clock: Clock,
     event_name: str = "spend.operating.settled",
     id_generator: Callable[[EntityKind], str] = new_id,
 ) -> bool:
-    """Call-bound, lease-independent, idempotent spend settlement releasing reservations."""
+    """Idempotently settle operating spend in L2 `budget_windows`, `idempotency_keys`, & audit."""
     if isinstance(exact_cost_micros, bool) or exact_cost_micros < 0:
         raise ValidationError(
             "invalid_spend_amount", "exact_cost_micros must be a non-negative integer."
+        )
+    if isinstance(released_micros, bool) or released_micros < 0:
+        raise ValidationError(
+            "invalid_release_amount", "released_micros must be a non-negative integer."
         )
     inserted = insert_idempotency_key_once(
         tx,
@@ -452,26 +366,6 @@ def settle_operating_spend(
         return False
 
     now_iso = format_utc(clock.now_utc())
-    cost = exact_cost_micros
-
-    # Release reserved_micros strictly when sessions.active_reservation_call_id == call_id!
-    ses_row = tx.fetchone(
-        "SELECT active_reservation_micros, active_reservation_call_id, "
-        "active_reservation_window_date FROM sessions WHERE session_id = ?;",
-        (session_id,),
-    )
-    released = 0
-    anchor_day = window_date
-    if ses_row is not None and ses_row["active_reservation_call_id"] == call_id:
-        released = int(ses_row["active_reservation_micros"] or 0)
-        if ses_row["active_reservation_window_date"]:
-            anchor_day = str(ses_row["active_reservation_window_date"])
-        tx.execute(
-            "UPDATE sessions SET active_reservation_micros = 0, "
-            "active_reservation_call_id = NULL, active_reservation_window_date = NULL "
-            "WHERE session_id = ? AND active_reservation_call_id = ?;",
-            (session_id, call_id),
-        )
     anchor_month = f"{anchor_day[:7]}-01"
 
     for period_kind, wdate, sref in (
@@ -494,21 +388,7 @@ def settle_operating_spend(
             "updated_at = ? "
             "WHERE period_kind = ? AND window_date = ? AND scope_kind = 'operating' "
             "AND scope_ref = ?;",
-            (cost, released, now_iso, period_kind, wdate, sref),
-        )
-
-    tx.execute(
-        "UPDATE sessions SET cost_micros = cost_micros + ?, updated_at = ? WHERE session_id = ?;",
-        (cost, now_iso, session_id),
-    )
-
-    # Wake ONLY sessions explicitly parked for reservation contention (never midnight/P3 deferrals)!
-    if released > 0:
-        tx.execute(
-            "UPDATE sessions SET not_before_at = NULL, wait_spec_json = NULL, updated_at = ? "
-            "WHERE status = 'queued' AND not_before_at IS NOT NULL "
-            "AND json_extract(wait_spec_json, '$.deferral_kind') = 'contention_backoff';",
-            (now_iso,),
+            (exact_cost_micros, released_micros, now_iso, period_kind, wdate, sref),
         )
 
     append_audit_event(
@@ -518,11 +398,15 @@ def settle_operating_spend(
         event_name=event_name,
         target_ref=session_id,
         outcome="succeeded",
-        cost_micros=cost,
+        cost_micros=exact_cost_micros,
         trace_id=trace_id,
         clock=clock,
         id_generator=id_generator,
-        details={"call_id": call_id, "released_micros": released, "window_date": anchor_day},
+        details={
+            "call_id": call_id,
+            "released_micros": released_micros,
+            "window_date": anchor_day,
+        },
     )
     return True
 
@@ -595,45 +479,3 @@ def settle_financial_spend(
         details={"approved": is_owner_approved, "window_date": window_date},
     )
     return True
-
-
-def sweep_expired_and_terminal_reservations(
-    tx: SqlWriteHandle,
-    *,
-    trace_id: str,
-    clock: Clock,
-    batch_size: int = 500,
-    id_generator: Callable[[EntityKind], str] = new_id,
-) -> int:
-    """Pause-exempt sweeper settling lingering reservations in bounded keyset pages."""
-    now_iso = format_utc(clock.now_utc())
-    settled = 0
-    cursor_session_id = ""
-    while True:
-        page = tx.fetch_bounded(
-            "SELECT session_id, agent_id FROM sessions "
-            "WHERE session_id > ? AND active_reservation_micros > 0 AND ("
-            "status IN ('completed', 'failed', 'cancelled', 'queued') "
-            "OR (lease_expires_at IS NOT NULL AND lease_expires_at <= ?)"
-            ") ORDER BY session_id ASC;",
-            (cursor_session_id, now_iso),
-            max_rows=batch_size,
-        )
-        if not page.items:
-            break
-        for row in page.items:
-            sid = str(row["session_id"])
-            cursor_session_id = sid
-            amt = conservatively_settle_session_reservation(
-                tx,
-                session_id=sid,
-                agent_id=str(row["agent_id"]),
-                trace_id=trace_id,
-                clock=clock,
-                id_generator=id_generator,
-            )
-            if amt > 0:
-                settled += 1
-        if not page.has_more:
-            break
-    return settled

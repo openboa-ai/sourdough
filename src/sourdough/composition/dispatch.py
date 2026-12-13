@@ -26,7 +26,7 @@ from sourdough.foundation.ids import generate_uuidv7_str
 from sourdough.foundation.ports import LlmGateway, LlmMessage, LlmRequest, ToolContext
 from sourdough.foundation.types import AgentPolicy, JsonObject, JsonValue, LlmAdapterKind
 from sourdough.platform.sovereignty import get_company
-from sourdough.security.budget import reserve_operating_budget, settle_operating_spend
+from sourdough.runtime.session_budget import reserve_operating_budget, settle_operating_spend
 from sourdough.security.gateway import (
     ConnectorRecord,
     bind_http_connector_operation,

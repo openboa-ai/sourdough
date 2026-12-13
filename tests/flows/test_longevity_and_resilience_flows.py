@@ -16,6 +16,7 @@ from sourdough.adapters.blob_local import LocalBlobStore
 from sourdough.adapters.git_dulwich import DulwichGitProvider
 from sourdough.adapters.secret_vault import LocalAesGcmSecretStore
 from sourdough.company.agents import create_agent
+from sourdough.company.lifecycle_sink import SqlCompanyLifecycleSink
 from sourdough.company.merge_gate import MergeGateService
 from sourdough.company.monitor import CompanyEventBus, CompanyNodeSupervisor
 from sourdough.company.tasks import create_task, get_task, prepare_task_creation_git_context
@@ -31,6 +32,7 @@ from sourdough.foundation.types import AgentPolicy, CompanyPolicy
 from sourdough.platform.db.runtime import CompanyDatabase
 from sourdough.platform.sovereignty import get_member, insert_company_bootstrap, list_devices
 from sourdough.runtime.runner import SessionRunner
+from sourdough.runtime.session_budget import reserve_operating_budget, settle_operating_spend
 from sourdough.runtime.sessions import claim_next_runnable_session
 from sourdough.security.auth import (
     AuthenticatedCaller,
@@ -38,11 +40,7 @@ from sourdough.security.auth import (
     verify_and_consume_step_up,
     verify_company_request,
 )
-from sourdough.security.budget import (
-    get_budget_window,
-    reserve_operating_budget,
-    settle_operating_spend,
-)
+from sourdough.security.budget import get_budget_window
 from sourdough.security.crypto import (
     NoiseNkInitiator,
     NoiseNkResponder,
@@ -165,6 +163,7 @@ def _bootstrap_node_env(
         tools=tools,
         config=cfg,
         clock=clock,
+        company_sink=SqlCompanyLifecycleSink(),
         scrubber=scrubber,
     )
     supervisor = CompanyNodeSupervisor(

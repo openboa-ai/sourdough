@@ -12,6 +12,7 @@ from sourdough.foundation.ports import LlmToolCall, ToolContext
 from sourdough.runtime.continuity_store import retire_exports_if_export_call
 from sourdough.runtime.runner_helpers import (
     ApprovedExternalDispatcher,
+    CompanyLifecycleSink,
     SessionYield,
     TaskCompletionRecovery,
     find_unpaired_tool_calls,
@@ -113,6 +114,7 @@ async def _repark_pending_proposal_session(
     proposal_id: str | None,
     trailing_calls: Sequence[LlmToolCall],
     clock: Clock,
+    company_sink: CompanyLifecycleSink,
     sandbox: SandboxDestroyer | None = None,
     scrubber: SecretScrubber | None = None,
 ) -> SessionYield | None:
@@ -154,10 +156,7 @@ async def _repark_pending_proposal_session(
                 "updated_at = ? WHERE session_id = ? AND status = 'running' AND lease_epoch = ?;",
                 (now_iso, ses.session_id, lease_epoch),
             )
-            tx.execute(
-                "UPDATE tasks SET status = 'waiting_human', updated_at = ? WHERE task_id = ?;",
-                (now_iso, ses.task_id),
-            )
+            company_sink.mark_task_waiting_human(tx, task_id=ses.task_id, clock=clock)
             parked = True
     if sandbox is not None and sandbox_to_destroy is not None:
         await sandbox.destroy(sandbox_to_destroy)
@@ -316,6 +315,7 @@ async def _claim_or_repark_held_action(
     trace_id: str,
     config: RuntimeConfig,
     clock: Clock,
+    company_sink: CompanyLifecycleSink,
     sandbox: SandboxDestroyer | None,
     scrubber: SecretScrubber | None,
 ) -> tuple[str, str, SessionYield | None]:
@@ -351,6 +351,7 @@ async def _claim_or_repark_held_action(
                 proposal_id=pending_prop_id,
                 trailing_calls=trailing_calls,
                 clock=clock,
+                company_sink=company_sink,
                 sandbox=sandbox,
                 scrubber=scrubber,
             )
@@ -380,6 +381,7 @@ async def _converge_held_external_action(
     cancel_token: CancellationToken,
     config: RuntimeConfig,
     clock: Clock,
+    company_sink: CompanyLifecycleSink,
     external_dispatcher: ApprovedExternalDispatcher | None = None,
     sandbox: SandboxDestroyer | None = None,
     scrubber: SecretScrubber | None = None,
@@ -414,6 +416,7 @@ async def _converge_held_external_action(
         trace_id=trace_id,
         config=config,
         clock=clock,
+        company_sink=company_sink,
         sandbox=sandbox,
         scrubber=scrubber,
     )
@@ -464,6 +467,7 @@ async def _converge_held_external_action(
             reason="approved_external_action_dispatch_unknown",
             trace_id=trace_id,
             clock=clock,
+            company_sink=company_sink,
             trailing_calls=trailing_calls,
             sandbox=sandbox,
             scrubber=scrubber,
@@ -478,6 +482,7 @@ async def _converge_held_external_action(
         res=res,
         trace_id=trace_id,
         clock=clock,
+        company_sink=company_sink,
         trailing_calls=trailing_calls,
         sandbox=sandbox,
         scrubber=scrubber,
@@ -499,6 +504,7 @@ async def _reconcile_single_missing_call(
     cancel_token: CancellationToken,
     config: RuntimeConfig,
     clock: Clock,
+    company_sink: CompanyLifecycleSink,
     external_dispatcher: ApprovedExternalDispatcher | None = None,
     sandbox: SandboxDestroyer | None = None,
     scrubber: SecretScrubber | None = None,
@@ -546,6 +552,7 @@ async def _reconcile_single_missing_call(
                 cancel_token=cancel_token,
                 config=config,
                 clock=clock,
+                company_sink=company_sink,
                 external_dispatcher=external_dispatcher,
                 sandbox=sandbox,
                 scrubber=scrubber,
@@ -558,6 +565,7 @@ async def _reconcile_single_missing_call(
             reason="external_action_unknown_on_recovery",
             trace_id=trace_id,
             clock=clock,
+            company_sink=company_sink,
             trailing_calls=trailing_calls,
             sandbox=sandbox,
             scrubber=scrubber,
@@ -596,6 +604,7 @@ async def converge_interrupted_tool_calls(
     db: CompanyDatabase,
     *,
     recover_task_completion: TaskCompletionRecovery,
+    company_sink: CompanyLifecycleSink,
     git: GitProvider,
     company_id: str,
     session_id: str,
@@ -661,6 +670,7 @@ async def converge_interrupted_tool_calls(
             cancel_token=cancel_token,
             config=config,
             clock=clock,
+            company_sink=company_sink,
             external_dispatcher=external_dispatcher,
             sandbox=sandbox,
             scrubber=scrubber,

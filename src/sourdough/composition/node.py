@@ -21,6 +21,7 @@ from sourdough.adapters.sandbox_local import LocalOciSandboxProvider
 from sourdough.adapters.secret_vault import LocalAesGcmSecretStore
 from sourdough.adapters.transport_relay import RelayDialer, websockets_relay_dialer
 from sourdough.api.context import MountedCompany
+from sourdough.company.lifecycle_sink import SqlCompanyLifecycleSink
 from sourdough.company.merge_gate import MergeGateService
 from sourdough.company.monitor import CompanyEventBus, CompanyNodeSupervisor
 from sourdough.company.tools import CompanyToolDependencies, build_company_tool_registry
@@ -523,6 +524,7 @@ class SourdoughNode:
             llm=self._llm,
             sandbox=self._sandbox,
             recover_task_completion=merge_gate.recover_task_completion,
+            company_sink=SqlCompanyLifecycleSink(),
             tools=tools,
             config=self._config,
             clock=self._clock,
