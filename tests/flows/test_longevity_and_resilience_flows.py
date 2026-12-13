@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import sys
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -62,6 +64,8 @@ from tests.fakes.sandbox import InProcessSandboxProvider
 
 if TYPE_CHECKING:
     import pathlib
+
+    from sourdough.company.merge_checks import MergeGateOutcome
 
 
 def _bootstrap_node_env(
@@ -752,3 +756,103 @@ def test_tier3_step_up_capable_false_and_merge_gate_skill_validation(
     )
     assert res_bad.status == "check_failed"
     db.close()
+
+
+@pytest.mark.parametrize(
+    "scratch",
+    ["Path('workspace/result.txt').write_text('valid')", "Path('scratch').touch()"],
+    ids=["rewritten-result", "extra-file"],
+)
+async def test_standing_checks_validate_the_submitted_files(
+    tmp_path: pathlib.Path, scratch: str
+) -> None:
+    """A reference run must not repair an invalid submission for the next check."""
+    clock = FixedClock(datetime(2026, 6, 1, tzinfo=UTC))
+    cid, db, git, _, gate, _, member_id, agent_id = _bootstrap_node_env(tmp_path, clock=clock)
+    path = "workspace/result.txt"
+    reference = f"from pathlib import Path; {scratch}"
+    verify = (
+        "from pathlib import Path; import sys; "
+        "value = Path('workspace/result.txt').read_text(); "
+        "sys.exit('invalid result' if value == 'invalid' or Path('scratch').exists() else 0)"
+    )
+    manifest = {
+        "checks": [
+            {"name": "reference", "argv": [sys.executable, "-I", "-c", reference]},
+            {"name": "verify", "argv": [sys.executable, "-I", "-c", verify]},
+        ]
+    }
+
+    def write(branch: str, name: str, data: bytes) -> str:
+        head = git.head_sha(cid, branch)
+        assert head is not None
+        return git.commit_tree(
+            cid,
+            branch,
+            head,
+            (FileChange(path=name, content=data),),
+            message="Prepare input",
+            author_name="Ops",
+            author_email="ops@example.test",
+        )
+
+    try:
+        base = write("main", ".sourdough/checks.json", json.dumps(manifest).encode())
+        context = prepare_task_creation_git_context(company_id=cid, git=git)
+        with db.write_tx() as tx:
+            task, session = create_task(
+                tx,
+                git_context=context,
+                title="Publish result",
+                description="Deliver the result",
+                owner_agent_id=agent_id,
+                clock=clock,
+                config=RuntimeConfig(data_dir=tmp_path),
+                actor_type="member",
+                actor_id=member_id,
+                trace_id="trc_result",
+            )
+            lease = claim_next_runnable_session(
+                tx, worker_id="worker", lease_ttl_seconds=60, max_concurrent_sessions=1, clock=clock
+            )
+            assert lease is not None
+            assert lease.session_id == session.session_id
+            epoch = lease.lease_epoch
+        git.create_branch(cid, task.git_branch, base)
+
+        async def submit(head: str) -> MergeGateOutcome:
+            return await gate.run_task_complete(
+                task_id=task.task_id,
+                session_id=session.session_id,
+                agent_id=agent_id,
+                lease_epoch=epoch,
+                expected_head_commit_sha=head,
+                summary="Ready",
+                trace_id="trc_submit",
+            )
+
+        invalid = write(task.git_branch, path, b"invalid")
+        advanced = write("main", "workspace/parallel.txt", b"concurrent")
+        rejected = await submit(invalid)
+        assert rejected.status == "check_failed"
+        assert rejected.details
+        checked = git.head_sha(cid, task.git_branch)
+        assert checked is not None
+        assert checked != invalid
+        assert rejected.details["checked_head_commit_sha"] == checked
+        assert git.read_file(cid, checked, path) == b"invalid"
+        assert git.read_file(cid, checked, "workspace/parallel.txt") == b"concurrent"
+        assert "invalid result" in str(rejected.details["check"])
+        assert git.head_sha(cid, "main") == advanced
+        assert not gate.active_sandbox_ids()
+        corrected = write(task.git_branch, path, b"alternative")
+        accepted = await submit(corrected)
+        assert accepted.status == "merged"
+        assert accepted.receipt is not None
+        assert accepted.receipt.checks_executed == accepted.receipt.checks_passed == 2
+        assert accepted.commit_sha == git.head_sha(cid, "main")
+        assert git.read_file(cid, "main", path) == git.read_file(cid, corrected, path)
+        assert git.read_file(cid, "main", "workspace/parallel.txt") == b"concurrent"
+        assert not gate.active_sandbox_ids()
+    finally:
+        db.close()

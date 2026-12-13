@@ -18,8 +18,10 @@ from sourdough.foundation.types import (
     Provenance,
     TaskStatus,
     canonical_json_dumps,
+    canonical_json_sha256,
 )
 from sourdough.platform.sovereignty import get_company
+from sourdough.runtime.continuity_store import has_settling_task_publication
 from sourdough.runtime.sessions import (
     SessionRecord,
     append_session_event,
@@ -40,12 +42,16 @@ __all__ = (
     "PreparedTaskGitContext",
     "TaskRecord",
     "WaitOutput",
+    "assignment_digest",
     "block_task",
     "create_task",
+    "ensure_no_pending_proposal",
     "ensure_no_unresolved_task_blockers",
     "get_task",
+    "has_active_dependents",
     "list_tasks",
     "prepare_task_creation_git_context",
+    "require_settled_dependents",
     "resolve_default_owner_agent_id",
     "wake_parent_sessions_waiting_on_task",
 )
@@ -184,6 +190,8 @@ def _resolve_lineage_and_quotas_in_tx(
             raise ConflictError(
                 "parent_task_terminal", "Cannot attach child to terminal parent task."
             )
+        ensure_no_pending_proposal(tx, parent_task_id, gated_only=True)
+        require_settled_publication(tx, parent_task_id)
         if parent.depth >= 5:
             raise ValidationError("max_task_depth", "Maximum task nesting depth (5) exceeded.")
         child_cnt = tx.fetchone(
@@ -478,24 +486,65 @@ def list_tasks(
     )
 
 
-def ensure_no_unresolved_task_blockers(
-    handle: SqlReadHandle | SqlWriteHandle, task_id: str
+def assignment_digest(task: TaskRecord) -> str:
+    """Bind the submitted scope without including counters changed by approval itself."""
+    return canonical_json_sha256(
+        {
+            "owner": task.owner_agent_id,
+            "title": task.title,
+            "description": task.description,
+            "priority": task.priority_lane,
+            "acceptance_criteria": task.acceptance_criteria,
+        }
+    )
+
+
+def has_active_dependents(handle: SqlReadHandle | SqlWriteHandle, task_id: str) -> bool:
+    """Each child must settle its own dependencies before its parent may finish."""
+    return (
+        handle.fetchone(
+            "SELECT 1 FROM tasks WHERE parent_task_id=? "
+            "AND status NOT IN ('done','cancelled') LIMIT 1;",
+            (task_id,),
+        )
+        is not None
+    )
+
+
+def require_settled_dependents(handle: SqlReadHandle | SqlWriteHandle, task_id: str) -> None:
+    """Reject completion while dependent work is outstanding."""
+    if has_active_dependents(handle, task_id):
+        raise ConflictError(
+            "dependent_child_tasks_active",
+            "Complete or cancel all dependent child tasks before calling task_complete.",
+        )
+
+
+def ensure_no_pending_proposal(
+    handle: SqlReadHandle | SqlWriteHandle, task_id: str, *, gated_only: bool
 ) -> None:
-    """Fail closed if pending proposals, gated-merge fulfillments, or live actions block control."""
+    """Freeze the scope of a final submission until its approval and landing settle."""
     prop_row = handle.fetchone(
-        "SELECT status, fulfillment_status FROM proposals "
-        "WHERE task_id = ? AND (status = 'pending' OR fulfillment_status = 'pending') LIMIT 1;",
-        (task_id,),
+        "SELECT status FROM proposals WHERE task_id = ? AND (? = 0 OR action_kind='gated_merge') "
+        "AND (status = 'pending' OR fulfillment_status = 'pending') LIMIT 1;",
+        (task_id, int(gated_only)),
     )
     if prop_row is not None:
         if str(prop_row["status"]) == "pending":
             raise ConflictError(
-                "pending_proposal_active", "Resolve pending proposal before steering or handoff."
+                "pending_proposal_active", "Resolve the pending proposal before changing this task."
             )
         raise ConflictError(
             "fulfillment_pending",
-            "Wait for pending gated-merge fulfillment before steering or handoff.",
+            "Wait for the approved merge to settle before changing this task.",
         )
+
+
+def ensure_no_unresolved_task_blockers(
+    handle: SqlReadHandle | SqlWriteHandle, task_id: str
+) -> None:
+    """Fail closed if pending proposals, gated-merge fulfillments, or live actions block control."""
+    ensure_no_pending_proposal(handle, task_id, gated_only=False)
     ea_row = handle.fetchone(
         "SELECT 1 AS hit FROM external_actions ea "
         "JOIN sessions s ON s.session_id = ea.session_id "
@@ -545,6 +594,113 @@ def block_task(
     return 0
 
 
+def require_settled_publication(handle: SqlReadHandle | SqlWriteHandle, task_id: str) -> None:
+    """Keep the publishing session recoverable and its dependency set closed."""
+    if has_settling_task_publication(handle, task_id):
+        raise ConflictError(
+            "merge_in_progress",
+            "Publication is settling. Use a separate task for new work "
+            "or cancel the task to reconcile it.",
+        )
+
+
+def restore_submitted_task_metadata(
+    tx: SqlWriteHandle,
+    *,
+    task_id: str,
+    title: str,
+    description: str,
+    priority_lane: PriorityLane,
+) -> None:
+    """Restore the published task row to the exact metadata submitted at merge admission."""
+    tx.execute(
+        "UPDATE tasks SET title = ?, description = ?, priority_lane = ? WHERE task_id = ?;",
+        (title, description, priority_lane, task_id),
+    )
+
+
+def advance_unbranched_task_base(
+    tx: SqlWriteHandle,
+    *,
+    task_id: str,
+    new_base_sha: str,
+    clock: Clock,
+) -> None:
+    """Advance `base_commit_sha` on a task whose branch has not yet materialized."""
+    tx.execute(
+        "UPDATE tasks SET base_commit_sha = ?, version = version + 1, updated_at = ? "
+        "WHERE task_id = ?;",
+        (new_base_sha, format_utc(clock.now_utc()), task_id),
+    )
+
+
+def create_publication_successor_task(
+    tx: SqlWriteHandle,
+    *,
+    origin: TaskRecord,
+    commit_sha: str,
+    now_iso: str,
+    trace_id: str,
+    source_session_id: str,
+    after_event_seq: int,
+    clock: Clock,
+) -> tuple[str, SessionRecord]:
+    """Transfer the released work slot atomically into a successor task for late inputs."""
+    next_id = new_id("task")
+    tx.execute(
+        "INSERT INTO tasks (task_id,origin_task_id,spinoff_depth,owner_agent_id,priority_lane,"
+        "title,description,acceptance_criteria,status,git_branch,base_commit_sha,"
+        "parent_task_id,depth,review_branch,created_at,updated_at) "
+        "VALUES (?,?,?,?,?,?,?,?,'open',?,?,?,?,?,?,?);",
+        (
+            next_id,
+            origin.task_id,
+            origin.spinoff_depth,
+            origin.owner_agent_id,
+            origin.priority_lane,
+            origin.title,
+            origin.description,
+            origin.acceptance_criteria,
+            f"task/{next_id}",
+            commit_sha,
+            origin.parent_task_id,
+            origin.depth,
+            origin.review_branch,
+            now_iso,
+            now_iso,
+        ),
+    )
+    prior = get_session(tx, source_session_id)
+    successor = create_session(
+        tx,
+        task_id=next_id,
+        agent_id=origin.owner_agent_id,
+        priority_lane=prior.priority_lane,
+        not_before_at=prior.not_before_at,
+        clock=clock,
+    )
+    append_audit_event(
+        tx,
+        actor_type="system",
+        actor_id="merge_gate",
+        event_name="task.created",
+        target_ref=next_id,
+        outcome="succeeded",
+        trace_id=trace_id,
+        clock=clock,
+        details={
+            "origin_task_id": origin.task_id,
+            "owner_agent_id": origin.owner_agent_id,
+            "priority_lane": origin.priority_lane,
+            "is_spinoff": 0,
+            "after_event_seq": after_event_seq,
+            "origin_session_id": source_session_id,
+            "commit_sha": commit_sha,
+        },
+    )
+    return next_id, successor
+
+
 def wake_parent_sessions_waiting_on_task(
     tx: SqlWriteHandle,
     *,
@@ -575,20 +731,4 @@ def wake_parent_sessions_waiting_on_task(
             company_id=output.company_id,
         )
         for row in rows
-    )
-
-
-def advance_unbranched_task_base(
-    tx: SqlWriteHandle,
-    *,
-    task_id: str,
-    new_base_sha: str,
-    clock: Clock,
-) -> None:
-    """Advance `tasks.base_commit_sha` for a branchless task synced to current `main`."""
-    now_iso = format_utc(clock.now_utc())
-    tx.execute(
-        "UPDATE tasks SET base_commit_sha = ?, updated_at = ? "
-        "WHERE task_id = ? AND status NOT IN ('done', 'cancelled');",
-        (new_base_sha, now_iso, task_id),
     )

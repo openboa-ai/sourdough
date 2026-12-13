@@ -11,14 +11,20 @@ import pytest
 
 from sourdough.adapters.git_dulwich import DulwichGitProvider
 from sourdough.company.merge_gate import MergeGateService
+from sourdough.company.task_publication import require_settled_publication
+from sourdough.company.task_steer import steer_task
 from sourdough.company.triggers import create_trigger, get_trigger
+from sourdough.company.use_cases import resolve_proposal_use_case
 from sourdough.foundation.clock import FixedClock, format_utc
 from sourdough.foundation.config import RuntimeConfig
+from sourdough.foundation.errors import ConflictError
 from sourdough.foundation.ids import new_id
 from sourdough.foundation.ports import FileChange, SandboxSpec, ToolContext
 from sourdough.foundation.types import AgentPolicy, CancellationToken, CompanyPolicy, sha256_hex
 from sourdough.platform.db.runtime import CompanyDatabase
-from sourdough.platform.sovereignty import insert_company_bootstrap
+from sourdough.platform.sovereignty import get_member, insert_company_bootstrap, list_devices
+from sourdough.runtime.context import assemble_session_messages
+from sourdough.runtime.continuity_store import record_task_publication_settling
 from sourdough.runtime.runner_convergence import converge_interrupted_tool_calls
 from sourdough.runtime.sessions import (
     append_session_event,
@@ -27,19 +33,25 @@ from sourdough.runtime.sessions import (
     get_session,
     list_all_session_events,
 )
+from sourdough.security.auth import AuthenticatedCaller
 from sourdough.security.gateway import (
     create_connector,
     derive_external_idempotency_key,
     get_external_action,
     register_external_action,
 )
-from sourdough.security.proposals import create_proposal, transition_proposal_human_decision
+from sourdough.security.proposals import (
+    create_proposal,
+    get_proposal,
+    transition_proposal_human_decision,
+)
 from tests.fakes.sandbox import InProcessSandboxProvider
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from sourdough.foundation.types import JsonObject
+    from sourdough.runtime.runner_helpers import SessionYield
 
 
 def _setup_env(
@@ -225,7 +237,7 @@ def test_interrupted_task_complete_only_settles_an_existing_merge(
 
             # Only the matching receipt belongs to the commit being recovered.
             for merge_id, count in ((tsk, 1), ("another_merge", 2)):
-                append_session_event(
+                ev = append_session_event(
                     tx,
                     session_id=sid,
                     event_type="merge_gate_receipt",
@@ -235,6 +247,7 @@ def test_interrupted_task_complete_only_settles_an_existing_merge(
                     require_running=True,
                     payload={
                         "merge_id": merge_id,
+                        "tool_call_id": "tc_done",
                         "receipt": {
                             "checks_executed": count,
                             "checks_passed": count,
@@ -242,7 +255,24 @@ def test_interrupted_task_complete_only_settles_an_existing_merge(
                         },
                     },
                 )
+                if merge_id == tsk:
+                    record_task_publication_settling(
+                        tx,
+                        task_id=tsk,
+                        session_id=sid,
+                        tool_call_id="tc_done",
+                        receipt_event_seq=ev.event_seq,
+                        submitted_title="Merge",
+                        submitted_description="",
+                        submitted_priority_lane=2,
+                        clock=clock,
+                    )
 
+        # Legacy receipts omit the call ID. Only a result from this turn can
+        # release the dependency set, even when a provider reuses a call ID.
+        with db.read_conn() as ro, pytest.raises(ConflictError) as pending:
+            require_settled_publication(ro, tsk)
+        assert pending.value.code == "merge_in_progress"
         yielded = asyncio.run(
             converge_interrupted_tool_calls(
                 db,
@@ -268,6 +298,7 @@ def test_interrupted_task_complete_only_settles_an_existing_merge(
                 assert get_trigger(ro, trigger.trigger_id).consecutive_failures == 2
                 events = list_all_session_events(ro, session_id=sid)
                 assert json.loads(events[-1].payload_json)["status"] == "interrupted"
+                require_settled_publication(ro, tsk)
             return
         assert yielded is not None
         assert yielded.kind == "completed"
@@ -315,7 +346,7 @@ def test_interrupted_task_complete_only_settles_an_existing_merge(
 
 
 def test_converge_approved_held_dispatch_and_pending_repark(tmp_path: Path) -> None:
-    """Approved held action dispatches & settles; still-pending held action re-parks cleanly."""
+    """Dispatch once, re-park a new proposal, then honor a correction before its reclaim."""
     db, git, clock, cid, _agt, tsk, sid, mid, did = _setup_env(tmp_path)
     sbx = InProcessSandboxProvider(tmp_path / "sandboxes")
     gate = MergeGateService(
@@ -332,6 +363,24 @@ def test_converge_approved_held_dispatch_and_pending_repark(tmp_path: Path) -> N
         _ = (ctx, arguments)
         dispatched.append((tool_name, conn_slug))
         return {"status": "confirmed", "upstream_ref": "ext_ok_1"}
+
+    def _recover(epoch: int) -> SessionYield | None:
+        return asyncio.run(
+            converge_interrupted_tool_calls(
+                db,
+                recover_task_completion=gate.recover_task_completion,
+                git=git,
+                company_id=cid,
+                session_id=sid,
+                lease_epoch=epoch,
+                trace_id="trc_pend",
+                cancel_token=CancellationToken(),
+                config=RuntimeConfig(),
+                clock=clock,
+                external_dispatcher=_fake_dispatch,
+                sandbox=sbx,
+            )
+        )
 
     try:
         with db.write_tx() as tx:
@@ -466,7 +515,11 @@ def test_converge_approved_held_dispatch_and_pending_repark(tmp_path: Path) -> N
                         {
                             "tool_call_id": "tc_pend_1",
                             "name": "connector_http_request",
-                            "arguments": {"connector": "crm"},
+                            "arguments": {
+                                "connector": "crm",
+                                "method": "POST",
+                                "path": "/v1/notes",
+                            },
                         },
                         {
                             "tool_call_id": "tc_pend_tail",
@@ -512,22 +565,7 @@ def test_converge_approved_held_dispatch_and_pending_repark(tmp_path: Path) -> N
                 (prop2.proposal_id, ea2.external_action_id),
             )
 
-        reparked = asyncio.run(
-            converge_interrupted_tool_calls(
-                db,
-                recover_task_completion=gate.recover_task_completion,
-                git=git,
-                company_id=cid,
-                session_id=sid,
-                lease_epoch=1,
-                trace_id="trc_pend",
-                cancel_token=CancellationToken(),
-                config=RuntimeConfig(),
-                clock=clock,
-                external_dispatcher=_fake_dispatch,
-                sandbox=sbx,
-            )
-        )
+        reparked = _recover(1)
         assert reparked is not None
         assert reparked.kind == "waiting_proposal"
         assert reparked.proposal_id == prop2.proposal_id
@@ -536,5 +574,71 @@ def test_converge_approved_held_dispatch_and_pending_repark(tmp_path: Path) -> N
             assert get_session(ro, sid).status == "waiting_proposal"
             evs2 = list_all_session_events(ro, session_id=sid)
             assert "deferred_due_to_proposal_yield" in evs2[-1].payload_json
+
+        # Approval requeues the session. A later instruction still belongs to the next decision.
+        with db.write_tx() as tx:
+            (device,) = list_devices(tx, member_id=mid).items
+            resolve_proposal_use_case(
+                tx,
+                proposal_id=prop2.proposal_id,
+                decision="approved",
+                expected_payload_sha256=prop2.payload_sha256,
+                caller=AuthenticatedCaller(
+                    company_id=cid, member=get_member(tx, mid), device=device
+                ),
+                signature_ed25519="sig-ed25519",
+                signed_envelope_json='{"decision":"approved"}',
+                resolution_note=None,
+                cancel_task=False,
+                trace_id="trc_approve",
+                clock=clock,
+            )
+        correction = "The recipient changed. Review the new address."
+        with db.write_tx() as tx:
+            assert get_session(tx, sid).status == "queued"
+            _, target = steer_task(
+                tx,
+                task_id=tsk,
+                message=correction,
+                member_id=mid,
+                device_id=did,
+                trace_id="trc_update",
+                clock=clock,
+            )
+            assert target == sid
+        with db.write_tx() as tx:
+            resumed = claim_next_runnable_session(
+                tx,
+                worker_id="worker-2",
+                lease_ttl_seconds=60,
+                max_concurrent_sessions=4,
+                clock=clock,
+            )
+            assert resumed is not None
+            assert resumed.session_id == sid
+            assert resumed.lease_epoch > 1
+        for _ in range(2):
+            assert _recover(resumed.lease_epoch) is None
+        assert dispatched == [("connector_http_request", "crm")]
+        with db.read_conn() as ro:
+            assert get_external_action(ro, ea2.external_action_id).status == "cancelled"
+            assert get_proposal(ro, prop2.proposal_id).status == "approved"
+            events = list_all_session_events(ro, session_id=sid)
+        messages = assemble_session_messages(
+            company_id=cid,
+            session=resumed,
+            agent_slug="worker",
+            agent_role_summary="",
+            events=events,
+            git=git,
+            connectors=(),
+            recent_proposals=(),
+            config=RuntimeConfig(),
+            now_utc_iso=format_utc(clock.now_utc()),
+        )
+        (result,) = [m for m in messages if m.tool_call_id == "tc_pend_1"]
+        assert json.loads(result.content)["status"] == "interrupted_by_input"
+        assert sum(m.tool_call_id == "tc_pend_tail" for m in messages) == 1
+        assert messages[-2].content == correction
     finally:
         db.close()

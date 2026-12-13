@@ -28,7 +28,7 @@ from sourdough.company.merge_settlement import (
     undo_task_merge,
 )
 from sourdough.company.task_control import _resolve_recovered_merge_receipt
-from sourdough.company.tasks import TaskRecord, WaitOutput, get_task
+from sourdough.company.tasks import TaskRecord, WaitOutput, get_task, require_settled_dependents
 from sourdough.foundation.clock import Clock, format_utc
 from sourdough.foundation.errors import ConflictError, NotFoundError
 from sourdough.foundation.scrubbing import SecretScrubber
@@ -41,6 +41,7 @@ from sourdough.foundation.types import (
     MergeReceipt,
 )
 from sourdough.platform.sovereignty import get_company
+from sourdough.runtime.continuity_store import record_task_publication_settling
 from sourdough.runtime.sessions import append_session_event, get_session
 from sourdough.runtime.trigger_inputs import assert_inputs_current
 
@@ -203,19 +204,6 @@ class MergeGateService:
         await self._check_runner.destroy_sandboxes(sandbox_ids)
 
     @staticmethod
-    def _assert_no_active_children(handle: SqlReadHandle | SqlWriteHandle, task_id: str) -> None:
-        active_children = handle.fetchone(
-            "SELECT COUNT(*) AS c FROM tasks WHERE parent_task_id = ? "
-            "AND status NOT IN ('done', 'cancelled');",
-            (task_id,),
-        )
-        if active_children is not None and int(active_children["c"] or 0) > 0:
-            raise ConflictError(
-                "dependent_child_tasks_active",
-                "Complete or cancel all dependent child tasks before calling task_complete.",
-            )
-
-    @staticmethod
     def _assert_not_cancelled(cancel_token: CancellationToken | None) -> None:
         if cancel_token is not None and cancel_token.is_cancelled:
             raise ConflictError(
@@ -299,7 +287,7 @@ class MergeGateService:
             self._assert_live_owning_session(
                 ro, task=task, session_id=session_id, agent_id=agent_id, lease_epoch=lease_epoch
             )
-            self._assert_no_active_children(ro, task.task_id)
+            require_settled_dependents(ro, task.task_id)
         receipt = MergeReceipt(
             checks_executed=0,
             checks_passed=0,
@@ -501,7 +489,7 @@ class MergeGateService:
             agent = get_agent(ro, agent_id)
             if agent.status != "active":
                 raise ConflictError("agent_not_active", f"Agent '{agent.slug}' is not active.")
-            self._assert_no_active_children(ro, task_id)
+            require_settled_dependents(ro, task_id)
             return (
                 task,
                 agent.name,
@@ -514,6 +502,8 @@ class MergeGateService:
     @staticmethod
     def _standing_check_failure_outcome(
         check_res: StandingCheckRunResult,
+        *,
+        checked_head: str,
     ) -> MergeGateOutcome | None:
         if check_res.was_cancelled:
             raise ConflictError(
@@ -532,7 +522,11 @@ class MergeGateService:
         if check_res.failed_check is not None:
             return MergeGateOutcome(
                 status="check_failed",
-                details={"reason": "standing_check_failed", "check": check_res.failed_check},
+                details={
+                    "reason": "standing_check_failed",
+                    "check": check_res.failed_check,
+                    "checked_head_commit_sha": checked_head,
+                },
             )
         return None
 
@@ -579,6 +573,7 @@ class MergeGateService:
         pinned_main: str,
         branch_head: str,
         trace_id: str,
+        tool_call_id: str | None,
     ) -> tuple[str | None, MergeGateOutcome | None]:
         """Rebase `pinned_main` onto task branch; return `(candidate_sha, conflict_outcome)`."""
         try:
@@ -605,6 +600,7 @@ class MergeGateService:
                     session_id=session_id,
                     lease_epoch=lease_epoch,
                     conflicting_paths=rebase_res.conflicting_paths,
+                    tool_call_id=tool_call_id,
                     config=self._config,
                     trace_id=trace_id,
                     clock=self._clock,
@@ -649,6 +645,7 @@ class MergeGateService:
             pinned_main=pinned_main,
             branch_head=branch_head,
             trace_id=trace_id,
+            tool_call_id=tool_call_id,
         )
         if candidate_sha is None:
             return conflict_out, 1
@@ -702,7 +699,7 @@ class MergeGateService:
             cancel_token=cancel_token,
             bypass_operating_budget=False,
         )
-        check_fail = self._standing_check_failure_outcome(check_res)
+        check_fail = self._standing_check_failure_outcome(check_res, checked_head=candidate_sha)
         if check_fail is not None:
             return check_fail, 1
 
@@ -895,7 +892,7 @@ class MergeGateService:
             live_agent = get_agent(tx, agent_id)
             if live_agent.status != "active":
                 raise ConflictError("agent_not_active", f"Agent '{live_agent.slug}' is not active.")
-            self._assert_no_active_children(tx, live_task.task_id)
+            require_settled_dependents(tx, live_task.task_id)
             live_gate = evaluate_diff_gates_with_handle(
                 tx,
                 company_id=self._company_id,
@@ -946,18 +943,30 @@ class MergeGateService:
                     receipt,
                     sandboxes,
                 )
-            append_session_event(
+            ev = append_session_event(
                 tx,
                 session_id=session_id,
                 event_type="merge_gate_receipt",
                 provenance="internal_workspace",
                 payload={
                     "merge_id": live_task.task_id,
+                    "tool_call_id": tool_call_id,
                     "receipt": json.loads(receipt.model_dump_json()),
                 },
                 clock=self._clock,
                 expected_lease_epoch=lease_epoch,
                 require_running=True,
+            )
+            record_task_publication_settling(
+                tx,
+                task_id=live_task.task_id,
+                session_id=session_id,
+                tool_call_id=tool_call_id or f"merge:{ev.event_seq}",
+                receipt_event_seq=ev.event_seq,
+                submitted_title=live_task.title,
+                submitted_description=live_task.description,
+                submitted_priority_lane=live_task.priority_lane,
+                clock=self._clock,
             )
             return None, receipt, ()
 
@@ -988,7 +997,7 @@ class MergeGateService:
         live_agent = get_agent(handle, live_task.owner_agent_id)
         if live_agent.status != "active":
             raise ConflictError("agent_not_active", f"Agent '{live_agent.slug}' is not active.")
-        self._assert_no_active_children(handle, live_task.task_id)
+        require_settled_dependents(handle, live_task.task_id)
         live_gate = evaluate_diff_gates_with_handle(
             handle,
             company_id=self._company_id,

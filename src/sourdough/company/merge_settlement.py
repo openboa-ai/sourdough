@@ -19,10 +19,13 @@ from sourdough.company.task_control import (
     _terminate_active_sessions_for_task_in_tx,
     record_task_completion_in_tx,
 )
+from sourdough.company.task_publication import settle_publication_inputs
 from sourdough.company.tasks import (
     TaskRecord,
     WaitOutput,
+    assignment_digest,
     get_task,
+    require_settled_dependents,
     wake_parent_sessions_waiting_on_task,
 )
 from sourdough.company.triggers import check_and_trip_circuit_breaker
@@ -128,6 +131,7 @@ def handle_merge_conflict_in_tx(
     session_id: str,
     lease_epoch: int,
     conflicting_paths: Sequence[str],
+    tool_call_id: str | None = None,
     config: RuntimeConfig,
     trace_id: str,
     clock: Clock,
@@ -161,6 +165,26 @@ def handle_merge_conflict_in_tx(
             (),
         )
 
+    if tool_call_id is not None:
+        append_session_event(
+            tx,
+            session_id=session_id,
+            event_type="tool_result",
+            provenance="internal_workspace",
+            payload={
+                "tool_call_id": tool_call_id,
+                "tool_name": "task_complete",
+                "status": "error",
+                "result": {
+                    "status": "merge_conflict",
+                    "conflicting_paths": list(conflicting_paths),
+                },
+            },
+            clock=clock,
+            expected_lease_epoch=lease_epoch,
+            require_running=True,
+            scrubber=scrubber,
+        )
     _, sandboxes = transition_session_terminal(
         tx,
         session_id=session_id,
@@ -270,6 +294,7 @@ def escalate_gated_merge_proposal_in_tx(
         summary=summary,
         proposed_action={
             "branch": task.git_branch,
+            "assignment_sha256": assignment_digest(task),
             "base_main_sha": base_main_sha,
             "head_commit_sha": head_commit_sha,
             "diff_digest_sha256": diff.diff_digest_sha256,
@@ -432,6 +457,7 @@ def commit_task_done_lease_independent(
                     f"Session '{session_id}' lost lease before zero-diff completion.",
                 )
             assert_inputs_current(tx, live_task.task_id)
+            require_settled_dependents(tx, live_task.task_id)
             _append_task_complete_tool_result_once(
                 tx,
                 session_id=session_id,
@@ -461,6 +487,15 @@ def commit_task_done_lease_independent(
                 clock=clock,
                 scrubber=scrubber,
                 expected_lease_epoch=None,
+            )
+            settle_publication_inputs(
+                tx,
+                task=live_task,
+                commit_sha=commit_sha,
+                now_iso=now_iso,
+                trace_id=trace_id,
+                clock=clock,
+                scrubber=scrubber,
             )
             sandboxes = _retire_task_sessions_on_landed_merge_in_tx(
                 tx,
@@ -630,15 +665,17 @@ def handle_stale_gated_merge(
     trace_id: str,
     clock: Clock,
     scrubber: SecretScrubber | None = None,
+    assignment_changed: bool = False,
 ) -> bool:
-    """Under live `fulfillment_lease_epoch`, either enqueue P1 revision session or deadlock."""
+    """Return stale work to the owner. Only Git conflicts consume rebase attempts."""
     now_iso = format_utc(clock.now_utc())
     with db.write_tx() as tx:
         live_task = get_task(tx, task_id)
         if live_task.status != "waiting_human":
             return False
-        next_attempts = live_task.merge_rebase_attempts + 1
-        if next_attempts >= config.max_merge_rebase_attempts:
+        reason = "proposal_stale_assignment" if assignment_changed else "proposal_stale_base"
+        next_attempts = live_task.merge_rebase_attempts + int(not assignment_changed)
+        if not assignment_changed and next_attempts >= config.max_merge_rebase_attempts:
             return fail_gated_merge_deadlock_in_tx(
                 tx,
                 prop=prop,
@@ -650,12 +687,12 @@ def handle_stale_gated_merge(
             )
         updated = tx.execute(
             "UPDATE proposals SET fulfillment_status = 'failed', "
-            "fulfillment_error = 'proposal_stale_base', "
+            "fulfillment_error = ?, "
             "fulfillment_lease_holder = NULL, fulfillment_lease_expires_at = NULL, "
             "fulfillment_lease_epoch = fulfillment_lease_epoch + 1 "
             "WHERE proposal_id = ? AND fulfillment_status = 'pending' "
             "AND fulfillment_lease_epoch = ?;",
-            (prop.proposal_id, lease_epoch),
+            (reason, prop.proposal_id, lease_epoch),
         )
         if updated != 1:
             return False
@@ -684,7 +721,10 @@ def handle_stale_gated_merge(
             provenance=rebase_prov,
             payload={
                 "text": (
-                    f"Approved gated merge {prop.proposal_id} encountered overlapping main "
+                    "Assignment or dependencies changed after submission. "
+                    f"Review task_query(task_id='{task_id}') and its dependent tasks."
+                    if assignment_changed
+                    else f"Approved gated merge {prop.proposal_id} encountered overlapping main "
                     "changes (`proposal_stale_base`). Rebase and re-submit `task_complete`."
                 ),
             },
@@ -695,7 +735,9 @@ def handle_stale_gated_merge(
             tx,
             actor_type="system",
             actor_id="merge_gate",
-            event_name="proposal.gated_merge.stale_base",
+            event_name="proposal.gated_merge.stale_assignment"
+            if assignment_changed
+            else "proposal.gated_merge.stale_base",
             target_ref=prop.proposal_id,
             outcome="failed",
             trace_id=trace_id,

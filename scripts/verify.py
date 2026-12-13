@@ -98,6 +98,12 @@ def build_steps(*, run_all: bool, python_exe: str = sys.executable) -> list[Veri
                 timeout_seconds=600.0,
             )
         )
+        steps.append(
+            VerifyStep(
+                name="Scripted contract tests",
+                command=(python_exe, "-m", "evals.run_evals", "--suite", "dev"),
+            )
+        )
     else:
         steps.append(
             VerifyStep(
@@ -189,7 +195,7 @@ def _build_parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--all",
         action="store_true",
-        help="Run full verification (fast checks + full pytest + full client tests + build).",
+        help="Run all checks, pytest, contract scenarios, client tests and build.",
     )
     return parser
 

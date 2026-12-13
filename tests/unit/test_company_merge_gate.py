@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 
 class _StubSandbox:
     def __init__(self) -> None:
+        self.timed_out = False
         self.synced_files: dict[str, bytes] = {}
         self.destroyed: list[str] = []
 
@@ -97,7 +98,7 @@ class _StubSandbox:
             exit_code=0,
             stdout="ok\n",
             stderr="",
-            timed_out=False,
+            timed_out=self.timed_out,
             cancelled=False,
             billed_compute_seconds=Decimal("1.0"),
         )
@@ -268,7 +269,7 @@ def test_merge_gate_autonomous_checks_crash_recovery_and_zero_diff(tmp_path: Pat
                 )
                 assert ses1 is not None
             git.create_branch(cid, t1.git_branch, main1)
-            git.commit_tree(
+            submitted = git.commit_tree(
                 cid,
                 t1.git_branch,
                 main1,
@@ -277,6 +278,23 @@ def test_merge_gate_autonomous_checks_crash_recovery_and_zero_diff(tmp_path: Pat
                 author_name="eng",
                 author_email="eng@sourdough.local",
             )
+            # A zero exit code cannot certify a check that ran out of time.
+            sandbox.timed_out = True
+            expired = await mg.run_task_complete(
+                task_id=t1.task_id,
+                session_id=ses1.session_id,
+                agent_id=agent_id,
+                lease_epoch=ses1.lease_epoch,
+                summary="Submitted before the deadline",
+                trace_id="trc_expired",
+                tool_call_id="tc_expired",
+            )
+            assert expired.status == "check_failed"
+            assert expired.details
+            assert "timed out" in str(expired.details["check"])
+            assert expired.details["checked_head_commit_sha"] == submitted
+            assert git.head_sha(cid, "main") == main1
+            sandbox.timed_out = False
             out1 = await mg.run_task_complete(
                 task_id=t1.task_id,
                 session_id=ses1.session_id,
