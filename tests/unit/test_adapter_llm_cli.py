@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import pathlib
+import shutil
 import sys
 import textwrap
 import time
@@ -14,12 +15,20 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from sourdough.adapters.llm_cli import CliSubprocessLlmGateway, CompositeLlmGateway
+from sourdough.adapters.llm_cli import (
+    CliSubprocessLlmGateway,
+    CompositeLlmGateway,
+    _wrap_os_containment,
+)
 from sourdough.adapters.llm_cli_protocol import (
     parse_cli_structured_turn,
     serialize_cli_turn_prompt,
 )
-from sourdough.adapters.llm_gateway import ProviderNativeLlmGateway
+from sourdough.adapters.llm_gateway import (
+    DEFAULT_RATE_CARDS,
+    ProviderNativeLlmGateway,
+    calculate_exact_cost_micros,
+)
 from sourdough.company.agents import create_agent
 from sourdough.company.tasks import create_task, get_task, prepare_task_creation_git_context
 from sourdough.composition import SourdoughNode
@@ -40,6 +49,12 @@ from tests.fakes.sandbox import InProcessSandboxProvider
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+def _has_os_sandbox() -> bool:
+    return (sys.platform == "darwin" and pathlib.Path("/usr/bin/sandbox-exec").is_file()) or (
+        sys.platform.startswith("linux") and shutil.which("bwrap") is not None
+    )
 
 
 def _write_fake_cli(bin_dir: Path, name: str, body: str) -> Path:
@@ -189,7 +204,9 @@ async def test_codex_cli_containment_env_scrub_sandbox_read_deny_and_shadow_cost
         """,
     )
 
-    gw = CliSubprocessLlmGateway(data_dir=data_dir, allow_local_cli_llm=True)
+    gw = CliSubprocessLlmGateway(
+        data_dir=data_dir, allow_local_cli_llm=True, use_os_sandbox=_has_os_sandbox()
+    )
     deltas: list[str] = []
 
     async def _on_delta(chunk: str) -> None:
@@ -451,7 +468,9 @@ async def test_codex_escape_kills_process_group_and_pause_cancel_reaps_stubborn_
 
 
 @pytest.mark.asyncio
-async def test_cli_gateway_fail_closed_errors_and_node_end_to_end(tmp_path: Path) -> None:
+async def test_cli_gateway_fail_closed_errors_and_node_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     bin_dir = tmp_path / "bin"
     gw_off = CliSubprocessLlmGateway(data_dir=None, allow_local_cli_llm=False)
     with pytest.raises(ValidationError):
@@ -553,6 +572,10 @@ async def test_cli_gateway_fail_closed_errors_and_node_end_to_end(tmp_path: Path
     )
     assert isinstance(node._llm, CompositeLlmGateway)
     assert isinstance(node._llm._http, ProviderNativeLlmGateway)
+    assert isinstance(node._llm._cli, CliSubprocessLlmGateway)
+    assert node._llm._cli._use_os_sandbox is True
+    if not _has_os_sandbox():
+        monkeypatch.setattr(node._llm._cli, "_use_os_sandbox", False)
     try:
         owner_kp = generate_ed25519_keypair()
         mounted, _comp, mid, dev, _rp, _rpub = node.create_company(
@@ -865,3 +888,94 @@ async def test_cli_hardening_regressions_pipe_deadlock_stderr_scrub_and_watchdog
     assert emitted == []
     assert r_late.input_tokens == 500
     assert r_late.cost_micros > 0
+
+
+@pytest.mark.asyncio
+async def test_cli_os_containment_fails_closed_and_reserves_model_output_ceiling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify OS containment fails closed when unavailable and CLI reserves model output ceiling."""
+    denied = (tmp_path / "data",)
+
+    # 1. Fail closed when OS containment requested but no supported wrapper is present.
+    monkeypatch.setattr("sourdough.adapters.llm_cli.sys.platform", "linux")
+    monkeypatch.setattr("sourdough.adapters.llm_cli.shutil.which", lambda _name: None)
+    with pytest.raises(ServiceUnavailableError) as exc_linux:
+        _wrap_os_containment(["codex", "exec"], denied_paths=denied, use_os_sandbox=True)
+    assert exc_linux.value.code == "cli_os_containment_unavailable"
+
+    monkeypatch.setattr("sourdough.adapters.llm_cli.sys.platform", "darwin")
+    monkeypatch.setattr(pathlib.Path, "is_file", lambda _self: False)
+    with pytest.raises(ServiceUnavailableError) as exc_mac:
+        _wrap_os_containment(["codex", "exec"], denied_paths=denied, use_os_sandbox=True)
+    assert exc_mac.value.code == "cli_os_containment_unavailable"
+
+    monkeypatch.setattr("sourdough.adapters.llm_cli.sys.platform", "win32")
+    with pytest.raises(ServiceUnavailableError) as exc_win:
+        _wrap_os_containment(["codex", "exec"], denied_paths=denied, use_os_sandbox=True)
+    assert exc_win.value.code == "cli_os_containment_unavailable"
+
+    # Explicit opt-out (`use_os_sandbox=False`) returns argv unchanged.
+    assert _wrap_os_containment(["codex", "exec"], denied_paths=denied, use_os_sandbox=False) == [
+        "codex",
+        "exec",
+    ]
+    monkeypatch.undo()
+
+    # Complete refuses BEFORE launching subprocess when OS containment is unavailable.
+    marker = tmp_path / "must_not_run.txt"
+    fake_cli = _write_fake_cli(
+        tmp_path / "bin",
+        "codex_no_sbx",
+        f"""
+        import pathlib
+        pathlib.Path({str(marker)!r}).write_text("RAN", encoding="utf-8")
+        """,
+    )
+    gw_strict = CliSubprocessLlmGateway(
+        data_dir=tmp_path / "data", allow_local_cli_llm=True, use_os_sandbox=True
+    )
+    monkeypatch.setattr("sourdough.adapters.llm_cli.sys.platform", "linux")
+    real_which = shutil.which
+    monkeypatch.setattr(
+        "sourdough.adapters.llm_cli.shutil.which",
+        lambda name: None if name == "bwrap" else real_which(name),
+    )
+    with pytest.raises(ServiceUnavailableError) as exc_run:
+        await gw_strict.complete(
+            LlmRequest(
+                model="gpt-5.6-luna",
+                messages=(LlmMessage(role="user", content="hi"),),
+                adapter_kind="codex-cli",
+                cli_binary=str(fake_cli),
+            )
+        )
+    assert exc_run.value.code == "cli_os_containment_unavailable"
+    assert not marker.exists()
+    monkeypatch.undo()
+
+    # 2. Pre-call reservation covers genuine model output ceiling even with small max_output_tokens.
+    from typing import Literal
+
+    cases: tuple[tuple[str, Literal["codex-cli", "claude-cli", "gemini-cli"], str], ...] = (
+        ("gpt-5.6-luna", "codex-cli", "codex"),
+        ("claude-sonnet-4-5", "claude-cli", "claude"),
+        ("gemini-2.5-pro", "gemini-cli", "gemini"),
+    )
+    for model, adapter, binary in cases:
+        rate = DEFAULT_RATE_CARDS[model]
+        req = LlmRequest(
+            model=model,
+            messages=(LlmMessage(role="user", content="hi"),),
+            max_output_tokens=64,
+            adapter_kind=adapter,
+            cli_binary=binary,
+        )
+        reserved = gw_strict.estimate_max_cost_micros(req)
+        worst_case_actual = calculate_exact_cost_micros(
+            rate=rate,
+            input_tokens=10_000,
+            output_tokens=rate.max_output_tokens_ceiling,
+            cache_creation_input_tokens=10_000 if adapter == "claude-cli" else 0,
+        )
+        assert reserved >= worst_case_actual

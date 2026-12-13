@@ -43,7 +43,7 @@ if TYPE_CHECKING:
 
 _CLI_CANCEL_SIGTERM_GRACE_SECONDS: Final[float] = 0.5
 _CLI_STDERR_DRAIN_GRACE_SECONDS: Final[float] = 1.0
-_CLI_SYSTEM_PROMPT_TOKEN_RESERVE: Final[int] = 8_192
+_CLI_SYSTEM_PROMPT_TOKEN_RESERVE: Final[int] = 16_384
 _MAX_STDERR_BYTES: Final[int] = 64 * 1024
 
 
@@ -84,7 +84,7 @@ def _build_denied_paths(data_dir: pathlib.Path | None) -> tuple[pathlib.Path, ..
 def _wrap_os_containment(
     argv: list[str], *, denied_paths: tuple[pathlib.Path, ...], use_os_sandbox: bool
 ) -> list[str]:
-    if not use_os_sandbox or not denied_paths:
+    if not use_os_sandbox:
         return argv
     if sys.platform == "darwin" and pathlib.Path("/usr/bin/sandbox-exec").is_file():
         rules = ["(version 1)", "(allow default)"]
@@ -100,7 +100,11 @@ def _wrap_os_containment(
             if (resolved := p.resolve()).is_dir():
                 prefix.extend(["--tmpfs", str(resolved)])
         return [*prefix, "--", *argv]
-    return argv
+    raise _cli_err(
+        "cli_os_containment_unavailable",
+        "OS containment requested (`use_os_sandbox=True`) but neither `/usr/bin/sandbox-exec` "
+        "(macOS) nor `bwrap` (Linux) is available.",
+    )
 
 
 def _kill_pgid(pid: int, sig: int) -> None:
@@ -202,15 +206,16 @@ class CliSubprocessLlmGateway:
         return rate
 
     def estimate_max_cost_micros(self, request: LlmRequest) -> int:
-        """Compute conservative API-equivalent shadow `call_max_micros` including CLI overhead."""
+        """Compute conservative API-equivalent shadow `call_max_micros` using output ceiling."""
         rate = self._rate_for(request.model)
         prompt_bytes = len(serialize_cli_turn_prompt(request, nonce="0" * 16).encode("utf-8"))
         est_in = max(1, prompt_bytes + _CLI_SYSTEM_PROMPT_TOKEN_RESERVE)
+        est_out = max(request.max_output_tokens, rate.max_output_tokens_ceiling)
         cache_write = est_in if request.adapter_kind == "claude-cli" else 0
         return calculate_exact_cost_micros(
             rate=rate,
             input_tokens=est_in,
-            output_tokens=request.max_output_tokens,
+            output_tokens=est_out,
             cache_creation_input_tokens=cache_write,
         )
 
