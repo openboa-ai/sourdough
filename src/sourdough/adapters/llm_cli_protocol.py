@@ -283,6 +283,7 @@ class CliStreamAccumulator:
     output_text: str | None = None
     output_obj: dict[str, object] | None = None
     gemini_chunks: list[str] | None = None
+    claude_structured_ids: set[str] | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
     cached_input_tokens: int = 0
@@ -340,7 +341,25 @@ class CliStreamAccumulator:
         elif ev_type == "error" and isinstance(ev.get("message"), str):
             self.error_message = str(ev["message"])
 
-    def _check_claude_blocks(self, blocks: object, *, capture_output: bool) -> None:
+    def _allow_claude_structured_block(
+        self, btype: str, block: dict[str, object], *, capture_output: bool, allow_result: bool
+    ) -> bool:
+        if btype == "tool_use" and str(block.get("name") or "") == "StructuredOutput":
+            if isinstance(bid := block.get("id"), str) and bid:
+                self.claude_structured_ids = {*(self.claude_structured_ids or ()), bid}
+            if capture_output and isinstance(inp := block.get("input"), dict) and inp:
+                self.output_obj = inp
+            return True
+        if btype == "tool_result" and allow_result:
+            tuid = block.get("tool_use_id")
+            return isinstance(tuid, str) and bool(
+                self.claude_structured_ids and tuid in self.claude_structured_ids
+            )
+        return False
+
+    def _check_claude_blocks(
+        self, blocks: object, *, capture_output: bool, allow_result: bool = False
+    ) -> None:
         if not isinstance(blocks, list):
             return
         for block in blocks:
@@ -349,11 +368,11 @@ class CliStreamAccumulator:
             btype = str(block.get("type") or "")
             if btype not in _CLAUDE_TOOL_BLOCKS:
                 continue
-            name = str(block.get("name") or "")
-            if btype == "tool_use" and name == "StructuredOutput":
-                if capture_output and isinstance(inp := block.get("input"), dict) and inp:
-                    self.output_obj = inp
+            if self._allow_claude_structured_block(
+                btype, block, capture_output=capture_output, allow_result=allow_result
+            ):
                 continue
+            name = str(block.get("name") or "")
             raise CliToolEscapeError(
                 f"claude-cli attempted disallowed tool block ({btype}:{name}).",
                 observed_event=f"{btype}:{name}:{json.dumps(block, sort_keys=True)}",
@@ -382,7 +401,11 @@ class CliStreamAccumulator:
         if ev_type == "content_block_start" and isinstance(ev.get("content_block"), dict):
             self._check_claude_blocks([ev["content_block"]], capture_output=False)
         elif ev_type in {"assistant", "user"} and isinstance(msg := ev.get("message"), dict):
-            self._check_claude_blocks(msg.get("content"), capture_output=(ev_type == "assistant"))
+            self._check_claude_blocks(
+                msg.get("content"),
+                capture_output=(ev_type == "assistant"),
+                allow_result=(ev_type == "user"),
+            )
         elif ev_type == "result":
             self._record_claude_result(ev)
 
@@ -401,6 +424,22 @@ class CliStreamAccumulator:
         if ev.get("role") == "assistant" and isinstance(content, str):
             self.gemini_chunks = [*(self.gemini_chunks or ()), content]
 
+    def _record_gemini_stats(self, stats: dict[str, object]) -> None:
+        inp = _as_nonneg_int(stats.get("input_tokens"))
+        out = _as_nonneg_int(stats.get("output_tokens"))
+        tot = _as_nonneg_int(stats.get("total_tokens"))
+        thoughts = (
+            _as_nonneg_int(stats.get("thoughts_tokens"))
+            or _as_nonneg_int(stats.get("thinking_tokens"))
+            or _as_nonneg_int(stats.get("thoughts"))
+            or 0
+        )
+        if inp is not None and out is not None:
+            derived = max(0, tot - inp - out) if tot is not None else 0
+            out += max(thoughts, derived)
+        self.input_tokens, self.output_tokens = inp, out
+        self.cached_input_tokens = _as_nonneg_int(stats.get("cached")) or 0
+
     def _feed_gemini(self, ev: dict[str, object]) -> None:
         ev_type = str(ev.get("type") or "")
         if ev_type not in _GEMINI_SAFE_EVENTS:
@@ -414,9 +453,7 @@ class CliStreamAccumulator:
             if ev.get("status") == "error":
                 self.error_message, self.fatal_error = str(ev.get("error") or "gemini error"), True
             if isinstance(stats := ev.get("stats"), dict):
-                self.input_tokens = _as_nonneg_int(stats.get("input_tokens"))
-                self.output_tokens = _as_nonneg_int(stats.get("output_tokens"))
-                self.cached_input_tokens = _as_nonneg_int(stats.get("cached")) or 0
+                self._record_gemini_stats(stats)
         elif ev_type == "error":
             self.error_message, self.fatal_error = str(ev.get("message") or "gemini error"), True
 

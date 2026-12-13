@@ -281,8 +281,19 @@ async def test_claude_and_gemini_adapters_and_tool_escape_watchdog(tmp_path: Pat
             "message": {
                 "content": [{
                     "type": "tool_use",
+                    "id": "toolu_so_1",
                     "name": "StructuredOutput",
                     "input": {"text": "Claude ready.", "tool_calls": []},
+                }]
+            },
+        }), flush=True)
+        print(json.dumps({
+            "type": "user",
+            "message": {
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_so_1",
+                    "content": "Structured output validated.",
                 }]
             },
         }), flush=True)
@@ -349,7 +360,7 @@ async def test_claude_and_gemini_adapters_and_tool_escape_watchdog(tmp_path: Pat
         _ = sys.stdin.read()
         m1 = {"type": "message", "role": "assistant", "content": '{"text":"Gemini ok",'}
         m2 = {"type": "message", "role": "assistant", "content": '"tool_calls":[]}'}
-        st = {"input_tokens": 900, "cached": 100, "output_tokens": 40}
+        st = {"input_tokens": 900, "cached": 100, "output_tokens": 40, "total_tokens": 1540}
         print(json.dumps(m1), flush=True)
         print(json.dumps(m2), flush=True)
         print(json.dumps({"type": "result", "status": "success", "stats": st}), flush=True)
@@ -365,8 +376,13 @@ async def test_claude_and_gemini_adapters_and_tool_escape_watchdog(tmp_path: Pat
     )
     assert r_gem.text == "Gemini ok"
     assert r_gem.input_tokens == 900
-    assert r_gem.output_tokens == 40
-    assert r_gem.cost_micros > 0
+    assert r_gem.output_tokens == 640
+    assert r_gem.cost_micros == calculate_exact_cost_micros(
+        rate=DEFAULT_RATE_CARDS["gemini-2.5-pro"],
+        input_tokens=900,
+        output_tokens=640,
+        cached_input_tokens=100,
+    )
 
     fake_gemini_esc = _write_fake_cli(
         bin_dir,
@@ -734,12 +750,62 @@ async def test_cli_hardening_regressions_pipe_deadlock_stderr_scrub_and_watchdog
             )
         )
     acc_tr = CliStreamAccumulator("claude-cli")
+    acc_tr.feed_line(
+        json.dumps(
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_so_ok",
+                            "name": "StructuredOutput",
+                            "input": {"text": "ok", "tool_calls": []},
+                        }
+                    ]
+                },
+            }
+        )
+    )
+    acc_tr.feed_line(
+        json.dumps(
+            {
+                "type": "user",
+                "message": {
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_so_ok", "content": ""}
+                    ]
+                },
+            }
+        )
+    )
     with pytest.raises(CliToolEscapeError):
         acc_tr.feed_line(
             json.dumps(
                 {
                     "type": "user",
-                    "message": {"content": [{"type": "tool_result", "content": "leaked"}]},
+                    "message": {
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "toolu_other", "content": "x"}
+                        ]
+                    },
+                }
+            )
+        )
+    with pytest.raises(CliToolEscapeError):
+        acc_tr.feed_line(
+            json.dumps(
+                {
+                    "type": "user",
+                    "message": {
+                        "content": [
+                            {
+                                "type": "mcp_tool_result",
+                                "tool_use_id": "toolu_so_ok",
+                                "content": "x",
+                            }
+                        ]
+                    },
                 }
             )
         )
