@@ -19,6 +19,7 @@ from sourdough.composition import SourdoughNode
 from sourdough.foundation.clock import FixedClock, format_utc
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.errors import AuthorizationError
+from sourdough.foundation.scrubbing import REDACTED_TOKEN
 from sourdough.foundation.types import sha256_hex
 from sourdough.security.crypto import (
     canonical_http_signing_payload,
@@ -345,8 +346,9 @@ def test_full_sovereign_api_lifecycle_stepup_webhook_and_import_rotation(
         assert conn_data["config"]["outbound_events"] == ["waiting_on_you"]
         conn_id = str(conn_data["connector_id"])
 
+        webhook_secret = "whsec_super_secret_12345"
         sec_body = json.dumps(
-            {"name": "WEBHOOK_SECRET", "value": "whsec_super_secret_12345", "connector_id": conn_id}
+            {"name": "WEBHOOK_SECRET", "value": webhook_secret, "connector_id": conn_id}
         ).encode("utf-8")
         sec_path = f"/api/v1/companies/{cid}/secrets"
         sec_su = _mint_local_stepup(
@@ -377,7 +379,7 @@ def test_full_sovereign_api_lifecycle_stepup_webhook_and_import_rotation(
             ),
         )
         assert r_sec.status_code == 201
-        assert "whsec_super_secret_12345" not in r_sec.text  # Never returns plaintext!
+        assert webhook_secret not in r_sec.text  # Never returns plaintext!
 
         # Create event trigger bound to channel connector
         trig_body = json.dumps(
@@ -405,45 +407,97 @@ def test_full_sovereign_api_lifecycle_stepup_webhook_and_import_rotation(
             ),
         )
         assert r_trig.status_code == 201
+        trigger_id = str(r_trig.json()["trigger_id"])
 
-        # Deliver signed HMAC inbound webhook -> spawns event Task, replay deduplicates!
-        wh_body = b'{"event":"ping","detail":"customer order"}'
+        # Distinct inputs share an execution, even when all arrive at the same instant.
         wh_ts = str(int(clock.now_utc().timestamp()))
-        wh_sig = hmac.new(
-            b"whsec_super_secret_12345",
-            f"{wh_ts}.".encode("ascii") + wh_body,
-            hashlib.sha256,
-        ).hexdigest()
         wh_path = f"/api/v1/companies/{cid}/connectors/{conn_id}/webhook"
-        r_wh = tc.post(
-            wh_path,
-            content=wh_body,
-            headers={
-                "X-Sourdough-Webhook-Timestamp": wh_ts,
-                "X-Sourdough-Webhook-Signature": f"sha256={wh_sig}",
-            },
-        )
-        assert r_wh.status_code == 202
-        assert len(r_wh.json()["task_ids"]) == 1
-        r_wh_dup = tc.post(
-            wh_path,
-            content=wh_body,
-            headers={
-                "X-Sourdough-Webhook-Timestamp": wh_ts,
-                "X-Sourdough-Webhook-Signature": f"sha256={wh_sig}",
-            },
-        )
-        assert r_wh_dup.status_code == 202
-        assert r_wh_dup.json().get("duplicate") is True
+
+        def _deliver(detail: str) -> httpx.Response:
+            body = json.dumps({"detail": detail, "echo": webhook_secret}).encode("utf-8")
+            signature = hmac.new(
+                webhook_secret.encode("ascii"), f"{wh_ts}.".encode("ascii") + body, hashlib.sha256
+            ).hexdigest()
+            response = tc.post(
+                wh_path,
+                content=body,
+                headers={
+                    "X-Sourdough-Webhook-Timestamp": wh_ts,
+                    "X-Sourdough-Webhook-Signature": f"sha256={signature}",
+                },
+            )
+            assert response.status_code == 202, response.text
+            assert isinstance(response, httpx.Response)
+            return response
+
+        details = ("Order A for two loaves", "Correction to A for three", "Order B for one")
+        delivery = _deliver(details[0])
+        first = delivery.json()
+        assert len(first["task_ids"]) == 1
+        assert first["coalesced_trigger_ids"] == []
+        assert _deliver(details[0]).json()["duplicate"] is True
+        for detail in details[1:]:
+            result = _deliver(detail).json()
+            assert result["task_ids"] == []
+            assert result["coalesced_trigger_ids"] == [trigger_id]
         r_wh_bad = tc.post(
             wh_path,
-            content=wh_body,
+            content=delivery.request.content,
             headers={
                 "X-Sourdough-Webhook-Timestamp": wh_ts,
                 "X-Sourdough-Webhook-Signature": "sha256=deadbeef",
             },
         )
         assert r_wh_bad.status_code == 401
+
+        trigger_path = f"{trig_path}/{trigger_id}"
+        for path, nonce in (
+            (trigger_path, "delete-pending-trigger"),
+            (f"{conn_path}/{conn_id}", "delete-pending-connector"),
+        ):
+            delete = tc.delete(
+                path,
+                headers=_signed_headers(
+                    priv_key=op_kp.private_key_b64u,
+                    pub_key=op_kp.public_key_b64u,
+                    scope=cid,
+                    method="DELETE",
+                    path_and_query=path,
+                    body=b"",
+                    clock=clock,
+                    nonce=nonce,
+                ),
+            )
+            assert delete.status_code == 409, delete.text
+            assert "trigger_inputs_pending" in delete.text
+
+        def _assert_pending_inputs(host: SourdoughNode) -> None:
+            mounted = host.get_mounted_company(cid)
+            assert mounted is not None
+            with mounted.db.read_conn() as reader:
+                tasks = reader.fetch_bounded(
+                    "SELECT task_id FROM tasks WHERE trigger_id = ?;", (trigger_id,), max_rows=1
+                )
+                inputs = reader.fetch_bounded(
+                    "SELECT trigger_id, source, received_at, body, delivered_task_id "
+                    "FROM trigger_inputs ORDER BY input_id;",
+                    max_rows=len(details),
+                )
+            assert tasks.coverage_complete
+            assert tasks.items == ({"task_id": first["task_ids"][0]},)
+            assert inputs.coverage_complete
+            assert inputs.items == tuple(
+                {
+                    "trigger_id": trigger_id,
+                    "source": "alerts",
+                    "received_at": format_utc(clock.now_utc()),
+                    "body": json.dumps({"detail": detail, "echo": REDACTED_TOKEN}),
+                    "delivered_task_id": None,
+                }
+                for detail in details
+            )
+
+        _assert_pending_inputs(node)
 
         # 7. Relay claim-proof verified with server-only node.key
         claim_body = json.dumps(
@@ -675,6 +729,7 @@ def test_full_sovereign_api_lifecycle_stepup_webhook_and_import_rotation(
             assert receipt["paused"] is True
             assert receipt["old_node_public_key_ed25519"] == old_node_pub
             assert receipt["new_node_public_key_ed25519"] != old_node_pub
+            _assert_pending_inputs(node_b)
 
             # Secrets on Node B MUST be `awaiting_rebind`!
             r_secs_b = tc_b.get(

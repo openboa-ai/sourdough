@@ -19,6 +19,7 @@ from sourdough.foundation.ids import generate_uuidv7_str, new_id
 from sourdough.foundation.ports import (
     GitProvider,
     LlmGateway,
+    LlmMessage,
     LlmRequest,
     LlmResponse,
     LlmToolSchema,
@@ -33,7 +34,7 @@ from sourdough.foundation.types import (
     canonical_json_dumps,
 )
 from sourdough.platform.sovereignty import get_company
-from sourdough.runtime.context import assemble_session_messages
+from sourdough.runtime.context import assemble_session_messages, resolve_pinned_main
 from sourdough.runtime.runner_helpers import (
     CommittedLlmTurn,
     PreparedTurn,
@@ -56,6 +57,7 @@ from sourdough.runtime.sessions import (
     renew_session_lease,
     transition_session_terminal,
 )
+from sourdough.runtime.trigger_inputs import InputBatch, pending_inputs, record_input_delivery
 from sourdough.security.audit import append_audit_event
 from sourdough.security.budget import (
     CONTENTION_DEFERRAL_WAIT_SPEC_JSON,
@@ -307,6 +309,7 @@ type _TurnSnapshot = tuple[
     tuple[SessionEventRecord, ...],
     tuple[ConnectorRecord, ...],
     tuple[ProposalRecord, ...],
+    InputBatch | None,
 ]
 
 
@@ -314,7 +317,7 @@ def _read_turn_snapshot(
     db: CompanyDatabase, *, session_id: str, lease_epoch: int, config: RuntimeConfig
 ) -> SessionYield | str | _TurnSnapshot:
     """Read immutable pre-turn snapshot; return SessionYield, pause reason, or payload."""
-    with db.read_conn() as ro:
+    with db.read_conn() as ro, ro.read_snapshot():
         company = get_company(ro)
         if company.status != "active" or company.paused:
             return SessionYield(kind="paused", session_id=session_id, reason="company_paused")
@@ -343,6 +346,7 @@ def _read_turn_snapshot(
             list_all_session_events(ro, session_id=session_id),
             list_connectors(ro).items,
             list_recent_taste_precedents(ro, limit=config.max_recent_proposals).items,
+            pending_inputs(ro, ses),
         )
 
 
@@ -388,6 +392,8 @@ def _reserve_turn_in_tx(
     lease_epoch: int,
     agent_slug: str,
     context_max_event_seq: int,
+    incoming: InputBatch | None,
+    company_ref: str | None,
     call_id: str,
     call_max: int,
     min_viable_cost: int,
@@ -484,6 +490,8 @@ def _reserve_turn_in_tx(
                 call_id=call_id,
                 window_date=res.window_date or now_iso[:10],
                 turn_start_event_seq=context_max_event_seq,
+                incoming=incoming,
+                company_ref=company_ref,
             ),
             (),
         )
@@ -523,10 +531,24 @@ async def prepare_turn_and_reserve(
         await _destroy_sandboxes(sandbox, sbx_to_drop)
         return SessionYield(kind="paused", session_id=session_id, reason=snap)
 
-    ses, agent_slug, agent_role_summary, model, _snap_policy, events, connectors_snap, props = snap
+    (
+        ses,
+        agent_slug,
+        agent_role_summary,
+        model,
+        _snap_policy,
+        events,
+        connectors_snap,
+        props,
+        incoming,
+    ) = snap
     context_max_event_seq = max((ev.event_seq for ev in events), default=0)
     adapter_kind = infer_adapter_kind(model)
+    company_ref = (
+        resolve_pinned_main(git, company_id) if ses.isolation_scope != "workspace_blind" else None
+    )
     messages = assemble_session_messages(
+        pinned_main_sha=company_ref,
         company_id=company_id,
         session=ses,
         agent_slug=agent_slug,
@@ -539,6 +561,8 @@ async def prepare_turn_and_reserve(
         now_utc_iso=format_utc(clock.now_utc()),
         active_adapter_kind=adapter_kind,
     )
+    if incoming is not None:
+        messages = (*messages[:-1], LlmMessage(role="user", content=incoming.text), messages[-1])
     tool_schemas = tuple(
         LlmToolSchema(name=t.name, description=t.description, input_schema=t.input_schema)
         for t in tools.for_scope(ses.isolation_scope)
@@ -564,6 +588,8 @@ async def prepare_turn_and_reserve(
         lease_epoch=lease_epoch,
         agent_slug=agent_slug,
         context_max_event_seq=context_max_event_seq,
+        incoming=incoming,
+        company_ref=company_ref,
         call_id=f"llm_{generate_uuidv7_str()}",
         call_max=call_max,
         min_viable_cost=min_viable_cost,
@@ -918,6 +944,14 @@ async def commit_llm_turn(
                     }
                     for c in llm_resp.tool_calls
                 ]
+                if prep.incoming is not None:
+                    record_input_delivery(
+                        tx,
+                        session=prep.session,
+                        batch=prep.incoming,
+                        clock=clock,
+                        scrubber=scrubber,
+                    )
                 ev = append_session_event(
                     tx,
                     session_id=prep.session.session_id,
@@ -926,6 +960,8 @@ async def commit_llm_turn(
                     payload={
                         "text": llm_resp.text,
                         "adapter_kind": prep.request.adapter_kind,
+                        "company_ref": prep.company_ref,
+                        "turn_start_event_seq": prep.turn_start_event_seq,
                         "tool_calls": calls_payload,
                     },
                     clock=clock,
@@ -933,6 +969,7 @@ async def commit_llm_turn(
                     require_running=True,
                     provider_opaque_json=llm_resp.provider_opaque_json,
                     cost_micros=llm_resp.cost_micros,
+                    turn_start_event_seq=prep.turn_start_event_seq,
                     scrubber=scrubber,
                 )
                 tx.execute(

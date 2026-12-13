@@ -17,7 +17,12 @@ from sourdough.company.tools.base import (
     str_arg,
 )
 from sourdough.foundation.clock import format_utc
-from sourdough.foundation.errors import AuthorizationError, ConflictError, ValidationError
+from sourdough.foundation.errors import (
+    AuthorizationError,
+    ConflictError,
+    NotFoundError,
+    ValidationError,
+)
 from sourdough.foundation.ports import FileChange, SurgicalEdit, ToolContext, ToolOutcome
 from sourdough.platform.sovereignty import get_company
 from sourdough.runtime.sessions import append_session_event
@@ -60,7 +65,10 @@ class WorkspaceReadTool(BaseCompanyTool):
             raise ValidationError("invalid_workspace_path", "workspace_read requires path.")
         ref = resolve_read_ref(self.deps, ctx.task_id, opt_str_arg(arguments, "ref"))
         now_iso = format_utc(self.deps.clock.now_utc())
-        raw = self.deps.git.read_file(self.deps.company_id, ref, path, now_utc_iso=now_iso)
+        with self.deps.db.read_conn() as ro:
+            task = get_task(ro, ctx.task_id)
+        compare = not arguments.get("ref") and task.review_branch is None
+        raw = self._read(ref, path, now_iso, task.base_commit_sha if compare else None)
         text = raw.decode("utf-8", errors="replace")
         norm_path = path.lstrip("/")
         parts = norm_path.split("/")
@@ -76,16 +84,63 @@ class WorkspaceReadTool(BaseCompanyTool):
                     expected_lease_epoch=ctx.lease_epoch,
                     require_running=True,
                 )
-        with self.deps.db.read_conn() as ro:
-            task = get_task(ro, ctx.task_id)
         is_pinned_main = ref == "main" or (
             task.review_branch is None and ref == task.base_commit_sha
         )
         is_main_charter = is_pinned_main and norm_path == "COMPANY.md"
+        result: dict[str, JsonValue] = {"ref": ref, "path": norm_path, "content": text}
+        if compare and not is_main_charter:
+            update = self._company_change(task.base_commit_sha, path, raw, now_iso)
+            if update:
+                result["company_change"] = update
         return ToolOutcome(
-            payload={"ref": ref, "path": norm_path, "content": text},
+            payload=result,
             provenance="trusted_charter" if is_main_charter else "internal_workspace",
         )
+
+    def _read(self, ref: str, path: str, now: str, base: str | None) -> bytes:
+        try:
+            return self.deps.git.read_file(self.deps.company_id, ref, path, now_utc_iso=now)
+        except NotFoundError as error:
+            if not base or error.code != "workspace_file_not_found":
+                raise
+            update = self._company_change(base, path, None, now)
+            if not update:
+                raise
+            raise NotFoundError(
+                error.code,
+                error.message,
+                details=error.details,
+                remediation=f"The company added this file. Read it with ref={update['ref']}.",
+            ) from error
+
+    def _company_change(
+        self, base: str, path: str, content: bytes | None, now: str
+    ) -> JsonObject | None:
+        """Distinguish a newer company copy from this task's own unpublished edits."""
+        git, cid = self.deps.git, self.deps.company_id
+        current = git.head_sha(cid, "main")
+        if not current or current == base:
+            return None
+        try:
+            issued = git.read_file(cid, current, path, now_utc_iso=now)
+        except NotFoundError:
+            issued = None
+        if issued == content:
+            return None
+        try:
+            original = git.read_file(cid, base, path, now_utc_iso=now)
+        except NotFoundError:
+            original = None
+        if issued == original:
+            return None
+        if issued is None:
+            return {"ref": current, "deleted": True}
+        return {
+            "ref": current,
+            "preview": issued[:1024].decode("utf-8", errors="replace"),
+            "truncated": len(issued) > 1024,
+        }
 
 
 def _parse_delete_flag(arguments: JsonObject) -> bool:

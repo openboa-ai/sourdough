@@ -210,6 +210,11 @@ class GitProvider(Protocol):
     def delete_branch(self, company_id: str, branch: str) -> bool:
         """Delete an ephemeral task branch idempotently."""
 
+    def changed_paths(
+        self, company_id: str, before: str, after: str, *, limit: int
+    ) -> tuple[str, ...]:
+        """List up to limit paths changed between snapshots, without rendering file bodies."""
+
     def diff(self, company_id: str, base_ref: str, head_ref: str) -> GitDiffResult:
         """Compute canonical three-dot merge-base diff and `diff_digest_sha256`."""
 
@@ -704,7 +709,7 @@ class ToolOutcome:
     provenance: Provenance
     status: str = "ok"
     blob_ref: str | None = None
-    yield_kind: str | None = None  # None | proposal | async_wait | completed
+    yield_kind: str | None = None  # None | input | proposal | async_wait | completed
     yield_proposal_id: str | None = None
 
 

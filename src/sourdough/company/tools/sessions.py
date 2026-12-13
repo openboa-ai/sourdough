@@ -33,6 +33,7 @@ from sourdough.runtime.sessions import (
     validate_and_resolve_child_spawn,
     warm_resume_child_session,
 )
+from sourdough.runtime.trigger_inputs import has_pending_inputs
 from sourdough.security.gateway import derive_external_idempotency_key, register_external_action
 from sourdough.security.proposals import create_proposal
 
@@ -378,6 +379,17 @@ class SessionWaitTool(BaseCompanyTool):
                 if raw_mode == "any"
                 else (all(checks) and (until_dt is None or time_ready))
             )
+            if (
+                not already_met
+                and waiting_ses.parent_session_id is None
+                and has_pending_inputs(tx, ctx.task_id)
+            ):
+                return ToolOutcome(
+                    payload={"status": "interrupted_by_input", "targets": list(targets)},
+                    status="interrupted_by_input",
+                    yield_kind="input",
+                    provenance=result_provenance,
+                )
             if already_met:
                 targets_val: list[JsonValue] = list(targets)
                 return ToolOutcome(

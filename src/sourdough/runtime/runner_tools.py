@@ -109,6 +109,13 @@ async def _run_single_tool(
     try:
         return await tool.execute(ctx, tc.arguments)
     except SourdoughError as exc:
+        if tc.name == "task_complete" and exc.code == "task_inputs_pending":
+            return ToolOutcome(
+                payload={"status": "interrupted_by_input", "reason": exc.code},
+                status="interrupted_by_input",
+                yield_kind="input",
+                provenance="internal_workspace",
+            )
         return ToolOutcome(
             payload={
                 "error_code": exc.code,
@@ -228,7 +235,8 @@ def _finish_async_wait(dctx: ToolDispatchContext, call_id: str) -> SessionYield:
                 "AND event_type = 'tool_result' "
                 "AND json_extract(payload_json, '$.tool_call_id') = ? "
                 "AND json_extract(payload_json, '$.status') IN "
-                "('ready','timed_out','interrupted_by_human_steer','interrupted_by_parent_steer') "
+                "('ready','timed_out','interrupted_by_human_steer','interrupted_by_parent_steer',"
+                "'interrupted_by_input') "
                 "LIMIT 1;",
                 (dctx.session_id, dctx.llm_event_seq, call_id),
             )
@@ -285,11 +293,13 @@ def _finalize_mid_turn_yield(
     *,
     outcome: ToolOutcome,
     trailing_calls: Sequence[LlmToolCall],
-) -> SessionYield:
-    """Verify authoritative DB yield transition, then defer trailing sibling tool calls."""
+) -> SessionYield | None:
+    """Finish a batch at a new input, a proposal or a completed task."""
+    interrupted = outcome.yield_kind == "input"
     with dctx.db.write_tx() as tx:
-        _verify_durable_yield_in_tx(tx, session_id=dctx.session_id, outcome=outcome)
-        if trailing_calls and outcome.yield_kind == "proposal":
+        if not interrupted:
+            _verify_durable_yield_in_tx(tx, session_id=dctx.session_id, outcome=outcome)
+        if interrupted or outcome.yield_kind == "proposal":
             for tc in trailing_calls:
                 append_session_event(
                     tx,
@@ -298,14 +308,18 @@ def _finalize_mid_turn_yield(
                     provenance="internal_workspace",
                     payload={
                         "tool_call_id": tc.tool_call_id,
-                        "status": "deferred_due_to_proposal_yield",
+                        "status": "deferred_due_to_input"
+                        if interrupted
+                        else "deferred_due_to_proposal_yield",
                     },
                     clock=dctx.clock,
                     expected_lease_epoch=dctx.lease_epoch,
-                    require_running=False,
+                    require_running=interrupted,
                     scrubber=dctx.scrubber,
                 )
 
+    if interrupted:
+        return None
     if outcome.yield_kind == "proposal":
         return SessionYield(
             kind="waiting_proposal",

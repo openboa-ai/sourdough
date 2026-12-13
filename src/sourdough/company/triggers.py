@@ -592,6 +592,11 @@ def cancel_trigger(tx: SqlWriteHandle, *, trigger_id: str, clock: Clock) -> Trig
 
 def delete_trigger(tx: SqlWriteHandle, *, trigger_id: str) -> None:
     """Delete a trigger row by ID."""
+    if tx.fetchone(
+        "SELECT 1 FROM trigger_inputs WHERE trigger_id=? AND delivered_task_id IS NULL LIMIT 1;",
+        (trigger_id,),
+    ):
+        raise ConflictError("trigger_inputs_pending", "This trigger has undelivered inputs.")
     deleted = tx.execute("DELETE FROM triggers WHERE trigger_id = ?;", (trigger_id,))
     if deleted != 1:
         raise NotFoundError("trigger_not_found", f"Trigger '{trigger_id}' not found.")

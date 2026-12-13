@@ -533,6 +533,7 @@ class SourdoughNode:
             on_sandbox_teardown=_evict_sandbox_handle,
         )
         supervisor = CompanyNodeSupervisor(
+            scrubber=scrubber,
             company_id=company_id,
             db=db,
             git=self._git,

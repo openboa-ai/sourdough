@@ -417,6 +417,35 @@ def test_workspace_blob_and_sandbox_tools_isolation_and_lease_fencing(tmp_path: 
                 evs = list_all_session_events(ro, session_id=ses.session_id)
                 assert any(e.event_type == "skill_loaded" for e in evs)
 
+            path = "skills/learning/SKILL.md"
+            issued = git.commit_tree(
+                cid,
+                "main",
+                task.base_commit_sha,
+                (
+                    FileChange(path=path, content=b"Updated guidance"),
+                    FileChange(path="workspace/new.md", content=b"New file"),
+                ),
+                author_name="Ops",
+                author_email="ops@acme.test",
+                message="Revise guidance",
+            )
+            with pytest.raises(NotFoundError) as absent:
+                await w_read.execute(ctx, {"path": "workspace/new.md"})
+            assert issued in absent.value.remediation
+            with pytest.raises(NotFoundError) as exact:
+                await w_read.execute(ctx, {"path": "workspace/new.md", "ref": task.base_commit_sha})
+            assert issued not in exact.value.remediation
+            latest = await w_read.execute(ctx, {"path": path})
+            assert latest.payload["company_change"] == {
+                "ref": issued,
+                "preview": "Updated guidance",
+                "truncated": False,
+            }
+            pinned = await w_read.execute(ctx, {"path": path, "ref": task.base_commit_sha})
+            assert "company_change" not in pinned.payload
+            assert latest.payload["content"] == pinned.payload["content"] != "Updated guidance"
+
             # Invalid delete="false" string & mutually-exclusive write args fail closed!
             with pytest.raises(ValidationError):
                 await w_write.execute(

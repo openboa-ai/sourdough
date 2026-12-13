@@ -10,6 +10,7 @@ from pydantic import ValidationError as PydanticValidationError
 from sourdough.company.agents import get_agent
 from sourdough.company.tasks import (
     TaskRecord,
+    WaitOutput,
     ensure_no_unresolved_task_blockers,
     get_task,
 )
@@ -94,7 +95,33 @@ def _has_operating_budget_headroom(
     return True
 
 
-def _interrupt_waiting_async_session_in_tx(
+def wake_for_input(
+    tx: SqlWriteHandle,
+    *,
+    ses: SessionRecord,
+    clock: Clock,
+    scrubber: SecretScrubber | None,
+    output: WaitOutput,
+) -> None:
+    """A change to the work can wake an ordinary wait, preserving its lane and limits."""
+    if ses.status == "waiting_async":
+        _interrupt_async_wait(
+            tx,
+            ses=ses,
+            has_headroom=False,
+            now_iso=format_utc(clock.now_utc()),
+            clock=clock,
+            scrubber=scrubber,
+            max_child_result_bytes=output.config.max_child_result_bytes,
+            blob_store=output.blob_store,
+            company_id=output.company_id,
+            max_blob_bytes=output.config.max_blob_bytes,
+            max_company_blob_bytes=output.config.max_company_blob_bytes,
+            incoming_event=True,
+        )
+
+
+def _interrupt_async_wait(
     tx: SqlWriteHandle,
     *,
     ses: SessionRecord,
@@ -105,7 +132,11 @@ def _interrupt_waiting_async_session_in_tx(
     max_child_result_bytes: int,
     blob_store: BlobStore | None,
     company_id: str | None,
+    max_blob_bytes: int = 128 * 1024 * 1024,
+    max_company_blob_bytes: int = 10 * 1024 * 1024 * 1024,
+    incoming_event: bool = False,
 ) -> None:
+    """Release a parked wait without promoting incoming data to human steering."""
     spec = _parse_json_object(ses.wait_spec_json)
     wait_call_id = str(spec.get("wait_tool_call_id") or "") if spec is not None else ""
     if wait_call_id and spec is not None:
@@ -119,6 +150,8 @@ def _interrupt_waiting_async_session_in_tx(
             child_session_ids=child_sids,
             child_task_ids=child_tids,
             max_child_result_bytes=max_child_result_bytes,
+            max_blob_bytes=max_blob_bytes,
+            max_company_blob_bytes=max_company_blob_bytes,
             now_utc_iso=now_iso,
             scrubber=scrubber,
             blob_store=blob_store,
@@ -131,28 +164,27 @@ def _interrupt_waiting_async_session_in_tx(
             provenance=result_prov,
             payload={
                 "tool_call_id": wait_call_id,
-                "status": "interrupted_by_human_steer",
+                "status": "interrupted_by_input"
+                if incoming_event
+                else "interrupted_by_human_steer",
                 "targets": targets,
             },
             clock=clock,
             scrubber=scrubber,
         )
-    preserve_not_before = (
+    preserve_delay = incoming_event or (
         not has_headroom and ses.not_before_at is not None and ses.not_before_at > now_iso
     )
-    if preserve_not_before:
-        tx.execute(
-            "UPDATE sessions SET status = 'queued', priority_lane = 1, wait_spec_json = NULL, "
-            "wait_expires_at = NULL, updated_at = ? WHERE session_id = ?;",
-            (now_iso, ses.session_id),
-        )
-    else:
-        tx.execute(
-            "UPDATE sessions SET status = 'queued', priority_lane = 1, wait_spec_json = NULL, "
-            "wait_expires_at = NULL, not_before_at = NULL, updated_at = ? "
-            "WHERE session_id = ?;",
-            (now_iso, ses.session_id),
-        )
+    tx.execute(
+        "UPDATE sessions SET status='queued',priority_lane=?,wait_spec_json=NULL,"
+        "wait_expires_at=NULL,not_before_at=?,updated_at=? WHERE session_id=?;",
+        (
+            ses.priority_lane if incoming_event else 1,
+            ses.not_before_at if preserve_delay else None,
+            now_iso,
+            ses.session_id,
+        ),
+    )
 
 
 def _steer_existing_session_in_tx(
@@ -170,7 +202,7 @@ def _steer_existing_session_in_tx(
     company_id: str | None,
 ) -> None:
     if ses.status == "waiting_async":
-        _interrupt_waiting_async_session_in_tx(
+        _interrupt_async_wait(
             tx,
             ses=ses,
             has_headroom=has_headroom,

@@ -278,6 +278,7 @@ def test_merge_trailer_pagination_revert_restore_and_archive_roundtrip(
     )
     assert m4 != main0
     assert "src/app.py" not in {e.path for e in git.tree_manifest(cid, "main")}
+    assert git.changed_paths(cid, m3, m4, limit=8) == ("src/app.py",)
 
     # Lossless archive export/import round-trip into a second company.
     archive = git.export_archive(cid)
