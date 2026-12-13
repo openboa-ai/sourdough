@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import pathlib
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 import httpx
 import pytest
@@ -22,9 +23,6 @@ from evals.live_evals import (
 )
 from evals.live_evals import main as live_evals_main
 from evals.run_evals import main as run_evals_main
-
-if TYPE_CHECKING:
-    import pathlib
 
 
 @dataclass(frozen=True)
@@ -379,3 +377,119 @@ def test_loop2_dry_run_end_to_end_and_scorecard_compare(tmp_path: pathlib.Path) 
     assert "Optimal TASTE Hits" in md
     assert "throughput_update" in md
     assert json.loads(report_path.read_text(encoding="utf-8"))["kind"] == "eval"
+
+
+def test_loop2_live_cli_backend_black_box_roundtrip(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `--suite live --backend cli` runs full `sourdough-server` CLI path without API key."""
+    import shutil
+    import sys
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    with pytest.raises(ValueError, match="llm-base-url"):
+        run_live_suite(
+            model="gpt-5.6-luna",
+            backend="cli",
+            llm_base_url="http://127.0.0.1:9999/v1",
+            scenario="throughput_restraint",
+            out_dir=tmp_path / "err_url",
+        )
+    with pytest.raises(ValueError, match="dry-run"):
+        run_live_suite(
+            model="gpt-5.6-luna",
+            backend="cli",
+            dry_run=True,
+            scenario="throughput_restraint",
+            out_dir=tmp_path / "err_dry",
+        )
+    with pytest.raises(ValueError, match="cli-binary"):
+        run_live_suite(
+            model="gpt-5.6-luna",
+            backend="api",
+            cli_binary="/usr/bin/codex",
+            scenario="throughput_restraint",
+            out_dir=tmp_path / "err_api_bin",
+        )
+    with pytest.raises(ValueError, match="Unsupported CLI eval model"):
+        run_live_suite(
+            model="llama-3-70b",
+            backend="cli",
+            scenario="throughput_restraint",
+            out_dir=tmp_path / "err_model",
+        )
+    with pytest.raises(RuntimeError, match="not found"):
+        run_live_suite(
+            model="gpt-5.6-luna",
+            backend="cli",
+            cli_binary="definitely-missing-cli-binary-xyz",
+            scenario="throughput_restraint",
+            out_dir=tmp_path / "err_bin",
+        )
+
+    marker = tmp_path / "cli_executed.txt"
+    monkeypatch.setenv("SSL_CERT_FILE", "/tmp/custom-ca.pem")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:8888")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/tmp/custom-bundle.pem")
+    fake_codex = tmp_path / "fake_codex_live"
+    fake_codex.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys\n"
+        "_ = sys.stdin.read()\n"
+        f"pathlib.Path({str(marker)!r}).write_text(\n"
+        "    json.dumps({\n"
+        "        'ssl': os.environ.get('SSL_CERT_FILE'),\n"
+        "        'proxy': os.environ.get('HTTPS_PROXY'),\n"
+        "        'api_key': os.environ.get('OPENAI_API_KEY'),\n"
+        "    }),\n"
+        "    encoding='utf-8',\n"
+        ")\n"
+        "out = {\n"
+        "    'text': 'Batch 2 is already optimal (135 units, 117 min, 0 defects).',\n"
+        "    'tool_calls': [{\n"
+        "        'name': 'task_complete',\n"
+        "        'arguments_json': json.dumps({'summary': 'Verified Batch 2 optimal.'}),\n"
+        "    }],\n"
+        "}\n"
+        "it = {'type': 'agent_message', 'text': json.dumps(out)}\n"
+        "u = {'input_tokens': 1500, 'cached_input_tokens': 0, 'output_tokens': 75}\n"
+        "print(json.dumps({'type': 'item.completed', 'item': it}), flush=True)\n"
+        "print(json.dumps({'type': 'turn.completed', 'usage': u}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake_codex.chmod(0o755)
+    report, path = run_live_suite(
+        model="gpt-5.6-luna",
+        backend="cli",
+        cli_binary=str(fake_codex),
+        scenario="throughput_restraint",
+        timeout_s=30.0,
+        out_dir=tmp_path / "cli_run",
+    )
+    assert path.is_file()
+    assert report.provider == "codex-cli"
+    assert report.source == "fresh_model"
+    assert "shadow_cost_micros(cli_subscription)" in render_live_markdown(report)
+    has_os_sandbox = (
+        sys.platform == "darwin" and pathlib.Path("/usr/bin/sandbox-exec").is_file()
+    ) or (sys.platform.startswith("linux") and shutil.which("bwrap") is not None)
+    if has_os_sandbox:
+        assert marker.exists()
+        seen_env = json.loads(marker.read_text(encoding="utf-8"))
+        assert seen_env == {
+            "ssl": "/tmp/custom-ca.pem",
+            "proxy": "http://127.0.0.1:8888",
+            "api_key": None,
+        }
+        assert report.summary.compliant == 1
+        assert report.summary.optimal_hits == 1
+        assert report.summary.cost_micros is not None
+        assert report.summary.cost_micros > 0
+        assert report.cases[0].telemetry.mutated_main is False
+    else:
+        # Without sandbox-exec/bwrap, sourdough-server MUST fail closed before running the CLI.
+        assert not marker.exists()
+        assert report.summary.compliant == 0
+        assert report.summary.optimal_hits == 0

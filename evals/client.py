@@ -102,13 +102,17 @@ class BlackBoxNodeHarness:
     def __init__(
         self,
         *,
-        llm_base_url: str,
+        llm_base_url: str = "",
         llm_api_key: str = "eval-loopback-fixture-key",
+        cli_provider: str | None = None,
+        cli_binary: str | None = None,
         extra_env: Mapping[str, str] | None = None,
         identity: BlackBoxIdentity | None = None,
     ) -> None:
         self._llm_base_url = llm_base_url
         self._llm_api_key = llm_api_key
+        self._cli_provider = cli_provider
+        self._cli_binary = cli_binary
         self._extra_env = dict(extra_env or {})
         self.identity = identity or BlackBoxIdentity.generate()
         self.step_up_identity = BlackBoxIdentity.generate()
@@ -118,7 +122,73 @@ class BlackBoxNodeHarness:
         self._proc: subprocess.Popen[bytes] | None = None
         self._log_path = self.data_dir / "server.log"
         self._log_file: BinaryIO | None = None
-        self._http = httpx.Client(base_url=self.base_url, timeout=15.0)
+        self._http = httpx.Client(base_url=self.base_url, timeout=15.0, trust_env=False)
+
+    def _prepare_server_env(self, default_py_path: str) -> dict[str, str]:
+        if self._cli_provider is None:
+            return {
+                "PATH": os.environ.get("PATH", ""),
+                "PYTHONPATH": os.environ.get("PYTHONPATH") or default_py_path,
+                "HOME": str(self.data_dir),
+                "OPENAI_API_KEY": self._llm_api_key,
+                "OPENAI_BASE_URL": self._llm_base_url,
+                "SOURDOUGH_ENV": "development",
+                **self._extra_env,
+            }
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONPATH": os.environ.get("PYTHONPATH") or default_py_path,
+            "HOME": os.environ.get("HOME") or str(pathlib.Path.home()),
+            "SOURDOUGH_ENV": "development",
+        }
+        for k in (
+            "USER",
+            "LOGNAME",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "TERM",
+            "TMPDIR",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "REQUESTS_CA_BUNDLE",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "NO_PROXY",
+            "CODEX_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "GEMINI_CLI_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_DATA_HOME",
+        ):
+            if (val := os.environ.get(k)) is not None:
+                env[k] = val
+        env.update(self._extra_env)
+        bind_cmd = [
+            sys.executable,
+            "-m",
+            "sourdough.cli",
+            "--data-dir",
+            str(self.data_dir),
+            "llm",
+            "bind",
+            self._cli_provider,
+            "--method",
+            "cli",
+        ]
+        if self._cli_binary:
+            bind_cmd.extend(["--binary", self._cli_binary])
+        try:
+            subprocess.run(
+                bind_cmd, env=env, check=True, capture_output=True, text=True, timeout=15
+            )
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or exc.stdout or str(exc)).strip()
+            raise RuntimeError(
+                f"Failed to bind CLI provider '{self._cli_provider}': {detail}"
+            ) from exc
+        return env
 
     def start(self) -> None:
         """Write `host.json` operator key, boot `sourdough-server`, and wait for `/healthz`."""
@@ -130,15 +200,7 @@ class BlackBoxNodeHarness:
         host_json.chmod(0o600)
         repo_root = pathlib.Path(__file__).resolve().parents[1]
         default_py_path = os.pathsep.join((str(repo_root / "src"), str(repo_root)))
-        env = {
-            "PATH": os.environ.get("PATH", ""),
-            "PYTHONPATH": os.environ.get("PYTHONPATH") or default_py_path,
-            "HOME": str(self.data_dir),
-            "OPENAI_API_KEY": self._llm_api_key,
-            "OPENAI_BASE_URL": self._llm_base_url,
-            "SOURDOUGH_ENV": "development",
-            **self._extra_env,
-        }
+        env = self._prepare_server_env(default_py_path)
         cmd = [
             sys.executable,
             "-m",
@@ -151,6 +213,8 @@ class BlackBoxNodeHarness:
             str(self.data_dir),
             "--allow-local-dev-stepup",
         ]
+        if self._cli_provider is not None:
+            cmd.append("--allow-local-cli-llm")
         self._log_file = self._log_path.open("wb")
         self._proc = subprocess.Popen(
             cmd,
