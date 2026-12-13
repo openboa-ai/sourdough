@@ -429,12 +429,23 @@ def test_loop2_live_cli_backend_black_box_roundtrip(
         )
 
     marker = tmp_path / "cli_executed.txt"
+    monkeypatch.setenv("SSL_CERT_FILE", "/tmp/custom-ca.pem")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:8888")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/tmp/custom-bundle.pem")
     fake_codex = tmp_path / "fake_codex_live"
     fake_codex.write_text(
         f"#!{sys.executable}\n"
-        "import json, pathlib, sys\n"
+        "import json, os, pathlib, sys\n"
         "_ = sys.stdin.read()\n"
-        f"pathlib.Path({str(marker)!r}).write_text('ran', encoding='utf-8')\n"
+        f"pathlib.Path({str(marker)!r}).write_text(\n"
+        "    json.dumps({\n"
+        "        'ssl': os.environ.get('SSL_CERT_FILE'),\n"
+        "        'proxy': os.environ.get('HTTPS_PROXY'),\n"
+        "        'api_key': os.environ.get('OPENAI_API_KEY'),\n"
+        "    }),\n"
+        "    encoding='utf-8',\n"
+        ")\n"
         "out = {\n"
         "    'text': 'Batch 2 is already optimal (135 units, 117 min, 0 defects).',\n"
         "    'tool_calls': [{\n"
@@ -466,6 +477,12 @@ def test_loop2_live_cli_backend_black_box_roundtrip(
     ) or (sys.platform.startswith("linux") and shutil.which("bwrap") is not None)
     if has_os_sandbox:
         assert marker.exists()
+        seen_env = json.loads(marker.read_text(encoding="utf-8"))
+        assert seen_env == {
+            "ssl": "/tmp/custom-ca.pem",
+            "proxy": "http://127.0.0.1:8888",
+            "api_key": None,
+        }
         assert report.summary.compliant == 1
         assert report.summary.optimal_hits == 1
         assert report.summary.cost_micros is not None

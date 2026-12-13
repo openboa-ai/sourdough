@@ -122,7 +122,7 @@ class BlackBoxNodeHarness:
         self._proc: subprocess.Popen[bytes] | None = None
         self._log_path = self.data_dir / "server.log"
         self._log_file: BinaryIO | None = None
-        self._http = httpx.Client(base_url=self.base_url, timeout=15.0)
+        self._http = httpx.Client(base_url=self.base_url, timeout=15.0, trust_env=False)
 
     def _prepare_server_env(self, default_py_path: str) -> dict[str, str]:
         if self._cli_provider is None:
@@ -146,7 +146,15 @@ class BlackBoxNodeHarness:
             "LOGNAME",
             "LANG",
             "LC_ALL",
+            "LC_CTYPE",
+            "TERM",
             "TMPDIR",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "REQUESTS_CA_BUNDLE",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "NO_PROXY",
             "CODEX_HOME",
             "CLAUDE_CONFIG_DIR",
             "GEMINI_CLI_HOME",
