@@ -44,12 +44,14 @@ def task_result_fields(
         result["receipt_error"] = "failed_checks"
         return result
     available = reverted_at is None and receipt.coverage_complete
-    if available and any(ref.path for ref in receipt.artifact_refs):
+    has_file = any(ref.path for ref in receipt.artifact_refs)
+    if available and (has_file or receipt.commit_sha is not None):
         revision = base_commit_sha if receipt.commit_sha is None else receipt.commit_sha
         if not re.fullmatch(r"[0-9a-f]{40}", revision):
             result["receipt_error"] = "invalid_artifact_commit"
             return result
-        result["artifact_commit_sha"] = revision
+        if has_file:
+            result["artifact_commit_sha"] = revision
     if wait_budget is None:
         result["merge_receipt"] = receipt.model_dump(mode="json")
         return result

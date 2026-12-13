@@ -156,7 +156,7 @@ def dispatch_event_task(
     title = scrubber.scrub_text(
         str(trigger.spec.get("title") or "").strip() or f"Inbound event from {source}"
     )
-    goal = scrubber.scrub_text(str(trigger.spec.get("description") or "").strip())
+    goal = scrubber.scrub_text(trigger.task_description())
     preview = str(pending["body"])[:4000]
     task, _ = create_task(
         tx,

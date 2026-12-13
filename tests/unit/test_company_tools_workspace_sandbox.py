@@ -23,6 +23,7 @@ from sourdough.company.tools import (
     WorkspaceListTool,
     WorkspaceReadTool,
     WorkspaceSearchTool,
+    WorkspaceSyncMainTool,
     WorkspaceWriteTool,
 )
 from sourdough.foundation.clock import FixedClock, format_utc
@@ -64,6 +65,8 @@ from sourdough.security.gateway import OutboundTrafficGuard
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from pathlib import Path
+
+    from sourdough.foundation.types import JsonObject
 
 
 class _FakeSandbox:
@@ -235,6 +238,127 @@ async def _check_late_sync(
         assert deps.active_sandboxes[ctx.session_id].handle.sandbox_id == current
         with deps.db.read_conn() as ro:
             assert get_session(ro, ctx.session_id).sandbox_id == current
+
+
+async def _check_combined_snapshot(
+    tool: SandboxExecTool, sandbox: _FakeSandbox, owner_id: str, parent: ToolContext
+) -> None:
+    """Measure the current company state alongside local changes without publishing them."""
+    deps = tool.deps
+    git, cid = deps.git, deps.company_id
+    base = prepare_task_creation_git_context(git, company_id=cid)
+    with deps.db.write_tx() as tx:
+        task, pending = create_task(
+            tx,
+            git_context=base,
+            title="Check combined outcome",
+            description="",
+            owner_agent_id=parent.agent_id,
+            actor_type="member",
+            actor_id=owner_id,
+            trace_id="trc_combine",
+            config=deps.config,
+            clock=deps.clock,
+        )
+        session = claim_next_runnable_session(
+            tx,
+            worker_id="combine",
+            lease_ttl_seconds=60,
+            max_concurrent_sessions=4,
+            clock=deps.clock,
+        )
+        assert session is not None
+        assert session.session_id == pending.session_id
+    ctx = replace(
+        parent, task_id=task.task_id, session_id=session.session_id, lease_epoch=session.lease_epoch
+    )
+    sync_tool = WorkspaceSyncMainTool(
+        name="workspace_sync_main",
+        description="Sync main",
+        input_schema={},
+        action_risk="internal_write",
+        provenance_output="internal_workspace",
+        allowed_scopes=frozenset({"standard"}),
+        stateful=True,
+        deps=deps,
+    )
+    command: JsonObject = {"argv": ["measure"]}
+
+    def publish(path: str, content: bytes) -> str:
+        return git.commit_tree(
+            cid,
+            "main",
+            git.head_sha(cid, "main"),
+            (FileChange(path=path, content=content),),
+            author_name="Peer",
+            author_email="peer@example.test",
+            message="Publish peer work",
+        )
+
+    before = sandbox.exec_count
+    with pytest.raises(AuthorizationError):
+        await sync_tool.execute(replace(ctx, isolation_scope="read_only"), {})
+    with pytest.raises(ConflictError):
+        await sync_tool.execute(replace(ctx, lease_epoch=ctx.lease_epoch + 1), {})
+    with deps.db.write_tx() as tx:
+        tx.execute("UPDATE sessions SET fresh_context = 1 WHERE session_id = ?;", (ctx.session_id,))
+    with pytest.raises(AuthorizationError):
+        await sync_tool.execute(ctx, {})
+    with deps.db.write_tx() as tx:
+        tx.execute("UPDATE sessions SET fresh_context = 0 WHERE session_id = ?;", (ctx.session_id,))
+    assert git.head_sha(cid, task.git_branch) is None
+    assert sandbox.exec_count == before
+
+    first = publish("workspace/peer", b"first")
+    sync_first = await sync_tool.execute(ctx, {})
+    assert sync_first.payload["included_main_sha"] == first
+    assert sync_first.payload["head_commit_sha"] == first
+    assert git.head_sha(cid, task.git_branch) is None
+    observation = await tool.execute(ctx, command)
+    assert observation.payload["input_commit_sha"] == first
+    assert git.head_sha(cid, task.git_branch) is None
+    sandbox.next_changes = (FileChange(path="workspace/local", content=b"ours"),)
+    initial = await tool.execute(ctx, command)
+    assert initial.payload["input_commit_sha"] == first
+    assert initial.payload["head_commit_sha"] == git.head_sha(cid, task.git_branch) != first
+    sandbox.next_changes = ()
+    second = publish("workspace/peer", b"second")
+    ordinary = await tool.execute(ctx, command)
+    assert "included_main_sha" not in ordinary.payload
+    assert git.head_sha(cid, task.git_branch) == initial.payload["head_commit_sha"]
+    with deps.db.read_conn() as ro:
+        warm_id = get_session(ro, ctx.session_id).sandbox_id
+    sandbox.synced_files["workspace/local"] = b"uncaptured"
+    synced_second = await sync_tool.execute(ctx, {})
+    combined = git.head_sha(cid, task.git_branch)
+    assert combined is not None
+    assert synced_second.payload["head_commit_sha"] == combined
+    assert git.head_sha(cid, "main") == synced_second.payload["included_main_sha"] == second
+    assert warm_id in sandbox.destroyed
+    result = await tool.execute(ctx, command)
+    assert combined == result.payload["input_commit_sha"]
+    assert result.payload["head_commit_sha"] is None
+    assert sandbox.synced_files["workspace/peer"] == b"second"
+    assert sandbox.synced_files["workspace/local"] == b"ours"
+    assert git.read_file(cid, combined, "workspace/local") == b"ours"
+    assert git.read_file(cid, combined, "workspace/peer") == b"second"
+    assert git.diff(cid, second, combined).changed_paths == ("workspace/local",)
+    assert (await sync_tool.execute(ctx, {})).payload["head_commit_sha"] == combined
+
+    conflict = publish("workspace/local", b"theirs")
+    before = sandbox.exec_count
+    with pytest.raises(ConflictError) as blocked:
+        await sync_tool.execute(ctx, {})
+    assert blocked.value.code == "workspace_merge_conflict"
+    assert blocked.value.details["conflicting_paths"] == ("workspace/local",)
+    assert "workspace/local" in blocked.value.remediation
+    assert conflict in blocked.value.remediation
+    assert combined in blocked.value.remediation
+    assert git.head_sha(cid, "main") == conflict
+    assert git.head_sha(cid, task.git_branch) == combined
+    assert sandbox.exec_count == before
+    with deps.db.read_conn() as ro:
+        assert get_session(ro, ctx.session_id).active_reservation_micros == 0
 
 
 def test_workspace_blob_and_sandbox_tools_isolation_and_lease_fencing(tmp_path: Path) -> None:
@@ -626,6 +750,19 @@ def test_workspace_blob_and_sandbox_tools_isolation_and_lease_fencing(tmp_path: 
             with pytest.raises(NotFoundError) as rev_sbx:
                 await sbx_tool.execute(rev_ctx, {"argv": ["ls"]})
             assert rev_sbx.value.code == "review_branch_not_found"
+            sync_tool = WorkspaceSyncMainTool(
+                name="workspace_sync_main",
+                description="Sync main",
+                input_schema={},
+                action_risk="internal_write",
+                provenance_output="internal_workspace",
+                allowed_scopes=frozenset({"standard"}),
+                stateful=True,
+                deps=deps,
+            )
+            with pytest.raises(AuthorizationError):
+                await sync_tool.execute(rev_ctx, {})
+            await _check_combined_snapshot(sbx_tool, sbx, owner.member_id, rev_ctx)
         finally:
             db.close()
 
@@ -742,6 +879,7 @@ def test_sandbox_budget_fitting_recovery_commit_and_contention_parking(tmp_path:
             with pytest.raises(ConflictError) as exh:
                 await sbx_tool.execute(ctx, {"argv": ["echo", "over"]})
             assert exh.value.code == "company_daily_exhausted"
+            assert git.head_sha(cid, t1.git_branch) is None
             with db.read_conn() as ro:
                 row = ro.fetchone(
                     "SELECT active_reservation_micros, status, not_before_at "

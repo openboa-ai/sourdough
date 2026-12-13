@@ -543,6 +543,7 @@ class SourdoughNode:
             merge_gate=merge_gate,
             runner=runner,
             event_bus=event_bus,
+            is_serving=lambda: not self._stop_event.is_set() and company_id in self._mounted,
             config=self._config,
             clock=self._clock,
         )

@@ -21,7 +21,6 @@ from typing import TYPE_CHECKING
 
 from dulwich.diff_tree import tree_changes
 from dulwich.errors import FileFormatException, NotGitRepository, ObjectFormatException
-from dulwich.graph import find_merge_base
 from dulwich.objects import Blob, Commit, ObjectID, ShaFile, Tag, Tree
 from dulwich.refs import Ref, check_ref_format
 from dulwich.repo import Repo
@@ -40,6 +39,7 @@ from sourdough.adapters.git_dulwich_ops import (
     _is_ancestor,
     _lookup_tree_entry,
     _make_commit,
+    _merge_base,
     _merge_file_trees,
     _oid,
     _ref_bytes,
@@ -577,19 +577,13 @@ class DulwichGitProvider:
             try:
                 base_commit = self._require_commit(repo, base_ref)
                 head_commit = self._require_commit(repo, head_ref)
-                bases = find_merge_base(repo, [base_commit.id, head_commit.id])
-                if not bases:
+                merge_base_oid = _merge_base(repo, base_commit.id, head_commit.id)
+                if merge_base_oid is None:
                     raise ConflictError(
                         "git_unrelated_histories",
                         f"No common ancestor between '{base_ref}' and '{head_ref}'; "
                         "refusing invalid three-dot diff.",
                     )
-                if len(bases) > 1:
-                    raise ConflictError(
-                        "criss_cross_merge_ambiguous",
-                        "Multiple merge bases detected; refusing ambiguous three-dot diff.",
-                    )
-                merge_base_oid = bases[0]
                 base_files: dict[str, tuple[int, ObjectID]] = {}
                 mb_obj = repo.object_store[merge_base_oid]
                 if isinstance(mb_obj, Commit):

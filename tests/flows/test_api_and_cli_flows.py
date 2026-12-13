@@ -30,6 +30,7 @@ from sourdough.security.crypto import (
     sign_ed25519,
     verify_ed25519,
 )
+from sourdough.security.idempotency import insert_idempotency_key_once
 from tests.fakes.llm import ScriptedLlmGateway
 from tests.fakes.sandbox import InProcessSandboxProvider
 
@@ -413,16 +414,18 @@ def test_full_sovereign_api_lifecycle_stepup_webhook_and_import_rotation(
         wh_ts = str(int(clock.now_utc().timestamp()))
         wh_path = f"/api/v1/companies/{cid}/connectors/{conn_id}/webhook"
 
-        def _deliver(detail: str) -> httpx.Response:
-            body = json.dumps({"detail": detail, "echo": webhook_secret}).encode("utf-8")
+        def _deliver(event: dict[str, str], timestamp: str = wh_ts) -> httpx.Response:
+            body = json.dumps({**event, "echo": webhook_secret}).encode("utf-8")
             signature = hmac.new(
-                webhook_secret.encode("ascii"), f"{wh_ts}.".encode("ascii") + body, hashlib.sha256
+                webhook_secret.encode("ascii"),
+                f"{timestamp}.".encode("ascii") + body,
+                hashlib.sha256,
             ).hexdigest()
             response = tc.post(
                 wh_path,
                 content=body,
                 headers={
-                    "X-Sourdough-Webhook-Timestamp": wh_ts,
+                    "X-Sourdough-Webhook-Timestamp": timestamp,
                     "X-Sourdough-Webhook-Signature": f"sha256={signature}",
                 },
             )
@@ -430,16 +433,37 @@ def test_full_sovereign_api_lifecycle_stepup_webhook_and_import_rotation(
             assert isinstance(response, httpx.Response)
             return response
 
-        details = ("Order A for two loaves", "Correction to A for three", "Order B for one")
+        order = {"specversion": "1.0", "source": "/store", "id": "1", "type": "order"}
+        details = (
+            {**order, "detail": "Order A for two loaves"},
+            {**order, "id": "2", "detail": "Correction to A for three"},
+            {**order, "source": "/branch", "detail": "Order B for one"},
+            {"detail": "Legacy notification", "id": "1"},
+        )
         delivery = _deliver(details[0])
         first = delivery.json()
         assert len(first["task_ids"]) == 1
         assert first["coalesced_trigger_ids"] == []
-        assert _deliver(details[0]).json()["duplicate"] is True
+        # Retries of the same event may be signed again and serialized differently.
+        retry = dict(reversed(details[0].items()))
+        assert _deliver(retry, str(int(wh_ts) - 1)).json()["duplicate"] is True
         for detail in details[1:]:
             result = _deliver(detail).json()
             assert result["task_ids"] == []
             assert result["coalesced_trigger_ids"] == [trigger_id]
+        assert _deliver(details[-1]).json()["duplicate"] is True
+        # Accept an exact retry of an event admitted before producer IDs were recognized.
+        prior = {**order, "id": "previous"}
+        raw = json.dumps({**prior, "echo": webhook_secret}).encode("utf-8")
+        delivery_key = hashlib.sha256(f"{conn_id}:{wh_ts}:".encode("ascii") + raw).hexdigest()
+        mounted = node.get_mounted_company(cid)
+        assert mounted is not None
+        with mounted.db.write_tx() as tx:
+            assert insert_idempotency_key_once(
+                tx, scope_kind="webhook", dedupe_key=delivery_key, ttl_seconds=86_400, clock=clock
+            )
+        assert _deliver(prior).json()["duplicate"] is True
+        assert _deliver(prior, str(int(wh_ts) - 1)).json()["duplicate"] is True
         r_wh_bad = tc.post(
             wh_path,
             content=delivery.request.content,
@@ -491,7 +515,7 @@ def test_full_sovereign_api_lifecycle_stepup_webhook_and_import_rotation(
                     "trigger_id": trigger_id,
                     "source": "alerts",
                     "received_at": format_utc(clock.now_utc()),
-                    "body": json.dumps({"detail": detail, "echo": REDACTED_TOKEN}),
+                    "body": json.dumps({**detail, "echo": REDACTED_TOKEN}),
                     "delivered_task_id": None,
                 }
                 for detail in details

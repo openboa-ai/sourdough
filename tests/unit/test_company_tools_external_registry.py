@@ -275,21 +275,22 @@ def _setup_env(
     return deps, ctx, sbx
 
 
-def test_registry_registers_all_29_tools_and_enforces_scope_allowlists(tmp_path: Path) -> None:
-    """Registry exposes exact 29 tools with strict scope allowlists and valid FindingKind schema."""
+def test_registry_registers_all_31_tools_and_enforces_scope_allowlists(tmp_path: Path) -> None:
+    """Registry exposes exact 31 tools with strict scope allowlists and valid FindingKind schema."""
     deps, _ctx, _sbx = _setup_env(tmp_path)
     try:
         reg = build_company_tool_registry(deps)
-        assert len(reg.tools) == 29
+        assert len(reg.tools) == 31
         std_names = {t.name for t in reg.for_scope("standard")}
         ro_names = {t.name for t in reg.for_scope("read_only")}
         blind_names = {t.name for t in reg.for_scope("workspace_blind")}
 
         assert "web_search" not in std_names
         assert "web_search" in blind_names
-        assert "task_input_read" in std_names
-        assert "task_input_read" not in ro_names
-        assert "task_input_read" not in blind_names
+        owner_only = {"workspace_write", "workspace_sync_main", "task_input_read", "finding_query"}
+        assert owner_only <= std_names
+        assert owner_only.isdisjoint(ro_names)
+        assert owner_only.isdisjoint(blind_names)
         assert "workspace_write" in std_names
         assert "workspace_write" not in ro_names
         assert "workspace_read" not in blind_names

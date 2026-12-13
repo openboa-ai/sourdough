@@ -23,6 +23,22 @@ Sourdough replaces rigid workflow engines and polling daemons with **three gener
 
 ---
 
+### Availability and initiative
+
+An Agent can receive work at any hour. Connect a source to its owner once. The
+first publication can reach an empty queue through the same event subscription
+as later changes. The subscription needs no operating schedule, Task title or
+instructions. An event title can label a feed. Without a description, the Agent uses its role and
+`COMPANY.md` to decide whether any action is worthwhile. It can finish unchanged.
+Only a separate Agent decision can create follow-up work or request a timer.
+
+A bare Git commit, a recorded Finding or a running supervisor does not start an
+operating Task. A source must publish its signal. The [webhook contract](../reference/api-and-cli.md) distinguishes stable source
+identities from duplicate deliveries.
+Changes from the Agent's own work do not feed back into the event source
+automatically. Recurring jobs require explicit configuration. Learning keeps
+its separate new-outcome check.
+
 ## 2. Priority Lanes & Backpressure
 
 | Lane | Priority | Workloads | Preemption & Scheduling Rule |

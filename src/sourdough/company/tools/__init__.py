@@ -18,6 +18,7 @@ from sourdough.company.tools.sessions import (
 )
 from sourdough.company.tools.tasks import (
     AgentListTool,
+    FindingQueryTool,
     TaskCancelTool,
     TaskCompleteTool,
     TaskCreateTool,
@@ -40,6 +41,7 @@ from sourdough.company.tools.workspace import (
     WorkspaceListTool,
     WorkspaceReadTool,
     WorkspaceSearchTool,
+    WorkspaceSyncMainTool,
     WorkspaceWriteTool,
 )
 
@@ -50,6 +52,7 @@ __all__ = (
     "CompanyToolDependencies",
     "ExternalExecutor",
     "ExternalGatewayTool",
+    "FindingQueryTool",
     "FindingRecordTool",
     "ProposalRequestTool",
     "SandboxExecTool",
@@ -72,6 +75,7 @@ __all__ = (
     "WorkspaceListTool",
     "WorkspaceReadTool",
     "WorkspaceSearchTool",
+    "WorkspaceSyncMainTool",
     "WorkspaceWriteTool",
     "build_company_tool_registry",
 )

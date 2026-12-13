@@ -55,6 +55,7 @@ from sourdough.security.gateway import (
 )
 from sourdough.security.gateway_egress import canonicalize_http_connector_path
 from sourdough.security.idempotency import (
+    get_active_idempotency_key,
     insert_idempotency_key_once,
 )
 
@@ -624,6 +625,16 @@ def _parse_json_payload(raw_body: bytes) -> dict[str, object] | None:
     return dict(parsed) if isinstance(parsed, dict) else None
 
 
+def _event_key(connector_id: str, payload: Mapping[str, object] | None) -> str | None:
+    """Identify a structured event by its signed source and producer-assigned ID."""
+    if payload and payload.get("specversion") == "1.0":
+        source, event_id, kind = (payload.get(k) for k in ("source", "id", "type"))
+        if all(isinstance(v, str) and v.strip() for v in (source, event_id, kind)):
+            identity = json.dumps([connector_id, source, event_id], ensure_ascii=True)
+            return hashlib.sha256(identity.encode("ascii")).hexdigest()
+    return None
+
+
 async def _read_bounded_webhook_body(request: Request, *, max_bytes: int) -> bytes:
     buf = bytearray()
     async for chunk in request.stream():
@@ -659,9 +670,12 @@ async def post_connector_webhook(
         shared_secret=secret_val,
         now_epoch=int(node.clock.now_utc().timestamp()),
     )
-    dedupe = hashlib.sha256(f"{connector_id}:{verified_ts}:".encode("ascii") + raw_body).hexdigest()
     raw_text = raw_body.decode("utf-8", errors="replace")
     parsed_payload = _parse_json_payload(raw_body)
+    delivery = hashlib.sha256(
+        f"{connector_id}:{verified_ts}:".encode("ascii") + raw_body
+    ).hexdigest()
+    event = _event_key(connector_id, parsed_payload)
     git_ctx = prepare_task_creation_git_context(mounted.git, company_id=company_id)
     with mounted.db.write_tx() as tx:
         _revalidate_webhook_auth_in_tx(
@@ -673,11 +687,19 @@ async def post_connector_webhook(
         fresh = insert_idempotency_key_once(
             tx,
             scope_kind="webhook",
-            dedupe_key=dedupe,
+            dedupe_key=event or delivery,
             ttl_seconds=86_400,
             clock=node.clock,
         )
-        if not fresh:
+        # A retry across an upgrade can have only a delivery receipt. Keep the new
+        # identity claim as well so subsequent retries can be signed at another time.
+        if not fresh or (
+            event is not None
+            and get_active_idempotency_key(
+                tx, scope_kind="webhook", dedupe_key=delivery, clock=node.clock
+            )
+            is not None
+        ):
             return JSONResponse(status_code=202, content={"accepted": True, "duplicate": True})
         trigs = _iter_active_connector_event_triggers(tx, connector_id=connector_id)
         body = mounted.scrubber.scrub_text(raw_text) if trigs else ""

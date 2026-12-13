@@ -34,7 +34,7 @@ from sourdough.foundation.types import (
     canonical_json_dumps,
 )
 from sourdough.platform.sovereignty import get_company
-from sourdough.runtime.context import assemble_session_messages, resolve_pinned_main
+from sourdough.runtime.context import WorkSnapshot, assemble_session_messages, resolve_pinned_main
 from sourdough.runtime.runner_helpers import (
     CommittedLlmTurn,
     PreparedTurn,
@@ -305,7 +305,7 @@ type _TurnSnapshot = tuple[
     str,
     str,
     str,
-    AgentPolicy,
+    WorkSnapshot | None,
     tuple[SessionEventRecord, ...],
     tuple[ConnectorRecord, ...],
     tuple[ProposalRecord, ...],
@@ -324,15 +324,33 @@ def _read_turn_snapshot(
         ses = get_session(ro, session_id)
         if ses.status != "running" or ses.lease_epoch != lease_epoch:
             return SessionYield(kind="paused", session_id=session_id, reason="lease_lost")
+        work = None
         if ses.parent_session_id is None:
             owner_row = ro.fetchone(
-                "SELECT owner_agent_id FROM tasks WHERE task_id = ?;", (ses.task_id,)
+                "SELECT owner_agent_id, review_branch, base_commit_sha, "
+                "EXISTS(SELECT 1 FROM tasks WHERE status NOT IN ('done', 'cancelled') "
+                "AND task_id != ?) AS other_work, "
+                # A bounded hint. Older open findings stay available through finding_query.
+                "EXISTS(SELECT 1 FROM (SELECT status FROM findings ORDER BY updated_at DESC "
+                "LIMIT 32) WHERE status='open') AS recent_open "
+                "FROM tasks WHERE task_id=?;",
+                (ses.task_id, ses.task_id),
             )
             if owner_row is None or str(owner_row["owner_agent_id"]) != ses.agent_id:
                 return "task_owner_changed"
+            if (
+                ses.isolation_scope == "standard"
+                and not ses.fresh_context
+                and owner_row["review_branch"] is None
+            ):
+                base = owner_row["base_commit_sha"]
+                work = WorkSnapshot(
+                    base_commit_sha=str(base) if base else None,
+                    other_work=bool(owner_row["other_work"]),
+                    recent_open_findings=bool(owner_row["recent_open"]),
+                )
         agt_row = ro.fetchone(
-            "SELECT slug, role_summary, model_preference, policy_json, status "
-            "FROM agents WHERE agent_id = ?;",
+            "SELECT slug, role_summary, model_preference, status FROM agents WHERE agent_id = ?;",
             (ses.agent_id,),
         )
         if agt_row is None or str(agt_row["status"]) != "active":
@@ -342,7 +360,7 @@ def _read_turn_snapshot(
             str(agt_row["slug"]),
             str(agt_row["role_summary"] or ""),
             ses.model_override or str(agt_row["model_preference"]),
-            AgentPolicy.model_validate_json(str(agt_row["policy_json"])),
+            work,
             list_all_session_events(ro, session_id=session_id),
             list_connectors(ro).items,
             list_recent_taste_precedents(ro, limit=config.max_recent_proposals).items,
@@ -536,7 +554,7 @@ async def prepare_turn_and_reserve(
         agent_slug,
         agent_role_summary,
         model,
-        _snap_policy,
+        work,
         events,
         connectors_snap,
         props,
@@ -549,6 +567,7 @@ async def prepare_turn_and_reserve(
     )
     messages = assemble_session_messages(
         pinned_main_sha=company_ref,
+        work=work,
         company_id=company_id,
         session=ses,
         agent_slug=agent_slug,

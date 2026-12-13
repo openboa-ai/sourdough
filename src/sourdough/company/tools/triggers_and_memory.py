@@ -835,7 +835,7 @@ class FindingRecordTool(BaseCompanyTool):
                 clock=self.deps.clock,
                 scrubber=self.deps.scrubber,
             )
-            return {"finding_id": fnd.finding_id, "kind": fnd.kind}
+            return {"finding_id": fnd.finding_id, "kind": fnd.kind, "task_created": False}
 
         return _run_atomic_tool(self.deps, ctx=ctx, tool_name=self._name, mutate=_mutate)
 

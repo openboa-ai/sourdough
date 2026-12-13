@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from types import EllipsisType
 from typing import TYPE_CHECKING, Final
@@ -314,6 +315,29 @@ def _company_snapshot(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class WorkSnapshot:
+    """Data-free hints from the owning session's read snapshot."""
+
+    base_commit_sha: str | None
+    other_work: bool
+    recent_open_findings: bool
+
+    def notice(self, now: str, main: str | None) -> str:
+        """Point to available evidence without treating observations as instructions."""
+        parts = [f"Company time {now}"]
+        if self.other_work:
+            parts.append("Other unfinished tasks: task_query")
+        if self.recent_open_findings:
+            parts.append("Open findings: finding_query")
+        if self.base_commit_sha and main and self.base_commit_sha != main:
+            parts.append(
+                "Main changed since task start. Branch results may differ. "
+                "workspace_sync_main updates your draft with current main."
+            )
+        return "\n" + " · ".join(parts)
+
+
 def _resource_meter_message(session: SessionRecord, snapshot: str = "") -> LlmMessage:
     meter = (
         f"[Resource Meter] turn={session.turn_count} "
@@ -339,6 +363,7 @@ def assemble_session_messages(
     now_utc_iso: str,
     active_adapter_kind: str | None = None,
     pinned_main_sha: str | EllipsisType | None = ...,
+    work: WorkSnapshot | None = None,
 ) -> tuple[LlmMessage, ...]:
     """Assemble a turn, resolving main only when the caller omitted its snapshot."""
     if session.isolation_scope == "workspace_blind":
@@ -423,7 +448,8 @@ def assemble_session_messages(
     snapshot = _company_snapshot(
         git, company_id, pinned_main_sha, () if session.fresh_context else events
     )
-    messages.append(_resource_meter_message(session, snapshot))
+    notice = work.notice(now_utc_iso, pinned_main_sha) if work else ""
+    messages.append(_resource_meter_message(session, notice + snapshot))
     return tuple(messages)
 
 
