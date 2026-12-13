@@ -113,6 +113,7 @@ class MergeGateService:
             sandbox=sandbox,
             config=config,
             clock=clock,
+            scrubber=self._scrubber,
         )
         self._fulfiller = GatedMergeFulfiller(
             company_id=company_id,

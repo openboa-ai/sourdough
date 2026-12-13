@@ -10,6 +10,7 @@ from sourdough.company.tasks import (
     require_settled_publication,
     restore_submitted_task_metadata,
 )
+from sourdough.foundation.scrubbing import SecretScrubber
 from sourdough.runtime.continuity_store import (
     get_task_publication,
     mark_task_publication_settled,
@@ -23,7 +24,6 @@ from sourdough.runtime.sessions import (
 if TYPE_CHECKING:
     from sourdough.company.task_attestations import TaskRecord
     from sourdough.foundation.clock import Clock
-    from sourdough.foundation.scrubbing import SecretScrubber
     from sourdough.platform.db.runtime import SqlWriteHandle
 
 __all__ = (
@@ -80,6 +80,49 @@ def _carry_inputs(
             return
 
 
+def _clean_excerpt(text: str, scrubber: SecretScrubber, *, limit: int = 240) -> str:
+    cleaned = scrubber.scrub_text(text)
+    compact = " ".join(cleaned.split())
+    if len(compact) <= limit:
+        return compact
+    return compact[: limit - 3].rstrip() + "..."
+
+
+def _successor_opening_text(
+    *,
+    origin_task_id: str,
+    commit_sha: str,
+    next_task_id: str,
+    submitted_title: str,
+    submitted_description: str,
+    current_title: str,
+    current_description: str,
+    edited: bool,
+    scrubber: SecretScrubber | None,
+) -> str:
+    active_scrubber = scrubber or SecretScrubber()
+    lines = [
+        (
+            f"Task {origin_task_id} was published at {commit_sha}. "
+            "Consider the following changes against that result. "
+            f"Read the current assignment with task_query(task_id='{next_task_id}')."
+        )
+    ]
+    sub_title = _clean_excerpt(submitted_title, active_scrubber, limit=120)
+    sub_desc = _clean_excerpt(submitted_description, active_scrubber, limit=240)
+    cur_title = _clean_excerpt(current_title, active_scrubber, limit=120)
+    cur_desc = _clean_excerpt(current_description, active_scrubber, limit=240)
+    if edited and (cur_title != sub_title or cur_desc != sub_desc):
+        pub_line = f"Published assignment: {sub_title}" + (f" — {sub_desc}" if sub_desc else "")
+        cur_line = f"Updated assignment ({next_task_id}): {cur_title}" + (
+            f" — {cur_desc}" if cur_desc else ""
+        )
+        lines.extend((pub_line, cur_line))
+    elif sub_title:
+        lines.append(f"Published assignment: {sub_title}")
+    return "\n".join(lines)
+
+
 def settle_publication_inputs(
     tx: SqlWriteHandle,
     *,
@@ -106,7 +149,8 @@ def settle_publication_inputs(
     )
     if late is None or int(late["late_count"] or 0) == 0:
         return
-    if late["edited"]:
+    was_edited = bool(late["edited"])
+    if was_edited:
         restore_submitted_task_metadata(
             tx,
             task_id=task.task_id,
@@ -134,10 +178,16 @@ def settle_publication_inputs(
         if task_has_untrusted_external(tx, task.task_id)
         else "internal_workspace",
         payload={
-            "text": (
-                f"Task {task.task_id} was published at {commit_sha}. "
-                "Consider the following changes against that result. "
-                f"Read the current assignment with task_query(task_id='{next_id}')."
+            "text": _successor_opening_text(
+                origin_task_id=task.task_id,
+                commit_sha=commit_sha,
+                next_task_id=next_id,
+                submitted_title=pub.submitted_title,
+                submitted_description=pub.submitted_description,
+                current_title=task.title,
+                current_description=task.description,
+                edited=was_edited,
+                scrubber=scrubber,
             )
         },
         clock=clock,

@@ -293,3 +293,141 @@ def test_diff_gate_evaluates_single_agent_peer_escalation_and_protected_paths(
             assert fallback_receipt.coverage_complete is False
     finally:
         db.close()
+
+
+def test_format_check_failure_output_preserves_stdout_clips_and_scrubs() -> None:
+    """Standing check failure details must preserve stdout-only errors, clip head+tail, & scrub."""
+    from sourdough.company.merge_gated_fulfillment import format_check_failure_output
+    from sourdough.foundation.scrubbing import SecretScrubber
+
+    scrubber = SecretScrubber()
+    scrubber.register("top-secret-token-987654")
+
+    # 1. stdout-only diagnostics (e.g., pytest/mypy) are preserved and scrubbed.
+    out_only = format_check_failure_output(
+        stderr="",
+        stdout="FAILED tests/test_ops.py::test_dispatch - bearer top-secret-token-987654\n",
+        scrubber=scrubber,
+    )
+    assert "FAILED tests/test_ops.py::test_dispatch" in out_only
+    assert "top-secret-token-987654" not in out_only
+
+    # 2. Combined stderr + stdout includes both streams clearly.
+    both = format_check_failure_output(
+        stderr="RuntimeWarning: slow profile",
+        stdout="AssertionError: expected 135 got 101",
+        scrubber=scrubber,
+    )
+    assert "stderr: RuntimeWarning: slow profile" in both
+    assert "stdout: AssertionError: expected 135 got 101" in both
+
+    # 3. Long output retains both opening error header and closing summary line.
+    long_out = "HEADER_FAIL_LINE\n" + ("x" * 1200) + "\nFINAL_SUMMARY_1_FAILED"
+    clipped = format_check_failure_output(stderr="", stdout=long_out, scrubber=scrubber)
+    assert len(clipped) <= 800
+    assert "HEADER_FAIL_LINE" in clipped
+    assert "FINAL_SUMMARY_1_FAILED" in clipped
+
+    # 4. Empty streams render honestly rather than blank trailing colon.
+    assert format_check_failure_output(stderr="  \n", stdout="", scrubber=scrubber) == "(no output)"
+
+    # 5. Small/negative max_chars never exceed bound; unused stderr budget flows into stdout.
+    assert (
+        format_check_failure_output(stderr="err", stdout="out", scrubber=scrubber, max_chars=0)
+        == ""
+    )
+    assert (
+        format_check_failure_output(stderr="err", stdout="out", scrubber=scrubber, max_chars=-5)
+        == ""
+    )
+    for cap in (5, 19, 40, 82):
+        bounded = format_check_failure_output(
+            stderr="E" * 60, stdout="O" * 60, scrubber=scrubber, max_chars=cap
+        )
+        assert len(bounded) <= cap
+    reallocated = format_check_failure_output(
+        stderr="warn: 1 line", stdout="A" * 600, scrubber=scrubber, max_chars=800
+    )
+    assert len(reallocated) <= 800
+    assert reallocated.count("A") == 600
+
+
+async def test_standing_check_runner_reports_scrubbed_stdout_only_failure(
+    tmp_path: pathlib.Path,
+) -> None:
+    """End-to-end StandingCheckRunner surfaces scrubbed stdout diagnostics when stderr is empty."""
+    from contextlib import closing
+    from decimal import Decimal
+
+    from sourdough.company.merge_gated_fulfillment import StandingCheckRunner
+    from sourdough.foundation.ports import ExecResult
+    from sourdough.foundation.scrubbing import SecretScrubber
+    from sourdough.foundation.types import CancellationToken
+    from tests.unit.test_company_use_cases_monitor import _bootstrap, _StubSbx
+
+    class _StdoutFailSbx(_StubSbx):
+        async def exec(self, *_args: object, **_kwargs: object) -> ExecResult:
+            return ExecResult(
+                1,
+                "FAILED_STDOUT_CHECK secret-check-value-9999\n",
+                "",
+                False,
+                False,
+                Decimal("0.1"),
+            )
+
+    cid, clock, cfg, db, git, _, _, _, _, _, _, agent = _bootstrap(tmp_path)
+    scrubber = SecretScrubber(["secret-check-value-9999"])
+    with closing(db):
+        main0 = git.head_sha(cid, "main")
+        assert main0 is not None
+        checks_json = (
+            b'{"checks":[{"name":"stdout_only","argv":["pytest"],"path_globs":["workspace/**"]}]}'
+        )
+        main1 = git.commit_tree(
+            cid,
+            "main",
+            main0,
+            (FileChange(path=".sourdough/checks.json", content=checks_json),),
+            author_name="Owner",
+            author_email="o@local",
+            message="add stdout-only standing check",
+        )
+        git.create_branch(cid, "task/tsk_chk", main1)
+        git.commit_tree(
+            cid,
+            "task/tsk_chk",
+            main1,
+            (FileChange(path="workspace/out.txt", content=b"draft\n"),),
+            author_name="Ops",
+            author_email="ops@local",
+            message="draft",
+        )
+        runner = StandingCheckRunner(
+            company_id=cid,
+            db=db,
+            git=git,
+            sandbox=_StdoutFailSbx(),
+            config=cfg,
+            clock=clock,
+            scrubber=scrubber,
+        )
+        res = await runner.run_standing_checks(
+            pinned_main_sha=main1,
+            branch_ref="task/tsk_chk",
+            changed_paths=("workspace/out.txt",),
+            sandbox_image="python:3.14-slim",
+            task_id="tsk_chk",
+            session_id="ses_chk",
+            agent_id=agent,
+            company_policy=CompanyPolicy(),
+            agent_policy=AgentPolicy(),
+            trace_id="trc_chk",
+            cancel_token=CancellationToken(),
+            bypass_operating_budget=True,
+        )
+        assert res.checks_run == 1
+        assert res.checks_passed == 0
+        assert res.failed_check is not None
+        assert "FAILED_STDOUT_CHECK" in res.failed_check
+        assert "secret-check-value-9999" not in res.failed_check

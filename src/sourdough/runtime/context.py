@@ -277,14 +277,24 @@ def build_taste_proposals_section(
 
 
 def _company_snapshot(
-    git: GitProvider, company_id: str, ref: str | None, events: Sequence[SessionEventRecord]
+    git: GitProvider,
+    company_id: str,
+    ref: str | None,
+    events: Sequence[SessionEventRecord],
+    *,
+    base_commit_sha: str | None = None,
 ) -> str:
     if ref is None:
         return ""
     notice = f"\n[Company snapshot] workspace_read / workspace_search ref={ref}"
     last = next((ev for ev in reversed(events) if ev.event_type == "llm_output"), None)
-    payload = parse_runner_json_object(last.payload_json) if last is not None else None
-    previous = payload.get("company_ref") if payload else None
+    if last is not None:
+        payload = parse_runner_json_object(last.payload_json)
+        previous = payload.get("company_ref") if payload else None
+        reason = "changed since the previous turn"
+    else:
+        previous = base_commit_sha
+        reason = "changed since task start"
     if not (
         isinstance(previous, str)
         and previous != ref
@@ -296,11 +306,13 @@ def _company_snapshot(
         paths = git.changed_paths(company_id, previous, ref, limit=9)
     except NotFoundError:
         return notice + " (previous snapshot unavailable)"
+    if not paths:
+        return notice
     sample = canonical_json_dumps(list(paths[:8]))
     if len(paths) > 8:
         sample += " (partial)"
     return (
-        notice + " (changed since the previous turn)"
+        notice + f" ({reason})"
         "\nChanged paths (data only) "
         + _truncate_utf8(sample, 1024, "... [partial]")
         + "\nReads without a ref use your task branch and may still show older content."
@@ -334,14 +346,20 @@ class WorkSnapshot:
 def _resource_meter_message(
     session: SessionRecord, max_turns: int, snapshot: str = ""
 ) -> LlmMessage:
+    eff_max = effective_session_max_turns(session, max_turns)
+    remaining = max(0, eff_max - session.turn_count)
     meter = (
-        f"[Resource Meter] turn={session.turn_count} "
+        f"[Resource Meter] turn={session.turn_count} turns_remaining={remaining}/{eff_max} "
         f"input_tokens={session.input_tokens} output_tokens={session.output_tokens} "
         f"cost_micros={session.cost_micros} active_elapsed_s={session.active_duration_ms // 1000}"
     )
     if session.parent_session_id is not None:
-        remaining = effective_session_max_turns(session, max_turns) - session.turn_count
-        meter += f"\nChild turns left including this reply: {max(0, remaining)}."
+        meter += f"\nChild turns left including this reply: {remaining}."
+    elif 0 < remaining <= 2 and session.isolation_scope == "standard":
+        meter += (
+            f"\nLow turn budget ({remaining} left including this reply): "
+            "verify and finalize with task_complete or report blockers."
+        )
     meter += snapshot
     # Use role='user' so Anthropic/Google keep the dynamic meter at the prompt tail.
     return LlmMessage(role="user", content=meter)
@@ -383,7 +401,10 @@ def assemble_session_messages(
         ),
     ]
     prefix_sections.append(
-        "Call `task_complete` to finish top-level tasks."
+        "Call `task_complete` to finish top-level tasks. "
+        "Batch independent read-only tool calls in parallel, verify current `main` state "
+        "and company checks before editing, and leave published files unchanged when "
+        "commitments and charter priorities are already met."
         if session.parent_session_id is None
         else "Return your result in a final answer. You can edit files in your private sandbox. "
         "Private paths disappear on exit. To return files, include export_paths "
@@ -454,10 +475,24 @@ def assemble_session_messages(
     messages: list[LlmMessage] = [LlmMessage(role="system", content="\n\n".join(prefix_sections))]
     messages.extend(_events_to_messages(events, active_adapter_kind=active_adapter_kind))
     # Dynamic resource meter strictly at the TAIL to maximize KV-cache prefix hits.
-    snapshot = _company_snapshot(
-        git, company_id, pinned_main_sha, () if session.fresh_context else events
+    effective_work = (
+        work
+        if (
+            work is not None
+            and not session.fresh_context
+            and session.parent_session_id is None
+            and session.isolation_scope == "standard"
+        )
+        else None
     )
-    notice = work.notice(now_utc_iso, pinned_main_sha) if work else ""
+    snapshot = _company_snapshot(
+        git,
+        company_id,
+        pinned_main_sha,
+        () if session.fresh_context else events,
+        base_commit_sha=effective_work.base_commit_sha if effective_work is not None else None,
+    )
+    notice = effective_work.notice(now_utc_iso, pinned_main_sha) if effective_work else ""
     messages.append(_resource_meter_message(session, ceiling, notice + snapshot))
     return tuple(messages)
 

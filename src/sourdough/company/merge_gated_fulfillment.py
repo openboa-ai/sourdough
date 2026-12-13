@@ -75,6 +75,47 @@ class StandingCheckRunResult:
     budget_outcome: BudgetReservationOutcome | None = None
 
 
+def _excerpt_text(text: str, limit: int) -> str:
+    """Keep both head and tail when clipping long check output so errors and summaries survive."""
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    if limit <= 16:
+        return text[:limit]
+    marker = "\n...\n"
+    head = (limit - len(marker)) // 2
+    tail = limit - len(marker) - head
+    return text[:head].rstrip() + marker + text[-tail:].lstrip()
+
+
+def format_check_failure_output(
+    stderr: str,
+    stdout: str,
+    scrubber: SecretScrubber,
+    *,
+    max_chars: int = 800,
+) -> str:
+    """Return scrubbed, bounded failure diagnostics (`<= max_chars`) from stderr and/or stdout."""
+    if max_chars <= 0:
+        return ""
+    err = scrubber.scrub_text(stderr).strip()
+    out = scrubber.scrub_text(stdout).strip()
+    if err and out:
+        overhead = len("stderr:  | stdout: ")
+        if max_chars > overhead:
+            avail = max_chars - overhead
+            err_cap = min(len(err), max(avail // 2, avail - len(out)))
+            out_cap = avail - err_cap
+            return f"stderr: {_excerpt_text(err, err_cap)} | stdout: {_excerpt_text(out, out_cap)}"
+        return _excerpt_text(err, max_chars)
+    if err:
+        return _excerpt_text(err, max_chars)
+    if out:
+        return _excerpt_text(out, max_chars)
+    return "(no output)"[:max_chars]
+
+
 class StandingCheckRunner:
     """Executes pinned-main `.sourdough/checks.json` inside air-gapped check-only sandboxes."""
 
@@ -87,6 +128,7 @@ class StandingCheckRunner:
         sandbox: SandboxProvider,
         config: RuntimeConfig,
         clock: Clock,
+        scrubber: SecretScrubber | None = None,
     ) -> None:
         """Initialize pinned-main standing-check runner for one mounted company."""
         self._company_id = company_id
@@ -95,6 +137,7 @@ class StandingCheckRunner:
         self._sandbox = sandbox
         self._config = config
         self._clock = clock
+        self._scrubber = scrubber or SecretScrubber()
         self._active_check_sandboxes: set[str] = set()
         self._active_check_tokens: set[CancellationToken] = set()
 
@@ -378,12 +421,11 @@ class StandingCheckRunner:
                     detail_tag = ", timed out" if res.timed_out else ""
                     if res.cancelled:
                         detail_tag += ", cancelled"
+                    detail = format_check_failure_output(res.stderr, res.stdout, self._scrubber)
                     return StandingCheckRunResult(
                         executed,
                         passed,
-                        failed_check=(
-                            f"{chk.name} (exit={res.exit_code}{detail_tag}): {res.stderr[:400]}"
-                        ),
+                        failed_check=f"{chk.name} (exit={res.exit_code}{detail_tag}): {detail}",
                         watched_globs=tuple(watched_globs),
                         has_global=has_global,
                     )
