@@ -42,6 +42,7 @@ SessionYieldKind = Literal[
     "rolled_over",
 ]
 
+type TaskCompletionRecovery = Callable[[SessionRecord, str, str], Awaitable[bool]]
 type PostCommitTeardownHook = Callable[[str], Awaitable[None]]
 type ApprovedExternalDispatcher = Callable[
     [ToolContext, str, str, JsonObject], Awaitable[JsonObject]

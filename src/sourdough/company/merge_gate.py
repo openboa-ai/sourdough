@@ -12,6 +12,7 @@ from sourdough.company.merge_checks import (
     evaluate_diff_gates_with_handle,
     find_merge_commit_complete,
     paths_overlap_or_touch_checks,
+    validate_artifact_refs,
 )
 from sourdough.company.merge_gated_fulfillment import (
     GatedMergeFulfiller,
@@ -25,8 +26,8 @@ from sourdough.company.merge_settlement import (
     restore_workspace_tree,
     undo_task_merge,
 )
-from sourdough.company.task_control import _load_persisted_merge_gate_receipt
-from sourdough.company.tasks import TaskRecord, get_task
+from sourdough.company.task_control import _resolve_recovered_merge_receipt
+from sourdough.company.tasks import TaskRecord, WaitOutput, get_task
 from sourdough.foundation.clock import Clock, format_utc
 from sourdough.foundation.errors import ConflictError
 from sourdough.foundation.scrubbing import SecretScrubber
@@ -75,6 +76,7 @@ class MergeGateService:
         self._clock = clock
         self._scrubber = scrubber or SecretScrubber()
         self._blob_store = blob_store
+        self._wait_output = WaitOutput(config, blob_store, company_id)
         self._check_runner = StandingCheckRunner(
             company_id=company_id,
             db=db,
@@ -251,10 +253,18 @@ class MergeGateService:
         artifact_refs: Sequence[ArtifactRef],
         trace_id: str,
         tool_call_id: str | None,
-        delete_branch: bool,
+        candidate_sha: str | None,
         cancel_token: CancellationToken | None,
     ) -> MergeGateOutcome:
         self._assert_not_cancelled(cancel_token)
+        validate_artifact_refs(
+            artifact_refs,
+            company_id=self._company_id,
+            git=self._git,
+            blob_store=self._blob_store,
+            commit_sha=task.base_commit_sha,
+            candidate_sha=candidate_sha,
+        )
         with self._db.read_conn() as ro:
             self._assert_live_owning_session(
                 ro, task=task, session_id=session_id, agent_id=agent_id, lease_epoch=lease_epoch
@@ -268,6 +278,11 @@ class MergeGateService:
             artifact_refs=tuple(artifact_refs),
             coverage_complete=True,
         )
+        if self._git.head_sha(self._company_id, task.git_branch) != candidate_sha:
+            raise ConflictError(
+                "git_cas_conflict", "The task branch changed during zero-diff verification."
+            )
+        self._assert_not_cancelled(cancel_token)
         _, sandboxes = commit_task_done_lease_independent(
             self._db,
             task=task,
@@ -280,51 +295,57 @@ class MergeGateService:
             expected_lease_epoch=lease_epoch,
             tool_call_id=tool_call_id,
             scrubber=self._scrubber,
-            blob_store=self._blob_store,
-            company_id=self._company_id,
+            wait_output=self._wait_output,
         )
         await self._destroy_sandboxes(sandboxes)
-        if delete_branch:
+        if (
+            candidate_sha is not None
+            and self._git.head_sha(self._company_id, task.git_branch) == candidate_sha
+        ):
             self._git.delete_branch(self._company_id, task.git_branch)
         return MergeGateOutcome(status="zero_diff", commit_sha=None, receipt=receipt)
+
+    async def recover_task_completion(
+        self, session: SessionRecord, tool_call_id: str, trace_id: str
+    ) -> bool:
+        """Settle only a proven merge. Never replay the agent's interrupted submission."""
+        result = await self._try_converge_already_landed_merge(
+            task_id=session.task_id,
+            session_id=session.session_id,
+            agent_id=session.agent_id,
+            recovered=True,
+            trace_id=trace_id,
+            tool_call_id=tool_call_id,
+        )
+        return result is not None
 
     async def _try_converge_already_landed_merge(
         self,
         *,
-        task: TaskRecord,
+        task_id: str,
         session_id: str,
         agent_id: str,
-        artifact_refs: Sequence[ArtifactRef],
         trace_id: str,
+        recovered: bool = False,
         tool_call_id: str | None = None,
     ) -> MergeGateOutcome | None:
+        # A committed merge survives pause and lease loss. Verify identity before scanning Git.
+        with self._db.read_conn() as ro:
+            task = get_task(ro, task_id)
+            self._assert_owning_session_identity(
+                ro, task=task, session_id=session_id, agent_id=agent_id
+            )
         already_landed = find_merge_commit_complete(
             self._git, self._company_id, task.task_id, task.base_commit_sha
         )
         if already_landed is None:
             return None
         with self._db.read_conn() as ro:
-            persisted = _load_persisted_merge_gate_receipt(
-                ro, task_id=task.task_id, merge_id=task.task_id
-            )
-        if persisted is not None:
-            receipt = persisted.model_copy(
-                update={
-                    "commit_sha": already_landed,
-                    "artifact_refs": persisted.artifact_refs or tuple(artifact_refs),
-                }
-            )
-        elif task.merge_receipt_json:
-            receipt = MergeReceipt.model_validate_json(task.merge_receipt_json).model_copy(
-                update={"commit_sha": already_landed}
-            )
-        else:
-            receipt = MergeReceipt(
-                checks_executed=0,
-                checks_passed=0,
-                commit_sha=already_landed,
-                artifact_refs=tuple(artifact_refs),
-                coverage_complete=False,
+            receipt = _resolve_recovered_merge_receipt(
+                ro,
+                task=task,
+                landed_sha=already_landed,
+                matched_proposal_id=None,
             )
         return await self._finalize_landed_autonomous_merge(
             task=task,
@@ -333,6 +354,7 @@ class MergeGateService:
             landed_sha=already_landed,
             receipt=receipt,
             trace_id=trace_id,
+            recovered=recovered,
             tool_call_id=tool_call_id,
         )
 
@@ -361,7 +383,7 @@ class MergeGateService:
                     artifact_refs=artifact_refs,
                     trace_id=trace_id,
                     tool_call_id=tool_call_id,
-                    delete_branch=False,
+                    candidate_sha=None,
                     cancel_token=cancel_token,
                 ),
                 None,
@@ -378,7 +400,7 @@ class MergeGateService:
                     artifact_refs=artifact_refs,
                     trace_id=trace_id,
                     tool_call_id=tool_call_id,
-                    delete_branch=True,
+                    candidate_sha=branch_head,
                     cancel_token=cancel_token,
                 ),
                 None,
@@ -475,6 +497,7 @@ class MergeGateService:
         landed_sha: str,
         receipt: MergeReceipt,
         trace_id: str,
+        recovered: bool = False,
         tool_call_id: str | None,
     ) -> MergeGateOutcome:
         final_receipt = receipt.model_copy(update={"commit_sha": landed_sha})
@@ -487,10 +510,10 @@ class MergeGateService:
             receipt=final_receipt,
             trace_id=trace_id,
             clock=self._clock,
+            recovered=recovered,
             tool_call_id=tool_call_id,
             scrubber=self._scrubber,
-            blob_store=self._blob_store,
-            company_id=self._company_id,
+            wait_output=self._wait_output,
         )
         await self._destroy_sandboxes(done_sandboxes)
         self._git.delete_branch(self._company_id, task.git_branch)
@@ -537,6 +560,7 @@ class MergeGateService:
                     config=self._config,
                     trace_id=trace_id,
                     clock=self._clock,
+                    wait_output=self._wait_output,
                     scrubber=self._scrubber,
                 )
             await self._destroy_sandboxes(sandboxes)
@@ -590,7 +614,7 @@ class MergeGateService:
                 artifact_refs=artifact_refs,
                 trace_id=trace_id,
                 tool_call_id=tool_call_id,
-                delete_branch=True,
+                candidate_sha=candidate_sha,
                 cancel_token=cancel_token,
             )
             return zero_out, 1
@@ -632,9 +656,16 @@ class MergeGateService:
             return check_fail, 1
 
         self._assert_not_cancelled(cancel_token)
+        artifact_paths = validate_artifact_refs(
+            artifact_refs,
+            company_id=self._company_id,
+            git=self._git,
+            blob_store=self._blob_store,
+            commit_sha=candidate_sha,
+        )
+        self._assert_not_cancelled(cancel_token)
         if self._git.head_sha(self._company_id, task.git_branch) != candidate_sha:
             return None, 1
-
         post_check_outcome, receipt, escalated_sandboxes = self._admit_post_check_merge_or_escalate(
             task=task,
             session_id=session_id,
@@ -665,6 +696,7 @@ class MergeGateService:
             expected_main_sha=pinned_main,
             candidate_sha=candidate_sha,
             diff=diff,
+            artifact_paths=artifact_paths,
             watched_globs=check_res.watched_globs,
             has_global_checks=check_res.has_global,
             message=f"Task {task.task_id}: {task.title}",
@@ -698,18 +730,10 @@ class MergeGateService:
         cancel_token: CancellationToken | None = None,
     ) -> MergeGateOutcome:
         """Execute unified Merge Gate inside `task_complete`."""
-        # Step 0a: Converge any already-landed merge on `main` BEFORE live execution preconditions
-        # (expired lease, paused company/agent, or child-task gates must never block recovery).
-        with self._db.read_conn() as ro:
-            initial_task = get_task(ro, task_id)
-            self._assert_owning_session_identity(
-                ro, task=initial_task, session_id=session_id, agent_id=agent_id
-            )
         converged = await self._try_converge_already_landed_merge(
-            task=initial_task,
+            task_id=task_id,
             session_id=session_id,
             agent_id=agent_id,
-            artifact_refs=artifact_refs,
             trace_id=trace_id,
             tool_call_id=tool_call_id,
         )
@@ -750,7 +774,7 @@ class MergeGateService:
                     artifact_refs=artifact_refs,
                     trace_id=trace_id,
                     tool_call_id=tool_call_id,
-                    delete_branch=False,
+                    candidate_sha=None,
                     cancel_token=cancel_token,
                 )
             outcome, used = await self._attempt_autonomous_merge_round(
@@ -942,6 +966,7 @@ class MergeGateService:
         expected_main_sha: str,
         candidate_sha: str,
         diff: GitDiffResult,
+        artifact_paths: tuple[str, ...],
         watched_globs: Sequence[str],
         has_global_checks: bool,
         message: str,
@@ -987,7 +1012,7 @@ class MergeGateService:
                 intervening = self._git.diff(self._company_id, cur_expected, new_main)
                 if paths_overlap_or_touch_checks(
                     intervening.changed_paths,
-                    diff.changed_paths,
+                    (*diff.changed_paths, *artifact_paths),
                     watched_globs,
                     has_global_checks=has_global_checks,
                 ):

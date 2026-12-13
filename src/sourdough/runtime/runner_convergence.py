@@ -7,12 +7,12 @@ from typing import TYPE_CHECKING
 import httpx
 
 from sourdough.foundation.clock import Clock, format_utc
-from sourdough.foundation.errors import ServiceUnavailableError, SourdoughError
+from sourdough.foundation.errors import SourdoughError
 from sourdough.foundation.ports import LlmToolCall, ToolContext
-from sourdough.foundation.types import JsonObject, MergeReceipt
 from sourdough.runtime.runner_helpers import (
     ApprovedExternalDispatcher,
     SessionYield,
+    TaskCompletionRecovery,
     find_unpaired_tool_calls,
     parse_runner_json_object,
 )
@@ -27,12 +27,9 @@ from sourdough.runtime.runner_revalidation import (
 from sourdough.runtime.sessions import (
     SessionRecord,
     append_session_event,
-    evaluate_waiting_session,
     get_session,
     list_all_session_events,
-    transition_session_terminal,
 )
-from sourdough.security.audit import append_audit_event
 from sourdough.security.gateway import (
     ExternalActionRecord,
     derive_external_idempotency_key,
@@ -46,35 +43,10 @@ if TYPE_CHECKING:
     from sourdough.foundation.config import RuntimeConfig
     from sourdough.foundation.ports import GitProvider
     from sourdough.foundation.scrubbing import SecretScrubber
-    from sourdough.foundation.types import CancellationToken
-    from sourdough.platform.db.runtime import CompanyDatabase, SqlWriteHandle
+    from sourdough.foundation.types import CancellationToken, JsonObject
+    from sourdough.platform.db.runtime import CompanyDatabase
 
 _MAX_EA_FALLBACK_ROWS = 256
-
-
-def find_landed_merge_sha(
-    git: GitProvider,
-    *,
-    company_id: str,
-    merge_id: str,
-    since_sha: str | None,
-) -> str | None:
-    """Paginate `main` history outside SQLite tx until merge found or `scan_complete == True`."""
-    cursor: str | None = None
-    seen_cursors: set[str] = set()
-    while True:
-        scan = git.find_merge_commit(company_id, merge_id, since_sha, cursor=cursor)
-        if scan.commit_sha is not None:
-            return scan.commit_sha
-        if scan.scan_complete:
-            return None
-        if scan.next_cursor is None or scan.next_cursor in seen_cursors:
-            raise ServiceUnavailableError(
-                "merge_scan_incomplete",
-                "GitProvider.find_merge_commit returned incomplete scan without continuation.",
-            )
-        seen_cursors.add(scan.next_cursor)
-        cursor = scan.next_cursor
 
 
 def find_external_action_for_call(
@@ -129,39 +101,6 @@ def _extract_approved_dispatch_arguments(ea: ExternalActionRecord) -> JsonObject
     if isinstance(nested, dict):
         return nested
     return parsed
-
-
-def _restore_landed_merge_receipt_json(
-    tx: SqlWriteHandle,
-    *,
-    session_id: str,
-    task_id: str,
-    landed_sha: str,
-) -> str:
-    """Restore persisted `merge_gate_receipt` or task receipt carrying `landed_sha`."""
-    t_row = tx.fetchone("SELECT merge_receipt_json FROM tasks WHERE task_id = ?;", (task_id,))
-    if t_row is not None and isinstance(t_row["merge_receipt_json"], str):
-        existing = MergeReceipt.model_validate_json(t_row["merge_receipt_json"])
-        return existing.model_copy(update={"commit_sha": landed_sha}).model_dump_json()
-    ev_row = tx.fetchone(
-        "SELECT payload_json FROM session_events "
-        "WHERE session_id = ? AND event_type = 'merge_gate_receipt' "
-        "ORDER BY event_seq DESC LIMIT 1;",
-        (session_id,),
-    )
-    if ev_row is not None and isinstance(ev_row["payload_json"], str):
-        parsed = parse_runner_json_object(ev_row["payload_json"])
-        raw_rec = parsed.get("receipt") if isinstance(parsed, dict) else None
-        candidate = raw_rec if isinstance(raw_rec, dict) else parsed
-        if isinstance(candidate, dict) and "checks_executed" in candidate:
-            restored = MergeReceipt.model_validate(candidate)
-            return restored.model_copy(update={"commit_sha": landed_sha}).model_dump_json()
-    return MergeReceipt(
-        checks_executed=0,
-        checks_passed=0,
-        commit_sha=landed_sha,
-        coverage_complete=False,
-    ).model_dump_json()
 
 
 async def _repark_pending_proposal_session(
@@ -535,7 +474,6 @@ async def _reconcile_single_missing_call(
     call: LlmToolCall,
     trailing_calls: Sequence[LlmToolCall],
     live_head: str | None,
-    landed_sha: str | None,
     trace_id: str,
     cancel_token: CancellationToken,
     config: RuntimeConfig,
@@ -545,102 +483,6 @@ async def _reconcile_single_missing_call(
     scrubber: SecretScrubber | None = None,
 ) -> SessionYield | None:
     """Reconcile one unpaired tool call deterministically without blind retries."""
-    if call.name == "task_complete" and landed_sha is not None:
-        now_iso = format_utc(clock.now_utc())
-        sandboxes_to_destroy: tuple[str, ...] = ()
-        with db.write_tx() as tx:
-            receipt_json = _restore_landed_merge_receipt_json(
-                tx,
-                session_id=ses.session_id,
-                task_id=ses.task_id,
-                landed_sha=landed_sha,
-            )
-            # Lease-independent settlement: irreversible Git merge MUST persist even on lease loss!
-            tx.execute(
-                "UPDATE tasks SET status = 'done', rollback_ref = COALESCE(rollback_ref, ?), "
-                "merge_receipt_json = COALESCE(?, merge_receipt_json), "
-                "completed_at = COALESCE(completed_at, ?), version = version + 1, "
-                "updated_at = ? WHERE task_id = ?;",
-                (landed_sha, receipt_json, now_iso, now_iso, ses.task_id),
-            )
-            append_audit_event(
-                tx,
-                actor_type="system",
-                actor_id="session_runner",
-                event_name="task.merge.converged",
-                target_ref=ses.task_id,
-                outcome="succeeded",
-                trace_id=trace_id,
-                clock=clock,
-                details={"commit_sha": landed_sha, "session_id": ses.session_id},
-                scrubber=scrubber,
-            )
-            live_ses = get_session(tx, ses.session_id)
-            if live_ses.status == "running" and live_ses.lease_epoch == lease_epoch:
-                append_session_event(
-                    tx,
-                    session_id=ses.session_id,
-                    event_type="tool_result",
-                    provenance="internal_workspace",
-                    payload={
-                        "tool_call_id": call.tool_call_id,
-                        "status": "merged",
-                        "commit_sha": landed_sha,
-                    },
-                    clock=clock,
-                    expected_lease_epoch=lease_epoch,
-                    require_running=True,
-                    scrubber=scrubber,
-                )
-            _, sandboxes_to_destroy = transition_session_terminal(
-                tx,
-                session_id=ses.session_id,
-                target_status="completed",
-                trace_id=trace_id,
-                clock=clock,
-                expected_lease_epoch=None,
-                max_child_result_bytes=config.max_child_result_bytes,
-                max_blob_bytes=config.max_blob_bytes,
-                max_company_blob_bytes=config.max_company_blob_bytes,
-                scrubber=scrubber,
-                company_id=company_id,
-            )
-            task_parent_row = tx.fetchone(
-                "SELECT parent_task_id FROM tasks WHERE task_id = ?;",
-                (ses.task_id,),
-            )
-            parent_task_id = (
-                str(task_parent_row["parent_task_id"])
-                if task_parent_row is not None and task_parent_row["parent_task_id"]
-                else None
-            )
-            if parent_task_id is not None:
-                waiting_page = tx.fetch_bounded(
-                    "SELECT session_id FROM sessions "
-                    "WHERE task_id = ? AND status = 'waiting_async' ORDER BY session_id ASC;",
-                    (parent_task_id,),
-                    max_rows=64,
-                )
-                for wp in waiting_page.items:
-                    evaluate_waiting_session(
-                        tx,
-                        session_id=str(wp["session_id"]),
-                        clock=clock,
-                        max_child_result_bytes=config.max_child_result_bytes,
-                        max_blob_bytes=config.max_blob_bytes,
-                        max_company_blob_bytes=config.max_company_blob_bytes,
-                        scrubber=scrubber,
-                        company_id=company_id,
-                    )
-        if sandbox is not None:
-            for sbx_id in sandboxes_to_destroy:
-                await sandbox.destroy(sbx_id)
-        return SessionYield(
-            kind="completed",
-            session_id=ses.session_id,
-            reason="converged_landed_merge",
-        )
-
     ea = find_external_action_for_call(
         db,
         company_id=company_id,
@@ -726,6 +568,7 @@ def _is_cancelled(token: CancellationToken) -> bool:
 async def converge_interrupted_tool_calls(
     db: CompanyDatabase,
     *,
+    recover_task_completion: TaskCompletionRecovery,
     git: GitProvider,
     company_id: str,
     session_id: str,
@@ -765,18 +608,18 @@ async def converge_interrupted_tool_calls(
         agent_slug = str(agt_row["slug"]) if agt_row is not None else "agent"
 
     live_head = git.head_sha(company_id, branch_name) or base_sha
-    landed_sha: str | None = None
-    if any(call.name == "task_complete" for call in missing):
-        landed_sha = find_landed_merge_sha(
-            git,
-            company_id=company_id,
-            merge_id=ses.task_id,
-            since_sha=base_sha,
-        )
-
     for idx, call in enumerate(missing):
         if _is_cancelled(cancel_token):
             return SessionYield(kind="paused", session_id=session_id, reason="cancelled")
+        if (
+            call.name == "task_complete"
+            and ses.parent_session_id is None
+            and ses.isolation_scope == "standard"
+            and await recover_task_completion(ses, call.tool_call_id, trace_id)
+        ):
+            return SessionYield(
+                kind="completed", session_id=session_id, reason="converged_landed_merge"
+            )
         yielded = await _reconcile_single_missing_call(
             db,
             company_id=company_id,
@@ -787,7 +630,6 @@ async def converge_interrupted_tool_calls(
             call=call,
             trailing_calls=missing[idx + 1 :],
             live_head=live_head,
-            landed_sha=landed_sha,
             trace_id=trace_id,
             cancel_token=cancel_token,
             config=config,

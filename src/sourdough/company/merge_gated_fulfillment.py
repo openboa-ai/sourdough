@@ -19,13 +19,14 @@ from sourdough.company.merge_checks import (
     load_approved_merge_receipt,
     load_pinned_main_checks,
     paths_overlap_or_touch_checks,
+    validate_artifact_refs,
 )
 from sourdough.company.merge_settlement import (
     complete_gated_merge_db,
     fail_gated_merge_deadlock_in_tx,
     handle_stale_gated_merge,
 )
-from sourdough.company.tasks import TaskRecord, get_task
+from sourdough.company.tasks import TaskRecord, WaitOutput, get_task
 from sourdough.foundation.clock import Clock, format_utc, utc_date_str
 from sourdough.foundation.errors import ConflictError, SourdoughError, ValidationError
 from sourdough.foundation.ids import generate_uuidv7_str
@@ -37,7 +38,7 @@ from sourdough.foundation.ports import (
     SandboxSpec,
 )
 from sourdough.foundation.scrubbing import SecretScrubber
-from sourdough.foundation.types import AgentPolicy, CancellationToken, CompanyPolicy
+from sourdough.foundation.types import AgentPolicy, CancellationToken, CompanyPolicy, MergeReceipt
 from sourdough.platform.sovereignty import get_company
 from sourdough.runtime.sessions import append_session_event
 from sourdough.security.budget import (
@@ -647,8 +648,9 @@ class GatedMergeFulfiller:
         epoch: int,
         checks_run: int,
         checks_passed: int,
+        receipt: MergeReceipt,
     ) -> bool:
-        pre_receipt = load_approved_merge_receipt(prop, task).model_copy(
+        pre_receipt = receipt.model_copy(
             update={
                 "checks_executed": checks_run,
                 "checks_passed": checks_passed,
@@ -760,7 +762,14 @@ class GatedMergeFulfiller:
         approved_head: str,
         changed_paths: tuple[str, ...],
         trace_id: str,
-    ) -> StandingCheckRunResult | None:
+    ) -> tuple[StandingCheckRunResult, tuple[str, ...]] | None:
+        receipt = load_approved_merge_receipt(prop, task)
+        # An approved file can be unchanged by this task. Pin it during both main-movement
+        # checks without making it count as a changed file for standing checks.
+        guarded_paths = (
+            *changed_paths,
+            *(ref.path for ref in receipt.artifact_refs if ref.path is not None),
+        )
         prepared = self._prepare_gated_check_ref(
             prop=prop,
             task=task,
@@ -770,7 +779,7 @@ class GatedMergeFulfiller:
             base_main_sha=base_main_sha,
             live_main=live_main,
             approved_head=approved_head,
-            changed_paths=changed_paths,
+            changed_paths=guarded_paths,
             trace_id=trace_id,
         )
         if prepared is None:
@@ -802,15 +811,23 @@ class GatedMergeFulfiller:
                 error_msg=f"Approved merge failed standing check: {check_res.failed_check}",
             )
             return None
+        validate_artifact_refs(
+            receipt.artifact_refs,
+            company_id=self._company_id,
+            git=self._git,
+            blob_store=self._blob_store,
+            commit_sha=approved_head,
+        )
         if not self._persist_gated_pre_receipt(
             prop=prop,
+            receipt=receipt,
             task=task,
             epoch=epoch,
             checks_run=check_res.checks_run,
             checks_passed=check_res.checks_passed,
         ):
             return None
-        return check_res
+        return check_res, guarded_paths
 
     async def _finish_landed_gated_merge(
         self,
@@ -832,8 +849,7 @@ class GatedMergeFulfiller:
             checks_executed=checks_executed,
             checks_passed=checks_passed,
             scrubber=self._scrubber,
-            blob_store=self._blob_store,
-            company_id=self._company_id,
+            wait_output=WaitOutput(self._config, self._blob_store, self._company_id),
         )
         await self._check_runner.destroy_sandboxes(retired_sbx)
         self._git.delete_branch(self._company_id, task.git_branch)
@@ -883,7 +899,7 @@ class GatedMergeFulfiller:
         live_main = self._git.head_sha(self._company_id, "main") or base_main_sha
         while remaining_cas > 0:
             try:
-                check_res = await self._run_pre_landing_gated_round(
+                verified = await self._run_pre_landing_gated_round(
                     prop=prop,
                     task=task,
                     agent_name=agent_name,
@@ -907,8 +923,9 @@ class GatedMergeFulfiller:
                     error_msg=f"Approved merge fulfillment error: {exc}",
                 )
                 return None
-            if check_res is None:
+            if verified is None:
                 return None
+            check_res, guarded_paths = verified
 
             try:
                 landed_sha, reverify_main, used = self._cas_land_gated_merge_round(
@@ -919,7 +936,7 @@ class GatedMergeFulfiller:
                     epoch=epoch,
                     approved_head=approved_head,
                     initial_main=live_main,
-                    changed_paths=changed_paths,
+                    changed_paths=guarded_paths,
                     watched_globs=check_res.watched_globs,
                     has_global_checks=check_res.has_global,
                     remaining_attempts=remaining_cas,

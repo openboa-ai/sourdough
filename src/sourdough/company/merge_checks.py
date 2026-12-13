@@ -21,7 +21,8 @@ from sourdough.security.policy import classify_workspace_path, validate_skill_ma
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from sourdough.foundation.ports import GitDiffResult, GitProvider
+    from sourdough.foundation.ports import BlobStore, GitDiffResult, GitProvider
+    from sourdough.foundation.types import ArtifactRef
     from sourdough.platform.db.runtime import SqlReadHandle, SqlWriteHandle
     from sourdough.security.proposals import ProposalRecord
 
@@ -310,6 +311,61 @@ def evaluate_diff_gates_with_handle(
         peer_review_paths=tuple(peer_paths),
         peer_attestation=attest,
     )
+
+
+def validate_artifact_refs(
+    refs: Sequence[ArtifactRef],
+    *,
+    company_id: str,
+    git: GitProvider,
+    blob_store: BlobStore | None,
+    commit_sha: str,
+    candidate_sha: str | None = None,
+) -> tuple[str, ...]:
+    """Check declared outputs outside the write lock and return paths to guard during CAS."""
+    paths: dict[str, None] = {}
+    blobs: set[str] = set()
+    for ref in refs:
+        try:
+            if ref.path is not None and ref.path not in paths:
+                data = git.read_file(company_id, commit_sha, ref.path)
+                if (
+                    candidate_sha is not None
+                    and candidate_sha != commit_sha
+                    and (git.read_file(company_id, candidate_sha, ref.path) != data)
+                ):
+                    raise ValidationError(
+                        "invalid_artifact_ref",
+                        f"Zero-diff artifact '{ref.path}' differs from the pinned task base.",
+                    )
+                paths[ref.path] = None
+            elif ref.blob_id is not None and ref.blob_id not in blobs:
+                _verify_artifact_blob(blob_store, company_id, ref.blob_id)
+                blobs.add(ref.blob_id)
+        except NotFoundError as exc:
+            raise ValidationError(
+                "invalid_artifact_ref",
+                f"Declared artifact '{ref.path or ref.blob_id}' was not found.",
+            ) from exc
+    return tuple(paths)
+
+
+def _verify_artifact_blob(store: BlobStore | None, company_id: str, blob_id: str) -> None:
+    if store is None:
+        raise ValidationError("invalid_artifact_ref", "Company artifact storage is unavailable.")
+    stream, meta = store.open_verified_stream(company_id, blob_id)
+    # The port verifies the checksum before returning. Start the iterator so closing it
+    # also releases the backing file without reading a second full copy of the blob.
+    try:
+        next(stream, None)
+    finally:
+        close = getattr(stream, "close", None)
+        if callable(close):
+            close()
+    if meta.tier != "artifacts":
+        raise ValidationError(
+            "invalid_artifact_ref", f"Blob '{blob_id}' is temporary. Export a durable artifact."
+        )
 
 
 def load_approved_merge_receipt(prop: ProposalRecord, task: TaskRecord) -> MergeReceipt:

@@ -456,6 +456,7 @@ class SourdoughNode:
             sandbox=self._sandbox,
             config=self._config,
             clock=self._clock,
+            blob_store=self._blobs,
             scrubber=scrubber,
         )
         event_bus = CompanyEventBus(
@@ -521,6 +522,7 @@ class SourdoughNode:
             blob_store=self._blobs,
             llm=self._llm,
             sandbox=self._sandbox,
+            recover_task_completion=merge_gate.recover_task_completion,
             tools=tools,
             config=self._config,
             clock=self._clock,

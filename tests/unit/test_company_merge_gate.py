@@ -29,6 +29,7 @@ from sourdough.foundation.ports import (
 )
 from sourdough.foundation.types import (
     AgentPolicy,
+    ArtifactRef,
     CancellationToken,
     CompanyPolicy,
     MergeReceipt,
@@ -282,6 +283,7 @@ def test_merge_gate_autonomous_checks_crash_recovery_and_zero_diff(tmp_path: Pat
                 agent_id=agent_id,
                 lease_epoch=ses1.lease_epoch,
                 summary="Added helper",
+                artifact_refs=(ArtifactRef(title="Helper", kind="code", path="src/helper.py"),),
                 trace_id="trc_mg1",
                 tool_call_id="tc_1",
             )
@@ -291,6 +293,7 @@ def test_merge_gate_autonomous_checks_crash_recovery_and_zero_diff(tmp_path: Pat
             assert out1.receipt.checks_executed == 1
             assert out1.receipt.checks_passed == 1
             assert out1.receipt.coverage_complete is True
+            assert out1.receipt.artifact_refs[0].path == "src/helper.py"
 
             # 2. Zero-diff fast path completes without merge commit!
             gctx2 = prepare_task_creation_git_context(git, company_id=cid)
@@ -353,6 +356,7 @@ def test_merge_gate_autonomous_checks_crash_recovery_and_zero_diff(tmp_path: Pat
                     checks_executed=2,
                     checks_passed=2,
                     diff_digest_sha256="dig_prior",
+                    artifact_refs=(ArtifactRef(title="Note", kind="file", path="docs/note.md"),),
                     coverage_complete=True,
                 )
                 append_session_event(
@@ -398,16 +402,20 @@ def test_merge_gate_autonomous_checks_crash_recovery_and_zero_diff(tmp_path: Pat
             assert out3.receipt is not None
             assert out3.receipt.checks_executed == 2
             assert out3.receipt.diff_digest_sha256 == "dig_prior"
+            assert out3.receipt.artifact_refs == prior.artifact_refs
         finally:
             db.close()
 
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("movement", ["disjoint", "before_approval", "during_landing"])
 def test_merge_gate_gated_proposal_fulfillment_bypasses_daily_budget_and_handles_disjoint(
     tmp_path: Path,
+    movement: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify owner-approved gated_merge runs under exhausted daily budget & disjoint main."""
+    """Approved work tolerates disjoint edits but must preserve declared artifacts."""
 
     async def _run() -> None:
         cid = new_id("company")
@@ -451,7 +459,10 @@ def test_merge_gate_gated_proposal_fulfillment_bypasses_daily_budget_and_handles
                 cid,
                 "task/chk",
                 main0,
-                (FileChange(path=".sourdough/checks.json", content=checks_json),),
+                (
+                    FileChange(path=".sourdough/checks.json", content=checks_json),
+                    FileChange(path="workspace/report.md", content=b"original"),
+                ),
                 message="checks",
                 author_name="owner",
                 author_email="owner@sourdough.local",
@@ -496,18 +507,20 @@ def test_merge_gate_gated_proposal_fulfillment_bypasses_daily_budget_and_handles
                 author_name="eng",
                 author_email="eng@sourdough.local",
             )
+            report = ArtifactRef(title="Report", kind="file", path="workspace/report.md")
             out = await mg.run_task_complete(
                 task_id=t_gov.task_id,
                 session_id=ses.session_id,
                 agent_id=agent_id,
                 lease_epoch=ses.lease_epoch,
                 summary="Update charter",
+                artifact_refs=(report,),
                 trace_id="trc_gov_mg",
             )
             assert out.status == "gated_proposal"
             assert out.proposal_id is not None
 
-            # Exhaust daily operating budget AND land a disjoint commit on main!
+            # Exhaust the daily operating budget and advance main outside the charter diff.
             with db.write_tx() as tx:
                 tx.execute(
                     "UPDATE budget_windows SET spent_micros = 1000, updated_at = ? "
@@ -534,7 +547,14 @@ def test_merge_gate_gated_proposal_fulfillment_bypasses_daily_budget_and_handles
                 cid,
                 "task/disjoint",
                 main1,
-                (FileChange(path="memory/other.md", content=b"disjoint\n"),),
+                (
+                    FileChange(
+                        path="workspace/report.md"
+                        if movement == "before_approval"
+                        else "memory/other.md",
+                        content=b"updated",
+                    ),
+                ),
                 message="disjoint",
                 author_name="eng",
                 author_email="eng@sourdough.local",
@@ -549,16 +569,61 @@ def test_merge_gate_gated_proposal_fulfillment_bypasses_daily_budget_and_handles
                 message="disjoint",
             )
 
+            if movement == "during_landing":
+                original_merge = git.merge_branch
+
+                def advance_main(
+                    company_id: str,
+                    branch: str,
+                    expected_main_sha: str,
+                    merge_id: str,
+                    **kwargs: str,
+                ) -> str:
+                    monkeypatch.setattr(git, "merge_branch", original_merge)
+                    git.commit_tree(
+                        company_id,
+                        "main",
+                        expected_main_sha,
+                        (FileChange(path="workspace/report.md", content=b"updated"),),
+                        author_name="eng",
+                        author_email="eng@sourdough.local",
+                        message="Correct report",
+                    )
+                    return original_merge(
+                        company_id,
+                        branch,
+                        expected_main_sha,
+                        merge_id,
+                        author_name=kwargs["author_name"],
+                        author_email=kwargs["author_email"],
+                        message=kwargs["message"],
+                    )
+
+                monkeypatch.setattr(git, "merge_branch", advance_main)
+
             landed = await mg.fulfill_approved_gated_merge(
                 proposal_id=out.proposal_id,
                 worker_id="w_fulfill",
                 trace_id="trc_fulfill",
             )
+            if movement != "disjoint":
+                assert landed is None
+                assert git.read_file(cid, "main", "workspace/report.md") == b"updated"
+                with db.read_conn() as ro:
+                    assert get_task(ro, t_gov.task_id).status == "running"
+                    assert (
+                        get_proposal(ro, out.proposal_id).fulfillment_error == "proposal_stale_base"
+                    )
+                return
             assert landed is not None
             with db.read_conn() as ro:
                 done_task = get_task(ro, t_gov.task_id)
                 assert done_task.status == "done"
                 assert done_task.rollback_ref == landed
+                assert done_task.merge_receipt_json is not None
+                assert MergeReceipt.model_validate_json(
+                    done_task.merge_receipt_json
+                ).artifact_refs == (report,)
                 assert get_proposal(ro, out.proposal_id).fulfillment_status == "completed"
         finally:
             db.close()
@@ -1008,10 +1073,14 @@ def test_run_task_complete_recovers_landed_merge_even_when_paused_and_lease_expi
                 agent_id=agent_id,
                 lease_epoch=ses.lease_epoch,
                 summary="Recover landed commit",
+                artifact_refs=(ArtifactRef(title="Unrecorded", kind="file", path="missing.md"),),
                 trace_id="trc_land_rec_2",
             )
             assert outcome.status == "merged"
             assert outcome.commit_sha == landed_sha
+            assert outcome.receipt is not None
+            assert outcome.receipt.artifact_refs == ()
+            assert not outcome.receipt.coverage_complete
             with db.read_conn() as ro:
                 settled = get_task(ro, task.task_id)
                 assert settled.status == "done"
@@ -1020,3 +1089,92 @@ def test_run_task_complete_recovers_landed_merge_even_when_paused_and_lease_expi
             db.close()
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        ("expire", "session_lease_lost"),
+        ("cancel", "merge_checks_cancelled"),
+        ("create_branch", "git_cas_conflict"),
+        ("advance_branch", "git_cas_conflict"),
+    ],
+)
+async def test_zero_diff_artifact_validation_rechecks_live_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str, error: str
+) -> None:
+    """A stale check must not close the task or discard work created during a file read."""
+    cid = new_id("company")
+    clock = FixedClock(datetime(2026, 6, 1, 10, 0, tzinfo=UTC))
+    cfg = RuntimeConfig()
+    db = CompanyDatabase(tmp_path / "companies" / cid)
+    git = DulwichGitProvider(tmp_path / "git")
+    token = CancellationToken()
+    try:
+        base = git.init_company_repo(cid)
+        assert base is not None
+        gate = MergeGateService(
+            company_id=cid, db=db, git=git, sandbox=_StubSandbox(), config=cfg, clock=clock
+        )
+        member_id, _, agent_id = _boot(db, cid=cid, clock=clock)
+        context = prepare_task_creation_git_context(git, company_id=cid)
+        with db.write_tx() as tx:
+            task, _ = create_task(
+                tx,
+                git_context=context,
+                title="Confirm charter",
+                description="Reference an existing file",
+                clock=clock,
+                config=cfg,
+                actor_type="member",
+                actor_id=member_id,
+                trace_id="trc_charter",
+            )
+            session = claim_next_runnable_session(
+                tx, worker_id="w1", lease_ttl_seconds=60, max_concurrent_sessions=1, clock=clock
+            )
+            assert session is not None
+        if change == "advance_branch":
+            git.create_branch(cid, task.git_branch, base)
+        read_file = git.read_file
+
+        def interrupt_read(company_id: str, ref: str, path: str) -> bytes:
+            data = read_file(company_id, ref, path)
+            if change == "expire":
+                clock.advance(timedelta(seconds=60))
+            elif change == "cancel":
+                token.cancel()
+            else:
+                if change == "create_branch":
+                    git.create_branch(cid, task.git_branch, base)
+                git.commit_tree(
+                    cid,
+                    task.git_branch,
+                    base,
+                    (FileChange(path="draft.md", content=b"new work"),),
+                    author_name="eng",
+                    author_email="eng@sourdough.local",
+                    message="Continue work",
+                )
+            return data
+
+        monkeypatch.setattr(git, "read_file", interrupt_read)
+        with pytest.raises(ConflictError) as exc:
+            await gate.run_task_complete(
+                task_id=task.task_id,
+                session_id=session.session_id,
+                lease_epoch=session.lease_epoch,
+                agent_id=agent_id,
+                artifact_refs=(ArtifactRef(path="COMPANY.md", title="Charter", kind="file"),),
+                cancel_token=token,
+                summary="Confirmed",
+                trace_id="trc_verify_charter",
+            )
+        assert exc.value.code == error
+        with db.read_conn() as ro:
+            assert get_task(ro, task.task_id).merge_receipt_json is None
+        assert git.head_sha(cid, "main") == base
+        if change in {"create_branch", "advance_branch"}:
+            assert read_file(cid, task.git_branch, "draft.md") == b"new work"
+    finally:
+        db.close()

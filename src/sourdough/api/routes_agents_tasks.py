@@ -46,13 +46,13 @@ from sourdough.company.task_control import cancel_task_coordinated
 from sourdough.company.task_handoff import handoff_task_coordinated, update_or_handoff_task
 from sourdough.company.task_steer import steer_task
 from sourdough.company.tasks import (
+    WaitOutput,
+    block_task,
     create_task,
     get_task,
     list_tasks,
     prepare_task_creation_git_context,
-    wake_parent_sessions_waiting_on_task,
 )
-from sourdough.foundation.clock import format_utc
 from sourdough.foundation.errors import ConflictError, ValidationError
 from sourdough.foundation.types import sha256_hex
 from sourdough.platform.sovereignty import get_company
@@ -546,6 +546,7 @@ async def post_cancel_task(company_id: str, task_id: str, request: Request) -> J
             trace_id=ctx.trace_id,
             clock=node.clock,
             sandboxes_to_destroy=sandboxes,
+            wait_output=WaitOutput(node.config, mounted.blob_store, company_id),
             scrubber=mounted.scrubber,
         )
     finally:
@@ -701,26 +702,14 @@ async def post_cancel_session(company_id: str, session_id: str, request: Request
             company_id=company_id,
         )
         if not was_terminal and ses.parent_session_id is None:
-            now_iso = format_utc(node.clock.now_utc())
-            blocked = tx.execute(
-                "UPDATE tasks SET status = 'blocked', version = version + 1, updated_at = ? "
-                "WHERE task_id = ? AND status IN ('open', 'running', 'waiting_human');",
-                (now_iso, ses.task_id),
+            block_task(
+                tx,
+                cause="session_cancelled",
+                task_id=ses.task_id,
+                clock=node.clock,
+                wait_output=WaitOutput(node.config, mounted.blob_store, company_id),
+                scrubber=mounted.scrubber,
             )
-            if blocked == 1:
-                parent_row = tx.fetchone(
-                    "SELECT parent_task_id FROM tasks WHERE task_id = ?;", (ses.task_id,)
-                )
-                if parent_row is not None and parent_row["parent_task_id"]:
-                    wake_parent_sessions_waiting_on_task(
-                        tx,
-                        parent_task_id=str(parent_row["parent_task_id"]),
-                        clock=node.clock,
-                        max_child_result_bytes=node.config.max_child_result_bytes,
-                        scrubber=mounted.scrubber,
-                        blob_store=mounted.blob_store,
-                        company_id=company_id,
-                    )
     if sandboxes:
         await node.destroy_sandboxes(company_id, sandboxes)
     return JSONResponse(content=session_to_dict(ses))

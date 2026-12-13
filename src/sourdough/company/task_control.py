@@ -17,6 +17,7 @@ from sourdough.company.merge_checks import (
 from sourdough.company.task_steer import steer_task as steer_task
 from sourdough.company.tasks import (
     TaskRecord,
+    WaitOutput,
     get_task,
     wake_parent_sessions_waiting_on_task,
 )
@@ -280,7 +281,7 @@ def _load_persisted_merge_gate_receipt(
 
 
 def _resolve_recovered_merge_receipt(
-    tx: SqlWriteHandle,
+    tx: SqlReadHandle | SqlWriteHandle,
     *,
     task: TaskRecord,
     landed_sha: str,
@@ -396,7 +397,7 @@ def _terminate_active_sessions_for_task_in_tx(
     return sandboxes
 
 
-def advance_trigger_on_task_done(
+def _advance_trigger_on_task_done(
     tx: SqlWriteHandle,
     *,
     task: TaskRecord,
@@ -434,6 +435,41 @@ def advance_trigger_on_task_done(
         "WHERE trigger_id = ?;",
         (canonical_json_dumps(spec), now_iso, task.trigger_id),
     )
+
+
+def record_task_completion_in_tx(
+    tx: SqlWriteHandle,
+    *,
+    task: TaskRecord,
+    receipt: MergeReceipt,
+    now_iso: str,
+    clock: Clock,
+    wait_output: WaitOutput | None,
+    scrubber: SecretScrubber | None,
+) -> None:
+    """Commit one verified outcome and advance its dependents in the same transaction."""
+    if (
+        task.status == "done" or task.rollback_ref is not None
+    ) and task.rollback_ref != receipt.commit_sha:
+        raise ConflictError(
+            "merge_reconciliation_required",
+            f"Task '{task.task_id}' already records a different commit.",
+        )
+    tx.execute(
+        "UPDATE tasks SET status = 'done', rollback_ref = ?, merge_receipt_json = ?, "
+        "completed_at = COALESCE(completed_at, ?), version = version + 1, updated_at = ? "
+        "WHERE task_id = ?;",
+        (receipt.commit_sha, receipt.model_dump_json(), now_iso, now_iso, task.task_id),
+    )
+    _advance_trigger_on_task_done(tx, task=task, now_iso=now_iso)
+    if task.parent_task_id is not None:
+        wake_parent_sessions_waiting_on_task(
+            tx,
+            parent_task_id=task.parent_task_id,
+            clock=clock,
+            wait_output=wait_output,
+            scrubber=scrubber,
+        )
 
 
 def _record_trigger_on_task_cancelled(
@@ -481,6 +517,7 @@ def _converge_landed_merge_before_cancel(
     trace_id: str,
     clock: Clock,
     branches_to_delete: list[str] | None,
+    wait_output: WaitOutput | None = None,
     scrubber: SecretScrubber | None = None,
 ) -> tuple[TaskRecord, tuple[str, ...]]:
     now_iso = format_utc(clock.now_utc())
@@ -512,15 +549,15 @@ def _converge_landed_merge_before_cancel(
     )
     cancel_pending_proposals_for_task(tx, task_id=task.task_id, clock=clock)
     _cancel_held_external_actions_for_task(tx, task_id=task.task_id, now_iso=now_iso)
-    tx.execute(
-        "UPDATE tasks SET status = 'done', rollback_ref = COALESCE(rollback_ref, ?), "
-        "merge_receipt_json = ?, completed_at = COALESCE(completed_at, ?), "
-        "version = version + 1, updated_at = ? WHERE task_id = ?;",
-        (landed_sha, receipt.model_dump_json(), now_iso, now_iso, task.task_id),
+    record_task_completion_in_tx(
+        tx,
+        task=task,
+        receipt=receipt,
+        now_iso=now_iso,
+        clock=clock,
+        wait_output=wait_output,
+        scrubber=scrubber,
     )
-    advance_trigger_on_task_done(tx, task=task, now_iso=now_iso)
-    if task.parent_task_id is not None:
-        wake_parent_sessions_waiting_on_task(tx, parent_task_id=task.parent_task_id, clock=clock)
     append_audit_event(
         tx,
         actor_type=actor_type,
@@ -575,6 +612,7 @@ def cancel_task_cascade(
     device_id: str | None = None,
     landed_merge_probes: Mapping[str, LandedMergeProbe] | None = None,
     branches_to_delete: list[str] | None = None,
+    wait_output: WaitOutput | None = None,
     scrubber: SecretScrubber | None = None,
     _is_root: bool = True,
 ) -> tuple[TaskRecord, tuple[str, ...]]:
@@ -597,6 +635,7 @@ def cancel_task_cascade(
             device_id=device_id,
             landed_merge_probes=landed_merge_probes,
             branches_to_delete=branches_to_delete,
+            wait_output=wait_output,
             scrubber=scrubber,
             _is_root=False,
         )
@@ -618,6 +657,7 @@ def cancel_task_cascade(
             trace_id=trace_id,
             clock=clock,
             branches_to_delete=branches_to_delete,
+            wait_output=wait_output,
             scrubber=scrubber,
         )
         sandboxes.extend(conv_sbx)
@@ -652,7 +692,13 @@ def cancel_task_cascade(
     )
     _record_trigger_on_task_cancelled(tx, task=current, clock=clock, now_iso=now_iso)
     if current.parent_task_id is not None:
-        wake_parent_sessions_waiting_on_task(tx, parent_task_id=current.parent_task_id, clock=clock)
+        wake_parent_sessions_waiting_on_task(
+            tx,
+            parent_task_id=current.parent_task_id,
+            clock=clock,
+            wait_output=wait_output,
+            scrubber=scrubber,
+        )
     append_audit_event(
         tx,
         actor_type=actor_type,
@@ -828,6 +874,7 @@ def cancel_task_coordinated(
     device_id: str | None = None,
     branches_to_delete: list[str] | None = None,
     sandboxes_to_destroy: list[str] | None = None,
+    wait_output: WaitOutput | None = None,
     scrubber: SecretScrubber | None = None,
     caller_lease_check: Callable[[SqlWriteHandle], None] | None = None,
 ) -> tuple[TaskRecord, tuple[str, ...]]:
@@ -890,6 +937,7 @@ def cancel_task_coordinated(
                     device_id=device_id,
                     landed_merge_probes=probes,
                     branches_to_delete=branches_to_delete,
+                    wait_output=wait_output,
                     scrubber=scrubber,
                 )
                 if sandboxes_to_destroy is not None:

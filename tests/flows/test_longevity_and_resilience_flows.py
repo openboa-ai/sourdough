@@ -133,6 +133,7 @@ def _bootstrap_node_env(
         sandbox=sandbox,
         config=cfg,
         clock=clock,
+        blob_store=blobs,
         scrubber=scrubber,
     )
     tools = build_company_tool_registry(
@@ -156,6 +157,7 @@ def _bootstrap_node_env(
         blob_store=blobs,
         llm=llm,
         sandbox=sandbox,
+        recover_task_completion=merge_gate.recover_task_completion,
         tools=tools,
         config=cfg,
         clock=clock,

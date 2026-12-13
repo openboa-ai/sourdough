@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING
@@ -14,22 +15,10 @@ from sourdough.adapters.blob_local import LocalBlobStore
 from sourdough.adapters.git_dulwich import DulwichGitProvider
 from sourdough.company.agents import create_agent
 from sourdough.company.merge_gate import MergeGateService
+from sourdough.company.merge_settlement import undo_task_merge
 from sourdough.company.tasks import create_task, get_task, prepare_task_creation_git_context
 from sourdough.company.tools.base import CompanyToolDependencies
-from sourdough.company.tools.sessions import (
-    SessionCancelTool,
-    SessionMessageTool,
-    SessionSpawnChildTool,
-    SessionWaitTool,
-)
-from sourdough.company.tools.tasks import (
-    AgentListTool,
-    TaskCancelTool,
-    TaskCompleteTool,
-    TaskCreateTool,
-    TaskQueryTool,
-    WorkspaceAttestTool,
-)
+from sourdough.company.tools.registry import build_company_tool_registry
 from sourdough.foundation.clock import FixedClock, format_utc
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.errors import AuthorizationError, ValidationError
@@ -49,6 +38,7 @@ from sourdough.foundation.types import (
     AgentPolicy,
     CancellationToken,
     CompanyPolicy,
+    canonical_json_dumps,
     sha256_hex,
 )
 from sourdough.platform.db.runtime import CompanyDatabase
@@ -57,13 +47,19 @@ from sourdough.runtime.sessions import (
     append_session_event,
     claim_next_runnable_session,
     get_session,
+    inspect_wait_targets,
+    list_all_session_events,
+    sweep_expired_waiting_sessions,
     transition_session_terminal,
 )
+from sourdough.runtime.task_results import task_result_fields
 from sourdough.security.gateway import OutboundTrafficGuard
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from pathlib import Path
+
+    from sourdough.foundation.ports import Tool
 
 
 class _NoopSandbox:
@@ -156,6 +152,158 @@ class _NoopSandbox:
         return 0
 
 
+async def _check_discovery(query: Tool, ctx: ToolContext, report_id: str) -> None:
+    """Paginate across equal timestamps and locate a completed child without scanning files."""
+    page = (await query.execute(ctx, {"limit": 1})).payload
+    cursor = page["next_cursor"]
+    assert isinstance(cursor, str)
+    assert page["coverage_complete"] is False
+    next_page = (await query.execute(ctx, {"cursor": cursor})).payload
+    assert next_page["next_cursor"] is None
+    first, rest = page["tasks"], next_page["tasks"]
+    assert isinstance(first, list)
+    assert isinstance(rest, list)
+    assert len({item["task_id"] for item in first + rest}) == 3
+    assert all("merge_receipt" not in item for item in first + rest)
+    result = await query.execute(
+        ctx,
+        {
+            "status": "done",
+            "parent_task_id": ctx.task_id,
+            "owner_agent_id": ctx.agent_id,
+        },
+    )
+    tasks = result.payload["tasks"]
+    assert isinstance(tasks, list)
+    assert [t["task_id"] for t in tasks] == [report_id]
+    for invalid in ["", "invalid", cursor.partition("|")[0] + "|bad_id"]:
+        with pytest.raises(ValidationError):
+            await query.execute(ctx, {"cursor": invalid})
+    with pytest.raises(ValidationError):
+        await query.execute(ctx, {"status": "fiction"})
+
+
+@pytest.mark.parametrize(
+    ("commit", "rollback", "base", "error"),
+    [
+        ("main", "main", "c" * 40, "invalid_artifact_commit"),
+        (None, None, "None", "invalid_artifact_commit"),
+        ("a" * 40, "b" * 40, "c" * 40, "commit_mismatch"),
+    ],
+)
+def test_historical_artifacts_need_immutable_revisions(
+    commit: str | None, rollback: str | None, base: str, error: str
+) -> None:
+    """Even a matching branch name must never act as a versioned read."""
+    raw = json.dumps(
+        {
+            "checks_executed": 0,
+            "checks_passed": 0,
+            "coverage_complete": True,
+            "commit_sha": commit,
+            "artifact_refs": [{"title": "Findings", "kind": "report", "path": "work/findings.md"}],
+        }
+    )
+    for budget in (None, 8192):
+        fields = task_result_fields(
+            receipt_json=raw,
+            base_commit_sha=base,
+            rollback_ref=rollback,
+            reverted_at=None,
+            wait_budget=budget,
+        )
+        assert fields["receipt_error"] == error
+        assert fields["artifact_commit_sha"] is fields["merge_receipt"] is None
+
+
+def _check_wait_receipts(
+    db: CompanyDatabase, ctx: ToolContext, report_id: str, cancelled_id: str
+) -> None:
+    """Small waits can carry a result. Large, incomplete or unreadable ones still wake."""
+    with db.write_tx() as tx:
+        session = get_session(tx, ctx.session_id)
+        report = get_task(tx, report_id)
+        original = report.merge_receipt_json
+        assert original is not None
+        group, flags, _ = inspect_wait_targets(
+            tx,
+            waiting_session=session,
+            child_session_ids=[],
+            child_task_ids=[report_id, cancelled_id],
+        )
+        assert all(flags)
+        assert group[0]["artifact_count"] == 1
+        assert group[0]["artifacts_truncated"] is True
+        assert "merge_receipt" not in group[0]
+        large = json.loads(original)
+        large["artifact_refs"][0]["title"] = "가" * 200
+        for data in (
+            large,
+            dict(large, coverage_complete=False),
+            {},
+            dict(large, checks_executed=1),
+        ):
+            tx.execute(
+                "UPDATE tasks SET merge_receipt_json = ? WHERE task_id = ?;",
+                (json.dumps(data), report_id),
+            )
+            targets, flags, _ = inspect_wait_targets(
+                tx,
+                waiting_session=session,
+                child_session_ids=[],
+                child_task_ids=[report_id],
+                max_child_result_bytes=512,
+            )
+            target = targets[0]
+            assert flags == [True]
+            assert len(canonical_json_dumps(target).encode()) <= 512
+            assert target["merge_receipt"] is None
+            if data is large:
+                assert target["artifacts_truncated"] is True
+                assert target["artifact_commit_sha"] == report.rollback_ref
+            else:
+                assert target["artifact_commit_sha"] is None
+                if not data:
+                    assert target["receipt_error"] == "invalid_merge_receipt"
+                elif not data["coverage_complete"]:
+                    assert target["coverage_complete"] is False
+                else:
+                    assert target["receipt_error"] == "failed_checks"
+        tx.execute(
+            "UPDATE tasks SET merge_receipt_json = ? WHERE task_id = ?;", (original, report_id)
+        )
+
+
+async def _check_missing_artifacts(
+    deps: CompanyToolDependencies, complete: Tool, ctx: ToolContext
+) -> None:
+    """A failed declaration leaves the task live for the agent to repair."""
+    temporary = deps.blob_store.put(
+        deps.company_id,
+        b"preview",
+        tier="ephemeral",
+        content_type="text/plain",
+        provenance="internal_workspace",
+        created_at=format_utc(deps.clock.now_utc()),
+        max_blob_bytes=deps.config.max_blob_bytes,
+        max_company_blob_bytes=deps.config.max_company_blob_bytes,
+    )
+    for target in (
+        {"path": "missing-file.md"},
+        {"blob_id": "blb_missing"},
+        {"blob_id": temporary.blob_id},
+    ):
+        with pytest.raises(ValidationError) as missing:
+            await complete.execute(
+                ctx,
+                {"summary": "Check", "artifact_refs": [dict(target, title="Report", kind="data")]},
+            )
+        assert missing.value.code == "invalid_artifact_ref"
+        with deps.db.read_conn() as ro:
+            assert get_session(ro, ctx.session_id).status == "running"
+            assert get_task(ro, ctx.task_id).merge_receipt_json is None
+
+
 def test_task_and_session_tools_lifecycle_attestation_wait_and_egress_lock(tmp_path: Path) -> None:
     """Verify task_create/query/cancel/complete, workspace_attest, & child session tools."""
 
@@ -170,7 +318,9 @@ def test_task_and_session_tools_lifecycle_attestation_wait_and_egress_lock(tmp_p
         blobs = LocalBlobStore(tmp_path / "blobs")
         sbx = _NoopSandbox()
         scrubber = SecretScrubber()
-        mg = MergeGateService(company_id=cid, db=db, git=git, sandbox=sbx, config=cfg, clock=clock)
+        mg = MergeGateService(
+            company_id=cid, db=db, git=git, sandbox=sbx, config=cfg, clock=clock, blob_store=blobs
+        )
         deps = CompanyToolDependencies(
             company_id=cid,
             db=db,
@@ -206,7 +356,7 @@ def test_task_and_session_tools_lifecycle_attestation_wait_and_egress_lock(tmp_p
                     name="Eng",
                     role_summary="Builds",
                     model_preference="gpt-5",
-                    policy=AgentPolicy(),
+                    policy=AgentPolicy(max_concurrent_sessions=1),
                     actor_id=owner.member_id,
                     device_id=dev.device_id,
                     trace_id="trc_boot",
@@ -260,106 +410,17 @@ def test_task_and_session_tools_lifecycle_attestation_wait_and_egress_lock(tmp_p
                 tool_call_id="tc_1",
                 cancel_token=CancellationToken(),
             )
-            a_list = AgentListTool(
-                name="agent_list",
-                description="agents",
-                input_schema={},
-                action_risk="read",
-                provenance_output="internal_workspace",
-                allowed_scopes=frozenset({"standard", "read_only"}),
-                stateful=False,
-                deps=deps,
-            )
-            t_create = TaskCreateTool(
-                name="task_create",
-                description="create",
-                input_schema={},
-                action_risk="internal_write",
-                provenance_output="internal_workspace",
-                allowed_scopes=frozenset({"standard"}),
-                stateful=True,
-                deps=deps,
-            )
-            t_query = TaskQueryTool(
-                name="task_query",
-                description="query",
-                input_schema={},
-                action_risk="read",
-                provenance_output="internal_workspace",
-                allowed_scopes=frozenset({"standard", "read_only"}),
-                stateful=False,
-                deps=deps,
-            )
-            t_cancel = TaskCancelTool(
-                name="task_cancel",
-                description="cancel",
-                input_schema={},
-                action_risk="internal_write",
-                provenance_output="internal_workspace",
-                allowed_scopes=frozenset({"standard"}),
-                stateful=True,
-                deps=deps,
-            )
-            t_complete = TaskCompleteTool(
-                name="task_complete",
-                description="complete",
-                input_schema={},
-                action_risk="internal_write",
-                provenance_output="internal_workspace",
-                allowed_scopes=frozenset({"standard"}),
-                stateful=True,
-                deps=deps,
-            )
-            w_attest = WorkspaceAttestTool(
-                name="workspace_attest",
-                description="attest",
-                input_schema={},
-                action_risk="internal_write",
-                provenance_output="internal_workspace",
-                allowed_scopes=frozenset({"standard", "read_only"}),
-                stateful=True,
-                deps=deps,
-            )
-            s_spawn = SessionSpawnChildTool(
-                name="session_spawn_child",
-                description="spawn",
-                input_schema={},
-                action_risk="internal_write",
-                provenance_output="internal_workspace",
-                allowed_scopes=frozenset({"standard", "read_only"}),
-                stateful=True,
-                deps=deps,
-            )
-            s_msg = SessionMessageTool(
-                name="session_message",
-                description="msg",
-                input_schema={},
-                action_risk="internal_write",
-                provenance_output="internal_workspace",
-                allowed_scopes=frozenset({"standard", "read_only"}),
-                stateful=True,
-                deps=deps,
-            )
-            s_wait = SessionWaitTool(
-                name="session_wait",
-                description="wait",
-                input_schema={},
-                action_risk="internal_write",
-                provenance_output="internal_workspace",
-                allowed_scopes=frozenset({"standard", "read_only"}),
-                stateful=True,
-                deps=deps,
-            )
-            s_cancel = SessionCancelTool(
-                name="session_cancel",
-                description="cancel child",
-                input_schema={},
-                action_risk="internal_write",
-                provenance_output="internal_workspace",
-                allowed_scopes=frozenset({"standard", "read_only"}),
-                stateful=True,
-                deps=deps,
-            )
+            tools = build_company_tool_registry(deps).tools
+            a_list = tools["agent_list"]
+            t_create = tools["task_create"]
+            t_query = tools["task_query"]
+            t_cancel = tools["task_cancel"]
+            t_complete = tools["task_complete"]
+            w_attest = tools["workspace_attest"]
+            s_spawn = tools["session_spawn_child"]
+            s_msg = tools["session_message"]
+            s_wait = tools["session_wait"]
+            s_cancel = tools["session_cancel"]
 
             # 1. Agent discovery + child task create + query + coordinated cancel!
             agents_out = await a_list.execute(ctx, {})
@@ -378,6 +439,8 @@ def test_task_and_session_tools_lifecycle_attestation_wait_and_egress_lock(tmp_p
                 },
             )
             child_tid = str(child_t.payload["task_id"])
+            pending = await t_query.execute(ctx, {"task_id": child_tid})
+            assert pending.payload["merge_receipt"] is None
             q_all = await t_query.execute(ctx, {"limit": 10})
             assert q_all.payload["coverage_complete"] is True
             assert len(q_all.payload["tasks"]) == 2  # type: ignore[arg-type]
@@ -431,6 +494,134 @@ def test_task_and_session_tools_lifecycle_attestation_wait_and_egress_lock(tmp_p
             # Cancel child task cleanly via cancel_task_coordinated!
             canc = await t_cancel.execute(ctx, {"task_id": child_tid})
             assert canc.payload["status"] == "cancelled"
+            cancelled = await t_query.execute(ctx, {"task_id": child_tid})
+            assert cancelled.payload["merge_receipt"] is None
+
+            # One agent can finish a separate task while its original task waits.
+            delegated = await t_create.execute(
+                ctx,
+                {
+                    "title": "Produce report",
+                    "acceptance_criteria": "Publish the reviewed findings.",
+                },
+            )
+            report_id = str(delegated.payload["task_id"])
+            waiting = await s_wait.execute(ctx, {"child_task_ids": [report_id]})
+            assert waiting.yield_kind == "async_wait"
+            with db.write_tx() as tx:
+                worker = claim_next_runnable_session(
+                    tx,
+                    worker_id="w1",
+                    lease_ttl_seconds=120,
+                    max_concurrent_sessions=1,
+                    clock=clock,
+                )
+                assert worker is not None
+                assert worker.task_id == report_id
+                assert worker.agent_id == ctx.agent_id
+                report = get_task(tx, report_id)
+                append_session_event(
+                    tx,
+                    session_id=worker.session_id,
+                    event_type="tool_result",
+                    provenance="untrusted_external",
+                    payload={"tool_call_id": "tc_external_source"},
+                    clock=clock,
+                )
+            delegated_ctx = replace(
+                ctx,
+                task_id=report_id,
+                session_id=worker.session_id,
+                lease_epoch=worker.lease_epoch,
+            )
+            await tools["workspace_write"].execute(
+                delegated_ctx, {"path": "work/findings.md", "content": "observed\n"}
+            )
+            delivered = await t_complete.execute(
+                delegated_ctx,
+                {
+                    "summary": "Report available",
+                    "artifact_refs": [
+                        {"path": "work/findings.md", "title": "Findings", "kind": "report"}
+                    ],
+                },
+            )
+            assert delivered.yield_kind == "completed"
+            assert git.head_sha(cid, report.git_branch) is None
+            with db.write_tx() as tx:
+                resumed = claim_next_runnable_session(
+                    tx,
+                    worker_id="w1",
+                    lease_ttl_seconds=120,
+                    max_concurrent_sessions=1,
+                    clock=clock,
+                )
+                assert resumed is not None
+                assert resumed.session_id == ctx.session_id
+                assert resumed.lease_epoch > ctx.lease_epoch
+                stored = get_task(tx, report_id).merge_receipt_json
+                events = list_all_session_events(tx, session_id=ctx.session_id)
+                wake = json.loads(
+                    next(e.payload_json for e in reversed(events) if e.event_type == "tool_result")
+                )
+            ctx = replace(ctx, lease_epoch=resumed.lease_epoch)
+            # Both wake paths provide a direct, versioned read without a lookup or a listing.
+            immediate = await s_wait.execute(ctx, {"child_task_ids": [report_id]})
+            assert immediate.payload["targets"] == wake["targets"]
+            assert immediate.provenance == "untrusted_external"
+            _check_wait_receipts(db, ctx, report_id, child_tid)
+            target = wake["targets"][0]
+            assert target["artifact_count"] == 1
+            ref = target["artifact_commit_sha"]
+            assert ref == git.head_sha(cid, "main")
+            path = target["merge_receipt"]["artifact_refs"][0]["path"]
+            assert target["merge_receipt"]["checks_executed"] == 0
+            published = await tools["workspace_read"].execute(ctx, {"path": path, "ref": ref})
+            assert published.payload["content"] == "observed\n"
+            detail = await t_query.execute(ctx, {"task_id": report_id})
+            assert detail.provenance == "untrusted_external"
+            assert (
+                await t_query.execute(ctx, {"status": "done"})
+            ).provenance == "untrusted_external"
+            assert (
+                await t_query.execute(ctx, {"status": "cancelled"})
+            ).provenance == "internal_workspace"
+            receipt = detail.payload["merge_receipt"]
+            assert isinstance(receipt, dict)
+            assert stored is not None
+            assert receipt == json.loads(stored)
+            assert detail.payload["reverted_at"] is None
+            assert detail.payload["artifact_commit_sha"] == ref
+            assert detail.payload["acceptance_criteria"] == "Publish the reviewed findings."
+            assert receipt["artifact_refs"][0]["path"] == path
+            assert receipt["checks_executed"] == 0
+            await _check_discovery(t_query, ctx, report_id)
+            undone = undo_task_merge(
+                db,
+                company_id=cid,
+                git=git,
+                task_id=report_id,
+                caller_role="owner",
+                caller_step_up_verified=True,
+                member_id=owner.member_id,
+                device_id=dev.device_id,
+                reason="Superseded",
+                trace_id="trc_undo",
+                clock=clock,
+            )
+            history = await t_query.execute(ctx, {"task_id": report_id})
+            assert history.payload["reverted_at"] == undone.reverted_at is not None
+            assert history.payload["merge_receipt"] == receipt
+            assert history.payload["artifact_commit_sha"] is None
+            withdrawn = await s_wait.execute(ctx, {"child_task_ids": [report_id]})
+            targets = withdrawn.payload["targets"]
+            assert isinstance(targets, list)
+            assert targets[0]["reverted_at"] == undone.reverted_at
+            assert targets[0]["merge_receipt"] is None
+            original = await tools["workspace_read"].execute(
+                ctx, {"path": path, "ref": receipt["commit_sha"]}
+            )
+            assert original.payload["content"] == "observed\n"
 
             # 2. Child session spawn -> message -> wait (satisfied) -> cancel!
             sp = await s_spawn.execute(
@@ -486,7 +677,7 @@ def test_task_and_session_tools_lifecycle_attestation_wait_and_egress_lock(tmp_p
             with db.read_conn() as ro:
                 ses_after = get_session(ro, root_ses.session_id)
                 assert ses_after.status == "waiting_proposal"
-                assert ses_after.lease_epoch == root_ses.lease_epoch
+                assert ses_after.lease_epoch == resumed.lease_epoch
 
             # 4. Fresh task completes cleanly via TaskCompleteTool!
             with db.write_tx() as tx:
@@ -524,7 +715,7 @@ def test_task_and_session_tools_lifecycle_attestation_wait_and_egress_lock(tmp_p
                 tool_call_id="tc_t2",
                 cancel_token=CancellationToken(),
             )
-            # Test waiting_async park with future until_at bumps lease_epoch and clears sandbox!
+            # Parking until a deadline releases the sandbox.
             with db.write_tx() as tx:
                 tx.execute(
                     "UPDATE sessions SET sandbox_id = 'sbx_wait_park' WHERE session_id = ?;",
@@ -536,13 +727,9 @@ def test_task_and_session_tools_lifecycle_attestation_wait_and_egress_lock(tmp_p
             assert parked.yield_kind == "async_wait"
             assert "sbx_wait_park" in sbx.destroyed
 
-            # Re-claim and complete via TaskCompleteTool!
+            clock.advance(timedelta(minutes=5))
             with db.write_tx() as tx:
-                tx.execute(
-                    "UPDATE sessions SET status = 'queued', wait_spec_json = NULL, "
-                    "wait_expires_at = NULL WHERE session_id = ?;",
-                    (s2.session_id,),
-                )
+                assert sweep_expired_waiting_sessions(tx, clock=clock) == 1
                 s2_re = claim_next_runnable_session(
                     tx,
                     worker_id="w1",
@@ -565,8 +752,38 @@ def test_task_and_session_tools_lifecycle_attestation_wait_and_egress_lock(tmp_p
                 tool_call_id="tc_t2_done",
                 cancel_token=CancellationToken(),
             )
-            done = await t_complete.execute(ctx2_re, {"summary": "All done"})
+            await _check_missing_artifacts(deps, t_complete, ctx2_re)
+            blob = blobs.put(
+                cid,
+                b"table",
+                tier="artifacts",
+                content_type="text/plain",
+                provenance="internal_workspace",
+                created_at=format_utc(clock.now_utc()),
+                max_blob_bytes=cfg.max_blob_bytes,
+                max_company_blob_bytes=cfg.max_company_blob_bytes,
+            )
+            done = await t_complete.execute(
+                ctx2_re,
+                {
+                    "summary": "All done",
+                    "artifact_refs": [
+                        {"blob_id": blob.blob_id, "title": "Table", "kind": "data"},
+                        {"path": "COMPANY.md", "title": "Charter", "kind": "document"},
+                    ],
+                },
+            )
             assert done.yield_kind == "completed"
+            result = await t_query.execute(ctx, {"task_id": t2.task_id})
+            zero_diff = result.payload["merge_receipt"]
+            assert isinstance(zero_diff, dict)
+            assert zero_diff["commit_sha"] is None
+            assert result.payload["artifact_commit_sha"] == t2.base_commit_sha
+            assert zero_diff["artifact_refs"][0]["blob_id"] == blob.blob_id
+            table = await tools["blob_read"].execute(
+                ctx, {"blob_id": zero_diff["artifact_refs"][0]["blob_id"]}
+            )
+            assert table.payload["content"] == "table"
             with db.read_conn() as ro:
                 assert get_task(ro, t2.task_id).status == "done"
 
@@ -587,6 +804,8 @@ def test_task_and_session_tools_lifecycle_attestation_wait_and_egress_lock(tmp_p
             )
             with pytest.raises(AuthorizationError):
                 await t_query.execute(blind_ctx, {})
+            with pytest.raises(AuthorizationError):
+                await t_query.execute(blind_ctx, {"task_id": report_id})
             with pytest.raises(AuthorizationError):
                 await t_create.execute(blind_ctx, {"title": "No"})
         finally:

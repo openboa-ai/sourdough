@@ -395,6 +395,14 @@ def test_complete_gated_merge_honest_coverage_undo_rbac_and_restore(tmp_path: Pa
         assert rec.coverage_complete is False
         assert rec.diff_digest_sha256 == "dig_gov"
 
+        # A retry cannot rewrite the task receipt to a different commit.
+        with pytest.raises(ConflictError, match="different commit"):
+            complete_gated_merge_db(
+                db, prop=prop, task=t_gov, commit_sha=main0, trace_id="trc_other", clock=clock
+            )
+        with db.read_conn() as ro:
+            assert get_task(ro, t_gov.task_id) == done_task
+
         # Undo governance commit rejects operator & unverified owner step-up!
         with pytest.raises(AuthorizationError):
             undo_task_merge(
