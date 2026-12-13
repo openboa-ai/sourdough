@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 
     from sourdough.foundation.config import RuntimeConfig
     from sourdough.foundation.scrubbing import SecretScrubber
-    from sourdough.foundation.types import CancellationToken
+    from sourdough.foundation.types import CancellationToken, JsonValue
     from sourdough.platform.db.runtime import CompanyDatabase, SqlWriteHandle
     from sourdough.runtime.runner_revalidation import SandboxDestroyer
 
@@ -54,6 +54,7 @@ class ToolDispatchContext:
     priority_lane: int
     lease_epoch: int
     llm_event_seq: int
+    tool_batch_started_at: float
     limits: SessionLimits
     cancel_token: CancellationToken
     trace_id: str
@@ -74,6 +75,7 @@ async def _run_single_tool(
     *,
     tc: LlmToolCall,
     tool: Tool | None,
+    trailing_tool_call_ids: tuple[str, ...] = (),
 ) -> ToolOutcome:
     """Execute one scope-checked tool call translating domain errors into `ToolOutcome`."""
     if tool is None:
@@ -101,6 +103,8 @@ async def _run_single_tool(
         tool_call_id=tc.tool_call_id,
         trace_id=dctx.trace_id,
         cancel_token=dctx.cancel_token,
+        trailing_tool_call_ids=trailing_tool_call_ids,
+        tool_batch_started_at=dctx.tool_batch_started_at,
     )
     try:
         return await tool.execute(ctx, tc.arguments)
@@ -114,6 +118,34 @@ async def _run_single_tool(
             provenance="internal_workspace",
             status="error",
         )
+
+
+def _retain_wait_index(
+    payload: dict[str, object], targets: list[JsonValue], dctx: ToolDispatchContext
+) -> None:
+    """Preserve addresses for handoff when the full collection lives in one blob."""
+    payload.pop("truncated_preview", None)
+    payload["target_count"] = len(targets)
+    index: list[dict[str, JsonValue]] = []
+    payload["targets"] = index
+    remaining = dctx.limits.max_inline_tool_result_bytes - len(
+        serialize_scrubbed_json(payload, scrubber=dctx.scrubber).encode("utf-8")
+    )
+    for target in reversed(targets):
+        if not isinstance(target, dict):
+            continue
+        item = {
+            key: target[key]
+            for key in ("kind", "id", "ready", "target_status", "rollback_ref")
+            if key in target
+        }
+        remaining -= len(serialize_scrubbed_json(item, scrubber=dctx.scrubber).encode("utf-8"))
+        if index:
+            remaining -= len(b", ")
+        if remaining < 0:
+            break
+        index.append(item)
+    index.reverse()
 
 
 def _persist_tool_outcome(
@@ -160,6 +192,9 @@ def _persist_tool_outcome(
             "truncated_preview": encoded[:1024].decode("utf-8", errors="ignore"),
             "blob_ref": blob_ref,
         }
+        targets = outcome.payload.get("targets")
+        if tc.name == "session_wait" and isinstance(targets, list):
+            _retain_wait_index(payload, targets, dctx)
 
     with dctx.db.write_tx() as tx:
         append_session_event(
@@ -174,6 +209,39 @@ def _persist_tool_outcome(
             blob_ref=blob_ref,
             scrubber=dctx.scrubber,
         )
+
+
+def _finish_async_wait(dctx: ToolDispatchContext, call_id: str) -> SessionYield:
+    """Check the original barrier or its committed wake without touching a newer lease."""
+    with dctx.db.read_conn() as ro:
+        # A cancellation probe can fence the lease while leaving this exact wait intact.
+        parked = ro.fetchone(
+            "SELECT 1 FROM sessions WHERE session_id = ? AND lease_epoch >= ? "
+            "AND status = 'waiting_async' "
+            "AND json_extract(wait_spec_json, '$.wait_tool_call_id') = ?;",
+            (dctx.session_id, dctx.lease_epoch, call_id),
+        )
+        if (
+            parked is None
+            and ro.fetchone(
+                "SELECT 1 FROM session_events WHERE session_id = ? AND event_seq > ? "
+                "AND event_type = 'tool_result' "
+                "AND json_extract(payload_json, '$.tool_call_id') = ? "
+                "AND json_extract(payload_json, '$.status') IN "
+                "('ready','timed_out','interrupted_by_human_steer','interrupted_by_parent_steer') "
+                "LIMIT 1;",
+                (dctx.session_id, dctx.llm_event_seq, call_id),
+            )
+            is None
+        ):
+            current = get_session(ro, dctx.session_id)
+            if current.status == "cancelled" and current.lease_epoch > dctx.lease_epoch:
+                return SessionYield(kind="paused", session_id=dctx.session_id, reason="cancelled")
+            raise ConflictError(
+                "invalid_async_wait_yield",
+                f"Session '{dctx.session_id}' has no wait or wake for this call.",
+            )
+    return SessionYield(kind="waiting_async", session_id=dctx.session_id, reason="session_wait")
 
 
 def _verify_durable_yield_in_tx(
@@ -200,13 +268,6 @@ def _verify_durable_yield_in_tx(
                 f"Session '{session_id}' yielded proposal without durable "
                 "waiting_proposal status and pending proposal row.",
             )
-    elif outcome.yield_kind == "async_wait":
-        if live_ses.status != "waiting_async" or not live_ses.wait_spec_json:
-            raise ConflictError(
-                "invalid_async_wait_yield",
-                f"Session '{session_id}' yielded async_wait without durable "
-                "waiting_async status and wait_spec_json.",
-            )
     elif outcome.yield_kind == "completed":
         if live_ses.status != "completed":
             raise ConflictError(
@@ -228,19 +289,17 @@ def _finalize_mid_turn_yield(
     """Verify authoritative DB yield transition, then defer trailing sibling tool calls."""
     with dctx.db.write_tx() as tx:
         _verify_durable_yield_in_tx(tx, session_id=dctx.session_id, outcome=outcome)
-        if trailing_calls and outcome.yield_kind in {"proposal", "async_wait"}:
-            defer_status = (
-                "deferred_due_to_proposal_yield"
-                if outcome.yield_kind == "proposal"
-                else "deferred_due_to_async_yield"
-            )
+        if trailing_calls and outcome.yield_kind == "proposal":
             for tc in trailing_calls:
                 append_session_event(
                     tx,
                     session_id=dctx.session_id,
                     event_type="tool_result",
                     provenance="internal_workspace",
-                    payload={"tool_call_id": tc.tool_call_id, "status": defer_status},
+                    payload={
+                        "tool_call_id": tc.tool_call_id,
+                        "status": "deferred_due_to_proposal_yield",
+                    },
                     clock=dctx.clock,
                     expected_lease_epoch=dctx.lease_epoch,
                     require_running=False,
@@ -253,12 +312,6 @@ def _finalize_mid_turn_yield(
             session_id=dctx.session_id,
             proposal_id=outcome.yield_proposal_id,
             reason="proposal_requested",
-        )
-    if outcome.yield_kind == "async_wait":
-        return SessionYield(
-            kind="waiting_async",
-            session_id=dctx.session_id,
-            reason="session_wait",
         )
     return SessionYield(
         kind="completed",
@@ -337,9 +390,17 @@ async def execute_ordered_tool_calls(
                 )
             continue
 
-        outcome = await _run_single_tool(dctx, tc=tc, tool=tool)
-        # Keep pending proposal / async_wait calls unpaired until approval or wakeup resolves them!
-        if outcome.yield_kind not in {"proposal", "async_wait"}:
+        trailing_ids = (
+            tuple(c.tool_call_id for c in tool_calls[idx + 1 :])
+            if tc.name == "session_wait"
+            else ()
+        )
+        outcome = await _run_single_tool(
+            dctx, tc=tc, tool=tool, trailing_tool_call_ids=trailing_ids
+        )
+        if outcome.yield_kind == "async_wait":
+            return _finish_async_wait(dctx, tc.tool_call_id)
+        if outcome.yield_kind != "proposal":
             _persist_tool_outcome(dctx, tc=tc, outcome=outcome, recent_fail_sigs=recent_fail_sigs)
         idx += 1
         if outcome.yield_kind is not None:

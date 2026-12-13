@@ -15,6 +15,7 @@ from sourdough.company.tools.base import (
     assert_workspace_readable,
     int_arg,
     opt_str_arg,
+    persist_tool_result_in_tx,
     str_arg,
 )
 from sourdough.company.triggers import (
@@ -32,7 +33,7 @@ from sourdough.foundation.errors import (
     ValidationError,
 )
 from sourdough.foundation.ports import ToolContext, ToolOutcome
-from sourdough.runtime.sessions import append_session_event, session_has_untrusted_external
+from sourdough.runtime.sessions import session_has_untrusted_external
 from sourdough.security.proposals import create_proposal
 
 if TYPE_CHECKING:
@@ -236,38 +237,6 @@ def _prepare_tool_result_event(
     )
 
 
-def _persist_tool_result_in_tx(
-    tx: SqlWriteHandle,
-    deps: CompanyToolDependencies,
-    *,
-    ctx: ToolContext,
-    tool_name: str,
-    result_payload: Mapping[str, JsonValue],
-    pre_built_event: tuple[dict[str, JsonValue], str | None] | None = None,
-) -> None:
-    payload, blob_ref = pre_built_event or (
-        {
-            "tool_call_id": ctx.tool_call_id,
-            "tool_name": tool_name,
-            "status": "ok",
-            "result": dict(result_payload),
-        },
-        None,
-    )
-    append_session_event(
-        tx,
-        session_id=ctx.session_id,
-        event_type="tool_result",
-        provenance="internal_workspace",
-        payload=payload,
-        clock=deps.clock,
-        expected_lease_epoch=ctx.lease_epoch,
-        require_running=True,
-        blob_ref=blob_ref,
-        scrubber=deps.scrubber,
-    )
-
-
 def _run_atomic_tool(
     deps: CompanyToolDependencies,
     *,
@@ -281,8 +250,9 @@ def _run_atomic_tool(
         if replayed is not None:
             return replayed
         payload = mutate(tx)
-        _persist_tool_result_in_tx(tx, deps, ctx=ctx, tool_name=tool_name, result_payload=payload)
-    return ToolOutcome(payload=payload, provenance="internal_workspace", status="already_persisted")
+        return persist_tool_result_in_tx(
+            tx, deps, ctx=ctx, tool_name=tool_name, result_payload=payload
+        )
 
 
 class TriggerScheduleTimerTool(BaseCompanyTool):
@@ -824,7 +794,7 @@ class TraceQueryTool(BaseCompanyTool):
                     ctx.task_id,
                 ),
             )
-            _persist_tool_result_in_tx(
+            persist_tool_result_in_tx(
                 tx,
                 self.deps,
                 ctx=ctx,
@@ -965,7 +935,7 @@ class ProposalRequestTool(BaseCompanyTool):
                 "proposal_id": prop.proposal_id,
                 "status": "waiting_proposal",
             }
-            _persist_tool_result_in_tx(
+            persist_tool_result_in_tx(
                 tx, self.deps, ctx=ctx, tool_name=self._name, result_payload=payload
             )
             updated = tx.execute(

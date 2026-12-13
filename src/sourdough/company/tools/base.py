@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from sourdough.company.tasks import get_task
 from sourdough.foundation.clock import Clock, format_utc
 from sourdough.foundation.errors import AuthorizationError, ConflictError
+from sourdough.foundation.ports import ToolOutcome
 from sourdough.foundation.types import (
     ActionRisk,
     IsolationScope,
@@ -16,7 +17,7 @@ from sourdough.foundation.types import (
     Provenance,
 )
 from sourdough.platform.sovereignty import get_company
-from sourdough.runtime.sessions import get_session
+from sourdough.runtime.sessions import append_session_event, get_session
 
 if TYPE_CHECKING:
     from sourdough.company.merge_gate import MergeGateService
@@ -160,6 +161,42 @@ def assert_live_session_lease(
             "session_lease_lost",
             f"Session '{ctx.session_id}' lost or expired its running lease epoch.",
         )
+
+
+def persist_tool_result_in_tx(
+    tx: SqlWriteHandle,
+    deps: CompanyToolDependencies,
+    *,
+    ctx: ToolContext,
+    tool_name: str,
+    result_payload: JsonObject,
+    pre_built_event: tuple[JsonObject, str | None] | None = None,
+) -> ToolOutcome:
+    """Pair a successful internal tool call with its mutation under the same session lease."""
+    payload, blob_ref = pre_built_event or (
+        {
+            "tool_call_id": ctx.tool_call_id,
+            "tool_name": tool_name,
+            "status": "ok",
+            "result": dict(result_payload),
+        },
+        None,
+    )
+    append_session_event(
+        tx,
+        session_id=ctx.session_id,
+        event_type="tool_result",
+        provenance="internal_workspace",
+        payload=payload,
+        clock=deps.clock,
+        expected_lease_epoch=ctx.lease_epoch,
+        require_running=True,
+        blob_ref=blob_ref,
+        scrubber=deps.scrubber,
+    )
+    return ToolOutcome(
+        payload=result_payload, provenance="internal_workspace", status="already_persisted"
+    )
 
 
 def assert_workspace_readable(ctx: ToolContext) -> None:

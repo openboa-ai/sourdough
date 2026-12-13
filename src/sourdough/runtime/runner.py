@@ -364,6 +364,7 @@ class SessionRunner:
                     priority_lane=prep.session.priority_lane,
                     lease_epoch=lease_epoch,
                     llm_event_seq=post_llm.llm_event_seq,
+                    tool_batch_started_at=tool_started_mono,
                     limits=eff_limits,
                     cancel_token=token,
                     trace_id=trace_id,
@@ -372,7 +373,8 @@ class SessionRunner:
                 recent_fail_sigs=recent_fail_sigs,
             )
             tool_elapsed_ms = max(0, int((self._clock.monotonic() - tool_started_mono) * 1000))
-            if tool_elapsed_ms > 0:
+            # session_wait closes the batch before releasing the lease and retiring its sandbox.
+            if tool_elapsed_ms > 0 and (tool_yield is None or tool_yield.kind != "waiting_async"):
                 self._accumulate_tool_duration(
                     session_id=session_id,
                     lease_epoch=lease_epoch,

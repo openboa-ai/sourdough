@@ -9,10 +9,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 
 import sourdough.company.monitor as monitor_mod
+import sourdough.company.task_control as task_control
 from sourdough.adapters.blob_local import LocalBlobStore
 from sourdough.adapters.git_dulwich import DulwichGitProvider
 from sourdough.adapters.secret_vault import LocalAesGcmSecretStore
@@ -26,6 +28,8 @@ from sourdough.company.tasks import (
     get_task,
     prepare_task_creation_git_context,
 )
+from sourdough.company.tools.base import CompanyToolDependencies
+from sourdough.company.tools.registry import build_company_tool_registry
 from sourdough.company.triggers import create_trigger, get_trigger
 from sourdough.company.use_cases import (
     delete_company_use_case,
@@ -53,6 +57,8 @@ from sourdough.foundation.ports import (
     BlobMount,
     ExecResult,
     ExportedFile,
+    LlmResponse,
+    LlmToolCall,
     PushWakeSignal,
     SandboxHandle,
     SandboxSpec,
@@ -68,6 +74,7 @@ from sourdough.foundation.types import (
 )
 from sourdough.platform.db.runtime import CompanyDatabase
 from sourdough.platform.sovereignty import get_company, insert_company_bootstrap
+from sourdough.runtime.runner import SessionRunner
 from sourdough.runtime.sessions import (
     append_session_event,
     claim_next_runnable_session,
@@ -77,9 +84,14 @@ from sourdough.runtime.sessions import (
 )
 from sourdough.security.auth import AuthenticatedCaller
 from sourdough.security.budget import get_budget_window
-from sourdough.security.gateway import get_external_action, register_external_action
+from sourdough.security.gateway import (
+    OutboundTrafficGuard,
+    get_external_action,
+    register_external_action,
+)
 from sourdough.security.proposals import create_proposal, get_proposal
 from sourdough.security.secrets import SecretService
+from tests.fakes.llm import ScriptedLlmGateway
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -212,6 +224,8 @@ class _StubTransport:
 
 def _bootstrap(
     tmp_path: Path,
+    *,
+    concurrency: int = 4,
 ) -> tuple[
     str,
     FixedClock,
@@ -242,7 +256,11 @@ def _bootstrap(
             company_id=cid,
             slug="acme",
             name="Acme",
-            policy=CompanyPolicy(daily_budget_micros=10_000_000, monthly_budget_micros=50_000_000),
+            policy=CompanyPolicy(
+                daily_budget_micros=10_000_000,
+                monthly_budget_micros=50_000_000,
+                max_concurrent_sessions=concurrency,
+            ),
             node_public_key_ed25519="node-pub",
             owner_recovery_key_sha256=sha256_hex("rec"),
             owner_display_name="Founder",
@@ -1261,4 +1279,213 @@ def test_monitor_skips_unclaimable_merges_and_retries_pending_push_wake(tmp_path
         asyncio.run(sup._emit_waiting_on_you_edge_wake(trace_id="trc_cleared"))
         assert [w.event_id for w in transport.wakes] == ["trc_wake_1", "trc_wake_1"]
     finally:
+        db.close()
+
+
+@pytest.mark.parametrize("cleanup", ["before_wake", "after_wake", "during_cancel_probe"])
+async def test_wait_releases_capacity_before_cleanup_and_survives_fast_resume(
+    tmp_path: Path,
+    cleanup: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Slow cleanup must not block a child or lose the parent's next lease."""
+    cid, clock, cfg, db, git, blobs, _, secrets, _, owner, _, agent_id = _bootstrap(
+        tmp_path, concurrency=1
+    )
+    retiring = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    resumed = asyncio.Event()
+    release_parent = asyncio.Event()
+    child_done = asyncio.Event()
+    old_yielded = asyncio.Event()
+
+    class Sandbox(_StubSbx):
+        async def destroy(self, sandbox_id: str) -> None:
+            if sandbox_id == "sbx_parent":
+                retiring.set()
+                await release_cleanup.wait()
+            await super().destroy(sandbox_id)
+
+    class Events(CompanyEventBus):
+        def publish(self, event: str, data: dict[str, object]) -> None:
+            if event == "session.yield":
+                if data["kind"] == "waiting_async":
+                    old_yielded.set()
+                if data["kind"] == "completed" and data["session_id"] == child_session.session_id:
+                    child_done.set()
+            super().publish(event, data)
+
+    async def on_delta(_: str) -> None:
+        resumed.set()
+        await release_parent.wait()
+
+    sbx = Sandbox()
+    context = prepare_task_creation_git_context(git, company_id=cid)
+    with db.write_tx() as tx:
+        parent, original = create_task(
+            tx,
+            git_context=context,
+            title="Collect",
+            description="Read the report",
+            priority_lane=1,
+            clock=clock,
+            config=cfg,
+            actor_type="member",
+            actor_id=owner.member.member_id,
+            trace_id="trc_collect",
+            owner_agent_id=agent_id,
+        )
+        child, child_session = create_task(
+            tx,
+            git_context=context,
+            title="Report",
+            description="Submit findings",
+            priority_lane=2,
+            parent_task_id=parent.task_id,
+            clock=clock,
+            config=cfg,
+            actor_type="agent",
+            actor_id=agent_id,
+            trace_id="trc_report",
+            owner_agent_id=agent_id,
+        )
+        tx.execute(
+            "UPDATE sessions SET sandbox_id = 'sbx_parent', sandbox_created_at = ? "
+            "WHERE session_id = ?;",
+            (format_utc(clock.now_utc()), original.session_id),
+        )
+    llm = ScriptedLlmGateway(
+        [
+            LlmResponse(
+                "",
+                (
+                    LlmToolCall("wait", "session_wait", {"child_task_ids": [child.task_id]}),
+                    LlmToolCall(
+                        "later", "workspace_write", {"path": "unexpected.md", "content": "oops"}
+                    ),
+                ),
+                10,
+                5,
+                1,
+            ),
+            LlmResponse(
+                "", (LlmToolCall("delivered", "task_complete", {"summary": "Delivered"}),), 10, 5, 1
+            ),
+            LlmResponse(
+                "Resumed", (LlmToolCall("finish", "task_complete", {"summary": "Read"}),), 10, 5, 1
+            ),
+        ]
+    )
+    gate = MergeGateService(
+        company_id=cid, db=db, git=git, sandbox=sbx, config=cfg, clock=clock, blob_store=blobs
+    )
+    tools = build_company_tool_registry(
+        CompanyToolDependencies(
+            company_id=cid,
+            db=db,
+            git=git,
+            blob_store=blobs,
+            sandbox=sbx,
+            merge_gate=gate,
+            config=cfg,
+            clock=clock,
+            scrubber=SecretScrubber(),
+            traffic_guard=OutboundTrafficGuard(),
+        )
+    )
+    runner = SessionRunner(
+        company_id=cid,
+        db=db,
+        git=git,
+        blob_store=blobs,
+        llm=llm,
+        sandbox=sbx,
+        tools=tools,
+        recover_task_completion=gate.recover_task_completion,
+        config=cfg,
+        clock=clock,
+        on_stream_delta=on_delta,
+    )
+    supervisor = CompanyNodeSupervisor(
+        company_id=cid,
+        db=db,
+        git=git,
+        blob_store=blobs,
+        sandbox=sbx,
+        secret_service=secrets,
+        merge_gate=gate,
+        runner=runner,
+        event_bus=Events(),
+        config=cfg,
+        clock=clock,
+    )
+    try:
+        async with asyncio.timeout(5):
+            assert (await supervisor.tick(wait_for_sessions=False)).claimed_sessions == 1
+            await retiring.wait()
+            with db.read_conn() as ro:
+                parked = get_session(ro, original.session_id)
+                assert parked.status == "waiting_async"
+            clock.advance(timedelta(seconds=10))
+            if cleanup == "during_cancel_probe":
+                with monkeypatch.context() as patch:
+                    patch.setattr(
+                        task_control,
+                        "probe_landed_merges",
+                        Mock(side_effect=OSError("Git unavailable")),
+                    )
+                    with pytest.raises(OSError, match="Git unavailable"):
+                        task_control.cancel_task_coordinated(
+                            db,
+                            company_id=cid,
+                            git=git,
+                            task_id=parent.task_id,
+                            actor_type="member",
+                            actor_id=owner.member.member_id,
+                            trace_id="trc_cancel",
+                            clock=clock,
+                        )
+                with db.read_conn() as ro:
+                    fenced = get_session(ro, original.session_id)
+                    assert fenced.lease_epoch > parked.lease_epoch
+                    assert fenced.wait_spec_json == parked.wait_spec_json
+                clock.advance(timedelta(minutes=2))
+            if cleanup != "after_wake":
+                release_cleanup.set()
+                await old_yielded.wait()
+                with db.read_conn() as ro:
+                    assert (
+                        get_session(ro, original.session_id).active_duration_ms
+                        == parked.active_duration_ms
+                    )
+            assert (await supervisor.tick(wait_for_sessions=False)).claimed_sessions == 1
+            await child_done.wait()
+            assert (await supervisor.tick(wait_for_sessions=False)).claimed_sessions == 1
+            await resumed.wait()
+            assert (await supervisor.tick(wait_for_sessions=False)).claimed_sessions == 0
+            assert supervisor.active_session_count() == (2 if cleanup == "after_wake" else 1)
+            release_cleanup.set()
+            await old_yielded.wait()
+            await asyncio.sleep(0)
+            assert supervisor.active_session_count() == 1
+            release_parent.set()
+            await supervisor.drain_active_sessions()
+        assert supervisor.active_session_count() == 0
+        assert len(llm.requests) == 3
+        with db.read_conn() as ro:
+            assert (
+                get_task(ro, child.task_id).status == get_task(ro, parent.task_id).status == "done"
+            )
+            events = list_all_session_events(ro, session_id=original.session_id)
+        results = [json.loads(e.payload_json) for e in events if e.event_type == "tool_result"]
+        assert [
+            (r["tool_call_id"], r["status"])
+            for r in results
+            if r["tool_call_id"] in {"wait", "later"}
+        ] == [("later", "deferred_due_to_async_yield"), ("wait", "ready")]
+        assert git.head_sha(cid, "main") == context.base_commit_sha
+    finally:
+        release_parent.set()
+        release_cleanup.set()
+        await supervisor.drain_active_sessions(timeout_seconds=1)
         db.close()

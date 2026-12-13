@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
@@ -55,6 +56,7 @@ from sourdough.platform.sovereignty import insert_company_bootstrap
 from sourdough.runtime.sessions import (
     append_session_event,
     claim_next_runnable_session,
+    get_session,
     list_all_session_events,
 )
 from sourdough.security.gateway import OutboundTrafficGuard
@@ -74,6 +76,7 @@ class _FakeSandbox:
         self.next_exports: tuple[ExportedFile, ...] = ()
         self.next_timed_out = False
         self.fail_next_sync = False
+        self.sync_barrier: tuple[asyncio.Event, asyncio.Event] | None = None
         self.destroyed: list[str] = []
         self.seen_timeouts: list[int] = []
         self.exec_count = 0
@@ -100,6 +103,11 @@ class _FakeSandbox:
         file_modes: Mapping[str, int] | None = None,
     ) -> None:
         _ = (handle, file_modes)
+        if self.sync_barrier is not None:
+            entered, release = self.sync_barrier
+            self.sync_barrier = None
+            entered.set()
+            await release.wait()
         if self.fail_next_sync:
             self.fail_next_sync = False
             raise OSError("sync failed mid-way")
@@ -179,6 +187,54 @@ class _FakeSandbox:
     ) -> int:
         _ = (batch_limit, min_age_seconds, is_active_fn, company_id)
         return 0
+
+
+async def _check_late_sync(
+    tool: SandboxExecTool, sandbox: _FakeSandbox, clock: FixedClock, ctx: ToolContext, blob_id: str
+) -> None:
+    """A late success or failure may clean up only the old worker's handle."""
+    deps = tool.deps
+    for fail in (False, True):
+        entered, release = asyncio.Event(), asyncio.Event()
+        sandbox.sync_barrier = entered, release
+        before = sandbox.exec_count
+        old = asyncio.create_task(tool.execute(ctx, {"argv": ["old"], "input_blob_ids": [blob_id]}))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            clock.advance(timedelta(seconds=60))
+            with deps.db.write_tx() as tx:
+                retired = get_session(tx, ctx.session_id).sandbox_id
+                assert retired is not None
+                renewed = claim_next_runnable_session(
+                    tx,
+                    worker_id="replacement",
+                    lease_ttl_seconds=60,
+                    max_concurrent_sessions=1,
+                    clock=clock,
+                )
+                assert renewed is not None
+                assert renewed.session_id == ctx.session_id
+            ctx = replace(ctx, lease_epoch=renewed.lease_epoch, cancel_token=CancellationToken())
+            await tool.execute(ctx, {"argv": ["new"]})
+            assert deps.active_sandboxes is not None
+            current = deps.active_sandboxes[ctx.session_id].handle.sandbox_id
+            assert current != retired
+            sandbox.fail_next_sync = fail
+        finally:
+            release.set()
+        if fail:
+            with pytest.raises(OSError, match="sync failed"):
+                await old
+        else:
+            with pytest.raises(ConflictError) as stale:
+                await old
+            assert stale.value.code == "session_lease_lost"
+        assert sandbox.exec_count == before + 1
+        assert retired in sandbox.destroyed
+        assert current not in sandbox.destroyed
+        assert deps.active_sandboxes[ctx.session_id].handle.sandbox_id == current
+        with deps.db.read_conn() as ro:
+            assert get_session(ro, ctx.session_id).sandbox_id == current
 
 
 def test_workspace_blob_and_sandbox_tools_isolation_and_lease_fencing(tmp_path: Path) -> None:
@@ -496,6 +552,8 @@ def test_workspace_blob_and_sandbox_tools_isolation_and_lease_fencing(tmp_path: 
                     blind_ctx, {"blob_id": utf8_meta.blob_id, "offset": 1, "max_bytes": 2}
                 )
             assert tiny_page.value.code == "max_bytes_too_small"
+
+            await _check_late_sync(sbx_tool, sbx, clock, ctx, blob_id)
 
             # Missing peer-review target branch fails explicitly & review tasks reject writes!
             rev_gctx = prepare_task_creation_git_context(

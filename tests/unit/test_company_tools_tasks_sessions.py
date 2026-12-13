@@ -43,6 +43,7 @@ from sourdough.foundation.types import (
 )
 from sourdough.platform.db.runtime import CompanyDatabase
 from sourdough.platform.sovereignty import insert_company_bootstrap
+from sourdough.runtime.runner_convergence import converge_interrupted_tool_calls
 from sourdough.runtime.sessions import (
     append_session_event,
     claim_next_runnable_session,
@@ -150,6 +151,93 @@ class _NoopSandbox:
     ) -> int:
         _ = (batch_limit, min_age_seconds, is_active_fn, company_id)
         return 0
+
+
+async def _recover_delegations(
+    deps: CompanyToolDependencies, clock: FixedClock, ctx: ToolContext, tools: Mapping[str, Tool]
+) -> tuple[ToolContext, str, str]:
+    """Lose the worker after both tools commit, before the runner can save either return value."""
+    clock.advance(timedelta(seconds=1))
+    task_args = {"title": "Produce report", "acceptance_criteria": "Publish the reviewed findings."}
+    child_args = {"isolation_scope": "read_only", "prompt": "Check docs"}
+    calls = [
+        {"tool_call_id": "tc_report", "name": "task_create", "arguments": task_args},
+        {"tool_call_id": "tc_check", "name": "session_spawn_child", "arguments": child_args},
+    ]
+    with deps.db.write_tx() as tx:
+        turn = append_session_event(
+            tx,
+            session_id=ctx.session_id,
+            event_type="llm_output",
+            provenance="internal_workspace",
+            payload={"tool_calls": calls},
+            clock=clock,
+        )
+    ctx = replace(ctx, llm_output_event_seq=turn.event_seq)
+    task = await tools["task_create"].execute(replace(ctx, tool_call_id="tc_report"), task_args)
+    child = await tools["session_spawn_child"].execute(
+        replace(ctx, tool_call_id="tc_check"), child_args
+    )
+
+    # The child runs first after lease expiry. The older parent then precedes the report task.
+    clock.advance(timedelta(seconds=121))
+    with deps.db.write_tx() as tx:
+        worker = claim_next_runnable_session(
+            tx, worker_id="w2", lease_ttl_seconds=120, max_concurrent_sessions=1, clock=clock
+        )
+        assert worker is not None
+        assert worker.session_id == child.payload["child_session_id"]
+        transition_session_terminal(
+            tx,
+            session_id=worker.session_id,
+            target_status="completed",
+            trace_id="trc_done",
+            expected_lease_epoch=worker.lease_epoch,
+            clock=clock,
+        )
+        resumed = claim_next_runnable_session(
+            tx, worker_id="w3", lease_ttl_seconds=120, max_concurrent_sessions=1, clock=clock
+        )
+        assert resumed is not None
+        assert resumed.session_id == ctx.session_id
+        assert resumed.lease_epoch > ctx.lease_epoch
+    await converge_interrupted_tool_calls(
+        deps.db,
+        recover_task_completion=deps.merge_gate.recover_task_completion,
+        git=deps.git,
+        company_id=ctx.company_id,
+        session_id=ctx.session_id,
+        lease_epoch=resumed.lease_epoch,
+        trace_id=ctx.trace_id,
+        cancel_token=CancellationToken(),
+        config=deps.config,
+        clock=clock,
+    )
+    with deps.db.read_conn() as ro:
+        events = list_all_session_events(ro, session_id=ctx.session_id)
+        task_id = str(task.payload["task_id"])
+        assert get_task(ro, task_id).parent_task_id == ctx.task_id
+        assert get_session(ro, worker.session_id).parent_session_id == ctx.session_id
+    assert [
+        json.loads(e.payload_json)
+        for e in events
+        if e.event_type == "tool_result" and e.event_seq > turn.event_seq
+    ] == [
+        {
+            "tool_call_id": "tc_report",
+            "tool_name": "task_create",
+            "status": "ok",
+            "result": task.payload,
+        },
+        {
+            "tool_call_id": "tc_check",
+            "tool_name": "session_spawn_child",
+            "status": "ok",
+            "result": child.payload,
+        },
+    ]
+    assert task.status == child.status == "already_persisted"
+    return replace(ctx, lease_epoch=resumed.lease_epoch), task_id, worker.session_id
 
 
 async def _check_discovery(query: Tool, ctx: ToolContext, report_id: str) -> None:
@@ -430,7 +518,7 @@ def test_task_and_session_tools_lifecycle_attestation_wait_and_egress_lock(tmp_p
             with pytest.raises(ValidationError, match="acceptance_criteria"):
                 await t_create.execute(ctx, {"title": "No criteria", "acceptance_criteria": "   "})
             child_t = await t_create.execute(
-                ctx,
+                replace(ctx, tool_call_id="tc_review"),
                 {
                     "title": "Subtask",
                     "description": "Work",
@@ -498,14 +586,7 @@ def test_task_and_session_tools_lifecycle_attestation_wait_and_egress_lock(tmp_p
             assert cancelled.payload["merge_receipt"] is None
 
             # One agent can finish a separate task while its original task waits.
-            delegated = await t_create.execute(
-                ctx,
-                {
-                    "title": "Produce report",
-                    "acceptance_criteria": "Publish the reviewed findings.",
-                },
-            )
-            report_id = str(delegated.payload["task_id"])
+            ctx, report_id, child_sid = await _recover_delegations(deps, clock, ctx, tools)
             waiting = await s_wait.execute(ctx, {"child_task_ids": [report_id]})
             assert waiting.yield_kind == "async_wait"
             with db.write_tx() as tx:
@@ -623,19 +704,7 @@ def test_task_and_session_tools_lifecycle_attestation_wait_and_egress_lock(tmp_p
             )
             assert original.payload["content"] == "observed\n"
 
-            # 2. Child session spawn -> message -> wait (satisfied) -> cancel!
-            sp = await s_spawn.execute(
-                ctx, {"isolation_scope": "read_only", "prompt": "Check docs"}
-            )
-            child_sid = str(sp.payload["child_session_id"])
-            with db.write_tx() as tx:
-                transition_session_terminal(
-                    tx,
-                    session_id=child_sid,
-                    target_status="completed",
-                    trace_id="trc_done",
-                    clock=clock,
-                )
+            # 2. Warm-resume the subagent that finished while its parent was offline.
             msg_out = await s_msg.execute(
                 ctx, {"child_session_id": child_sid, "message": "One more check"}
             )
@@ -664,7 +733,7 @@ def test_task_and_session_tools_lifecycle_attestation_wait_and_egress_lock(tmp_p
                     clock=clock,
                 )
             held = await s_spawn.execute(
-                ctx,
+                replace(ctx, tool_call_id="tc_blind"),
                 {
                     "isolation_scope": "workspace_blind",
                     "prompt": "Search query",
@@ -678,6 +747,11 @@ def test_task_and_session_tools_lifecycle_attestation_wait_and_egress_lock(tmp_p
                 ses_after = get_session(ro, root_ses.session_id)
                 assert ses_after.status == "waiting_proposal"
                 assert ses_after.lease_epoch == resumed.lease_epoch
+                assert all(
+                    json.loads(event.payload_json).get("tool_call_id") != "tc_blind"
+                    for event in list_all_session_events(ro, session_id=ctx.session_id)
+                    if event.event_type == "tool_result"
+                )
 
             # 4. Fresh task completes cleanly via TaskCompleteTool!
             with db.write_tx() as tx:

@@ -12,6 +12,7 @@ from sourdough.company.tools.base import (
     CompanyToolDependencies,
     assert_live_session_lease,
     opt_str_arg,
+    persist_tool_result_in_tx,
     str_arg,
 )
 from sourdough.foundation.clock import format_utc, parse_utc
@@ -23,6 +24,7 @@ from sourdough.foundation.errors import (
 )
 from sourdough.foundation.ports import ToolContext, ToolOutcome
 from sourdough.runtime.sessions import (
+    append_session_event,
     get_session,
     inspect_wait_targets,
     session_has_untrusted_external,
@@ -177,7 +179,6 @@ class SessionSpawnChildTool(BaseCompanyTool):
             limits_obj["output_schema"] = arguments["output_schema"]
 
         held_sbx: str | None = None
-        held_outcome: ToolOutcome | None = None
         with self.deps.db.write_tx() as tx:
             assert_live_session_lease(tx, ctx, clock=self.deps.clock)
             parent, scope = validate_and_resolve_child_spawn(
@@ -193,7 +194,7 @@ class SessionSpawnChildTool(BaseCompanyTool):
                 and parent.isolation_scope in {"standard", "read_only"}
                 and session_has_untrusted_external(tx, ctx.session_id)
             ):
-                held_outcome, held_sbx = _hold_blind_child_egress_proposal_in_tx(
+                outcome, held_sbx = _hold_blind_child_egress_proposal_in_tx(
                     tx,
                     deps=self.deps,
                     ctx=ctx,
@@ -224,17 +225,19 @@ class SessionSpawnChildTool(BaseCompanyTool):
                     clock=self.deps.clock,
                     scrubber=self.deps.scrubber,
                 )
+                outcome = persist_tool_result_in_tx(
+                    tx,
+                    self.deps,
+                    ctx=ctx,
+                    tool_name=self.name,
+                    result_payload={
+                        "child_session_id": child.session_id,
+                        "isolation_scope": child.isolation_scope,
+                    },
+                )
         if held_sbx is not None:
             await _destroy_retired_sandboxes(self.deps, (held_sbx,))
-        if held_outcome is not None:
-            return held_outcome
-        return ToolOutcome(
-            payload={
-                "child_session_id": child.session_id,
-                "isolation_scope": child.isolation_scope,
-            },
-            provenance="internal_workspace",
-        )
+        return outcome
 
 
 class SessionMessageTool(BaseCompanyTool):
@@ -395,24 +398,7 @@ class SessionWaitTool(BaseCompanyTool):
                 "until_at": format_utc(until_dt) if until_dt is not None else None,
             }
             cleared_sbx = waiting_ses.sandbox_id
-            updated = tx.execute(
-                "UPDATE sessions SET status = 'waiting_async', lease_holder = NULL, "
-                "lease_expires_at = NULL, sandbox_id = NULL, sandbox_created_at = NULL, "
-                "wait_spec_json = ?, wait_expires_at = ?, "
-                "updated_at = ? WHERE session_id = ? AND status = 'running' AND lease_epoch = ?;",
-                (
-                    json.dumps(spec, sort_keys=True),
-                    expires_iso,
-                    now_iso,
-                    ctx.session_id,
-                    ctx.lease_epoch,
-                ),
-            )
-            if updated != 1:
-                raise ConflictError(
-                    "session_lease_lost",
-                    f"Session '{ctx.session_id}' lost lease while entering waiting_async.",
-                )
+            self._park_in_tx(tx, ctx, json.dumps(spec, sort_keys=True), expires_iso, now_iso)
         if cleared_sbx is not None:
             await _destroy_retired_sandboxes(self.deps, (cleared_sbx,))
         return ToolOutcome(
@@ -421,6 +407,55 @@ class SessionWaitTool(BaseCompanyTool):
             status="already_persisted",
             yield_kind="async_wait",
         )
+
+    def _park_in_tx(
+        self,
+        tx: SqlWriteHandle,
+        ctx: ToolContext,
+        spec_json: str,
+        expires_iso: str,
+        now_iso: str,
+    ) -> None:
+        """Close the turn and release the execution slot in one transaction."""
+        # A dependency can wake this session as soon as the transaction commits.
+        # Close unexecuted siblings under the current lease, before any teardown awaits.
+        for call_id in ctx.trailing_tool_call_ids:
+            append_session_event(
+                tx,
+                session_id=ctx.session_id,
+                event_type="tool_result",
+                provenance="internal_workspace",
+                payload={"tool_call_id": call_id, "status": "deferred_due_to_async_yield"},
+                clock=self.deps.clock,
+                expected_lease_epoch=ctx.lease_epoch,
+                require_running=True,
+                scrubber=self.deps.scrubber,
+            )
+        elapsed_ms = 0
+        if ctx.tool_batch_started_at is not None:
+            elapsed_ms = max(
+                0, int((self.deps.clock.monotonic() - ctx.tool_batch_started_at) * 1000)
+            )
+        updated = tx.execute(
+            "UPDATE sessions SET status = 'waiting_async', lease_holder = NULL, "
+            "lease_expires_at = NULL, sandbox_id = NULL, sandbox_created_at = NULL, "
+            "wait_spec_json = ?, wait_expires_at = ?, "
+            "active_duration_ms = active_duration_ms + ?, "
+            "updated_at = ? WHERE session_id = ? AND status = 'running' AND lease_epoch = ?;",
+            (
+                spec_json,
+                expires_iso,
+                elapsed_ms,
+                now_iso,
+                ctx.session_id,
+                ctx.lease_epoch,
+            ),
+        )
+        if updated != 1:
+            raise ConflictError(
+                "session_lease_lost",
+                f"Session '{ctx.session_id}' lost lease while entering waiting_async.",
+            )
 
 
 class SessionCancelTool(BaseCompanyTool):
