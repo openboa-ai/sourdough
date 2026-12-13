@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter
@@ -360,6 +361,14 @@ class TaskCompleteTool(BaseCompanyTool):
     async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
         """Validate structured `artifact_refs` and invoke `MergeGateService.run_task_complete`."""
         summary = str_arg(arguments, "summary", "Task completed")
+        expected = arguments.get("expected_head_commit_sha")
+        if "expected_head_commit_sha" in arguments and (
+            not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{40}", expected)
+        ):
+            raise ValidationError(
+                "invalid_expected_head",
+                "Use a full lowercase head_commit_sha from workspace_diff or a write.",
+            )
         raw_refs = arguments.get("artifact_refs")
         refs: list[ArtifactRef] = []
         if raw_refs is not None:
@@ -382,6 +391,7 @@ class TaskCompleteTool(BaseCompanyTool):
                         f"Malformed artifact_ref: {exc.errors()[0].get('msg', str(exc))}",
                     ) from exc
         outcome = await self.deps.merge_gate.run_task_complete(
+            expected_head_commit_sha=expected if isinstance(expected, str) else None,
             task_id=ctx.task_id,
             session_id=ctx.session_id,
             agent_id=ctx.agent_id,

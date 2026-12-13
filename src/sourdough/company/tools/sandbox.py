@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import math
+import re
+from dataclasses import dataclass
 from decimal import Decimal
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from sourdough.company.agents import get_agent
 from sourdough.company.tasks import get_task
@@ -13,6 +15,7 @@ from sourdough.company.tools.base import (
     BaseCompanyTool,
     CachedSandboxState,
     assert_live_session_lease,
+    assert_work_owner,
     assigned_workspace_ref,
     int_arg,
     str_arg,
@@ -22,6 +25,7 @@ from sourdough.foundation.errors import (
     AuthorizationError,
     ConflictError,
     NotFoundError,
+    ServiceUnavailableError,
     SourdoughError,
     ValidationError,
 )
@@ -42,7 +46,10 @@ from sourdough.foundation.types import (
     sha256_hex,
 )
 from sourdough.platform.sovereignty import get_company
-from sourdough.runtime.sessions import park_session_queued, session_has_untrusted_external
+from sourdough.runtime.sessions import (
+    park_session_queued,
+    session_has_untrusted_external,
+)
 from sourdough.security.audit import append_audit_event
 from sourdough.security.budget import (
     CONTENTION_DEFERRAL_WAIT_SPEC_JSON,
@@ -53,7 +60,31 @@ from sourdough.security.budget import (
 from sourdough.security.policy import classify_workspace_path
 
 if TYPE_CHECKING:
+    from sourdough.company.tasks import TaskRecord
     from sourdough.foundation.types import JsonObject, JsonValue
+
+
+@dataclass(frozen=True, slots=True)
+class _SandboxSource:
+    """One resolved input determines capture, lifetime and the evidence returned to the agent."""
+
+    workspace: Literal["draft", "main", "commit", "private"]
+    revision: str
+
+    @property
+    def disposable(self) -> bool:
+        """Explicit revisions are single-use regardless of command outcome."""
+        return self.workspace in {"main", "commit"}
+
+    def evidence(self) -> JsonObject:
+        """Identify the Git input separately from any later captured write."""
+        result: dict[str, JsonValue] = {
+            "workspace": self.workspace,
+            "input_commit_sha": self.revision,
+        }
+        if self.disposable:
+            result["edits"] = "discarded"
+        return result
 
 
 class SandboxExecTool(BaseCompanyTool):
@@ -66,7 +97,8 @@ class SandboxExecTool(BaseCompanyTool):
             self._untrusted_sandbox_ids = existing
         return existing
 
-    async def _destroy_sandboxes_best_effort(self, sandbox_ids: tuple[str, ...]) -> None:
+    def _evict_sandboxes(self, sandbox_ids: tuple[str, ...]) -> None:
+        """Never allow a discarded copy to re-enter the session cache."""
         untrusted_ids = self._untrusted_sbx_set()
         for sbx_id in sandbox_ids:
             untrusted_ids.discard(sbx_id)
@@ -75,9 +107,6 @@ class SandboxExecTool(BaseCompanyTool):
             for sid, state in list(cache.items()):
                 if state.handle.sandbox_id in sandbox_ids:
                     cache.pop(sid, None)
-        for sbx_id in dict.fromkeys(sandbox_ids):
-            with contextlib.suppress(SourdoughError, OSError, RuntimeError):
-                await self.deps.sandbox.destroy(sbx_id)
 
     async def _reset_session_sandbox(self, ctx: ToolContext, sandbox_id: str) -> None:
         with self.deps.db.write_tx() as tx:
@@ -86,7 +115,14 @@ class SandboxExecTool(BaseCompanyTool):
                 "WHERE session_id = ? AND sandbox_id = ?;",
                 (ctx.session_id, sandbox_id),
             )
-        await self._destroy_sandboxes_best_effort((sandbox_id,))
+        self._evict_sandboxes((sandbox_id,))
+        try:
+            await self.deps.sandbox.destroy(sandbox_id)
+        except (OSError, RuntimeError) as exc:
+            raise ServiceUnavailableError(
+                "sandbox_teardown_unconfirmed",
+                "Sandbox removal was not confirmed. The discarded copy will not be reused.",
+            ) from exc
 
     def _park_scope_on_budget_exhaustion(
         self,
@@ -231,8 +267,10 @@ class SandboxExecTool(BaseCompanyTool):
         # Transaction committed above so any crash-recovered prior reservation stays settled!
         if res_out.kind != "reserved":
             retired = self._park_scope_on_budget_exhaustion(ctx=ctx, res_out=res_out)
-            if retired:
-                await self._destroy_sandboxes_best_effort(retired)
+            self._evict_sandboxes(retired)
+            for sandbox_id in dict.fromkeys(retired):
+                with contextlib.suppress(SourdoughError, OSError, RuntimeError):
+                    await self.deps.sandbox.destroy(sandbox_id)
             raise ConflictError(
                 res_out.kind,
                 f"Operating budget blocked sandbox_exec ({res_out.kind}).",
@@ -317,6 +355,19 @@ class SandboxExecTool(BaseCompanyTool):
         )
         return list(argv_raw), cwd, timeout_s, input_blob_ids, export_paths
 
+    @staticmethod
+    def _parse_ref(arguments: JsonObject) -> str | None:
+        """Reject invalid selectors before a command can fall back to writable execution."""
+        if "ref" not in arguments:
+            return None
+        ref = arguments["ref"]
+        if not isinstance(ref, str) or not re.fullmatch(r"main|[0-9a-f]{40}", ref):
+            raise ValidationError(
+                "invalid_sandbox_ref",
+                "Use ref='main' or a full lowercase commit SHA.",
+            )
+        return ref
+
     def _assert_ready_for_dispatch(self, ctx: ToolContext) -> None:
         if ctx.cancel_token is not None and ctx.cancel_token.is_cancelled:
             raise ConflictError(
@@ -334,9 +385,12 @@ class SandboxExecTool(BaseCompanyTool):
                 "workspace_blind sessions cannot invoke sandbox_exec.",
             )
         argv, cwd, timeout_s, input_blob_ids, export_paths = self._parse_exec_arguments(arguments)
-
+        ref = self._parse_ref(arguments)
         with self.deps.db.read_conn() as ro:
-            assert_live_session_lease(ro, ctx, clock=self.deps.clock)
+            if ref is not None:
+                assert_work_owner(ro, ctx, company_id=self.deps.company_id, clock=self.deps.clock)
+            else:
+                assert_live_session_lease(ro, ctx, clock=self.deps.clock)
             company = get_company(ro)
             agent = get_agent(ro, ctx.agent_id)
             if agent.status != "active":
@@ -365,12 +419,11 @@ class SandboxExecTool(BaseCompanyTool):
             agent_policy=agent.policy,
         )
         try:
-            cached, mounted_untrusted = await self._ensure_synced_sandbox(
+            cached, mounted_untrusted, source = await self._ensure_synced_sandbox(
                 ctx=ctx,
                 spec=spec,
-                task_branch=task.git_branch,
-                review_branch=task.review_branch,
-                fallback_sha=task.base_commit_sha,
+                task=task,
+                ref=ref,
                 input_blob_ids=input_blob_ids,
             )
         except BaseException:
@@ -390,73 +443,60 @@ class SandboxExecTool(BaseCompanyTool):
 
         rate_micros = self.deps.config.sandbox_compute_second_micros
         billed_micros: int | None = None
+        discard = True
         try:
-            exec_res = await self.deps.sandbox.exec(
-                cached.handle,
-                argv,
-                cwd=cwd,
-                env_non_secret={},
-                timeout_seconds=eff_timeout,
-                cancel_token=ctx.cancel_token,
-            )
-            billed_micros = (
-                math.ceil(exec_res.billed_compute_seconds * Decimal(rate_micros))
-                if rate_micros > 0
-                else 0
-            )
-        except BaseException:
-            await self._reset_session_sandbox(ctx, cached.handle.sandbox_id)
-            raise
-        finally:
-            if reserved:
-                self._settle_compute_budget(
-                    ctx=ctx,
-                    call_id=call_id,
-                    window_date=window_date,
-                    exact_cost_micros=(est_micros if billed_micros is None else billed_micros),
-                    event_name="spend.sandbox.settled",
+            try:
+                exec_res = await self.deps.sandbox.exec(
+                    cached.handle,
+                    argv,
+                    cwd=cwd,
+                    env_non_secret={},
+                    timeout_seconds=eff_timeout,
+                    cancel_token=ctx.cancel_token,
                 )
+                billed_micros = (
+                    math.ceil(exec_res.billed_compute_seconds * Decimal(rate_micros))
+                    if rate_micros > 0
+                    else 0
+                )
+            finally:
+                if reserved:
+                    self._settle_compute_budget(
+                        ctx=ctx,
+                        call_id=call_id,
+                        window_date=window_date,
+                        exact_cost_micros=(est_micros if billed_micros is None else billed_micros),
+                        event_name="spend.sandbox.settled",
+                    )
 
-        completed_cleanly = not exec_res.timed_out and not exec_res.cancelled
-        input_sha = cached.synced_sha
-        if not completed_cleanly:
-            await self._reset_session_sandbox(ctx, cached.handle.sandbox_id)
-            return ToolOutcome(
-                payload={
-                    "input_commit_sha": input_sha,
-                    "exit_code": exec_res.exit_code,
-                    "stdout": self.deps.scrubber.scrub_text(exec_res.stdout),
-                    "stderr": self.deps.scrubber.scrub_text(exec_res.stderr),
-                    "timed_out": exec_res.timed_out,
-                    "cancelled": exec_res.cancelled,
-                    "changed_files": [],
-                    "head_commit_sha": None,
-                    "exported_blobs": [],
-                },
-                provenance=result_provenance,
-            )
-
-        changed_files, new_head, exported_refs = await self._capture_and_export_outputs(
-            ctx=ctx,
-            cached=cached,
-            company_policy=company.policy,
-            agent_policy=agent.policy,
-            agent_name=agent.name,
-            agent_slug=agent.slug,
-            task_branch=task.git_branch,
-            has_review_branch=(task.review_branch is not None),
-            argv0=argv[0],
-            export_paths=export_paths,
-            has_untrusted_inputs=has_untrusted,
-        )
+            changed_files: list[str] = []
+            new_head: str | None = None
+            exported_refs: list[JsonValue] = []
+            if not exec_res.timed_out and not exec_res.cancelled:
+                discard = source.disposable
+                changed_files, new_head, exported_refs = await self._capture_and_export_outputs(
+                    ctx=ctx,
+                    cached=cached,
+                    company_policy=company.policy,
+                    agent_policy=agent.policy,
+                    agent_name=agent.name,
+                    agent_slug=agent.slug,
+                    task_branch=task.git_branch if source.workspace == "draft" else None,
+                    argv0=argv[0],
+                    export_paths=export_paths,
+                    has_untrusted_inputs=has_untrusted,
+                )
+        finally:
+            if discard:
+                await self._reset_session_sandbox(ctx, cached.handle.sandbox_id)
         return ToolOutcome(
             payload={
-                "input_commit_sha": input_sha,
+                **source.evidence(),
                 "exit_code": exec_res.exit_code,
                 "stdout": self.deps.scrubber.scrub_text(exec_res.stdout),
                 "stderr": self.deps.scrubber.scrub_text(exec_res.stderr),
-                "timed_out": False,
-                "cancelled": False,
+                "timed_out": exec_res.timed_out,
+                "cancelled": exec_res.cancelled,
                 "changed_files": changed_files,
                 "head_commit_sha": new_head,
                 "exported_blobs": exported_refs,
@@ -508,8 +548,7 @@ class SandboxExecTool(BaseCompanyTool):
         agent_policy: AgentPolicy,
         agent_name: str,
         agent_slug: str,
-        task_branch: str,
-        has_review_branch: bool,
+        task_branch: str | None,
         argv0: str,
         export_paths: list[str],
         has_untrusted_inputs: bool = False,
@@ -517,7 +556,7 @@ class SandboxExecTool(BaseCompanyTool):
         """Atomically capture CBSE workspace diffs against `cached.synced_sha` & export blobs."""
         changed_files: list[str] = []
         new_head: str | None = None
-        if ctx.isolation_scope == "standard" and not has_review_branch:
+        if ctx.isolation_scope == "standard" and task_branch is not None:
             wdiff = await self.deps.sandbox.capture_diff(
                 cached.handle,
                 cached.baseline,
@@ -630,23 +669,36 @@ class SandboxExecTool(BaseCompanyTool):
                 )
         return changed_files, new_head, exported_refs
 
-    def _resolve_hydration_sha(
-        self, ctx: ToolContext, *, task_branch: str, review_branch: str | None, fallback_sha: str
-    ) -> str:
+    def _resolve_snapshot(
+        self,
+        ctx: ToolContext,
+        task: TaskRecord,
+        *,
+        ref: str | None,
+    ) -> _SandboxSource:
+        if ref is not None:
+            revision = self.deps.git.head_sha(self.deps.company_id, ref)
+            if revision is None:
+                raise NotFoundError("git_ref_not_found", f"Git ref not found: {ref}")
+            return _SandboxSource("main" if ref == "main" else "commit", revision)
         if ctx.isolation_scope == "read_only":
             with self.deps.db.read_conn() as ro:
                 assigned = assigned_workspace_ref(ro, ctx)
             if assigned:
-                return assigned
-        if review_branch is not None:
-            sha = self.deps.git.head_sha(self.deps.company_id, review_branch)
+                return _SandboxSource("private", assigned)
+        if task.review_branch is not None:
+            sha = self.deps.git.head_sha(self.deps.company_id, task.review_branch)
             if sha is None:
                 raise NotFoundError(
                     "review_branch_not_found",
-                    f"Peer-review target branch '{review_branch}' no longer exists.",
+                    f"Peer-review target branch '{task.review_branch}' no longer exists.",
                 )
-            return sha
-        return self.deps.git.head_sha(self.deps.company_id, task_branch) or fallback_sha
+            return _SandboxSource("private", sha)
+        head = self.deps.git.head_sha(self.deps.company_id, task.git_branch)
+        return _SandboxSource(
+            "draft" if ctx.isolation_scope == "standard" else "private",
+            head or task.base_commit_sha,
+        )
 
     def _build_sync_delta(
         self,
@@ -726,24 +778,7 @@ class SandboxExecTool(BaseCompanyTool):
                 )
             raise
 
-    async def _ensure_synced_sandbox(
-        self,
-        *,
-        ctx: ToolContext,
-        spec: SandboxSpec,
-        task_branch: str,
-        review_branch: str | None,
-        fallback_sha: str,
-        input_blob_ids: list[str],
-    ) -> tuple[CachedSandboxState, bool]:
-        cache = self.deps.active_sandboxes
-        if cache is None:
-            cache = {}
-            self.deps.active_sandboxes = cache
-        hydrated_sha = self._resolve_hydration_sha(
-            ctx, task_branch=task_branch, review_branch=review_branch, fallback_sha=fallback_sha
-        )
-
+    def _load_mounts(self, input_blob_ids: list[str]) -> tuple[list[BlobMount], bool]:
         mounts: list[BlobMount] = []
         total_in = 0
         mounted_untrusted = False
@@ -755,7 +790,25 @@ class SandboxExecTool(BaseCompanyTool):
             if total_in > self.deps.config.max_sandbox_input_bytes:
                 raise ValidationError("sandbox_inputs_too_large", "input_blob_ids exceed size cap.")
             mounts.append(BlobMount(blob_id=bid, data=bdata))
+        return mounts, mounted_untrusted
 
+    async def _ensure_synced_sandbox(
+        self,
+        *,
+        ctx: ToolContext,
+        spec: SandboxSpec,
+        task: TaskRecord,
+        ref: str | None,
+        input_blob_ids: list[str],
+    ) -> tuple[CachedSandboxState, bool, _SandboxSource]:
+        cache = self.deps.active_sandboxes
+        if cache is None:
+            cache = {}
+            self.deps.active_sandboxes = cache
+
+        mounts, mounted_untrusted = self._load_mounts(input_blob_ids)
+        source = self._resolve_snapshot(ctx, task, ref=ref)
+        hydrated_sha = source.revision
         existing = cache.get(ctx.session_id)
         if existing is not None:
             with self.deps.db.read_conn() as ro:
@@ -768,6 +821,10 @@ class SandboxExecTool(BaseCompanyTool):
             )
             if live_sbx != existing.handle.sandbox_id:
                 cache.pop(ctx.session_id, None)
+                existing = None
+            elif source.disposable:
+                # A warm copy can contain ignored files and output from a failed capture.
+                await self._reset_session_sandbox(ctx, existing.handle.sandbox_id)
                 existing = None
 
         delta_files, delta_modes, deleted_paths, next_base, next_modes, next_blobs = (
@@ -804,5 +861,6 @@ class SandboxExecTool(BaseCompanyTool):
             baseline_modes=next_modes,
             tree_blob_shas=next_blobs,
         )
-        cache[ctx.session_id] = next_state
-        return next_state, mounted_untrusted
+        if not source.disposable:
+            cache[ctx.session_id] = next_state
+        return next_state, mounted_untrusted, source

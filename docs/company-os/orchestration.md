@@ -70,6 +70,16 @@ An `Agent`'s prose self-report NEVER marks a `Task` `done` or mutates `main`. Ca
 
 An agent chooses which deliverables to declare. Before accepting new work, the gate verifies each declared file at the candidate revision and checks durable artifact blobs in company storage. A zero-diff file must exist at the pinned task base and match any candidate. A missing or temporary output leaves the task available for correction. Verification runs outside the write transaction. Revalidate ownership and branch state before admission and protect declared paths, including unchanged files, across concurrent merges and approval. A landed merge can only recover its original recorded evidence. A retry cannot attach new deliverables.
 
+An owner can submit a specific writable draft with `expected_head_commit_sha`. After recovery of any
+already-landed merge and validation of ownership, compare this revision with the task branch
+(or its pinned base before the branch exists), even on the zero-diff path. At each integration
+attempt preserve the selected three-dot change digest and exact declared files across clean
+updates from `main`. This allows unrelated work to land concurrently. If the draft no longer
+matches, return `task_candidate_changed` before admitting the changed result. A sync may
+advance the private branch. The gate never restores old files on behalf of the owner. Omitting
+the argument submits the current draft as usual. A matching revision identifies the work,
+while standing checks and independent evaluation address its fitness.
+
 0. **Idempotent Crash-Convergence Check & Zero-Diff Fast Path:**
    - **First**, call `GitProvider.find_merge_commit(company_id, task_id, since_commit_sha = tasks.base_commit_sha)` against `main` (paginating until `scan_complete == true` so an incomplete scan never masquerades as absence). If a prior worker already merged `Sourdough-Merge-Id: <task_id>` before crashing, load the pre-merge `session_events(event_type = 'merge_gate_receipt')` bound to `merge_id = task_id` and converge DB state immediately (`tasks.status = 'done'`, `tasks.rollback_ref = commit_sha`, `tasks.merge_receipt_json` populated from the persisted receipt + `commit_sha`, `Audit`, `sessions.status = 'completed'`)—never losing `rollback_ref`, `checks_executed`, or attestation evidence!
    - **Second**, if the lazy branch was never created OR `GitProvider.diff(main, task_branch)` is empty, route directly through Step 2's **Commit & Wake epilogue** with `rollback_ref = NULL` and honest `merge_receipt_json` (`checks_executed: 0`, optional `artifact_refs`)—so `sessions -> completed`, `triggers.consecutive_failures = 0`, learning `watermark_at` + `last_seen_model_preference`, parent `session_wait` wakeups, and `Audit` execute identically!
