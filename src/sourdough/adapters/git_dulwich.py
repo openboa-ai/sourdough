@@ -19,6 +19,7 @@ import time
 import zlib
 from typing import TYPE_CHECKING
 
+from dulwich.diff_tree import tree_changes
 from dulwich.errors import FileFormatException, NotGitRepository, ObjectFormatException
 from dulwich.graph import find_merge_base
 from dulwich.objects import Blob, Commit, ObjectID, ShaFile, Tag, Tree
@@ -542,6 +543,26 @@ class DulwichGitProvider:
                     return False
                 del repo.refs[branch_ref]
                 return True
+            finally:
+                repo.close()
+
+    def changed_paths(
+        self, company_id: str, before: str, after: str, *, limit: int
+    ) -> tuple[str, ...]:
+        """List up to limit paths changed between snapshots, without rendering file bodies."""
+        with self._lock_for(company_id):
+            repo = self._open_repo(company_id)
+            try:
+                base = self._require_commit(repo, before)
+                head = self._require_commit(repo, after)
+                paths: list[str] = []
+                for change in tree_changes(repo.object_store, base.tree, head.tree):
+                    entry = change.new or change.old
+                    if entry and entry.path:
+                        paths.append(entry.path.decode("utf-8", errors="replace"))
+                    if len(paths) >= limit:
+                        break
+                return tuple(paths)
             finally:
                 repo.close()
 

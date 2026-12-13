@@ -41,6 +41,7 @@ from sourdough.foundation.types import (
 )
 from sourdough.platform.sovereignty import get_company
 from sourdough.runtime.sessions import append_session_event, get_session
+from sourdough.runtime.trigger_inputs import assert_inputs_current
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -241,6 +242,8 @@ class MergeGateService:
                 "session_lease_lost",
                 f"Session '{session_id}' lost or expired lease before task_complete.",
             )
+
+        assert_inputs_current(handle, task.task_id)
 
     async def _commit_zero_diff(
         self,

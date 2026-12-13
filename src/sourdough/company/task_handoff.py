@@ -8,11 +8,14 @@ from typing import TYPE_CHECKING
 
 from sourdough.company.agents import get_agent
 from sourdough.company.task_attestations import TaskRecord, get_task
+from sourdough.company.task_steer import wake_for_input
 from sourdough.company.tasks import (
+    WaitOutput,
     _default_task_prompt,
     ensure_no_unresolved_task_blockers,
 )
 from sourdough.foundation.clock import Clock, format_utc
+from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.errors import ConflictError, SourdoughError, ValidationError
 from sourdough.platform.sovereignty import get_company
 from sourdough.runtime.runner_rollover import _collect_handoff_context
@@ -592,6 +595,47 @@ def _verify_handoff_session_epochs_in_tx(
             )
 
 
+def _notify_task_edit(
+    tx: SqlWriteHandle,
+    *,
+    task: TaskRecord,
+    changed: list[str],
+    clock: Clock,
+    scrubber: SecretScrubber | None,
+    wait_output: WaitOutput | None,
+) -> None:
+    row = tx.fetchone(
+        "SELECT session_id FROM sessions WHERE task_id=? AND parent_session_id IS NULL "
+        "AND status IN ('queued','running','waiting_async','waiting_proposal');",
+        (task.task_id,),
+    )
+    if not row:
+        return
+    owner = get_session(tx, str(row["session_id"]))
+    if owner.status == "waiting_async":
+        wake_for_input(
+            tx,
+            ses=owner,
+            clock=clock,
+            scrubber=scrubber,
+            output=wait_output or WaitOutput(RuntimeConfig(), None, None),
+        )
+    append_session_event(
+        tx,
+        session_id=owner.session_id,
+        event_type="turn_input",
+        provenance="internal_workspace",
+        payload={
+            "text": f"Task updated ({', '.join(changed)}). "
+            f"Current assignment available through task_query(task_id='{task.task_id}').",
+            "changed_fields": ", ".join(changed),
+        },
+        clock=clock,
+        input_kind="assignment_edit",
+        scrubber=scrubber,
+    )
+
+
 def update_or_handoff_task(
     tx: SqlWriteHandle,
     *,
@@ -605,6 +649,7 @@ def update_or_handoff_task(
     description: str | None = None,
     priority_lane: PriorityLane | None = None,
     new_owner_agent_id: str | None = None,
+    wait_output: WaitOutput | None = None,
     handoff_snapshot: PreparedHandoffSnapshot | None = None,
     expected_max_session_epoch: int | None = None,
     expected_session_epochs: Mapping[str, int] | None = None,
@@ -667,6 +712,24 @@ def update_or_handoff_task(
     )
     if updated != 1:
         raise ConflictError("version_conflict", "Task version mismatch.")
+    changes = [
+        key
+        for key, old, new in (
+            ("title", current.title, eff_title),
+            ("description", current.description, eff_desc),
+            ("priority", current.priority_lane, eff_lane),
+        )
+        if old != new
+    ]
+    if owner_id == current.owner_agent_id and changes:
+        _notify_task_edit(
+            tx,
+            task=current,
+            changed=changes,
+            clock=clock,
+            scrubber=scrubber,
+            wait_output=wait_output,
+        )
     append_audit_event(
         tx,
         actor_type="member",

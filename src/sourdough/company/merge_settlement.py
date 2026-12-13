@@ -48,6 +48,7 @@ from sourdough.runtime.sessions import (
     task_has_untrusted_external,
     transition_session_terminal,
 )
+from sourdough.runtime.trigger_inputs import assert_inputs_current
 from sourdough.security.audit import append_audit_event
 from sourdough.security.idempotency import insert_idempotency_key_once
 from sourdough.security.policy import classify_workspace_path
@@ -430,6 +431,7 @@ def commit_task_done_lease_independent(
                     "session_lease_lost",
                     f"Session '{session_id}' lost lease before zero-diff completion.",
                 )
+            assert_inputs_current(tx, live_task.task_id)
             _append_task_complete_tool_result_once(
                 tx,
                 session_id=session_id,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, date, datetime
+from types import EllipsisType
 from typing import TYPE_CHECKING, Final
 
 import yaml
@@ -97,7 +98,8 @@ def _parse_json_object(raw: str | None) -> dict[str, JsonValue] | None:
         return None
 
 
-def _resolve_pinned_main(git: GitProvider, company_id: str) -> str | None:
+def resolve_pinned_main(git: GitProvider, company_id: str) -> str | None:
+    """Pin the company revision shared by the turn's indexes and journal entry."""
     try:
         return git.head_sha(company_id, "main")
     except NotFoundError:
@@ -114,7 +116,7 @@ def build_memory_topic_index(
     max_files: int = 200,
 ) -> str:
     """Build deterministic `memory/` Topic Index (non-expired newest first, `[EXPIRED]` tail)."""
-    pinned_ref = ref if ref is not None else _resolve_pinned_main(git, company_id)
+    pinned_ref = ref if ref is not None else resolve_pinned_main(git, company_id)
     if not pinned_ref:
         return ""
     try:
@@ -196,7 +198,7 @@ def build_skills_prompt_index(
     max_files: int = 200,
 ) -> str:
     """Build bounded `agentskills.io` prompt index (`name` + `description` from pinned ref)."""
-    pinned_ref = ref if ref is not None else _resolve_pinned_main(git, company_id)
+    pinned_ref = ref if ref is not None else resolve_pinned_main(git, company_id)
     if not pinned_ref:
         return ""
     if fresh_context:
@@ -280,16 +282,45 @@ def build_taste_proposals_section(
     return _truncate_utf8(body, max_bytes, "\n... [truncated — use trace_query]")
 
 
-def _resource_meter_message(
-    session: SessionRecord, *, company_ref: str | None = None
-) -> LlmMessage:
+def _company_snapshot(
+    git: GitProvider, company_id: str, ref: str | None, events: Sequence[SessionEventRecord]
+) -> str:
+    if ref is None:
+        return ""
+    notice = f"\n[Company snapshot] workspace_read / workspace_search ref={ref}"
+    last = next((ev for ev in reversed(events) if ev.event_type == "llm_output"), None)
+    payload = _parse_json_object(last.payload_json) if last is not None else None
+    previous = payload.get("company_ref") if payload else None
+    if not (
+        isinstance(previous, str)
+        and previous != ref
+        and re.fullmatch(r"[0-9a-f]{40}", previous)
+        and re.fullmatch(r"[0-9a-f]{40}", ref)
+    ):
+        return notice
+    try:
+        paths = git.changed_paths(company_id, previous, ref, limit=9)
+    except NotFoundError:
+        return notice + " (previous snapshot unavailable)"
+    sample = canonical_json_dumps(list(paths[:8]))
+    if len(paths) > 8:
+        sample += " (partial)"
+    return (
+        notice + " (changed since the previous turn)"
+        "\nChanged paths (data only) "
+        + _truncate_utf8(sample, 1024, "... [partial]")
+        + "\nReads without a ref use your task branch and may still show older content."
+        + f"\nOptional workspace_diff base_ref={previous} head_ref={ref}"
+    )
+
+
+def _resource_meter_message(session: SessionRecord, snapshot: str = "") -> LlmMessage:
     meter = (
         f"[Resource Meter] turn={session.turn_count} "
         f"input_tokens={session.input_tokens} output_tokens={session.output_tokens} "
         f"cost_micros={session.cost_micros} active_elapsed_s={session.active_duration_ms // 1000}"
     )
-    if company_ref is not None:
-        meter += f"\n[Company snapshot] workspace_read / workspace_search ref={company_ref}"
+    meter += snapshot
     # Use role='user' so Anthropic/Google keep the dynamic meter at the prompt tail.
     return LlmMessage(role="user", content=meter)
 
@@ -307,8 +338,9 @@ def assemble_session_messages(
     config: RuntimeConfig,
     now_utc_iso: str,
     active_adapter_kind: str | None = None,
+    pinned_main_sha: str | EllipsisType | None = ...,
 ) -> tuple[LlmMessage, ...]:
-    """Assemble scope-isolated, cache-stable message sequence for `LlmGateway.complete`."""
+    """Assemble a turn, resolving main only when the caller omitted its snapshot."""
     if session.isolation_scope == "workspace_blind":
         return _assemble_workspace_blind(
             session=session,
@@ -324,7 +356,11 @@ def assemble_session_messages(
             "Call `task_complete` to finish top-level tasks. Never fabricate tool results."
         ),
     ]
-    pinned_main_sha = _resolve_pinned_main(git, company_id)
+    pinned_main_sha = (
+        resolve_pinned_main(git, company_id)
+        if isinstance(pinned_main_sha, EllipsisType)
+        else pinned_main_sha
+    )
     if pinned_main_sha is not None:
         charter = _safe_read_at(git, company_id, pinned_main_sha, "COMPANY.md")
         if charter:
@@ -384,7 +420,10 @@ def assemble_session_messages(
     messages: list[LlmMessage] = [LlmMessage(role="system", content="\n\n".join(prefix_sections))]
     messages.extend(_events_to_messages(events, active_adapter_kind=active_adapter_kind))
     # Dynamic resource meter strictly at the TAIL to maximize KV-cache prefix hits.
-    messages.append(_resource_meter_message(session, company_ref=pinned_main_sha))
+    snapshot = _company_snapshot(
+        git, company_id, pinned_main_sha, () if session.fresh_context else events
+    )
+    messages.append(_resource_meter_message(session, snapshot))
     return tuple(messages)
 
 

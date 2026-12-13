@@ -30,6 +30,7 @@ from sourdough.security.budget import get_budget_window
 if TYPE_CHECKING:
     from sourdough.platform.db.runtime import SqlWriteHandle
     from sourdough.runtime.session_store import SessionEventRecord, SessionRecord
+    from sourdough.runtime.trigger_inputs import InputBatch
 
 SessionYieldKind = Literal[
     "completed",
@@ -87,6 +88,8 @@ class PreparedTurn:
     call_id: str
     window_date: str
     turn_start_event_seq: int
+    incoming: InputBatch | None = None
+    company_ref: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

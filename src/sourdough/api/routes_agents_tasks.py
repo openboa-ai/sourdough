@@ -453,6 +453,7 @@ async def patch_task_route(
                     description=body.description,
                     priority_lane=body.priority_lane,
                     new_owner_agent_id=body.owner_agent_id,
+                    wait_output=WaitOutput(node.config, mounted.blob_store, company_id),
                     actor_id=caller.member.member_id,
                     device_id=caller.device.device_id,
                     trace_id=ctx.trace_id,

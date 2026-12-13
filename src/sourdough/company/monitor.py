@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Protocol
 
 from sourdough.company.agents import get_agent
+from sourdough.company.event_triggers import dispatch_event_task
 from sourdough.company.findings import record_finding
 from sourdough.company.presence import compute_presence
 from sourdough.company.tasks import (
@@ -33,6 +34,7 @@ from sourdough.foundation.clock import Clock, format_utc, utc_date_str, utc_mont
 from sourdough.foundation.errors import RateLimitError, SourdoughError
 from sourdough.foundation.ids import new_trace_id
 from sourdough.foundation.ports import PushWakeSignal
+from sourdough.foundation.scrubbing import SecretScrubber
 from sourdough.platform.sovereignty import get_company
 from sourdough.runtime.sessions import (
     claim_next_runnable_session,
@@ -58,7 +60,6 @@ if TYPE_CHECKING:
         RemoteTransport,
         SandboxProvider,
     )
-    from sourdough.foundation.scrubbing import SecretScrubber
     from sourdough.foundation.types import JsonValue, Provenance
     from sourdough.platform.db.runtime import CompanyDatabase, SqlWriteHandle
     from sourdough.security.secrets import SecretService
@@ -177,6 +178,7 @@ class CompanyNodeSupervisor:
         config: RuntimeConfig,
         clock: Clock,
         transport: RemoteTransport | None = None,
+        scrubber: SecretScrubber | None = None,
     ) -> None:
         """Initialize sovereign node supervisor for one mounted company."""
         self._company_id = company_id
@@ -191,6 +193,7 @@ class CompanyNodeSupervisor:
         self._config = config
         self._clock = clock
         self._transport = transport
+        self._event_scrubber = scrubber or SecretScrubber()
         self._last_presence: str | None = None
         self._pending_wake_event_id: str | None = None
         self._active_session_tasks: set[asyncio.Task[None]] = set()
@@ -474,17 +477,35 @@ class CompanyNodeSupervisor:
             while True:
                 page = tx.fetch_bounded(
                     "SELECT trigger_id FROM triggers "
-                    "WHERE status = 'active' AND next_fire_at IS NOT NULL "
+                    "WHERE status='active' AND kind <> 'event' "
                     "AND next_fire_at <= ? AND trigger_id > ? "
-                    "ORDER BY trigger_id ASC;",
-                    (now_iso, cursor_tid),
+                    "UNION SELECT i.trigger_id FROM trigger_inputs i "
+                    "JOIN triggers tr ON tr.trigger_id=i.trigger_id "
+                    "WHERE i.delivered_task_id IS NULL AND tr.status='active' AND i.trigger_id > ? "
+                    "AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.trigger_id=i.trigger_id "
+                    "AND t.status NOT IN ('done','cancelled')) ORDER BY 1;",
+                    (now_iso, cursor_tid, cursor_tid),
                     max_rows=_TRIGGER_SCAN_BATCH,
                 )
                 for row in page.items:
                     tid = str(row["trigger_id"])
                     cursor_tid = tid
                     trig = get_trigger(tx, tid)
-                    if self._try_fire_single_trigger(
+                    if trig.kind == "event":
+                        if (
+                            dispatch_event_task(
+                                tx,
+                                trigger=trig,
+                                git_ctx=git_ctx,
+                                config=self._config,
+                                clock=self._clock,
+                                trace_id=trace_id,
+                                scrubber=self._event_scrubber,
+                            )
+                            is not None
+                        ):
+                            fired += 1
+                    elif self._try_fire_single_trigger(
                         tx,
                         trig=trig,
                         company_budget_exhausted=company_budget_exhausted,

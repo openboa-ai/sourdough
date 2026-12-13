@@ -17,6 +17,7 @@ from sourdough.company.tools.tasks import (
     TaskCancelTool,
     TaskCompleteTool,
     TaskCreateTool,
+    TaskInputReadTool,
     TaskQueryTool,
     WorkspaceAttestTool,
 )
@@ -373,6 +374,33 @@ def _task_and_session_tools(deps: CompanyToolDependencies) -> list[Tool]:
             action_risk="read",
             provenance_output="internal_workspace",
             allowed_scopes=_STD_RO,
+            stateful=False,
+            deps=deps,
+        ),
+        TaskInputReadTool(
+            name="task_input_read",
+            description=(
+                "Read previously delivered incoming trigger records for the current top-level "
+                "task. Start at after=0 or pass next_cursor fields (after, offset) to continue."
+            ),
+            input_schema=_tool_schema(
+                {
+                    "after": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Read incoming record after this delivered input ID.",
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional character offset inside the current record.",
+                    },
+                },
+                required=("after",),
+            ),
+            action_risk="read",
+            provenance_output="untrusted_external",
+            allowed_scopes=_STD,
             stateful=False,
             deps=deps,
         ),

@@ -21,6 +21,7 @@ from sourdough.company.tools.tasks import (
     TaskCancelTool,
     TaskCompleteTool,
     TaskCreateTool,
+    TaskInputReadTool,
     TaskQueryTool,
     WorkspaceAttestTool,
 )
@@ -59,6 +60,7 @@ __all__ = (
     "TaskCancelTool",
     "TaskCompleteTool",
     "TaskCreateTool",
+    "TaskInputReadTool",
     "TaskQueryTool",
     "TraceQueryTool",
     "TriggerCancelTool",

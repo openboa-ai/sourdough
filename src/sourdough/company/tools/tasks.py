@@ -46,6 +46,7 @@ from sourdough.runtime.session_store import (
     task_has_untrusted_external,
 )
 from sourdough.runtime.task_results import task_result_fields
+from sourdough.runtime.trigger_inputs import read_task_input
 
 if TYPE_CHECKING:
     from sourdough.foundation.types import JsonObject, JsonValue
@@ -171,14 +172,35 @@ class TaskQueryTool(BaseCompanyTool):
         """Read single task metadata or bounded task page."""
         assert_workspace_readable(ctx)
         tid = opt_str_arg(arguments, "task_id")
-        with self.deps.db.read_conn() as ro:
+        with self.deps.db.read_conn() as ro, ro.read_snapshot():
             if tid is not None:
                 t = get_task(ro, tid)
                 untrusted = task_has_untrusted_external(ro, tid)
+                own = (
+                    tid == ctx.task_id
+                    and ctx.isolation_scope == "standard"
+                    and t.owner_agent_id == ctx.agent_id
+                    and ro.fetchone(
+                        "SELECT 1 FROM sessions WHERE session_id=? AND task_id=? "
+                        "AND parent_session_id IS NULL AND agent_id=?;",
+                        (ctx.session_id, tid, ctx.agent_id),
+                    )
+                    is not None
+                )
+                if own:
+                    assert_live_session_lease(ro, ctx, clock=self.deps.clock)
                 return ToolOutcome(
                     payload={
                         "task_id": t.task_id,
                         "title": t.title,
+                        **(
+                            {
+                                "description": self.deps.scrubber.scrub_text(t.description),
+                                "priority_lane": t.priority_lane,
+                            }
+                            if own
+                            else {}
+                        ),
                         "status": t.status,
                         "git_branch": t.git_branch,
                         "owner_agent_id": t.owner_agent_id,
@@ -235,6 +257,36 @@ class TaskQueryTool(BaseCompanyTool):
             },
             provenance="untrusted_external" if untrusted else "internal_workspace",
         )
+
+
+class TaskInputReadTool(BaseCompanyTool):
+    """Stream previously delivered incoming trigger inputs for the owning top-level task."""
+
+    async def execute(self, ctx: ToolContext, arguments: JsonObject) -> ToolOutcome:
+        """Read one bounded slice of the owning task's delivered trigger input history."""
+        assert_workspace_readable(ctx)
+        raw_after = arguments.get("after")
+        if not isinstance(raw_after, int) or isinstance(raw_after, bool) or raw_after < 0:
+            raise ValidationError(
+                "invalid_input_cursor", "task_input_read requires non-negative integer after."
+            )
+        raw_offset = arguments.get("offset", 0)
+        if not isinstance(raw_offset, int) or isinstance(raw_offset, bool) or raw_offset < 0:
+            raise ValidationError(
+                "invalid_input_cursor",
+                "task_input_read offset must be a non-negative integer.",
+            )
+        with self.deps.db.read_conn() as ro, ro.read_snapshot():
+            assert_live_session_lease(ro, ctx, clock=self.deps.clock)
+            payload = read_task_input(
+                ro,
+                session_id=ctx.session_id,
+                task_id=ctx.task_id,
+                agent_id=ctx.agent_id,
+                after=raw_after,
+                offset=raw_offset,
+            )
+        return ToolOutcome(payload=payload, provenance="untrusted_external")
 
 
 class TaskCompleteTool(BaseCompanyTool):

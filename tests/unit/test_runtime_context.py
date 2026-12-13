@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import json
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from sourdough.adapters.git_dulwich import DulwichGitProvider
@@ -27,6 +28,7 @@ from sourdough.security.proposals import ProposalRecord
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from sourdough.foundation.ports import LlmMessage
     from sourdough.foundation.types import IsolationScope
 
 
@@ -37,6 +39,7 @@ class _StubGit:
     snapshots: dict[str, dict[str, bytes]] = field(default_factory=dict)
     commit_times: dict[str, str] = field(default_factory=dict)
     seen_refs: list[str] = field(default_factory=list)
+    head_reads: int = 0
 
     def _files_for_ref(self, ref: str) -> dict[str, bytes]:
         if ref in self.snapshots:
@@ -45,7 +48,16 @@ class _StubGit:
 
     def head_sha(self, company_id: str, ref: str = "main") -> str | None:
         _ = (company_id, ref)
+        self.head_reads += 1
         return self.head_commit
+
+    def changed_paths(
+        self, company_id: str, before: str, after: str, *, limit: int
+    ) -> tuple[str, ...]:
+        """List up to limit paths changed between snapshots, without rendering file bodies."""
+        _ = company_id
+        old, new = self._files_for_ref(before), self._files_for_ref(after)
+        return tuple(p for p in sorted(old.keys() | new.keys()) if old.get(p) != new.get(p))[:limit]
 
     def list_tree(self, company_id: str, ref: str, path: str = "") -> tuple[TreeEntry, ...]:
         _ = company_id
@@ -294,7 +306,14 @@ def test_workspace_blind_isolation_fresh_context_and_cross_provider_opaque_strip
             event_seq=2,
             event_type="llm_output",
             provenance="internal_workspace",
-            payload_json='{"text":"Checking","adapter_kind":"openai-native","tool_calls":[]}',
+            payload_json=json.dumps(
+                {
+                    "text": "Checking",
+                    "adapter_kind": "openai-native",
+                    "tool_calls": [],
+                    "company_ref": "b" * 40,
+                }
+            ),
             provider_opaque_json='{"items":[{"type":"reasoning"}]}',
             blob_ref=None,
             cost_micros=0,
@@ -319,10 +338,13 @@ def test_workspace_blind_isolation_fresh_context_and_cross_provider_opaque_strip
         config=cfg,
         now_utc_iso="2026-12-01T12:00:00.000000Z",
         active_adapter_kind="anthropic-native",
+        pinned_main_sha=git.head_commit,
     )
     joined_blind = "\n".join(m.content for m in blind_msgs)
     for forbidden in (
         git.head_commit,
+        "b" * 40,
+        "workspace_diff",
         "TOP SECRET CHARTER",
         "PRIVATE AGENT MEMORY",
         "Internal metric",
@@ -330,6 +352,8 @@ def test_workspace_blind_isolation_fresh_context_and_cross_provider_opaque_strip
         "Never expose keys",
     ):
         assert forbidden not in joined_blind
+    assert not git.seen_refs
+    assert git.head_reads == 0
     assert "output_schema" in blind_msgs[0].content
     # Cross-provider switch (openai-native -> anthropic-native) MUST strip provider_opaque_json!
     assistant_blind = next(m for m in blind_msgs if m.role == "assistant")
@@ -361,6 +385,7 @@ def test_workspace_blind_isolation_fresh_context_and_cross_provider_opaque_strip
     assert assistant_same.provider_opaque_json == '{"items":[{"type":"reasoning"}]}'
     assert fresh_msgs[-1].content.startswith("[Resource Meter]")
     assert f"ref={git.head_commit}" in fresh_msgs[-1].content
+    assert git.head_reads == 1
 
     # 3. Unknown active_adapter_kind=None MUST drop opaque provider state (portable replay).
     unknown_msgs = assemble_session_messages(
@@ -397,30 +422,54 @@ def test_company_context_ref_survives_new_commits_without_changing_prefix() -> N
             v3: {path: b"New stock"},
         },
     )
-    turns = []
-    for commit in (v1, v2):
-        git.head_commit = commit
-        turns.append(
-            assemble_session_messages(
-                company_id="cmp_1",
-                session=_make_session(scope="standard"),
-                agent_slug="ops",
-                agent_role_summary="Ops",
-                events=[],
-                git=git,  # type: ignore[arg-type]
-                connectors=[],
-                recent_proposals=[],
-                config=RuntimeConfig(),
-                now_utc_iso="2026-12-01T12:00:00.000000Z",
-            )
+
+    def turn(pinned: str | None, *events: SessionEventRecord) -> tuple[LlmMessage, ...]:
+        return assemble_session_messages(
+            company_id="cmp_1",
+            session=_make_session(scope="standard"),
+            agent_slug="ops",
+            agent_role_summary="Ops",
+            events=events,
+            git=git,  # type: ignore[arg-type]
+            connectors=[],
+            recent_proposals=[],
+            config=RuntimeConfig(),
+            now_utc_iso="2026-12-01T12:00:00.000000Z",
+            pinned_main_sha=pinned,
         )
+
+    output = SessionEventRecord(
+        session_id="ses_01test",
+        event_seq=1,
+        event_type="llm_output",
+        provenance="internal_workspace",
+        payload_json=json.dumps({"company_ref": v1, "text": "Checking"}),
+        provider_opaque_json=None,
+        blob_ref=None,
+        cost_micros=0,
+        created_at="2026-12-01T00:00:01.000000Z",
+    )
+    notice = replace(output, event_seq=2, event_type="system_notice", payload_json='{"text":"OK"}')
     git.head_commit = v3
+    turns = (turn(v1), turn(v2, output, notice))
     assert turns[0][0].content == turns[1][0].content
     assert "Current stock" in turns[1][0].content
+    assert "workspace_diff" not in turns[0][-1].content
+    assert "workspace/other.md" in turns[1][-1].content
+    assert "Unrelated" not in turns[1][-1].content
+    assert f"workspace_diff base_ref={v1} head_ref={v2}" in turns[1][-1].content
     for messages, expected in zip(turns, (v1, v2), strict=True):
         ref = messages[-1].content.partition("ref=")[2].partition(" ")[0]
         assert ref == expected
         assert git.read_file("cmp_1", ref, path) == b"Current stock"
+
+    assert "workspace_diff" not in turn(v1, output)[-1].content
+    assert "Company snapshot" not in turn(None, output)[-1].content
+    for payload in ('{"company_ref":"main"}', '{"text":"Legacy turn"}'):
+        latest = replace(output, event_seq=2, payload_json=payload)
+        assert "workspace_diff" not in turn(v2, output, latest)[-1].content
+    assert git.head_reads == 0
+    assert set(git.seen_refs) == {v1, v2}
 
 
 def test_context_pinned_snapshot_invalid_yaml_date_partial_scan_and_dulwich_mtime(
@@ -469,6 +518,11 @@ def test_context_pinned_snapshot_invalid_yaml_date_partial_scan_and_dulwich_mtim
         author_name="Ops",
         author_email="ops@acme.test",
         message="Add undated and dated memory topics",
+    )
+    assert real_git.changed_paths(cid, sha0, sha1, limit=1) == ("memory/dated-old.md",)
+    assert real_git.changed_paths(cid, sha1, sha0, limit=2) == (
+        "memory/dated-old.md",
+        "memory/undated.md",
     )
     real_idx = build_memory_topic_index(
         company_id=cid,

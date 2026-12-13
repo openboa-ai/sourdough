@@ -21,7 +21,7 @@ from sourdough.company.tools.base import CompanyToolDependencies
 from sourdough.company.tools.registry import build_company_tool_registry
 from sourdough.foundation.clock import FixedClock, format_utc
 from sourdough.foundation.config import RuntimeConfig
-from sourdough.foundation.errors import AuthorizationError, ValidationError
+from sourdough.foundation.errors import AuthorizationError, ConflictError, ValidationError
 from sourdough.foundation.ids import new_id
 from sourdough.foundation.ports import (
     BlobMount,
@@ -181,6 +181,9 @@ async def _recover_delegations(
 
     # The child runs first after lease expiry. The older parent then precedes the report task.
     clock.advance(timedelta(seconds=121))
+    with pytest.raises(ConflictError) as expired:
+        await tools["task_query"].execute(ctx, {"task_id": ctx.task_id})
+    assert expired.value.code == "session_lease_lost"
     with deps.db.write_tx() as tx:
         worker = claim_next_runnable_session(
             tx, worker_id="w2", lease_ttl_seconds=120, max_concurrent_sessions=1, clock=clock
@@ -529,6 +532,7 @@ def test_task_and_session_tools_lifecycle_attestation_wait_and_egress_lock(tmp_p
             child_tid = str(child_t.payload["task_id"])
             pending = await t_query.execute(ctx, {"task_id": child_tid})
             assert pending.payload["merge_receipt"] is None
+            assert "description" not in pending.payload
             q_all = await t_query.execute(ctx, {"limit": 10})
             assert q_all.payload["coverage_complete"] is True
             assert len(q_all.payload["tasks"]) == 2  # type: ignore[arg-type]

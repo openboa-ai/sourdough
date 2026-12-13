@@ -7,7 +7,6 @@ import hmac
 import json
 import urllib.parse
 from collections.abc import Mapping
-from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Query, Request
@@ -28,19 +27,14 @@ from sourdough.api.schemas import (
 )
 from sourdough.api.serializers import connector_to_dict
 from sourdough.company.agents import get_agent
-from sourdough.company.tasks import create_task, prepare_task_creation_git_context
+from sourdough.company.event_triggers import dispatch_event_task, retain_event
+from sourdough.company.tasks import prepare_task_creation_git_context
 from sourdough.company.triggers import (
     TriggerRecord,
-    current_fires_today,
     get_trigger,
-    resolve_max_fires_per_day,
-    resolve_min_interval_seconds,
 )
 from sourdough.foundation.clock import (
     format_utc,
-    parse_utc,
-    utc_date_str,
-    utc_month_start_str,
 )
 from sourdough.foundation.errors import (
     AuthenticationError,
@@ -53,7 +47,6 @@ from sourdough.foundation.errors import (
 from sourdough.foundation.ids import new_trace_id
 from sourdough.platform.sovereignty import get_company
 from sourdough.security.audit import append_audit_event
-from sourdough.security.budget import get_budget_window
 from sourdough.security.gateway import (
     connector_destination_fingerprint,
     create_connector,
@@ -70,7 +63,7 @@ if TYPE_CHECKING:
 
     from sourdough.api.auth_deps import VerifiedRequestContext
     from sourdough.api.context import MountedCompany, NodeRuntime
-    from sourdough.foundation.types import CompanyPolicy, ConnectorKind, ConnectorStatus, MemberRole
+    from sourdough.foundation.types import ConnectorKind, ConnectorStatus, MemberRole
     from sourdough.platform.db.runtime import SqlWriteHandle
     from sourdough.security.auth import AuthenticatedCaller
 
@@ -489,6 +482,12 @@ async def delete_connector_route(
         caller = authenticate_company_in_tx(
             tx, mounted=mounted, node=node, ctx=ctx, required_roles=_OWNER_ONLY
         )
+        if tx.fetchone(
+            "SELECT 1 FROM trigger_inputs i JOIN triggers t ON t.trigger_id=i.trigger_id "
+            "WHERE t.connector_id=? AND i.delivered_task_id IS NULL LIMIT 1;",
+            (connector_id,),
+        ):
+            raise ConflictError("trigger_inputs_pending", "This connector has undelivered inputs.")
         sec_hit = tx.fetchone(
             "SELECT 1 AS h FROM secrets WHERE connector_id = ? AND status <> 'revoked' LIMIT 1;",
             (connector_id,),
@@ -617,39 +616,6 @@ def _iter_active_connector_event_triggers(
     return out
 
 
-def _is_webhook_budget_exhausted(
-    tx: SqlWriteHandle,
-    *,
-    policy: CompanyPolicy,
-    agent_id: str,
-    agent_daily_cap: int | None,
-    day_str: str,
-    month_str: str,
-) -> bool:
-    d_win = get_budget_window(
-        tx, period_kind="daily", window_date=day_str, scope_kind="operating", scope_ref=""
-    )
-    if (d_win.spent_micros + d_win.reserved_micros) >= policy.daily_budget_micros:
-        return True
-    if policy.monthly_budget_micros is not None:
-        m_win = get_budget_window(
-            tx, period_kind="monthly", window_date=month_str, scope_kind="operating", scope_ref=""
-        )
-        if (m_win.spent_micros + m_win.reserved_micros) >= policy.monthly_budget_micros:
-            return True
-    if agent_daily_cap is not None:
-        a_win = get_budget_window(
-            tx,
-            period_kind="daily",
-            window_date=day_str,
-            scope_kind="operating",
-            scope_ref=agent_id,
-        )
-        if (a_win.spent_micros + a_win.reserved_micros) >= agent_daily_cap:
-            return True
-    return False
-
-
 def _parse_json_payload(raw_body: bytes) -> dict[str, object] | None:
     try:
         parsed = json.loads(raw_body.decode("utf-8"))
@@ -714,112 +680,48 @@ async def post_connector_webhook(
         if not fresh:
             return JSONResponse(status_code=202, content={"accepted": True, "duplicate": True})
         trigs = _iter_active_connector_event_triggers(tx, connector_id=connector_id)
-        scrubbed_description = mounted.scrubber.scrub_text(raw_text)[:4000] if trigs else ""
-        now_dt = node.clock.now_utc()
-        now_iso = format_utc(now_dt)
-        day_str = utc_date_str(now_dt)
-        month_str = utc_month_start_str(now_dt)
+        body = mounted.scrubber.scrub_text(raw_text) if trigs else ""
         spawned: list[str] = []
         coalesced: list[str] = []
         for tr in trigs:
             if not _webhook_matches_trigger(tr.spec, parsed_payload, raw_text):
                 continue
-            agent = get_agent(tx, tr.owner_agent_id)
-            if agent.status != "active":
+            if get_agent(tx, tr.owner_agent_id).status != "active":
                 continue
-            if _is_webhook_budget_exhausted(
+            retain_event(
                 tx,
-                policy=comp.policy,
-                agent_id=agent.agent_id,
-                agent_daily_cap=agent.policy.daily_operating_budget_micros,
-                day_str=day_str,
-                month_str=month_str,
-            ):
-                continue
-            fires_so_far = current_fires_today(tr, day_str)
-            max_per_day = resolve_max_fires_per_day(
-                tr,
-                default_learning_max=comp.policy.learning_bounds.max_learning_fires_per_day,
+                trigger_id=tr.trigger_id,
+                source=conn_slug,
+                blob_store=mounted.blob_store,
+                company_id=company_id,
+                body=body,
+                clock=node.clock,
+                config=node.config,
+                scrubber=mounted.scrubber,
             )
-            if _should_coalesce_event_trigger(
+            task_id = dispatch_event_task(
                 tx,
-                tr=tr,
-                now_dt=now_dt,
-                max_active_tasks=node.config.max_active_tasks_per_company,
-            ):
+                trigger=tr,
+                git_ctx=git_ctx,
+                clock=node.clock,
+                config=node.config,
+                trace_id=new_trace_id(),
+                scrubber=mounted.scrubber,
+            )
+            if task_id is not None:
+                spawned.append(task_id)
+            else:
+                now_iso = format_utc(node.clock.now_utc())
                 tx.execute(
                     "UPDATE triggers SET coalesced_since = COALESCE(coalesced_since, ?), "
                     "updated_at = ? WHERE trigger_id = ?;",
                     (now_iso, now_iso, tr.trigger_id),
                 )
                 coalesced.append(tr.trigger_id)
-                continue
-            if max_per_day is not None and fires_so_far >= max_per_day:
-                continue
-            configured_title = str(tr.spec.get("title") or "").strip()
-            configured_desc = str(tr.spec.get("description") or "").strip()
-            task_title = mounted.scrubber.scrub_text(
-                configured_title or f"Inbound event from {conn_slug}"
-            )
-            task_desc = (
-                f"{mounted.scrubber.scrub_text(configured_desc)}\n\n"
-                f"[Untrusted Webhook Payload from {conn_slug}]\n{scrubbed_description}"
-                if configured_desc
-                else scrubbed_description
-            )
-            task, _ = create_task(
-                tx,
-                git_context=git_ctx,
-                title=task_title,
-                description=task_desc,
-                owner_agent_id=tr.owner_agent_id,
-                priority_lane=tr.priority_lane,
-                trigger_id=tr.trigger_id,
-                clock=node.clock,
-                config=node.config,
-                actor_type="system",
-                actor_id=connector_id,
-                trace_id=new_trace_id(),
-                initial_prompt_provenance="untrusted_external",
-                scrubber=mounted.scrubber,
-            )
-            tx.execute(
-                "UPDATE triggers SET fires_today = ?, fires_window_date = ?, last_fired_at = ?, "
-                "coalesced_since = NULL, updated_at = ? WHERE trigger_id = ?;",
-                (fires_so_far + 1, day_str, now_iso, now_iso, tr.trigger_id),
-            )
-            spawned.append(task.task_id)
     return JSONResponse(
         status_code=202,
         content={"accepted": True, "task_ids": spawned, "coalesced_trigger_ids": coalesced},
     )
-
-
-def _is_event_trigger_within_min_interval(tr: TriggerRecord, now_dt: datetime) -> bool:
-    min_interval = resolve_min_interval_seconds(tr)
-    if min_interval is None or tr.last_fired_at is None:
-        return False
-    return now_dt < parse_utc(tr.last_fired_at) + timedelta(seconds=min_interval)
-
-
-def _should_coalesce_event_trigger(
-    tx: SqlWriteHandle,
-    *,
-    tr: TriggerRecord,
-    now_dt: datetime,
-    max_active_tasks: int,
-) -> bool:
-    active_task = tx.fetchone(
-        "SELECT task_id FROM tasks WHERE trigger_id = ? "
-        "AND status NOT IN ('done', 'cancelled') LIMIT 1;",
-        (tr.trigger_id,),
-    )
-    if active_task is not None or _is_event_trigger_within_min_interval(tr, now_dt):
-        return True
-    active_cnt_row = tx.fetchone(
-        "SELECT COUNT(*) AS c FROM tasks WHERE status NOT IN ('done', 'cancelled');"
-    )
-    return active_cnt_row is not None and int(active_cnt_row["c"] or 0) >= max_active_tasks
 
 
 def _verify_hmac_timestamp(
