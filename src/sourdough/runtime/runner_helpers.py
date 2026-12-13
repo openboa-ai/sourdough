@@ -28,6 +28,8 @@ from sourdough.foundation.types import (
 from sourdough.security.budget import get_budget_window
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from sourdough.platform.db.runtime import SqlWriteHandle
     from sourdough.runtime.session_store import SessionEventRecord, SessionRecord
     from sourdough.runtime.trigger_inputs import InputBatch
@@ -109,6 +111,36 @@ def parse_runner_json_object(raw: str | None) -> dict[str, JsonValue] | None:
         return _JSON_OBJECT_ADAPTER.validate_json(raw)
     except PydanticValidationError:
         return None
+
+
+def iter_turn_events(
+    events: Sequence[SessionEventRecord],
+) -> Iterator[tuple[SessionEventRecord, dict[str, JsonValue]]]:
+    """Place mid-inference corrections after the answer that could not have seen them."""
+    pending: list[tuple[SessionEventRecord, dict[str, JsonValue]]] = []
+    for event in events:
+        parsed = parse_runner_json_object(event.payload_json)
+        if parsed is None:
+            continue
+        if event.event_type != "llm_output":
+            pending.append((event, parsed))
+            continue
+        seen = event.turn_start_event_seq
+        late = []
+        for prior, data in pending:
+            if (
+                prior.event_type == "turn_input"
+                and seen is not None
+                and prior.event_seq > seen
+                and prior.input_kind != "trigger_batch"
+            ):
+                late.append((prior, data))
+            else:
+                yield prior, data
+        pending.clear()
+        yield event, parsed
+        yield from late
+    yield from pending
 
 
 def infer_adapter_kind(model_name: str) -> LlmAdapterKind:

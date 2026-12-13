@@ -496,6 +496,7 @@ def _fetch_steering_source(
         "FROM session_events se JOIN sessions s ON s.session_id = se.session_id "
         "WHERE s.agent_id = ? AND se.event_type = 'turn_input' "
         "AND se.provenance = 'human_judgment' "
+        "AND COALESCE(se.input_kind, 'direct') <> 'carried_forward' "
     )
     extra_sql = "AND lower(se.payload_json) LIKE ? ESCAPE '\\' " if query_like is not None else ""
     extra_p: tuple[str, ...] = (query_like,) if query_like is not None else ()

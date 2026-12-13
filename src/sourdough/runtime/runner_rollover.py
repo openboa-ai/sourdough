@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Final
 
@@ -14,6 +15,7 @@ from sourdough.runtime.runner_helpers import (
     SessionYield,
     count_active_children,
     effective_session_max_turns,
+    iter_turn_events,
     parse_runner_json_object,
 )
 from sourdough.runtime.sessions import (
@@ -43,6 +45,7 @@ _AFFIRMATIVE_TOOL_PROGRESS_STATUSES: Final[frozenset[str]] = frozenset(
 )
 _DEFAULT_TRIGGER_BREAKER_THRESHOLD: Final[int] = 5
 _CONTENTION_BACKOFF_SECONDS: Final[int] = 5
+_MAX_HANDOFF_PENDING_INPUTS: Final = 1000
 
 
 def _effective_session_max_cost_micros(ses: SessionRecord, default_max: int) -> int:
@@ -203,6 +206,15 @@ def _summarize_wait_target(
         entry["blob_id"] = blob_id
     if preview_raw:
         entry["output_preview"] = preview_raw[:512]
+    exports = target.get("exports")
+    if isinstance(exports, list) and exports:
+        entry["export_blob_ids"] = [
+            item["blob_id"]
+            for item in exports[:10]
+            if isinstance(item, dict) and isinstance(item.get("blob_id"), str)
+        ]
+        entry["exports_truncated"] = len(exports) > 10
+        entry["partial"] = bool(target.get("partial"))
     rollback_ref = target.get("rollback_ref")
     if isinstance(rollback_ref, str) and rollback_ref.strip():
         entry["rollback_ref"] = rollback_ref.strip()
@@ -218,7 +230,7 @@ def _collect_wait_targets(
     result = parsed.get("result")
     if (
         parsed.get("tool_name") == "session_wait"
-        and parsed.get("status") == "ok"
+        and parsed.get("status") in ("ok", "interrupted_by_input")
         and isinstance(result, dict)
     ):
         parsed = result
@@ -273,31 +285,39 @@ def _collect_open_work(
     return items, coverage_complete, prop_page.has_more, ea_page.has_more
 
 
-def _collect_handoff_context(
-    tx: SqlWriteHandle,
-    *,
-    ses: SessionRecord,
-) -> tuple[
-    list[str],
-    list[str],
-    list[str],
-    list[dict[str, object]],
-    list[dict[str, str]],
-    bool,
-    bool,
-    bool,
-]:
+@dataclass(frozen=True, slots=True)
+class HandoffContext:
+    """Progress summaries and the exact inputs no response has seen yet."""
+
+    steering_notes: list[str]
+    progress_notes: list[str]
+    blob_refs: list[str]
+    child_results: list[dict[str, object]]
+    open_work: list[dict[str, str]]
+    open_work_complete: bool
+    has_more_proposals: bool
+    has_more_external_actions: bool
+    pending_inputs: list[tuple[Provenance, dict[str, JsonValue]]]
+
+    @property
+    def overflow(self) -> bool:
+        """Whether a complete transfer would exceed the input carryover bound."""
+        return len(self.pending_inputs) > _MAX_HANDOFF_PENDING_INPUTS
+
+
+def collect_handoff_context(tx: SqlWriteHandle, *, ses: SessionRecord) -> HandoffContext:
+    """Use the same turn order for context reconstruction and both forms of handoff."""
+    pending_inputs: list[tuple[Provenance, dict[str, JsonValue]]] = []
     prior_events = list_all_session_events(tx, session_id=ses.session_id)
     steering_notes: list[str] = []
     progress_notes: list[str] = []
     blob_refs: list[str] = []
     child_results: list[dict[str, object]] = []
-    for ev in prior_events:
+    for ev, parsed in iter_turn_events(prior_events):
+        if ev.event_type == "turn_input" and ev.input_kind != "trigger_batch":
+            pending_inputs.append((ev.provenance, parsed))
         if ev.blob_ref and ev.blob_ref not in blob_refs:
             blob_refs.append(ev.blob_ref)
-        parsed = parse_runner_json_object(ev.payload_json)
-        if parsed is None:
-            continue
         if ev.event_type == "compaction" and parsed.get("kind") == "shift_handoff":
             _merge_prior_handoff_lists(parsed, steering_notes, blob_refs, child_results)
         elif ev.event_type == "tool_result":
@@ -309,11 +329,12 @@ def _collect_handoff_context(
             if note:
                 steering_notes.append(note[:512])
         elif ev.event_type == "llm_output":
+            pending_inputs.clear()
             txt = str(parsed.get("text") or "").strip()
             if txt:
                 progress_notes.append(txt[:512])
     open_work, open_work_complete, has_more_props, has_more_eas = _collect_open_work(tx, ses=ses)
-    return (
+    return HandoffContext(
         steering_notes[-5:],
         progress_notes[-3:],
         blob_refs[-10:],
@@ -322,12 +343,14 @@ def _collect_handoff_context(
         open_work_complete,
         has_more_props,
         has_more_eas,
+        pending_inputs,
     )
 
 
 def perform_shift_rollover_in_tx(
     tx: SqlWriteHandle,
     *,
+    context: HandoffContext,
     ses: SessionRecord,
     lease_epoch: int,
     branch: str,
@@ -351,35 +374,24 @@ def perform_shift_rollover_in_tx(
         if task_row is not None and task_row["acceptance_criteria"] is not None
         else None
     )
-    (
-        steering_notes,
-        progress_notes,
-        blob_refs,
-        child_results,
-        open_work,
-        open_work_complete,
-        has_more_proposals,
-        has_more_external_actions,
-    ) = _collect_handoff_context(tx, ses=ses)
-
     handoff: dict[str, object] = {
         "kind": "shift_handoff",
         "task_id": ses.task_id,
         "task_title": task_title,
         "task_description": task_desc[:4096],
         "acceptance_criteria": criteria[:2048] if criteria else None,
-        "steering_notes": steering_notes,
-        "recent_progress": progress_notes,
-        "blob_refs": blob_refs,
-        "child_results": child_results,
-        "open_work": open_work,
-        "open_work_coverage_complete": open_work_complete,
-        "open_work_has_more_proposals": has_more_proposals,
-        "open_work_has_more_external_actions": has_more_external_actions,
+        "steering_notes": context.steering_notes,
+        "recent_progress": context.progress_notes,
+        "blob_refs": context.blob_refs,
+        "child_results": context.child_results,
+        "open_work": context.open_work,
+        "open_work_coverage_complete": context.open_work_complete,
+        "open_work_has_more_proposals": context.has_more_proposals,
+        "open_work_has_more_external_actions": context.has_more_external_actions,
         "open_work_truncated_note": (
             "Open work list was truncated at 20 items per kind; query task/session state "
             "for remaining pending proposals or external actions."
-            if not open_work_complete
+            if not context.open_work_complete
             else None
         ),
         "git_branch": branch,
@@ -435,6 +447,17 @@ def perform_shift_rollover_in_tx(
         clock=clock,
         scrubber=scrubber,
     )
+    for provenance, payload in context.pending_inputs:
+        append_session_event(
+            tx,
+            session_id=cont.session_id,
+            event_type="turn_input",
+            provenance=provenance,
+            payload=payload,
+            clock=clock,
+            input_kind="carried_forward",
+            scrubber=scrubber,
+        )
     return cont, sandboxes_to_destroy
 
 
@@ -848,6 +871,7 @@ async def check_ceilings_or_rollover(
                 )
             ):
                 active_children = count_active_children(tx, session_id)
+                context = collect_handoff_context(tx, ses=ses) if active_children == 0 else None
                 if active_children > 0 and grace_turns_used < 2:
                     append_session_event(
                         tx,
@@ -868,9 +892,10 @@ async def check_ceilings_or_rollover(
                     outcome = SessionYield(
                         kind="paused", session_id=session_id, reason="grace_turn_granted"
                     )
-                elif active_children == 0:
+                elif context is not None and not context.overflow:
                     cont, sandboxes_to_destroy = perform_shift_rollover_in_tx(
                         tx,
+                        context=context,
                         ses=ses,
                         lease_epoch=lease_epoch,
                         branch=branch_for_rollover,
@@ -893,7 +918,9 @@ async def check_ceilings_or_rollover(
                         tx,
                         ses=ses,
                         lease_epoch=lease_epoch,
-                        reason="ceiling_exhausted",
+                        reason="handoff_pending_inputs_overflow"
+                        if context
+                        else "ceiling_exhausted",
                         trace_id=trace_id,
                         clock=clock,
                         scrubber=scrubber,

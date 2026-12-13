@@ -20,10 +20,10 @@ from sourdough.company.tools.base import CompanyToolDependencies
 from sourdough.company.tools.registry import build_company_tool_registry
 from sourdough.company.triggers import create_trigger, get_trigger
 from sourdough.foundation.clock import format_utc
-from sourdough.foundation.errors import AuthorizationError, ConflictError
-from sourdough.foundation.ports import LlmResponse, LlmToolCall
+from sourdough.foundation.errors import AuthorizationError, ConflictError, ValidationError
+from sourdough.foundation.ports import LlmResponse, LlmToolCall, ToolContext
 from sourdough.foundation.scrubbing import SecretScrubber
-from sourdough.foundation.types import MergeReceipt
+from sourdough.foundation.types import CancellationToken, MergeReceipt
 from sourdough.runtime.runner import SessionRunner
 from sourdough.runtime.sessions import (
     claim_next_runnable_session,
@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 
     from sourdough.foundation.clock import Clock
     from sourdough.foundation.ports import LlmRequest
+    from sourdough.foundation.types import JsonObject
     from sourdough.platform.db.runtime import CompanyDatabase
 
 
@@ -53,7 +54,12 @@ def _preview(request: LlmRequest) -> list[str]:
 
 
 def _check_batch(
-    turn: int, db: CompanyDatabase, agent: str, clock: Clock, scrubber: SecretScrubber
+    turn: int,
+    db: CompanyDatabase,
+    agent: str,
+    clock: Clock,
+    scrubber: SecretScrubber,
+    request: LlmRequest,
 ) -> None:
     if turn == 1:
         with db.read_conn() as ro:
@@ -109,6 +115,21 @@ def _check_batch(
             assert isinstance(item, dict)
             assert item["body"] == "end"
             assert second["next_cursor"] == {"after": 1}
+            shown = json.loads(request.messages[-2].content.split("\n", 1)[1])["inputs"]
+            if len(shown) > 1 and shown[1]["truncated"]:
+                cursor = shown[1]["next_cursor"]
+                tail = read_task_input(
+                    ro,
+                    session_id=live.session_id,
+                    agent_id=agent,
+                    task_id=live.task_id,
+                    after=cursor["after"],
+                    offset=cursor["offset"],
+                )
+                record = tail["input"]
+                assert isinstance(record, dict)
+                assert record["input_id"] == 1002
+                assert record["body"] == "끝"
             with pytest.raises(AuthorizationError):
                 read_task_input(
                     ro,
@@ -120,9 +141,30 @@ def _check_batch(
                 )
 
 
-@pytest.mark.parametrize("burst", [False, True], ids=["during-work", "backlog"])
+def _check_previews(requests: list[LlmRequest], bodies: list[str]) -> None:
+    assert [item for r in requests for item in _preview(r)] == [s[:2000] for s in bodies]
+    for index, request in enumerate(requests):
+        preview = request.messages[-2].content
+        assert len(preview.encode()) <= 16 * 1024
+        data = json.loads(preview.split("\n", 1)[1])
+        assert data["more_pending"] == (index < len(requests) - 1)
+    first = json.loads(requests[0].messages[-2].content.split("\n", 1)[1])
+    assert first["inputs"][0]["next_cursor"] == {"after": 0, "offset": 2000}
+
+
+@pytest.mark.parametrize(
+    ("burst", "turns"),
+    [
+        ([], 0),
+        ([str(n) for n in range(12)], 1),
+        ([str(n) + "가" * 1999 for n in range(7)], 4),
+        ([str(n) for n in range(64)], 2),
+        (["\x00" + "😀" * 1999 + "끝", "\x01" * 2000, "updated"], 2),
+    ],
+    ids=["during-work", "short", "large", "row-cap", "sparse-utf8"],
+)
 async def test_arrivals_during_completion_and_wait_reach_the_same_session(
-    tmp_path: Path, *, burst: bool
+    tmp_path: Path, burst: list[str], turns: int
 ) -> None:
     """A turn can acknowledge only its own snapshot, even across an interrupted wait."""
     cid, clock, cfg, db, git, blobs, _, secrets, sandbox, _, _, agent = _bootstrap(tmp_path)
@@ -195,7 +237,7 @@ async def test_arrivals_during_completion_and_wait_reach_the_same_session(
 
         async def _during_inference(_: str) -> None:
             if burst:
-                _check_batch(len(llm.requests), db, agent, clock, scrubber)
+                _check_batch(len(llm.requests), db, agent, clock, scrubber, llm.requests[0])
             for body in arrivals.pop(len(llm.requests), ()):
                 _retain(body)
 
@@ -242,17 +284,17 @@ async def test_arrivals_during_completion_and_wait_reach_the_same_session(
         assert idle.fired_triggers == idle.claimed_sessions == 0
         assert not llm.requests
         if burst:
-            # Four offers, including three interrupted completions with identical arguments.
-            _retain("x" * 4000 + "end")
-            for n in range(1, 13):
-                _retain(str(n))
+            # Short corrections fit together. Large records still exercise repeated
+            # attempts to finish while an unpresented suffix remains.
+            bodies = ["x" * 4000 + "end", *burst]
+            for body in bodies:
+                _retain(body)
+            # Other subscriptions can occupy intervening company-wide sequence numbers.
+            with db.write_tx() as tx:
+                tx.execute("UPDATE trigger_inputs SET input_id=input_id+1000 WHERE input_id>1;")
             assert (await supervisor.tick()).fired_triggers == 1
-            assert [_preview(r) for r in llm.requests] == [
-                ["x" * 2000, "1", "2", "3"],
-                ["4", "5", "6", "7"],
-                ["8", "9", "10", "11"],
-                ["12"],
-            ]
+            assert len(llm.requests) == turns
+            _check_previews(llm.requests, bodies)
             with db.read_conn() as ro:
                 (completed,) = list_sessions(ro).items
                 assert completed.status == "completed"
@@ -326,8 +368,10 @@ async def test_arrivals_during_completion_and_wait_reach_the_same_session(
             ]
 
 
-async def test_description_edits_reach_the_owner_at_completion_and_during_wait(
+@pytest.mark.parametrize("early", ["task_complete", "workspace_write", "web_fetch"])
+async def test_description_edits_reach_the_owner_before_acting_and_during_wait(
     tmp_path: Path,
+    early: str,
 ) -> None:
     """Edits during inference preserve the task and ordinary waits keep their priority."""
     cid, clock, cfg, db, git, blobs, _, _, sandbox, owner, _, agent = _bootstrap(tmp_path)
@@ -368,13 +412,14 @@ async def test_description_edits_reach_the_owner_at_completion_and_during_wait(
             edit("New scope")
 
         def response(name: str, tool: str) -> LlmResponse:
+            arguments = {
+                "task_query": {"task_id": task.task_id},
+                "workspace_write": {"path": "workspace/stale", "content": "old"},
+                "web_fetch": {"url": "https://docs.example.test/stale"},
+            }
             return LlmResponse(
                 "done" if name == "early" else "",
-                (
-                    LlmToolCall(
-                        name, tool, {"task_id": task.task_id} if tool == "task_query" else {}
-                    ),
-                ),
+                (LlmToolCall(name, tool, arguments.get(tool, {})),),
                 10,
                 5,
                 1,
@@ -382,7 +427,7 @@ async def test_description_edits_reach_the_owner_at_completion_and_during_wait(
 
         llm = ScriptedLlmGateway(
             [
-                response("early", "task_complete"),
+                response("early", early),
                 response("query1", "task_query"),
                 LlmResponse(
                     "",
@@ -442,6 +487,7 @@ async def test_description_edits_reach_the_owner_at_completion_and_during_wait(
 
         assert await run() == "waiting_async"
         assert sum("Task updated (description)" in m.content for m in llm.requests[1].messages) == 1
+        assert git.head_sha(cid, task.git_branch) in (None, task.base_commit_sha)
         edit("Final scope")
         assert await run() == "completed"
         for index, expected in ((2, "New scope"), (4, "Final scope")):
@@ -452,3 +498,107 @@ async def test_description_edits_reach_the_owner_at_completion_and_during_wait(
             assert tools[-1]["result"]["description"] == expected
         with db.read_conn() as ro:
             assert get_task(ro, task.task_id).status == "done"
+
+
+async def test_task_input_read_tool_validates_cursors_and_streams_pages(tmp_path: Path) -> None:
+    """Dedicated `task_input_read` tool enforces strict cursor validation and owner pagination."""
+    cid, clock, cfg, db, git, blobs, _, _, sandbox, _, _, agent = _bootstrap(tmp_path)
+    scrubber = SecretScrubber()
+    with contextlib.closing(db):
+        with db.write_tx() as tx:
+            channel = create_connector(tx, slug="alerts", kind="channel", config={}, clock=clock)
+            trigger = create_trigger(
+                tx,
+                owner_agent_id=agent,
+                kind="event",
+                connector_id=channel.connector_id,
+                spec={"description": "Handle alerts"},
+                priority_lane=2,
+                clock=clock,
+            )
+            retain_event(
+                tx,
+                trigger_id=trigger.trigger_id,
+                source="alerts",
+                body="a" * 4005,
+                clock=clock,
+                config=cfg,
+                scrubber=scrubber,
+            )
+            task, _ = create_task(
+                tx,
+                git_context=prepare_task_creation_git_context(git, company_id=cid),
+                title="Alerts",
+                description="Handle alerts",
+                owner_agent_id=agent,
+                trigger_id=trigger.trigger_id,
+                clock=clock,
+                config=cfg,
+                actor_type="system",
+                actor_id="trigger",
+                trace_id="trc_alert",
+                scrubber=scrubber,
+            )
+            session = claim_next_runnable_session(
+                tx, worker_id="w1", max_concurrent_sessions=2, lease_ttl_seconds=60, clock=clock
+            )
+            assert session is not None
+        with db.read_conn() as ro:
+            batch = pending_inputs(ro, session)
+        assert batch is not None
+        with db.write_tx() as tx:
+            record_input_delivery(
+                tx,
+                session=session,
+                batch=batch,
+                clock=clock,
+                scrubber=scrubber,
+            )
+        gate = MergeGateService(
+            company_id=cid,
+            db=db,
+            git=git,
+            sandbox=sandbox,
+            config=cfg,
+            clock=clock,
+            scrubber=scrubber,
+            blob_store=blobs,
+        )
+        deps = CompanyToolDependencies(
+            cid, db, git, blobs, sandbox, gate, cfg, clock, scrubber, OutboundTrafficGuard()
+        )
+        tool = build_company_tool_registry(deps).tools["task_input_read"]
+        ctx = ToolContext(
+            company_id=cid,
+            task_id=task.task_id,
+            session_id=session.session_id,
+            agent_id=agent,
+            agent_slug="ceo",
+            lease_epoch=session.lease_epoch,
+            isolation_scope="standard",
+            priority_lane=2,
+            llm_output_event_seq=1,
+            trace_id="trc_read",
+            tool_call_id="tc_read",
+            cancel_token=CancellationToken(),
+        )
+        bad_cases: tuple[JsonObject, ...] = (
+            {},
+            {"after": "0"},
+            {"after": True},
+            {"after": -1},
+            {"after": 0, "offset": "5"},
+            {"after": 0, "offset": True},
+            {"after": 0, "offset": -1},
+        )
+        for bad_args in bad_cases:
+            with pytest.raises(ValidationError):
+                await tool.execute(ctx, bad_args)
+        first = await tool.execute(ctx, {"after": 0})
+        assert first.provenance == "untrusted_external"
+        assert first.payload["next_cursor"] == {"after": 0, "offset": 4000}
+        second = await tool.execute(ctx, {"after": 0, "offset": 4000})
+        item = second.payload["input"]
+        assert isinstance(item, dict)
+        assert item["body"] == "aaaaa"
+        assert second.payload["next_cursor"] is None

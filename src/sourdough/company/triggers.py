@@ -690,6 +690,7 @@ def has_new_learning_outcomes(
         "JOIN sessions s ON s.session_id = se.session_id "
         "WHERE s.agent_id = ? AND se.event_type = 'turn_input' "
         "AND se.provenance = 'human_judgment' "
+        "AND COALESCE(se.input_kind, 'direct') <> 'carried_forward' "
         "AND se.created_at > ? AND se.created_at <= ? LIMIT 1;",
         (trigger.owner_agent_id, watermark, window_end),
     )

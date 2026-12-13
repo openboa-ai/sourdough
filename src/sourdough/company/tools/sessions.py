@@ -7,6 +7,7 @@ import json
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
+from sourdough.company.tasks import get_task
 from sourdough.company.tools.base import (
     BaseCompanyTool,
     CompanyToolDependencies,
@@ -23,6 +24,7 @@ from sourdough.foundation.errors import (
     ValidationError,
 )
 from sourdough.foundation.ports import ToolContext, ToolOutcome
+from sourdough.runtime.continuity_store import retire_session_exports
 from sourdough.runtime.sessions import (
     append_session_event,
     get_session,
@@ -33,7 +35,7 @@ from sourdough.runtime.sessions import (
     validate_and_resolve_child_spawn,
     warm_resume_child_session,
 )
-from sourdough.runtime.trigger_inputs import has_pending_inputs
+from sourdough.runtime.trigger_inputs import has_pending_inputs, has_unseen_steer
 from sourdough.security.gateway import derive_external_idempotency_key, register_external_action
 from sourdough.security.proposals import create_proposal
 
@@ -158,6 +160,18 @@ def _parse_optional_str_id_list(raw: object, *, field_name: str) -> list[str]:
     return [x.strip() for x in raw]
 
 
+def _assignment_head(
+    tx: SqlWriteHandle, deps: CompanyToolDependencies, ctx: ToolContext, scope: str
+) -> str | None:
+    """Pin a private working copy when its owner delegates or redirects work."""
+    if scope != "read_only" or ctx.isolation_scope != "standard":
+        return None
+    task = get_task(tx, ctx.task_id)
+    if task.review_branch is not None:
+        return None
+    return deps.git.head_sha(deps.company_id, task.git_branch) or task.base_commit_sha
+
+
 class SessionSpawnChildTool(BaseCompanyTool):
     """Spawn monotonic isolated `read_only` or `workspace_blind` child `Session`."""
 
@@ -214,6 +228,7 @@ class SessionSpawnChildTool(BaseCompanyTool):
             else:
                 child = spawn_child_session_in_tx(
                     tx,
+                    workspace_sha=_assignment_head(tx, self.deps, ctx, scope),
                     parent_session_id=ctx.session_id,
                     expected_parent_lease_epoch=ctx.lease_epoch,
                     requested_scope_raw=requested_scope_raw,
@@ -293,6 +308,7 @@ class SessionMessageTool(BaseCompanyTool):
             else:
                 child = warm_resume_child_session(
                     tx,
+                    workspace_sha=_assignment_head(tx, self.deps, ctx, target.isolation_scope),
                     parent_session_id=ctx.session_id,
                     expected_parent_lease_epoch=ctx.lease_epoch,
                     child_session_id=child_sid,
@@ -379,10 +395,10 @@ class SessionWaitTool(BaseCompanyTool):
                 if raw_mode == "any"
                 else (all(checks) and (until_dt is None or time_ready))
             )
-            if (
-                not already_met
-                and waiting_ses.parent_session_id is None
-                and has_pending_inputs(tx, ctx.task_id)
+            if not already_met and (
+                has_pending_inputs(tx, ctx.task_id)
+                if waiting_ses.parent_session_id is None
+                else has_unseen_steer(tx, ctx.session_id, ctx.llm_output_event_seq)
             ):
                 return ToolOutcome(
                     payload={"status": "interrupted_by_input", "targets": list(targets)},
@@ -431,6 +447,8 @@ class SessionWaitTool(BaseCompanyTool):
         """Close the turn and release the execution slot in one transaction."""
         # A dependency can wake this session as soon as the transaction commits.
         # Close unexecuted siblings under the current lease, before any teardown awaits.
+        if ctx.trailing_has_sandbox_export:
+            retire_session_exports(tx, session_id=ctx.session_id)
         for call_id in ctx.trailing_tool_call_ids:
             append_session_event(
                 tx,
