@@ -64,6 +64,13 @@ DEFAULT_RATE_CARDS: dict[str, ModelRateCard] = {
         output_micros_per_1m=15_000_000,
         cached_input_micros_per_1m=1_250_000,
     ),
+    "gpt-5.6-luna": ModelRateCard(250_000, 2_000_000, cached_input_micros_per_1m=125_000),
+    "gpt-5.6-terra": ModelRateCard(1_250_000, 10_000_000, cached_input_micros_per_1m=625_000),
+    "gpt-5.6-sol": ModelRateCard(2_500_000, 15_000_000, cached_input_micros_per_1m=1_250_000),
+    "gpt-5.4": ModelRateCard(2_500_000, 15_000_000, cached_input_micros_per_1m=250_000),
+    "gpt-5.3-codex": ModelRateCard(1_750_000, 14_000_000, cached_input_micros_per_1m=175_000),
+    "gpt-5.2-codex": ModelRateCard(1_750_000, 14_000_000, cached_input_micros_per_1m=175_000),
+    "o3": ModelRateCard(2_000_000, 8_000_000, cached_input_micros_per_1m=500_000),
     "gpt-4o-mini": ModelRateCard(
         input_micros_per_1m=150_000,
         output_micros_per_1m=600_000,
@@ -76,11 +83,24 @@ DEFAULT_RATE_CARDS: dict[str, ModelRateCard] = {
         cached_input_micros_per_1m=300_000,
         cache_creation_input_micros_per_1m=3_750_000,
     ),
+    "claude-sonnet-4-5": ModelRateCard(
+        3_000_000,
+        15_000_000,
+        cached_input_micros_per_1m=300_000,
+        cache_creation_input_micros_per_1m=3_750_000,
+    ),
+    "claude-opus-4-6": ModelRateCard(
+        5_000_000,
+        25_000_000,
+        cached_input_micros_per_1m=500_000,
+        cache_creation_input_micros_per_1m=6_250_000,
+    ),
     "gemini-2.5-flash": ModelRateCard(
         input_micros_per_1m=300_000,
         output_micros_per_1m=2_500_000,
         cached_input_micros_per_1m=30_000,
     ),
+    "gemini-2.5-pro": ModelRateCard(1_250_000, 10_000_000, cached_input_micros_per_1m=125_000),
     "test-model": ModelRateCard(
         input_micros_per_1m=100_000,
         output_micros_per_1m=200_000,

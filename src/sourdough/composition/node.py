@@ -16,6 +16,7 @@ import httpx
 
 from sourdough.adapters.blob_local import LocalBlobStore
 from sourdough.adapters.git_dulwich import DulwichGitProvider
+from sourdough.adapters.llm_cli import CliSubprocessLlmGateway, CompositeLlmGateway
 from sourdough.adapters.llm_gateway import ProviderNativeLlmGateway
 from sourdough.adapters.sandbox_local import LocalOciSandboxProvider
 from sourdough.adapters.secret_vault import LocalAesGcmSecretStore
@@ -204,9 +205,22 @@ class SourdoughNode:
             injected=sandbox_provider,
         )
         self._secret_store: SecretStore = secret_store or LocalAesGcmSecretStore(self._data_dir)
-        self._llm: LlmGateway = llm_gateway or ProviderNativeLlmGateway(
-            max_response_bytes=config.max_response_bytes,
-        )
+        if llm_gateway is not None:
+            self._llm: LlmGateway = llm_gateway
+        else:
+            http_gw = ProviderNativeLlmGateway(max_response_bytes=config.max_response_bytes)
+            self._llm = (
+                CompositeLlmGateway(
+                    http_gateway=http_gw,
+                    cli_gateway=CliSubprocessLlmGateway(
+                        data_dir=self._data_dir,
+                        allow_local_cli_llm=True,
+                        max_response_bytes=config.max_response_bytes,
+                    ),
+                )
+                if config.allow_local_cli_llm
+                else http_gw
+            )
         self._relay_dialer: RelayDialer = relay_dialer or websockets_relay_dialer
         self._mounted: dict[str, MountedCompany] = {}
         self._bg_task: asyncio.Task[None] | None = None
