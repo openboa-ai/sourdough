@@ -14,6 +14,7 @@ from sourdough.foundation.clock import FixedClock, format_utc
 from sourdough.foundation.errors import ConflictError, ValidationError
 from sourdough.foundation.ids import new_id
 from sourdough.platform.db.runtime import CompanyDatabase
+from sourdough.runtime.continuity_store import list_verified_child_exports, record_session_exports
 
 if TYPE_CHECKING:
     import pathlib
@@ -398,5 +399,86 @@ def test_append_only_triggers_and_monotonic_isolation_scope_triggers(
                 "VALUES (?, 'system', 'sys', 'bad_ts', ?, 'succeeded', 0, 'trc_2', '{}', 'bad');",
                 (new_id("audit"), cid),
             )
+    finally:
+        db.close()
+
+
+def test_list_verified_child_exports_preserves_partial_coverage_and_pages(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`list_verified_child_exports` reports honest `coverage_complete` and keyset-pages >200."""
+    cid = new_id("company")
+    clock = FixedClock(datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC))
+    now_iso = format_utc(clock.now_utc())
+    db = _open_company_db(tmp_path, cid)
+    try:
+        agent_id = new_id("agent")
+        task_id = new_id("task")
+        parent_id = new_id("session")
+        child_id = new_id("session")
+        with db.write_tx() as tx:
+            tx.execute(
+                "INSERT INTO agents (agent_id, slug, name, model_preference, "
+                "created_at, updated_at) VALUES (?, 'ops', 'Ops', 'test-model', ?, ?);",
+                (agent_id, now_iso, now_iso),
+            )
+            tx.execute(
+                "INSERT INTO tasks (task_id, owner_agent_id, title, git_branch, "
+                "created_at, updated_at) VALUES (?, ?, 'Export batch', ?, ?, ?);",
+                (task_id, agent_id, f"task/{task_id}", now_iso, now_iso),
+            )
+            tx.execute(
+                "INSERT INTO sessions (session_id, task_id, agent_id, parent_session_id, "
+                "isolation_scope, status, created_at, updated_at) "
+                "VALUES (?, ?, ?, NULL, 'standard', 'running', ?, ?);",
+                (parent_id, task_id, agent_id, now_iso, now_iso),
+            )
+            tx.execute(
+                "INSERT INTO sessions (session_id, task_id, agent_id, parent_session_id, "
+                "isolation_scope, depth, status, last_event_seq, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, 'read_only', 1, 'completed', 2, ?, ?);",
+                (child_id, task_id, agent_id, parent_id, now_iso, now_iso),
+            )
+            record_session_exports(
+                tx,
+                session_id=child_id,
+                tool_call_id="tc_bulk",
+                event_seq=2,
+                turn_start_event_seq=1,
+                input_commit_sha="a" * 40,
+                exports=[
+                    {
+                        "path": f"/workspace/out/file_{i:03d}.txt",
+                        "blob_id": f"blb_{i:03d}",
+                        "sha256": f"{i:064x}",
+                        "size_bytes": i,
+                    }
+                    for i in range(201)
+                ],
+            )
+        with db.read_conn() as ro:
+            first = list_verified_child_exports(
+                ro,
+                parent_session_id=parent_id,
+                task_id=task_id,
+                agent_id=agent_id,
+                child_session_id=child_id,
+            )
+            assert len(first.items) == 200
+            assert first.has_more is True
+            assert first.coverage_complete is False
+            last_path = str(first.items[-1]["path"])
+            second = list_verified_child_exports(
+                ro,
+                parent_session_id=parent_id,
+                task_id=task_id,
+                agent_id=agent_id,
+                child_session_id=child_id,
+                after_path=last_path,
+            )
+            assert len(second.items) == 1
+            assert second.has_more is False
+            assert second.coverage_complete is True
+            assert second.items[0]["path"] == "out/file_200.txt"
     finally:
         db.close()

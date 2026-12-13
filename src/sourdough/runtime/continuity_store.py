@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from sourdough.foundation.clock import Clock, format_utc
+from sourdough.foundation.types import CoverageResult
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -118,8 +119,15 @@ def list_verified_child_exports(
     task_id: str,
     agent_id: str,
     child_session_id: str,
-) -> list[dict[str, JsonValue]]:
-    """Return a `read_only` child's latest export batch only if its turn saw the latest input."""
+    after_path: str | None = None,
+    limit: int = 200,
+) -> CoverageResult[dict[str, JsonValue]]:
+    """Return one bounded keyset page of a `read_only` child's verified `/workspace/` exports."""
+    bounded = max(1, min(limit, 200))
+    where_cursor = "AND ex.workspace_path > ? " if after_path is not None else ""
+    params: list[str] = [child_session_id, parent_session_id, task_id, agent_id]
+    if after_path is not None:
+        params.append(after_path)
     page = handle.fetch_bounded(
         "SELECT ex.workspace_path, ex.blob_id, ex.input_commit_sha, "
         "ex.content_sha256, ex.size_bytes "
@@ -131,11 +139,12 @@ def list_verified_child_exports(
         "  SELECT MAX(ti.event_seq) FROM session_events ti "
         "  WHERE ti.session_id = s.session_id AND ti.event_type = 'turn_input'"
         "), 0) "
+        f"{where_cursor}"
         "ORDER BY ex.workspace_path ASC;",
-        (child_session_id, parent_session_id, task_id, agent_id),
-        max_rows=200,
+        tuple(params),
+        max_rows=bounded,
     )
-    return [
+    items: tuple[dict[str, JsonValue], ...] = tuple(
         {
             "path": str(row["workspace_path"]),
             "blob_id": str(row["blob_id"]),
@@ -144,7 +153,12 @@ def list_verified_child_exports(
             "sha256": str(row["content_sha256"]),
         }
         for row in page.items
-    ]
+    )
+    return CoverageResult(
+        items=items,
+        coverage_complete=page.coverage_complete,
+        has_more=page.has_more,
+    )
 
 
 def record_task_publication_settling(
