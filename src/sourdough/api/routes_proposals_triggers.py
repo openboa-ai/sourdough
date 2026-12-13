@@ -42,7 +42,7 @@ from sourdough.company.findings import (
     promote_finding_to_task,
     resolve_finding,
 )
-from sourdough.company.tasks import create_task, prepare_task_creation_git_context
+from sourdough.company.tasks import WaitOutput, create_task, prepare_task_creation_git_context
 from sourdough.company.triggers import (
     compute_next_cron_fire_for_trigger,
     compute_next_cron_fire_on_or_after_utc_day,
@@ -550,6 +550,7 @@ async def post_resolve_proposal(
         cancel_task=body.cancel_task,
         trace_id=ctx.trace_id,
         clock=node.clock,
+        wait_output=WaitOutput(node.config, mounted.blob_store, company_id),
         scrubber=mounted.scrubber,
         sandbox=mounted.sandbox,
     )

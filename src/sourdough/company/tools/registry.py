@@ -70,7 +70,7 @@ def _workspace_and_sandbox_tools(deps: CompanyToolDependencies) -> list[Tool]:
     return [
         WorkspaceListTool(
             name="workspace_list",
-            description="List workspace files under an optional directory prefix and Git ref.",
+            description="List files in one Git snapshot. Defaults to the current task workspace.",
             input_schema=_tool_schema(
                 {
                     "path": {"type": "string", "description": "Optional directory path prefix."},
@@ -149,7 +149,10 @@ def _workspace_and_sandbox_tools(deps: CompanyToolDependencies) -> list[Tool]:
         ),
         WorkspaceSearchTool(
             name="workspace_search",
-            description="Search live Git workspace files using ranked or exact matching.",
+            description=(
+                "Search files in one Git snapshot by ranked or exact match. "
+                "Published versions from other tasks are indexed by task_query."
+            ),
             input_schema=_tool_schema(
                 {
                     "query": {"type": "string", "description": "Search query string."},
@@ -327,7 +330,7 @@ def _task_and_session_tools(deps: CompanyToolDependencies) -> list[Tool]:
         ),
         TaskCreateTool(
             name="task_create",
-            description="Create a delegated child task or independent follow-up task.",
+            description="Create a dependent child task or an independent follow-up (spinoff=true).",
             input_schema=_tool_schema(
                 {
                     "title": {"type": "string", "description": "Concise task title."},
@@ -347,10 +350,23 @@ def _task_and_session_tools(deps: CompanyToolDependencies) -> list[Tool]:
         ),
         TaskQueryTool(
             name="task_query",
-            description="Inspect a specific task by ID or list recent company tasks.",
+            description=(
+                "Find work and published artifacts across the company, including older versions. "
+                "List tasks with filters and cursor, or pass task_id for acceptance criteria "
+                "and merge_receipt.artifact_refs. Check reverted_at and "
+                "merge_receipt.coverage_complete. "
+                "Read files with workspace_read(ref=artifact_commit_sha) or blobs with blob_read."
+            ),
             input_schema=_tool_schema(
                 {
                     "task_id": {"type": "string", "description": "Optional task ID to fetch."},
+                    "status": {"type": "string", "description": "Filter by task status."},
+                    "owner_agent_id": {"type": "string"},
+                    "parent_task_id": {"type": "string"},
+                    "cursor": {
+                        "type": "string",
+                        "description": "Previous next_cursor, with the same filters.",
+                    },
                     "limit": {"type": "integer", "minimum": 1, "maximum": 200},
                 }
             ),
@@ -362,7 +378,10 @@ def _task_and_session_tools(deps: CompanyToolDependencies) -> list[Tool]:
         ),
         TaskCompleteTool(
             name="task_complete",
-            description="Submit the current task branch to the atomic Merge Gate.",
+            description=(
+                "Submit the current branch to the Merge Gate. All dependent tasks must be "
+                "done or cancelled. A blocked child still prevents completion."
+            ),
             input_schema=_tool_schema(
                 {
                     "summary": {
@@ -383,8 +402,8 @@ def _task_and_session_tools(deps: CompanyToolDependencies) -> list[Tool]:
                             "required": ["title", "kind"],
                         },
                         "description": (
-                            "Optional structured ArtifactRef objects (title, kind, and exactly "
-                            "one of path or blob_id)."
+                            "Optional deliverables for other agents. Give a title, kind and either "
+                            "a file path in this task or a durable company artifact blob_id."
                         ),
                     },
                 },
@@ -469,7 +488,10 @@ def _task_and_session_tools(deps: CompanyToolDependencies) -> list[Tool]:
         ),
         SessionWaitTool(
             name="session_wait",
-            description="Park the session at $0 until child sessions/tasks finish or until_at.",
+            description=(
+                "Park at $0 until the requested conditions are met. A blocked child task "
+                "satisfies its wait condition even though its work is unfinished."
+            ),
             input_schema=_tool_schema(
                 {
                     "child_session_ids": {"type": "array", "items": {"type": "string"}},

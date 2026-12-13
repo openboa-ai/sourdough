@@ -11,6 +11,7 @@ import pytest
 
 from sourdough.adapters.blob_local import LocalBlobStore
 from sourdough.adapters.git_dulwich import DulwichGitProvider
+from sourdough.company.merge_gate import MergeGateService
 from sourdough.foundation.clock import FixedClock, format_utc
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.errors import ConflictError, ValidationError
@@ -343,7 +344,11 @@ def test_session_runner_parallel_reads_blob_spill_and_mid_turn_yield(tmp_path: P
                 (now_iso, claimed.session_id),
             )
 
+        gate = MergeGateService(
+            company_id=cid, db=db, git=git, sandbox=sbx, config=RuntimeConfig(), clock=clock
+        )
         runner = SessionRunner(
+            recover_task_completion=gate.recover_task_completion,
             company_id=cid,
             db=db,
             git=git,
@@ -439,6 +444,7 @@ def test_session_runner_parallel_reads_blob_spill_and_mid_turn_yield(tmp_path: P
             )
 
         bad_runner = SessionRunner(
+            recover_task_completion=gate.recover_task_completion,
             company_id=cid,
             db=db,
             git=git,

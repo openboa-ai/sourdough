@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from sourdough.company.agents import get_agent
 from sourdough.company.task_attestations import TaskRecord, _row_to_task, get_task
 from sourdough.foundation.clock import Clock, format_utc, parse_utc, utc_date_str
+from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.errors import ConflictError, ValidationError
 from sourdough.foundation.ids import new_id
 from sourdough.foundation.types import (
@@ -31,7 +32,6 @@ from sourdough.security.audit import append_audit_event
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from sourdough.foundation.config import RuntimeConfig
     from sourdough.foundation.ports import BlobStore, GitProvider
     from sourdough.foundation.scrubbing import SecretScrubber
     from sourdough.platform.db.runtime import SqlReadHandle, SqlWriteHandle
@@ -39,6 +39,8 @@ if TYPE_CHECKING:
 __all__ = (
     "PreparedTaskGitContext",
     "TaskRecord",
+    "WaitOutput",
+    "block_task",
     "create_task",
     "ensure_no_unresolved_task_blockers",
     "get_task",
@@ -507,31 +509,70 @@ def ensure_no_unresolved_task_blockers(
         )
 
 
+@dataclass(frozen=True, slots=True)
+class WaitOutput:
+    """Company storage and limits for child results delivered when a task changes state."""
+
+    config: RuntimeConfig
+    blob_store: BlobStore | None
+    company_id: str | None
+
+
+def block_task(
+    tx: SqlWriteHandle,
+    *,
+    cause: Literal["proposal_closed", "session_cancelled"],
+    task_id: str,
+    clock: Clock,
+    wait_output: WaitOutput | None = None,
+    scrubber: SecretScrubber | None = None,
+) -> int:
+    """Block eligible tasks and reevaluate parent waits in the same transaction."""
+    row = tx.fetchone(
+        "UPDATE tasks SET status = 'blocked', version = version + 1, updated_at = ? "
+        "WHERE task_id = ? AND (status = 'waiting_human' "
+        "OR (? = 'session_cancelled' AND status IN ('open', 'running'))) RETURNING parent_task_id;",
+        (format_utc(clock.now_utc()), task_id, cause),
+    )
+    if row is not None and row["parent_task_id"] is not None:
+        return wake_parent_sessions_waiting_on_task(
+            tx,
+            parent_task_id=str(row["parent_task_id"]),
+            clock=clock,
+            wait_output=wait_output,
+            scrubber=scrubber,
+        )
+    return 0
+
+
 def wake_parent_sessions_waiting_on_task(
     tx: SqlWriteHandle,
     *,
     parent_task_id: str,
     clock: Clock,
-    max_child_result_bytes: int = 8192,
+    wait_output: WaitOutput | None = None,
     scrubber: SecretScrubber | None = None,
-    blob_store: BlobStore | None = None,
-    company_id: str | None = None,
-    pre_spilled_blobs: Mapping[str, str] | None = None,
-) -> None:
+) -> int:
     """Re-evaluate `waiting_async` sessions on `parent_task_id`, forwarding child spill bounds."""
     rows = tx.fetch_bounded(
         "SELECT session_id FROM sessions WHERE task_id = ? AND status = 'waiting_async';",
         (parent_task_id,),
         max_rows=200,
     ).items
-    for row in rows:
+    if not rows:
+        return 0
+    output = wait_output or WaitOutput(RuntimeConfig(), None, None)
+    return sum(
         evaluate_waiting_session(
             tx,
             session_id=str(row["session_id"]),
             clock=clock,
-            max_child_result_bytes=max_child_result_bytes,
+            max_child_result_bytes=output.config.max_child_result_bytes,
+            max_blob_bytes=output.config.max_blob_bytes,
+            max_company_blob_bytes=output.config.max_company_blob_bytes,
             scrubber=scrubber,
-            blob_store=blob_store,
-            company_id=company_id,
-            pre_spilled_blobs=pre_spilled_blobs,
+            blob_store=output.blob_store,
+            company_id=output.company_id,
         )
+        for row in rows
+    )

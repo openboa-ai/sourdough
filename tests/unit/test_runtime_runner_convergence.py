@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+import pytest
+
 from sourdough.adapters.git_dulwich import DulwichGitProvider
+from sourdough.company.merge_gate import MergeGateService
+from sourdough.company.triggers import create_trigger, get_trigger
 from sourdough.foundation.clock import FixedClock, format_utc
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.ids import new_id
-from sourdough.foundation.ports import FileChange, ToolContext
+from sourdough.foundation.ports import FileChange, SandboxSpec, ToolContext
 from sourdough.foundation.types import AgentPolicy, CancellationToken, CompanyPolicy, sha256_hex
 from sourdough.platform.db.runtime import CompanyDatabase
 from sourdough.platform.sovereignty import insert_company_bootstrap
@@ -29,19 +34,12 @@ from sourdough.security.gateway import (
     register_external_action,
 )
 from sourdough.security.proposals import create_proposal, transition_proposal_human_decision
+from tests.fakes.sandbox import InProcessSandboxProvider
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from sourdough.foundation.types import JsonObject
-
-
-class _RecordingSandbox:
-    def __init__(self) -> None:
-        self.destroyed: list[str] = []
-
-    async def destroy(self, sandbox_id: str) -> None:
-        self.destroyed.append(sandbox_id)
 
 
 def _setup_env(
@@ -117,10 +115,16 @@ def _setup_env(
         )
 
 
-def test_converge_landed_merge_completes_task_and_destroys_sandbox(tmp_path: Path) -> None:
-    """An unpaired `task_complete` whose merge already landed on `main` converges cleanly."""
-    db, git, clock, cid, _agt, tsk, sid, _mid, _did = _setup_env(tmp_path)
-    sbx = _RecordingSandbox()
+@pytest.mark.parametrize("land", [False, True])
+def test_interrupted_task_complete_only_settles_an_existing_merge(
+    tmp_path: Path, land: bool
+) -> None:
+    """A merge is a company fact. An interrupted intention remains the agent's decision."""
+    db, git, clock, cid, agt, tsk, sid, _mid, _did = _setup_env(tmp_path)
+    sbx = InProcessSandboxProvider(tmp_path / "sandboxes")
+    gate = MergeGateService(
+        company_id=cid, db=db, git=git, sandbox=sbx, config=RuntimeConfig(), clock=clock
+    )
     now_iso = format_utc(clock.now_utc())
     try:
         main0 = git.head_sha(cid, "main")
@@ -134,22 +138,76 @@ def test_converge_landed_merge_completes_task_and_destroys_sandbox(tmp_path: Pat
             author_email="worker@local",
             message="feat: work on branch",
         )
-        landed = git.merge_branch(
-            cid,
-            "task/t1",
-            main0,
-            tsk,
-            author_name="Worker",
-            author_email="worker@local",
-            message="feat: land task",
-        )
+        landed = None
+        if land:
+            landed = git.merge_branch(
+                cid,
+                "task/t1",
+                main0,
+                tsk,
+                author_name="Worker",
+                author_email="worker@local",
+                message="feat: land task",
+            )
+        asyncio.run(sbx.create("sbx_landed", cid, sid, SandboxSpec(image="test")))
         with db.write_tx() as tx:
+            trigger = create_trigger(
+                tx,
+                owner_agent_id=agt,
+                kind="cron",
+                priority_lane=3,
+                clock=clock,
+                spec={
+                    "task_template": "learning",
+                    "cron": "0 0 * * *",
+                    "timezone": "UTC",
+                    "watermark_at": None,
+                    "consecutive_deferred_days": 2,
+                    "last_seen_model_preference": "old",
+                },
+            )
+            tx.execute(
+                "UPDATE triggers SET consecutive_failures=2, coalesced_since=? WHERE trigger_id=?;",
+                (now_iso, trigger.trigger_id),
+            )
+            ctx = {
+                "launch_model_preference": "gpt-5",
+                "window_end_at": now_iso,
+                "harvest_complete": True,
+                "harvested_watermark_at": now_iso,
+            }
+            tx.execute(
+                "UPDATE tasks SET trigger_id=?, learning_context_json=?, priority_lane=3 "
+                "WHERE task_id=?;",
+                (trigger.trigger_id, json.dumps(ctx), tsk),
+            )
             tx.execute(
                 "UPDATE sessions SET sandbox_id = 'sbx_landed', sandbox_created_at = ? "
                 "WHERE session_id = ?;",
                 (now_iso, sid),
             )
+            # Providers can reuse an ID in a later turn after an unrelated tool succeeded.
             append_session_event(
+                tx,
+                session_id=sid,
+                event_type="llm_output",
+                provenance="internal_workspace",
+                payload={
+                    "tool_calls": [
+                        {"tool_call_id": "tc_done", "name": "task_query", "arguments": {}}
+                    ]
+                },
+                clock=clock,
+            )
+            append_session_event(
+                tx,
+                session_id=sid,
+                event_type="tool_result",
+                provenance="internal_workspace",
+                payload={"tool_call_id": "tc_done", "status": "ok"},
+                clock=clock,
+            )
+            current = append_session_event(
                 tx,
                 session_id=sid,
                 event_type="llm_output",
@@ -165,9 +223,30 @@ def test_converge_landed_merge_completes_task_and_destroys_sandbox(tmp_path: Pat
                 require_running=True,
             )
 
+            # Only the matching receipt belongs to the commit being recovered.
+            for merge_id, count in ((tsk, 1), ("another_merge", 2)):
+                append_session_event(
+                    tx,
+                    session_id=sid,
+                    event_type="merge_gate_receipt",
+                    provenance="internal_workspace",
+                    clock=clock,
+                    expected_lease_epoch=1,
+                    require_running=True,
+                    payload={
+                        "merge_id": merge_id,
+                        "receipt": {
+                            "checks_executed": count,
+                            "checks_passed": count,
+                            "coverage_complete": True,
+                        },
+                    },
+                )
+
         yielded = asyncio.run(
             converge_interrupted_tool_calls(
                 db,
+                recover_task_completion=gate.recover_task_completion,
                 git=git,
                 company_id=cid,
                 session_id=sid,
@@ -179,16 +258,58 @@ def test_converge_landed_merge_completes_task_and_destroys_sandbox(tmp_path: Pat
                 sandbox=sbx,
             )
         )
+        if not land:
+            assert yielded is None
+            assert git.head_sha(cid, "main") == main0
+            assert git.head_sha(cid, "task/t1") is not None
+            assert not sbx.destroyed_ids
+            with db.read_conn() as ro:
+                assert get_session(ro, sid).status == "running"
+                assert get_trigger(ro, trigger.trigger_id).consecutive_failures == 2
+                events = list_all_session_events(ro, session_id=sid)
+                assert json.loads(events[-1].payload_json)["status"] == "interrupted"
+            return
         assert yielded is not None
         assert yielded.kind == "completed"
         assert yielded.reason == "converged_landed_merge"
-        assert sbx.destroyed == ["sbx_landed"]
+        assert sbx.destroyed_ids == ["sbx_landed"]
         with db.read_conn() as ro:
             assert get_session(ro, sid).status == "completed"
             row = ro.fetchone("SELECT status, rollback_ref FROM tasks WHERE task_id = ?;", (tsk,))
             assert row is not None
             assert row["status"] == "done"
             assert row["rollback_ref"] == landed
+            updated = get_trigger(ro, trigger.trigger_id)
+            assert updated.consecutive_failures == 0
+            assert updated.coalesced_since is None
+            assert updated.spec["watermark_at"] == now_iso
+            assert updated.spec["consecutive_deferred_days"] == 0
+            assert updated.spec["last_seen_model_preference"] == "gpt-5"
+            receipt = ro.fetchone("SELECT merge_receipt_json FROM tasks WHERE task_id=?;", (tsk,))
+            assert receipt is not None
+            assert json.loads(str(receipt["merge_receipt_json"]))["checks_executed"] == 1
+            session = get_session(ro, sid)
+            results = [
+                e
+                for e in list_all_session_events(ro, session_id=sid)
+                if e.event_type == "tool_result" and e.event_seq > current.event_seq
+            ]
+            assert len(results) == 1
+            assert json.loads(results[0].payload_json)["result"]["commit_sha"] == landed
+        assert asyncio.run(gate.recover_task_completion(session, "tc_done", "trc_replay"))
+        with db.read_conn() as ro:
+            assert get_trigger(ro, trigger.trigger_id) == updated
+            assert get_session(ro, sid).last_event_seq == session.last_event_seq
+            audit = ro.fetchone(
+                "SELECT COUNT(*) AS n FROM audit_log WHERE target_ref = ? "
+                "AND event_name = 'task.merge.converged' AND actor_type = 'system' "
+                "AND json_extract(details_json, '$.session_id') = ?;",
+                (tsk, sid),
+            )
+            assert audit is not None
+            assert audit["n"] == 1
+        assert git.head_sha(cid, "main") == landed
+        assert sbx.destroyed_ids == ["sbx_landed"]
     finally:
         db.close()
 
@@ -196,7 +317,10 @@ def test_converge_landed_merge_completes_task_and_destroys_sandbox(tmp_path: Pat
 def test_converge_approved_held_dispatch_and_pending_repark(tmp_path: Path) -> None:
     """Approved held action dispatches & settles; still-pending held action re-parks cleanly."""
     db, git, clock, cid, _agt, tsk, sid, mid, did = _setup_env(tmp_path)
-    sbx = _RecordingSandbox()
+    sbx = InProcessSandboxProvider(tmp_path / "sandboxes")
+    gate = MergeGateService(
+        company_id=cid, db=db, git=git, sandbox=sbx, config=RuntimeConfig(), clock=clock
+    )
     dispatched: list[tuple[str, str]] = []
 
     async def _fake_dispatch(
@@ -300,6 +424,7 @@ def test_converge_approved_held_dispatch_and_pending_repark(tmp_path: Path) -> N
         yielded = asyncio.run(
             converge_interrupted_tool_calls(
                 db,
+                recover_task_completion=gate.recover_task_completion,
                 git=git,
                 company_id=cid,
                 session_id=sid,
@@ -323,6 +448,7 @@ def test_converge_approved_held_dispatch_and_pending_repark(tmp_path: Path) -> N
 
         # Second scenario: pending held proposal cleanly re-parks session & defers trailing call.
         now_iso = format_utc(clock.now_utc())
+        asyncio.run(sbx.create("sbx_pending", cid, sid, SandboxSpec(image="test")))
         with db.write_tx() as tx:
             tx.execute(
                 "UPDATE sessions SET sandbox_id = 'sbx_pending', sandbox_created_at = ? "
@@ -389,6 +515,7 @@ def test_converge_approved_held_dispatch_and_pending_repark(tmp_path: Path) -> N
         reparked = asyncio.run(
             converge_interrupted_tool_calls(
                 db,
+                recover_task_completion=gate.recover_task_completion,
                 git=git,
                 company_id=cid,
                 session_id=sid,
@@ -404,7 +531,7 @@ def test_converge_approved_held_dispatch_and_pending_repark(tmp_path: Path) -> N
         assert reparked is not None
         assert reparked.kind == "waiting_proposal"
         assert reparked.proposal_id == prop2.proposal_id
-        assert sbx.destroyed == ["sbx_pending"]
+        assert sbx.destroyed_ids == ["sbx_pending"]
         with db.read_conn() as ro:
             assert get_session(ro, sid).status == "waiting_proposal"
             evs2 = list_all_session_events(ro, session_id=sid)

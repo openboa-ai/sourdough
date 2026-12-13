@@ -9,7 +9,12 @@ from pydantic import TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
 
 from sourdough.foundation.clock import Clock, format_utc
-from sourdough.foundation.errors import AuthorizationError, ConflictError, ValidationError
+from sourdough.foundation.errors import (
+    AuthorizationError,
+    ConflictError,
+    PayloadTooLargeError,
+    ValidationError,
+)
 from sourdough.foundation.types import (
     IsolationScope,
     JsonObject,
@@ -48,6 +53,7 @@ from sourdough.runtime.session_store import (
 from sourdough.runtime.session_store import (
     task_has_untrusted_external as task_has_untrusted_external,
 )
+from sourdough.runtime.task_results import inspect_child_task
 from sourdough.security.budget import conservatively_settle_session_reservation
 from sourdough.security.gateway_egress import project_workspace_blind_output
 
@@ -658,24 +664,33 @@ def _build_spilled_child_preview(
 ) -> dict[str, JsonValue]:
     full_bytes = full_text.encode("utf-8")
     blob_id = existing_blob_id
+    spill_error = None
     if blob_id is None and blob_store is not None and company_id is not None:
-        meta = blob_store.put(
-            company_id,
-            full_bytes,
-            tier="ephemeral",
-            content_type=content_type,
-            provenance=provenance,
-            created_at=now_utc_iso,
-            max_blob_bytes=max_blob_bytes,
-            max_company_blob_bytes=max_company_blob_bytes,
-        )
-        blob_id = meta.blob_id
+        try:
+            meta = blob_store.put(
+                company_id,
+                full_bytes,
+                tier="ephemeral",
+                content_type=content_type,
+                provenance=provenance,
+                created_at=now_utc_iso,
+                max_blob_bytes=max_blob_bytes,
+                max_company_blob_bytes=max_company_blob_bytes,
+            )
+            blob_id = meta.blob_id
+        except PayloadTooLargeError as exc:
+            # A full store must not undo a decision or prevent an unrelated task settling.
+            if exc.code not in {"blob_too_large", "blob_quota_exceeded"}:
+                raise
+            spill_error = exc.code
     shell: dict[str, JsonValue] = {
         "truncated": True,
         "blob_id": blob_id,
         "total_bytes": len(full_bytes),
         "preview": "",
     }
+    if spill_error is not None:
+        shell["spill_error"] = spill_error
     overhead = len(canonical_json_dumps(shell).encode("utf-8"))
     preview_budget = max(0, max_child_result_bytes - overhead)
     while preview_budget >= 0:
@@ -867,29 +882,18 @@ def inspect_wait_targets(
         )
         flags.append(ready)
     for ctid in child_task_ids:
-        row = tx.fetchone(
-            "SELECT parent_task_id, status, rollback_ref FROM tasks WHERE task_id = ?;",
-            (ctid,),
+        target = inspect_child_task(
+            tx,
+            parent_task_id=waiting_session.task_id,
+            task_id=ctid,
+            materialize=materialize_outputs,
+            single=len(child_task_ids) == 1,
+            max_bytes=max_child_result_bytes,
         )
-        if row is None or str(row["parent_task_id"] or "") != waiting_session.task_id:
-            raise AuthorizationError(
-                "not_direct_child_task",
-                f"Task '{ctid}' is not a direct child of '{waiting_session.task_id}'.",
-            )
-        st = str(row["status"])
-        ready = st in {"done", "cancelled", "blocked"}
-        targets.append(
-            {
-                "kind": "task",
-                "id": ctid,
-                "target_status": st,
-                "ready": ready,
-                "rollback_ref": str(row["rollback_ref"])
-                if row["rollback_ref"] is not None
-                else None,
-            },
-        )
-        flags.append(ready)
+        if target.get("merge_receipt") is not None and task_has_untrusted_external(tx, ctid):
+            has_untrusted = True
+        targets.append(target)
+        flags.append(bool(target["ready"]))
     result_prov: Provenance = "untrusted_external" if has_untrusted else "internal_workspace"
     return targets, flags, result_prov
 

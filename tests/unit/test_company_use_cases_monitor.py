@@ -20,7 +20,12 @@ from sourdough.company.agents import create_agent, pause_agent
 from sourdough.company.findings import list_findings, resolve_finding
 from sourdough.company.merge_gate import MergeGateService
 from sourdough.company.monitor import CompanyEventBus, CompanyNodeSupervisor
-from sourdough.company.tasks import create_task, get_task, prepare_task_creation_git_context
+from sourdough.company.tasks import (
+    WaitOutput,
+    create_task,
+    get_task,
+    prepare_task_creation_git_context,
+)
 from sourdough.company.triggers import create_trigger, get_trigger
 from sourdough.company.use_cases import (
     delete_company_use_case,
@@ -58,12 +63,15 @@ from sourdough.foundation.types import (
     AgentPolicy,
     CancellationToken,
     CompanyPolicy,
+    canonical_json_dumps,
     sha256_hex,
 )
 from sourdough.platform.db.runtime import CompanyDatabase
 from sourdough.platform.sovereignty import get_company, insert_company_bootstrap
 from sourdough.runtime.sessions import (
+    append_session_event,
     claim_next_runnable_session,
+    create_session,
     get_session,
     list_all_session_events,
 )
@@ -530,6 +538,209 @@ def test_proposal_steer_reconcile_pause_resume_export_and_delete(tmp_path: Path)
             assert get_company(ro).status == "deleted"
             assert get_external_action(ro, ea.external_action_id).status == "confirmed"
             assert get_proposal(ro, rec_prop.proposal_id).status == "reconciled"
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize(
+    ("mode", "last", "spill_error"),
+    [
+        ("any", "rejected", None),
+        ("all", "rejected", None),
+        ("all", "expired", None),
+        ("all", "rejected", "blob_too_large"),
+        ("all", "expired", "blob_quota_exceeded"),
+    ],
+)
+async def test_blocked_children_wake_parent_once_on_rejection_or_expiry(
+    tmp_path: Path, mode: str, last: str, spill_error: str | None
+) -> None:
+    """Reject one gated merge, expire the other and observe the parent's durable wait result."""
+    cid, clock, cfg, db, git, blobs, _, secrets, sbx, owner, _, agent_id = _bootstrap(tmp_path)
+    wait_for_expiry = last == "expired"
+    cfg = RuntimeConfig(
+        max_child_result_bytes=512,
+        max_blob_bytes=1024 if spill_error == "blob_too_large" else 9216,
+        max_company_blob_bytes=9216,
+    )
+    try:
+        if spill_error == "blob_quota_exceeded":
+            blobs.put(
+                cid,
+                b"used",
+                tier="ephemeral",
+                content_type="text/plain",
+                provenance="internal_workspace",
+                created_at=format_utc(clock.now_utc()),
+                max_blob_bytes=cfg.max_blob_bytes,
+                max_company_blob_bytes=cfg.max_company_blob_bytes,
+            )
+        supervisor = CompanyNodeSupervisor(
+            company_id=cid,
+            db=db,
+            git=git,
+            blob_store=blobs,
+            sandbox=sbx,
+            secret_service=secrets,
+            merge_gate=MergeGateService(
+                company_id=cid, db=db, git=git, sandbox=sbx, config=cfg, clock=clock
+            ),
+            runner=_StubRunner(),
+            event_bus=CompanyEventBus(scrubber=SecretScrubber()),
+            config=cfg,
+            clock=clock,
+        )
+        gctx = prepare_task_creation_git_context(git, company_id=cid)
+        with db.write_tx() as tx:
+            parent, session = create_task(
+                tx,
+                git_context=gctx,
+                title="Publish report",
+                description="Wait for both reviews",
+                owner_agent_id=agent_id,
+                clock=clock,
+                config=cfg,
+                actor_type="member",
+                actor_id=owner.member.member_id,
+                trace_id="trc_report",
+            )
+            proposals = []
+            for title in ("Review inputs", "Review results"):
+                child, worker = create_task(
+                    tx,
+                    git_context=gctx,
+                    parent_task_id=parent.task_id,
+                    title=title,
+                    description="Propose a charter edit",
+                    owner_agent_id=agent_id,
+                    clock=clock,
+                    config=cfg,
+                    actor_type="agent",
+                    actor_id=agent_id,
+                    trace_id="trc_review",
+                )
+                tx.execute(
+                    "UPDATE sessions SET status = 'completed' WHERE session_id = ?;",
+                    (worker.session_id,),
+                )
+                tx.execute(
+                    "UPDATE tasks SET status = 'waiting_human' WHERE task_id = ?;", (child.task_id,)
+                )
+                proposal = create_proposal(
+                    tx,
+                    task_id=child.task_id,
+                    session_id=worker.session_id,
+                    stop_kind="authority_expansion",
+                    action_kind="gated_merge",
+                    required_role="owner",
+                    summary=title,
+                    proposed_action={"paths": ["COMPANY.md"]},
+                    ttl_seconds=60,
+                    clock=clock,
+                )
+                proposals.append(proposal)
+            first, second = proposals
+            wait_spec = {
+                "wait_tool_call_id": "tc_reviews",
+                "child_task_ids": [first.task_id],
+                "mode": mode,
+            }
+            if mode == "any" or wait_for_expiry:
+                wait_spec["child_task_ids"] = [first.task_id, second.task_id]
+            report = "evidence " * 1024
+            if mode == "all":
+                reader = create_session(
+                    tx,
+                    task_id=parent.task_id,
+                    agent_id=agent_id,
+                    parent_session_id=session.session_id,
+                    isolation_scope="read_only",
+                    depth=1,
+                    priority_lane=1,
+                    clock=clock,
+                )
+                append_session_event(
+                    tx,
+                    session_id=reader.session_id,
+                    event_type="llm_output",
+                    provenance="internal_workspace",
+                    payload={"text": report},
+                    clock=clock,
+                )
+                tx.execute(
+                    "UPDATE sessions SET status = 'completed' WHERE session_id = ?;",
+                    (reader.session_id,),
+                )
+                wait_spec["child_session_ids"] = [reader.session_id]
+            tx.execute("UPDATE tasks SET status = 'running' WHERE task_id = ?;", (parent.task_id,))
+            tx.execute(
+                "UPDATE sessions SET status = 'waiting_async', wait_spec_json = ?, "
+                "wait_expires_at = ? WHERE session_id = ?;",
+                (
+                    json.dumps(wait_spec),
+                    format_utc(clock.now_utc() + timedelta(hours=1)),
+                    session.session_id,
+                ),
+            )
+
+        await resolve_proposal_coordinated(
+            db,
+            company_id=cid,
+            git=git,
+            wait_output=WaitOutput(cfg, blobs, cid),
+            proposal_id=first.proposal_id,
+            decision="rejected",
+            expected_payload_sha256=first.payload_sha256,
+            caller=owner,
+            signature_ed25519="sig",
+            signed_envelope_json="{}",
+            resolution_note="Reject charter edit",
+            cancel_task=False,
+            trace_id="trc_reject",
+            clock=clock,
+        )
+        with db.read_conn() as ro:
+            assert get_task(ro, first.task_id).status == "blocked"
+            assert get_task(ro, second.task_id).status == "waiting_human"
+            waiting = get_session(ro, session.session_id)
+            assert waiting.status == ("waiting_async" if wait_for_expiry else "queued")
+
+        clock.advance(timedelta(seconds=61))
+        expired = await supervisor.tick(run_claimed=False)
+        assert expired.expired_proposals == 1
+        assert expired.woken_waits == int(wait_for_expiry)
+        replay = await supervisor.tick(run_claimed=False)
+        assert replay.expired_proposals == replay.woken_waits == 0
+        with db.read_conn() as ro:
+            assert get_task(ro, second.task_id).status == "blocked"
+            resumed = get_session(ro, session.session_id)
+            assert resumed.status == "queued"
+            assert resumed.wait_spec_json is None
+            assert resumed.wait_expires_at is None
+            events = list_all_session_events(ro, session_id=session.session_id)
+            results = [json.loads(e.payload_json) for e in events if e.event_type == "tool_result"]
+            assert len(results) == 1
+            assert results[0]["tool_call_id"] == "tc_reviews"
+            assert results[0]["status"] == "ready"
+            targets = results[0]["targets"]
+            expected = ["blocked"]
+            if mode == "any":
+                expected.append("waiting_human")
+            else:
+                output = targets[0]["output"]
+                assert output["truncated"] is True
+                assert len(canonical_json_dumps(output).encode()) <= cfg.max_child_result_bytes
+                assert output["preview"]
+                assert report.startswith(output["preview"])
+                if spill_error:
+                    assert output["blob_id"] is None
+                    assert output["spill_error"] == spill_error
+                else:
+                    assert blobs.get(cid, output["blob_id"])[0] == report.encode()
+                expected.insert(0, "completed")
+                if wait_for_expiry:
+                    expected.append("blocked")
+            assert [t["target_status"] for t in targets] == expected
     finally:
         db.close()
 

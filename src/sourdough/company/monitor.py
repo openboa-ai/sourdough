@@ -12,7 +12,12 @@ from typing import TYPE_CHECKING, Protocol
 from sourdough.company.agents import get_agent
 from sourdough.company.findings import record_finding
 from sourdough.company.presence import compute_presence
-from sourdough.company.tasks import create_task, prepare_task_creation_git_context
+from sourdough.company.tasks import (
+    WaitOutput,
+    block_task,
+    create_task,
+    prepare_task_creation_git_context,
+)
 from sourdough.company.triggers import (
     TriggerRecord,
     check_and_trip_circuit_breaker,
@@ -282,10 +287,12 @@ class CompanyNodeSupervisor:
                     company_id=self._company_id,
                 )
                 expired_sandboxes.extend(sbx_ids)
-                tx.execute(
-                    "UPDATE tasks SET status = 'blocked', version = version + 1, updated_at = ? "
-                    "WHERE task_id = ? AND status = 'waiting_human';",
-                    (now_iso, ep.task_id),
+                woken_waits += block_task(
+                    tx,
+                    cause="proposal_closed",
+                    task_id=ep.task_id,
+                    clock=self._clock,
+                    wait_output=WaitOutput(self._config, self._blob_store, self._company_id),
                 )
             settled_res = sweep_expired_and_terminal_reservations(
                 tx,
@@ -293,7 +300,7 @@ class CompanyNodeSupervisor:
                 clock=self._clock,
             )
             gc_expired_idempotency_keys(tx, clock=self._clock)
-            woken_waits = sweep_expired_waiting_sessions(
+            woken_waits += sweep_expired_waiting_sessions(
                 tx,
                 clock=self._clock,
                 max_child_result_bytes=self._config.max_child_result_bytes,

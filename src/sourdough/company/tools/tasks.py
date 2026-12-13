@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import contextlib
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
+from pydantic import TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
 
 from sourdough.company.agents import list_agents
@@ -15,6 +16,7 @@ from sourdough.company.task_attestations import (
 )
 from sourdough.company.task_control import cancel_task_coordinated
 from sourdough.company.tasks import (
+    WaitOutput,
     create_task,
     get_task,
     list_tasks,
@@ -28,14 +30,21 @@ from sourdough.company.tools.base import (
     opt_str_arg,
     str_arg,
 )
+from sourdough.foundation.clock import is_canonical_utc_str
 from sourdough.foundation.errors import (
     AuthorizationError,
     SourdoughError,
     ValidationError,
 )
+from sourdough.foundation.ids import is_valid_id
 from sourdough.foundation.ports import ToolContext, ToolOutcome
-from sourdough.foundation.types import ArtifactRef, PriorityLane, Provenance
-from sourdough.runtime.sessions import session_has_untrusted_external
+from sourdough.foundation.types import ArtifactRef, PriorityLane, Provenance, TaskStatus
+from sourdough.runtime.session_store import (
+    any_task_has_untrusted_external,
+    session_has_untrusted_external,
+    task_has_untrusted_external,
+)
+from sourdough.runtime.task_results import task_result_fields
 
 if TYPE_CHECKING:
     from sourdough.foundation.types import JsonObject, JsonValue
@@ -138,6 +147,19 @@ class TaskCreateTool(BaseCompanyTool):
         )
 
 
+_TASK_STATUS: Final[TypeAdapter[TaskStatus]] = TypeAdapter(TaskStatus)
+
+
+def _task_cursor(raw: JsonValue) -> tuple[str, str] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        stamp, _, task_id = raw.partition("|")
+        if is_canonical_utc_str(stamp) and is_valid_id(task_id, "task"):
+            return stamp, task_id
+    raise ValidationError("invalid_cursor", "Expected the cursor returned by task_query.")
+
+
 class TaskQueryTool(BaseCompanyTool):
     """Query one task or a bounded list of tasks in the company workspace."""
 
@@ -148,6 +170,7 @@ class TaskQueryTool(BaseCompanyTool):
         with self.deps.db.read_conn() as ro:
             if tid is not None:
                 t = get_task(ro, tid)
+                untrusted = task_has_untrusted_external(ro, tid)
                 return ToolOutcome(
                     payload={
                         "task_id": t.task_id,
@@ -156,11 +179,36 @@ class TaskQueryTool(BaseCompanyTool):
                         "git_branch": t.git_branch,
                         "owner_agent_id": t.owner_agent_id,
                         "parent_task_id": t.parent_task_id,
+                        "origin_task_id": t.origin_task_id,
+                        "acceptance_criteria": t.acceptance_criteria,
+                        "base_commit_sha": t.base_commit_sha,
+                        "rollback_ref": t.rollback_ref,
+                        **task_result_fields(
+                            receipt_json=t.merge_receipt_json if t.status == "done" else None,
+                            base_commit_sha=t.base_commit_sha,
+                            rollback_ref=t.rollback_ref,
+                            reverted_at=t.reverted_at,
+                        ),
                     },
-                    provenance="internal_workspace",
+                    provenance="untrusted_external" if untrusted else "internal_workspace",
                 )
-            limit = max(1, min(int_arg(arguments, "limit", 50), 200))
-            page = list_tasks(ro, limit=limit)
+            try:
+                status = (
+                    _TASK_STATUS.validate_python(arguments["status"])
+                    if "status" in arguments
+                    else None
+                )
+            except PydanticValidationError as exc:
+                raise ValidationError("invalid_task_status", "Invalid task status filter.") from exc
+            page = list_tasks(
+                ro,
+                status=status,
+                owner_agent_id=opt_str_arg(arguments, "owner_agent_id"),
+                parent_task_id=opt_str_arg(arguments, "parent_task_id"),
+                after_cursor=_task_cursor(arguments.get("cursor")),
+                limit=max(1, min(int_arg(arguments, "limit", 50), 200)),
+            )
+            untrusted = any_task_has_untrusted_external(ro, tuple(t.task_id for t in page.items))
         items: list[JsonValue] = [
             {
                 "task_id": t.task_id,
@@ -171,9 +219,17 @@ class TaskQueryTool(BaseCompanyTool):
             }
             for t in page.items
         ]
+        next_cursor = None
+        if page.has_more and page.items:
+            last = page.items[-1]
+            next_cursor = f"{last.created_at}|{last.task_id}"
         return ToolOutcome(
-            payload={"tasks": items, "coverage_complete": page.coverage_complete},
-            provenance="internal_workspace",
+            payload={
+                "tasks": items,
+                "coverage_complete": page.coverage_complete,
+                "next_cursor": next_cursor,
+            },
+            provenance="untrusted_external" if untrusted else "internal_workspace",
         )
 
 
@@ -272,6 +328,9 @@ class TaskCancelTool(BaseCompanyTool):
                 clock=self.deps.clock,
                 branches_to_delete=branches,
                 sandboxes_to_destroy=sandboxes,
+                wait_output=WaitOutput(
+                    self.deps.config, self.deps.blob_store, self.deps.company_id
+                ),
                 scrubber=self.deps.scrubber,
                 caller_lease_check=lambda tx: assert_live_session_lease(
                     tx, ctx, clock=self.deps.clock

@@ -422,11 +422,22 @@ def task_has_untrusted_external(
     task_id: str,
 ) -> bool:
     """Return True iff any session belonging to `task_id` has ingested `untrusted_external`."""
+    return any_task_has_untrusted_external(handle, (task_id,))
+
+
+def any_task_has_untrusted_external(
+    handle: SqlReadHandle | SqlWriteHandle,
+    task_ids: tuple[str, ...],
+) -> bool:
+    """Check the provenance of one bounded page without a query per title."""
+    if not task_ids:
+        return False
+    placeholders = ",".join("?" for _ in task_ids)
     hit = handle.fetchone(
         "SELECT 1 AS h FROM session_events se "
         "JOIN sessions s ON s.session_id = se.session_id "
-        "WHERE s.task_id = ? AND se.provenance = 'untrusted_external' LIMIT 1;",
-        (task_id,),
+        f"WHERE s.task_id IN ({placeholders}) AND se.provenance = 'untrusted_external' LIMIT 1;",
+        task_ids,
     )
     return hit is not None
 

@@ -17,10 +17,11 @@ from sourdough.company.task_control import (
     _cancel_held_external_actions_for_task,
     _load_persisted_merge_gate_receipt,
     _terminate_active_sessions_for_task_in_tx,
-    advance_trigger_on_task_done,
+    record_task_completion_in_tx,
 )
 from sourdough.company.tasks import (
     TaskRecord,
+    WaitOutput,
     get_task,
     wake_parent_sessions_waiting_on_task,
 )
@@ -60,7 +61,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from sourdough.foundation.config import RuntimeConfig
-    from sourdough.foundation.ports import BlobStore, GitDiffResult, GitProvider
+    from sourdough.foundation.ports import GitDiffResult, GitProvider
     from sourdough.foundation.scrubbing import SecretScrubber
     from sourdough.platform.db.runtime import CompanyDatabase, SqlWriteHandle
 
@@ -79,8 +80,10 @@ def _session_has_tool_result_for_call(
     row = tx.fetchone(
         "SELECT 1 AS hit FROM session_events "
         "WHERE session_id = ? AND event_type = 'tool_result' "
+        "AND event_seq > COALESCE((SELECT MAX(event_seq) FROM session_events "
+        "WHERE session_id = ? AND event_type = 'llm_output'), 0) "
         "AND json_extract(payload_json, '$.tool_call_id') = ? LIMIT 1;",
-        (session_id, tool_call_id),
+        (session_id, session_id, tool_call_id),
     )
     return row is not None
 
@@ -127,6 +130,7 @@ def handle_merge_conflict_in_tx(
     config: RuntimeConfig,
     trace_id: str,
     clock: Clock,
+    wait_output: WaitOutput | None = None,
     scrubber: SecretScrubber | None = None,
 ) -> tuple[MergeGateOutcome, tuple[str, ...]]:
     """Record rebase conflict under live session lease; auto-cancel P3 or open deadlock_retry."""
@@ -174,7 +178,11 @@ def handle_merge_conflict_in_tx(
         _increment_learning_trigger_failure_in_tx(tx, task=task, clock=clock, now_iso=now_iso)
         if task.parent_task_id is not None:
             wake_parent_sessions_waiting_on_task(
-                tx, parent_task_id=task.parent_task_id, clock=clock
+                tx,
+                parent_task_id=task.parent_task_id,
+                clock=clock,
+                wait_output=wait_output,
+                scrubber=scrubber,
             )
         append_audit_event(
             tx,
@@ -371,16 +379,16 @@ def commit_task_done_lease_independent(
     receipt: MergeReceipt,
     trace_id: str,
     clock: Clock,
+    recovered: bool = False,
     expected_lease_epoch: int | None = None,
     tool_call_id: str | None = None,
     scrubber: SecretScrubber | None = None,
-    blob_store: BlobStore | None = None,
-    company_id: str | None = None,
+    wait_output: WaitOutput | None = None,
 ) -> tuple[TaskRecord, tuple[str, ...]]:
     """Commit landed merge lease-independently; fence new zero-diff completions by live lease."""
     bound_receipt = _validate_updated_receipt(receipt, {"commit_sha": commit_sha})
-    now_iso = format_utc(clock.now_utc())
     with db.write_tx() as tx:
+        now_iso = format_utc(clock.now_utc())
         live_task = get_task(tx, task.task_id)
         if live_task.status == "done" and live_task.rollback_ref == commit_sha:
             sandboxes = (
@@ -412,7 +420,12 @@ def commit_task_done_lease_independent(
                     "Zero-diff task completion requires a live expected_lease_epoch.",
                 )
             ses = get_session(tx, session_id)
-            if ses.status != "running" or ses.lease_epoch != expected_lease_epoch:
+            if (
+                ses.status != "running"
+                or ses.lease_epoch != expected_lease_epoch
+                or ses.lease_expires_at is None
+                or ses.lease_expires_at <= now_iso
+            ):
                 raise ConflictError(
                     "session_lease_lost",
                     f"Session '{session_id}' lost lease before zero-diff completion.",
@@ -434,8 +447,8 @@ def commit_task_done_lease_independent(
                 clock=clock,
                 expected_lease_epoch=expected_lease_epoch,
                 scrubber=scrubber,
-                blob_store=blob_store,
-                company_id=company_id,
+                blob_store=wait_output.blob_store if wait_output else None,
+                company_id=wait_output.company_id if wait_output else None,
             )
         else:
             _append_task_complete_tool_result_once(
@@ -456,32 +469,27 @@ def commit_task_done_lease_independent(
                 scrubber=scrubber,
             )
 
-        tx.execute(
-            "UPDATE tasks SET status = 'done', rollback_ref = COALESCE(rollback_ref, ?), "
-            "merge_receipt_json = ?, completed_at = COALESCE(completed_at, ?), "
-            "version = version + 1, updated_at = ? WHERE task_id = ?;",
-            (commit_sha, bound_receipt.model_dump_json(), now_iso, now_iso, task.task_id),
+        record_task_completion_in_tx(
+            tx,
+            task=live_task,
+            receipt=bound_receipt,
+            now_iso=now_iso,
+            clock=clock,
+            wait_output=wait_output,
+            scrubber=scrubber,
         )
-        advance_trigger_on_task_done(tx, task=live_task, now_iso=now_iso)
-        if live_task.parent_task_id is not None:
-            wake_parent_sessions_waiting_on_task(
-                tx,
-                parent_task_id=live_task.parent_task_id,
-                clock=clock,
-                scrubber=scrubber,
-                blob_store=blob_store,
-                company_id=company_id,
-            )
         append_audit_event(
             tx,
-            actor_type="agent",
-            actor_id=agent_id,
-            event_name="task.completed",
+            actor_type="system" if recovered else "agent",
+            actor_id="session_runner" if recovered else agent_id,
+            event_name="task.merge.converged" if recovered else "task.completed",
             target_ref=task.task_id,
             outcome="succeeded",
             trace_id=trace_id,
             clock=clock,
-            details={
+            details={"commit_sha": commit_sha, "session_id": session_id}
+            if recovered
+            else {
                 "rollback_ref": commit_sha,
                 "checks_executed": bound_receipt.checks_executed,
                 "checks_passed": bound_receipt.checks_passed,
@@ -501,8 +509,7 @@ def complete_gated_merge_db(
     checks_executed: int | None = None,
     checks_passed: int | None = None,
     scrubber: SecretScrubber | None = None,
-    blob_store: BlobStore | None = None,
-    company_id: str | None = None,
+    wait_output: WaitOutput | None = None,
 ) -> tuple[TaskRecord, tuple[str, ...]]:
     """Lease-independently finalize a landed `gated_merge`, returning retired sandbox IDs."""
     now_iso = format_utc(clock.now_utc())
@@ -536,27 +543,20 @@ def complete_gated_merge_db(
             "UPDATE proposals SET fulfillment_status = 'completed', "
             "fulfillment_lease_holder = NULL, fulfillment_lease_expires_at = NULL, "
             "fulfillment_lease_epoch = fulfillment_lease_epoch + 1 "
-            "WHERE proposal_id = ?;",
+            "WHERE proposal_id = ? AND fulfillment_status IS NOT 'completed';",
             (prop.proposal_id,),
         )
         if live_task.status == "done" and live_task.rollback_ref == commit_sha:
             return live_task, sandboxes
-        tx.execute(
-            "UPDATE tasks SET status = 'done', rollback_ref = COALESCE(rollback_ref, ?), "
-            "merge_receipt_json = ?, completed_at = COALESCE(completed_at, ?), "
-            "version = version + 1, updated_at = ? WHERE task_id = ?;",
-            (commit_sha, receipt.model_dump_json(), now_iso, now_iso, task.task_id),
+        record_task_completion_in_tx(
+            tx,
+            task=live_task,
+            receipt=receipt,
+            now_iso=now_iso,
+            clock=clock,
+            wait_output=wait_output,
+            scrubber=scrubber,
         )
-        advance_trigger_on_task_done(tx, task=live_task, now_iso=now_iso)
-        if live_task.parent_task_id is not None:
-            wake_parent_sessions_waiting_on_task(
-                tx,
-                parent_task_id=live_task.parent_task_id,
-                clock=clock,
-                scrubber=scrubber,
-                blob_store=blob_store,
-                company_id=company_id,
-            )
         append_audit_event(
             tx,
             actor_type="system",

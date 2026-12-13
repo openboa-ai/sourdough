@@ -18,6 +18,7 @@ from sourdough.runtime.runner_helpers import (
     SessionLimits,
     SessionYield,
     SessionYieldKind,
+    TaskCompletionRecovery,
     has_identical_thrash,
 )
 from sourdough.runtime.runner_llm_turn import (
@@ -70,6 +71,7 @@ class SessionRunner:
         llm: LlmGateway,
         sandbox: SandboxProvider,
         tools: ToolRegistry,
+        recover_task_completion: TaskCompletionRecovery,
         config: RuntimeConfig,
         clock: Clock,
         scrubber: SecretScrubber | None = None,
@@ -88,6 +90,7 @@ class SessionRunner:
         self._llm = llm
         self._sandbox = sandbox
         self._tools = tools
+        self._recover_task_completion = recover_task_completion
         self._config = config
         self._clock = clock
         self._scrubber = scrubber or SecretScrubber()
@@ -239,6 +242,7 @@ class SessionRunner:
             cancel_token=token,
             config=self._config,
             clock=self._clock,
+            recover_task_completion=self._recover_task_completion,
             external_dispatcher=self._external_dispatcher,
             sandbox=self._sandbox,
             scrubber=self._scrubber,

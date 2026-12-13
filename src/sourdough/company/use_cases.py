@@ -31,7 +31,7 @@ from sourdough.company.task_control import (
     cancel_task_cascade,
     collect_cancel_merge_targets,
 )
-from sourdough.company.tasks import TaskRecord, get_task
+from sourdough.company.tasks import TaskRecord, WaitOutput, block_task, get_task
 from sourdough.company.triggers import compute_next_cron_fire_for_trigger, get_trigger
 from sourdough.foundation.clock import Clock, format_utc
 from sourdough.foundation.errors import (
@@ -120,6 +120,7 @@ def resolve_proposal_use_case(
     cancel_task: bool,
     trace_id: str,
     clock: Clock,
+    wait_output: WaitOutput | None = None,
     scrubber: SecretScrubber | None = None,
     landed_merge_probes: Mapping[str, LandedMergeProbe] | None = None,
     branches_to_delete: list[str] | None = None,
@@ -177,6 +178,7 @@ def resolve_proposal_use_case(
         caller=caller,
         trace_id=trace_id,
         clock=clock,
+        wait_output=wait_output,
         scrubber=scrubber,
         landed_merge_probes=landed_merge_probes,
         branches_to_delete=branches_to_delete,
@@ -275,6 +277,7 @@ def _resolve_rejected_proposal_fenced(
     cancel_task: bool,
     trace_id: str,
     clock: Clock,
+    wait_output: WaitOutput | None = None,
     scrubber: SecretScrubber | None,
     branches_to_delete: list[str],
     sandboxes_to_destroy: list[str],
@@ -331,6 +334,7 @@ def _resolve_rejected_proposal_fenced(
                     cancel_task=cancel_task,
                     trace_id=trace_id,
                     clock=clock,
+                    wait_output=wait_output,
                     scrubber=scrubber,
                     landed_merge_probes=probes,
                     branches_to_delete=branches_to_delete,
@@ -371,6 +375,7 @@ async def resolve_proposal_coordinated(
     cancel_task: bool,
     trace_id: str,
     clock: Clock,
+    wait_output: WaitOutput | None = None,
     scrubber: SecretScrubber | None = None,
     sandbox: SandboxProvider | None = None,
 ) -> ProposalRecord:
@@ -392,6 +397,7 @@ async def resolve_proposal_coordinated(
                 cancel_task=cancel_task,
                 trace_id=trace_id,
                 clock=clock,
+                wait_output=wait_output,
                 scrubber=scrubber,
                 branches_to_delete=branches_to_delete,
                 sandboxes_to_destroy=sandboxes_to_destroy,
@@ -410,6 +416,7 @@ async def resolve_proposal_coordinated(
                     cancel_task=cancel_task,
                     trace_id=trace_id,
                     clock=clock,
+                    wait_output=wait_output,
                     scrubber=scrubber,
                     branches_to_delete=branches_to_delete,
                     sandboxes_to_destroy=sandboxes_to_destroy,
@@ -508,6 +515,7 @@ def _apply_proposal_downstream_effects(
     caller: AuthenticatedCaller,
     trace_id: str,
     clock: Clock,
+    wait_output: WaitOutput | None = None,
     scrubber: SecretScrubber | None,
     landed_merge_probes: Mapping[str, LandedMergeProbe] | None = None,
     branches_to_delete: list[str] | None = None,
@@ -526,6 +534,7 @@ def _apply_proposal_downstream_effects(
             clock=clock,
             landed_merge_probes=landed_merge_probes,
             branches_to_delete=branches_to_delete,
+            wait_output=wait_output,
             scrubber=scrubber,
         )
         if sandboxes_to_destroy is not None:
@@ -563,10 +572,13 @@ def _apply_proposal_downstream_effects(
         if prop.action_kind == "deadlock_retry" or cancel_task:
             _cancel_root()
         else:
-            tx.execute(
-                "UPDATE tasks SET status = 'blocked', version = version + 1, updated_at = ? "
-                "WHERE task_id = ?;",
-                (now_iso, prop.task_id),
+            block_task(
+                tx,
+                cause="proposal_closed",
+                task_id=prop.task_id,
+                clock=clock,
+                wait_output=wait_output,
+                scrubber=scrubber,
             )
         return
 
