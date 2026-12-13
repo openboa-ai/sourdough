@@ -15,6 +15,10 @@ from dataclasses import dataclass
 import httpx
 
 from evals.client import BlackBoxNodeHarness
+from evals.live_evals import (
+    DEFAULT_LIVE_MODEL,
+    run_live_cli,
+)
 from evals.llm_fixture import (
     LoopbackLlmFixture,
     RecordedLlmCall,
@@ -659,12 +663,36 @@ def _render_markdown(results: Sequence[EvalResult]) -> str:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run selected offline black-box scenarios, emit report JSON, and write Markdown summary."""
-    parser = argparse.ArgumentParser(description="Run Sourdough Loop-1 $0 black-box evals.")
-    parser.add_argument("--suite", default="dev", choices=["dev"])
+    """Run selected offline Loop-1 or live Loop-2 black-box scenarios and write summaries."""
+    parser = argparse.ArgumentParser(description="Run Sourdough black-box evaluations.")
+    parser.add_argument("--suite", default="dev", choices=["dev", "live"])
     parser.add_argument("--scenario", default=None, help="Run only one scenario by ID.")
+    parser.add_argument("--model", default=DEFAULT_LIVE_MODEL, help="Model for `--suite live`.")
+    parser.add_argument(
+        "--llm-base-url", default=None, help="Base URL override for `--suite live`."
+    )
+    parser.add_argument("--timeout", type=float, default=120.0, help="Per-case timeout (live).")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run `--suite live` against a `$0` deterministic loopback oracle.",
+    )
     parser.add_argument("--markdown-summary", type=pathlib.Path, default=None)
     args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.suite == "live":
+        return run_live_cli(
+            model=args.model,
+            llm_base_url=args.llm_base_url,
+            scenario=args.scenario,
+            timeout_s=args.timeout,
+            dry_run=args.dry_run,
+            markdown_summary=args.markdown_summary,
+        )
+
+    if args.dry_run or args.llm_base_url is not None:
+        sys.stderr.write("`--dry-run` and `--llm-base-url` are only valid with `--suite live`.\n")
+        return 2
 
     selected = [
         (sid, fn) for sid, fn in DEV_SCENARIOS if args.scenario is None or sid == args.scenario

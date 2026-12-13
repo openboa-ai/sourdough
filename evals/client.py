@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -102,10 +103,12 @@ class BlackBoxNodeHarness:
         self,
         *,
         llm_base_url: str,
+        llm_api_key: str = "eval-loopback-fixture-key",
         extra_env: Mapping[str, str] | None = None,
         identity: BlackBoxIdentity | None = None,
     ) -> None:
         self._llm_base_url = llm_base_url
+        self._llm_api_key = llm_api_key
         self._extra_env = dict(extra_env or {})
         self.identity = identity or BlackBoxIdentity.generate()
         self.step_up_identity = BlackBoxIdentity.generate()
@@ -131,7 +134,7 @@ class BlackBoxNodeHarness:
             "PATH": os.environ.get("PATH", ""),
             "PYTHONPATH": os.environ.get("PYTHONPATH") or default_py_path,
             "HOME": str(self.data_dir),
-            "OPENAI_API_KEY": "eval-loopback-fixture-key",
+            "OPENAI_API_KEY": self._llm_api_key,
             "OPENAI_BASE_URL": self._llm_base_url,
             "SOURDOUGH_ENV": "development",
             **self._extra_env,
@@ -165,6 +168,8 @@ class BlackBoxNodeHarness:
                     if self._log_path.is_file()
                     else ""
                 )
+                if self._llm_api_key:
+                    out = out.replace(self._llm_api_key, "[REDACTED]")
                 raise RuntimeError(f"sourdough-server exited prematurely: {out}")
             try:
                 r = self._http.get("/healthz")
@@ -319,6 +324,50 @@ class BlackBoxNodeHarness:
             raise AssertionError(f"create_agent failed ({r_agent.status_code}): {r_agent.text}")
         agent_id = str(r_agent.json()["agent_id"])
         return comp_id, agent_id
+
+    def put_workspace_file(
+        self,
+        company_id: str,
+        *,
+        path: str,
+        content: str,
+        message: str,
+        expected_head_sha: str,
+        step_up: bool = False,
+    ) -> str:
+        """Commit one workspace file directly onto `main` over `/api/v1` and return new SHA."""
+        payload = {
+            "path": path,
+            "content": content,
+            "message": message,
+            "expected_head_sha": expected_head_sha,
+        }
+        route = f"/api/v1/companies/{company_id}/workspace/file"
+        resp = (
+            self.step_up_request("PUT", route, company_id=company_id, json_body=payload)
+            if step_up
+            else self.request("PUT", route, scope=company_id, json_body=payload)
+        )
+        if resp.status_code != 200:
+            raise AssertionError(
+                f"put_workspace_file({path}) failed ({resp.status_code}): {resp.text}"
+            )
+        return str(resp.json()["head_commit_sha"])
+
+    def get_workspace_file(self, company_id: str, path: str, *, ref: str = "main") -> str:
+        """Read UTF-8 content of a published workspace file over `/api/v1`."""
+        q_path = urllib.parse.quote(path, safe="")
+        q_ref = urllib.parse.quote(ref, safe="")
+        resp = self.request(
+            "GET",
+            f"/api/v1/companies/{company_id}/workspace/file?path={q_path}&ref={q_ref}",
+            scope=company_id,
+        )
+        if resp.status_code != 200:
+            raise AssertionError(
+                f"get_workspace_file({path}) failed ({resp.status_code}): {resp.text}"
+            )
+        return str(resp.json()["content"])
 
     def wait_for_task_status(
         self,

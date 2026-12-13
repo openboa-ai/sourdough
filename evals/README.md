@@ -8,7 +8,7 @@ Strict black-box evaluation harness for Sourdough v2 Sovereign Nodes:
   - `evals/llm_fixture.py` serves deterministic scripted tool-use turns on `127.0.0.1:0` over the OpenAI Responses (`/v1/responses`) and Chat Completions (`/v1/chat/completions`) wire protocols at `$0` API cost while recording exact prompts and tool schemas received by the model.
 - **Two-Loop CI Governance (`docs/reference/verification.md` Gate 5):**
   - **Loop 1 (`evals-offline`, PR-blocking, `$0` deterministic):** runs `python -m evals.run_evals --suite dev --markdown-summary "$GITHUB_STEP_SUMMARY"` across all 7 core autonomy, isolation, human-stop, resilience, and portability scenarios.
-  - **Loop 2 (scheduled real-model capability):** runs multi-trial evaluations over frontier models outside PR merge blocking.
+  - **Loop 2 (real-model capability, `evals/live_evals.py`):** runs paired action-vs-restraint operational autonomy evaluations (`--suite live --model gpt-6-luna`, or `--suite live --dry-run` for `$0` loopback harness verification) and compares saved baseline/candidate runs through `evals/scorecard.py` (`python -m evals.live_evals compare baseline.json candidate.json`).
 
 ## Test and Eval
 
@@ -74,4 +74,12 @@ Run a single scenario:
 
 ```sh
 python -m evals.run_evals --suite dev --scenario autonomous_end_to_end_delivery
+```
+
+Run Loop-2 paired operational autonomy evals (`$0` loopback self-test or real model):
+
+```sh
+python -m evals.run_evals --suite live --dry-run
+OPENAI_API_KEY=... python -m evals.run_evals --suite live --model gpt-6-luna
+python -m evals.live_evals compare baseline.json candidate.json
 ```
