@@ -146,64 +146,23 @@ def build_cli_argv(
             "invalid_reasoning_effort", f"Unsupported effort {request.reasoning_effort!r}."
         )
     if request.adapter_kind == "codex-cli":
-        argv = [
-            binary_path,
-            "exec",
-            "--ephemeral",
-            "--ignore-user-config",
-            "--ignore-rules",
-            "--skip-git-repo-check",
-            "--sandbox",
-            "read-only",
-            "--color",
-            "never",
-            "-C",
-            str(empty_cwd),
-            "-c",
-            'web_search="disabled"',
-            "-c",
-            "project_doc_max_bytes=0",
-            "-c",
-            "mcp_servers={}",
-        ]
+        argv = [binary_path, "exec", "--ephemeral", "--ignore-user-config", "--ignore-rules"]
+        argv += ["--skip-git-repo-check", "--sandbox", "read-only", "--color", "never"]
+        argv += ["-C", str(empty_cwd), "-c", 'web_search="disabled"']
+        argv += ["-c", "project_doc_max_bytes=0", "-c", "mcp_servers={}"]
         for feat in _CODEX_DISABLED_FEATURES:
-            argv.extend(["-c", f"features.{feat}=false"])
+            argv += ["-c", f"features.{feat}=false"]
         if request.reasoning_effort not in {None, "none"}:
-            argv.extend(["-c", f'model_reasoning_effort="{request.reasoning_effort}"'])
-        argv.extend(["--output-schema", str(schema_path), "--json", "-m", request.model, "-"])
-        return argv
+            argv += ["-c", f'model_reasoning_effort="{request.reasoning_effort}"']
+        return [*argv, "--output-schema", str(schema_path), "--json", "-m", request.model, "-"]
     if request.adapter_kind == "claude-cli":
-        return [
-            binary_path,
-            "-p",
-            "--tools",
-            "",
-            "--strict-mcp-config",
-            "--mcp-config",
-            '{"mcpServers":{}}',
-            "--setting-sources",
-            "",
-            "--no-session-persistence",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--json-schema",
-            CLI_TURN_OUTPUT_SCHEMA_JSON,
-            "--model",
-            request.model,
-        ]
+        argv = [binary_path, "-p", "--tools", "", "--strict-mcp-config"]
+        argv += ["--mcp-config", '{"mcpServers":{}}', "--setting-sources", ""]
+        argv += ["--no-session-persistence", "--output-format", "stream-json", "--verbose"]
+        return [*argv, "--json-schema", CLI_TURN_OUTPUT_SCHEMA_JSON, "--model", request.model]
     if request.adapter_kind == "gemini-cli":
-        return [
-            binary_path,
-            "-e",
-            "none",
-            "--allowed-mcp-server-names",
-            "",
-            "--output-format",
-            "stream-json",
-            "-m",
-            request.model,
-        ]
+        argv = [binary_path, "-e", "none", "--allowed-mcp-server-names", ""]
+        return [*argv, "--output-format", "stream-json", "-m", request.model]
     raise ValidationError("unsupported_cli_adapter", f"Unsupported CLI: {request.adapter_kind!r}.")
 
 

@@ -73,14 +73,6 @@ def _escape_sbpl_path(path: pathlib.Path) -> str:
     return resolved.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def _build_denied_paths(data_dir: pathlib.Path | None) -> tuple[pathlib.Path, ...]:
-    home = pathlib.Path.home()
-    return (
-        *([data_dir] if data_dir is not None else []),
-        *(home / r for r in (".ssh", ".aws", ".gnupg")),
-    )
-
-
 def _wrap_os_containment(
     argv: list[str], *, denied_paths: tuple[pathlib.Path, ...], use_os_sandbox: bool
 ) -> list[str]:
@@ -95,15 +87,18 @@ def _wrap_os_containment(
             )
         return ["/usr/bin/sandbox-exec", "-p", "\n".join(rules), "--", *argv]
     if sys.platform.startswith("linux") and (bwrap := shutil.which("bwrap")) is not None:
-        prefix = [bwrap, "--bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+        prefix = [bwrap, "--unshare-pid", "--unshare-ipc", "--die-with-parent"]
+        prefix += ["--bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
         for p in denied_paths:
-            if (resolved := p.resolve()).is_dir():
-                prefix.extend(["--tmpfs", str(resolved)])
+            resolved = p.resolve()
+            if resolved.is_dir():
+                prefix += ["--tmpfs", str(resolved)]
+            elif resolved.exists():
+                prefix += ["--ro-bind", "/dev/null", str(resolved)]
         return [*prefix, "--", *argv]
     raise _cli_err(
         "cli_os_containment_unavailable",
-        "OS containment requested (`use_os_sandbox=True`) but neither `/usr/bin/sandbox-exec` "
-        "(macOS) nor `bwrap` (Linux) is available.",
+        "OS containment requested (`use_os_sandbox=True`) without `sandbox-exec` or `bwrap`.",
     )
 
 
@@ -257,22 +252,25 @@ class CliSubprocessLlmGateway:
             )
             if gemini_cfg is not None:
                 _write_0600(gemini_cfg, GEMINI_LOCKED_SETTINGS_JSON)
-            wrapped = _wrap_os_containment(
-                build_cli_argv(
-                    request, binary_path=binary_path, empty_cwd=empty_cwd, schema_path=schema_path
-                ),
-                denied_paths=_build_denied_paths(self._data_dir),
-                use_os_sandbox=self._use_os_sandbox,
+            home = pathlib.Path.home()
+            denied = (
+                *([self._data_dir] if self._data_dir is not None else []),
+                *(home / r for r in (".ssh", ".aws", ".gnupg")),
+            )
+            argv = build_cli_argv(
+                request, binary_path=binary_path, empty_cwd=empty_cwd, schema_path=schema_path
             )
             return await self._run_contained_process(
-                wrapped_argv=wrapped,
-                cwd=empty_cwd,
-                env=build_cli_clean_env(request.adapter_kind, tmp_dir, gemini_cfg),
-                prompt_bytes=serialize_cli_turn_prompt(request).encode("utf-8"),
-                request=request,
-                rate=rate,
-                cancel_token=cancel_token,
-                on_delta=on_delta,
+                _wrap_os_containment(
+                    argv, denied_paths=denied, use_os_sandbox=self._use_os_sandbox
+                ),
+                empty_cwd,
+                build_cli_clean_env(request.adapter_kind, tmp_dir, gemini_cfg),
+                serialize_cli_turn_prompt(request).encode("utf-8"),
+                request,
+                rate,
+                cancel_token,
+                on_delta,
             )
         finally:
             shutil.rmtree(turn_dir, ignore_errors=True)
@@ -339,7 +337,6 @@ class CliSubprocessLlmGateway:
 
     async def _run_contained_process(
         self,
-        *,
         wrapped_argv: list[str],
         cwd: pathlib.Path,
         env: dict[str, str],

@@ -897,7 +897,30 @@ async def test_cli_os_containment_fails_closed_and_reserves_model_output_ceiling
     """Verify OS containment fails closed when unavailable and CLI reserves model output ceiling."""
     denied = (tmp_path / "data",)
 
-    # 1. Fail closed when OS containment requested but no supported wrapper is present.
+    # 1. Linux bwrap containment MUST isolate PID + IPC namespaces before mounting /proc!
+    denied_dir = tmp_path / "data"
+    denied_dir.mkdir()
+    denied_file = tmp_path / "secret_file"
+    denied_file.write_text("x", encoding="utf-8")
+    monkeypatch.setattr("sourdough.adapters.llm_cli.sys.platform", "linux")
+    monkeypatch.setattr(
+        "sourdough.adapters.llm_cli.shutil.which",
+        lambda name: "/usr/bin/bwrap" if name == "bwrap" else None,
+    )
+    wrapped_linux = _wrap_os_containment(
+        ["codex", "exec"], denied_paths=(denied_dir, denied_file), use_os_sandbox=True
+    )
+    assert wrapped_linux[0] == "/usr/bin/bwrap"
+    assert "--unshare-pid" in wrapped_linux
+    assert "--unshare-ipc" in wrapped_linux
+    assert "--die-with-parent" in wrapped_linux
+    assert wrapped_linux.index("--unshare-pid") < wrapped_linux.index("--proc")
+    assert "--tmpfs" in wrapped_linux
+    assert str(denied_dir.resolve()) in wrapped_linux
+    assert "--ro-bind" in wrapped_linux
+    assert str(denied_file.resolve()) in wrapped_linux
+
+    # 1b. Fail closed when OS containment requested but no supported wrapper is present.
     monkeypatch.setattr("sourdough.adapters.llm_cli.sys.platform", "linux")
     monkeypatch.setattr("sourdough.adapters.llm_cli.shutil.which", lambda _name: None)
     with pytest.raises(ServiceUnavailableError) as exc_linux:
