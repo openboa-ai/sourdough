@@ -557,9 +557,13 @@ class DulwichGitProvider:
                 head = self._require_commit(repo, after)
                 paths: list[str] = []
                 for change in tree_changes(repo.object_store, base.tree, head.tree):
-                    entry = change.new or change.old
-                    if entry and entry.path:
-                        paths.append(entry.path.decode("utf-8", errors="replace"))
+                    raw_path = (
+                        change.new.path
+                        if change.new is not None and change.new.path is not None
+                        else (change.old.path if change.old is not None else None)
+                    )
+                    if raw_path:
+                        paths.append(raw_path.decode("utf-8", errors="replace"))
                     if len(paths) >= limit:
                         break
                 return tuple(paths)
