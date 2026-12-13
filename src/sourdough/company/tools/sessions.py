@@ -12,6 +12,7 @@ from sourdough.company.tools.base import (
     BaseCompanyTool,
     CompanyToolDependencies,
     assert_live_session_lease,
+    assigned_workspace_ref,
     opt_str_arg,
     persist_tool_result_in_tx,
     str_arg,
@@ -163,8 +164,12 @@ def _parse_optional_str_id_list(raw: object, *, field_name: str) -> list[str]:
 def _assignment_head(
     tx: SqlWriteHandle, deps: CompanyToolDependencies, ctx: ToolContext, scope: str
 ) -> str | None:
-    """Pin a private working copy when its owner delegates or redirects work."""
-    if scope != "read_only" or ctx.isolation_scope != "standard":
+    """Pin a private working copy when its owner or a pinned child delegates or redirects work."""
+    if scope != "read_only":
+        return None
+    if ctx.isolation_scope == "read_only":
+        return assigned_workspace_ref(tx, ctx)
+    if ctx.isolation_scope != "standard":
         return None
     task = get_task(tx, ctx.task_id)
     if task.review_branch is not None:

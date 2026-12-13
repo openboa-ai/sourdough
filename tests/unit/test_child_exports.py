@@ -425,3 +425,30 @@ async def test_interrupted_second_export_in_same_turn_retires_first_export(
     )
     await _run(deps, child)
     assert await _exports(deps, owner, child) == []
+
+
+async def test_nested_read_only_grandchild_inherits_parent_assigned_revision(
+    office: findings.Desk,
+) -> None:
+    """Nested `read_only` grandchild inherits its parent child's pinned revision on spawn/msg."""
+    deps, owner, _, _ = office
+    tools = build_company_tool_registry(deps).tools
+    path = "workspace/nested.md"
+    await tools["workspace_write"].execute(owner, {"path": path, "content": "v1"})
+    child = await _child(deps, owner, path)
+    await tools["workspace_write"].execute(owner, {"path": path, "content": "v2"})
+    grandchild = await _child(deps, child, path)
+    read_spawn = await tools["workspace_read"].execute(grandchild, {"path": path})
+    assert read_spawn.payload["content"] == "v1"
+    exec_spawn = await tools["sandbox_exec"].execute(
+        grandchild, _draft(path).tool_calls[0].arguments
+    )
+    assert exec_spawn.payload["input_commit_sha"] == read_spawn.payload["ref"]
+    await _run(deps, grandchild)
+    await tools["session_message"].execute(
+        child, {"child_session_id": grandchild.session_id, "message": "Verify v1 again."}
+    )
+    resumed = _claim(deps, child, grandchild.session_id)
+    read_msg = await tools["workspace_read"].execute(resumed, {"path": path})
+    assert read_msg.payload["content"] == "v1"
+    assert read_msg.payload["ref"] == read_spawn.payload["ref"]

@@ -251,7 +251,7 @@ def assert_session_owns_blob_for_blind(
         )
 
 
-def assigned_workspace_ref(handle: SqlReadHandle, ctx: ToolContext) -> str | None:
+def assigned_workspace_ref(handle: SqlReadHandle | SqlWriteHandle, ctx: ToolContext) -> str | None:
     """Use the latest assignment the issuing turn actually saw, even during a redirect."""
     if ctx.isolation_scope != "read_only":
         return None
