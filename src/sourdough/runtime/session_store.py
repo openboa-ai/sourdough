@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from pydantic import ValidationError as PydanticValidationError
@@ -26,7 +26,14 @@ from sourdough.foundation.types import (
     SessionEventType,
     SessionStatus,
 )
+from sourdough.runtime.continuity_store import (
+    is_sandbox_export_call,
+    retire_session_exports,
+    settle_task_publication_for_call,
+)
 from sourdough.security.audit import serialize_scrubbed_json
+
+SessionInputKind = Literal["direct", "trigger_batch", "carried_forward", "assignment_edit"]
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -85,6 +92,9 @@ class SessionEventRecord:
     blob_ref: str | None
     cost_micros: int
     created_at: str
+    input_kind: SessionInputKind | None = None
+    turn_start_event_seq: int | None = None
+    workspace_sha: str | None = None
 
 
 class _SessionLimitsCodec(BaseModel):
@@ -291,6 +301,20 @@ def _bump_session_event_seq(
     return int(seq_row["last_event_seq"] or 1) if seq_row is not None else 1
 
 
+def _llm_requests_sandbox_export(payload: Mapping[str, object]) -> bool:
+    raw_calls = payload.get("tool_calls")
+    if not isinstance(raw_calls, (list, tuple)):
+        return False
+    for call in raw_calls:
+        if not isinstance(call, dict):
+            continue
+        name = call.get("name")
+        args = call.get("arguments")
+        if isinstance(name, str) and isinstance(args, dict) and is_sandbox_export_call(name, args):
+            return True
+    return False
+
+
 def append_session_event(
     tx: SqlWriteHandle,
     *,
@@ -304,6 +328,9 @@ def append_session_event(
     provider_opaque_json: str | None = None,
     blob_ref: str | None = None,
     cost_micros: int = 0,
+    input_kind: SessionInputKind | None = None,
+    turn_start_event_seq: int | None = None,
+    workspace_sha: str | None = None,
     scrubber: SecretScrubber | None = None,
 ) -> SessionEventRecord:
     """Atomically bump `sessions.last_event_seq` and append one scrubbed event."""
@@ -311,6 +338,9 @@ def append_session_event(
         raise ValidationError(
             "invalid_event_cost", "Session event cost_micros must be a non-negative integer."
         )
+    resolved_input_kind: SessionInputKind | None = (
+        (input_kind or "direct") if event_type == "turn_input" else input_kind
+    )
     now_iso = format_utc(clock.now_utc())
     event_seq = _bump_session_event_seq(
         tx,
@@ -329,8 +359,9 @@ def append_session_event(
     tx.execute(
         "INSERT INTO session_events ("
         "session_id, event_seq, event_type, provenance, payload_json, "
-        "provider_opaque_json, blob_ref, cost_micros, created_at"
-        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);",
+        "provider_opaque_json, blob_ref, cost_micros, created_at, "
+        "input_kind, turn_start_event_seq, workspace_sha"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
         (
             session_id,
             event_seq,
@@ -341,8 +372,19 @@ def append_session_event(
             blob_ref,
             cost_micros,
             now_iso,
+            resolved_input_kind,
+            turn_start_event_seq,
+            workspace_sha,
         ),
     )
+    if event_type == "llm_output":
+        settle_task_publication_for_call(tx, session_id=session_id)
+        if _llm_requests_sandbox_export(payload):
+            retire_session_exports(tx, session_id=session_id)
+    elif event_type == "tool_result":
+        raw_call_id = payload.get("tool_call_id")
+        if isinstance(raw_call_id, str) and raw_call_id:
+            settle_task_publication_for_call(tx, session_id=session_id, tool_call_id=raw_call_id)
     return SessionEventRecord(
         session_id=session_id,
         event_seq=event_seq,
@@ -353,6 +395,9 @@ def append_session_event(
         blob_ref=blob_ref,
         cost_micros=cost_micros,
         created_at=now_iso,
+        input_kind=resolved_input_kind,
+        turn_start_event_seq=turn_start_event_seq,
+        workspace_sha=workspace_sha,
     )
 
 
@@ -550,7 +595,20 @@ def _row_to_session(row: Mapping[str, str | int | float | bytes | None]) -> Sess
     )
 
 
+_INPUT_KIND_MAP: Mapping[str, SessionInputKind] = MappingProxyType(
+    {
+        "direct": "direct",
+        "trigger_batch": "trigger_batch",
+        "carried_forward": "carried_forward",
+        "assignment_edit": "assignment_edit",
+    }
+)
+
+
 def _row_to_event(row: Mapping[str, str | int | float | bytes | None]) -> SessionEventRecord:
+    raw_kind = row.get("input_kind")
+    raw_turn_seq = row.get("turn_start_event_seq")
+    raw_ws_sha = row.get("workspace_sha")
     return SessionEventRecord(
         session_id=str(row["session_id"]),
         event_seq=int(row["event_seq"] or 1),
@@ -563,4 +621,7 @@ def _row_to_event(row: Mapping[str, str | int | float | bytes | None]) -> Sessio
         blob_ref=str(row["blob_ref"]) if row["blob_ref"] is not None else None,
         cost_micros=int(row["cost_micros"] or 0),
         created_at=str(row["created_at"]),
+        input_kind=_INPUT_KIND_MAP.get(str(raw_kind)) if raw_kind is not None else None,
+        turn_start_event_seq=int(raw_turn_seq) if raw_turn_seq is not None else None,
+        workspace_sha=str(raw_ws_sha) if raw_ws_sha is not None else None,
     )
