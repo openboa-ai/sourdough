@@ -1874,3 +1874,79 @@ def test_missing_usage_cache_creation_filtered_tools_encrypted_reasoning_and_pau
         srv.shutdown()
         srv.server_close()
         th.join(timeout=3.0)
+
+
+def test_composite_and_cli_llm_gateway_contract(tmp_path: object) -> None:
+    """Verify `CompositeLlmGateway` + `CliSubprocessLlmGateway` obeys Port 6 contracts."""
+    import pathlib
+    import sys
+
+    from sourdough.adapters.llm_cli import CliSubprocessLlmGateway, CompositeLlmGateway
+    from sourdough.foundation.errors import CliToolEscapeError
+
+    assert isinstance(tmp_path, pathlib.Path)
+    fake_cli = tmp_path / "fake_codex"
+    fake_cli.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "prompt = sys.stdin.read()\n"
+        "if 'ESCAPE' in prompt:\n"
+        "    ev = {'type': 'item.started', 'item': {'type': 'command_execution'}}\n"
+        "    print(json.dumps(ev), flush=True)\n"
+        "    sys.exit(0)\n"
+        "payload = json.dumps({'text': 'contract ok', 'tool_calls': []})\n"
+        "e1 = {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': payload}}\n"
+        "e2 = {'type': 'turn.completed', 'usage': {'input_tokens': 500, 'output_tokens': 50}}\n"
+        "print(json.dumps(e1), flush=True)\n"
+        "print(json.dumps(e2), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake_cli.chmod(0o755)
+    composite = CompositeLlmGateway(
+        http_gateway=ProviderNativeLlmGateway(),
+        cli_gateway=CliSubprocessLlmGateway(
+            data_dir=tmp_path / "data", allow_local_cli_llm=True, use_os_sandbox=False
+        ),
+    )
+    req = LlmRequest(
+        model="gpt-5.6-luna",
+        messages=(LlmMessage(role="user", content="hello"),),
+        adapter_kind="codex-cli",
+        cli_binary=str(fake_cli),
+    )
+    assert composite.estimate_max_cost_micros(req) > 0
+    with pytest.raises(ValidationError) as unk:
+        composite.estimate_max_cost_micros(
+            LlmRequest(
+                model="unknown-cli-model",
+                messages=(LlmMessage(role="user", content="hi"),),
+                adapter_kind="codex-cli",
+                cli_binary=str(fake_cli),
+            )
+        )
+    assert unk.value.code == "unknown_model_rate_card"
+
+    resp = asyncio.run(composite.complete(req, cancel_token=CancellationToken()))
+    assert resp.text == "contract ok"
+    assert resp.cost_micros > 0
+    assert resp.cost_basis == "cli_subscription"
+    assert resp.provider_opaque_json is None
+
+    cancelled = CancellationToken()
+    cancelled.cancel("paused")
+    aborted = asyncio.run(composite.complete(req, cancel_token=cancelled))
+    assert aborted.aborted is True
+    assert aborted.cost_basis == "cli_subscription"
+
+    with pytest.raises(CliToolEscapeError):
+        asyncio.run(
+            composite.complete(
+                LlmRequest(
+                    model="gpt-5.6-luna",
+                    messages=(LlmMessage(role="user", content="ESCAPE"),),
+                    adapter_kind="codex-cli",
+                    cli_binary=str(fake_cli),
+                ),
+                cancel_token=CancellationToken(),
+            )
+        )
