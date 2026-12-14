@@ -102,15 +102,24 @@ async def test_company_lifecycle_briefing_secrets_and_pause(tmp_path: pathlib.Pa
                 task_template={"title": "TooSoon"},
                 next_fire_at="2026-06-01T12:00:05.000000Z",
             )
-        # Secrets create/rotate/revoke + scope mismatch guard.
+        # Secrets create/rotate/revoke + scope mismatch + scrubber min-length guard.
+        with pytest.raises(ValidationError):
+            svc.set_secret(slug="too-short", scope="connector", plaintext="abcde")
         sec_val_1 = "connector-" + "secret-v1-abcdef"
         sec_val_2 = "connector-" + "secret-v2-ghijkl"
         sec = svc.set_secret(slug="broker-api", scope="connector", plaintext=sec_val_1)
         assert sec["version"] == 1
         with pytest.raises(ConflictError):
-            svc.set_secret(slug="broker-api", scope="llm_provider", plaintext="other")
+            svc.set_secret(slug="broker-api", scope="llm_provider", plaintext="other-secret")
         sec2 = svc.set_secret(slug="broker-api", scope="connector", plaintext=sec_val_2)
         assert sec2["version"] == 2
+        # Agent listing exposes explicit pagination & truncation metadata.
+        svc.create_agent(slug="peer", name="Peer", harness="scripted", model="test-model")
+        page1 = svc.list_agents(limit=1, offset=0)
+        assert page1["truncated"] is True
+        assert page1["total"] == 2
+        page2 = svc.list_agents(limit=1, offset=1)
+        assert page2["truncated"] is False
         with pytest.raises(ValidationError):
             svc.create_connector(
                 slug="bad-host",

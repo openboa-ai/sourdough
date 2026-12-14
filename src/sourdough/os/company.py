@@ -52,7 +52,7 @@ from sourdough.os.validators import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Coroutine, Mapping, Sequence
 
     from sourdough.boundary.db import CompanyDatabase, ReadSqlTx, SqlTx
     from sourdough.boundary.git_cli import GitWorkspace
@@ -151,23 +151,24 @@ class CompanyService:
         detail: Mapping[str, object] | None = None,
     ) -> str:
         """Append one recursively scrubbed immutable row into `audit_log` inside an active tx."""
-        audit_id = self.ids.new_id("audit")
-        now = now_utc_str(self.clock)
-        scrubbed_detail = scrub_json_value(self.scrubber, dict(detail or {}))
-        detail_json = json.dumps(scrubbed_detail, sort_keys=True)
+        audit_id, now = self.ids.new_id("audit"), now_utc_str(self.clock)
+        detail_json = json.dumps(
+            scrub_json_value(self.scrubber, dict(detail or {})), sort_keys=True
+        )
+        params = (
+            audit_id,
+            now,
+            actor_type,
+            actor_id,
+            event_type,
+            resource_type,
+            resource_id,
+            detail_json,
+        )
         tx.execute(
             "INSERT INTO audit_log (audit_id, occurred_at, actor_type, actor_id, event_type, "
             "resource_type, resource_id, detail_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                audit_id,
-                now,
-                actor_type,
-                actor_id,
-                event_type,
-                resource_type,
-                resource_id,
-                detail_json,
-            ),
+            params,
         )
         return audit_id
 
@@ -198,16 +199,14 @@ class CompanyService:
             raise NotFoundError("task_not_found", f"Task not found: {task_id}")
         raw_updates = json.loads(str(row["updates_json"]))
         updates = list(raw_updates) if isinstance(raw_updates, list) else []
-        next_seq = int(str(row["latest_update_seq"])) + 1
-        now = now_utc_str(self.clock)
-        updates.append(
-            {
-                "seq": next_seq,
-                "received_at": now,
-                "source": source,
-                "text": self.scrubber.scrub_text(text),
-            }
-        )
+        next_seq, now = int(str(row["latest_update_seq"])) + 1, now_utc_str(self.clock)
+        entry = {
+            "seq": next_seq,
+            "received_at": now,
+            "source": source,
+            "text": self.scrubber.scrub_text(text),
+        }
+        updates.append(entry)
         tx.execute(
             "UPDATE tasks SET updates_json = ?, latest_update_seq = ?, updated_at = ? "
             "WHERE task_id = ?",
@@ -325,6 +324,16 @@ class CompanyService:
             )
         return self.get_company()
 
+    async def _await_shielded[T](self, coro: Coroutine[object, object, T]) -> tuple[T, bool]:
+        task = asyncio.create_task(coro)
+        cancelled = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+        return task.result(), cancelled
+
     async def edit_protected_file(
         self,
         *,
@@ -349,12 +358,14 @@ class CompanyService:
             with self.db.read_tx() as tx:
                 cid = str(self.require_company_row(tx)["company_id"])
             old_sha = await asyncio.to_thread(self.git_ws.main_sha)
-            new_sha = await asyncio.to_thread(
-                self.git_ws.write_protected_file,
-                rel_path=norm,
-                content=content,
-                message=clean_msg,
-                expected_main_sha=expected_main_sha,
+            new_sha, caller_cancelled = await self._await_shielded(
+                asyncio.to_thread(
+                    self.git_ws.write_protected_file,
+                    rel_path=norm,
+                    content=content,
+                    message=clean_msg,
+                    expected_main_sha=expected_main_sha,
+                )
             )
             if new_sha != old_sha:
                 with self.db.write_tx() as tx:
@@ -365,6 +376,8 @@ class CompanyService:
                         cid,
                         {"path": norm, "main_sha": new_sha},
                     )
+            if caller_cancelled:
+                raise asyncio.CancelledError
         if new_sha != old_sha:
             self.emit_event("workspace.updated", {"path": norm, "main_sha": new_sha})
         return {"path": norm, "main_sha": new_sha, "changed": new_sha != old_sha}
@@ -399,14 +412,7 @@ class CompanyService:
             hooks: list[PauseKillCallback] = list(self._pause_hooks)
             if on_pause_kill is not None:
                 hooks.append(on_pause_kill)
-            hook_task = asyncio.create_task(self._run_pause_hooks(hooks))
-            caller_cancelled = False
-            while not hook_task.done():
-                try:
-                    await asyncio.shield(hook_task)
-                except asyncio.CancelledError:
-                    caller_cancelled = True
-            errs = hook_task.result()
+            errs, caller_cancelled = await self._await_shielded(self._run_pause_hooks(hooks))
             self._finalize_paused_sessions_and_tasks(cid, clean_reason, "; ".join(errs) or None)
             if caller_cancelled:
                 raise asyncio.CancelledError
@@ -529,11 +535,25 @@ class CompanyService:
             created = tx.fetchone("SELECT * FROM agents WHERE agent_id = ?", (agent_id,))
         return require_row(created, "agent")
 
-    def list_agents(self) -> list[dict[str, object]]:
-        """List all registered agents ordered by creation."""
+    def list_agents(self, *, limit: int = 1000, offset: int = 0) -> dict[str, object]:
+        """List registered agents with explicit pagination and truncation indicator."""
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValidationError("invalid_offset", "offset must be a non-negative integer.")
         with self.db.read_tx() as tx:
-            rows, _ = tx.fetch_bounded("SELECT * FROM agents ORDER BY created_at ASC", limit=1000)
-        return rows
+            rows, trunc = tx.fetch_bounded(
+                "SELECT * FROM agents ORDER BY created_at ASC, agent_id ASC LIMIT -1 OFFSET ?",
+                (offset,),
+                limit=limit,
+            )
+            total_row = tx.fetchone("SELECT COUNT(*) AS c FROM agents")
+        total = int(str(total_row["c"])) if total_row is not None else len(rows)
+        return {
+            "agents": rows,
+            "truncated": trunc,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
 
     def _retire_agent_tx(self, tx: SqlTx, agent_id: str, now: str) -> None:
         for q in (
@@ -636,8 +656,10 @@ class CompanyService:
         clean_slug = validate_slug(slug, "secret")
         if scope not in VALID_SECRET_SCOPES:
             raise ValidationError("invalid_secret_scope", f"Invalid secret scope: {scope!r}")
-        if not plaintext:
-            raise ValidationError("invalid_secret", "Secret value cannot be empty.")
+        if len(plaintext) < 6:
+            raise ValidationError(
+                "invalid_secret", "Secret value must be at least 6 characters for scrubbing."
+            )
         with self._secret_lock:
             now, old_plaintext, secret_id, vault_written = now_utc_str(self.clock), None, "", False
             try:
