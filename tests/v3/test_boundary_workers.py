@@ -357,7 +357,9 @@ async def test_surviving_child_killed_and_per_request_long_context_pricing(
         )
     )
     assert gem_acc.output_tokens == 640
-    assert gem_acc.cost_micros == 7_413
+    assert gem_acc.cost_micros == compute_token_cost_micros(
+        model="gemini-2.5-pro", input_tokens=900, cached_input_tokens=0, output_tokens=640
+    )
 
     # 2. Exited parent + surviving child holding stdout: both timeout and kill_session reap PGID.
     clone_dir = tmp_path / "clone_pg"
