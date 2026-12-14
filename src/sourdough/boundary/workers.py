@@ -448,6 +448,7 @@ class _UsageAccumulator:
         if evt.get("type") == "message" and evt.get("role") == "assistant":
             self._ingest_assistant_message(evt)
             return
+        self._delta_parts.clear()
         msg = evt.get("message")
         if isinstance(msg, dict):
             content = msg.get("content")

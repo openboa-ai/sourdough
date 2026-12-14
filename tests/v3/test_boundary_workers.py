@@ -236,6 +236,18 @@ async def test_subprocess_worker_hardening_and_scripted_worker(
         json.dumps({"type": "message", "role": "assistant", "content": "42.", "delta": True})
     )
     assert g_acc.last_summary == "The answer is 42."
+    # Multi-turn Gemini: tool event resets delta buffer so final answer isn't crowded out.
+    g_acc.ingest_line(
+        json.dumps({"type": "message", "role": "assistant", "content": "P" * 4500, "delta": True})
+    )
+    g_acc.ingest_line(json.dumps({"type": "tool_use", "tool_name": "sourdough_company_state"}))
+    g_acc.ingest_line(
+        json.dumps({"type": "message", "role": "assistant", "content": "Final ", "delta": True})
+    )
+    g_acc.ingest_line(
+        json.dumps({"type": "message", "role": "assistant", "content": "result.", "delta": True})
+    )
+    assert g_acc.last_summary == "Final result."
 
     c_acc = _UsageAccumulator("claude", model="claude-sonnet-4-6")
     c_acc.ingest_line(
