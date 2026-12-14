@@ -1,0 +1,197 @@
+"""Real-substrate contract tests for L1 `boundary/` SQLite WAL and AES-256-GCM secrets."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import sqlite3
+from typing import TYPE_CHECKING
+
+import pytest
+
+from sourdough.boundary.db import CompanyDatabase
+from sourdough.boundary.secrets import REDACTED_TOKEN, LocalAesGcmSecretStore, SecretScrubber
+from sourdough.kernel.errors import ConflictError, InvariantError, NotFoundError, ValidationError
+from sourdough.kernel.ids import new_id
+
+if TYPE_CHECKING:
+    import pathlib
+
+
+def test_sqlite_wal_lock_schema_and_audit_immutability(tmp_path: pathlib.Path) -> None:
+    company_dir = tmp_path / "company"
+    db = CompanyDatabase(company_dir)
+    try:
+        with pytest.raises(ConflictError):
+            CompanyDatabase(company_dir)
+
+        ts = "2026-06-15T12:00:00.000000Z"
+        cid, aid, tid = new_id("company"), new_id("agent"), new_id("task")
+        sid1, sid2, con_id = new_id("session"), new_id("session"), new_id("connector")
+        act_id, aud_id = new_id("external_action"), new_id("audit")
+
+        with db.write_tx() as tx:
+            tx.execute(
+                "INSERT INTO company (company_id, singleton_slot, name, status, policy_json, "
+                "created_at, updated_at) VALUES (?, 1, 'Acme', 'active', '{}', ?, ?)",
+                (cid, ts, ts),
+            )
+            tx.execute(
+                "INSERT INTO agents (agent_id, slug, name, role_summary, harness, model, "
+                "writable_path_globs_json, daily_budget_micros, status, created_at, updated_at) "
+                "VALUES (?, 'lead', 'Lead', 'Owner', 'scripted', 'local', '[]', 1000000, "
+                "'active', ?, ?)",
+                (aid, ts, ts),
+            )
+            tx.execute(
+                "INSERT INTO tasks (task_id, agent_id, title, instructions, mode, priority, "
+                "status, created_at, updated_at) VALUES (?, ?, 'T1', 'Work', 'standard', 1, "
+                "'running', ?, ?)",
+                (tid, aid, ts, ts),
+            )
+            tx.execute(
+                "INSERT INTO sessions (session_id, task_id, agent_id, harness, model, mode, "
+                "status, started_at, cost_micros, cost_basis, log_path) VALUES (?, ?, ?, "
+                "'scripted', 'local', 'standard', 'running', ?, NULL, 'unknown_killed', 'x.jsonl')",
+                (sid1, tid, aid, ts),
+            )
+            tx.execute(
+                "INSERT INTO connectors (connector_id, slug, kind, base_url, allowed_hosts_json, "
+                "allowed_methods_json, allowed_paths_json, enabled, created_at, updated_at) "
+                "VALUES (?, 'venue', 'http', 'http://127.0.0.1:9999', '[\"127.0.0.1\"]', "
+                "'[\"POST\"]', '[\"/orders\"]', 1, ?, ?)",
+                (con_id, ts, ts),
+            )
+            tx.execute(
+                "INSERT INTO audit_log (audit_id, occurred_at, actor_type, actor_id, event_type, "
+                "resource_type, resource_id, detail_json) VALUES (?, ?, 'system', 'os', "
+                "'company.created', 'company', ?, '{}')",
+                (aud_id, ts, cid),
+            )
+
+        with pytest.raises(sqlite3.IntegrityError), db.write_tx() as tx:
+            tx.execute(
+                "INSERT INTO sessions (session_id, task_id, agent_id, harness, model, mode, "
+                "status, started_at, cost_micros, cost_basis, log_path) VALUES (?, ?, ?, "
+                "'scripted', 'local', 'standard', 'running', ?, 0, 'exact_proxy', 'y.jsonl')",
+                (sid2, tid, aid, ts),
+            )
+        with pytest.raises(sqlite3.IntegrityError), db.write_tx() as tx:
+            tx.execute(
+                "UPDATE tasks SET parent_task_id = ?, depth = 1 WHERE task_id = ?", (tid, tid)
+            )
+        with pytest.raises(sqlite3.IntegrityError), db.write_tx() as tx:
+            tx.execute(
+                "INSERT INTO external_actions (external_action_id, idempotency_key, task_id, "
+                "session_id, agent_id, connector_id, action_risk, amount_micros, budget_reserved, "
+                "method, path, request_sha256, request_json, status, created_at, updated_at) "
+                "VALUES (?, 'k1', ?, ?, ?, ?, 'financial', 100, 1, 'POST', '/orders', 'abc', "
+                "'{}', 'executing', ?, ?)",
+                (act_id, tid, sid1, aid, con_id, ts, ts),
+            )
+        with pytest.raises(sqlite3.IntegrityError), db.write_tx() as tx:
+            tx.execute("UPDATE audit_log SET event_type = 'tampered' WHERE audit_id = ?", (aud_id,))
+        with pytest.raises(sqlite3.IntegrityError), db.write_tx() as tx:
+            tx.execute("DELETE FROM audit_log WHERE audit_id = ?", (aud_id,))
+        with pytest.raises(sqlite3.IntegrityError), db.write_tx() as tx:
+            tx.execute(
+                "INSERT OR REPLACE INTO audit_log (audit_id, occurred_at, actor_type, actor_id, "
+                "event_type, resource_type, resource_id, detail_json) VALUES (?, ?, 'system', "
+                "'os', 'tampered', 'company', ?, '{}')",
+                (aud_id, ts, cid),
+            )
+
+        def _abort_nested() -> None:
+            with db.write_tx() as inner_tx:
+                inner_tx.execute("UPDATE company SET name = 'Temp' WHERE company_id = ?", (cid,))
+                raise RuntimeError("abort inner")
+
+        with db.write_tx() as outer_tx:
+            with pytest.raises(RuntimeError):
+                _abort_nested()
+            row = outer_tx.fetchone("SELECT name FROM company WHERE company_id = ?", (cid,))
+            assert row is not None
+            assert row["name"] == "Acme"
+            with db.read_tx() as nested_rtx:
+                assert nested_rtx.fetchone("SELECT name FROM company") is not None
+                with pytest.raises(InvariantError), db.write_tx():
+                    pass
+
+        with db.read_tx() as rtx:
+            rows, truncated = rtx.fetch_bounded("SELECT audit_id FROM audit_log", limit=1)
+            assert len(rows) == 1
+            assert not truncated
+            with pytest.raises(ValidationError):
+                rtx.fetch_bounded("SELECT audit_id FROM audit_log", limit=10_000)
+            with pytest.raises(InvariantError), db.write_tx():
+                pass
+    finally:
+        db.close()
+
+
+def test_secret_store_aes_gcm_and_scrubber(tmp_path: pathlib.Path) -> None:
+    store = LocalAesGcmSecretStore(tmp_path / "company")
+    secret_val = "sk-live-super-secret-value-987654321"
+    store.put("sec_1:v1", secret_val)
+    assert store.get("sec_1:v1") == secret_val
+    assert store.list_refs() == ("sec_1:v1",)
+    assert ((tmp_path / "company" / "vault.key").stat().st_mode & 0o777) == 0o600
+    assert ((tmp_path / "company" / "vault.enc").stat().st_mode & 0o777) == 0o600
+
+    enc_path = tmp_path / "company" / "vault.enc"
+    raw_enc = enc_path.read_text(encoding="utf-8")
+    enc_path.write_text(raw_enc.replace("sec_1:v1", "sec_1:v2"), encoding="utf-8")
+    with pytest.raises(InvariantError):
+        store.get("sec_1:v2")
+
+    enc_path.write_text(raw_enc, encoding="utf-8")
+    key_path = tmp_path / "company" / "vault.key"
+    saved_key = key_path.read_bytes()
+    key_path.unlink()
+    with pytest.raises(InvariantError):
+        store.get("sec_1:v1")
+    with pytest.raises(InvariantError):
+        store.put("sec_2:v1", "other")
+    key_path.write_bytes(saved_key)
+    key_path.chmod(0o600)
+
+    assert store.delete("sec_1:v1") is True
+    assert store.delete("sec_1:v1") is False
+    with pytest.raises(NotFoundError):
+        store.get("sec_1:v1")
+
+    scrubber = SecretScrubber(["my-top-secret-token+123"])
+    auth_line = "Authorization: Bearer eyJhbGciOiJIUzI1NiJ912345"
+    assert scrubber.contains_secret(auth_line)
+    assert not scrubber.contains_secret(scrubber.scrub_text(auth_line))
+    assert not scrubber.contains_secret(scrubber.scrub_text("https://x.test/?api_key=abc12345"))
+    assert scrubber.contains_secret("leaked my-top-secret-token%2B123 here")
+    raw_bin = b"\xff\xfe my-top-secret-token+123 sk-ant-abcdef1234567890"
+    assert scrubber.contains_secret_bytes(raw_bin)
+    scrubbed_bin = scrubber.scrub_bytes(raw_bin)
+    assert not scrubber.contains_secret_bytes(scrubbed_bin)
+    assert scrubbed_bin.startswith(b"\xff\xfe ")
+    scrubbed = scrubber.scrub_text("tok=my-top-secret-token+123 and key=sk-ant-abcdef1234567890")
+    assert "my-top-secret-token+123" not in scrubbed
+    assert "sk-ant-abcdef1234567890" not in scrubbed
+    assert REDACTED_TOKEN in scrubbed
+
+    # Non-ASCII JSON-escaped variants (`ensure_ascii=False`) are detected and scrubbed.
+    uni_secret = '키"secret/값'
+    scrubber.register(uni_secret)
+    uni_json = json.dumps({"s": uni_secret}, ensure_ascii=False)
+    assert scrubber.contains_secret(uni_json)
+    assert uni_secret not in scrubber.scrub_text(uni_json)
+    assert not scrubber.contains_secret(scrubber.scrub_text(uni_json))
+
+    # Concurrent updates across separate store instances serialize via vault.lock without lost keys.
+    s1 = LocalAesGcmSecretStore(tmp_path / "company")
+    s2 = LocalAesGcmSecretStore(tmp_path / "company")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(s1.put, "sec_a:v1", "alpha-secret-val")
+        f2 = pool.submit(s2.put, "sec_b:v1", "beta-secret-val")
+        f1.result()
+        f2.result()
+    assert s1.list_refs() == ("sec_a:v1", "sec_b:v1")
+    assert s2.get("sec_a:v1") == "alpha-secret-val"
+    assert s1.get("sec_b:v1") == "beta-secret-val"

@@ -55,6 +55,7 @@ include = ["sourdough*"]
 [tool.setuptools.package-data]
 sourdough = [
     "py.typed",
+    "boundary/*.sql",
     "platform/db/migrations/*.sql",
 ]
 
