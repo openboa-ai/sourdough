@@ -195,3 +195,22 @@ def test_secret_store_aes_gcm_and_scrubber(tmp_path: pathlib.Path) -> None:
     assert s1.list_refs() == ("sec_a:v1", "sec_b:v1")
     assert s2.get("sec_a:v1") == "alpha-secret-val"
     assert s1.get("sec_b:v1") == "beta-secret-val"
+
+    # Regression: plain English phrases (incl. punctuation/slashes) must NOT false-positive,
+    # while real base64/bearer credentials remain caught.
+    for benign in (
+        "Use basic authentication and basic configuration for bearer authorization headers.",
+        "Use bearer authentication.",
+        "Send Bearer Authorization.",
+        "Use BEARER AUTHENTICATION.",
+        "Use bearer authorization_header here",
+        "Use basic auth/authorization",
+    ):
+        assert not scrubber.contains_secret(benign), benign
+        assert scrubber.scrub_text(benign) == benign
+    assert scrubber.contains_secret("Basic dXNlcjpwYXNzMTIz")
+    assert scrubber.contains_secret("Basic YWJjZGVmOmdoaWprbA==")
+    assert scrubber.contains_secret("Authorization: Bearer lowercasesecretvalue")
+    assert scrubber.contains_secret("Bearer eyJhbGciOiJIUzI1NiJ912345")
+    assert scrubber.contains_secret("Bearer abcdef123456")
+    assert scrubber.scrub_text("Bearer dXNlcjpwYXNzMTIz==") == "Bearer [REDACTED:secret]"

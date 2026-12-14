@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import pathlib
 import shutil
 import sys
 from typing import TYPE_CHECKING
@@ -24,7 +25,6 @@ from sourdough.kernel.errors import ValidationError
 from sourdough.kernel.types import WorkerSessionRequest, WorkerSessionResult
 
 if TYPE_CHECKING:
-    import pathlib
     from collections.abc import Sequence
 
 
@@ -539,3 +539,29 @@ async def test_surviving_child_killed_and_per_request_long_context_pricing(
     await asyncio.sleep(0.1)
     with pytest.raises(ProcessLookupError):
         os.kill(child_pid_det, 0)
+
+
+def test_codex_home_never_exposes_host_auth_when_llm_proxy_configured(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sourdough.boundary.workers import _prepare_codex_home
+
+    fake_home = tmp_path / "codex_home"
+    fake_home.mkdir()
+    (fake_home / "auth.json").write_text('{"token": "personal"}', encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(fake_home))
+
+    proxy_dirs: list[pathlib.Path] = []
+    local_dirs: list[pathlib.Path] = []
+    try:
+        proxy_dir = pathlib.Path(_prepare_codex_home(proxy_dirs, allow_host_auth=False))
+        assert not (proxy_dir / "auth.json").exists()
+
+        local_dir = pathlib.Path(_prepare_codex_home(local_dirs, allow_host_auth=True))
+        copied = local_dir / "auth.json"
+        assert copied.is_file()
+        assert not copied.is_symlink()
+        assert (copied.stat().st_mode & 0o777) == 0o600
+    finally:
+        for d in (*proxy_dirs, *local_dirs):
+            shutil.rmtree(d, ignore_errors=True)

@@ -204,22 +204,22 @@ async def _drain_bounded(stream: asyncio.StreamReader | None, buf: bytearray, li
 
 async def _run_control_cmd(
     argv: Sequence[str], *, timeout: float, env: Mapping[str, str] | None = None
-) -> tuple[int, bytes]:
+) -> tuple[int, bytes, bytes]:
     proc = await asyncio.create_subprocess_exec(
         *argv,
         env=dict(env) if env is not None else None,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
     )
     try:
-        out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except TimeoutError, asyncio.CancelledError:
         with contextlib.suppress(ProcessLookupError, OSError):
             proc.kill()
         with contextlib.suppress(TimeoutError, OSError):
             await asyncio.wait_for(proc.wait(), timeout=2.0)
         raise
-    return proc.returncode if proc.returncode is not None else -1, out_b
+    return proc.returncode if proc.returncode is not None else -1, out_b, err_b
 
 
 async def _kill_and_reap(
@@ -417,40 +417,56 @@ class OciSandboxProvider:
                 env=_docker_client_env(None),
             )
 
+    async def _list_managed_container_ids(self, docker_env: Mapping[str, str]) -> list[str]:
+        try:
+            rc, out_b, err_b = await _run_control_cmd(
+                (
+                    self._docker_bin,
+                    "ps",
+                    "-aq",
+                    "--filter",
+                    "label=sourdough.managed=1",
+                    "--filter",
+                    f"label=sourdough.company={self._company_id}",
+                ),
+                timeout=15.0,
+                env=docker_env,
+            )
+        except (OSError, TimeoutError) as exc:
+            raise InvariantError(
+                "oci_reap_failed", f"Failed listing OCI containers: {exc}"
+            ) from exc
+        if rc != 0:
+            diag = (err_b or out_b).decode("utf-8", "ignore").strip()[:200]
+            raise InvariantError(
+                "oci_reap_failed", f"docker ps failed while reaping orphans (rc={rc}): {diag}"
+            )
+        return [
+            _validate_oci_token(ln.strip(), "container_id")
+            for ln in out_b.decode("utf-8", "ignore").splitlines()
+            if ln.strip()
+        ]
+
     async def reap_orphans(self) -> int:
         """Find and remove managed containers left over for this company."""
         docker_env = _docker_client_env(None)
-        rc, out_b = await _run_control_cmd(
-            (
-                self._docker_bin,
-                "ps",
-                "-aq",
-                "--filter",
-                "label=sourdough.managed=1",
-                "--filter",
-                f"label=sourdough.company={self._company_id}",
-            ),
-            timeout=15.0,
-            env=docker_env,
-        )
-        ids = (
-            [
-                _validate_oci_token(ln.strip(), "container_id")
-                for ln in out_b.decode("utf-8", "ignore").splitlines()
-                if ln.strip()
-            ]
-            if rc == 0
-            else []
-        )
+        ids = await self._list_managed_container_ids(docker_env)
         if not ids:
             return 0
         try:
-            rm_rc, _ = await _run_control_cmd(
+            rm_rc, rm_out, rm_err = await _run_control_cmd(
                 (self._docker_bin, "rm", "-f", "--", *ids), timeout=20.0, env=docker_env
             )
-        except TimeoutError:
-            return 0
-        return len(ids) if rm_rc == 0 else 0
+        except (OSError, TimeoutError) as exc:
+            raise InvariantError("oci_reap_failed", f"Failed removing OCI orphans: {exc}") from exc
+        if rm_rc != 0:
+            if not await self._list_managed_container_ids(docker_env):
+                return len(ids)
+            diag = (rm_err or rm_out).decode("utf-8", "ignore").strip()[:200]
+            raise InvariantError(
+                "oci_reap_failed", f"docker rm failed while reaping orphans (rc={rm_rc}): {diag}"
+            )
+        return len(ids)
 
 
 class HostOsSandboxProvider:

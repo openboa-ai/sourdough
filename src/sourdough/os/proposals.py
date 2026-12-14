@@ -298,11 +298,22 @@ class ProposalService:
                 now=now,
             )
             if action == "reject":
-                tx.execute(
+                child_row = tx.fetchone(
+                    "SELECT task_id, parent_task_id, mode FROM tasks WHERE task_id = ?",
+                    (task_id,),
+                )
+                cur = tx.execute(
                     "UPDATE tasks SET status = 'cancelled', completed_at = ?, updated_at = ? "
                     "WHERE task_id = ? AND status = 'blocked_proposal'",
                     (now, now, task_id),
                 )
+                if cur.rowcount == 1 and child_row is not None:
+                    self._company.notify_parent_task_tx(
+                        tx,
+                        child_row=child_row,
+                        outcome_text="cancelled (proposal rejected)",
+                        now=now,
+                    )
             else:
                 self._company.append_task_update(
                     tx,

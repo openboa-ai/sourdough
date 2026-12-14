@@ -281,6 +281,23 @@ async def test_company_lifecycle_briefing_secrets_and_pause(tmp_path: pathlib.Pa
         resumed = await svc.resume_company()
         assert resumed["status"] == "active"
 
+        # 0ms Pause runs urgent token revocation even while workspace_git_lock is held,
+        # and promoting an existing non-urgent hook to urgent=True takes effect.
+        urgent_fired = asyncio.Event()
+
+        def _promotable_hook() -> None:
+            urgent_fired.set()
+
+        svc.register_pause_hook(_promotable_hook, urgent=False)
+        svc.register_pause_hook(_promotable_hook, urgent=True)
+        async with svc.workspace_git_lock:
+            p_task = asyncio.create_task(svc.pause_company(reason="Pause while Git locked"))
+            await asyncio.wait_for(urgent_fired.wait(), timeout=2.0)
+            assert svc.get_company()["status"] == "paused"
+            assert not p_task.done()
+        await asyncio.wait_for(p_task, timeout=2.0)
+        await svc.resume_company()
+
         # Retiring agent disables triggers and cancels queued tasks.
         svc.update_agent(lead_id, status="retired")
         with db.read_tx() as tx:

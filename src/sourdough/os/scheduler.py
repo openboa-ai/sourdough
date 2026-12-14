@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal
 
+from sourdough.boundary.db import DatabaseError
 from sourdough.kernel.clock import format_utc, now_utc_str, utc_day_key, utc_month_key
 from sourdough.kernel.errors import SourdoughError
 from sourdough.kernel.types import WorkerSessionRequest, WorkerSessionResult
@@ -30,6 +32,7 @@ if TYPE_CHECKING:
 
 InterruptReason = Literal["pause", "shutdown", "budget", "cancel"]
 SessionEndStatus = Literal["completed", "failed", "cancelled", "interrupted"]
+_LOGGER: Final[logging.Logger] = logging.getLogger(__name__)
 
 _HARNESS_PROVIDER: Final[dict[HarnessKind, ProviderName | None]] = {
     "codex": "openai",
@@ -78,12 +81,12 @@ def _can_checkpoint_active_session_tx(
     start_sha: str,
 ) -> bool:
     """True if this active standard session owns unsubmitted WIP (incl. resolved decision)."""
-    if mode != "standard" or task is None:
+    if mode != "standard" or task is None or task.get("pending_merge_id") is not None:
         return False
     tid, t_st = str(task["task_id"]), str(task["status"])
     if tr.should_checkpoint_standard_tx(tx, tid, t_st):
         return True
-    if t_st != "queued" or task.get("pending_merge_id") is not None:
+    if t_st != "queued":
         return False
     ses = tx.fetchone("SELECT status FROM sessions WHERE session_id = ?", (session_id,))
     if ses is None or ses["status"] != "running":
@@ -133,11 +136,28 @@ class Scheduler:
         self._bg_cancels: set[asyncio.Task[None]] = set()
         self._loop_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
+        self._last_tick_error: str | None = None
         # Prepend 0ms synchronous token revocations before any async drain/kill pause hooks.
         self._company.register_pause_hook(self._mcp_registry.revoke_all, urgent=True)
         if self._llm_proxy is not None:
             self._company.register_pause_hook(self._llm_proxy.revoke_all, urgent=True)
         self._company.register_pause_hook(self.cancel_all_sessions)
+        self._company.register_agent_pause_hook(self._cancel_agent_sessions_sync)
+
+    def _cancel_agent_sessions_sync(self, agent_id: str) -> None:
+        """Immediately revoke tokens and schedule background kill for a paused agent."""
+        with self._lock:
+            targets = [
+                (sid, r_task)
+                for sid, r_task in self._active_tasks.items()
+                if self._session_meta.get(sid, ("", ""))[1] == agent_id
+            ]
+            for sid, _ in targets:
+                self._interrupt_reasons.setdefault(sid, "pause")
+        for sid, r_task in targets:
+            self._revoke_session_tokens(sid)
+            if not r_task.done():
+                self._schedule_bg_cancel(sid, r_task, reason="pause")
 
     def _revoke_session_tokens(self, session_id: str) -> None:
         self._mcp_registry.revoke_session(session_id)
@@ -160,9 +180,11 @@ class Scheduler:
         with self._lock:
             return tuple(self._active_tasks)
 
-    def _schedule_bg_cancel(self, session_id: str, run_task: asyncio.Task[None]) -> None:
+    def _schedule_bg_cancel(
+        self, session_id: str, run_task: asyncio.Task[None], *, reason: InterruptReason = "budget"
+    ) -> None:
         def _spawn() -> None:
-            t = asyncio.create_task(self.cancel_session(session_id, reason="budget"))
+            t = asyncio.create_task(self.cancel_session(session_id, reason=reason))
             with self._lock:
                 self._bg_cancels.add(t)
             t.add_done_callback(self._discard_bg_cancel)
@@ -422,7 +444,7 @@ class Scheduler:
             slots = max(0, policy.max_concurrent_sessions - len(self._active_tasks))
         if slots == 0:
             return 0
-        main_sha = await asyncio.to_thread(self._company.git_ws.main_sha)
+        main_sha: str | None = None
         launched, cur_prio, cur_created, cur_id = 0, -1, "", ""
         while launched < slots:
             with self._company.db.read_tx() as tx:
@@ -444,6 +466,8 @@ class Scheduler:
                 cur_created, cur_id = str(cand["created_at"]), str(cand["task_id"])
                 if launched >= slots:
                     break
+                if main_sha is None and not cand["base_sha"] and cand["mode"] != "blind_research":
+                    main_sha = await asyncio.to_thread(self._company.git_ws.main_sha)
                 if self._claim_and_launch(cand, cid, main_sha, day_key, month_key, now):
                     launched += 1
             if not trunc:
@@ -490,7 +514,7 @@ class Scheduler:
         self,
         cand: dict[str, object],
         company_id: str,
-        main_sha: str,
+        main_sha: str | None,
         day_key: str,
         month_key: str,
         now: str,
@@ -534,10 +558,12 @@ class Scheduler:
                 "SELECT 1 FROM external_actions WHERE task_id = ? AND status = 'unknown'", (tid,)
             ):
                 return False
-            harness, model, base_sha = (
+            harness, model = (
                 tr.coerce_harness_kind(ag["harness"]),
                 str(ag["model"]),
-                str(cand["base_sha"] or main_sha),
+            )
+            base_sha: str | None = (
+                None if mode == "blind_research" else str(cand["base_sha"] or main_sha or "")
             )
             cur = tx.execute(
                 "UPDATE tasks SET status = 'running', base_sha = COALESCE(base_sha, ?), "
@@ -702,6 +728,13 @@ class Scheduler:
         sid, tid = spec.session_id, spec.task_id
         with self._company.db.read_tx() as tx:
             pre_task = tx.fetchone("SELECT * FROM tasks WHERE task_id = ?", (tid,))
+        if pre_task is not None and pre_task.get("pending_merge_id") is not None:
+            # Wait for any in-flight Phase B Git merge to finish before reading or settling.
+            async with self._company.workspace_git_lock:
+                pass
+            with self._company.db.read_tx() as tx:
+                pre_task = tx.fetchone("SELECT * FROM tasks WHERE task_id = ?", (tid,))
+        with self._company.db.read_tx() as tx:
             can_chk = _can_checkpoint_active_session_tx(
                 tx, mode=spec.mode, session_id=sid, task=pre_task, start_sha=start_sha
             )
@@ -940,8 +973,27 @@ class Scheduler:
 
     async def _run_loop(self) -> None:
         while not self._stop_event.is_set():
-            with contextlib.suppress(SourdoughError, OSError, RuntimeError, ValueError):
+            try:
                 await self.tick_once()
+                self._last_tick_error = None
+            except (DatabaseError, SourdoughError, OSError, RuntimeError, ValueError) as exc:
+                safe_err = self._company.scrubber.scrub_text(str(exc))[:240]
+                err_key = safe_err or exc.__class__.__name__
+                if err_key != self._last_tick_error:
+                    self._last_tick_error = err_key
+                    _LOGGER.warning("Scheduler tick failed: %s", err_key)
+                    with contextlib.suppress(DatabaseError, SourdoughError, OSError, RuntimeError):
+                        now = now_utc_str(self._company.clock)
+                        with self._company.db.write_tx() as tx:
+                            tr.record_dedup_system_finding_tx(
+                                self._company,
+                                tx,
+                                dedup_key="scheduler:tick_error",
+                                severity="warning",
+                                title="Scheduler tick encountered an error",
+                                summary=err_key,
+                                now=now,
+                            )
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._stop_event.wait(), timeout=self._tick_interval)
 

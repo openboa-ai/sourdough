@@ -360,6 +360,15 @@ class GitWorkspace:
                 == 0
             ):
                 raise ConflictError("workspace_exists", "workspace.git is already initialized.")
+            obj_dir = self._bare_dir / "objects"
+            has_objects = obj_dir.is_dir() and any(
+                p.is_file() for p in obj_dir.rglob("*") if p.name not in {".gitkeep"}
+            )
+            if has_objects:
+                raise InvariantError(
+                    "corrupt_workspace",
+                    "workspace.git contains git objects without refs/heads/main; refusing wipe.",
+                )
             shutil.rmtree(self._bare_dir, ignore_errors=True)
         tmp_bare = self._company_dir / f".workspace.git.init.{uuid.uuid4().hex[:12]}"
         staging = self._new_staging_dir("init")
@@ -526,7 +535,7 @@ class GitWorkspace:
         try:
             self._clone_bare_at(staging, b_sha)
             _mirror_files_into_staging(staging, files)
-            _run_git_ok(["add", "-A", "--force", "--", "."], cwd=staging)
+            _run_git_ok(["add", "-A", "--", "."], cwd=staging)
             if not _run_git_ok(["status", "--porcelain"], cwd=staging):
                 changed_vs_main = self.list_changed_paths(self.main_sha(), b_sha)
                 return StagedSnapshot(

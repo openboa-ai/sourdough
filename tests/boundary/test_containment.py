@@ -226,3 +226,16 @@ async def test_containment_host_sandbox_and_oci_argv(tmp_path: pathlib.Path) -> 
         assert "-e" in argv
         assert "SOURDOUGH_MCP_TOKEN" in argv
         assert all("super-secret-tok" not in arg for arg in argv)
+
+
+async def test_oci_reap_orphans_fails_honestly_when_docker_errors(
+    tmp_path: pathlib.Path,
+) -> None:
+    fake_docker = tmp_path / "fake-docker"
+    fake_docker.write_text("#!/bin/sh\necho 'daemon unreachable' >&2\nexit 1\n", encoding="utf-8")
+    fake_docker.chmod(0o755)
+    oci = OciSandboxProvider(
+        company_id="cmp_reap_err", image="sourdough-agent:test", docker_bin=str(fake_docker)
+    )
+    with pytest.raises(InvariantError, match="daemon unreachable"):
+        await oci.reap_orphans()

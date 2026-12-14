@@ -11,7 +11,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 from sourdough.kernel.clock import format_utc
-from sourdough.kernel.errors import NotFoundError, SourdoughError, ValidationError
+from sourdough.kernel.errors import InvariantError, NotFoundError, SourdoughError, ValidationError
 from sourdough.os.validators import (
     cron_matches_date,
     parse_cron_field,
@@ -186,6 +186,9 @@ def has_required_finding_tx(
 
 def wake_ready_parents(company: CompanyService, now: str) -> int:
     """Keyset-paginated wakeup of all `waiting_children` parents with zero open children."""
+    with company.db.read_tx() as rtx:
+        if rtx.fetchone("SELECT 1 FROM tasks WHERE status = 'waiting_children' LIMIT 1") is None:
+            return 0
     woken, cursor = 0, ""
     while True:
         with company.db.write_tx() as tx:
@@ -280,23 +283,27 @@ def compute_next_cron_utc(expr: str, after_utc: datetime) -> datetime:
 
 
 def coerce_task_mode(raw: object) -> TaskMode:
-    """Narrow raw DB/template mode value into `TaskMode`."""
+    """Strictly narrow persisted task mode into `TaskMode` (fail closed on corruption)."""
+    if raw == "standard":
+        return "standard"
     if raw == "review":
         return "review"
     if raw == "blind_research":
         return "blind_research"
-    return "standard"
+    raise InvariantError("invalid_persisted_mode", f"Unexpected task mode: {raw!r}")
 
 
 def coerce_harness_kind(raw: object) -> HarnessKind:
-    """Narrow raw DB harness string into `HarnessKind`."""
+    """Strictly narrow persisted agent harness into `HarnessKind` (fail closed on corruption)."""
     if raw == "codex":
         return "codex"
     if raw == "claude":
         return "claude"
     if raw == "gemini":
         return "gemini"
-    return "scripted"
+    if raw == "scripted":
+        return "scripted"
+    raise InvariantError("invalid_persisted_harness", f"Unexpected agent harness: {raw!r}")
 
 
 def count_open_children_tx(tx: SqlTx, task_id: str) -> int:
@@ -401,22 +408,9 @@ def notify_parent_on_child_terminal_tx(
     now: str,
 ) -> str | None:
     """Append child completion to parent `updates_json` and wake parent when zero children open."""
-    parent_id = child_row.get("parent_task_id")
-    if not isinstance(parent_id, str) or not parent_id:
-        return None
-    parent = tx.fetchone("SELECT task_id, status FROM tasks WHERE task_id = ?", (parent_id,))
-    if parent is None:
-        return None
-    note = f"Child task {child_row['task_id']} ({child_row['mode']}) -> {outcome_text}"
-    company.append_task_update(tx, task_id=parent_id, source="child_task", text=note)
-    if parent["status"] == "waiting_children" and count_open_children_tx(tx, parent_id) == 0:
-        tx.execute(
-            "UPDATE tasks SET status = 'queued', updated_at = ? "
-            "WHERE task_id = ? AND status = 'waiting_children'",
-            (now, parent_id),
-        )
-        return parent_id
-    return None
+    return company.notify_parent_task_tx(
+        tx, child_row=child_row, outcome_text=outcome_text, now=now
+    )
 
 
 def record_trigger_failure_tx(
@@ -436,13 +430,14 @@ def record_trigger_failure_tx(
         (fails, disable, now, trigger_id),
     )
     if disable:
+        safe_reason = company.scrubber.scrub_text(reason)
         record_dedup_system_finding_tx(
             company,
             tx,
             dedup_key=f"trigger_circuit:{trigger_id}",
             severity="warning",
             title=f"Trigger {trigger_id} circuit breaker tripped",
-            summary=f"Disabled after {fails} consecutive failures: {reason}",
+            summary=f"Disabled after {fails} consecutive failures: {safe_reason}",
             now=now,
         )
 
