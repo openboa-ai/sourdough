@@ -75,9 +75,16 @@ class _SettleCtx:
 
 
 def _can_checkpoint_active_session_tx(
-    tx: ReadSqlTx, *, session_id: str, task: Mapping[str, object], start_sha: str
+    tx: ReadSqlTx,
+    *,
+    mode: object,
+    session_id: str,
+    task: Mapping[str, object] | None,
+    start_sha: str,
 ) -> bool:
     """True if this active standard session owns unsubmitted WIP (incl. resolved decision)."""
+    if mode != "standard" or task is None:
+        return False
     tid, t_st = str(task["task_id"]), str(task["status"])
     if tr.should_checkpoint_standard_tx(tx, tid, t_st):
         return True
@@ -295,12 +302,16 @@ class Scheduler:
                 self._schedule_bg_cancel(sid, r_task)
 
     async def _recover_one_orphan(self, orow: dict[str, object], now: str) -> int:
-        sid, tid = str(orow["session_id"]), str(orow["task_id"])
+        sid, tid, base_ref = (
+            str(orow["session_id"]),
+            str(orow["task_id"]),
+            str(orow["base_sha"] or ""),
+        )
         clone_dir = self._company.git_ws.clones_root / sid
-        base_ref = str(orow["base_sha"] or "")
         with self._company.db.read_tx() as rtx:
-            can_chk = orow["mode"] == "standard" and tr.should_checkpoint_standard_tx(
-                rtx, tid, str(orow["task_status"])
+            t_pre = rtx.fetchone("SELECT * FROM tasks WHERE task_id = ?", (tid,))
+            can_chk = _can_checkpoint_active_session_tx(
+                rtx, mode=orow["mode"], session_id=sid, task=t_pre, start_sha=base_ref
             )
         chk_sha, chk_err = None, None
         if can_chk and base_ref and clone_dir.exists():
@@ -313,6 +324,10 @@ class Scheduler:
                 summary="crash checkpoint",
             )
         with self._company.db.write_tx() as tx:
+            trow = tx.fetchone("SELECT * FROM tasks WHERE task_id = ?", (tid,))
+            can_adopt = _can_checkpoint_active_session_tx(
+                tx, mode=orow["mode"], session_id=sid, task=trow, start_sha=base_ref
+            )
             cur = tx.execute(
                 "UPDATE sessions SET status = 'interrupted', finished_at = ?, "
                 f"cost_basis = {tr.CRASH_COST_BASIS_SQL} "
@@ -321,7 +336,6 @@ class Scheduler:
             )
             if cur.rowcount != 1:
                 return 0
-            trow = tx.fetchone("SELECT status FROM tasks WHERE task_id = ?", (tid,))
             t_status = str(trow["status"]) if trow is not None else "done"
             if t_status == "running":
                 nxt = "waiting_children" if tr.count_open_children_tx(tx, tid) > 0 else "queued"
@@ -331,13 +345,13 @@ class Scheduler:
                     "WHERE task_id = ? AND status = 'running'",
                     (nxt, chk_sha, chk_sha, now, tid),
                 )
-            elif chk_sha is not None and tr.should_checkpoint_standard_tx(tx, tid, t_status):
+            elif can_adopt and chk_sha is not None:
                 tx.execute(
                     "UPDATE tasks SET base_sha = ?, head_sha = ?, updated_at = ? "
-                    "WHERE task_id = ? AND status = 'blocked_proposal'",
-                    (chk_sha, chk_sha, now, tid),
+                    "WHERE task_id = ? AND status = ?",
+                    (chk_sha, chk_sha, now, tid, t_status),
                 )
-            if chk_err is not None and tr.should_checkpoint_standard_tx(tx, tid, t_status):
+            if can_adopt and chk_err is not None:
                 self._company.append_task_update(
                     tx, task_id=tid, source="system", text=f"Crash checkpoint failed: {chk_err}"
                 )
@@ -693,12 +707,8 @@ class Scheduler:
         sid, tid = spec.session_id, spec.task_id
         with self._company.db.read_tx() as tx:
             pre_task = tx.fetchone("SELECT * FROM tasks WHERE task_id = ?", (tid,))
-            can_chk = (
-                spec.mode == "standard"
-                and pre_task is not None
-                and _can_checkpoint_active_session_tx(
-                    tx, session_id=sid, task=pre_task, start_sha=start_sha
-                )
+            can_chk = _can_checkpoint_active_session_tx(
+                tx, mode=spec.mode, session_id=sid, task=pre_task, start_sha=start_sha
             )
         chk_sha, chk_err = None, None
         if can_chk and clone_dir and start_sha:
@@ -718,8 +728,8 @@ class Scheduler:
             if task is None:
                 return
             t_st = str(task["status"])
-            if spec.mode == "standard" and _can_checkpoint_active_session_tx(
-                tx, session_id=sid, task=task, start_sha=start_sha
+            if _can_checkpoint_active_session_tx(
+                tx, mode=spec.mode, session_id=sid, task=task, start_sha=start_sha
             ):
                 if chk_sha is not None:
                     tx.execute(

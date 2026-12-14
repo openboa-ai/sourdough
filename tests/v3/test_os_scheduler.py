@@ -972,6 +972,59 @@ async def _assert_shielded_clone_cancel(sched: Scheduler, monkeypatch: pytest.Mo
     assert all(not c.exists() for c in created_clone)
 
 
+async def _assert_startup_recovery_preserves_resolved_decision_wip(
+    svc: CompanyService,
+    props: ProposalService,
+    sched: Scheduler,
+    *,
+    agent_id: str,
+    now: str,
+) -> None:
+    base = svc.git_ws.main_sha()
+    with svc.db.write_tx() as tx:
+        tx.execute(
+            "INSERT INTO tasks (task_id, agent_id, mode, priority, depth, title, instructions, "
+            "base_sha, status, created_at, updated_at) "
+            "VALUES ('tsk_crash_dec', ?, 'standard', 1, 0, 'CrashDec', 'I', ?, 'running', ?, ?)",
+            (agent_id, base, now, now),
+        )
+        tx.execute(
+            "INSERT INTO sessions (session_id, task_id, agent_id, harness, model, mode, status, "
+            "started_at, cost_basis, log_path) VALUES "
+            "('ses_crash_dec', 'tsk_crash_dec', ?, 'scripted', 'm1', 'standard', 'running', ?, "
+            "'unknown_killed', '/tmp/cd.jsonl')",
+            (agent_id, now),
+        )
+    cdir = svc.git_ws.prepare_worker_clone("ses_crash_dec", mode="standard", ref_sha=base)
+    (cdir / "src").mkdir(exist_ok=True)
+    (cdir / "src" / "crash_wip.txt").write_text("survived crash after approval\n", encoding="utf-8")
+    dec = props.request_decision(
+        session_id="ses_crash_dec",
+        task_id="tsk_crash_dec",
+        agent_id=agent_id,
+        title="Approve before crash",
+        summary="Proceed?",
+    )
+    await props.resolve_proposal(
+        proposal_id=str(dec["proposal_id"]),
+        action="approve",
+        expected_payload_sha256=str(dec["payload_sha256"]),
+    )
+    # Process crashes BEFORE session settles: recover_on_startup MUST checkpoint & adopt WIP!
+    rec = await sched.recover_on_startup()
+    assert rec["interrupted_sessions"] == 1
+    assert not cdir.exists()
+    with svc.db.read_tx() as rtx:
+        trow = rtx.fetchone("SELECT status, base_sha FROM tasks WHERE task_id = 'tsk_crash_dec'")
+    assert trow is not None
+    assert trow["status"] == "queued"
+    new_sha = str(trow["base_sha"])
+    assert new_sha != base
+    assert svc.git_ws.read_file_at_ref(new_sha, "src/crash_wip.txt") == (
+        "survived crash after approval\n"
+    )
+
+
 async def test_scheduler_pause_order_multi_budget_clone_cancel_post_submit_and_decision_wip(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1159,6 +1212,10 @@ async def test_scheduler_pause_order_multi_budget_clone_cancel_post_submit_and_d
 
         # 3: Shielded clone preparation awaits thread and cleans up clone dir on mid-prep cancel.
         await _assert_shielded_clone_cancel(sched, monkeypatch)
+        # 6: Startup crash recovery preserves WIP after an early-resolved decision proposal.
+        await _assert_startup_recovery_preserves_resolved_decision_wip(
+            svc, props, sched, agent_id=a1_id, now=now
+        )
     finally:
         gw.close()
         db.close()
