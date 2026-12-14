@@ -364,6 +364,12 @@ class _UsageAccumulator:
         thoughts = _nonneg_int(
             usage.get("thoughts_tokens") or usage.get("thinking_tokens") or usage.get("thoughts")
         )
+        if thoughts is None and self.harness == "gemini":
+            total_tok = _nonneg_int(usage.get("total_tokens"))
+            if total_tok is not None and inp is not None and out is not None:
+                rem = total_tok - inp - out
+                if rem > 0:
+                    thoughts = rem
         cached = _nonneg_int(usage.get("cached_input_tokens") or usage.get("cached"))
         if cached is None:
             details = usage.get("input_tokens_details") or usage.get("prompt_tokens_details")
@@ -786,9 +792,7 @@ class SubprocessHarnessWorker:
                 await asyncio.shield(self._terminate_resources(proc, cname))
             raise
         finally:
-            if not terminated and (
-                killed or timed_out or (proc is not None and proc.returncode is None)
-            ):
+            if not terminated and (proc is not None or cname is not None):
                 terminated = True
                 await asyncio.shield(self._terminate_resources(proc, cname))
             self._active_procs.pop(request.session_id, None)

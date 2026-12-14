@@ -346,6 +346,19 @@ async def test_surviving_child_killed_and_per_request_long_context_pricing(
     assert codex_acc.input_tokens == 400_000
     assert codex_acc.cost_micros == 2 * single_cost
 
+    # Gemini total_tokens remainder recovers thinking tokens without double-counting.
+    gem_acc = _UsageAccumulator("gemini", model="gemini-2.5-pro")
+    gem_acc.ingest_line(
+        json.dumps(
+            {
+                "type": "result",
+                "stats": {"input_tokens": 900, "output_tokens": 40, "total_tokens": 1_540},
+            }
+        )
+    )
+    assert gem_acc.output_tokens == 640
+    assert gem_acc.cost_micros == 7_413
+
     # 2. Exited parent + surviving child holding stdout: both timeout and kill_session reap PGID.
     clone_dir = tmp_path / "clone_pg"
     clone_dir.mkdir()
@@ -425,3 +438,51 @@ async def test_surviving_child_killed_and_per_request_long_context_pricing(
     await asyncio.sleep(0.1)
     with pytest.raises(ProcessLookupError):
         os.kill(child_pid_kill, 0)
+
+    # 3. Normal completion with detached background child (redirected stdio) also reaps PGID.
+    pid_file.unlink()
+
+    class _DetachedChildSandbox:
+        def wrap_command(
+            self,
+            *,
+            work_dir: pathlib.Path,
+            command: Sequence[str],
+            allow_network: bool,
+            writable: bool,
+            extra_ro_paths: Sequence[pathlib.Path] = (),
+        ) -> list[str]:
+            _ = (work_dir, command, allow_network, writable, extra_ro_paths)
+            code = (
+                "import pathlib, subprocess, sys; "
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+                "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8')"
+            )
+            return [sys.executable, "-c", code]
+
+    worker_det = SubprocessHarnessWorker(
+        scrubber=SecretScrubber(), host_sandbox=_DetachedChildSandbox()
+    )
+    det_req = WorkerSessionRequest(
+        session_id="ses_pg_normal",
+        task_id="tsk_1",
+        agent_id="agt_1",
+        harness="codex",
+        model="gpt-5.6-luna",
+        mode="standard",
+        clone_dir=str(clone_dir),
+        log_path=str(tmp_path / "pg_det.jsonl"),
+        prompt="hi",
+        mcp_url="http://127.0.0.1:4311/mcp",
+        mcp_token="a" * 64,
+        allowed_mcp_tools=("sourdough_submit",),
+        timeout_seconds=15,
+    )
+    res_det = await worker_det.run_session(det_req)
+    assert res_det.exit_code == 0
+    assert res_det.killed is False
+    child_pid_det = int(pid_file.read_text(encoding="utf-8"))
+    await asyncio.sleep(0.1)
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid_det, 0)
