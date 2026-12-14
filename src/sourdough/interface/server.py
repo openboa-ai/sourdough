@@ -11,6 +11,7 @@ import os
 import pathlib
 import signal
 import socket
+import urllib.parse
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -92,7 +93,7 @@ def _validate_port(port: int, *, label: str) -> int:
     return port
 
 
-def _validate_worker_host(host: str) -> str:
+def _validate_worker_host(host: str, *, require_non_loopback: bool = False) -> str:
     raw = host.strip()
     try:
         ip = ipaddress.IPv4Address(raw)
@@ -109,6 +110,12 @@ def _validate_worker_host(host: str) -> str:
         raise ValidationError(
             "invalid_worker_host",
             "worker_host must be a loopback, private, or link-local IPv4 address.",
+        )
+    if require_non_loopback and ip.is_loopback:
+        raise ValidationError(
+            "oci_worker_host_loopback",
+            "OCI sandbox mode requires a container-reachable private/link-local --worker-host "
+            "IPv4 address (e.g., Docker bridge IP on the internal network), not loopback.",
         )
     return str(ip)
 
@@ -165,6 +172,13 @@ def build_runtime(
         is_production=is_prod,
         oci_image=oci_image,
     )
+    if oci_sb is not None:
+        w_hostname = (urllib.parse.urlsplit(worker_url).hostname or "").strip().lower()
+        if w_hostname in {"", "localhost", "127.0.0.1", "::1"}:
+            raise ValidationError(
+                "oci_worker_host_loopback",
+                "OCI sandbox mode requires a container-reachable non-loopback worker_url.",
+            )
     clk: Clock = clock if clock is not None else SystemClock()
     ids = Uuid7IdGenerator(clk)
     db = CompanyDatabase(resolved_dir)
@@ -315,9 +329,11 @@ async def serve_company(
     log_level: str = "warning",
 ) -> None:
     """Bind Control (`127.0.0.1`) & Worker sockets, run `start == recover`, and serve until stop."""
+    is_prod = _is_production_env(explicit=production)
+    uses_oci = sandbox_mode == "oci" or (sandbox_mode == "auto" and is_prod)
     c_req = _validate_port(control_port, label="control_port")
     w_req = _validate_port(worker_port, label="worker_port")
-    w_host = _validate_worker_host(worker_host)
+    w_host = _validate_worker_host(worker_host, require_non_loopback=uses_oci)
     ctrl_sock, c_port = _bind_tcp_socket("127.0.0.1", c_req)
     try:
         work_sock, w_port = _bind_tcp_socket(w_host, w_req)
@@ -351,6 +367,7 @@ async def serve_company(
                 lifespan="off",
                 proxy_headers=False,
                 server_header=False,
+                timeout_graceful_shutdown=3,
             )
         )
         work_srv = _NoSignalUvicornServer(
@@ -362,10 +379,12 @@ async def serve_company(
                 lifespan="off",
                 proxy_headers=False,
                 server_header=False,
+                timeout_graceful_shutdown=3,
             )
         )
 
         def _request_stop() -> None:
+            runtime.event_hub.close_all()
             ctrl_srv.should_exit = True
             work_srv.should_exit = True
 

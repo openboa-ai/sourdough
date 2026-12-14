@@ -392,18 +392,25 @@ class EventHub:
         """Initialize bounded subscriber registry."""
         self._max_subscribers = max_subscribers
         self._lock = threading.RLock()
+        self._closed = False
         self._subs: set[
-            tuple[asyncio.AbstractEventLoop, asyncio.Queue[tuple[str, dict[str, object]]]]
+            tuple[asyncio.AbstractEventLoop, asyncio.Queue[tuple[str, dict[str, object]] | None]]
         ] = set()
 
     def subscribe(
         self,
-    ) -> tuple[asyncio.AbstractEventLoop, asyncio.Queue[tuple[str, dict[str, object]]]]:
-        """Register one SSE subscriber queue failing closed when subscriber cap is reached."""
+    ) -> tuple[asyncio.AbstractEventLoop, asyncio.Queue[tuple[str, dict[str, object]] | None]]:
+        """Register one SSE subscriber queue failing closed when cap reached or shutting down."""
         loop = asyncio.get_running_loop()
-        q: asyncio.Queue[tuple[str, dict[str, object]]] = asyncio.Queue(maxsize=SSE_QUEUE_SIZE)
+        q: asyncio.Queue[tuple[str, dict[str, object]] | None] = asyncio.Queue(
+            maxsize=SSE_QUEUE_SIZE
+        )
         entry = (loop, q)
         with self._lock:
+            if self._closed:
+                raise SourdoughError(
+                    "server_shutting_down", "Server is shutting down.", http_status=503
+                )
             if len(self._subs) >= self._max_subscribers:
                 raise SourdoughError(
                     "too_many_sse_clients",
@@ -414,25 +421,40 @@ class EventHub:
         return entry
 
     def unsubscribe(
-        self, entry: tuple[asyncio.AbstractEventLoop, asyncio.Queue[tuple[str, dict[str, object]]]]
+        self,
+        entry: tuple[
+            asyncio.AbstractEventLoop, asyncio.Queue[tuple[str, dict[str, object]] | None]
+        ],
     ) -> None:
         """Remove one SSE subscriber queue."""
         with self._lock:
             self._subs.discard(entry)
 
+    def close_all(self) -> None:
+        """Mark hub closed and terminate all active SSE subscriber streams immediately."""
+        with self._lock:
+            self._closed = True
+            targets = list(self._subs)
+        for loop, q in targets:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._push_drop_oldest, q, None)
+
     def publish(self, event_type: str, payload: dict[str, object]) -> None:
         """Deliver one event thread-safely, dropping oldest item on slow subscribers."""
         safe_ev = sanitize_sse_event_name(event_type)
         with self._lock:
+            if self._closed:
+                return
             targets = list(self._subs)
-        item = (safe_ev, dict(payload))
+        item: tuple[str, dict[str, object]] = (safe_ev, dict(payload))
         for loop, q in targets:
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(self._push_drop_oldest, q, item)
 
     @staticmethod
     def _push_drop_oldest(
-        q: asyncio.Queue[tuple[str, dict[str, object]]], item: tuple[str, dict[str, object]]
+        q: asyncio.Queue[tuple[str, dict[str, object]] | None],
+        item: tuple[str, dict[str, object]] | None,
     ) -> None:
         if q.full():
             with contextlib.suppress(asyncio.QueueEmpty):

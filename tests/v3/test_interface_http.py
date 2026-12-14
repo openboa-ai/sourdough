@@ -528,7 +528,9 @@ async def test_control_and_worker_plane_security_crud_mcp_undo_and_sse(
                 hub.subscribe()
             assert cap_exc.value.http_status == 429
             hub.publish("task.done\r\nevent: forged", {"val": "ok"})
-            ev_name, ev_payload = await asyncio.wait_for(e1[1].get(), timeout=2.0)
+            ev_item = await asyncio.wait_for(e1[1].get(), timeout=2.0)
+            assert ev_item is not None
+            ev_name, ev_payload = ev_item
             assert "\n" not in ev_name
             assert "\r" not in ev_name
             assert ev_payload == {"val": "ok"}

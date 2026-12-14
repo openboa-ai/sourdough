@@ -93,7 +93,7 @@ def test_production_env_rejects_host_os_sandbox_without_mutating_disk(
 
 
 async def test_server_rejects_wildcard_or_public_worker_host_and_invalid_ports(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     target_dir = tmp_path / "bad_bind"
     for bad_host in ("0.0.0.0", "8.8.8.8", "localhost", "224.0.0.1"):
@@ -103,6 +103,23 @@ async def test_server_rejects_wildcard_or_public_worker_host_and_invalid_ports(
     with pytest.raises(ValidationError) as exc_p:
         await serve_company(target_dir, control_port=70000, sandbox_mode="host")
     assert exc_p.value.code == "invalid_port"
+    # OCI mode (explicit or ENV=production + auto) MUST refuse loopback worker_host/worker_url!
+    with pytest.raises(ValidationError) as exc_oci:
+        await serve_company(target_dir, worker_host="127.0.0.1", sandbox_mode="oci")
+    assert exc_oci.value.code == "oci_worker_host_loopback"
+    monkeypatch.setenv("ENV", "production")
+    with pytest.raises(ValidationError) as exc_prod_oci:
+        await serve_company(target_dir, worker_host="127.0.0.1", sandbox_mode="auto")
+    assert exc_prod_oci.value.code == "oci_worker_host_loopback"
+    with pytest.raises(ValidationError) as exc_rt_oci:
+        build_runtime(
+            target_dir,
+            control_url="http://127.0.0.1:4310",
+            worker_url="http://127.0.0.1:4311",
+            sandbox_mode="auto",
+        )
+    assert exc_rt_oci.value.code == "oci_worker_host_loopback"
+    assert srv_mod._validate_worker_host("172.18.0.1", require_non_loopback=True) == "172.18.0.1"
     assert not target_dir.exists()
 
 
@@ -309,11 +326,14 @@ async def test_live_dual_listener_server_signal_cleanup_and_full_cli_roundtrip(
     loop = asyncio.get_running_loop()
     added_sigs: list[signal.Signals] = []
     removed_sigs: list[signal.Signals] = []
+    sig_callbacks: dict[signal.Signals, Callable[..., object]] = {}
     orig_add = loop.add_signal_handler
     orig_remove = loop.remove_signal_handler
 
     def _spy_add(sig: int, callback: Callable[..., object], *args: object) -> None:
-        added_sigs.append(signal.Signals(sig))
+        s = signal.Signals(sig)
+        added_sigs.append(s)
+        sig_callbacks[s] = callback
         orig_add(sig, callback, *args)
 
     def _spy_remove(sig: int) -> bool:
@@ -482,8 +502,27 @@ async def test_live_dual_listener_server_signal_cleanup_and_full_cli_roundtrip(
         events = aud_out["audit"]
         assert isinstance(events, list)
         assert len(events) >= 5
+
+        # Connected SSE stream MUST terminate promptly on SIGTERM so serve_company exits cleanly!
+        token = (tmp_path / "host.token").read_text(encoding="ascii").strip()
+        async with (
+            httpx.AsyncClient(timeout=5.0, trust_env=False) as sse_cli,
+            sse_cli.stream(
+                "GET",
+                f"http://127.0.0.1:{c_port}/api/v1/events",
+                headers={"Authorization": f"Bearer {token}"},
+            ) as sse_resp,
+        ):
+            assert sse_resp.status_code == 200
+            lines_iter = sse_resp.aiter_lines()
+            first_line = await asyncio.wait_for(lines_iter.__anext__(), timeout=2.0)
+            assert first_line == "event: connected"
+            # Trigger graceful SIGTERM handler while SSE client is still open!
+            sig_callbacks[signal.SIGTERM]()
+            await asyncio.wait_for(srv_task, timeout=4.0)
     finally:
-        srv_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await srv_task
+        if not srv_task.done():
+            srv_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await srv_task
     assert set(added_sigs) == set(removed_sigs)

@@ -123,9 +123,10 @@ async def test_worker_plane_isolation_auth_mcp_and_llm_proxy_guards(
     hub = EventHub(max_subscribers=1)
     sub1 = hub.subscribe()
     hub.publish("ping", {"ok": True})
-    ev_name, ev_body = await asyncio.wait_for(sub1[1].get(), timeout=1.0)
-    assert ev_name == "ping"
-    assert ev_body == {"ok": True}
+    ev_item = await asyncio.wait_for(sub1[1].get(), timeout=1.0)
+    assert ev_item == ("ping", {"ok": True})
+    hub.close_all()
+    assert await asyncio.wait_for(sub1[1].get(), timeout=1.0) is None
     hub.unsubscribe(sub1)
     clock = FixedClock(datetime(2026, 7, 1, 10, 0, 0, tzinfo=UTC))
     ids = Uuid7IdGenerator(clock)
