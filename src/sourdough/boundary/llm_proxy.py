@@ -21,7 +21,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from sourdough.boundary.db import DatabaseError
-from sourdough.boundary.secrets import SecretScrubber
+from sourdough.boundary.secrets import REDACTED_TOKEN, SecretScrubber
 from sourdough.kernel.errors import (
     AuthError,
     BadGatewayError,
@@ -532,6 +532,43 @@ def _extract_json_body_usage(
         )
         ok = ok and not (counts.unk or dg)
     return counts, ok
+
+
+_PEM_BEGIN_RE: Final[re.Pattern[str]] = re.compile(
+    r"-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY(?: BLOCK)?-----"
+)
+_PEM_END_RE: Final[re.Pattern[str]] = re.compile(
+    r"-----END [A-Z0-9 ]{0,32}PRIVATE KEY(?: BLOCK)?-----"
+)
+
+
+class _SseFrameScrubber:
+    """Stateful cross-frame SSE scrubber preserving PEM private-key redaction across events."""
+
+    def __init__(self, base_scrubber: SecretScrubber, api_scrubber: SecretScrubber) -> None:
+        self._base = base_scrubber
+        self._api = api_scrubber
+        self._in_pem = False
+
+    def scrub_frame(self, frame_bytes: bytes) -> bytes:
+        text = frame_bytes.decode("latin-1")
+        sep = "\r\n\r\n" if text.endswith("\r\n\r\n") else "\n\n" if text.endswith("\n\n") else ""
+        body = text[: len(text) - len(sep)]
+        if self._in_pem:
+            end_m = _PEM_END_RE.search(body)
+            if end_m is None:
+                return f": {REDACTED_TOKEN}{sep or '\n\n'}".encode("ascii")
+            body = REDACTED_TOKEN + body[end_m.end() :]
+            self._in_pem = False
+        pos = 0
+        while (begin_m := _PEM_BEGIN_RE.search(body, pos)) is not None:
+            end_m = _PEM_END_RE.search(body, begin_m.end())
+            if end_m is None:
+                self._in_pem = True
+                break
+            pos = end_m.end()
+        scrubbed = self._base.scrub_bytes(self._api.scrub_bytes(body.encode("latin-1")))
+        return scrubbed + sep.encode("latin-1")
 
 
 def _find_sse_separator(buf: bytearray, start: int = 0) -> tuple[int, int] | None:
@@ -1156,6 +1193,7 @@ class LlmBudgetProxy:
         stream_ref: ProxyStream,
     ) -> AsyncIterator[bytes]:
         sse_buf = bytearray()
+        frame_scrubber = _SseFrameScrubber(self._scrubber, api_scrubber)
         async for data in self._iter_decompressed_bounded(resp, decomp):
             scan_start = max(0, len(sse_buf) - 3)
             sse_buf.extend(data)
@@ -1168,13 +1206,13 @@ class LlmBudgetProxy:
                 del sse_buf[: sep + adv]
                 scan_start = 0
                 await meter.observe_sse_block(block_text)
-                yield self._scrub_with(frame_bytes, api_scrubber)
+                yield frame_scrubber.scrub_frame(frame_bytes)
         if sse_buf:
             tail = bytes(sse_buf)
             await meter.observe_sse_block(
                 tail.decode("utf-8", errors="ignore").replace("\r\n", "\n")
             )
-            yield self._scrub_with(tail, api_scrubber)
+            yield frame_scrubber.scrub_frame(tail)
         stream_ref.final_usage = await meter.finalize_sse()
 
     async def _stream_json_response(
@@ -1187,7 +1225,8 @@ class LlmBudgetProxy:
         raw_chunks: list[bytes],
         stream_ref: ProxyStream,
     ) -> AsyncIterator[bytes]:
-        raw_chunks.extend([data async for data in self._iter_decompressed_bounded(resp, decomp)])
+        async for data in self._iter_decompressed_bounded(resp, decomp):
+            raw_chunks += (data,)
         body = b"".join(raw_chunks)
         stream_ref.final_usage = await meter.finalize_json(body)
         if body:

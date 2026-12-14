@@ -85,6 +85,37 @@ def _write_chunked_secret(handler: BaseHTTPRequestHandler) -> None:
         handler.wfile.flush()
 
 
+def _write_multi_frame_pem(handler: BaseHTTPRequestHandler) -> None:
+    pem_hdr = "-----BEGIN " + "RSA PRIVATE KEY-----"
+    pem_ftr = "-----END " + "RSA PRIVATE KEY-----"
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/event-stream")
+    handler.end_headers()
+    frames = (
+        f'data: {{"delta":"hi {pem_hdr}\\nMIIE_PART1_SECRET"}}\n\n',
+        'data: {"delta":"MIIE_PART2_BODY_SECRET"}\n\n',
+        f'data: {{"delta":"MIIE_PART3_SECRET\\n{pem_ftr} after_pem_ok"}}\n\n',
+        (
+            'data: {"type":"response.completed","response":'
+            '{"usage":{"input_tokens":40,"output_tokens":10}}}\n\n'
+        ),
+    )
+    for frame in frames:
+        handler.wfile.write(frame.encode("utf-8"))
+        handler.wfile.flush()
+
+
+def _write_stalled_json(handler: BaseHTTPRequestHandler) -> None:
+    payload = b'{"usage":{"input_tokens":2000,"output_tokens":100}}'
+    handler.send_response(200)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Content-Length", str(len(payload) + 10))
+    handler.end_headers()
+    handler.wfile.write(payload)
+    handler.wfile.flush()
+    time.sleep(1.5)
+
+
 def _write_openai_special(handler: BaseHTTPRequestHandler, req: dict[str, object]) -> bool:
     if req.get("stream_ttfb"):
         handler.send_response(200)
@@ -101,6 +132,12 @@ def _write_openai_special(handler: BaseHTTPRequestHandler, req: dict[str, object
         return True
     if req.get("chunked_secret"):
         _write_chunked_secret(handler)
+        return True
+    if req.get("multi_frame_pem"):
+        _write_multi_frame_pem(handler)
+        return True
+    if req.get("stalled_json"):
+        _write_stalled_json(handler)
         return True
     if req.get("slow_sse"):
         handler.send_response(200)
@@ -742,6 +779,58 @@ async def test_llm_proxy_hardening_regressions(
         assert b"supersecret1234567890abcdef" not in chunked.body
         assert b"MIIEvQIBADANBgkqhkiG9w0" not in chunked.body
         assert REDACTED_TOKEN.encode() in chunked.body
+
+        # Multi-frame SSE PEM private key redacts every intermediate frame across boundaries.
+        pem_sse = await proxy.forward_inference(
+            bearer_token=tok,
+            provider="openai",
+            raw_path="/v1/responses",
+            raw_body=b'{"multi_frame_pem": true}',
+            caller_headers={},
+        )
+        assert b"MIIE_PART1_SECRET" not in pem_sse.body
+        assert b"MIIE_PART2_BODY_SECRET" not in pem_sse.body
+        assert b"MIIE_PART3_SECRET" not in pem_sse.body
+        assert REDACTED_TOKEN.encode() in pem_sse.body
+        assert b"after_pem_ok" in pem_sse.body
+        assert pem_sse.usage is not None
+        assert pem_sse.usage.input_tokens == 40
+        assert pem_sse.usage.output_tokens == 10
+
+        # Stalled non-SSE JSON retains already-received chunks so abort metering records spend.
+        stalled_usage: list[ProxyUsage] = []
+        stall_proxy = LlmBudgetProxy(
+            secret_store=store,
+            scrubber=SecretScrubber(),
+            on_usage=lambda _sid, u: stalled_usage.append(u),
+            http_timeout_seconds=0.25,
+        )
+        try:
+            tok_stall = stall_proxy.issue_token(
+                session_id="ses_stall",
+                task_id="tsk_1",
+                agent_id="agt_1",
+                provider="openai",
+                pinned_model="gpt-6-luna",
+                secret_store_ref="sec_oa",
+                upstream_base_url=base_url,
+            )
+            with pytest.raises(GatewayTimeoutError):
+                await stall_proxy.forward_inference(
+                    bearer_token=tok_stall,
+                    provider="openai",
+                    raw_path="/v1/responses",
+                    raw_body=b'{"stalled_json": true}',
+                    caller_headers={},
+                )
+            assert any(
+                u.input_tokens == 2000
+                and u.output_tokens == 100
+                and u.cost_basis == "partial_proxy"
+                for u in stalled_usage
+            )
+        finally:
+            await stall_proxy.aclose()
 
         # OpenAI prompt_cache_options & prompt_cache_breakpoint fail closed on unsupported TTLs.
         bp_body = (
