@@ -450,7 +450,8 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
     assert sol_12h.usage is not None
     assert sol_12h.usage.cost_micros == 62_500
     assert sol_12h.usage.cost_basis == "exact_proxy"
-    # Long-context tier (>272k on gpt-5.4) applies 2x input and 1.5x output multipliers.
+    # Long-context tier (>272k on gpt-5.4) applies 2x input and 1.5x output multipliers;
+    # Claude 4.6 keeps standard pricing across 1M context and rejects non-global inference_geo.
     assert (
         compute_token_cost_micros(
             model="gpt-5.4",
@@ -460,6 +461,23 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
         )
         == 1_522_500
     )
+    assert (
+        compute_token_cost_micros(
+            model="claude-sonnet-4-6",
+            input_tokens=300_000,
+            cached_input_tokens=0,
+            output_tokens=1_000,
+        )
+        == 915_000
+    )
+    with pytest.raises(PolicyDeniedError):
+        await proxy.forward_inference(
+            bearer_token=tok_an,
+            provider="anthropic",
+            raw_path="/v1/messages",
+            raw_body=b'{"inference_geo":"us","messages":[]}',
+            caller_headers={},
+        )
 
     # Real-time streaming metering triggers budget revocation before EOF (no double charge).
     live_deltas: list[ProxyUsage] = []

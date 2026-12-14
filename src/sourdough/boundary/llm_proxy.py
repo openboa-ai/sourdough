@@ -54,8 +54,8 @@ DEFAULT_MODEL_RATES: Final[Mapping[str, ModelRate]] = {
     "gpt-4o-mini": ModelRate(150_000, 75_000, 150_000, 600_000),
     "claude-sonnet-4": ModelRate(3_000_000, 300_000, 3_750_000, 15_000_000, 6_000_000, _LC200),
     "claude-sonnet-4-5": ModelRate(3_000_000, 300_000, 3_750_000, 15_000_000, 6_000_000, _LC200),
-    "claude-sonnet-4-6": ModelRate(3_000_000, 300_000, 3_750_000, 15_000_000, 6_000_000, _LC200),
-    "claude-opus-4-6": ModelRate(5_000_000, 500_000, 6_250_000, 25_000_000, 10_000_000, _LC200),
+    "claude-sonnet-4-6": ModelRate(3_000_000, 300_000, 3_750_000, 15_000_000, 6_000_000),
+    "claude-opus-4-6": ModelRate(5_000_000, 500_000, 6_250_000, 25_000_000, 10_000_000),
     "gemini-2.5-flash": ModelRate(300_000, 30_000, 300_000, 2_500_000),
     "gemini-2.5-pro": ModelRate(1_250_000, 125_000, 1_250_000, 10_000_000, None, _LC200),
     "test-model": ModelRate(100_000, 50_000, 100_000, 200_000),
@@ -732,15 +732,9 @@ class LlmBudgetProxy:
             return
         if provider == "google":
             if any(k not in {"functionDeclarations", "function_declarations"} for k in tool):
-                raise PolicyDeniedError(
-                    "provider_hosted_tool_denied", "Google hosted tools are denied."
-                )
-        else:
-            ttype = tool.get("type")
-            if ttype is not None and ttype not in {"function", "custom"}:
-                raise PolicyDeniedError(
-                    "provider_hosted_tool_denied", f"Hosted tool type {ttype!r} is denied."
-                )
+                raise PolicyDeniedError("provider_hosted_tool_denied", "Google hosted tool denied.")
+        elif (tt := tool.get("type")) not in {None, "function", "custom"}:
+            raise PolicyDeniedError("provider_hosted_tool_denied", f"Hosted tool {tt!r} denied.")
 
     def _reject_hosted_provider_tools(
         self, provider: ProviderName, payload: dict[str, object]
@@ -750,10 +744,14 @@ class LlmBudgetProxy:
                 raise PolicyDeniedError(
                     "provider_hosted_tool_denied", f"Hosted payload field {key!r} is denied."
                 )
-        if provider == "anthropic" and payload.get("speed") not in {None, "standard"}:
-            raise PolicyDeniedError(
-                "unpriced_speed_mode", f"Anthropic speed={payload.get('speed')!r} is unpriced."
-            )
+        if provider == "anthropic":
+            for fld, ok_vals, code in (
+                ("speed", {None, "standard"}, "unpriced_speed_mode"),
+                ("inference_geo", {None, "global"}, "unpriced_inference_geo"),
+                ("service_tier", {None, "standard", "auto"}, "unpriced_service_tier"),
+            ):
+                if payload.get(fld) not in ok_vals:
+                    raise PolicyDeniedError(code, f"Anthropic {fld}={payload.get(fld)!r} unpriced.")
         tools = payload.get("tools")
         if isinstance(tools, list):
             for tool in tools:
