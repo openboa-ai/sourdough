@@ -280,7 +280,8 @@ def _check_method_and_path(
         fnmatch.fnmatchcase(norm_path, _normalize_allow_glob(p)) for p in allowed_paths if p.strip()
     ):
         raise PolicyDeniedError("path_not_allowlisted", f"Path '{norm_path}' denied.")
-    return upper_method, norm_path, query
+    wire_path = f"{norm_path}/" if (raw_part.endswith("/") and norm_path != "/") else norm_path
+    return upper_method, wire_path, query
 
 
 def _validate_header_kv(name: str, value: str) -> tuple[str, str]:
@@ -375,6 +376,83 @@ def _classify_http_status(status_code: int) -> DispatchOutcome:
     if status_code in {408, 429} or status_code >= 500 or status_code < 400:
         return "unknown"
     return "failed"
+
+
+def _parse_mcp_envelope(body_text: str, expected_id: int) -> dict[str, object] | None:
+    stripped = body_text.strip()
+    if not stripped:
+        return None
+    try:
+        parsed = json.loads(stripped)
+        if isinstance(parsed, dict) and parsed.get("id") == expected_id:
+            return parsed
+    except json.JSONDecodeError, RecursionError:
+        pass
+    for block in stripped.replace("\r\n", "\n").split("\n\n"):
+        data_lines = [ln[5:].lstrip() for ln in block.split("\n") if ln.startswith("data:")]
+        if not data_lines:
+            continue
+        try:
+            evt = json.loads("\n".join(data_lines))
+        except json.JSONDecodeError, RecursionError:
+            continue
+        if isinstance(evt, dict) and evt.get("id") == expected_id:
+            return evt
+    return None
+
+
+def _classify_mcp_call_response(resp: OutboundResponse, expected_id: int) -> OutboundResponse:
+    if resp.outcome != "succeeded":
+        return resp
+    if resp.truncated:
+        return OutboundResponse(
+            outcome="unknown",
+            status_code=resp.status_code,
+            body_text=resp.body_text,
+            truncated=True,
+            error_code="mcp_truncated_envelope",
+        )
+    env = _parse_mcp_envelope(resp.body_text, expected_id)
+    if env is None or env.get("jsonrpc") != "2.0":
+        return OutboundResponse(
+            outcome="unknown",
+            status_code=resp.status_code,
+            body_text=resp.body_text,
+            error_code="mcp_malformed_envelope",
+        )
+    if "error" in env and env["error"] is not None:
+        return OutboundResponse(
+            outcome="failed",
+            status_code=resp.status_code,
+            body_text=resp.body_text,
+            error_code="mcp_rpc_error",
+        )
+    result = env.get("result")
+    if not isinstance(result, dict):
+        return OutboundResponse(
+            outcome="unknown",
+            status_code=resp.status_code,
+            body_text=resp.body_text,
+            error_code="mcp_malformed_envelope",
+        )
+    if result.get("isError") is True:
+        return OutboundResponse(
+            outcome="failed",
+            status_code=resp.status_code,
+            body_text=resp.body_text,
+            error_code="mcp_tool_error",
+        )
+    return resp
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
+_SCRUB_OVERLAP_BYTES: Final[int] = 4096
 
 
 class OutboundGateway:
@@ -472,26 +550,32 @@ class OutboundGateway:
         enc = resp.headers.get("content-encoding", "").strip().lower()
         if enc and enc != "identity":
             return "", False, "upstream_unsupported_encoding"
+        read_cap = self._max_response_bytes + _SCRUB_OVERLAP_BYTES
         chunks: list[bytes] = []
         total = 0
-        truncated = False
+        exceeded_read_cap = False
         async for chunk in resp.aiter_raw():
             if not chunk:
                 continue
-            rem = self._max_response_bytes - total
+            rem = read_cap - total
             if rem <= 0:
-                truncated = True
+                exceeded_read_cap = True
                 break
             if len(chunk) > rem:
                 chunks.append(chunk[:rem])
-                truncated = True
+                total += rem
+                exceeded_read_cap = True
                 break
             chunks.append(chunk)
             total += len(chunk)
+        truncated = exceeded_read_cap or total > self._max_response_bytes
         raw = b"".join(chunks).decode("utf-8", errors="replace")
-        return self._scrubber.scrub_text(raw), truncated, None
+        scrubbed = self._scrubber.scrub_text(raw)
+        if truncated:
+            scrubbed = _truncate_utf8_bytes(scrubbed, self._max_response_bytes)
+        return scrubbed, truncated, None
 
-    async def dispatch_http(
+    async def _dispatch_http_raw(
         self,
         *,
         base_url: str,
@@ -504,8 +588,7 @@ class OutboundGateway:
         caller_headers: Mapping[str, str] | None = None,
         secret_value: str | None = None,
         auth_injection: Mapping[str, object] | None = None,
-    ) -> OutboundResponse:
-        """Execute one SSRF-pinned HTTP call (`follow_redirects=False`) under a hard deadline."""
+    ) -> tuple[OutboundResponse, dict[str, str]]:
         upper_method, target = await self.resolve_and_pin(
             base_url=base_url,
             req_path=path,
@@ -541,30 +624,75 @@ class OutboundGateway:
                     extensions=ext,
                 ) as resp,
             ):
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
                 body_text, truncated, enc_err = await self._stream_raw_bounded(resp)
                 if enc_err is not None:
-                    return OutboundResponse(
-                        outcome="unknown",
-                        status_code=resp.status_code,
-                        body_text="",
-                        error_code=enc_err,
+                    return (
+                        OutboundResponse(
+                            outcome="unknown",
+                            status_code=resp.status_code,
+                            body_text="",
+                            error_code=enc_err,
+                        ),
+                        resp_headers,
                     )
-                return OutboundResponse(
-                    outcome=_classify_http_status(resp.status_code),
-                    status_code=resp.status_code,
-                    body_text=body_text,
-                    truncated=truncated,
+                return (
+                    OutboundResponse(
+                        outcome=_classify_http_status(resp.status_code),
+                        status_code=resp.status_code,
+                        body_text=body_text,
+                        truncated=truncated,
+                    ),
+                    resp_headers,
                 )
         except httpx.InvalidURL as exc:
             raise ValidationError("invalid_url", "Invalid outbound URL.") from exc
         except httpx.TimeoutException, TimeoutError:
-            return OutboundResponse(
-                outcome="unknown", status_code=None, body_text="", error_code="upstream_timeout"
+            return (
+                OutboundResponse(
+                    outcome="unknown", status_code=None, body_text="", error_code="upstream_timeout"
+                ),
+                {},
             )
         except httpx.HTTPError, httpx.StreamError:
-            return OutboundResponse(
-                outcome="unknown", status_code=None, body_text="", error_code="upstream_transport"
+            return (
+                OutboundResponse(
+                    outcome="unknown",
+                    status_code=None,
+                    body_text="",
+                    error_code="upstream_transport",
+                ),
+                {},
             )
+
+    async def dispatch_http(
+        self,
+        *,
+        base_url: str,
+        method: str,
+        path: str,
+        allowed_hosts: Sequence[str],
+        allowed_methods: Sequence[str],
+        allowed_paths: Sequence[str],
+        body: object | None = None,
+        caller_headers: Mapping[str, str] | None = None,
+        secret_value: str | None = None,
+        auth_injection: Mapping[str, object] | None = None,
+    ) -> OutboundResponse:
+        """Execute one SSRF-pinned HTTP call (`follow_redirects=False`) under a hard deadline."""
+        resp, _ = await self._dispatch_http_raw(
+            base_url=base_url,
+            method=method,
+            path=path,
+            allowed_hosts=allowed_hosts,
+            allowed_methods=allowed_methods,
+            allowed_paths=allowed_paths,
+            body=body,
+            caller_headers=caller_headers,
+            secret_value=secret_value,
+            auth_injection=auth_injection,
+        )
+        return resp
 
     async def dispatch_mcp_tool(
         self,
@@ -577,24 +705,68 @@ class OutboundGateway:
         secret_value: str | None = None,
         auth_injection: Mapping[str, object] | None = None,
     ) -> OutboundResponse:
-        """Invoke one allowlisted external MCP tool over SSRF-pinned Streamable HTTP JSON-RPC."""
+        """Initialize Streamable HTTP MCP session, then invoke one allowlisted tool."""
         if tool_name not in {t.strip() for t in allowed_tools if t.strip()}:
             raise PolicyDeniedError("mcp_tool_not_allowlisted", f"MCP tool '{tool_name}' denied.")
-        rpc_body = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {"name": tool_name, "arguments": dict(arguments)},
-        }
-        return await self.dispatch_http(
+        base_headers: dict[str, str] = {"Accept": "application/json, text/event-stream"}
+        init_resp, init_headers = await self._dispatch_http_raw(
             base_url=base_url,
             method="POST",
             path="/",
             allowed_hosts=allowed_hosts,
             allowed_methods=("POST",),
             allowed_paths=("/",),
-            body=rpc_body,
-            caller_headers={"Accept": "application/json"},
+            body={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "sourdough", "version": "3.0"},
+                },
+            },
+            caller_headers=base_headers,
             secret_value=secret_value,
             auth_injection=auth_injection,
         )
+        checked_init = _classify_mcp_call_response(init_resp, expected_id=1)
+        if checked_init.outcome != "succeeded":
+            return checked_init
+        session_headers = dict(base_headers)
+        if sid := init_headers.get("mcp-session-id"):
+            session_headers["Mcp-Session-Id"] = sid
+        if proto := init_headers.get("mcp-protocol-version"):
+            session_headers["MCP-Protocol-Version"] = proto
+        notif_resp, _ = await self._dispatch_http_raw(
+            base_url=base_url,
+            method="POST",
+            path="/",
+            allowed_hosts=allowed_hosts,
+            allowed_methods=("POST",),
+            allowed_paths=("/",),
+            body={"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+            caller_headers=session_headers,
+            secret_value=secret_value,
+            auth_injection=auth_injection,
+        )
+        if notif_resp.outcome != "succeeded":
+            return notif_resp
+        call_resp, _ = await self._dispatch_http_raw(
+            base_url=base_url,
+            method="POST",
+            path="/",
+            allowed_hosts=allowed_hosts,
+            allowed_methods=("POST",),
+            allowed_paths=("/",),
+            body={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": dict(arguments)},
+            },
+            caller_headers=session_headers,
+            secret_value=secret_value,
+            auth_injection=auth_injection,
+        )
+        return _classify_mcp_call_response(call_resp, expected_id=2)

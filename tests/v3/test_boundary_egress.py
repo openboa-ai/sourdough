@@ -19,59 +19,97 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 
+def _mcp_response_for(raw: str, session_id: str) -> tuple[int, dict[str, str], bytes]:
+    req = json.loads(raw) if raw else {}
+    method = req.get("method")
+    if method == "initialize":
+        body = json.dumps(
+            {"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": "2025-03-26"}}
+        ).encode()
+        return 200, {"Content-Type": "application/json", "Mcp-Session-Id": "sess-42"}, body
+    if method == "notifications/initialized":
+        return 202, {}, b""
+    if session_id != "sess-42":
+        return 400, {}, b"missing session"
+    tname = req.get("params", {}).get("name")
+    if tname == "rpc_err":
+        payload: dict[str, object] = {
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "error": {"code": -32000, "message": "boom"},
+        }
+    elif tname == "tool_err":
+        payload = {"jsonrpc": "2.0", "id": req["id"], "result": {"isError": True, "content": []}}
+    else:
+        payload = {
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "result": {"content": [{"type": "text", "text": "SPY=500"}]},
+        }
+    return 200, {"Content-Type": "application/json"}, json.dumps(payload).encode()
+
+
+class _LocalVenueHandler(BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:
+        _ = (format, args)
+
+    def _reply(self, status: int, headers: dict[str, str], body: bytes) -> None:
+        self.send_response(status)
+        for k, v in headers.items():
+            self.send_header(k, v)
+        if body:
+            self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length).decode("utf-8") if length else ""
+        if self.path == "/redirect":
+            self._reply(302, {"Location": "http://169.254.169.254/latest"}, b"")
+            return
+        if self.path == "/gzip-bomb":
+            self._reply(200, {"Content-Encoding": "gzip"}, gzip.compress(b"A" * 200_000))
+            return
+        if self.path == "/slowloris":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            for _ in range(10):
+                self.wfile.write(b"x")
+                self.wfile.flush()
+                time.sleep(0.15)
+            return
+        if self.path == "/flaky":
+            self._reply(503, {}, b"unavailable")
+            return
+        if self.path == "/boundary-secret":
+            secret = "boundary-secret-token-xyz987654321"
+            self._reply(
+                200, {"Content-Type": "text/plain"}, ("A" * 8185 + secret + "Z" * 100).encode()
+            )
+            return
+        if self.path == "/mcp":
+            st, hdrs, body = _mcp_response_for(raw, self.headers.get("Mcp-Session-Id", ""))
+            self._reply(st, hdrs, body)
+            return
+        payload = json.dumps(
+            {
+                "ok": True,
+                "path": self.path,
+                "auth": self.headers.get("Authorization", ""),
+                "override": self.headers.get("X-HTTP-Method-Override", ""),
+                "accept_enc": self.headers.get("Accept-Encoding", ""),
+                "echo": raw,
+            }
+        ).encode()
+        self._reply(200, {"Content-Type": "application/json"}, payload)
+
+
 @pytest.fixture
 def local_venue_url() -> Iterator[str]:
-    class _Handler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: object) -> None:
-            _ = (format, args)
-
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length).decode("utf-8") if length else ""
-            if self.path == "/redirect":
-                self.send_response(302)
-                self.send_header("Location", "http://169.254.169.254/latest")
-                self.end_headers()
-                return
-            if self.path == "/gzip-bomb":
-                gz = gzip.compress(b"A" * 200_000)
-                self.send_response(200)
-                self.send_header("Content-Encoding", "gzip")
-                self.send_header("Content-Length", str(len(gz)))
-                self.end_headers()
-                self.wfile.write(gz)
-                return
-            if self.path == "/slowloris":
-                self.send_response(200)
-                self.send_header("Content-Type", "text/plain")
-                self.end_headers()
-                for _ in range(10):
-                    self.wfile.write(b"x")
-                    self.wfile.flush()
-                    time.sleep(0.15)
-                return
-            if self.path == "/flaky":
-                self.send_response(503)
-                self.end_headers()
-                self.wfile.write(b"unavailable")
-                return
-            payload = json.dumps(
-                {
-                    "ok": True,
-                    "path": self.path,
-                    "auth": self.headers.get("Authorization", ""),
-                    "override": self.headers.get("X-HTTP-Method-Override", ""),
-                    "accept_enc": self.headers.get("Accept-Encoding", ""),
-                    "echo": raw,
-                }
-            ).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _LocalVenueHandler)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -194,15 +232,64 @@ async def test_egress_ssrf_hardening_and_live_dispatch(local_venue_url: str) -> 
         assert "YXBpOnN1cGVyc2VjcmV0MTIz" not in resp.body_text
         assert REDACTED_TOKEN in resp.body_text
 
+        # Trailing slash on outbound wire path is preserved for APIs that distinguish /orders/.
+        slash_resp = await dev_gw.dispatch_http(
+            base_url=local_venue_url,
+            method="POST",
+            path="/orders/",
+            allowed_hosts=("127.0.0.1",),
+            allowed_methods=("POST",),
+            allowed_paths=("/orders",),
+            body={"qty": 1},
+        )
+        assert slash_resp.outcome == "succeeded"
+        assert json.loads(slash_resp.body_text)["path"] == "/orders/"
+
+        # Secret straddling max_response_bytes is scrubbed BEFORE truncation.
+        bound_resp = await dev_gw.dispatch_http(
+            base_url=local_venue_url,
+            method="POST",
+            path="/boundary-secret",
+            allowed_hosts=("127.0.0.1",),
+            allowed_methods=("POST",),
+            allowed_paths=("/boundary-secret",),
+            secret_value="boundary-secret-token-xyz987654321",
+            auth_injection={"kind": "bearer"},
+        )
+        assert bound_resp.outcome == "succeeded"
+        assert bound_resp.truncated is True
+        assert "boundary-" not in bound_resp.body_text
+
+        # MCP negotiates initialize + Mcp-Session-Id and classifies RPC/tool errors.
         mcp_resp = await dev_gw.dispatch_mcp_tool(
             base_url=f"{local_venue_url}/mcp",
             tool_name="get_quote",
             arguments={"symbol": "SPY"},
             allowed_hosts=("127.0.0.1",),
-            allowed_tools=("get_quote",),
+            allowed_tools=("get_quote", "rpc_err", "tool_err"),
         )
         assert mcp_resp.outcome == "succeeded"
-        assert json.loads(mcp_resp.body_text)["path"] == "/mcp"
+        assert "SPY=500" in mcp_resp.body_text
+
+        mcp_rpc_err = await dev_gw.dispatch_mcp_tool(
+            base_url=f"{local_venue_url}/mcp",
+            tool_name="rpc_err",
+            arguments={},
+            allowed_hosts=("127.0.0.1",),
+            allowed_tools=("rpc_err",),
+        )
+        assert mcp_rpc_err.outcome == "failed"
+        assert mcp_rpc_err.error_code == "mcp_rpc_error"
+
+        mcp_tool_err = await dev_gw.dispatch_mcp_tool(
+            base_url=f"{local_venue_url}/mcp",
+            tool_name="tool_err",
+            arguments={},
+            allowed_hosts=("127.0.0.1",),
+            allowed_tools=("tool_err",),
+        )
+        assert mcp_tool_err.outcome == "failed"
+        assert mcp_tool_err.error_code == "mcp_tool_error"
 
         gz_resp = await dev_gw.dispatch_http(
             base_url=local_venue_url,
