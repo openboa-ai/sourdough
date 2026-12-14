@@ -40,11 +40,11 @@ class ModelRate:
 
 
 DEFAULT_MODEL_RATES: Final[Mapping[str, ModelRate]] = {
-    "gpt-6-luna": ModelRate(250_000, 125_000, 250_000, 2_000_000),
-    "gpt-6.2-sol": ModelRate(2_500_000, 1_250_000, 2_500_000, 15_000_000),
-    "gpt-5.6-luna": ModelRate(250_000, 125_000, 250_000, 2_000_000),
-    "gpt-5.6-terra": ModelRate(1_250_000, 625_000, 1_250_000, 10_000_000),
-    "gpt-5.6-sol": ModelRate(2_500_000, 1_250_000, 2_500_000, 15_000_000),
+    "gpt-6-luna": ModelRate(250_000, 125_000, 312_500, 2_000_000, 625_000),
+    "gpt-6.2-sol": ModelRate(2_500_000, 1_250_000, 3_125_000, 15_000_000, 6_250_000),
+    "gpt-5.6-luna": ModelRate(250_000, 125_000, 312_500, 2_000_000, 625_000),
+    "gpt-5.6-terra": ModelRate(1_250_000, 625_000, 1_562_500, 10_000_000, 3_125_000),
+    "gpt-5.6-sol": ModelRate(2_500_000, 1_250_000, 3_125_000, 15_000_000, 6_250_000),
     "gpt-5.4": ModelRate(2_500_000, 250_000, 2_500_000, 15_000_000),
     "gpt-5.3-codex": ModelRate(1_750_000, 175_000, 1_750_000, 14_000_000),
     "gpt-4o-mini": ModelRate(150_000, 75_000, 150_000, 600_000),
@@ -72,6 +72,22 @@ _HEX_64_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}\Z")
 _COMMON_ALLOW_HEADERS: Final[frozenset[str]] = frozenset({"accept", "user-agent"})
 _ANTHROPIC_ALLOW_HEADERS: Final[frozenset[str]] = frozenset(
     {"accept", "user-agent", "anthropic-version", "anthropic-beta"}
+)
+_ALLOWED_ANTHROPIC_BETAS: Final[frozenset[str]] = frozenset(
+    {
+        "prompt-caching-2024-07-31",
+        "extended-cache-ttl-2025-04-11",
+        "interleaved-thinking-2025-05-14",
+        "fine-grained-tool-streaming-2025-05-14",
+        "token-efficient-tools-2025-02-19",
+        "output-128k-2025-02-19",
+        "claude-code-20250219",
+        "effort-2025-11-24",
+        "structured-outputs-2025-11-13",
+    }
+)
+_DENIED_HOSTED_PAYLOAD_KEYS: Final[frozenset[str]] = frozenset(
+    {"web_search_options", "mcp_servers", "container", "cachedContent", "cached_content"}
 )
 _MAX_CALLER_HEADERS: Final[int] = 32
 _MAX_HEADER_VAL_LEN: Final[int] = 1024
@@ -147,47 +163,41 @@ def compute_token_cost_micros(
     rate_cards: Mapping[str, ModelRate] | None = None,
 ) -> int:
     """Compute exact ceiling integer USD micro-units; fail closed on unpriced models."""
-    cards = rate_cards if rate_cards is not None else DEFAULT_MODEL_RATES
-    rate = cards.get(model)
+    rate = (rate_cards if rate_cards is not None else DEFAULT_MODEL_RATES).get(model)
     if rate is None:
         raise PolicyDeniedError("unpriced_model", f"Model {model!r} is missing from rate card.")
     inp = max(0, input_tokens)
     cached = min(max(0, cached_input_tokens), inp)
-    created_total = min(
-        max(0, cache_creation_input_tokens, cache_creation_1h_input_tokens), inp - cached
-    )
-    created_1h = min(max(0, cache_creation_1h_input_tokens), created_total)
-    created_5m = created_total - created_1h
-    uncached = inp - cached - created_total
-    out = max(0, output_tokens)
-    rate_1h = (
+    created = min(max(0, cache_creation_input_tokens, cache_creation_1h_input_tokens), inp - cached)
+    c1h = min(max(0, cache_creation_1h_input_tokens), created)
+    r1h = (
         rate.cache_creation_1h_input_micros_per_1m
         if rate.cache_creation_1h_input_micros_per_1m is not None
         else rate.input_micros_per_1m * 2
     )
-    numerator = (
-        uncached * rate.input_micros_per_1m
+    num = (
+        (inp - cached - created) * rate.input_micros_per_1m
         + cached * rate.cached_input_micros_per_1m
-        + created_5m * rate.cache_creation_input_micros_per_1m
-        + created_1h * rate_1h
-        + out * rate.output_micros_per_1m
+        + (created - c1h) * rate.cache_creation_input_micros_per_1m
+        + c1h * r1h
+        + max(0, output_tokens) * rate.output_micros_per_1m
     )
-    return (numerator + 999_999) // 1_000_000
+    return (num + 999_999) // 1_000_000
 
 
 def _validate_base_url(raw_url: str) -> str:
-    parsed = urllib.parse.urlsplit(raw_url.strip())
-    if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.hostname
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.path not in {"", "/"}
-        or parsed.query
-        or parsed.fragment
-    ):
+    p = urllib.parse.urlsplit(raw_url.strip())
+    bad = (
+        p.scheme not in {"http", "https"}
+        or not p.hostname
+        or p.username is not None
+        or p.password is not None
+        or p.path not in {"", "/"}
+        or bool(p.query or p.fragment)
+    )
+    if bad:
         raise ValidationError("invalid_upstream_url", f"Invalid upstream base URL: {raw_url!r}")
-    return f"{parsed.scheme}://{parsed.netloc}"
+    return f"{p.scheme}://{p.netloc}"
 
 
 def _validate_google_path(decoded: str, query_part: str, pinned_model: str) -> tuple[str, str]:
@@ -232,25 +242,28 @@ def validate_inference_path(
 
 
 def _extract_anthropic_usage(usage: dict[str, object]) -> _UsageCounts | None:
-    u_in = _nonneg_int(usage.get("input_tokens"))
-    c_read = _nonneg_int(usage.get("cache_read_input_tokens"))
-    c_write = _nonneg_int(usage.get("cache_creation_input_tokens"))
-    u_out = _nonneg_int(usage.get("output_tokens"))
+    u_in, c_read = (
+        _nonneg_int(usage.get("input_tokens")),
+        _nonneg_int(usage.get("cache_read_input_tokens")),
+    )
+    c_write, u_out = (
+        _nonneg_int(usage.get("cache_creation_input_tokens")),
+        _nonneg_int(usage.get("output_tokens")),
+    )
     cc = usage.get("cache_creation")
-    saw_breakdown = isinstance(cc, dict)
-    saw_unknown = False
-    c_write_total = c_write or 0
-    c_write_1h = 0
+    saw_breakdown, saw_unknown, c_write_total, c_write_1h = (
+        isinstance(cc, dict),
+        False,
+        c_write or 0,
+        0,
+    )
     if isinstance(cc, dict):
-        ep5 = _nonneg_int(cc.get("ephemeral_5m_input_tokens"))
-        ep1h = _nonneg_int(cc.get("ephemeral_1h_input_tokens"))
+        known_5m = _nonneg_int(cc.get("ephemeral_5m_input_tokens")) or 0
+        known_1h = _nonneg_int(cc.get("ephemeral_1h_input_tokens")) or 0
         for k, v in cc.items():
             if k not in {"ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"}:
                 extra = _nonneg_int(v)
-                if extra is None or extra > 0:
-                    saw_unknown = True
-        known_5m = ep5 or 0
-        known_1h = ep1h or 0
+                saw_unknown = saw_unknown or (extra is None or extra > 0)
         c_write_total = max(c_write_total, known_5m + known_1h)
         unexplained = c_write_total - known_5m - known_1h
         if unexplained > 0:
@@ -261,13 +274,77 @@ def _extract_anthropic_usage(usage: dict[str, object]) -> _UsageCounts | None:
         return None
     total_in = (u_in or 0) + (c_read or 0) + c_write_total
     return _UsageCounts(
-        input_tokens=total_in,
-        cached_input_tokens=c_read or 0,
-        cache_creation_input_tokens=c_write_total,
-        cache_creation_1h_input_tokens=c_write_1h,
-        output_tokens=u_out or 0,
-        saw_cache_breakdown=saw_breakdown,
-        saw_unknown_cache_bucket=saw_unknown,
+        total_in, c_read or 0, c_write_total, c_write_1h, u_out or 0, saw_breakdown, saw_unknown
+    )
+
+
+_OPENAI_CW_DEFAULT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "30m",
+        "default",
+        "in_memory",
+        "in-memory",
+        "ephemeral_30m",
+        "cache_write_30m_tokens",
+        "cache_write_default_tokens",
+    }
+)
+_OPENAI_CW_EXT_KEYS: Final[frozenset[str]] = frozenset(
+    {"12h", "extended", "ephemeral_12h", "cache_write_12h_tokens", "cache_write_extended_tokens"}
+)
+
+
+def _classify_openai_cw_entry(k: str, v: object) -> tuple[int, int, bool]:
+    cnt = _nonneg_int(v)
+    if k in _OPENAI_CW_DEFAULT_KEYS:
+        return cnt or 0, 0, False
+    if k in _OPENAI_CW_EXT_KEYS:
+        return 0, cnt or 0, False
+    return 0, cnt or 0, (cnt is None or cnt > 0)
+
+
+def _extract_openai_cache_writes(details: dict[str, object]) -> tuple[int, int, bool]:
+    c_total = _nonneg_int(details.get("cache_write_tokens")) or 0
+    c_def = c_ext = 0
+    saw_unknown = False
+    entries: list[tuple[str, object]] = [
+        (k, v)
+        for k, v in details.items()
+        if k != "cache_write_tokens" and k.startswith("cache_write_")
+    ]
+    nested = details.get("cache_write_tokens")
+    if isinstance(nested, dict):
+        entries.extend(nested.items())
+    for k, v in entries:
+        d, e, unk = _classify_openai_cw_entry(k, v)
+        c_def += d
+        c_ext += e
+        saw_unknown = saw_unknown or unk
+    c_total = max(c_total, c_def + c_ext)
+    if (c_def or c_ext) and c_total > c_def + c_ext:
+        c_ext += c_total - c_def - c_ext
+        saw_unknown = True
+    return c_total, c_ext, saw_unknown
+
+
+def _extract_openai_usage(usage: dict[str, object]) -> _UsageCounts | None:
+    inp = _nonneg_int(
+        usage.get("input_tokens") if "input_tokens" in usage else usage.get("prompt_tokens")
+    )
+    out = _nonneg_int(
+        usage.get("output_tokens") if "output_tokens" in usage else usage.get("completion_tokens")
+    )
+    details = usage.get("input_tokens_details") or usage.get("prompt_tokens_details")
+    cached = _nonneg_int(details.get("cached_tokens")) if isinstance(details, dict) else None
+    c_write, c_ext, saw_unk = (
+        _extract_openai_cache_writes(details) if isinstance(details, dict) else (0, 0, False)
+    )
+    if inp is None and cached is None and out is None and c_write == 0:
+        return None
+    t_in = max(inp or 0, (cached or 0) + c_write)
+    c_rd = min(cached or 0, t_in)
+    return _UsageCounts(
+        t_in, c_rd, min(c_write, t_in - c_rd), min(c_ext, c_write), out or 0, c_write > 0, saw_unk
     )
 
 
@@ -278,10 +355,14 @@ def _extract_usage_from_obj(provider: ProviderName, payload: object) -> _UsageCo
         meta = payload.get("usageMetadata")
         if not isinstance(meta, dict):
             return None
-        inp = _nonneg_int(meta.get("promptTokenCount"))
-        cached = _nonneg_int(meta.get("cachedContentTokenCount"))
-        out = _nonneg_int(meta.get("candidatesTokenCount"))
-        thoughts = _nonneg_int(meta.get("thoughtsTokenCount"))
+        inp, cached = (
+            _nonneg_int(meta.get("promptTokenCount")),
+            _nonneg_int(meta.get("cachedContentTokenCount")),
+        )
+        out, thoughts = (
+            _nonneg_int(meta.get("candidatesTokenCount")),
+            _nonneg_int(meta.get("thoughtsTokenCount")),
+        )
         if inp is None and cached is None and out is None and thoughts is None:
             return None
         t_in = inp or 0
@@ -292,59 +373,46 @@ def _extract_usage_from_obj(provider: ProviderName, payload: object) -> _UsageCo
         usage = nested.get("usage") if isinstance(nested, dict) else None
     if not isinstance(usage, dict):
         return None
-    if provider == "anthropic":
-        return _extract_anthropic_usage(usage)
-    raw_in = usage.get("input_tokens") if "input_tokens" in usage else usage.get("prompt_tokens")
-    raw_out = (
-        usage.get("output_tokens") if "output_tokens" in usage else usage.get("completion_tokens")
+    return (
+        _extract_anthropic_usage(usage) if provider == "anthropic" else _extract_openai_usage(usage)
     )
-    inp = _nonneg_int(raw_in)
-    out = _nonneg_int(raw_out)
-    details = usage.get("input_tokens_details") or usage.get("prompt_tokens_details")
-    cached = _nonneg_int(details.get("cached_tokens")) if isinstance(details, dict) else None
-    if inp is None and cached is None and out is None:
-        return None
-    t_in = inp or 0
-    return _UsageCounts(t_in, min(cached or 0, t_in), 0, 0, out or 0)
 
 
 def _merge_usage(cur: _UsageCounts | None, nxt: _UsageCounts | None) -> _UsageCounts | None:
-    if nxt is None:
-        return cur
-    if cur is None:
-        return nxt
+    if nxt is None or cur is None:
+        return cur if nxt is None else nxt
     return _UsageCounts(
-        input_tokens=max(cur.input_tokens, nxt.input_tokens),
-        cached_input_tokens=max(cur.cached_input_tokens, nxt.cached_input_tokens),
-        cache_creation_input_tokens=max(
-            cur.cache_creation_input_tokens, nxt.cache_creation_input_tokens
-        ),
-        cache_creation_1h_input_tokens=max(
-            cur.cache_creation_1h_input_tokens, nxt.cache_creation_1h_input_tokens
-        ),
-        output_tokens=max(cur.output_tokens, nxt.output_tokens),
-        saw_cache_breakdown=cur.saw_cache_breakdown or nxt.saw_cache_breakdown,
-        saw_unknown_cache_bucket=cur.saw_unknown_cache_bucket or nxt.saw_unknown_cache_bucket,
+        max(cur.input_tokens, nxt.input_tokens),
+        max(cur.cached_input_tokens, nxt.cached_input_tokens),
+        max(cur.cache_creation_input_tokens, nxt.cache_creation_input_tokens),
+        max(cur.cache_creation_1h_input_tokens, nxt.cache_creation_1h_input_tokens),
+        max(cur.output_tokens, nxt.output_tokens),
+        cur.saw_cache_breakdown or nxt.saw_cache_breakdown,
+        cur.saw_unknown_cache_bucket or nxt.saw_unknown_cache_bucket,
     )
+
+
+def _parse_sse_block_json(block: str) -> tuple[bool, object | None]:
+    joined = "\n".join(
+        ln[5:].lstrip() for ln in block.split("\n") if ln.startswith("data:")
+    ).strip()
+    if not joined:
+        return False, None
+    if joined == "[DONE]":
+        return True, None
+    try:
+        return False, json.loads(joined)
+    except json.JSONDecodeError, RecursionError:
+        return False, None
 
 
 def _extract_sse_usage(provider: ProviderName, text: str) -> tuple[_UsageCounts | None, bool]:
     merged: _UsageCounts | None = None
-    saw_terminal = False
-    saw_error = False
+    saw_terminal = saw_error = False
     for block in text.replace("\r\n", "\n").split("\n\n"):
-        data_lines = [ln[5:].lstrip() for ln in block.split("\n") if ln.startswith("data:")]
-        if not data_lines:
-            continue
-        joined = "\n".join(data_lines).strip()
-        if not joined:
-            continue
-        if joined == "[DONE]":
+        is_done, evt = _parse_sse_block_json(block)
+        if is_done:
             saw_terminal = True
-            continue
-        try:
-            evt = json.loads(joined)
-        except json.JSONDecodeError, RecursionError:
             continue
         if isinstance(evt, dict):
             etype = evt.get("type")
@@ -356,6 +424,30 @@ def _extract_sse_usage(provider: ProviderName, text: str) -> tuple[_UsageCounts 
                 saw_terminal = True
         merged = _merge_usage(merged, _extract_usage_from_obj(provider, evt))
     return merged, (saw_terminal and not saw_error)
+
+
+def _apply_anthropic_1h_fallback(
+    provider: ProviderName, counts: _UsageCounts, *, requested_1h_cache: bool
+) -> tuple[_UsageCounts, bool]:
+    if (
+        provider == "anthropic"
+        and requested_1h_cache
+        and not counts.saw_cache_breakdown
+        and counts.cache_creation_input_tokens > 0
+    ):
+        return (
+            _UsageCounts(
+                counts.input_tokens,
+                counts.cached_input_tokens,
+                counts.cache_creation_input_tokens,
+                counts.cache_creation_input_tokens,
+                counts.output_tokens,
+                saw_cache_breakdown=False,
+                saw_unknown_cache_bucket=True,
+            ),
+            True,
+        )
+    return counts, False
 
 
 def _extract_usage_from_body(
@@ -371,39 +463,121 @@ def _extract_usage_from_body(
         parsed = None
     counts: _UsageCounts | None
     if isinstance(parsed, dict):
-        counts, is_complete = (
-            _extract_usage_from_obj(provider, parsed),
-            (parsed.get("error") is None),
-        )
+        counts, is_complete = _extract_usage_from_obj(provider, parsed), parsed.get("error") is None
     elif isinstance(parsed, list):
         merged: _UsageCounts | None = None
-        has_err = False
+        has_err = any(isinstance(it, dict) and it.get("error") is not None for it in parsed)
         for item in parsed:
-            if isinstance(item, dict) and item.get("error") is not None:
-                has_err = True
             merged = _merge_usage(merged, _extract_usage_from_obj(provider, item))
         counts, is_complete = merged, not has_err
     else:
         counts, is_complete = _extract_sse_usage(provider, text)
-    if counts is not None and provider == "anthropic":
-        if counts.saw_unknown_cache_bucket:
-            is_complete = False
-        if (
-            requested_1h_cache
-            and not counts.saw_cache_breakdown
-            and counts.cache_creation_input_tokens > 0
-        ):
-            counts = _UsageCounts(
-                input_tokens=counts.input_tokens,
-                cached_input_tokens=counts.cached_input_tokens,
-                cache_creation_input_tokens=counts.cache_creation_input_tokens,
-                cache_creation_1h_input_tokens=counts.cache_creation_input_tokens,
-                output_tokens=counts.output_tokens,
-                saw_cache_breakdown=False,
-                saw_unknown_cache_bucket=True,
-            )
+    if counts is not None:
+        counts, downgraded = _apply_anthropic_1h_fallback(
+            provider, counts, requested_1h_cache=requested_1h_cache
+        )
+        if counts.saw_unknown_cache_bucket or downgraded:
             is_complete = False
     return counts, is_complete
+
+
+class _StreamMeter:
+    """Tracks monotonic cumulative SSE usage and emits non-overlapping live deltas."""
+
+    def __init__(
+        self,
+        *,
+        proxy: LlmBudgetProxy,
+        tok_hash: str,
+        binding: ProxySessionBinding,
+        requested_1h_cache: bool,
+    ) -> None:
+        self._proxy = proxy
+        self._tok_hash = tok_hash
+        self._binding = binding
+        self._requested_1h_cache = requested_1h_cache
+        self._sse_buf = bytearray()
+        self._running: _UsageCounts | None = None
+        self._reported = _UsageCounts(0, 0, 0, 0, 0)
+        self._reported_cost = 0
+
+    def emit(
+        self, counts: _UsageCounts, *, basis: Literal["exact_proxy", "partial_proxy"]
+    ) -> ProxyUsage:
+        eff, _ = _apply_anthropic_1h_fallback(
+            self._binding.provider, counts, requested_1h_cache=self._requested_1h_cache
+        )
+        total_cost = compute_token_cost_micros(
+            model=self._binding.pinned_model,
+            input_tokens=eff.input_tokens,
+            cached_input_tokens=eff.cached_input_tokens,
+            cache_creation_input_tokens=eff.cache_creation_input_tokens,
+            cache_creation_1h_input_tokens=eff.cache_creation_1h_input_tokens,
+            output_tokens=eff.output_tokens,
+            rate_cards=self._proxy.rate_cards,
+        )
+        r = self._reported
+        d_in = max(0, eff.input_tokens - r.input_tokens)
+        d_cached = max(0, eff.cached_input_tokens - r.cached_input_tokens)
+        d_cw = max(0, eff.cache_creation_input_tokens - r.cache_creation_input_tokens)
+        d_c1h = max(0, eff.cache_creation_1h_input_tokens - r.cache_creation_1h_input_tokens)
+        d_out = max(0, eff.output_tokens - r.output_tokens)
+        d_cost = max(0, total_cost - self._reported_cost)
+        if d_cost or d_in or d_out or d_cached or d_cw:
+            self._reported = _merge_usage(r, eff) or eff
+            self._reported_cost = max(self._reported_cost, total_cost)
+            self._proxy.notify_usage(
+                self._binding.session_id,
+                ProxyUsage(d_in, d_cached, d_cw, d_out, d_cost, basis, d_c1h),
+            )
+        return ProxyUsage(
+            eff.input_tokens,
+            eff.cached_input_tokens,
+            eff.cache_creation_input_tokens,
+            eff.output_tokens,
+            total_cost,
+            basis,
+            eff.cache_creation_1h_input_tokens,
+        )
+
+    def feed_sse(self, data: bytes) -> None:
+        if not data:
+            return
+        self._sse_buf.extend(data)
+        while True:
+            lf_i, crlf_i = self._sse_buf.find(b"\n\n"), self._sse_buf.find(b"\r\n\r\n")
+            if lf_i < 0 and crlf_i < 0:
+                break
+            sep, adv = (crlf_i, 4) if (crlf_i >= 0 and (lf_i < 0 or crlf_i < lf_i)) else (lf_i, 2)
+            block = (
+                bytes(self._sse_buf[:sep]).decode("utf-8", errors="ignore").replace("\r\n", "\n")
+            )
+            del self._sse_buf[: sep + adv]
+            _, evt = _parse_sse_block_json(block)
+            self._running = _merge_usage(
+                self._running, _extract_usage_from_obj(self._binding.provider, evt)
+            )
+            if self._running is not None:
+                self.emit(self._running, basis="partial_proxy")
+                if not self._proxy.is_token_active(self._binding.session_id, self._tok_hash):
+                    raise asyncio.CancelledError("Session revoked by live budget callback.")
+
+    def finalize(
+        self, body: bytes, *, basis: Literal["exact_proxy", "partial_proxy"]
+    ) -> ProxyUsage | None:
+        counts, ok = _extract_usage_from_body(
+            self._binding.provider, body, requested_1h_cache=self._requested_1h_cache
+        )
+        if counts is None:
+            return None
+        eff: Literal["exact_proxy", "partial_proxy"] = (
+            "exact_proxy" if (basis == "exact_proxy" and ok) else "partial_proxy"
+        )
+        return self.emit(counts, basis=eff)
+
+    def finalize_partial_safe(self, chunks: list[bytes]) -> None:
+        with contextlib.suppress(PolicyDeniedError, ValidationError, ValueError, RuntimeError):
+            self.finalize(b"".join(chunks), basis="partial_proxy")
 
 
 class LlmBudgetProxy:
@@ -451,13 +625,7 @@ class LlmBudgetProxy:
         token = secrets.token_hex(32)
         tok_hash = hashlib.sha256(token.encode("ascii")).hexdigest()
         binding = ProxySessionBinding(
-            session_id=session_id,
-            task_id=task_id,
-            agent_id=agent_id,
-            provider=provider,
-            pinned_model=pinned_model,
-            secret_store_ref=secret_store_ref,
-            upstream_base_url=base_url,
+            session_id, task_id, agent_id, provider, pinned_model, secret_store_ref, base_url
         )
         with self._lock:
             self._revoke_session_locked(session_id)
@@ -512,6 +680,12 @@ class LlmBudgetProxy:
                 "unpriced_service_tier",
                 f"OpenAI service_tier={tier!r} is not covered by standard rate cards.",
             )
+        retention = payload.get("prompt_cache_retention")
+        if retention is not None and retention not in {"in_memory", "in-memory", "30m", "default"}:
+            raise PolicyDeniedError(
+                "unsupported_cache_retention",
+                f"OpenAI prompt_cache_retention={retention!r} is unsupported.",
+            )
         payload["store"] = False
         if clean_path == "/v1/responses":
             if payload.get("background") is True:
@@ -524,64 +698,86 @@ class LlmBudgetProxy:
             opts["include_usage"] = True
             payload["stream_options"] = opts
 
+    def _reject_tool_entry(self, provider: ProviderName, tool: object) -> None:
+        if not isinstance(tool, dict):
+            return
+        if provider == "google":
+            if any(k not in {"functionDeclarations", "function_declarations"} for k in tool):
+                raise PolicyDeniedError(
+                    "provider_hosted_tool_denied", "Google hosted tools are denied."
+                )
+        else:
+            ttype = tool.get("type")
+            if ttype is not None and ttype not in {"function", "custom"}:
+                raise PolicyDeniedError(
+                    "provider_hosted_tool_denied", f"Hosted tool type {ttype!r} is denied."
+                )
+
     def _reject_hosted_provider_tools(
         self, provider: ProviderName, payload: dict[str, object]
     ) -> None:
-        if "web_search_options" in payload:
+        for key in _DENIED_HOSTED_PAYLOAD_KEYS:
+            if payload.get(key) is not None:
+                raise PolicyDeniedError(
+                    "provider_hosted_tool_denied", f"Hosted payload field {key!r} is denied."
+                )
+        if provider == "anthropic" and payload.get("speed") not in {None, "standard"}:
             raise PolicyDeniedError(
-                "provider_hosted_tool_denied",
-                "Provider-hosted web_search_options is denied; use OutboundGateway.",
+                "unpriced_speed_mode", f"Anthropic speed={payload.get('speed')!r} is unpriced."
             )
         tools = payload.get("tools")
-        if not isinstance(tools, list):
-            return
-        for tool in tools:
-            if not isinstance(tool, dict):
+        if isinstance(tools, list):
+            for tool in tools:
+                self._reject_tool_entry(provider, tool)
+
+    def _check_single_anthropic_cache_control(self, cc: object) -> bool:
+        if cc is None:
+            return False
+        if not isinstance(cc, dict):
+            raise ValidationError("invalid_cache_control", "cache_control must be an object.")
+        if cc.get("type") not in {None, "ephemeral"}:
+            raise PolicyDeniedError(
+                "unsupported_cache_type", f"Unsupported type={cc.get('type')!r}."
+            )
+        ttl = cc.get("ttl")
+        if ttl not in {None, "5m", "1h"}:
+            raise PolicyDeniedError("unsupported_cache_ttl", f"Unsupported ttl={ttl!r}.")
+        return ttl == "1h"
+
+    def _check_block_cache_controls(self, blocks: object, *, allow_tool_result: bool) -> bool:
+        if not isinstance(blocks, list):
+            return False
+        has_1h = False
+        for block in blocks:
+            if not isinstance(block, dict):
                 continue
-            if provider == "google":
-                if any(k not in {"functionDeclarations", "function_declarations"} for k in tool):
-                    raise PolicyDeniedError(
-                        "provider_hosted_tool_denied",
-                        "Google provider-hosted tools are denied; use Sourdough connectors.",
-                    )
-            else:
-                ttype = tool.get("type")
-                if ttype is not None and ttype not in {"function", "custom"}:
-                    raise PolicyDeniedError(
-                        "provider_hosted_tool_denied",
-                        f"Provider-hosted tool type {ttype!r} is denied under LlmBudgetProxy.",
-                    )
+            if "cache_control" in block:
+                has_1h = (
+                    self._check_single_anthropic_cache_control(block["cache_control"]) or has_1h
+                )
+            if allow_tool_result and block.get("type") == "tool_result":
+                has_1h = (
+                    self._check_block_cache_controls(block.get("content"), allow_tool_result=False)
+                    or has_1h
+                )
+        return has_1h
 
     def _inspect_anthropic_cache_controls(self, payload: dict[str, object]) -> bool:
-        has_1h = False
-        stack: list[object] = [payload]
-        while stack:
-            node = stack.pop()
-            if isinstance(node, dict):
-                if "cache_control" in node:
-                    cc = node["cache_control"]
-                    if isinstance(cc, dict):
-                        ctype = cc.get("type")
-                        if ctype is not None and ctype != "ephemeral":
-                            raise PolicyDeniedError(
-                                "unsupported_cache_type",
-                                f"Anthropic cache_control type={ctype!r} is unsupported.",
-                            )
-                        ttl = cc.get("ttl")
-                        if ttl is not None and ttl not in {"5m", "1h"}:
-                            raise PolicyDeniedError(
-                                "unsupported_cache_ttl",
-                                f"Anthropic cache_control ttl={ttl!r} is unsupported.",
-                            )
-                        if ttl == "1h":
-                            has_1h = True
-                    elif cc is not None:
-                        raise ValidationError(
-                            "invalid_cache_control", "Anthropic cache_control must be an object."
-                        )
-                stack.extend(node.values())
-            elif isinstance(node, list):
-                stack.extend(node)
+        """Inspect strictly Anthropic protocol-level cache_control fields (not tool schemas)."""
+        has_1h = self._check_single_anthropic_cache_control(payload.get("cache_control"))
+        for key in ("system", "tools"):
+            has_1h = (
+                self._check_block_cache_controls(payload.get(key), allow_tool_result=False)
+                or has_1h
+            )
+        msgs = payload.get("messages")
+        if isinstance(msgs, list):
+            for msg in msgs:
+                if isinstance(msg, dict):
+                    has_1h = (
+                        self._check_block_cache_controls(msg.get("content"), allow_tool_result=True)
+                        or has_1h
+                    )
         return has_1h
 
     def _prepare_json_body(
@@ -601,24 +797,19 @@ class LlmBudgetProxy:
             req_model = payload.get("model")
             if req_model is not None and req_model != binding.pinned_model:
                 raise PolicyDeniedError(
-                    "model_pin_violation",
-                    f"Request model {req_model!r} violates pinned {binding.pinned_model!r}.",
+                    "model_pin_violation", f"Model {req_model!r} violates {binding.pinned_model!r}."
                 )
             payload["model"] = binding.pinned_model
         if binding.provider == "anthropic":
             requested_1h_cache = self._inspect_anthropic_cache_controls(payload)
         if binding.provider == "openai":
             self._enforce_openai_body_policy(clean_path, payload)
-        return (
-            json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8"),
-            requested_1h_cache,
-        )
+        return json.dumps(
+            payload, separators=(",", ":"), allow_nan=False
+        ).encode(), requested_1h_cache
 
     def _build_upstream_headers(
-        self,
-        binding: ProxySessionBinding,
-        api_key: str,
-        caller_headers: Mapping[str, str],
+        self, binding: ProxySessionBinding, api_key: str, caller_headers: Mapping[str, str]
     ) -> dict[str, str]:
         if len(caller_headers) > _MAX_CALLER_HEADERS:
             raise ValidationError("too_many_headers", "Excessive caller headers rejected.")
@@ -634,6 +825,11 @@ class LlmBudgetProxy:
                 continue
             if len(v) > _MAX_HEADER_VAL_LEN or any(ord(c) < 32 or ord(c) >= 127 for c in v):
                 raise ValidationError("invalid_header", f"Invalid header value for {lk!r}.")
+            if lk == "anthropic-beta":
+                betas = [t.strip() for t in v.split(",") if t.strip() in _ALLOWED_ANTHROPIC_BETAS]
+                if betas:
+                    out[lk] = ",".join(betas)
+                continue
             out[lk] = v.strip()
         if binding.provider == "openai":
             out["authorization"] = f"Bearer {api_key}"
@@ -644,47 +840,24 @@ class LlmBudgetProxy:
             out["x-goog-api-key"] = api_key
         return out
 
-    def _meter_body(
-        self,
-        binding: ProxySessionBinding,
-        body: bytes,
-        *,
-        basis: Literal["exact_proxy", "partial_proxy"],
-        requested_1h_cache: bool = False,
-    ) -> ProxyUsage | None:
-        counts, is_complete = _extract_usage_from_body(
-            binding.provider, body, requested_1h_cache=requested_1h_cache
-        )
-        if counts is None:
-            return None
-        effective_basis: Literal["exact_proxy", "partial_proxy"] = (
-            "exact_proxy" if (basis == "exact_proxy" and is_complete) else "partial_proxy"
-        )
-        cost = compute_token_cost_micros(
-            model=binding.pinned_model,
-            input_tokens=counts.input_tokens,
-            cached_input_tokens=counts.cached_input_tokens,
-            cache_creation_input_tokens=counts.cache_creation_input_tokens,
-            cache_creation_1h_input_tokens=counts.cache_creation_1h_input_tokens,
-            output_tokens=counts.output_tokens,
-            rate_cards=self._rate_cards,
-        )
-        usage = ProxyUsage(
-            input_tokens=counts.input_tokens,
-            cached_input_tokens=counts.cached_input_tokens,
-            cache_creation_input_tokens=counts.cache_creation_input_tokens,
-            cache_creation_1h_input_tokens=counts.cache_creation_1h_input_tokens,
-            output_tokens=counts.output_tokens,
-            cost_micros=cost,
-            cost_basis=effective_basis,
-        )
+    @property
+    def rate_cards(self) -> Mapping[str, ModelRate]:
+        """Read-only view of configured model rate cards."""
+        return self._rate_cards
+
+    def notify_usage(self, session_id: str, usage: ProxyUsage) -> None:
+        """Invoke the configured `on_usage` callback if registered."""
         if self._on_usage is not None:
-            self._on_usage(binding.session_id, usage)
-        return usage
+            self._on_usage(session_id, usage)
+
+    def is_token_active(self, session_id: str, tok_hash: str) -> bool:
+        """Check whether `(session_id, tok_hash)` is still active under lock."""
+        with self._lock:
+            current = self._by_session.get(session_id)
+            return current is not None and current[0] == tok_hash
 
     def _scrub_response_bytes(self, raw: bytes, api_key: str) -> bytes:
-        ephemeral = SecretScrubber((api_key,))
-        return self._scrubber.scrub_bytes(ephemeral.scrub_bytes(raw))
+        return self._scrubber.scrub_bytes(SecretScrubber((api_key,)).scrub_bytes(raw))
 
     def _register_inflight_or_fail(
         self, tok_hash: str, binding: ProxySessionBinding, task: asyncio.Task[object] | None
@@ -704,59 +877,49 @@ class LlmBudgetProxy:
             return zlib.decompressobj(16 + zlib.MAX_WBITS)
         if enc == "deflate":
             return zlib.decompressobj(zlib.MAX_WBITS)
-        raise PolicyDeniedError(
-            "upstream_unsupported_encoding", f"Unsupported Content-Encoding: {enc!r}"
-        )
+        raise PolicyDeniedError("upstream_unsupported_encoding", f"Unsupported encoding: {enc!r}")
 
-    def _append_bounded(self, decoded_chunks: list[bytes], data: bytes, total: int) -> int:
+    def _append_and_meter(
+        self, decoded: list[bytes], data: bytes, total: int, sse_meter: _StreamMeter | None
+    ) -> int:
         rem = _MAX_RESPONSE_BYTES - total
         if len(data) > rem:
-            decoded_chunks.append(data[:rem])
+            decoded.append(data[:rem])
             raise ValidationError("proxy_response_too_large", "Response exceeded 16 MiB.")
         if data:
-            decoded_chunks.append(data)
+            decoded.append(data)
+            if sse_meter is not None:
+                sse_meter.feed_sse(data)
         return total + len(data)
 
     async def _stream_bounded_body(
-        self, resp: httpx.Response, decoded_chunks: list[bytes]
+        self, resp: httpx.Response, decoded: list[bytes], meter: _StreamMeter
     ) -> bytes:
-        decompressor = self._make_decompressor(resp)
+        decomp = self._make_decompressor(resp)
+        sse_meter = (
+            meter
+            if resp.headers.get("content-type", "").lower().startswith("text/event-stream")
+            else None
+        )
         total = 0
         async for chunk in resp.aiter_raw():
-            if decompressor is None:
-                total = self._append_bounded(decoded_chunks, chunk, total)
+            if decomp is None:
+                total = self._append_and_meter(decoded, chunk, total, sse_meter)
                 continue
-            rem = _MAX_RESPONSE_BYTES - total
             try:
-                part = decompressor.decompress(chunk, rem + 1)
+                part = decomp.decompress(chunk, _MAX_RESPONSE_BYTES - total + 1)
             except zlib.error as exc:
                 raise ValidationError("corrupt_upstream_gzip", "Invalid compressed body.") from exc
-            total = self._append_bounded(decoded_chunks, part, total)
-            if decompressor.unconsumed_tail:
+            total = self._append_and_meter(decoded, part, total, sse_meter)
+            if decomp.unconsumed_tail:
                 raise ValidationError("proxy_response_too_large", "Decompressed body > 16 MiB.")
-        if decompressor is not None:
-            rem = _MAX_RESPONSE_BYTES - total
+        if decomp is not None:
             try:
-                flushed = decompressor.flush(rem + 1)
+                flushed = decomp.flush(_MAX_RESPONSE_BYTES - total + 1)
             except zlib.error as exc:
                 raise ValidationError("corrupt_upstream_gzip", "Invalid compressed body.") from exc
-            self._append_bounded(decoded_chunks, flushed, total)
-        return b"".join(decoded_chunks)
-
-    def _record_partial_usage(
-        self,
-        binding: ProxySessionBinding,
-        chunks: list[bytes],
-        *,
-        requested_1h_cache: bool = False,
-    ) -> None:
-        with contextlib.suppress(PolicyDeniedError, ValidationError, ValueError, RuntimeError):
-            self._meter_body(
-                binding,
-                b"".join(chunks),
-                basis="partial_proxy",
-                requested_1h_cache=requested_1h_cache,
-            )
+            self._append_and_meter(decoded, flushed, total, sse_meter)
+        return b"".join(decoded)
 
     async def forward_inference(
         self,
@@ -772,15 +935,18 @@ class LlmBudgetProxy:
         if binding.provider != provider:
             raise ForbiddenError("provider_pin_violation", "Token bound to a different provider.")
         clean_path, clean_query = validate_inference_path(provider, raw_path, binding.pinned_model)
-        rewritten, requested_1h_cache = self._prepare_json_body(binding, clean_path, raw_body)
+        rewritten, req_1h = self._prepare_json_body(binding, clean_path, raw_body)
         api_key = self._secret_store.get(binding.secret_store_ref)
         headers = self._build_upstream_headers(binding, api_key, caller_headers)
-        url = f"{binding.upstream_base_url}{clean_path}"
-        if clean_query:
-            url = f"{url}?{clean_query}"
+        url = f"{binding.upstream_base_url}{clean_path}" + (
+            f"?{clean_query}" if clean_query else ""
+        )
         current_task = asyncio.current_task()
         self._register_inflight_or_fail(tok_hash, binding, current_task)
         decoded_chunks: list[bytes] = []
+        meter = _StreamMeter(
+            proxy=self, tok_hash=tok_hash, binding=binding, requested_1h_cache=req_1h
+        )
         metered = False
         try:
             async with (
@@ -792,31 +958,22 @@ class LlmBudgetProxy:
                 ) as client,
                 client.stream("POST", url, content=rewritten, headers=headers) as resp,
             ):
-                body_bytes = await self._stream_bounded_body(resp, decoded_chunks)
+                body_bytes = await self._stream_bounded_body(resp, decoded_chunks, meter=meter)
                 metered = True
-                usage = self._meter_body(
-                    binding,
-                    body_bytes,
-                    basis="exact_proxy",
-                    requested_1h_cache=requested_1h_cache,
-                )
+                usage = meter.finalize(body_bytes, basis="exact_proxy")
                 return ProxyResult(
-                    status_code=resp.status_code,
-                    content_type=resp.headers.get("content-type", "application/json"),
-                    body=self._scrub_response_bytes(body_bytes, api_key),
-                    usage=usage,
+                    resp.status_code,
+                    resp.headers.get("content-type", "application/json"),
+                    self._scrub_response_bytes(body_bytes, api_key),
+                    usage,
                 )
         except asyncio.CancelledError, TimeoutError, ValidationError:
             if not metered:
-                self._record_partial_usage(
-                    binding, decoded_chunks, requested_1h_cache=requested_1h_cache
-                )
+                meter.finalize_partial_safe(decoded_chunks)
             raise
         except (httpx.HTTPError, httpx.StreamError) as exc:
             if not metered:
-                self._record_partial_usage(
-                    binding, decoded_chunks, requested_1h_cache=requested_1h_cache
-                )
+                meter.finalize_partial_safe(decoded_chunks)
             safe_msg = SecretScrubber((api_key,)).scrub_text(self._scrubber.scrub_text(str(exc)))
             raise ValidationError(
                 "llm_upstream_error", f"LLM upstream failed: {safe_msg}"
