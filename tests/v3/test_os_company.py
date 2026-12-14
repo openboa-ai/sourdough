@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -165,13 +166,22 @@ async def test_company_lifecycle_briefing_secrets_and_pause(tmp_path: pathlib.Pa
             dedup_key="drift-1",
         )
         f2 = svc.record_finding(
-            severity="warning",
+            severity="critical",
             title="Drift",
             summary="v2",
             agent_id=lead_id,
             dedup_key="drift-1",
         )
         assert f1["finding_id"] == f2["finding_id"]
+        assert f2["severity"] == "critical"
+        f3 = svc.record_finding(
+            severity="info",
+            title="Drift",
+            summary="v3",
+            agent_id=lead_id,
+            dedup_key="drift-1",
+        )
+        assert f3["severity"] == "critical"
         with pytest.raises(ForbiddenError):
             svc.record_finding(
                 severity="warning",
@@ -181,6 +191,24 @@ async def test_company_lifecycle_briefing_secrets_and_pause(tmp_path: pathlib.Pa
                 dedup_key="drift-1",
             )
         svc.update_finding_status(str(f1["finding_id"]), "acknowledged")
+
+        # Caller cancellation during pause_company still finishes all kill hooks before propagating.
+        hook_finished = False
+
+        async def _slow_hook() -> None:
+            nonlocal hook_finished
+            await asyncio.sleep(0.05)
+            hook_finished = True
+
+        cancel_task = asyncio.create_task(
+            svc.pause_company(reason="Cancel mid-hook", on_pause_kill=_slow_hook)
+        )
+        await asyncio.sleep(0.01)
+        cancel_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancel_task
+        assert hook_finished is True
+        await svc.resume_company()
 
         # Serialized 0ms Pause runs registered hooks + on_pause_kill, requeues tasks.
         tid, sid = _seed_running_task_and_session(

@@ -7,8 +7,9 @@ import contextlib
 import inspect
 import json
 import shutil
+import threading
 import urllib.parse
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
 
 from sourdough.kernel.clock import format_utc, is_canonical_utc_str, now_utc_str
 from sourdough.kernel.errors import (
@@ -72,6 +73,7 @@ if TYPE_CHECKING:
     )
 
 __all__ = ("CompanyService", "PauseKillCallback", "policy_from_mapping", "policy_to_json")
+_SEVERITY_RANK: Final[dict[str, int]] = {"info": 0, "warning": 1, "critical": 2}
 
 
 class PauseKillCallback(Protocol):
@@ -99,6 +101,7 @@ class CompanyService:
         self.db, self.git_ws, self.secret_store = db, git_ws, secret_store
         self.scrubber, self.clock, self.ids = scrubber, clock, ids
         self.workspace_git_lock = asyncio.Lock()
+        self._secret_lock = threading.RLock()
         self._on_event = on_event
         self._pause_hooks: list[PauseKillCallback] = []
         self.hydrate_scrubber()
@@ -109,18 +112,23 @@ class CompanyService:
             self._pause_hooks.append(hook)
 
     def hydrate_scrubber(self) -> int:
-        """Load all active secrets from `SecretStore` into `SecretScrubber` on startup."""
-        count = 0
-        with self.db.read_tx() as tx:
-            rows, _ = tx.fetch_bounded(
-                "SELECT secret_id FROM secrets WHERE status = 'active'", limit=5000
-            )
-        for row in rows:
-            sid = str(row["secret_id"])
-            with contextlib.suppress(NotFoundError):
-                self.scrubber.register(self.secret_store.get(sid))
-                count += 1
-        return count
+        """Load ALL active secrets from `SecretStore` into `SecretScrubber` without truncation."""
+        count, offset = 0, 0
+        while True:
+            with self.db.read_tx() as tx:
+                rows, trunc = tx.fetch_bounded(
+                    "SELECT secret_id FROM secrets WHERE status = 'active' "
+                    "ORDER BY secret_id ASC LIMIT -1 OFFSET ?",
+                    (offset,),
+                    limit=5000,
+                )
+            for row in rows:
+                with contextlib.suppress(NotFoundError):
+                    self.scrubber.register(self.secret_store.get(str(row["secret_id"])))
+                    count += 1
+            if not trunc:
+                return count
+            offset += len(rows)
 
     def emit_event(self, event_type: str, payload: Mapping[str, object]) -> None:
         """Emit a recursively scrubbed SSE notification to attached Control Plane subscribers."""
@@ -167,8 +175,8 @@ class CompanyService:
         self,
         tx: SqlTx,
         event: str,
-        resource_type: str,
-        resource_id: str,
+        res_type: str,
+        res_id: str,
         detail: Mapping[str, object] | None = None,
     ) -> str:
         return self.record_audit(
@@ -176,8 +184,8 @@ class CompanyService:
             actor_type="founder",
             actor_id="founder",
             event_type=event,
-            resource_type=resource_type,
-            resource_id=resource_id,
+            resource_type=res_type,
+            resource_id=res_id,
             detail=detail,
         )
 
@@ -339,7 +347,7 @@ class CompanyService:
         clean_msg = self.scrubber.scrub_text(message.strip() or f"chore: founder edit {norm}")
         async with self.workspace_git_lock:
             with self.db.read_tx() as tx:
-                comp = self.require_company_row(tx)
+                cid = str(self.require_company_row(tx)["company_id"])
             old_sha = await asyncio.to_thread(self.git_ws.main_sha)
             new_sha = await asyncio.to_thread(
                 self.git_ws.write_protected_file,
@@ -354,17 +362,28 @@ class CompanyService:
                         tx,
                         "workspace.protected_file_updated",
                         "company",
-                        str(comp["company_id"]),
+                        cid,
                         {"path": norm, "main_sha": new_sha},
                     )
         if new_sha != old_sha:
             self.emit_event("workspace.updated", {"path": norm, "main_sha": new_sha})
         return {"path": norm, "main_sha": new_sha, "changed": new_sha != old_sha}
 
+    async def _run_pause_hooks(self, hooks: Sequence[PauseKillCallback]) -> list[str]:
+        errs: list[str] = []
+        for hook in hooks:
+            try:
+                res = hook()
+                if inspect.isawaitable(res):
+                    await res
+            except (OSError, TimeoutError, RuntimeError, ValueError) as exc:
+                errs.append(self.scrubber.scrub_text(str(exc)))
+        return errs
+
     async def pause_company(
         self, *, reason: str, on_pause_kill: PauseKillCallback | None = None
     ) -> dict[str, object]:
-        """Serialized `0ms` Company Pause: lock Git, mark paused, kill sessions, requeue tasks."""
+        """Serialized `0ms` Company Pause: lock Git, mark paused, finish hooks, requeue tasks."""
         clean_reason = self.scrubber.scrub_text(reason.strip() or "Founder paused company")
         async with self.workspace_git_lock:
             now = now_utc_str(self.clock)
@@ -377,21 +396,20 @@ class CompanyService:
                     (clean_reason, now),
                 )
                 self._audit_founder(tx, "company.paused", "company", cid, {"reason": clean_reason})
-            kill_errors: list[str] = []
             hooks: list[PauseKillCallback] = list(self._pause_hooks)
             if on_pause_kill is not None:
                 hooks.append(on_pause_kill)
-            try:
-                for hook in hooks:
-                    try:
-                        res = hook()
-                        if inspect.isawaitable(res):
-                            await res
-                    except (OSError, TimeoutError, RuntimeError, ValueError) as exc:
-                        kill_errors.append(self.scrubber.scrub_text(str(exc)))
-            finally:
-                err_msg = "; ".join(kill_errors) if kill_errors else None
-                self._finalize_paused_sessions_and_tasks(cid, clean_reason, err_msg)
+            hook_task = asyncio.create_task(self._run_pause_hooks(hooks))
+            caller_cancelled = False
+            while not hook_task.done():
+                try:
+                    await asyncio.shield(hook_task)
+                except asyncio.CancelledError:
+                    caller_cancelled = True
+            errs = hook_task.result()
+            self._finalize_paused_sessions_and_tasks(cid, clean_reason, "; ".join(errs) or None)
+            if caller_cancelled:
+                raise asyncio.CancelledError
         self.emit_event("company.paused", {"reason": clean_reason})
         return self.get_company()
 
@@ -620,70 +638,69 @@ class CompanyService:
             raise ValidationError("invalid_secret_scope", f"Invalid secret scope: {scope!r}")
         if not plaintext:
             raise ValidationError("invalid_secret", "Secret value cannot be empty.")
-        now, old_plaintext, secret_id, vault_written = now_utc_str(self.clock), None, "", False
-        try:
-            with self.db.write_tx() as tx:
-                self.require_company_row(tx)
-                existing = tx.fetchone("SELECT * FROM secrets WHERE slug = ?", (clean_slug,))
-                if existing is not None:
-                    self._check_secret_scope(clean_slug, existing, scope)
-                    secret_id = str(existing["secret_id"])
-                    with contextlib.suppress(NotFoundError):
-                        old_plaintext = self.secret_store.get(secret_id)
-                        self.scrubber.register(old_plaintext)
-                    self.secret_store.put(secret_id, plaintext)
-                    vault_written = True
-                    self.scrubber.register(plaintext)
-                    tx.execute(
-                        "UPDATE secrets SET version = version + 1, status = 'active', "
-                        "rotated_at = ?, revoked_at = NULL WHERE secret_id = ?",
-                        (now, secret_id),
-                    )
-                    ev = "secret.rotated"
-                else:
-                    secret_id = self.ids.new_id("secret")
-                    self.secret_store.put(secret_id, plaintext)
-                    vault_written = True
-                    self.scrubber.register(plaintext)
-                    tx.execute(
-                        "INSERT INTO secrets (secret_id, slug, scope, version, status, created_at) "
-                        "VALUES (?, ?, ?, 1, 'active', ?)",
-                        (secret_id, clean_slug, scope, now),
-                    )
-                    ev = "secret.created"
-                self._audit_founder(
-                    tx, ev, "secret", secret_id, {"slug": clean_slug, "scope": scope}
-                )
-                row = tx.fetchone("SELECT * FROM secrets WHERE secret_id = ?", (secret_id,))
-        except BaseException:
-            if vault_written and secret_id:
-                with contextlib.suppress(OSError, InvariantError):
-                    if old_plaintext is not None:
-                        self.secret_store.put(secret_id, old_plaintext)
+        with self._secret_lock:
+            now, old_plaintext, secret_id, vault_written = now_utc_str(self.clock), None, "", False
+            try:
+                with self.db.write_tx() as tx:
+                    self.require_company_row(tx)
+                    existing = tx.fetchone("SELECT * FROM secrets WHERE slug = ?", (clean_slug,))
+                    if existing is not None:
+                        self._check_secret_scope(clean_slug, existing, scope)
+                        secret_id = str(existing["secret_id"])
+                        with contextlib.suppress(NotFoundError):
+                            old_plaintext = self.secret_store.get(secret_id)
+                            self.scrubber.register(old_plaintext)
+                        tx.execute(
+                            "UPDATE secrets SET version = version + 1, status = 'active', "
+                            "rotated_at = ?, revoked_at = NULL WHERE secret_id = ?",
+                            (now, secret_id),
+                        )
+                        ev = "secret.rotated"
                     else:
-                        self.secret_store.delete(secret_id)
-            raise
-        return require_row(row, "secret")
+                        secret_id = self.ids.new_id("secret")
+                        tx.execute(
+                            "INSERT INTO secrets (secret_id, slug, scope, version, status, "
+                            "created_at) VALUES (?, ?, ?, 1, 'active', ?)",
+                            (secret_id, clean_slug, scope, now),
+                        )
+                        ev = "secret.created"
+                    self.secret_store.put(secret_id, plaintext)
+                    vault_written = True
+                    self.scrubber.register(plaintext)
+                    self._audit_founder(
+                        tx, ev, "secret", secret_id, {"slug": clean_slug, "scope": scope}
+                    )
+                    row = tx.fetchone("SELECT * FROM secrets WHERE secret_id = ?", (secret_id,))
+            except BaseException:
+                if vault_written and secret_id:
+                    with contextlib.suppress(OSError, InvariantError):
+                        if old_plaintext is not None:
+                            self.secret_store.put(secret_id, old_plaintext)
+                        else:
+                            self.secret_store.delete(secret_id)
+                raise
+            return require_row(row, "secret")
 
     def revoke_secret(self, secret_id: str) -> dict[str, object]:
         """Commit revoked metadata first, preserve scrubber entry, then delete ciphertext."""
-        now = now_utc_str(self.clock)
-        with self.db.write_tx() as tx:
-            row = tx.fetchone("SELECT * FROM secrets WHERE secret_id = ?", (secret_id,))
-            if row is None:
-                raise NotFoundError("secret_not_found", f"Secret not found: {secret_id}")
-            with contextlib.suppress(NotFoundError):
-                self.scrubber.register(self.secret_store.get(secret_id))
-            tx.execute(
-                "UPDATE secrets SET status = 'revoked', revoked_at = ? WHERE secret_id = ?",
-                (now, secret_id),
-            )
-            self._audit_founder(
-                tx, "secret.revoked", "secret", secret_id, {"slug": str(row["slug"])}
-            )
-            updated = tx.fetchone("SELECT * FROM secrets WHERE secret_id = ?", (secret_id,))
-        self.secret_store.delete(secret_id)
-        return require_row(updated, "secret")
+        with self._secret_lock:
+            now = now_utc_str(self.clock)
+            with self.db.write_tx() as tx:
+                row = tx.fetchone("SELECT * FROM secrets WHERE secret_id = ?", (secret_id,))
+                if row is None:
+                    raise NotFoundError("secret_not_found", f"Secret not found: {secret_id}")
+                with contextlib.suppress(NotFoundError):
+                    self.scrubber.register(self.secret_store.get(secret_id))
+                tx.execute(
+                    "UPDATE secrets SET status = 'revoked', revoked_at = ? WHERE secret_id = ?",
+                    (now, secret_id),
+                )
+                self._audit_founder(
+                    tx, "secret.revoked", "secret", secret_id, {"slug": str(row["slug"])}
+                )
+                updated = tx.fetchone("SELECT * FROM secrets WHERE secret_id = ?", (secret_id,))
+            self.secret_store.delete(secret_id)
+            return require_row(updated, "secret")
 
     def _validate_connector_url(self, base_url: str, hosts: Sequence[str]) -> str:
         clean = base_url.strip()
@@ -817,16 +834,24 @@ class CompanyService:
                             "finding_dedup_owner_mismatch",
                             "Cannot overwrite an open finding owned by another agent or task.",
                         )
+                    cur_sev = str(existing["severity"])
+                    eff_sev = (
+                        severity
+                        if _SEVERITY_RANK.get(severity, 0) >= _SEVERITY_RANK.get(cur_sev, 0)
+                        else cur_sev
+                    )
                     tx.execute(
-                        "UPDATE findings SET summary = ?, evidence_json = ?, updated_at = ? "
-                        "WHERE finding_id = ?",
-                        (clean_summary, ev_json, now, str(existing["finding_id"])),
+                        "UPDATE findings SET severity = ?, summary = ?, evidence_json = ?, "
+                        "updated_at = ? WHERE finding_id = ?",
+                        (eff_sev, clean_summary, ev_json, now, str(existing["finding_id"])),
                     )
-                    updated = tx.fetchone(
-                        "SELECT * FROM findings WHERE finding_id = ?",
-                        (str(existing["finding_id"]),),
+                    return require_row(
+                        tx.fetchone(
+                            "SELECT * FROM findings WHERE finding_id = ?",
+                            (str(existing["finding_id"]),),
+                        ),
+                        "finding",
                     )
-                    return require_row(updated, "finding")
             finding_id = self.ids.new_id("finding")
             tx.execute(
                 "INSERT INTO findings (finding_id, task_id, session_id, agent_id, dedup_key, "
@@ -958,24 +983,6 @@ class CompanyService:
             created = tx.fetchone("SELECT * FROM triggers WHERE trigger_id = ?", (trigger_id,))
         return require_row(created, "trigger")
 
-    def get_briefing(
-        self,
-        *,
-        pending_proposals_limit: int = 100,
-        pending_proposals_offset: int = 0,
-        recent_merges_limit: int = 20,
-        recent_merges_offset: int = 0,
-        open_findings_limit: int = 50,
-        open_findings_offset: int = 0,
-    ) -> dict[str, object]:
+    def get_briefing(self) -> dict[str, object]:
         """Compute calm `$0`-LLM Briefing and strict 3-state Presence from SQLite."""
-        return build_briefing(
-            self.db,
-            self.clock,
-            pending_proposals_limit=pending_proposals_limit,
-            pending_proposals_offset=pending_proposals_offset,
-            recent_merges_limit=recent_merges_limit,
-            recent_merges_offset=recent_merges_offset,
-            open_findings_limit=open_findings_limit,
-            open_findings_offset=open_findings_offset,
-        )
+        return build_briefing(self.db, self.clock)
