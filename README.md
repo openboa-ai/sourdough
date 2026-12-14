@@ -2,14 +2,14 @@
 
 put the dough to work
 
-Sourdough is a domain-independent operating system for running an autonomous AI-native company built for 99% human absence. Founders define purpose, strategy, and hard financial and security boundaries in plain files and policies (`COMPANY.md`, `.sourdough/checks.json`); frontier agent harnesses (`codex`, `claude`, `gemini`) execute natively inside isolated standalone Git clones and zero-secret containment, call external APIs strictly through an SSRF-pinned server gateway, clear deliverables through an air-gapped deterministic merge gate with 1-click undo, and interrupt humans only at the four irreducible sovereign stops and reality-backed findings. Every company runs as a physically isolated Sovereign Node (`state.db` SQLite WAL, bare `workspace.git`, AES-256-GCM `vault.enc`)—identical across a local laptop, a self-hosted VPS, or a dedicated single-tenant cloud box.
+Sourdough is a domain-independent operating system for running an autonomous AI-native company built for 99% human absence. Founders set purpose, strategy, taste anchors, and hard financial and security boundaries in plain files and policies; persistent AI agents execute and exercise operational taste continuously for days at a time on isolated branches and air-gapped sandboxes, verify work through independent review and a deterministic merge gate, and interrupt humans strictly for the four irreducible sovereign stops and reality-backed findings. Every company runs as a physically isolated Sovereign Node (dedicated SQLite WAL ledger, standard Git workspace, server-only secrets, and cryptographic Ed25519 device auth—zero shared vendor database)—identical across your laptop, your own VPS/VPC, or a dedicated single-tenant 24/7 cloud box.
 
 ## Quickstart (Local)
 
 ```sh
-sourdough up        # Start local Sovereign Node on http://127.0.0.1:4310
-sourdough init --name "Acme"
-sourdough briefing  # View $0-LLM presence, pending proposals, recent merges, and spend
+sourdough up        # Start local Sovereign Node + Web UI on http://127.0.0.1:4310 (zero external login)
+sourdough company create --name "Acme"
+sourdough open      # Pair local browser via WebCrypto Ed25519 device key
 ```
 
 ## Governing Stack & Architecture Wiki

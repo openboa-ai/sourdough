@@ -1,6 +1,6 @@
 # Sourdough Web Client (`apps/client`)
 
-Domain-neutral presentation tier for supervising an autonomous Sourdough Server over the headless `/api/v1` HTTP/SSE API. See [PRINCIPLES.md](../../PRINCIPLES.md), [TypeScript Contract](AGENTS.md), and [Operating Model & Human Experience](../../docs/company-os/operating-model.md#5-calm-99-absence-human-experience-briefing--presence) for the 99%-absence `Briefing` and 3-state `Presence` model.
+Domain-neutral presentation tier for supervising an autonomous Sourdough Server over the headless `/api/v1` HTTP/SSE API. See [PRINCIPLES.md](../../PRINCIPLES.md), [TypeScript Contract](AGENTS.md), and [Calm 99%-Absence Human Experience](../../docs/company-os/experience.md) for the 99%-absence `Briefing` & `Company` primary surfaces, on-demand `Work` / `Audit` / `Settings` surfaces, 3-state `Presence` model, single-active-company switch, generated OpenAPI typed client (`schema.d.ts`), and live SSE architecture.
 
 ## Design System
 
