@@ -324,6 +324,11 @@ class SecretScrubber:
             self._variants = tuple(sorted(merged, key=len, reverse=True))
             self._variant_bytes = tuple(v.encode("utf-8") for v in self._variants)
 
+    def max_variant_bytes(self) -> int:
+        """Return byte length of the longest registered secret variant, or 0 if none."""
+        with self._lock:
+            return len(self._variant_bytes[0]) if self._variant_bytes else 0
+
     def contains_secret(self, text: str) -> bool:
         """Return True when `text` contains any registered secret or static credential pattern."""
         if not text:
