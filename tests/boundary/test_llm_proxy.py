@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gzip
 import json
 import threading
@@ -116,6 +117,30 @@ def _write_stalled_json(handler: BaseHTTPRequestHandler) -> None:
     time.sleep(1.5)
 
 
+def _write_coalesced_sse(handler: BaseHTTPRequestHandler) -> None:
+    # Single write containing BOTH a content frame AND a usage completion frame.
+    combined = (
+        b'data: {"delta":"first-frame-content"}\n\n'
+        b'data: {"type":"response.completed","response":{"usage":'
+        b'{"input_tokens":4000,"output_tokens":300}}}\n\n'
+    )
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/event-stream")
+    handler.send_header("Content-Length", str(len(combined)))
+    handler.end_headers()
+    handler.wfile.write(combined)
+    handler.wfile.flush()
+
+
+def _write_usage_free_sse(handler: BaseHTTPRequestHandler) -> None:
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/event-stream")
+    handler.end_headers()
+    handler.wfile.write(b'data: {"delta":"' + (b"hello world " * 40) + b'"}\n\n')
+    handler.wfile.flush()
+    time.sleep(1.5)
+
+
 def _write_openai_special(handler: BaseHTTPRequestHandler, req: dict[str, object]) -> bool:
     if req.get("stream_ttfb"):
         handler.send_response(200)
@@ -138,6 +163,12 @@ def _write_openai_special(handler: BaseHTTPRequestHandler, req: dict[str, object
         return True
     if req.get("stalled_json"):
         _write_stalled_json(handler)
+        return True
+    if req.get("coalesced_sse"):
+        _write_coalesced_sse(handler)
+        return True
+    if req.get("usage_free_sse"):
+        _write_usage_free_sse(handler)
         return True
     if req.get("slow_sse"):
         handler.send_response(200)
@@ -831,6 +862,64 @@ async def test_llm_proxy_hardening_regressions(
             )
         finally:
             await stall_proxy.aclose()
+
+        # Early disconnect on usage-free SSE still reserves conservative input+output spend,
+        # AND a coalesced multi-frame read meters frame 2 even if caller stops after frame 1.
+        sse_metered: list[ProxyUsage] = []
+        sse_proxy = LlmBudgetProxy(
+            secret_store=store,
+            scrubber=SecretScrubber(),
+            on_usage=lambda _sid, u: sse_metered.append(u),
+        )
+        try:
+            tok_disc = sse_proxy.issue_token(
+                session_id="ses_disc",
+                task_id="tsk_1",
+                agent_id="agt_1",
+                provider="openai",
+                pinned_model="gpt-6-luna",
+                secret_store_ref="sec_oa",
+                upstream_base_url=base_url,
+            )
+            st_free = await sse_proxy.open_inference_stream(
+                bearer_token=tok_disc,
+                provider="openai",
+                raw_path="/v1/responses",
+                raw_body=json.dumps({"usage_free_sse": True, "input": "x" * 4000}).encode(),
+                caller_headers={},
+            )
+            async with contextlib.aclosing(st_free.iter_chunks()) as it_free:
+                first = await anext(it_free)
+            assert b"hello world" in first
+            await st_free.aclose()
+            assert sum(u.cost_micros for u in sse_metered) > 0
+            assert all(u.cost_basis == "partial_proxy" for u in sse_metered)
+
+            sse_metered.clear()
+            tok_coal = sse_proxy.issue_token(
+                session_id="ses_coal",
+                task_id="tsk_1",
+                agent_id="agt_1",
+                provider="openai",
+                pinned_model="gpt-6-luna",
+                secret_store_ref="sec_oa",
+                upstream_base_url=base_url,
+            )
+            st_coal = await sse_proxy.open_inference_stream(
+                bearer_token=tok_coal,
+                provider="openai",
+                raw_path="/v1/responses",
+                raw_body=b'{"coalesced_sse": true}',
+                caller_headers={},
+            )
+            async with contextlib.aclosing(st_coal.iter_chunks()) as it_coal:
+                first_c = await anext(it_coal)
+            assert b"first-frame-content" in first_c
+            await st_coal.aclose()
+            assert sum(u.input_tokens for u in sse_metered) >= 4000
+            assert sum(u.output_tokens for u in sse_metered) >= 300
+        finally:
+            await sse_proxy.aclose()
 
         # OpenAI prompt_cache_options & prompt_cache_breakpoint fail closed on unsupported TTLs.
         bp_body = (

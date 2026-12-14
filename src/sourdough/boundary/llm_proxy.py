@@ -34,7 +34,7 @@ from sourdough.kernel.errors import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 
     from sourdough.kernel.ports import SecretStore
 
@@ -188,7 +188,7 @@ class ProxyStream:
 
     status_code: int
     content_type: str
-    _iter_fn: Callable[[], AsyncIterator[bytes]]
+    _iter_fn: Callable[[], AsyncGenerator[bytes]]
     _close_fn: Callable[[], Awaitable[None]]
     _is_active_fn: Callable[[], bool]
     final_usage: ProxyUsage | None = None
@@ -199,7 +199,7 @@ class ProxyStream:
         """Return True once the owning proxy session token has been revoked."""
         return not self._is_active_fn()
 
-    def iter_chunks(self) -> AsyncIterator[bytes]:
+    def iter_chunks(self) -> AsyncGenerator[bytes]:
         """Return async chunk iterator yielding live scrubbed bytes."""
         if self._started:
             raise RuntimeError("ProxyStream has already been consumed.")
@@ -580,6 +580,31 @@ def _find_sse_separator(buf: bytearray, start: int = 0) -> tuple[int, int] | Non
     return lf_i, 2
 
 
+def _utf8_len(val: object) -> int:
+    return len(val.encode("utf-8")) if isinstance(val, str) else 0
+
+
+def _extract_sse_delta_bytes(evt: object) -> int:
+    """Count UTF-8 bytes of streamed assistant text payloads for conservative output metering."""
+    if not isinstance(evt, dict):
+        return 0
+    total = 0
+    for key in ("delta", "text", "content"):
+        val = evt.get(key)
+        total += _utf8_len(val)
+        if isinstance(val, dict):
+            total += sum(
+                _utf8_len(val.get(k)) for k in ("text", "partial_json", "thinking", "content")
+            )
+    for ch in _dicts(evt.get("choices")):
+        if isinstance(d := ch.get("delta"), dict):
+            total += _utf8_len(d.get("content"))
+    for cand in _dicts(evt.get("candidates")):
+        if isinstance(ct := cand.get("content"), dict):
+            total += sum(_utf8_len(p.get("text")) for p in _dicts(ct.get("parts")))
+    return total
+
+
 class _StreamMeter:
     """Tracks monotonic cumulative usage and emits coalesced off-loop deltas."""
 
@@ -593,10 +618,15 @@ class _StreamMeter:
         mark_aborted: Callable[[], None],
         binding: ProxySessionBinding,
         req_1h: bool,
+        request_bytes: int = 0,
+        billable_status: bool = True,
     ) -> None:
         self._rate_cards, self._on_usage, self._is_active = rate_cards, on_usage, is_active
         self._is_aborted, self._mark_aborted = is_aborted, mark_aborted
         self._binding, self._req_1h = binding, req_1h
+        self._billable_status = billable_status
+        self._est_in = max(1, (request_bytes + 3) // 4) if billable_status else 0
+        self._est_out_bytes = 0
         self._running: UsageCounts | None = None
         self._saw_terminal = False
         self._saw_error = False
@@ -609,6 +639,12 @@ class _StreamMeter:
         self._inflight_emit: (
             tuple[asyncio.Task[None], UsageCounts, ProxyUsage, ProxyUsage] | None
         ) = None
+
+    def _effective_partial_counts(self) -> UsageCounts | None:
+        if not self._billable_status:
+            return self._running
+        est_out = (self._est_out_bytes + 3) // 4
+        return _merge_usage(self._running, UsageCounts(self._est_in, 0, 0, 0, est_out))
 
     def _compute_delta(
         self, counts: UsageCounts, *, basis: Literal["exact_proxy", "partial_proxy"]
@@ -692,7 +728,7 @@ class _StreamMeter:
                 self._on_usage(self._binding.session_id, delta)
             self._commit_delta_sync(e, total, delta)
 
-    async def observe_sse_block(self, block: str) -> None:
+    def record_sse_block_sync(self, block: str) -> None:
         is_done, evt = _parse_sse_block_json(block)
         if is_done:
             self._saw_terminal = True
@@ -712,17 +748,31 @@ class _StreamMeter:
                     and isinstance(evt.get("usageMetadata"), dict)
                 )
             )
+        if self._billable_status:
+            delta_b = _extract_sse_delta_bytes(evt)
+            self._est_out_bytes += delta_b if delta_b else (len(block) // 16 if evt is None else 0)
         self._running = _merge_usage(
             self._running, _extract_usage_from_obj(self._binding.provider, evt)
         )
-        if self._running is not None:
-            await self.emit(self._running, basis="partial_proxy", force=False)
+
+    async def flush_live_partial(self) -> None:
+        eff_counts = self._effective_partial_counts()
+        if eff_counts is not None:
+            await self.emit(eff_counts, basis="partial_proxy", force=False)
             if not self._is_active():
                 raise asyncio.CancelledError("Session revoked by live budget callback.")
 
+    async def observe_sse_block(self, block: str) -> None:
+        self.record_sse_block_sync(block)
+        await self.flush_live_partial()
+
     async def finalize_sse(self) -> ProxyUsage | None:
         if self._running is None:
-            return None
+            est = self._effective_partial_counts()
+            if est is None:
+                return None
+            self._mark_aborted()
+            return await self.emit(est, basis="partial_proxy", force=True)
         counts, dg = _apply_anthropic_1h_fallback(
             self._binding.provider, self._running, requested_1h_cache=self._req_1h
         )
@@ -761,19 +811,36 @@ class _StreamMeter:
             return
         self._commit_delta_sync(e, total, delta)
 
-    async def finalize_partial_on_abort(self, raw_chunks: list[bytes]) -> None:
+    def _absorb_buffered_sse_sync(self, sse_buf: bytearray) -> None:
+        if not sse_buf:
+            return
+        while (found := _find_sse_separator(sse_buf)) is not None:
+            sep, adv = found
+            block = bytes(sse_buf[:sep]).decode("utf-8", errors="ignore").replace("\r\n", "\n")
+            del sse_buf[: sep + adv]
+            self.record_sse_block_sync(block)
+        if sse_buf:
+            tail = bytes(sse_buf).decode("utf-8", errors="ignore").replace("\r\n", "\n")
+            sse_buf.clear()
+            self.record_sse_block_sync(tail)
+
+    async def finalize_partial_on_abort(self, raw_chunks: list[bytes], sse_buf: bytearray) -> None:
         if self._finalized_exact:
             return
         await self._drain_inflight_emit()
         self._mark_aborted()
         with contextlib.suppress(SourdoughError, DatabaseError, ValueError, RuntimeError, OSError):
+            self._absorb_buffered_sse_sync(sse_buf)
             counts = self._running
             if counts is None and raw_chunks:
                 counts, _ = _extract_json_body_usage(
                     self._binding.provider, b"".join(raw_chunks), requested_1h_cache=self._req_1h
                 )
             if counts is not None:
-                self.emit_sync_abort(counts)
+                self._running = _merge_usage(self._running, counts)
+            final_counts = self._effective_partial_counts()
+            if final_counts is not None:
+                self.emit_sync_abort(final_counts)
 
 
 class LlmBudgetProxy:
@@ -1190,13 +1257,14 @@ class LlmBudgetProxy:
         *,
         meter: _StreamMeter,
         api_scrubber: SecretScrubber,
+        sse_buf: bytearray,
         stream_ref: ProxyStream,
     ) -> AsyncIterator[bytes]:
-        sse_buf = bytearray()
         frame_scrubber = _SseFrameScrubber(self._scrubber, api_scrubber)
         async for data in self._iter_decompressed_bounded(resp, decomp):
             scan_start = max(0, len(sse_buf) - 3)
             sse_buf.extend(data)
+            ready: list[tuple[str, bytes]] = []
             while (found := _find_sse_separator(sse_buf, scan_start)) is not None:
                 sep, adv = found
                 frame_bytes = bytes(sse_buf[: sep + adv])
@@ -1205,13 +1273,18 @@ class LlmBudgetProxy:
                 )
                 del sse_buf[: sep + adv]
                 scan_start = 0
-                await meter.observe_sse_block(block_text)
+                ready.append((block_text, frame_bytes))
+            for block_text, _ in ready:
+                meter.record_sse_block_sync(block_text)
+            if ready:
+                await meter.flush_live_partial()
+            for _, frame_bytes in ready:
                 yield frame_scrubber.scrub_frame(frame_bytes)
         if sse_buf:
             tail = bytes(sse_buf)
-            await meter.observe_sse_block(
-                tail.decode("utf-8", errors="ignore").replace("\r\n", "\n")
-            )
+            sse_buf.clear()
+            meter.record_sse_block_sync(tail.decode("utf-8", errors="ignore").replace("\r\n", "\n"))
+            await meter.flush_live_partial()
             yield frame_scrubber.scrub_frame(tail)
         stream_ref.final_usage = await meter.finalize_sse()
 
@@ -1317,8 +1390,11 @@ class LlmBudgetProxy:
             mark_aborted=lambda: self._mark_session_aborted(binding.session_id),
             binding=binding,
             req_1h=req_1h,
+            request_bytes=len(rewritten),
+            billable_status=(200 <= resp.status_code < 300),
         )
         raw_chunks: list[bytes] = []
+        sse_buf = bytearray()
         stream_ref: ProxyStream
 
         async def _close_stream() -> None:
@@ -1327,7 +1403,7 @@ class LlmBudgetProxy:
             finally:
                 self._unregister_inflight(binding.session_id, open_task)
 
-        async def _iter_chunks() -> AsyncIterator[bytes]:
+        async def _iter_chunks() -> AsyncGenerator[bytes]:
             stream_task = asyncio.current_task()
             metered = False
             try:
@@ -1340,6 +1416,7 @@ class LlmBudgetProxy:
                             decomp,
                             meter=meter,
                             api_scrubber=api_scrubber,
+                            sse_buf=sse_buf,
                             stream_ref=stream_ref,
                         )
                         if is_sse
@@ -1369,7 +1446,7 @@ class LlmBudgetProxy:
             finally:
                 try:
                     if not metered:
-                        await meter.finalize_partial_on_abort(raw_chunks)
+                        await meter.finalize_partial_on_abort(raw_chunks, sse_buf)
                 finally:
                     try:
                         await stream_ref.aclose()
