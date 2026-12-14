@@ -76,6 +76,26 @@ def _run_git(
         raise InvariantError("git_timeout", f"git {' '.join(args[:2])} timed out.") from exc
 
 
+def _run_git_bytes(
+    args: Sequence[str],
+    *,
+    cwd: pathlib.Path,
+    timeout_seconds: int = _GIT_TIMEOUT_SECONDS,
+) -> subprocess.CompletedProcess[bytes]:
+    try:
+        return subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            env=_git_env(),
+            capture_output=True,
+            text=False,
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise InvariantError("git_timeout", f"git {' '.join(args[:2])} timed out.") from exc
+
+
 def _run_git_ok(args: Sequence[str], *, cwd: pathlib.Path) -> str:
     proc = _run_git(args, cwd=cwd)
     if proc.returncode != 0:
@@ -372,8 +392,8 @@ class GitWorkspace:
             _run_git_ok(["rev-parse", "refs/heads/main"], cwd=self._bare_dir), "main_sha"
         )
 
-    def read_file_at_ref(self, ref: str, rel_path: str) -> str:
-        """Read UTF-8 blob contents at `ref:rel_path` (blocks option injection and directories)."""
+    def read_blob_at_ref(self, ref: str, rel_path: str) -> bytes:
+        """Read raw binary blob bytes at `ref:rel_path` (blocks option injection & directories)."""
         if (
             not ref
             or ref.startswith("-")
@@ -388,10 +408,20 @@ class GitWorkspace:
         if rev.returncode != 0:
             raise NotFoundError("ref_not_found", f"Commit ref not found: {ref!r}")
         commit_sha = _validate_sha(rev.stdout, "commit_sha")
-        proc = _run_git(["cat-file", "blob", f"{commit_sha}:{norm}"], cwd=self._bare_dir)
+        proc = _run_git_bytes(["cat-file", "blob", f"{commit_sha}:{norm}"], cwd=self._bare_dir)
         if proc.returncode != 0:
             raise NotFoundError("file_not_found", f"Blob {norm!r} not found at {ref!r}.")
         return proc.stdout
+
+    def read_file_at_ref(self, ref: str, rel_path: str) -> str:
+        """Read UTF-8 blob contents at `ref:rel_path` (raises ValidationError on binary data)."""
+        raw = self.read_blob_at_ref(ref, rel_path)
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValidationError(
+                "non_utf8_blob", f"File {rel_path!r} is not valid UTF-8."
+            ) from exc
 
     def list_changed_paths(self, base_sha: str, head_sha: str) -> tuple[str, ...]:
         """Return sorted changed paths on `head_sha` vs merge-base with `base_sha` (no renames)."""
@@ -414,11 +444,23 @@ class GitWorkspace:
             return ()
         return tuple(sorted({normalize_repo_path(p) for p in proc.stdout.split("\x00") if p}))
 
-    def write_protected_file(self, *, rel_path: str, content: str, message: str) -> str:
+    def write_protected_file(
+        self,
+        *,
+        rel_path: str,
+        content: str,
+        message: str,
+        expected_main_sha: str | None = None,
+    ) -> str:
         """Commit a founder-authorized file edit onto `main` via atomic CAS `update-ref`."""
         norm = _assert_safe_repo_path(rel_path)
         clean_msg = _validate_commit_message(message)
         old_main = self.main_sha()
+        if (
+            expected_main_sha is not None
+            and _validate_sha(expected_main_sha, "expected_main_sha") != old_main
+        ):
+            raise ConflictError("main_moved", "refs/heads/main moved since read.")
         staging = self._new_staging_dir("founder")
         try:
             self._clone_bare_at(staging, old_main)
@@ -524,6 +566,16 @@ class GitWorkspace:
         proc = _run_git(["merge", "--no-commit", "--no-ff", "FETCH_HEAD"], cwd=check_dir)
         if proc.returncode != 0:
             raise ConflictError("merge_conflict", f"Merge conflict checking {c_sha} on {m_sha}.")
+        # Pin `.sourdough/**` strictly to trusted `main` so candidates cannot poison check scripts.
+        sourdough_dir = check_dir / ".sourdough"
+        if sourdough_dir.exists() or sourdough_dir.is_symlink():
+            if sourdough_dir.is_dir() and not sourdough_dir.is_symlink():
+                shutil.rmtree(sourdough_dir)
+            else:
+                sourdough_dir.unlink()
+        has_pinned = _run_git(["ls-tree", m_sha, ".sourdough"], cwd=check_dir)
+        if has_pinned.returncode == 0 and has_pinned.stdout.strip():
+            _run_git_ok(["checkout", m_sha, "--", ".sourdough"], cwd=check_dir)
         shutil.rmtree(check_dir / ".git" / "hooks", ignore_errors=True)
 
     def prepare_check_worktree(self, *, checked_sha: str, main_sha: str) -> pathlib.Path:
