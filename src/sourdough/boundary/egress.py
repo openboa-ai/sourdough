@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import concurrent.futures
+import contextlib
 import fnmatch
 import ipaddress
 import json
@@ -208,7 +209,8 @@ def _normalize_allow_glob(pattern: str) -> str:
     collapsed = posixpath.normpath(pat)
     while collapsed.startswith("//"):
         collapsed = collapsed[1:]
-    return "/" if collapsed in {"", "/"} else collapsed.rstrip("/")
+    base = "/" if collapsed in {"", "/"} else collapsed.rstrip("/")
+    return f"{base}/" if (pat.endswith("/") and base != "/") else base
 
 
 def _parse_base_url_parts(base_url: str) -> tuple[str, str, int, str]:
@@ -280,8 +282,7 @@ def _check_method_and_path(
         fnmatch.fnmatchcase(norm_path, _normalize_allow_glob(p)) for p in allowed_paths if p.strip()
     ):
         raise PolicyDeniedError("path_not_allowlisted", f"Path '{norm_path}' denied.")
-    wire_path = f"{norm_path}/" if (raw_part.endswith("/") and norm_path != "/") else norm_path
-    return upper_method, wire_path, query
+    return upper_method, norm_path, query
 
 
 def _validate_header_kv(name: str, value: str) -> tuple[str, str]:
@@ -546,10 +547,15 @@ class OutboundGateway:
                 )
         return _normalize_pinned_ip(ips[0])
 
-    async def _stream_raw_bounded(self, resp: httpx.Response) -> tuple[str, bool, str | None]:
+    async def _stream_raw_bounded(
+        self, resp: httpx.Response, *, stop_on_mcp_id: int | None = None
+    ) -> tuple[str, bool, str | None]:
         enc = resp.headers.get("content-encoding", "").strip().lower()
         if enc and enc != "identity":
             return "", False, "upstream_unsupported_encoding"
+        is_sse = stop_on_mcp_id is not None and resp.headers.get(
+            "content-type", ""
+        ).lower().startswith("text/event-stream")
         read_cap = self._max_response_bytes + _SCRUB_OVERLAP_BYTES
         chunks: list[bytes] = []
         total = 0
@@ -568,9 +574,17 @@ class OutboundGateway:
                 break
             chunks.append(chunk)
             total += len(chunk)
-        truncated = exceeded_read_cap or total > self._max_response_bytes
+            if is_sse and stop_on_mcp_id is not None:
+                so_far = b"".join(chunks).decode("utf-8", errors="replace")
+                if _parse_mcp_envelope(so_far, stop_on_mcp_id) is not None:
+                    break
         raw = b"".join(chunks).decode("utf-8", errors="replace")
         scrubbed = self._scrubber.scrub_text(raw)
+        truncated = (
+            exceeded_read_cap
+            or total > self._max_response_bytes
+            or len(scrubbed.encode("utf-8")) > self._max_response_bytes
+        )
         if truncated:
             scrubbed = _truncate_utf8_bytes(scrubbed, self._max_response_bytes)
         return scrubbed, truncated, None
@@ -588,6 +602,7 @@ class OutboundGateway:
         caller_headers: Mapping[str, str] | None = None,
         secret_value: str | None = None,
         auth_injection: Mapping[str, object] | None = None,
+        stop_on_mcp_id: int | None = None,
     ) -> tuple[OutboundResponse, dict[str, str]]:
         upper_method, target = await self.resolve_and_pin(
             base_url=base_url,
@@ -625,7 +640,9 @@ class OutboundGateway:
                 ) as resp,
             ):
                 resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-                body_text, truncated, enc_err = await self._stream_raw_bounded(resp)
+                body_text, truncated, enc_err = await self._stream_raw_bounded(
+                    resp, stop_on_mcp_id=stop_on_mcp_id
+                )
                 if enc_err is not None:
                     return (
                         OutboundResponse(
@@ -729,44 +746,64 @@ class OutboundGateway:
             caller_headers=base_headers,
             secret_value=secret_value,
             auth_injection=auth_injection,
+            stop_on_mcp_id=1,
         )
         checked_init = _classify_mcp_call_response(init_resp, expected_id=1)
         if checked_init.outcome != "succeeded":
             return checked_init
         session_headers = dict(base_headers)
-        if sid := init_headers.get("mcp-session-id"):
-            session_headers["Mcp-Session-Id"] = sid
+        session_id = init_headers.get("mcp-session-id")
+        if session_id:
+            session_headers["Mcp-Session-Id"] = session_id
         if proto := init_headers.get("mcp-protocol-version"):
             session_headers["MCP-Protocol-Version"] = proto
-        notif_resp, _ = await self._dispatch_http_raw(
-            base_url=base_url,
-            method="POST",
-            path="/",
-            allowed_hosts=allowed_hosts,
-            allowed_methods=("POST",),
-            allowed_paths=("/",),
-            body={"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
-            caller_headers=session_headers,
-            secret_value=secret_value,
-            auth_injection=auth_injection,
-        )
-        if notif_resp.outcome != "succeeded":
-            return notif_resp
-        call_resp, _ = await self._dispatch_http_raw(
-            base_url=base_url,
-            method="POST",
-            path="/",
-            allowed_hosts=allowed_hosts,
-            allowed_methods=("POST",),
-            allowed_paths=("/",),
-            body={
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {"name": tool_name, "arguments": dict(arguments)},
-            },
-            caller_headers=session_headers,
-            secret_value=secret_value,
-            auth_injection=auth_injection,
-        )
-        return _classify_mcp_call_response(call_resp, expected_id=2)
+        try:
+            notif_resp, _ = await self._dispatch_http_raw(
+                base_url=base_url,
+                method="POST",
+                path="/",
+                allowed_hosts=allowed_hosts,
+                allowed_methods=("POST",),
+                allowed_paths=("/",),
+                body={"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+                caller_headers=session_headers,
+                secret_value=secret_value,
+                auth_injection=auth_injection,
+            )
+            if notif_resp.outcome != "succeeded":
+                return notif_resp
+            call_resp, _ = await self._dispatch_http_raw(
+                base_url=base_url,
+                method="POST",
+                path="/",
+                allowed_hosts=allowed_hosts,
+                allowed_methods=("POST",),
+                allowed_paths=("/",),
+                body={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": tool_name, "arguments": dict(arguments)},
+                },
+                caller_headers=session_headers,
+                secret_value=secret_value,
+                auth_injection=auth_injection,
+                stop_on_mcp_id=2,
+            )
+            return _classify_mcp_call_response(call_resp, expected_id=2)
+        finally:
+            if session_id:
+                with contextlib.suppress(
+                    ForbiddenError, PolicyDeniedError, ValidationError, OSError
+                ):
+                    await self._dispatch_http_raw(
+                        base_url=base_url,
+                        method="DELETE",
+                        path="/",
+                        allowed_hosts=allowed_hosts,
+                        allowed_methods=("DELETE",),
+                        allowed_paths=("/",),
+                        caller_headers=session_headers,
+                        secret_value=secret_value,
+                        auth_injection=auth_injection,
+                    )

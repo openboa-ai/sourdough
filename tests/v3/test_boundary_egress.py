@@ -63,6 +63,9 @@ class _LocalVenueHandler(BaseHTTPRequestHandler):
         if body:
             self.wfile.write(body)
 
+    def do_DELETE(self) -> None:
+        self._reply(204, {}, b"")
+
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length).decode("utf-8") if length else ""
@@ -90,7 +93,27 @@ class _LocalVenueHandler(BaseHTTPRequestHandler):
                 200, {"Content-Type": "text/plain"}, ("A" * 8185 + secret + "Z" * 100).encode()
             )
             return
+        if self.path == "/expand-secret":
+            # Raw fits under 8192 bytes (600 * 6 = 3600), but redaction expands > 8192!
+            self._reply(200, {"Content-Type": "text/plain"}, ("sec999 " * 600).encode())
+            return
         if self.path == "/mcp":
+            req = json.loads(raw) if raw else {}
+            if (
+                req.get("method") == "tools/call"
+                and req.get("params", {}).get("name") == "sse_open"
+            ):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                frame = (
+                    b'data: {"jsonrpc":"2.0","id":2,'
+                    b'"result":{"content":[{"type":"text","text":"SSE_OK"}]}}\n\n'
+                )
+                self.wfile.write(frame)
+                self.wfile.flush()
+                time.sleep(2.0)
+                return
             st, hdrs, body = _mcp_response_for(raw, self.headers.get("Mcp-Session-Id", ""))
             self._reply(st, hdrs, body)
             return
@@ -232,14 +255,24 @@ async def test_egress_ssrf_hardening_and_live_dispatch(local_venue_url: str) -> 
         assert "YXBpOnN1cGVyc2VjcmV0MTIz" not in resp.body_text
         assert REDACTED_TOKEN in resp.body_text
 
-        # Trailing slash on outbound wire path is preserved for APIs that distinguish /orders/.
+        # Trailing slash is preserved AND strictly enforced in allowlist matching.
+        with pytest.raises(PolicyDeniedError):
+            await dev_gw.dispatch_http(
+                base_url=local_venue_url,
+                method="POST",
+                path="/orders/",
+                allowed_hosts=("127.0.0.1",),
+                allowed_methods=("POST",),
+                allowed_paths=("/orders",),
+                body={"qty": 1},
+            )
         slash_resp = await dev_gw.dispatch_http(
             base_url=local_venue_url,
             method="POST",
             path="/orders/",
             allowed_hosts=("127.0.0.1",),
             allowed_methods=("POST",),
-            allowed_paths=("/orders",),
+            allowed_paths=("/orders/",),
             body={"qty": 1},
         )
         assert slash_resp.outcome == "succeeded"
@@ -259,6 +292,33 @@ async def test_egress_ssrf_hardening_and_live_dispatch(local_venue_url: str) -> 
         assert bound_resp.outcome == "succeeded"
         assert bound_resp.truncated is True
         assert "boundary-" not in bound_resp.body_text
+
+        # Redaction expansion beyond max_response_bytes is capped and marked truncated.
+        exp_resp = await dev_gw.dispatch_http(
+            base_url=local_venue_url,
+            method="POST",
+            path="/expand-secret",
+            allowed_hosts=("127.0.0.1",),
+            allowed_methods=("POST",),
+            allowed_paths=("/expand-secret",),
+            secret_value="sec999",
+            auth_injection={"kind": "bearer"},
+        )
+        assert exp_resp.outcome == "succeeded"
+        assert exp_resp.truncated is True
+        assert len(exp_resp.body_text.encode("utf-8")) <= 8192
+        assert "sec999" not in exp_resp.body_text
+
+        # MCP SSE returns immediately upon matching JSON-RPC id even if stream stays open.
+        sse_resp = await dev_gw.dispatch_mcp_tool(
+            base_url=f"{local_venue_url}/mcp",
+            tool_name="sse_open",
+            arguments={},
+            allowed_hosts=("127.0.0.1",),
+            allowed_tools=("sse_open",),
+        )
+        assert sse_resp.outcome == "succeeded"
+        assert "SSE_OK" in sse_resp.body_text
 
         # MCP negotiates initialize + Mcp-Session-Id and classifies RPC/tool errors.
         mcp_resp = await dev_gw.dispatch_mcp_tool(
