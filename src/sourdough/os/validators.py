@@ -9,37 +9,22 @@ import re
 from collections.abc import Mapping
 from dataclasses import asdict
 from datetime import date, datetime, timedelta
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Annotated, Final, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
+from pydantic import ValidationError as PydanticValidationError
 
 from sourdough.kernel.clock import parse_utc
-from sourdough.kernel.errors import InvariantError, ValidationError
+from sourdough.kernel.errors import InvariantError, ValidationError, format_pydantic_errors
 from sourdough.kernel.ids import SLUG_PATTERN
 from sourdough.kernel.policy import normalize_http_path
-from sourdough.kernel.types import CompanyPolicy
+from sourdough.kernel.types import ActionRisk, CompanyPolicy
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from sourdough.boundary.secrets import SecretScrubber
 
-_ALLOWED_POLICY_KEYS: Final[frozenset[str]] = frozenset(
-    {
-        "daily_budget_micros",
-        "monthly_budget_micros",
-        "financial_auto_approve_micros",
-        "financial_monthly_limit_micros",
-        "max_concurrent_sessions",
-        "session_timeout_seconds",
-        "max_submit_attempts_per_session",
-        "max_children_per_task",
-        "max_failure_retries",
-        "max_triggers_per_agent",
-        "min_trigger_interval_seconds",
-        "allow_agent_precheck_cmds",
-        "require_owner_approval_paths",
-        "require_non_author_review_paths",
-    }
-)
 VALID_HARNESSES: Final[frozenset[str]] = frozenset({"codex", "claude", "gemini", "scripted"})
 VALID_AGENT_STATUSES: Final[frozenset[str]] = frozenset({"active", "paused", "retired"})
 VALID_SECRET_SCOPES: Final[frozenset[str]] = frozenset({"connector", "llm_provider"})
@@ -47,13 +32,24 @@ VALID_CONNECTOR_KINDS: Final[frozenset[str]] = frozenset({"http", "mcp"})
 VALID_TRIGGER_KINDS: Final[frozenset[str]] = frozenset({"cron", "timer"})
 VALID_FINDING_STATUSES: Final[frozenset[str]] = frozenset({"open", "acknowledged", "dismissed"})
 VALID_FINDING_SEVERITIES: Final[frozenset[str]] = frozenset({"info", "warning", "critical"})
-_VALID_ACTION_RISKS: Final[frozenset[str]] = frozenset({"read", "external_write", "financial"})
-_ALLOWED_RULE_KEYS: Final[frozenset[str]] = frozenset(
-    {"action_risk", "requires_approval", "methods", "path_globs", "tool_names", "amount_field"}
-)
 HTTP_METHOD_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Z]{2,16}\Z")
 _HEADER_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,64}\Z")
 _HOST_LABEL_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+_FORBIDDEN_AUTH_HEADERS: Final[frozenset[str]] = frozenset(
+    {
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "te",
+        "upgrade",
+        "trailer",
+        "proxy-connection",
+        "keep-alive",
+        "expect",
+        "accept-encoding",
+    }
+)
 
 
 def has_ctl(text: str) -> bool:
@@ -74,18 +70,30 @@ def scrub_json_value(scrubber: SecretScrubber, value: object) -> object:
     return value
 
 
-def _req_nonneg_int(data: Mapping[str, object], key: str, default: int) -> int:
-    val = data.get(key, default)
-    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
-        raise ValidationError("invalid_policy", f"Policy field '{key}' must be non-negative int.")
-    return val
+class _CompanyPolicyModel(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
 
+    daily_budget_micros: int = Field(default=25_000_000, ge=0)
+    monthly_budget_micros: int = Field(default=500_000_000, ge=0)
+    financial_auto_approve_micros: int = Field(default=0, ge=0)
+    financial_monthly_limit_micros: int = Field(default=0, ge=0)
+    max_concurrent_sessions: int = Field(default=3, ge=1)
+    session_timeout_seconds: int = Field(default=900, ge=10)
+    max_submit_attempts_per_session: int = Field(default=5, ge=1)
+    max_children_per_task: int = Field(default=8, ge=1)
+    max_failure_retries: int = Field(default=1, ge=0)
+    max_triggers_per_agent: int = Field(default=16, ge=1)
+    min_trigger_interval_seconds: int = Field(default=300, ge=1)
+    allow_agent_precheck_cmds: bool = False
+    require_owner_approval_paths: tuple[str, ...] = ()
+    require_non_author_review_paths: tuple[str, ...] = ()
 
-def _req_pos_int(data: Mapping[str, object], key: str, default: int, *, minimum: int = 1) -> int:
-    val = data.get(key, default)
-    if isinstance(val, bool) or not isinstance(val, int) or val < minimum:
-        raise ValidationError("invalid_policy", f"Policy field '{key}' must be >= {minimum}.")
-    return val
+    @field_validator(
+        "require_owner_approval_paths", "require_non_author_review_paths", mode="before"
+    )
+    @classmethod
+    def _coerce_globs(cls, value: object) -> tuple[str, ...]:
+        return validate_glob_sequence(value, "policy_paths")
 
 
 def validate_glob_sequence(raw: object, label: str) -> tuple[str, ...]:
@@ -104,36 +112,30 @@ def validate_glob_sequence(raw: object, label: str) -> tuple[str, ...]:
 
 
 def policy_from_mapping(data: Mapping[str, object] | None) -> CompanyPolicy:
-    """Strictly parse and validate `CompanyPolicy` from a JSON mapping (fail-closed on typos)."""
+    """Strictly parse and validate `CompanyPolicy` via Pydantic v2 (fail-closed on typos)."""
     if not data:
         return CompanyPolicy()
-    unknown = set(data) - _ALLOWED_POLICY_KEYS
-    if unknown:
-        raise ValidationError("invalid_policy", f"Unknown policy keys: {sorted(unknown)}")
-    allow_pre = data.get("allow_agent_precheck_cmds", False)
-    if not isinstance(allow_pre, bool):
-        raise ValidationError("invalid_policy", "allow_agent_precheck_cmds must be bool.")
+    try:
+        m = _CompanyPolicyModel.model_validate(dict(data))
+    except PydanticValidationError as exc:
+        raise ValidationError(
+            "invalid_policy", f"Invalid policy configuration: {format_pydantic_errors(exc)}"
+        ) from exc
     return CompanyPolicy(
-        daily_budget_micros=_req_nonneg_int(data, "daily_budget_micros", 25_000_000),
-        monthly_budget_micros=_req_nonneg_int(data, "monthly_budget_micros", 500_000_000),
-        financial_auto_approve_micros=_req_nonneg_int(data, "financial_auto_approve_micros", 0),
-        financial_monthly_limit_micros=_req_nonneg_int(data, "financial_monthly_limit_micros", 0),
-        max_concurrent_sessions=_req_pos_int(data, "max_concurrent_sessions", 3),
-        session_timeout_seconds=_req_pos_int(data, "session_timeout_seconds", 900, minimum=10),
-        max_submit_attempts_per_session=_req_pos_int(data, "max_submit_attempts_per_session", 5),
-        max_children_per_task=_req_pos_int(data, "max_children_per_task", 8),
-        max_failure_retries=_req_nonneg_int(data, "max_failure_retries", 1),
-        max_triggers_per_agent=_req_pos_int(data, "max_triggers_per_agent", 16),
-        min_trigger_interval_seconds=_req_pos_int(
-            data, "min_trigger_interval_seconds", 300, minimum=1
-        ),
-        allow_agent_precheck_cmds=allow_pre,
-        require_owner_approval_paths=validate_glob_sequence(
-            data.get("require_owner_approval_paths", ()), "require_owner_approval_paths"
-        ),
-        require_non_author_review_paths=validate_glob_sequence(
-            data.get("require_non_author_review_paths", ()), "require_non_author_review_paths"
-        ),
+        daily_budget_micros=m.daily_budget_micros,
+        monthly_budget_micros=m.monthly_budget_micros,
+        financial_auto_approve_micros=m.financial_auto_approve_micros,
+        financial_monthly_limit_micros=m.financial_monthly_limit_micros,
+        max_concurrent_sessions=m.max_concurrent_sessions,
+        session_timeout_seconds=m.session_timeout_seconds,
+        max_submit_attempts_per_session=m.max_submit_attempts_per_session,
+        max_children_per_task=m.max_children_per_task,
+        max_failure_retries=m.max_failure_retries,
+        max_triggers_per_agent=m.max_triggers_per_agent,
+        min_trigger_interval_seconds=m.min_trigger_interval_seconds,
+        allow_agent_precheck_cmds=m.allow_agent_precheck_cmds,
+        require_owner_approval_paths=m.require_owner_approval_paths,
+        require_non_author_review_paths=m.require_non_author_review_paths,
     )
 
 
@@ -380,90 +382,129 @@ def validate_connector_path_glob(raw_path: str) -> str:
     return p
 
 
-def _validate_rule_matchers(rule: Mapping[str, object]) -> None:
-    if "path_globs" in rule:
-        for p in validate_str_list(rule["path_globs"], "rule.path_globs", allow_empty=True):
-            validate_connector_path_glob(p)
-    if "methods" in rule:
-        for m in validate_str_list(rule["methods"], "rule.methods", allow_empty=True):
+class _OperationRuleModel(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
+
+    action_risk: ActionRisk
+    requires_approval: bool = False
+    methods: list[str] | None = None
+    path_globs: list[str] | None = None
+    tool_names: list[str] | None = None
+    amount_field: str | None = None
+
+    @field_validator("methods", mode="before")
+    @classmethod
+    def _check_methods(cls, value: object) -> list[str]:
+        cleaned = validate_str_list(value, "rule.methods", allow_empty=True)
+        for m in cleaned:
             if not HTTP_METHOD_RE.fullmatch(m.upper()):
-                raise ValidationError("invalid_connector_rule", f"Invalid HTTP method: {m!r}")
-    if "tool_names" in rule:
-        validate_str_list(rule["tool_names"], "rule.tool_names", allow_empty=True)
-    if "amount_field" in rule:
-        af = rule["amount_field"]
-        if af is not None and (not isinstance(af, str) or not af.strip() or has_ctl(af)):
-            raise ValidationError(
-                "invalid_connector_rule", "rule.amount_field must be None or non-blank str."
-            )
+                raise ValueError("Invalid HTTP method in rule.methods.")
+        return cleaned
 
+    @field_validator("path_globs", mode="before")
+    @classmethod
+    def _check_path_globs(cls, value: object) -> list[str]:
+        return [
+            validate_connector_path_glob(p)
+            for p in validate_str_list(value, "rule.path_globs", allow_empty=True)
+        ]
 
-def _validate_single_operation_rule(idx: int, rule: object) -> dict[str, object]:
-    if not isinstance(rule, Mapping):
-        raise ValidationError("invalid_connector_rule", f"Rule #{idx} must be an object.")
-    unknown = set(rule) - _ALLOWED_RULE_KEYS
-    if unknown:
-        raise ValidationError("invalid_connector_rule", f"Rule #{idx} unknown keys: {unknown}")
-    if rule.get("action_risk") not in _VALID_ACTION_RISKS:
-        raise ValidationError("invalid_connector_rule", f"Rule #{idx} invalid action_risk.")
-    if not isinstance(rule.get("requires_approval", False), bool):
-        raise ValidationError("invalid_connector_rule", f"Rule #{idx} requires_approval bool.")
-    _validate_rule_matchers(rule)
-    return dict(rule)
+    @field_validator("tool_names", mode="before")
+    @classmethod
+    def _check_tool_names(cls, value: object) -> list[str]:
+        return validate_str_list(value, "rule.tool_names", allow_empty=True)
+
+    @field_validator("amount_field")
+    @classmethod
+    def _check_amount_field(cls, value: str | None) -> str | None:
+        if value is not None and (not value.strip() or has_ctl(value)):
+            raise ValueError("rule.amount_field must be None or non-blank str.")
+        return value
 
 
 def validate_operation_rules(rules: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
-    """Validate server-owned connector operation classification rules."""
-    return [_validate_single_operation_rule(idx, rule) for idx, rule in enumerate(rules)]
-
-
-def _validate_basic_auth(auth: Mapping[str, object], scrubber: SecretScrubber) -> dict[str, object]:
-    if set(auth) != {"kind", "username"}:
-        raise ValidationError("invalid_auth_injection", "basic auth requires {'kind','username'}.")
-    user = auth.get("username")
-    if (
-        not isinstance(user, str)
-        or not user.strip()
-        or ":" in user
-        or has_ctl(user)
-        or scrubber.contains_secret(user)
-    ):
-        raise ValidationError("invalid_auth_injection", "Invalid Basic auth username.")
-    return {"kind": "basic", "username": user}
-
-
-def _validate_header_auth(
-    auth: Mapping[str, object], scrubber: SecretScrubber
-) -> dict[str, object]:
-    if not set(auth).issubset({"kind", "name", "prefix"}) or "name" not in auth:
-        raise ValidationError("invalid_auth_injection", "Invalid keys for header auth.")
-    name = auth.get("name")
-    if not isinstance(name, str) or not _HEADER_NAME_RE.fullmatch(name.strip()):
-        raise ValidationError("invalid_auth_injection", "Invalid auth header name.")
-    out: dict[str, object] = {"kind": "header", "name": name.strip()}
-    if "prefix" in auth:
-        prefix = auth["prefix"]
-        if not isinstance(prefix, str) or has_ctl(prefix) or scrubber.contains_secret(prefix):
-            raise ValidationError("invalid_auth_injection", "Invalid auth header prefix.")
-        out["prefix"] = prefix
+    """Validate server-owned connector operation classification rules via Pydantic v2."""
+    out: list[dict[str, object]] = []
+    for idx, rule in enumerate(rules):
+        if not isinstance(rule, Mapping):
+            raise ValidationError("invalid_connector_rule", f"Rule #{idx} must be an object.")
+        try:
+            parsed = _OperationRuleModel.model_validate(dict(rule))
+        except PydanticValidationError as exc:
+            raise ValidationError(
+                "invalid_connector_rule", f"Rule #{idx}: {format_pydantic_errors(exc)}"
+            ) from exc
+        out.append(parsed.model_dump(exclude_none=True))
     return out
+
+
+class _BearerAuthModel(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
+    kind: Literal["bearer"]
+
+
+class _BasicAuthModel(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
+    kind: Literal["basic"]
+    username: str
+
+    @field_validator("username")
+    @classmethod
+    def _check_username(cls, value: str) -> str:
+        if not value.strip() or ":" in value or has_ctl(value):
+            raise ValueError("Invalid Basic auth username.")
+        return value
+
+
+class _HeaderAuthModel(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
+    kind: Literal["header"]
+    name: str
+    prefix: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _check_name(cls, value: str) -> str:
+        clean = value.strip()
+        if not _HEADER_NAME_RE.fullmatch(clean) or clean.lower() in _FORBIDDEN_AUTH_HEADERS:
+            raise ValueError("Invalid or forbidden auth header name.")
+        return clean
+
+    @field_validator("prefix")
+    @classmethod
+    def _check_prefix(cls, value: str | None) -> str | None:
+        if value is not None and has_ctl(value):
+            raise ValueError("Invalid auth header prefix.")
+        return value
+
+
+_AUTH_INJECTION_ADAPTER: Final[
+    TypeAdapter[_BearerAuthModel | _BasicAuthModel | _HeaderAuthModel]
+] = TypeAdapter(
+    Annotated[_BearerAuthModel | _BasicAuthModel | _HeaderAuthModel, Field(discriminator="kind")]
+)
 
 
 def validate_auth_injection(
     auth: Mapping[str, object] | None, *, has_secret: bool, scrubber: SecretScrubber
 ) -> dict[str, object]:
-    """Validate per-kind connector `auth_injection` config with strict key allowlists."""
+    """Validate per-kind connector `auth_injection` config via Pydantic discriminated union."""
     if not auth:
         return {}
     if not has_secret:
         raise ValidationError("invalid_auth_injection", "auth_injection requires active secret_id.")
-    kind = auth.get("kind")
-    if kind == "bearer":
-        if set(auth) != {"kind"}:
-            raise ValidationError("invalid_auth_injection", "bearer auth accepts only {'kind'}.")
-        return {"kind": "bearer"}
-    if kind == "basic":
-        return _validate_basic_auth(auth, scrubber)
-    if kind == "header":
-        return _validate_header_auth(auth, scrubber)
-    raise ValidationError("invalid_auth_injection", f"Unsupported auth_injection kind: {kind!r}")
+    try:
+        parsed = _AUTH_INJECTION_ADAPTER.validate_python(dict(auth))
+    except PydanticValidationError as exc:
+        raise ValidationError(
+            "invalid_auth_injection", f"Invalid auth_injection: {format_pydantic_errors(exc)}"
+        ) from exc
+    if isinstance(parsed, _BasicAuthModel) and scrubber.contains_secret(parsed.username):
+        raise ValidationError("invalid_auth_injection", "Invalid Basic auth username.")
+    if (
+        isinstance(parsed, _HeaderAuthModel)
+        and parsed.prefix is not None
+        and scrubber.contains_secret(parsed.prefix)
+    ):
+        raise ValidationError("invalid_auth_injection", "Invalid auth header prefix.")
+    return parsed.model_dump(exclude_none=True)

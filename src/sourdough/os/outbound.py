@@ -67,9 +67,13 @@ def parse_operation_rules(raw_json: str) -> tuple[ConnectorOperationRule, ...]:
             ConnectorOperationRule(
                 action_risk=risk,
                 requires_approval=bool(item.get("requires_approval", False)),
-                methods=tuple(str(m) for m in item.get("methods", ()) if isinstance(m, str)),
-                path_globs=tuple(str(p) for p in item.get("path_globs", ()) if isinstance(p, str)),
-                tool_names=tuple(str(t) for t in item.get("tool_names", ()) if isinstance(t, str)),
+                methods=tuple(str(m) for m in (item.get("methods") or ()) if isinstance(m, str)),
+                path_globs=tuple(
+                    str(p) for p in (item.get("path_globs") or ()) if isinstance(p, str)
+                ),
+                tool_names=tuple(
+                    str(t) for t in (item.get("tool_names") or ()) if isinstance(t, str)
+                ),
                 amount_field=af.strip() if isinstance(af, str) and af.strip() else None,
             )
         )

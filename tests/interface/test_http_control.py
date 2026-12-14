@@ -981,6 +981,83 @@ async def test_interface_hardening_cancel_proposals_triggers_logs_and_sse(
                 content=b"{}",
             )
             assert huge_cl.status_code == 413
+            # Strict Pydantic v2 request models reject unknown keys (422) without echoing input.
+            unregistered_secret = "never-echo-this-unregistered-secret-42"
+            bad_secret_resp = await ctrl.post(
+                "/api/v1/secrets",
+                headers=auth,
+                json={
+                    "slug": "strict-check",
+                    "scope": "invalid_scope",
+                    "plaintext": unregistered_secret,
+                    "unexpected_extra": True,
+                },
+            )
+            assert bad_secret_resp.status_code == 422
+            assert unregistered_secret not in bad_secret_resp.text
+            for ep, payload in (
+                ("/api/v1/company/pause", {"reason": "x", "bogus": 1}),
+                (
+                    "/api/v1/agents",
+                    {
+                        "slug": "extra-ag",
+                        "harness": "scripted",
+                        "model": "test-model",
+                        "typo_field": 1,
+                    },
+                ),
+                (
+                    "/api/v1/tasks",
+                    {"agent_slug": "lead", "title": "T", "instructions": "I", "bogus": True},
+                ),
+            ):
+                bad_extra = await ctrl.post(ep, headers=auth, json=payload)
+                assert bad_extra.status_code == 422, f"{ep} should reject extra fields"
+            # Boolean priority (`true`) must be rejected (never coerced to urgent priority=1).
+            bool_prio = await ctrl.post(
+                "/api/v1/tasks",
+                headers=auth,
+                json={"agent_slug": "lead", "title": "T", "instructions": "I", "priority": True},
+            )
+            assert bool_prio.status_code == 422
+            # Explicit JSON null for optional defaulted fields stays backward-compatible.
+            null_defaults = await ctrl.post(
+                "/api/v1/tasks",
+                headers=auth,
+                json={
+                    "agent_slug": "lead",
+                    "title": "Nullable defaults",
+                    "instructions": "Run",
+                    "mode": None,
+                    "priority": None,
+                },
+            )
+            assert null_defaults.status_code == 201
+            assert null_defaults.json()["mode"] == "standard"
+            assert null_defaults.json()["priority"] == 2
+            null_trig_patch = await ctrl.patch(
+                f"/api/v1/triggers/{trg1_id}",
+                headers=auth,
+                json={"enabled": False, "reset_failures": None},
+            )
+            assert null_trig_patch.status_code == 200
+            null_trig = await ctrl.post(
+                "/api/v1/triggers",
+                headers=auth,
+                json={
+                    "agent_id": lead_id,
+                    "kind": "cron",
+                    "schedule_expr": "0 * * * *",
+                    "next_fire_at": "2026-06-02T11:00:00.000000Z",
+                    "task_template": {
+                        "title": "Hourly",
+                        "instructions": "Run",
+                        "mode": None,
+                        "priority": None,
+                    },
+                },
+            )
+            assert null_trig.status_code == 201
             missing_dir = tmp_path / "never_created_dir"
             with pytest.raises(NotFoundError):
                 read_host_token(missing_dir)

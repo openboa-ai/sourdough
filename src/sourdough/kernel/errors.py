@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from pydantic import ValidationError as PydanticValidationError
+
 
 class SourdoughError(Exception):
     """Base typed exception carrying stable machine code, message, and HTTP status."""
@@ -86,3 +88,40 @@ class InvariantError(SourdoughError):
     """Internal persistence, cryptographic, or containment integrity violation (`500`)."""
 
     http_status = 500
+
+
+class PayloadTooLargeError(SourdoughError):
+    """Request or response payload exceeded a hard configured byte ceiling (`413`)."""
+
+    http_status = 413
+
+
+class BadGatewayError(SourdoughError):
+    """Upstream inference or external gateway transport failure (`502`)."""
+
+    http_status = 502
+
+
+class GatewayTimeoutError(SourdoughError):
+    """Upstream inference or external gateway timed out (`504`)."""
+
+    http_status = 504
+
+
+def format_pydantic_errors(exc: PydanticValidationError) -> str:
+    """Format Pydantic validation errors concisely without echoing raw caller input values."""
+    parts: list[str] = []
+    for err in exc.errors(include_url=False, include_input=False):
+        loc = ".".join(str(part) for part in err.get("loc", ()))
+        if err.get("type") == "union_tag_invalid":
+            ctx = err.get("ctx")
+            expected = ctx.get("expected_tags") if isinstance(ctx, dict) else None
+            msg = (
+                f"Expected one of: {expected}"
+                if isinstance(expected, str) and expected
+                else "Invalid discriminated union tag"
+            )
+        else:
+            msg = str(err.get("msg", "invalid"))
+        parts.append(f"{loc}: {msg}" if loc else msg)
+    return "; ".join(parts[:8]) or "validation failed"
