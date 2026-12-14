@@ -22,12 +22,38 @@ if TYPE_CHECKING:
 
 _MAX_OUTPUT_BYTES: Final[int] = 128 * 1024
 _DEFAULT_OCI_IMAGE: Final[str] = "python:3.14-slim"
-_DEFAULT_OCI_USER: Final[str] = "65532:65532"
+_FALLBACK_OCI_USER: Final[str] = "65532:65532"
 _SAFE_ENV_KEYS: Final[tuple[str, ...]] = ("PATH", "LANG", "LC_ALL", "TERM")
+_DOCKER_ENV_KEYS: Final[tuple[str, ...]] = (
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "DOCKER_CONFIG",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_CERT_PATH",
+)
 _FORBIDDEN_ENV_PREFIXES: Final[tuple[str, ...]] = ("LD_", "DYLD_")
 _FORBIDDEN_ENV_NAMES: Final[frozenset[str]] = frozenset(
     {"BASH_ENV", "ENV", "IFS", "PROMPT_COMMAND"}
 )
+
+
+def _default_oci_user() -> str:
+    uid, gid = os.getuid(), os.getgid()
+    return f"{uid}:{gid}" if (uid > 0 and gid > 0) else _FALLBACK_OCI_USER
+
+
+def _docker_client_env(extra: Mapping[str, str] | None) -> dict[str, str]:
+    base = {k: os.environ[k] for k in _DOCKER_ENV_KEYS if k in os.environ}
+    base.setdefault("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
+    base.update(_validate_extra_env(extra))
+    return base
+
+
 _OCI_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _OCI_USER_RE: Final[re.Pattern[str]] = re.compile(
     r"^[A-Za-z0-9_][A-Za-z0-9_.-]*(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)?\Z"
@@ -134,27 +160,30 @@ def _build_macos_sbpl(
         "(deny file-write*)",
         tmp_rule,
         f'(deny file-read* file-write* process-exec* (subpath "{cdir}"))',
-        f'(allow file-read* (subpath "{adir}"))',
+        f'(allow file-read* process-exec* (subpath "{adir}"))',
     ]
     if writable:
         lines.append(f'(allow file-write* (subpath "{adir}"))')
     return "\n".join(lines) + "\n"
 
 
-async def _drain_bounded(stream: asyncio.StreamReader | None, limit: int) -> bytes:
+async def _drain_bounded(stream: asyncio.StreamReader | None, buf: bytearray, limit: int) -> None:
     if stream is None:
-        return b""
-    buf = bytearray()
+        return
     while chunk := await stream.read(8192):
         rem = limit - len(buf)
         if rem > 0:
             buf.extend(chunk[:rem])
-    return bytes(buf)
 
 
-async def _run_control_cmd(argv: Sequence[str], *, timeout: float) -> tuple[int, bytes]:
+async def _run_control_cmd(
+    argv: Sequence[str], *, timeout: float, env: Mapping[str, str] | None = None
+) -> tuple[int, bytes]:
     proc = await asyncio.create_subprocess_exec(
-        *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+        *argv,
+        env=dict(env) if env is not None else None,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
     )
     try:
         out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
@@ -169,14 +198,15 @@ async def _run_control_cmd(argv: Sequence[str], *, timeout: float) -> tuple[int,
 
 async def _kill_and_reap(
     proc: asyncio.subprocess.Process,
-    readers: tuple[asyncio.Task[bytes], asyncio.Task[bytes]],
+    readers: tuple[asyncio.Task[None], asyncio.Task[None]],
     on_kill_cmd: Sequence[str] | None,
+    kill_env: Mapping[str, str] | None,
 ) -> None:
     with contextlib.suppress(ProcessLookupError, OSError):
         os.killpg(proc.pid, signal.SIGKILL)
     if on_kill_cmd:
         with contextlib.suppress(TimeoutError, OSError):
-            await _run_control_cmd(on_kill_cmd, timeout=5.0)
+            await _run_control_cmd(on_kill_cmd, timeout=5.0, env=kill_env)
     try:
         await asyncio.wait_for(proc.wait(), timeout=2.0)
     except TimeoutError:
@@ -194,6 +224,7 @@ async def _exec_bounded(
     env: Mapping[str, str],
     timeout_seconds: int,
     on_timeout_kill: Sequence[str] | None = None,
+    kill_env: Mapping[str, str] | None = None,
 ) -> SandboxCommandResult:
     if (
         isinstance(timeout_seconds, bool)
@@ -211,25 +242,24 @@ async def _exec_bounded(
         start_new_session=True,
     )
     limit = _MAX_OUTPUT_BYTES + 1
-    out_task = asyncio.create_task(_drain_bounded(proc.stdout, limit))
-    err_task = asyncio.create_task(_drain_bounded(proc.stderr, limit))
+    out_buf, err_buf = bytearray(), bytearray()
+    out_task = asyncio.create_task(_drain_bounded(proc.stdout, out_buf, limit))
+    err_task = asyncio.create_task(_drain_bounded(proc.stderr, err_buf, limit))
     readers, timed_out = (out_task, err_task), False
     try:
         async with asyncio.timeout(timeout_seconds):
-            out_b, err_b, _ = await asyncio.gather(out_task, err_task, proc.wait())
+            await asyncio.gather(out_task, err_task, proc.wait())
     except TimeoutError:
         timed_out = True
-        await _kill_and_reap(proc, readers, on_timeout_kill)
-        out_b = out_task.result() if out_task.done() and not out_task.cancelled() else b""
-        err_b = err_task.result() if err_task.done() and not err_task.cancelled() else b""
+        await _kill_and_reap(proc, readers, on_timeout_kill, kill_env)
     except BaseException:
-        await asyncio.shield(_kill_and_reap(proc, readers, on_timeout_kill))
+        await asyncio.shield(_kill_and_reap(proc, readers, on_timeout_kill, kill_env))
         raise
     elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
     return SandboxCommandResult(
         exit_code=-9 if timed_out else (proc.returncode if proc.returncode is not None else -1),
-        stdout=_truncate_utf8(out_b),
-        stderr=_truncate_utf8(err_b),
+        stdout=_truncate_utf8(bytes(out_buf)),
+        stderr=_truncate_utf8(bytes(err_buf)),
         duration_ms=elapsed_ms,
         timed_out=timed_out,
     )
@@ -244,7 +274,7 @@ class OciSandboxProvider:
         company_id: str,
         image: str = _DEFAULT_OCI_IMAGE,
         docker_bin: str = "docker",
-        user: str = _DEFAULT_OCI_USER,
+        user: str | None = None,
         memory_limit: str = "1g",
         cpu_limit: str = "2",
         pids_limit: int = 256,
@@ -260,7 +290,7 @@ class OciSandboxProvider:
             raise ValidationError("invalid_oci_arg", "pids_limit must be an int in 1..4096.")
         self._company_id = _validate_oci_token(company_id, "company_id")
         self._image = _validate_oci_flag(image, "image")
-        self._user = _validate_oci_user(user)
+        self._user = _validate_oci_user(user if user is not None else _default_oci_user())
         self._docker_bin = docker_bin
         self._memory_limit = _validate_oci_flag(memory_limit, "memory_limit")
         self._cpu_limit = _validate_oci_flag(cpu_limit, "cpu_limit")
@@ -291,6 +321,7 @@ class OciSandboxProvider:
             "run",
             "--rm",
             "--init",
+            "--log-driver=none",
             "--user",
             self._user,
             "--name",
@@ -339,22 +370,29 @@ class OciSandboxProvider:
             writable=True,
             env=env,
         )
+        docker_env = _docker_client_env(None)
         return await _exec_bounded(
             argv,
             cwd=work_dir,
-            env=_clean_env(env),
+            env=_docker_client_env(env),
             timeout_seconds=timeout_seconds,
             on_timeout_kill=(self._docker_bin, "kill", "--", cname),
+            kill_env=docker_env,
         )
 
     async def kill_container(self, container_name: str) -> None:
         """Immediately kill a validated managed OCI container by name."""
         cname = _validate_oci_token(container_name, "container_name")
         with contextlib.suppress(TimeoutError, OSError):
-            await _run_control_cmd((self._docker_bin, "kill", "--", cname), timeout=10.0)
+            await _run_control_cmd(
+                (self._docker_bin, "kill", "--", cname),
+                timeout=10.0,
+                env=_docker_client_env(None),
+            )
 
     async def reap_orphans(self) -> int:
         """Find and remove managed containers left over for this company."""
+        docker_env = _docker_client_env(None)
         rc, out_b = await _run_control_cmd(
             (
                 self._docker_bin,
@@ -366,6 +404,7 @@ class OciSandboxProvider:
                 f"label=sourdough.company={self._company_id}",
             ),
             timeout=15.0,
+            env=docker_env,
         )
         ids = (
             [
@@ -380,7 +419,7 @@ class OciSandboxProvider:
             return 0
         try:
             rm_rc, _ = await _run_control_cmd(
-                (self._docker_bin, "rm", "-f", "--", *ids), timeout=20.0
+                (self._docker_bin, "rm", "-f", "--", *ids), timeout=20.0, env=docker_env
             )
         except TimeoutError:
             return 0
