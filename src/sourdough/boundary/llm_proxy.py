@@ -1,0 +1,617 @@
+"""Host-side BYOK/ZDR LlmBudgetProxy with inference allowlist, model pinning, and 0ms pause kill."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import hmac
+import json
+import re
+import secrets
+import threading
+import urllib.parse
+import zlib
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Final, Literal
+
+import httpx
+
+from sourdough.boundary.secrets import SecretScrubber
+from sourdough.kernel.errors import AuthError, ForbiddenError, PolicyDeniedError, ValidationError
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+    from sourdough.kernel.ports import SecretStore
+
+ProviderName = Literal["openai", "anthropic", "google"]
+
+
+@dataclass(frozen=True, slots=True)
+class ModelRate:
+    """Exact integer USD micro-units per 1,000,000 tokens."""
+
+    input_micros_per_1m: int
+    cached_input_micros_per_1m: int
+    cache_creation_input_micros_per_1m: int
+    output_micros_per_1m: int
+
+
+DEFAULT_MODEL_RATES: Final[Mapping[str, ModelRate]] = {
+    "gpt-6-luna": ModelRate(250_000, 125_000, 250_000, 2_000_000),
+    "gpt-6.2-sol": ModelRate(2_500_000, 1_250_000, 2_500_000, 15_000_000),
+    "gpt-5.6-luna": ModelRate(250_000, 125_000, 250_000, 2_000_000),
+    "gpt-5.6-terra": ModelRate(1_250_000, 625_000, 1_250_000, 10_000_000),
+    "gpt-5.6-sol": ModelRate(2_500_000, 1_250_000, 2_500_000, 15_000_000),
+    "gpt-5.4": ModelRate(2_500_000, 250_000, 2_500_000, 15_000_000),
+    "gpt-5.3-codex": ModelRate(1_750_000, 175_000, 1_750_000, 14_000_000),
+    "gpt-4o-mini": ModelRate(150_000, 75_000, 150_000, 600_000),
+    "claude-sonnet-4": ModelRate(3_000_000, 300_000, 3_750_000, 15_000_000),
+    "claude-sonnet-4-5": ModelRate(3_000_000, 300_000, 3_750_000, 15_000_000),
+    "claude-sonnet-4-6": ModelRate(3_000_000, 300_000, 3_750_000, 15_000_000),
+    "claude-opus-4-6": ModelRate(5_000_000, 500_000, 6_250_000, 25_000_000),
+    "gemini-2.5-flash": ModelRate(300_000, 30_000, 300_000, 2_500_000),
+    "gemini-2.5-pro": ModelRate(1_250_000, 125_000, 1_250_000, 10_000_000),
+    "test-model": ModelRate(100_000, 50_000, 100_000, 200_000),
+}
+
+_PROVIDER_DEFAULT_BASE_URLS: Final[Mapping[ProviderName, str]] = {
+    "openai": "https://api.openai.com",
+    "anthropic": "https://api.anthropic.com",
+    "google": "https://generativelanguage.googleapis.com",
+}
+_OPENAI_ALLOWED_PATHS: Final[frozenset[str]] = frozenset({"/v1/responses", "/v1/chat/completions"})
+_ANTHROPIC_ALLOWED_PATHS: Final[frozenset[str]] = frozenset({"/v1/messages"})
+_GOOGLE_MODEL_PATH_RE: Final[re.Pattern[str]] = re.compile(
+    r"^/v1(?:beta)?/models/([A-Za-z0-9._-]+):(generateContent|streamGenerateContent)\Z"
+)
+_MODEL_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}\Z")
+_HEX_64_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}\Z")
+_COMMON_ALLOW_HEADERS: Final[frozenset[str]] = frozenset({"accept", "user-agent"})
+_ANTHROPIC_ALLOW_HEADERS: Final[frozenset[str]] = frozenset(
+    {"accept", "user-agent", "anthropic-version", "anthropic-beta"}
+)
+_MAX_CALLER_HEADERS: Final[int] = 32
+_MAX_HEADER_VAL_LEN: Final[int] = 1024
+_MAX_REQUEST_BYTES: Final[int] = 10 * 1024 * 1024
+_MAX_RESPONSE_BYTES: Final[int] = 16 * 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class ProxySessionBinding:
+    """Server-owned session token binding for one active worker session."""
+
+    session_id: str
+    task_id: str
+    agent_id: str
+    provider: ProviderName
+    pinned_model: str
+    secret_store_ref: str
+    upstream_base_url: str
+
+
+@dataclass(frozen=True, slots=True)
+class ProxyUsage:
+    """Exact or partial integer usage metered directly by `LlmBudgetProxy`."""
+
+    input_tokens: int
+    cached_input_tokens: int
+    cache_creation_input_tokens: int
+    output_tokens: int
+    cost_micros: int
+    cost_basis: Literal["exact_proxy", "partial_proxy"] = "exact_proxy"
+
+
+@dataclass(frozen=True, slots=True)
+class ProxyResult:
+    """Bounded scrubbed upstream inference response and exact integer usage."""
+
+    status_code: int
+    content_type: str
+    body: bytes
+    usage: ProxyUsage | None
+
+
+def _nonneg_int(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _reject_non_finite(token: str) -> object:
+    raise ValueError(f"Non-finite JSON constant rejected: {token}")
+
+
+def compute_token_cost_micros(
+    *,
+    model: str,
+    input_tokens: int,
+    cached_input_tokens: int,
+    output_tokens: int,
+    cache_creation_input_tokens: int = 0,
+    rate_cards: Mapping[str, ModelRate] | None = None,
+) -> int:
+    """Compute exact ceiling integer USD micro-units; fail closed on unpriced models."""
+    cards = rate_cards if rate_cards is not None else DEFAULT_MODEL_RATES
+    rate = cards.get(model)
+    if rate is None:
+        raise PolicyDeniedError("unpriced_model", f"Model {model!r} is missing from rate card.")
+    inp = max(0, input_tokens)
+    cached = min(max(0, cached_input_tokens), inp)
+    created = min(max(0, cache_creation_input_tokens), inp - cached)
+    uncached = inp - cached - created
+    out = max(0, output_tokens)
+    numerator = (
+        uncached * rate.input_micros_per_1m
+        + cached * rate.cached_input_micros_per_1m
+        + created * rate.cache_creation_input_micros_per_1m
+        + out * rate.output_micros_per_1m
+    )
+    return (numerator + 999_999) // 1_000_000
+
+
+def _validate_base_url(raw_url: str) -> str:
+    parsed = urllib.parse.urlsplit(raw_url.strip())
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValidationError("invalid_upstream_url", f"Invalid upstream base URL: {raw_url!r}")
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def _validate_google_path(decoded: str, query_part: str, pinned_model: str) -> tuple[str, str]:
+    match = _GOOGLE_MODEL_PATH_RE.fullmatch(decoded)
+    if match is None:
+        raise PolicyDeniedError("llm_path_denied", f"Google proxy path denied: {decoded}")
+    if match.group(1) != pinned_model:
+        raise PolicyDeniedError(
+            "model_pin_violation",
+            f"Model {match.group(1)!r} does not match pinned {pinned_model!r}.",
+        )
+    if match.group(2) == "streamGenerateContent" and query_part:
+        pairs = urllib.parse.parse_qsl(query_part, keep_blank_values=False)
+        if any(k == "alt" and v == "sse" for k, v in pairs):
+            return decoded, "alt=sse"
+    return decoded, ""
+
+
+def validate_inference_path(
+    provider: ProviderName, raw_path: str, pinned_model: str
+) -> tuple[str, str]:
+    """Fail-closed inference-only path validator returning `(clean_path, clean_query)`."""
+    if any(c.isspace() or ord(c) < 32 or c == "#" for c in raw_path):
+        raise ValidationError("invalid_inference_path", "Control chars or fragment rejected.")
+    path_part, _, query_part = raw_path.partition("?")
+    decoded = urllib.parse.unquote(path_part)
+    if "\x00" in decoded or "\\" in decoded or ".." in decoded.split("/"):
+        raise ValidationError("invalid_inference_path", "Traversal rejected in LLM proxy path.")
+    if not decoded.startswith("/"):
+        decoded = f"/{decoded}"
+    if provider == "openai":
+        if decoded not in _OPENAI_ALLOWED_PATHS:
+            raise PolicyDeniedError("llm_path_denied", f"OpenAI proxy path denied: {decoded}")
+        return decoded, ""
+    if provider == "anthropic":
+        if decoded not in _ANTHROPIC_ALLOWED_PATHS:
+            raise PolicyDeniedError("llm_path_denied", f"Anthropic proxy path denied: {decoded}")
+        return decoded, ""
+    if provider == "google":
+        return _validate_google_path(decoded, query_part, pinned_model)
+    raise ValidationError("invalid_provider", f"Unsupported LLM provider: {provider!r}")
+
+
+def _extract_usage_from_obj(
+    provider: ProviderName, payload: object
+) -> tuple[int, int, int, int] | None:
+    if not isinstance(payload, dict):
+        return None
+    if provider == "google":
+        meta = payload.get("usageMetadata")
+        if not isinstance(meta, dict):
+            return None
+        inp = _nonneg_int(meta.get("promptTokenCount"))
+        cached = _nonneg_int(meta.get("cachedContentTokenCount"))
+        out = _nonneg_int(meta.get("candidatesTokenCount"))
+        thoughts = _nonneg_int(meta.get("thoughtsTokenCount"))
+        if inp is None and cached is None and out is None and thoughts is None:
+            return None
+        t_in = inp or 0
+        return (t_in, min(cached or 0, t_in), 0, (out or 0) + (thoughts or 0))
+    usage = payload.get("usage")
+    if not isinstance(usage, dict):
+        nested = payload.get("response") or payload.get("message")
+        usage = nested.get("usage") if isinstance(nested, dict) else None
+    if not isinstance(usage, dict):
+        return None
+    if provider == "anthropic":
+        u_in = _nonneg_int(usage.get("input_tokens"))
+        c_read = _nonneg_int(usage.get("cache_read_input_tokens"))
+        c_write = _nonneg_int(usage.get("cache_creation_input_tokens"))
+        u_out = _nonneg_int(usage.get("output_tokens"))
+        if u_in is None and c_read is None and c_write is None and u_out is None:
+            return None
+        total_in = (u_in or 0) + (c_read or 0) + (c_write or 0)
+        return (total_in, c_read or 0, c_write or 0, u_out or 0)
+    raw_in = usage.get("input_tokens") if "input_tokens" in usage else usage.get("prompt_tokens")
+    raw_out = (
+        usage.get("output_tokens") if "output_tokens" in usage else usage.get("completion_tokens")
+    )
+    inp = _nonneg_int(raw_in)
+    out = _nonneg_int(raw_out)
+    details = usage.get("input_tokens_details") or usage.get("prompt_tokens_details")
+    cached = _nonneg_int(details.get("cached_tokens")) if isinstance(details, dict) else None
+    if inp is None and cached is None and out is None:
+        return None
+    t_in = inp or 0
+    return (t_in, min(cached or 0, t_in), 0, out or 0)
+
+
+def _merge_usage(
+    cur: tuple[int, int, int, int] | None, nxt: tuple[int, int, int, int] | None
+) -> tuple[int, int, int, int] | None:
+    if nxt is None:
+        return cur
+    if cur is None:
+        return nxt
+    return (max(cur[0], nxt[0]), max(cur[1], nxt[1]), max(cur[2], nxt[2]), max(cur[3], nxt[3]))
+
+
+def _extract_usage_from_body(
+    provider: ProviderName, raw_body: bytes
+) -> tuple[int, int, int, int] | None:
+    text = raw_body.decode("utf-8", errors="ignore").strip()
+    if not text:
+        return None
+    merged: tuple[int, int, int, int] | None = None
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError, RecursionError:
+        parsed = None
+    if isinstance(parsed, dict):
+        return _extract_usage_from_obj(provider, parsed)
+    if isinstance(parsed, list):
+        for item in parsed:
+            merged = _merge_usage(merged, _extract_usage_from_obj(provider, item))
+        return merged
+    for block in text.replace("\r\n", "\n").split("\n\n"):
+        data_lines = [ln[5:].lstrip() for ln in block.split("\n") if ln.startswith("data:")]
+        if not data_lines:
+            continue
+        joined = "\n".join(data_lines).strip()
+        if not joined or joined == "[DONE]":
+            continue
+        try:
+            evt = json.loads(joined)
+        except json.JSONDecodeError, RecursionError:
+            continue
+        merged = _merge_usage(merged, _extract_usage_from_obj(provider, evt))
+    return merged
+
+
+class LlmBudgetProxy:
+    """Host-side BYOK inference proxy enforcing model pinning, exact micros, and 0ms pause kill."""
+
+    def __init__(
+        self,
+        *,
+        secret_store: SecretStore,
+        scrubber: SecretScrubber | None = None,
+        rate_cards: Mapping[str, ModelRate] | None = None,
+        on_usage: Callable[[str, ProxyUsage], None] | None = None,
+        http_timeout_seconds: float = 180.0,
+    ) -> None:
+        """Bind server-only `SecretStore`, `SecretScrubber`, rate cards, and usage callback."""
+        self._secret_store = secret_store
+        self._scrubber = scrubber if scrubber is not None else SecretScrubber()
+        self._rate_cards = dict(rate_cards) if rate_cards is not None else dict(DEFAULT_MODEL_RATES)
+        self._on_usage = on_usage
+        self._timeout = http_timeout_seconds
+        self._lock = threading.RLock()
+        self._by_token_hash: dict[str, ProxySessionBinding] = {}
+        self._by_session: dict[str, tuple[str, ProxySessionBinding]] = {}
+        self._inflight: dict[str, set[asyncio.Task[object]]] = {}
+
+    def issue_token(
+        self,
+        *,
+        session_id: str,
+        task_id: str,
+        agent_id: str,
+        provider: ProviderName,
+        pinned_model: str,
+        secret_store_ref: str,
+        upstream_base_url: str | None = None,
+    ) -> str:
+        """Issue one ephemeral CSPRNG proxy token pinned to a priced `(provider, model)` pair."""
+        if not _MODEL_NAME_RE.fullmatch(pinned_model):
+            raise ValidationError("invalid_model", f"Invalid model identifier: {pinned_model!r}")
+        if pinned_model not in self._rate_cards:
+            raise PolicyDeniedError("unpriced_model", f"Model {pinned_model!r} is unpriced.")
+        if provider not in _PROVIDER_DEFAULT_BASE_URLS:
+            raise ValidationError("invalid_provider", f"Unsupported provider: {provider!r}")
+        base_url = _validate_base_url(upstream_base_url or _PROVIDER_DEFAULT_BASE_URLS[provider])
+        token = secrets.token_hex(32)
+        tok_hash = hashlib.sha256(token.encode("ascii")).hexdigest()
+        binding = ProxySessionBinding(
+            session_id=session_id,
+            task_id=task_id,
+            agent_id=agent_id,
+            provider=provider,
+            pinned_model=pinned_model,
+            secret_store_ref=secret_store_ref,
+            upstream_base_url=base_url,
+        )
+        with self._lock:
+            self._revoke_session_locked(session_id)
+            self._by_token_hash[tok_hash] = binding
+            self._by_session[session_id] = (tok_hash, binding)
+        return token
+
+    def _cancel_tasks_threadsafe(self, tasks: set[asyncio.Task[object]]) -> None:
+        for task in tasks:
+            if not task.done():
+                with contextlib.suppress(RuntimeError):
+                    task.get_loop().call_soon_threadsafe(task.cancel)
+
+    def _revoke_session_locked(self, session_id: str) -> None:
+        existing = self._by_session.pop(session_id, None)
+        if existing is not None:
+            self._by_token_hash.pop(existing[0], None)
+        self._cancel_tasks_threadsafe(self._inflight.pop(session_id, set()))
+
+    def revoke_session(self, session_id: str) -> None:
+        """Revoke one session proxy token and cancel any in-flight upstream streams in 0ms."""
+        with self._lock:
+            self._revoke_session_locked(session_id)
+
+    def revoke_all(self) -> int:
+        """Revoke ALL active proxy tokens and cancel every in-flight stream (`0ms` Pause)."""
+        with self._lock:
+            count = len(self._by_session)
+            self._by_token_hash.clear()
+            self._by_session.clear()
+            tasks: set[asyncio.Task[object]] = set()
+            for group in self._inflight.values():
+                tasks.update(group)
+            self._inflight.clear()
+        self._cancel_tasks_threadsafe(tasks)
+        return count
+
+    def _authenticate(self, bearer_token: str) -> tuple[str, ProxySessionBinding]:
+        if not isinstance(bearer_token, str) or not _HEX_64_RE.fullmatch(bearer_token):
+            raise AuthError("invalid_proxy_token", "Invalid or revoked LLM proxy token.")
+        tok_hash = hashlib.sha256(bearer_token.encode("ascii")).hexdigest()
+        with self._lock:
+            for stored_hash, binding in self._by_token_hash.items():
+                if hmac.compare_digest(stored_hash, tok_hash):
+                    return stored_hash, binding
+        raise AuthError("invalid_proxy_token", "Invalid or revoked LLM proxy token.")
+
+    def _prepare_json_body(
+        self, binding: ProxySessionBinding, clean_path: str, raw_body: bytes
+    ) -> bytes:
+        if len(raw_body) > _MAX_REQUEST_BYTES:
+            raise ValidationError("request_too_large", "LLM proxy request exceeds 10 MiB.")
+        try:
+            payload = json.loads(raw_body.decode("utf-8"), parse_constant=_reject_non_finite)
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as exc:
+            raise ValidationError("invalid_json", "LLM proxy requires valid finite JSON.") from exc
+        if not isinstance(payload, dict):
+            raise ValidationError("invalid_json", "LLM proxy request JSON must be an object.")
+        if binding.provider in {"openai", "anthropic"}:
+            req_model = payload.get("model")
+            if req_model is not None and req_model != binding.pinned_model:
+                raise PolicyDeniedError(
+                    "model_pin_violation",
+                    f"Request model {req_model!r} violates pinned {binding.pinned_model!r}.",
+                )
+            payload["model"] = binding.pinned_model
+        if binding.provider == "openai":
+            if clean_path == "/v1/responses":
+                if payload.get("background") is True:
+                    raise PolicyDeniedError(
+                        "background_mode_denied", "OpenAI background=true is forbidden under ZDR."
+                    )
+                payload["store"] = False
+            elif payload.get("stream") is True:
+                raw_opts = payload.get("stream_options")
+                opts = dict(raw_opts) if isinstance(raw_opts, dict) else {}
+                opts["include_usage"] = True
+                payload["stream_options"] = opts
+        return json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+    def _build_upstream_headers(
+        self,
+        binding: ProxySessionBinding,
+        api_key: str,
+        caller_headers: Mapping[str, str],
+    ) -> dict[str, str]:
+        if len(caller_headers) > _MAX_CALLER_HEADERS:
+            raise ValidationError("too_many_headers", "Excessive caller headers rejected.")
+        allowed = (
+            _ANTHROPIC_ALLOW_HEADERS if binding.provider == "anthropic" else _COMMON_ALLOW_HEADERS
+        )
+        out: dict[str, str] = {"content-type": "application/json", "accept-encoding": "identity"}
+        for k, v in caller_headers.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                raise ValidationError("invalid_header", "Headers must be strings.")
+            lk = k.strip().lower()
+            if lk not in allowed:
+                continue
+            if len(v) > _MAX_HEADER_VAL_LEN or any(ord(c) < 32 or ord(c) >= 127 for c in v):
+                raise ValidationError("invalid_header", f"Invalid header value for {lk!r}.")
+            out[lk] = v.strip()
+        if binding.provider == "openai":
+            out["authorization"] = f"Bearer {api_key}"
+        elif binding.provider == "anthropic":
+            out["x-api-key"] = api_key
+            out.setdefault("anthropic-version", "2023-06-01")
+        else:
+            out["x-goog-api-key"] = api_key
+        return out
+
+    def _meter_body(
+        self,
+        binding: ProxySessionBinding,
+        body: bytes,
+        *,
+        basis: Literal["exact_proxy", "partial_proxy"],
+    ) -> ProxyUsage | None:
+        counts = _extract_usage_from_body(binding.provider, body)
+        if counts is None:
+            return None
+        inp, cached, created, out_t = counts
+        cost = compute_token_cost_micros(
+            model=binding.pinned_model,
+            input_tokens=inp,
+            cached_input_tokens=cached,
+            cache_creation_input_tokens=created,
+            output_tokens=out_t,
+            rate_cards=self._rate_cards,
+        )
+        usage = ProxyUsage(
+            input_tokens=inp,
+            cached_input_tokens=cached,
+            cache_creation_input_tokens=created,
+            output_tokens=out_t,
+            cost_micros=cost,
+            cost_basis=basis,
+        )
+        if self._on_usage is not None:
+            self._on_usage(binding.session_id, usage)
+        return usage
+
+    def _scrub_response_bytes(self, raw: bytes, api_key: str) -> bytes:
+        ephemeral = SecretScrubber((api_key,))
+        return self._scrubber.scrub_bytes(ephemeral.scrub_bytes(raw))
+
+    def _register_inflight_or_fail(
+        self, tok_hash: str, binding: ProxySessionBinding, task: asyncio.Task[object] | None
+    ) -> None:
+        with self._lock:
+            current = self._by_session.get(binding.session_id)
+            if current is None or current[0] != tok_hash or current[1] is not binding:
+                raise AuthError("proxy_token_revoked", "LLM proxy token was revoked.")
+            if task is not None:
+                self._inflight.setdefault(binding.session_id, set()).add(task)
+
+    def _make_decompressor(self, resp: httpx.Response) -> zlib._Decompress | None:
+        enc = resp.headers.get("content-encoding", "").strip().lower()
+        if enc in {"", "identity"}:
+            return None
+        if enc == "gzip":
+            return zlib.decompressobj(16 + zlib.MAX_WBITS)
+        if enc == "deflate":
+            return zlib.decompressobj(zlib.MAX_WBITS)
+        raise PolicyDeniedError(
+            "upstream_unsupported_encoding", f"Unsupported Content-Encoding: {enc!r}"
+        )
+
+    def _append_bounded(self, decoded_chunks: list[bytes], data: bytes, total: int) -> int:
+        rem = _MAX_RESPONSE_BYTES - total
+        if len(data) > rem:
+            decoded_chunks.append(data[:rem])
+            raise ValidationError("proxy_response_too_large", "Response exceeded 16 MiB.")
+        if data:
+            decoded_chunks.append(data)
+        return total + len(data)
+
+    async def _stream_bounded_body(
+        self, resp: httpx.Response, decoded_chunks: list[bytes]
+    ) -> bytes:
+        decompressor = self._make_decompressor(resp)
+        total = 0
+        async for chunk in resp.aiter_raw():
+            if decompressor is None:
+                total = self._append_bounded(decoded_chunks, chunk, total)
+                continue
+            rem = _MAX_RESPONSE_BYTES - total
+            try:
+                part = decompressor.decompress(chunk, rem + 1)
+            except zlib.error as exc:
+                raise ValidationError("corrupt_upstream_gzip", "Invalid compressed body.") from exc
+            total = self._append_bounded(decoded_chunks, part, total)
+            if decompressor.unconsumed_tail:
+                raise ValidationError("proxy_response_too_large", "Decompressed body > 16 MiB.")
+        if decompressor is not None:
+            rem = _MAX_RESPONSE_BYTES - total
+            try:
+                flushed = decompressor.flush(rem + 1)
+            except zlib.error as exc:
+                raise ValidationError("corrupt_upstream_gzip", "Invalid compressed body.") from exc
+            self._append_bounded(decoded_chunks, flushed, total)
+        return b"".join(decoded_chunks)
+
+    def _record_partial_usage(self, binding: ProxySessionBinding, chunks: list[bytes]) -> None:
+        with contextlib.suppress(PolicyDeniedError, ValidationError, ValueError, RuntimeError):
+            self._meter_body(binding, b"".join(chunks), basis="partial_proxy")
+
+    async def forward_inference(
+        self,
+        *,
+        bearer_token: str,
+        provider: ProviderName,
+        raw_path: str,
+        raw_body: bytes,
+        caller_headers: Mapping[str, str],
+    ) -> ProxyResult:
+        """Validate token/path/model, inject BYOK key, stream, scrub, and meter exact micros."""
+        tok_hash, binding = self._authenticate(bearer_token)
+        if binding.provider != provider:
+            raise ForbiddenError("provider_pin_violation", "Token bound to a different provider.")
+        clean_path, clean_query = validate_inference_path(provider, raw_path, binding.pinned_model)
+        rewritten = self._prepare_json_body(binding, clean_path, raw_body)
+        api_key = self._secret_store.get(binding.secret_store_ref)
+        headers = self._build_upstream_headers(binding, api_key, caller_headers)
+        url = f"{binding.upstream_base_url}{clean_path}"
+        if clean_query:
+            url = f"{url}?{clean_query}"
+        current_task = asyncio.current_task()
+        self._register_inflight_or_fail(tok_hash, binding, current_task)
+        decoded_chunks: list[bytes] = []
+        metered = False
+        try:
+            async with (
+                asyncio.timeout(self._timeout),
+                httpx.AsyncClient(
+                    follow_redirects=False,
+                    trust_env=False,
+                    timeout=httpx.Timeout(self._timeout, connect=15.0),
+                ) as client,
+                client.stream("POST", url, content=rewritten, headers=headers) as resp,
+            ):
+                body_bytes = await self._stream_bounded_body(resp, decoded_chunks)
+                metered = True
+                usage = self._meter_body(binding, body_bytes, basis="exact_proxy")
+                return ProxyResult(
+                    status_code=resp.status_code,
+                    content_type=resp.headers.get("content-type", "application/json"),
+                    body=self._scrub_response_bytes(body_bytes, api_key),
+                    usage=usage,
+                )
+        except asyncio.CancelledError, TimeoutError, ValidationError:
+            if not metered:
+                self._record_partial_usage(binding, decoded_chunks)
+            raise
+        except (httpx.HTTPError, httpx.StreamError) as exc:
+            if not metered:
+                self._record_partial_usage(binding, decoded_chunks)
+            safe_msg = SecretScrubber((api_key,)).scrub_text(self._scrubber.scrub_text(str(exc)))
+            raise ValidationError(
+                "llm_upstream_error", f"LLM upstream failed: {safe_msg}"
+            ) from None
+        finally:
+            if current_task is not None:
+                with self._lock:
+                    group = self._inflight.get(binding.session_id)
+                    if group is not None:
+                        group.discard(current_task)
+                        if not group:
+                            self._inflight.pop(binding.session_id, None)
