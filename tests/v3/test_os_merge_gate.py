@@ -205,6 +205,13 @@ async def test_merge_gate_isolated_checks_proposals_peer_review_crash_and_undo(
         assert merged.status == "merged"
         assert merged.merge_sha == git_ws.main_sha()
         assert git_ws.read_file_at_ref("main", "src/value.txt") == "OK\n"
+        with db.read_tx() as tx:
+            s_row = tx.fetchone(
+                "SELECT status, finished_at FROM sessions WHERE session_id = ?", (sid,)
+            )
+        assert s_row is not None
+        assert s_row["status"] == "completed"
+        assert s_row["finished_at"] is not None
 
         # 2. Protected path triggers gated_merge Proposal; fulfillment merges cleanly!
         base2 = git_ws.main_sha()
@@ -335,6 +342,13 @@ async def test_merge_gate_isolated_checks_proposals_peer_review_crash_and_undo(
         assert rec_row["status"] == "done"
         assert rec_row["rollback_sha"] == real_merge_sha
         assert rec_row["pending_merge_id"] is None
+        with db.read_tx() as tx:
+            rec_sess = tx.fetchone(
+                "SELECT status, finished_at FROM sessions WHERE session_id = ?", (sid4,)
+            )
+        assert rec_sess is not None
+        assert rec_sess["status"] == "completed"
+        assert rec_sess["finished_at"] is not None
 
         # 5. Idempotent 1-click [Undo] works even while Company is PAUSED (while submit fails)!
         await svc.pause_company(reason="Reviewing merges")
@@ -352,9 +366,122 @@ async def test_merge_gate_isolated_checks_proposals_peer_review_crash_and_undo(
         assert undo2["already_undone"] is True
         assert undo2["reverted_sha"] == undo1["reverted_sha"]
 
+        # 6. Undo crash recovery: pre-landed Git revert recovers idempotently without 2nd revert.
+        with db.write_tx() as tx:
+            tx.execute(
+                "UPDATE tasks SET reverted_sha = NULL, undone_at = NULL WHERE task_id = ?",
+                (tid4,),
+            )
+        head_before = git_ws.main_sha()
+        undo_rec = await gate.undo_task_merge(task_id=tid4, reason="retry after crash")
+        assert undo_rec["reverted_sha"] == undo1["reverted_sha"]
+        assert git_ws.main_sha() == head_before
+
         with pytest.raises(ValidationError):
             await svc.edit_protected_file(
                 rel_path=".sourdough/checks.json", content="{bad json", message="broken"
             )
+    finally:
+        db.close()
+
+
+async def test_merge_gate_live_policy_revalidation_and_conflict_base_advance(
+    tmp_path: pathlib.Path,
+) -> None:
+    clock = FixedClock(datetime(2026, 6, 2, 12, 0, 0, tzinfo=UTC))
+    ids = Uuid7IdGenerator(clock)
+    db = CompanyDatabase(tmp_path)
+    try:
+        git_ws = GitWorkspace(tmp_path)
+        svc = CompanyService(
+            db=db,
+            git_ws=git_ws,
+            secret_store=LocalAesGcmSecretStore(tmp_path),
+            scrubber=SecretScrubber(),
+            clock=clock,
+            ids=ids,
+        )
+        checks = {
+            "checks": [
+                {"name": "ok", "command": [sys.executable, "-c", "pass"], "timeout_seconds": 10}
+            ]
+        }
+        await svc.init_company(name="Reval", charter_md="# Reval\n", checks_json=json.dumps(checks))
+        ag = svc.create_agent(
+            slug="author",
+            name="Author",
+            harness="scripted",
+            model="test-model",
+            writable_path_globs=("src/**",),
+        )
+        aid = str(ag["agent_id"])
+
+        class _TighteningSandbox(_LocalSubprocessSandbox):
+            async def run_airgapped_command(
+                self,
+                *,
+                work_dir: pathlib.Path,
+                command: Sequence[str],
+                timeout_seconds: int,
+                env: Mapping[str, str] | None = None,
+            ) -> SandboxCommandResult:
+                svc.update_agent(aid, writable_path_globs=("docs/**",))
+                return await super().run_airgapped_command(
+                    work_dir=work_dir, command=command, timeout_seconds=timeout_seconds, env=env
+                )
+
+        gate = MergeGate(company=svc, sandbox=_TighteningSandbox())
+        base = git_ws.main_sha()
+        tid, sid = _seed_running_task_and_session(svc, agent_id=aid, title="Tighten", base_sha=base)
+        clone = git_ws.prepare_worker_clone(sid, mode="standard", ref_sha=base)
+        (clone / "src").mkdir(exist_ok=True)
+        (clone / "src" / "a.txt").write_text("v1\n", encoding="utf-8")
+        res = await gate.submit_from_worker(
+            session_id=sid, task_id=tid, clone_dir=clone, summary="v1", expected_update_seq=0
+        )
+        assert res.status == "rejected"
+        assert res.failed_checks[0]["name"] == "writable_path_globs"
+
+        # Restore writable globs, trigger merge conflict, and verify tasks.base_sha advances.
+        svc.update_agent(aid, writable_path_globs=("src/**",))
+        plain_gate = MergeGate(company=svc, sandbox=_LocalSubprocessSandbox())
+        await svc.edit_protected_file(rel_path="COMPANY.md", content="# Base\n", message="base")
+        base_c = git_ws.main_sha()
+        tid_c, sid_c = _seed_running_task_and_session(
+            svc, agent_id=aid, title="Conflict", base_sha=base_c
+        )
+        clone_c = git_ws.prepare_worker_clone(sid_c, mode="standard", ref_sha=base_c)
+        (clone_c / "src").mkdir(exist_ok=True)
+        (clone_c / "src" / "c.txt").write_text("ours\n", encoding="utf-8")
+        snap_other = git_ws.stage_worker_snapshot(
+            clone_c, task_id="tsk_other", base_sha=base_c, message="other"
+        )
+        live_after = git_ws.merge_into_main(
+            checked_sha=snap_other.commit_sha,
+            expected_main_sha=base_c,
+            merge_id="aud_other",
+            task_id="tsk_other",
+            summary="other",
+        )
+        (clone_c / "src" / "c.txt").write_text("theirs\n", encoding="utf-8")
+        # Clear checks so merge_into_main itself surfaces merge_conflict cleanly.
+        await svc.edit_protected_file(
+            rel_path=".sourdough/checks.json", content='{"checks":[]}', message="clear"
+        )
+        live_after = git_ws.main_sha()
+        conf_res = await plain_gate.submit_from_worker(
+            session_id=sid_c,
+            task_id=tid_c,
+            clone_dir=clone_c,
+            summary="theirs",
+            expected_update_seq=0,
+        )
+        assert conf_res.status == "rejected"
+        assert conf_res.failed_checks[0]["name"] == "merge_conflict"
+        with db.read_tx() as tx:
+            c_row = tx.fetchone("SELECT base_sha, head_sha FROM tasks WHERE task_id = ?", (tid_c,))
+        assert c_row is not None
+        assert c_row["base_sha"] == live_after
+        assert c_row["head_sha"] == conf_res.checked_sha
     finally:
         db.close()

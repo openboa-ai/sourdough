@@ -671,7 +671,9 @@ class GitWorkspace:
             if _run_git(["diff", "--cached", "--quiet"], cwd=staging).returncode == 0:
                 raise ConflictError("revert_noop", f"Reverting {m_sha} produced no changes.")
             clean_reason = _sanitize_summary(reason) if reason.strip() else "Founder undo"
-            msg = f"revert: undo {m_sha[:12]}\n\nReason: {clean_reason}"
+            msg = (
+                f"revert: undo {m_sha[:12]}\n\nReason: {clean_reason}\nSourdough-Revert-Of: {m_sha}"
+            )
             _run_git_ok(["commit", "--quiet", "-m", msg], cwd=staging)
             rev_sha = _validate_sha(_run_git_ok(["rev-parse", "HEAD"], cwd=staging), "revert_sha")
             _run_git_ok(["fetch", "--quiet", str(staging), rev_sha], cwd=self._bare_dir)
@@ -681,3 +683,25 @@ class GitWorkspace:
             return rev_sha
         finally:
             shutil.rmtree(staging, ignore_errors=True)
+
+    def find_revert_commit_for_merge(self, merge_sha: str) -> str | None:
+        """Locate a first-parent revert commit on `main` carrying `Sourdough-Revert-Of`."""
+        m_sha = _validate_sha(merge_sha, "merge_sha")
+        proc = _run_git(
+            [
+                "log",
+                "refs/heads/main",
+                "--first-parent",
+                "--format=%H%x00%(trailers:key=Sourdough-Revert-Of,valueonly,separator=%x1f)%x00",
+            ],
+            cwd=self._bare_dir,
+        )
+        if proc.returncode != 0:
+            raise InvariantError("git_failed", f"git log failed: {proc.stderr.strip()[:300]}")
+        parts = proc.stdout.split("\x00")
+        for idx in range(0, len(parts) - 1, 2):
+            sha_raw = parts[idx].strip()
+            vals = [v.strip() for v in parts[idx + 1].split("\x1f") if v.strip()]
+            if sha_raw and m_sha in vals:
+                return _validate_sha(sha_raw, "revert_sha")
+        return None
