@@ -25,31 +25,9 @@ from sourdough.kernel.policy import (
     parse_checks_config,
     validate_skill_frontmatter,
 )
+from sourdough.os import validators as v
 from sourdough.os.briefing import build_briefing
-from sourdough.os.validators import (
-    HTTP_METHOD_RE,
-    VALID_AGENT_STATUSES,
-    VALID_CONNECTOR_KINDS,
-    VALID_FINDING_SEVERITIES,
-    VALID_FINDING_STATUSES,
-    VALID_HARNESSES,
-    VALID_SECRET_SCOPES,
-    VALID_TRIGGER_KINDS,
-    policy_from_mapping,
-    policy_to_json,
-    require_row,
-    scrub_json_value,
-    validate_allowed_hosts,
-    validate_auth_injection,
-    validate_connector_path_glob,
-    validate_cron_min_interval,
-    validate_glob_sequence,
-    validate_operation_rules,
-    validate_precheck_cmd,
-    validate_slug,
-    validate_str_list,
-    validate_timer_schedule,
-)
+from sourdough.os.validators import policy_from_mapping, policy_to_json
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Mapping, Sequence
@@ -134,7 +112,7 @@ class CompanyService:
         """Emit a recursively scrubbed SSE notification to attached Control Plane subscribers."""
         if self._on_event is None:
             return
-        safe = scrub_json_value(self.scrubber, dict(payload))
+        safe = v.scrub_json_value(self.scrubber, dict(payload))
         if isinstance(safe, dict):
             with contextlib.suppress(RuntimeError, ValueError, OSError):
                 self._on_event(event_type, safe)
@@ -153,7 +131,7 @@ class CompanyService:
         """Append one recursively scrubbed immutable row into `audit_log` inside an active tx."""
         audit_id, now = self.ids.new_id("audit"), now_utc_str(self.clock)
         detail_json = json.dumps(
-            scrub_json_value(self.scrubber, dict(detail or {})), sort_keys=True
+            v.scrub_json_value(self.scrubber, dict(detail or {})), sort_keys=True
         )
         params = (
             audit_id,
@@ -493,15 +471,15 @@ class CompanyService:
         daily_budget_micros: int = 5_000_000,
     ) -> dict[str, object]:
         """Register one persistent living Agent."""
-        clean_slug = validate_slug(slug, "agent")
-        if harness not in VALID_HARNESSES:
+        clean_slug = v.validate_slug(slug, "agent")
+        if harness not in v.VALID_HARNESSES:
             raise ValidationError("invalid_harness", f"Unsupported harness: {harness!r}")
         clean_name = name.strip()
         if not clean_name or not model.strip():
             raise ValidationError("invalid_agent", "Agent name and model must be non-empty.")
         if isinstance(daily_budget_micros, bool) or daily_budget_micros < 0:
             raise ValidationError("invalid_budget", "daily_budget_micros must be >= 0.")
-        globs = list(validate_glob_sequence(writable_path_globs, "writable_path_globs"))
+        globs = list(v.validate_glob_sequence(writable_path_globs, "writable_path_globs"))
         agent_id = self.ids.new_id("agent")
         now = now_utc_str(self.clock)
         with self.db.write_tx() as tx:
@@ -533,7 +511,7 @@ class CompanyService:
                 {"slug": clean_slug, "harness": harness, "model": model.strip()},
             )
             created = tx.fetchone("SELECT * FROM agents WHERE agent_id = ?", (agent_id,))
-        return require_row(created, "agent")
+        return v.require_row(created, "agent")
 
     def list_agents(self, *, limit: int = 1000, offset: int = 0) -> dict[str, object]:
         """List registered agents with explicit pagination and truncation indicator."""
@@ -556,7 +534,7 @@ class CompanyService:
         }
 
     def _retire_agent_tx(self, tx: SqlTx, agent_id: str, now: str) -> None:
-        for q in (
+        checks = (
             "SELECT COUNT(*) AS c FROM tasks WHERE agent_id = ? AND status = 'running'",
             "SELECT COUNT(*) AS c FROM sessions WHERE agent_id = ? AND status = 'running'",
             (
@@ -567,13 +545,11 @@ class CompanyService:
                 "SELECT COUNT(*) AS c FROM proposals "
                 "WHERE agent_id = ? AND fulfillment_status = 'pending'"
             ),
-        ):
+        )
+        for q in checks:
             row = tx.fetchone(q, (agent_id,))
             if row is not None and int(str(row["c"])) > 0:
-                raise ConflictError(
-                    "agent_has_active_work",
-                    "Resolve running work, pending fulfillments, or unknown actions first.",
-                )
+                raise ConflictError("agent_has_active_work", "Resolve active work first.")
         tx.execute(
             "UPDATE triggers SET enabled = 0, updated_at = ? WHERE agent_id = ?", (now, agent_id)
         )
@@ -604,7 +580,7 @@ class CompanyService:
         role_summary: str | None = None,
     ) -> dict[str, object]:
         """Update agent configuration; retiring disables triggers & cancels pending tasks."""
-        if status is not None and status not in VALID_AGENT_STATUSES:
+        if status is not None and status not in v.VALID_AGENT_STATUSES:
             raise ValidationError("invalid_agent_status", f"Invalid agent status: {status!r}")
         now = now_utc_str(self.clock)
         with self.db.write_tx() as tx:
@@ -616,7 +592,9 @@ class CompanyService:
             if not new_model:
                 raise ValidationError("invalid_agent", "Agent model cannot be empty.")
             new_globs = (
-                json.dumps(list(validate_glob_sequence(writable_path_globs, "writable_path_globs")))
+                json.dumps(
+                    list(v.validate_glob_sequence(writable_path_globs, "writable_path_globs"))
+                )
                 if writable_path_globs is not None
                 else str(row["writable_path_globs_json"])
             )
@@ -641,7 +619,7 @@ class CompanyService:
                 tx, "agent.updated", "agent", agent_id, {"status": new_status, "model": new_model}
             )
             updated = tx.fetchone("SELECT * FROM agents WHERE agent_id = ?", (agent_id,))
-        return require_row(updated, "agent")
+        return v.require_row(updated, "agent")
 
     def _check_secret_scope(
         self, slug: str, existing: Mapping[str, object], scope: SecretScope
@@ -653,8 +631,8 @@ class CompanyService:
 
     def set_secret(self, *, slug: str, scope: SecretScope, plaintext: str) -> dict[str, object]:
         """Create or rotate one server-side encrypted secret atomically with rollback safety."""
-        clean_slug = validate_slug(slug, "secret")
-        if scope not in VALID_SECRET_SCOPES:
+        clean_slug = v.validate_slug(slug, "secret")
+        if scope not in v.VALID_SECRET_SCOPES:
             raise ValidationError("invalid_secret_scope", f"Invalid secret scope: {scope!r}")
         if len(plaintext) < 6:
             raise ValidationError(
@@ -701,7 +679,7 @@ class CompanyService:
                         else:
                             self.secret_store.delete(secret_id)
                 raise
-            return require_row(row, "secret")
+            return v.require_row(row, "secret")
 
     def revoke_secret(self, secret_id: str) -> dict[str, object]:
         """Commit revoked metadata first, preserve scrubber entry, then delete ciphertext."""
@@ -722,7 +700,7 @@ class CompanyService:
                 )
                 updated = tx.fetchone("SELECT * FROM secrets WHERE secret_id = ?", (secret_id,))
             self.secret_store.delete(secret_id)
-            return require_row(updated, "secret")
+            return v.require_row(updated, "secret")
 
     def _validate_connector_url(self, base_url: str, hosts: Sequence[str]) -> str:
         clean = base_url.strip()
@@ -758,21 +736,21 @@ class CompanyService:
         auth_injection: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
         """Register one strictly validated server-owned outbound connector allowlist."""
-        clean_slug = validate_slug(slug, "connector")
-        if kind not in VALID_CONNECTOR_KINDS:
+        clean_slug = v.validate_slug(slug, "connector")
+        if kind not in v.VALID_CONNECTOR_KINDS:
             raise ValidationError("invalid_connector_kind", f"Unsupported kind: {kind!r}")
-        hosts = validate_allowed_hosts(allowed_hosts)
+        hosts = v.validate_allowed_hosts(allowed_hosts)
         clean_url = self._validate_connector_url(base_url, hosts)
-        methods = [m.upper() for m in validate_str_list(allowed_methods, "allowed_methods")]
-        if not all(HTTP_METHOD_RE.fullmatch(m) for m in methods):
+        methods = [m.upper() for m in v.validate_str_list(allowed_methods, "allowed_methods")]
+        if not all(v.HTTP_METHOD_RE.fullmatch(m) for m in methods):
             raise ValidationError("invalid_connector", "Invalid HTTP method in allowed_methods.")
         paths = [
-            validate_connector_path_glob(p)
-            for p in validate_str_list(allowed_paths, "allowed_paths")
+            v.validate_connector_path_glob(p)
+            for p in v.validate_str_list(allowed_paths, "allowed_paths")
         ]
-        tools = validate_str_list(allowed_tools, "allowed_tools", allow_empty=True)
-        rules = validate_operation_rules(operation_rules)
-        auth_cfg = validate_auth_injection(
+        tools = v.validate_str_list(allowed_tools, "allowed_tools", allow_empty=True)
+        rules = v.validate_operation_rules(operation_rules)
+        auth_cfg = v.validate_auth_injection(
             auth_injection, has_secret=secret_id is not None, scrubber=self.scrubber
         )
         connector_id, now = self.ids.new_id("connector"), now_utc_str(self.clock)
@@ -788,26 +766,27 @@ class CompanyService:
                     )
             if tx.fetchone("SELECT connector_id FROM connectors WHERE slug = ?", (clean_slug,)):
                 raise ConflictError("connector_slug_exists", f"Connector '{clean_slug}' exists.")
+            conn_params = (
+                connector_id,
+                clean_slug,
+                kind,
+                clean_url,
+                json.dumps(hosts),
+                json.dumps(methods),
+                json.dumps(paths),
+                json.dumps(tools),
+                json.dumps(rules),
+                secret_id,
+                json.dumps(auth_cfg),
+                now,
+                now,
+            )
             tx.execute(
                 "INSERT INTO connectors (connector_id, slug, kind, base_url, allowed_hosts_json, "
                 "allowed_methods_json, allowed_paths_json, allowed_tools_json, "
                 "operation_rules_json, secret_id, auth_injection_json, enabled, created_at, "
                 "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
-                (
-                    connector_id,
-                    clean_slug,
-                    kind,
-                    clean_url,
-                    json.dumps(hosts),
-                    json.dumps(methods),
-                    json.dumps(paths),
-                    json.dumps(tools),
-                    json.dumps(rules),
-                    secret_id,
-                    json.dumps(auth_cfg),
-                    now,
-                    now,
-                ),
+                conn_params,
             )
             self._audit_founder(
                 tx,
@@ -819,7 +798,7 @@ class CompanyService:
             created = tx.fetchone(
                 "SELECT * FROM connectors WHERE connector_id = ?", (connector_id,)
             )
-        return require_row(created, "connector")
+        return v.require_row(created, "connector")
 
     def record_finding(
         self,
@@ -834,14 +813,16 @@ class CompanyService:
         dedup_key: str | None = None,
     ) -> dict[str, object]:
         """Persist or owner-safely deduplicate an evidence-backed `Finding`."""
-        if severity not in VALID_FINDING_SEVERITIES:
+        if severity not in v.VALID_FINDING_SEVERITIES:
             raise ValidationError("invalid_finding", f"Invalid severity: {severity!r}")
         clean_title = self.scrubber.scrub_text(title.strip())
         if not clean_title:
             raise ValidationError("invalid_finding", "Finding title cannot be blank.")
         clean_summary = self.scrubber.scrub_text(summary.strip())
         clean_dedup = dedup_key.strip() or None if dedup_key is not None else None
-        ev_json = json.dumps(scrub_json_value(self.scrubber, dict(evidence or {})), sort_keys=True)
+        ev_json = json.dumps(
+            v.scrub_json_value(self.scrubber, dict(evidence or {})), sort_keys=True
+        )
         now = now_utc_str(self.clock)
         with self.db.write_tx() as tx:
             if clean_dedup is not None:
@@ -867,7 +848,7 @@ class CompanyService:
                         "updated_at = ? WHERE finding_id = ?",
                         (eff_sev, clean_summary, ev_json, now, str(existing["finding_id"])),
                     )
-                    return require_row(
+                    return v.require_row(
                         tx.fetchone(
                             "SELECT * FROM findings WHERE finding_id = ?",
                             (str(existing["finding_id"]),),
@@ -875,30 +856,31 @@ class CompanyService:
                         "finding",
                     )
             finding_id = self.ids.new_id("finding")
+            f_params = (
+                finding_id,
+                task_id,
+                session_id,
+                agent_id,
+                clean_dedup,
+                severity,
+                clean_title,
+                clean_summary,
+                ev_json,
+                now,
+                now,
+            )
             tx.execute(
                 "INSERT INTO findings (finding_id, task_id, session_id, agent_id, dedup_key, "
                 "severity, title, summary, evidence_json, status, created_at, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)",
-                (
-                    finding_id,
-                    task_id,
-                    session_id,
-                    agent_id,
-                    clean_dedup,
-                    severity,
-                    clean_title,
-                    clean_summary,
-                    ev_json,
-                    now,
-                    now,
-                ),
+                f_params,
             )
             created = tx.fetchone("SELECT * FROM findings WHERE finding_id = ?", (finding_id,))
-        return require_row(created, "finding")
+        return v.require_row(created, "finding")
 
     def update_finding_status(self, finding_id: str, status: FindingStatus) -> dict[str, object]:
         """Acknowledge or dismiss one finding with founder audit logging."""
-        if status not in VALID_FINDING_STATUSES:
+        if status not in v.VALID_FINDING_STATUSES:
             raise ValidationError("invalid_finding_status", f"Invalid finding status: {status!r}")
         now = now_utc_str(self.clock)
         with self.db.write_tx() as tx:
@@ -912,7 +894,7 @@ class CompanyService:
                 tx, "finding.status_updated", "finding", finding_id, {"status": status}
             )
             updated = tx.fetchone("SELECT * FROM findings WHERE finding_id = ?", (finding_id,))
-        return require_row(updated, "finding")
+        return v.require_row(updated, "finding")
 
     def _check_trigger_agent_capacity(
         self,
@@ -948,18 +930,18 @@ class CompanyService:
         actor_id: str = "founder",
     ) -> dict[str, object]:
         """Create one validated `$0`-idle cron/timer trigger enforcing policy caps."""
-        if kind not in VALID_TRIGGER_KINDS:
+        if kind not in v.VALID_TRIGGER_KINDS:
             raise ValidationError("invalid_trigger", f"Unsupported trigger kind: {kind!r}")
         clean_expr = schedule_expr.strip()
         if not clean_expr or not is_canonical_utc_str(next_fire_at):
             raise ValidationError(
                 "invalid_trigger", "Valid schedule_expr and UTC next_fire_at req."
             )
-        clean_pre = validate_precheck_cmd(precheck_cmd)
+        clean_pre = v.validate_precheck_cmd(precheck_cmd)
         tpl_title = task_template.get("title")
         if not isinstance(tpl_title, str) or not tpl_title.strip():
             raise ValidationError("invalid_trigger", "task_template.title must be non-empty str.")
-        scrubbed_tpl = scrub_json_value(self.scrubber, dict(task_template))
+        scrubbed_tpl = v.scrub_json_value(self.scrubber, dict(task_template))
         now_dt, trigger_id = self.clock.now_utc(), self.ids.new_id("trigger")
         now = format_utc(now_dt)
         with self.db.write_tx() as tx:
@@ -970,28 +952,31 @@ class CompanyService:
                     json.loads(str(self.require_company_row(tx)["policy_json"]))
                 )
             if kind == "cron":
-                validate_cron_min_interval(clean_expr, policy.min_trigger_interval_seconds)
+                v.validate_cron_min_interval(clean_expr, policy.min_trigger_interval_seconds)
             else:
-                validate_timer_schedule(
+                v.validate_timer_schedule(
                     clean_expr, next_fire_at, now_dt, policy.min_trigger_interval_seconds
                 )
             self._check_trigger_agent_capacity(tx, agent_id, policy, actor_type, clean_pre)
+            pre_json = json.dumps(clean_pre) if clean_pre is not None else None
+            tpl_json = json.dumps(scrubbed_tpl, sort_keys=True)
+            t_params = (
+                trigger_id,
+                agent_id,
+                kind,
+                clean_expr,
+                pre_json,
+                tpl_json,
+                next_fire_at,
+                now,
+                now,
+            )
             tx.execute(
                 "INSERT INTO triggers (trigger_id, agent_id, kind, schedule_expr, "
                 "precheck_cmd_json, task_template_json, enabled, next_fire_at, last_fired_at, "
                 "consecutive_failures, created_at, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, 1, ?, NULL, 0, ?, ?)",
-                (
-                    trigger_id,
-                    agent_id,
-                    kind,
-                    clean_expr,
-                    json.dumps(clean_pre) if clean_pre is not None else None,
-                    json.dumps(scrubbed_tpl, sort_keys=True),
-                    next_fire_at,
-                    now,
-                    now,
-                ),
+                t_params,
             )
             self.record_audit(
                 tx,
@@ -1003,7 +988,7 @@ class CompanyService:
                 detail={"agent_id": agent_id, "kind": kind, "schedule_expr": clean_expr},
             )
             created = tx.fetchone("SELECT * FROM triggers WHERE trigger_id = ?", (trigger_id,))
-        return require_row(created, "trigger")
+        return v.require_row(created, "trigger")
 
     def get_briefing(self) -> dict[str, object]:
         """Compute calm `$0`-LLM Briefing and strict 3-state Presence from SQLite."""
