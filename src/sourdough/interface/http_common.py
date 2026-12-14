@@ -598,15 +598,17 @@ def narrow_task_mode(raw: str) -> TaskMode:
     return "blind_research" if raw == "blind_research" else "standard"
 
 
-def _scrub_windowed_chunk(scrubber: SecretScrubber, prefix: str, core: str, suffix: str) -> str:
-    if not core:
+def _scrub_windowed_bytes(
+    scrubber: SecretScrubber, pre_b: bytes, core_b: bytes, suf_b: bytes
+) -> str:
+    if not core_b:
         return ""
-    scrub_core = scrubber.scrub_text(core)
-    scrub_pre = scrubber.scrub_text(prefix)
-    scrub_suf = scrubber.scrub_text(suffix)
-    if scrubber.scrub_text(prefix + core + suffix) == scrub_pre + scrub_core + scrub_suf:
-        return scrub_core
-    # Secret crosses a chunk boundary: fail closed on the entire affected chunk.
+    scrub_core = scrubber.scrub_bytes(core_b)
+    if scrubber.scrub_bytes(pre_b + core_b + suf_b) == (
+        scrubber.scrub_bytes(pre_b) + scrub_core + scrubber.scrub_bytes(suf_b)
+    ):
+        return scrub_core.decode("utf-8", errors="replace")
+    # Secret crosses a byte or UTF-8 boundary: fail closed on the entire affected chunk.
     return "[REDACTED]"
 
 
@@ -709,12 +711,7 @@ def read_session_log_bounded(
     core_b = raw_win[pre_len : pre_len + limit]
     suf_b = raw_win[pre_len + limit :]
     next_off = offset + len(core_b)
-    text = _scrub_windowed_chunk(
-        company.scrubber,
-        pre_b.decode("utf-8", errors="replace"),
-        core_b.decode("utf-8", errors="replace"),
-        suf_b.decode("utf-8", errors="replace"),
-    )
+    text = _scrub_windowed_bytes(company.scrubber, pre_b, core_b, suf_b)
     return {
         "session_id": session_id,
         "offset": offset,

@@ -235,6 +235,15 @@ async def test_worker_plane_isolation_auth_mcp_and_llm_proxy_guards(
         safe_off = len(f"head-{long_secret}-tail\n")
         chunk_safe = read_session_log_bounded(svc, session_id="ses_w", offset=safe_off, limit=64)
         assert chunk_safe["content"] == "plain-safe-line\n"
+
+        # Non-ASCII UTF-8 secret split right inside a multi-byte sequence MUST still fail closed!
+        utf8_secret = "비밀키-secret-αβγ"
+        scrubber.register(utf8_secret)
+        raw_utf8_log = f"ok-{utf8_secret}-done\n".encode()
+        (tmp_path / "logs" / "ses_w.jsonl").write_bytes(raw_utf8_log)
+        # Offset 4 splits the first 3-byte Hangul character ('비' starts at byte 3).
+        chunk_utf8 = read_session_log_bounded(svc, session_id="ses_w", offset=4, limit=12)
+        assert chunk_utf8["content"] == "[REDACTED]"
     finally:
         gw.close()
         db.close()
