@@ -117,6 +117,22 @@ def test_http_common_tokens_loopback_parsers_and_event_hub(tmp_path: pathlib.Pat
     assert not is_loopback_origin("http://127.0.0.1/path")
 
 
+async def test_event_hub_close_all_drains_full_queue_immediately() -> None:
+    hub = EventHub(max_subscribers=2)
+    entry = hub.subscribe()
+    _, q = entry
+    for i in range(q.maxsize):
+        q.put_nowait(("ev", {"i": i}))
+    assert q.full()
+    hub.close_all()
+    await asyncio.sleep(0)
+    # Late in-flight publish callback must never evict or follow the None sentinel.
+    hub._push_if_open(q, ("late", {"i": 999}))
+    assert await asyncio.wait_for(q.get(), timeout=1.0) is None
+    assert q.empty()
+    hub.unsubscribe(entry)
+
+
 async def test_worker_plane_isolation_auth_mcp_and_llm_proxy_guards(
     tmp_path: pathlib.Path,
 ) -> None:

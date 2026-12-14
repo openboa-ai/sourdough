@@ -310,18 +310,6 @@ class OutboundExecutor:
         self._inflight: dict[asyncio.Task[OutboundResponse], asyncio.Event] = {}
         self._company.register_pause_hook(self.cancel_and_drain_inflight_egress)
 
-    def cancel_inflight_egress(self) -> int:
-        """Cancel all active child outbound gateway tasks synchronously."""
-        with self._lock:
-            tasks = list(self._inflight)
-        cancelled = 0
-        for task in tasks:
-            if not task.done():
-                with contextlib.suppress(RuntimeError):
-                    task.get_loop().call_soon_threadsafe(task.cancel)
-                    cancelled += 1
-        return cancelled
-
     async def cancel_and_drain_inflight_egress(self) -> int:
         """Cancel active outbound gateway tasks and await fail-closed settlement (`0ms` Pause)."""
         with self._lock:

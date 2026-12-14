@@ -14,8 +14,8 @@ from typing import TYPE_CHECKING, Final
 
 import httpx
 
-from sourdough.interface.http_common import read_host_token
-from sourdough.interface.server import SandboxMode, serve_company
+from sourdough.boundary.host_files import read_host_token
+from sourdough.interface.server import SandboxMode, add_server_run_args, serve_company
 from sourdough.kernel.errors import SourdoughError, ValidationError
 
 if TYPE_CHECKING:
@@ -65,7 +65,7 @@ def _api_request(
     token = read_host_token(company_dir.resolve())
     url = f"http://127.0.0.1:{port}{path}"
     headers = {"Authorization": f"Bearer {token}"}
-    with httpx.Client(timeout=30.0, trust_env=False) as client:
+    with httpx.Client(timeout=120.0, trust_env=False) as client:
         resp = client.request(method, url, headers=headers, json=payload, params=params)
     if resp.status_code >= 400:
         raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:500]}")
@@ -81,10 +81,7 @@ def _build_parser() -> argparse.ArgumentParser:
     up = sub.add_parser("up", help="Boot local Sovereign Company node.")
     up.add_argument("--company-dir", type=pathlib.Path, default=argparse.SUPPRESS)
     up.add_argument("--port", type=int, default=argparse.SUPPRESS)
-    up.add_argument("--worker-host", default="127.0.0.1")
-    up.add_argument("--worker-port", type=int, default=4311)
-    up.add_argument("--sandbox", choices=("auto", "oci", "host"), default="auto")
-    up.add_argument("--allow-dev-loopback", action="store_true")
+    add_server_run_args(up)
 
     init = sub.add_parser("init", help="Initialize company workspace & SQLite state.")
     init.add_argument("--name", required=True)
@@ -340,7 +337,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     worker_host=ns.worker_host,
                     worker_port=ns.worker_port,
                     sandbox_mode=mode,
+                    oci_image=ns.oci_image,
+                    oci_internal_network=ns.oci_network,
                     allow_dev_loopback=bool(ns.allow_dev_loopback),
+                    log_level=str(ns.log_level),
                 )
             )
             return 0

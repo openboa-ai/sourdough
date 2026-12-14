@@ -14,8 +14,10 @@ from sourdough.boundary.db import DatabaseError
 from sourdough.kernel.clock import format_utc, now_utc_str, utc_day_key, utc_month_key
 from sourdough.kernel.errors import SourdoughError
 from sourdough.kernel.types import WorkerSessionRequest, WorkerSessionResult
+from sourdough.os import session_ops as sop
 from sourdough.os import triggers as tr
-from sourdough.os.triggers import McpSessionRegistry, TriggerEvaluator
+from sourdough.os.session_ops import McpSessionRegistry
+from sourdough.os.triggers import TriggerEvaluator
 from sourdough.os.validators import policy_from_mapping
 
 if TYPE_CHECKING:
@@ -84,7 +86,7 @@ def _can_checkpoint_active_session_tx(
     if mode != "standard" or task is None or task.get("pending_merge_id") is not None:
         return False
     tid, t_st = str(task["task_id"]), str(task["status"])
-    if tr.should_checkpoint_standard_tx(tx, tid, t_st):
+    if sop.should_checkpoint_standard_tx(tx, tid, t_st):
         return True
     if t_st != "queued":
         return False
@@ -165,7 +167,7 @@ class Scheduler:
             self._llm_proxy.revoke_session(session_id)
 
     def _log_budget_hit_tx(self, tx: SqlTx, hit: tuple[str, str], now: str) -> None:
-        tr.record_dedup_system_finding_tx(
+        sop.record_dedup_system_finding_tx(
             self._company,
             tx,
             dedup_key=hit[0],
@@ -275,7 +277,7 @@ class Scheduler:
                     session_id,
                 ),
             )
-            tr.increment_budget_windows_tx(
+            sop.increment_budget_windows_tx(
                 tx,
                 company_id=cid,
                 agent_id=agent_id,
@@ -284,7 +286,7 @@ class Scheduler:
                 cost_micros=usage.cost_micros,
                 now=now,
             )
-            hit = tr.budget_exhaustion_reason_tx(
+            hit = sop.budget_exhaustion_reason_tx(
                 tx,
                 company_id=cid,
                 agent_id=agent_id,
@@ -333,7 +335,7 @@ class Scheduler:
         chk_sha, chk_err = None, None
         if can_chk and base_ref and clone_dir.exists():
             chk_sha, chk_err = await asyncio.to_thread(
-                tr.checkpoint_clone_sync,
+                sop.checkpoint_clone_sync,
                 self._company,
                 clone_dir=clone_dir,
                 base_sha=base_ref,
@@ -347,7 +349,7 @@ class Scheduler:
             )
             cur = tx.execute(
                 "UPDATE sessions SET status = 'interrupted', finished_at = ?, "
-                f"cost_basis = {tr.CRASH_COST_BASIS_SQL} "
+                f"cost_basis = {sop.CRASH_COST_BASIS_SQL} "
                 "WHERE session_id = ? AND status = 'running'",
                 (now, sid),
             )
@@ -405,7 +407,7 @@ class Scheduler:
         }
         interrupted, woken = await self._recover_orphaned_sessions(now)
         for root in (self._company.git_ws.clones_root, self._company.git_ws.staging_root):
-            await asyncio.to_thread(tr.clean_dir_children_sync, root)
+            await asyncio.to_thread(sop.clean_dir_children_sync, root)
         return {**res, "interrupted_sessions": interrupted, "woken_parents": woken}
 
     def _resolve_llm_secret_ref_tx(self, tx: SqlTx, provider: ProviderName | None) -> str | None:
@@ -543,7 +545,7 @@ class Scheduler:
                 "SELECT 1 FROM sessions WHERE task_id = ? AND status = 'running'", (tid,)
             ):
                 return False
-            hit = tr.budget_exhaustion_reason_tx(
+            hit = sop.budget_exhaustion_reason_tx(
                 tx,
                 company_id=company_id,
                 agent_id=aid,
@@ -595,7 +597,7 @@ class Scheduler:
     async def _prepare_clone_shielded(self, spec: _SessionSpec) -> tuple[pathlib.Path, str]:
         prep_task = asyncio.create_task(
             asyncio.to_thread(
-                tr.prepare_session_clone_sync,
+                sop.prepare_session_clone_sync,
                 self._company,
                 session_id=spec.session_id,
                 task_row=spec.task_row,
@@ -606,7 +608,7 @@ class Scheduler:
             return await asyncio.shield(prep_task)
         except asyncio.CancelledError:
             with contextlib.suppress(SourdoughError, OSError, RuntimeError, ValueError):
-                await tr.await_uninterruptible(prep_task)
+                await sop.await_uninterruptible(prep_task)
             raise
 
     def _build_worker_request(
@@ -640,12 +642,12 @@ class Scheduler:
             mode=spec.mode,
             clone_dir=str(clone_dir),
             log_path=str(spec.log_path),
-            prompt=tr.build_worker_prompt(
+            prompt=sop.build_worker_prompt(
                 task=spec.task_row, mode=spec.mode, charter_md=charter_md
             ),
             mcp_url=self._mcp_url,
             mcp_token=mcp_tok,
-            allowed_mcp_tools=tr.MODE_TOOLS[spec.mode],
+            allowed_mcp_tools=sop.MODE_TOOLS[spec.mode],
             timeout_seconds=spec.policy.session_timeout_seconds,
             llm_proxy_url=llm_url,
             llm_proxy_token=llm_tok,
@@ -663,11 +665,11 @@ class Scheduler:
             charter_md = (
                 ""
                 if spec.mode == "blind_research"
-                else await asyncio.to_thread(tr.read_charter_sync, self._company)
+                else await asyncio.to_thread(sop.read_charter_sync, self._company)
             )
             with self._lock:
                 aborted = sid in self._interrupt_reasons
-            if aborted or not tr.is_session_launch_allowed(self._company, sid):
+            if aborted or not sop.is_session_launch_allowed(self._company, sid):
                 result = WorkerSessionResult(
                     exit_code=-9, summary="Aborted before token issue.", killed=True
                 )
@@ -708,10 +710,10 @@ class Scheduler:
                     interrupt_reason=interrupt_reason,
                 )
             )
-            await tr.await_uninterruptible(settle_task)
+            await sop.await_uninterruptible(settle_task)
             if clone_dir is not None:
-                rm_task = asyncio.create_task(asyncio.to_thread(tr.remove_path_sync, clone_dir))
-                await tr.await_uninterruptible(rm_task)
+                rm_task = asyncio.create_task(asyncio.to_thread(sop.remove_path_sync, clone_dir))
+                await sop.await_uninterruptible(rm_task)
 
     async def _settle_session(
         self,
@@ -741,7 +743,7 @@ class Scheduler:
         chk_sha, chk_err = None, None
         if can_chk and clone_dir and start_sha:
             chk_sha, chk_err = await asyncio.to_thread(
-                tr.checkpoint_clone_sync,
+                sop.checkpoint_clone_sync,
                 self._company,
                 clone_dir=clone_dir,
                 base_sha=start_sha,
@@ -795,8 +797,8 @@ class Scheduler:
         if cur_status == "running":
             return self._settle_still_running_task_tx(tx, ctx, task)
         if cur_status == "done":
-            woken = tr.notify_parent_on_child_terminal_tx(
-                self._company, tx, child_row=task, outcome_text="done", now=ctx.now
+            woken = self._company.notify_parent_task_tx(
+                tx, child_row=task, outcome_text="done", now=ctx.now
             )
             self._reset_trigger_failures_tx(tx, task, ctx.now)
             return "completed", woken
@@ -840,7 +842,7 @@ class Scheduler:
                     sid,
                 ),
             )
-            tr.increment_budget_windows_tx(
+            sop.increment_budget_windows_tx(
                 tx,
                 company_id=company_id,
                 agent_id=ctx.spec.agent_id,
@@ -896,8 +898,8 @@ class Scheduler:
                     if mode == "review"
                     else f"done (finding={found.get('finding_id')})"
                 )
-                woken = tr.notify_parent_on_child_terminal_tx(
-                    self._company, tx, child_row=task, outcome_text=out_txt, now=now
+                woken = self._company.notify_parent_task_tx(
+                    tx, child_row=task, outcome_text=out_txt, now=now
                 )
                 self._reset_trigger_failures_tx(tx, task, now)
                 return "completed", woken
@@ -930,8 +932,8 @@ class Scheduler:
                 reason=result.summary[:200],
                 now=now,
             )
-        woken = tr.notify_parent_on_child_terminal_tx(
-            self._company, tx, child_row=task, outcome_text="failed", now=now
+        woken = self._company.notify_parent_task_tx(
+            tx, child_row=task, outcome_text="failed", now=now
         )
         return ("interrupted" if result.killed else "failed"), woken
 
@@ -985,7 +987,7 @@ class Scheduler:
                     with contextlib.suppress(DatabaseError, SourdoughError, OSError, RuntimeError):
                         now = now_utc_str(self._company.clock)
                         with self._company.db.write_tx() as tx:
-                            tr.record_dedup_system_finding_tx(
+                            sop.record_dedup_system_finding_tx(
                                 self._company,
                                 tx,
                                 dedup_key="scheduler:tick_error",

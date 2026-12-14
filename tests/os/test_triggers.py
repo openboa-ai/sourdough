@@ -16,11 +16,11 @@ from sourdough.kernel.clock import FixedClock, now_utc_str
 from sourdough.kernel.ids import Uuid7IdGenerator
 from sourdough.kernel.types import SandboxCommandResult
 from sourdough.os.company import CompanyService
+from sourdough.os.session_ops import should_checkpoint_standard_tx
 from sourdough.os.triggers import (
     TriggerEvaluator,
     compute_next_cron_utc,
     has_required_finding_tx,
-    should_checkpoint_standard_tx,
     wake_ready_parents,
 )
 

@@ -935,9 +935,9 @@ async def test_scheduler_round2_regressions(tmp_path: pathlib.Path) -> None:
 async def _assert_shielded_clone_cancel(sched: Scheduler, monkeypatch: pytest.MonkeyPatch) -> None:
     import threading
 
-    from sourdough.os import triggers as tr_mod
+    from sourdough.os import session_ops as sop_mod
 
-    orig_prep = tr_mod.prepare_session_clone_sync
+    orig_prep = sop_mod.prepare_session_clone_sync
     in_prep = threading.Event()
     release_prep = threading.Event()
     created_clone: list[pathlib.Path] = []
@@ -955,7 +955,7 @@ async def _assert_shielded_clone_cancel(sched: Scheduler, monkeypatch: pytest.Mo
         created_clone.append(cdir)
         return cdir, sha
 
-    monkeypatch.setattr(tr_mod, "prepare_session_clone_sync", _slow_prep)
+    monkeypatch.setattr(sop_mod, "prepare_session_clone_sync", _slow_prep)
     assert await sched.tick_dispatch() >= 1
     for _ in range(40):
         if in_prep.is_set():
