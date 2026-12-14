@@ -39,8 +39,16 @@ _STATIC_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
         r"(?i)\b(authorization[\"']?\s*[:=]\s*[\"']?(?:bearer|basic|token)\s+)"
         r"(?!\[REDACTED:secret\](?:[\s\"',;}{]|$))[^\s\"',;}{]+"
     ),
-    re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9\-._~+/]{12,}=*"),
-    re.compile(r"(?i)\b(basic\s+)[A-Za-z0-9+/]{12,}={0,2}"),
+    re.compile(
+        r"(?i)\b(bearer\s+)(?=[A-Za-z0-9\-._~+/=]{12,})"
+        r"(?=[A-Za-z0-9\-._~+/]*(?:[0-9+/=]|(?-i:[a-z][A-Z])|\.[A-Za-z0-9\-_~+/]))"
+        r"[A-Za-z0-9\-._~+/]{11,}[A-Za-z0-9\-_~+/=]=*"
+    ),
+    re.compile(
+        r"(?i)\b(basic\s+)(?=[A-Za-z0-9+/=]{12,})"
+        r"(?=[A-Za-z0-9+/]*(?:[0-9+=]|(?-i:[a-z][A-Z])))"
+        r"[A-Za-z0-9+/]{12,}={0,2}(?![A-Za-z0-9+/=])"
+    ),
     re.compile(r"\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_\-]{16,}\b"),
     re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b"),

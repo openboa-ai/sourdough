@@ -34,7 +34,7 @@ _SEVERITY_RANK: Final[dict[str, int]] = {"info": 0, "warning": 1, "critical": 2}
 
 
 class PauseKillCallback(Protocol):
-    """Sync or async hook executed under `workspace_git_lock` during `0ms` Company Pause."""
+    """Hook run during `0ms` Pause (urgent before Git barrier, drain after Git barrier)."""
 
     def __call__(self) -> object:
         """Revoke tokens, cancel pre-connect egress, and kill active worker/check sessions."""
@@ -58,19 +58,63 @@ class CompanyService:
         self.db, self.git_ws, self.secret_store = db, git_ws, secret_store
         self.scrubber, self.clock, self.ids = scrubber, clock, ids
         self.workspace_git_lock = asyncio.Lock()
+        self._lifecycle_lock = asyncio.Lock()
         self._secret_lock = threading.RLock()
         self._on_event = on_event
+        self._urgent_pause_hooks: list[PauseKillCallback] = []
         self._pause_hooks: list[PauseKillCallback] = []
+        self._agent_pause_hooks: list[Callable[[str], None]] = []
         self.hydrate_scrubber()
 
     def register_pause_hook(self, hook: PauseKillCallback, *, urgent: bool = False) -> None:
         """Register a sync or async kill hook invoked during `0ms` Company Pause."""
-        if hook in self._pause_hooks:
-            return
         if urgent:
-            self._pause_hooks.insert(0, hook)
-        else:
-            self._pause_hooks.append(hook)
+            if hook in self._pause_hooks:
+                self._pause_hooks.remove(hook)
+            if hook not in self._urgent_pause_hooks:
+                self._urgent_pause_hooks.append(hook)
+            return
+        if hook in self._urgent_pause_hooks or hook in self._pause_hooks:
+            return
+        self._pause_hooks.append(hook)
+
+    def register_agent_pause_hook(self, hook: Callable[[str], None]) -> None:
+        """Register a synchronous hook invoked immediately when an agent is paused."""
+        if hook not in self._agent_pause_hooks:
+            self._agent_pause_hooks.append(hook)
+
+    def notify_parent_task_tx(
+        self, tx: SqlTx, *, child_row: Mapping[str, object], outcome_text: str, now: str
+    ) -> str | None:
+        """Record child outcome on parent task and wake parent when zero open children remain."""
+        pid = child_row.get("parent_task_id")
+        if not isinstance(pid, str) or not pid:
+            return None
+        parent = tx.fetchone("SELECT task_id, status FROM tasks WHERE task_id = ?", (pid,))
+        if parent is None:
+            return None
+        clean_out = self.scrubber.scrub_text(outcome_text)
+        self.append_task_update(
+            tx,
+            task_id=pid,
+            source="child_task",
+            text=f"Child task {child_row['task_id']} ({child_row['mode']}) -> {clean_out}",
+        )
+        open_row = tx.fetchone(
+            "SELECT COUNT(*) AS c FROM tasks WHERE parent_task_id = ? "
+            "AND status IN ('queued','running','waiting_children','blocked_proposal')",
+            (pid,),
+        )
+        if parent["status"] == "waiting_children" and (
+            open_row is None or int(str(open_row["c"])) == 0
+        ):
+            cur = tx.execute(
+                "UPDATE tasks SET status = 'queued', updated_at = ? "
+                "WHERE task_id = ? AND status = 'waiting_children'",
+                (now, pid),
+            )
+            return pid if cur.rowcount == 1 else None
+        return None
 
     def hydrate_scrubber(self) -> int:
         """Load ALL active secrets from `SecretStore` into `SecretScrubber` without truncation."""
@@ -377,9 +421,9 @@ class CompanyService:
     async def pause_company(
         self, *, reason: str, on_pause_kill: PauseKillCallback | None = None
     ) -> dict[str, object]:
-        """Serialized `0ms` Company Pause: lock Git, mark paused, finish hooks, requeue tasks."""
+        """`0ms` Company Pause: mark paused & revoke tokens before shielded Git-locked drain."""
         clean_reason = self.scrubber.scrub_text(reason.strip() or "Founder paused company")
-        async with self.workspace_git_lock:
+        async with self._lifecycle_lock:
             now = now_utc_str(self.clock)
             with self.db.write_tx() as tx:
                 comp = self.require_company_row(tx)
@@ -390,14 +434,30 @@ class CompanyService:
                     (clean_reason, now),
                 )
                 self._audit_founder(tx, "company.paused", "company", cid, {"reason": clean_reason})
-            hooks: list[PauseKillCallback] = list(self._pause_hooks)
+            # 0ms urgent token revocation executes immediately without blocking on Git merges.
+            urgent_errs, urgent_cancelled = await self._await_shielded(
+                self._run_pause_hooks(tuple(self._urgent_pause_hooks))
+            )
+            drain_hooks: list[PauseKillCallback] = list(self._pause_hooks)
             if on_pause_kill is not None:
-                hooks.append(on_pause_kill)
-            errs, caller_cancelled = await self._await_shielded(self._run_pause_hooks(hooks))
-            self._finalize_paused_sessions_and_tasks(cid, clean_reason, "; ".join(errs) or None)
-            if caller_cancelled:
+                drain_hooks.append(on_pause_kill)
+
+            async def _drain_and_finalize() -> None:
+                # Barrier: let any in-flight Phase B/C merge complete; company is already paused
+                # under _lifecycle_lock so no new merge can start, and releasing the lock before
+                # drain_hooks prevents lock-order inversion with _settle_session.
+                async with self.workspace_git_lock:
+                    pass
+                drain_errs = await self._run_pause_hooks(drain_hooks)
+                async with self.workspace_git_lock:
+                    self._finalize_paused_sessions_and_tasks(
+                        cid, clean_reason, "; ".join([*urgent_errs, *drain_errs]) or None
+                    )
+
+            _, drain_cancelled = await self._await_shielded(_drain_and_finalize())
+            self.emit_event("company.paused", {"reason": clean_reason})
+            if urgent_cancelled or drain_cancelled:
                 raise asyncio.CancelledError
-        self.emit_event("company.paused", {"reason": clean_reason})
         return self.get_company()
 
     def _finalize_paused_sessions_and_tasks(
@@ -452,7 +512,7 @@ class CompanyService:
 
     async def resume_company(self) -> dict[str, object]:
         """Resume a paused company so priority dispatch restarts cleanly."""
-        async with self.workspace_git_lock:
+        async with self._lifecycle_lock, self.workspace_git_lock:
             now = now_utc_str(self.clock)
             with self.db.write_tx() as tx:
                 comp = self.require_company_row(tx)
@@ -564,11 +624,21 @@ class CompanyService:
             "WHERE agent_id = ? AND status = 'held'",
             (now, agent_id),
         )
+        open_tasks, _ = tx.fetch_bounded(
+            "SELECT task_id, parent_task_id, mode FROM tasks "
+            "WHERE agent_id = ? AND status IN ('queued', 'waiting_children', 'blocked_proposal')",
+            (agent_id,),
+            limit=5000,
+        )
         tx.execute(
             "UPDATE tasks SET status = 'cancelled', completed_at = ?, updated_at = ? "
             "WHERE agent_id = ? AND status IN ('queued', 'waiting_children', 'blocked_proposal')",
             (now, now, agent_id),
         )
+        for child_row in open_tasks:
+            self.notify_parent_task_tx(
+                tx, child_row=child_row, outcome_text="cancelled (agent retired)", now=now
+            )
 
     def update_agent(
         self,
@@ -618,6 +688,10 @@ class CompanyService:
             detail = {"status": new_status, "model": new_model}
             self._audit_founder(tx, "agent.updated", "agent", agent_id, detail)
             updated = tx.fetchone("SELECT * FROM agents WHERE agent_id = ?", (agent_id,))
+        if new_status == "paused":
+            for pause_hook in tuple(self._agent_pause_hooks):
+                with contextlib.suppress(RuntimeError, OSError, ValueError):
+                    pause_hook(agent_id)
         return v.require_row(updated, "agent")
 
     def _check_secret_scope(

@@ -192,6 +192,38 @@ def test_briefing_presence_and_git_cli_cas_and_check_pinning(tmp_path: pathlib.P
                 (now,),
             )
         assert build_briefing(db, clock)["presence"] == "waiting_on_you"
+
+        # Daily company budget exhaustion and agent_daily stranded queues elevate Presence too.
+        with db.write_tx() as tx:
+            tx.execute("DELETE FROM budget_windows")
+            tx.execute(
+                "INSERT INTO budget_windows (window_kind, scope_ref, window_key, spent_micros, "
+                "financial_committed_micros, updated_at) "
+                "VALUES ('company_daily', 'cmp_1', '2026-06-01', 25000000, 0, ?)",
+                (now,),
+            )
+        assert build_briefing(db, clock)["presence"] == "waiting_on_you"
+
+        with db.write_tx() as tx:
+            tx.execute("DELETE FROM budget_windows")
+            tx.execute("UPDATE agents SET daily_budget_micros = 1000 WHERE agent_id = 'agt_1'")
+            tx.execute(
+                "INSERT INTO budget_windows (window_kind, scope_ref, window_key, spent_micros, "
+                "financial_committed_micros, updated_at) "
+                "VALUES ('agent_daily', 'agt_1', '2026-06-01', 1000, 0, ?)",
+                (now,),
+            )
+            tx.execute(
+                "INSERT INTO tasks (task_id, agent_id, mode, priority, depth, title, "
+                "instructions, status, created_at, updated_at) "
+                "VALUES ('tsk_ag_bud', 'agt_1', 'standard', 2, 0, 'B', 'I', 'queued', ?, ?)",
+                (now, now),
+            )
+        ag_bud_brief = build_briefing(db, clock)
+        assert ag_bud_brief["presence"] == "waiting_on_you"
+        ag_bud_totals = ag_bud_brief["totals"]
+        assert isinstance(ag_bud_totals, dict)
+        assert ag_bud_totals["stranded_budget_agent_tasks"] == 1
     finally:
         db.close()
 

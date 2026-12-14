@@ -79,7 +79,7 @@ def _fetch_briefing_collections(
     )
 
 
-def _fetch_briefing_counts(tx: ReadSqlTx) -> dict[str, int]:
+def _fetch_briefing_counts(tx: ReadSqlTx, *, day_key: str) -> dict[str, int]:
     return {
         "pending_proposals": _row_count(
             tx.fetchone("SELECT COUNT(*) AS c FROM proposals WHERE status = 'pending'")
@@ -107,6 +107,16 @@ def _fetch_briefing_counts(tx: ReadSqlTx) -> dict[str, int]:
             tx.fetchone(
                 "SELECT COUNT(*) AS c FROM tasks t JOIN agents a ON a.agent_id = t.agent_id "
                 "WHERE a.status = 'paused' AND t.status IN ('queued','running','waiting_children')"
+            )
+        ),
+        "stranded_budget_agent_tasks": _row_count(
+            tx.fetchone(
+                "SELECT COUNT(*) AS c FROM tasks t JOIN agents a ON a.agent_id = t.agent_id "
+                "LEFT JOIN budget_windows bw ON bw.window_kind = 'agent_daily' "
+                "AND bw.scope_ref = a.agent_id AND bw.window_key = ? "
+                "WHERE a.status = 'active' AND t.status = 'queued' "
+                "AND COALESCE(bw.spent_micros, 0) >= a.daily_budget_micros",
+                (day_key,),
             )
         ),
         "blocked_tasks": _row_count(
@@ -168,7 +178,7 @@ def build_briefing(
             open_findings_limit=open_findings_limit,
             open_findings_offset=open_findings_offset,
         )
-        counts = _fetch_briefing_counts(tx)
+        counts = _fetch_briefing_counts(tx, day_key=day_key)
         day_row = tx.fetchone(
             "SELECT spent_micros, financial_committed_micros FROM budget_windows "
             "WHERE window_kind = 'company_daily' AND scope_ref = ? AND window_key = ?",
@@ -179,8 +189,13 @@ def build_briefing(
             "WHERE window_kind = 'company_monthly' AND scope_ref = ? AND window_key = ?",
             (cid, month_key),
         )
+    day_spent = int(str(day_row["spent_micros"])) if day_row else 0
     month_spent = int(str(month_row["spent_micros"])) if month_row else 0
-    budget_blocked = month_spent >= policy.monthly_budget_micros
+    budget_blocked = (
+        day_spent >= policy.daily_budget_micros
+        or month_spent >= policy.monthly_budget_micros
+        or counts["stranded_budget_agent_tasks"] > 0
+    )
     presence: PresenceState
     if (
         comp["status"] != "active"
@@ -222,11 +237,12 @@ def build_briefing(
             "open_findings": counts["open_findings"],
             "open_critical_findings": counts["open_critical_findings"],
             "stranded_paused_agent_tasks": counts["stranded_paused_agent_tasks"],
+            "stranded_budget_agent_tasks": counts["stranded_budget_agent_tasks"],
         },
         "budget": {
             "day_key": day_key,
             "month_key": month_key,
-            "company_daily_spent_micros": int(str(day_row["spent_micros"])) if day_row else 0,
+            "company_daily_spent_micros": day_spent,
             "company_daily_limit_micros": policy.daily_budget_micros,
             "company_monthly_spent_micros": month_spent,
             "company_monthly_limit_micros": policy.monthly_budget_micros,

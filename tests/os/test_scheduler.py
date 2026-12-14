@@ -8,6 +8,8 @@ import sys
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
+import pytest
+
 from sourdough.boundary.db import CompanyDatabase
 from sourdough.boundary.egress import OutboundGateway
 from sourdough.boundary.git_cli import GitWorkspace
@@ -32,8 +34,6 @@ from sourdough.os.triggers import compute_next_cron_utc
 if TYPE_CHECKING:
     import pathlib
     from collections.abc import Mapping, Sequence
-
-    import pytest
 
     from sourdough.kernel.ports import WorkerPort
 
@@ -1216,6 +1216,100 @@ async def test_scheduler_pause_order_multi_budget_clone_cancel_post_submit_and_d
         await _assert_startup_recovery_preserves_resolved_decision_wip(
             svc, props, sched, agent_id=a1_id, now=now
         )
+        await _assert_p0_scheduler_regressions(
+            svc=svc,
+            sched=sched,
+            ws=ws,
+            scrubber=scrubber,
+            mcp_reg=mcp_reg,
+            mode_box=mode_box,
+            agent_id=a1_id,
+            now=now,
+            monkeypatch=monkeypatch,
+        )
     finally:
         gw.close()
         db.close()
+
+
+async def _assert_p0_scheduler_regressions(
+    *,
+    svc: CompanyService,
+    sched: Scheduler,
+    ws: GitWorkspace,
+    scrubber: SecretScrubber,
+    mcp_reg: _InMemoryMcpRegistry,
+    mode_box: list[str],
+    agent_id: str,
+    now: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guard idle zero-git dispatch, fail-closed coercers, scrubbed trigger errors, agent pause."""
+    from sourdough.kernel.errors import InvariantError
+    from sourdough.os.triggers import (
+        coerce_harness_kind,
+        coerce_task_mode,
+        record_trigger_failure_tx,
+    )
+
+    with pytest.raises(InvariantError):
+        coerce_task_mode("corrupted_mode")
+    with pytest.raises(InvariantError):
+        coerce_harness_kind("unknown_cli")
+
+    with svc.db.write_tx() as tx:
+        tx.execute("UPDATE tasks SET status = 'done' WHERE status = 'queued'")
+    main_sha_calls = 0
+    orig_main_sha = ws.main_sha
+
+    def _counting_main_sha() -> str:
+        nonlocal main_sha_calls
+        main_sha_calls += 1
+        return orig_main_sha()
+
+    monkeypatch.setattr(ws, "main_sha", _counting_main_sha)
+    assert await sched.tick_dispatch() == 0
+    assert main_sha_calls == 0
+    monkeypatch.setattr(ws, "main_sha", orig_main_sha)
+
+    scrubber.register("super-secret-trigger-err-12345")
+    tr_row = svc.create_trigger(
+        agent_id=agent_id,
+        kind="timer",
+        schedule_expr="2026-06-16T10:00:00.000000Z",
+        next_fire_at="2026-06-16T10:00:00.000000Z",
+        task_template={"title": "T", "instructions": "I"},
+    )
+    with svc.db.write_tx() as tx:
+        for _ in range(3):
+            record_trigger_failure_tx(
+                svc,
+                tx,
+                trigger_id=str(tr_row["trigger_id"]),
+                reason="boom super-secret-trigger-err-12345",
+                now=now,
+            )
+        f_row = tx.fetchone(
+            "SELECT summary FROM findings WHERE dedup_key = ?",
+            (f"trigger_circuit:{tr_row['trigger_id']}",),
+        )
+    assert f_row is not None
+    assert "super-secret-trigger-err-12345" not in str(f_row["summary"])
+
+    mode_box[0] = "pause_order"
+    with svc.db.write_tx() as tx:
+        tx.execute(
+            "INSERT INTO tasks (task_id, agent_id, mode, priority, depth, title, "
+            "instructions, status, created_at, updated_at) "
+            "VALUES ('tsk_ag_pause', ?, 'standard', 1, 0, 'P', 'Run', 'queued', ?, ?)",
+            (agent_id, now, now),
+        )
+    assert await sched.tick_dispatch() == 1
+    for _ in range(40):
+        if mcp_reg.active:
+            break
+        await asyncio.sleep(0.02)
+    assert len(mcp_reg.active) == 1
+    svc.update_agent(agent_id, status="paused")
+    assert mcp_reg.active == {}
+    await sched.wait_idle()

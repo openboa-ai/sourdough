@@ -698,14 +698,24 @@ class OutboundExecutor:
                     or existing["amount_micros"] != amount
                 ):
                     raise ConflictError("idempotency_conflict", "Idempotency payload mismatch.")
+                ex_status = str(existing["status"])
+                replay_body: dict[str, object] = {
+                    "status": "held_for_approval" if ex_status == "held" else ex_status,
+                    "external_action_id": str(existing["external_action_id"]),
+                    "status_code": existing["response_status"],
+                    "response_summary": json.loads(str(existing["response_summary_json"])),
+                    "deduplicated": True,
+                }
+                if ex_status == "held":
+                    prop = tx.fetchone(
+                        "SELECT proposal_id FROM proposals WHERE external_action_id = ? "
+                        "AND status = 'pending' ORDER BY created_at DESC LIMIT 1",
+                        (str(existing["external_action_id"]),),
+                    )
+                    if prop is not None:
+                        replay_body["proposal_id"] = str(prop["proposal_id"])
                 return (
-                    {
-                        "status": str(existing["status"]),
-                        "external_action_id": str(existing["external_action_id"]),
-                        "status_code": existing["response_status"],
-                        "response_summary": json.loads(str(existing["response_summary_json"])),
-                        "deduplicated": True,
-                    },
+                    replay_body,
                     company_id,
                     "",
                     conn,
@@ -863,7 +873,7 @@ class OutboundExecutor:
             )
         )
         if short is not None:
-            if short.get("status") == "held_for_approval":
+            if short.get("status") == "held_for_approval" and not short.get("deduplicated"):
                 self._company.emit_event(
                     "proposal.created",
                     {"proposal_id": short["proposal_id"], "external_action_id": ext_id},

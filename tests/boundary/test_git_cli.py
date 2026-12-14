@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from sourdough.boundary.git_cli import GitWorkspace
-from sourdough.kernel.errors import ConflictError, NotFoundError, ValidationError
+from sourdough.kernel.errors import ConflictError, InvariantError, NotFoundError, ValidationError
 
 if TYPE_CHECKING:
     import pathlib
@@ -139,15 +139,26 @@ def test_git_cli_collision_rejection_gitignore_checkpoint_and_incomplete_init_re
     with pytest.raises(ConflictError):
         ws.init_workspace(charter_md="# Duplicate\n")
 
-    # 2. Validated files matched by .gitignore are force-staged into checkpoint snapshots.
+    # 1b. Bare repo containing real Git objects without refs/heads/main fails closed (no wipe).
+    corrupt_root = tmp_path / "corrupt_co"
+    corrupt_bare = corrupt_root / "workspace.git"
+    (corrupt_bare / "objects" / "ab").mkdir(parents=True)
+    (corrupt_bare / "objects" / "ab" / "123456").write_bytes(b"obj")
+    with pytest.raises(InvariantError):
+        GitWorkspace(corrupt_root).init_workspace(charter_md="# Never wipe\n")
+
+    # 2. Staging respects .gitignore (commits .gitignore & tracked work, skips ignored artifacts).
     clone = ws.prepare_worker_clone("ses_ign", mode="standard", ref_sha=main_sha)
-    (clone / ".gitignore").write_text("*.dat\n", encoding="utf-8")
-    (clone / "result.dat").write_text("important checkpoint\n", encoding="utf-8")
+    (clone / ".gitignore").write_text("*.dat\n__pycache__/\n", encoding="utf-8")
+    (clone / "result.dat").write_text("ignored artifact\n", encoding="utf-8")
+    (clone / "kept.txt").write_text("tracked artifact\n", encoding="utf-8")
     snap = ws.stage_worker_snapshot(
-        clone, task_id="tsk_ign", base_sha=main_sha, message="checkpoint ignored file"
+        clone, task_id="tsk_ign", base_sha=main_sha, message="respect gitignore"
     )
     assert snap.has_changes is True
-    assert ws.read_file_at_ref(snap.commit_sha, "result.dat") == "important checkpoint\n"
+    assert ws.read_file_at_ref(snap.commit_sha, "kept.txt") == "tracked artifact\n"
+    with pytest.raises(NotFoundError):
+        ws.read_file_at_ref(snap.commit_sha, "result.dat")
 
     # 3. Noncanonical trailing-whitespace filenames fail closed instead of colliding.
     (clone / "report.txt").write_text("first\n", encoding="utf-8")

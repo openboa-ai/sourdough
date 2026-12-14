@@ -500,16 +500,19 @@ def _cleanup_temp_paths(
         shutil.rmtree(tdir, ignore_errors=True)
 
 
-def _prepare_codex_home(temp_dirs: list[pathlib.Path]) -> str:
-    """Create a 0700 per-session CODEX_HOME under /tmp symlinking read-only auth.json."""
+def _prepare_codex_home(temp_dirs: list[pathlib.Path], *, allow_host_auth: bool) -> str:
+    """Create a 0700 per-session CODEX_HOME under /tmp (never expose host auth in proxy mode)."""
     codex_dir = pathlib.Path(tempfile.mkdtemp(prefix="sd-codex-home-", dir="/tmp"))
     temp_dirs.append(codex_dir)
-    raw_home = os.environ.get("CODEX_HOME", "").strip()
-    src_home = pathlib.Path(raw_home) if raw_home else (pathlib.Path.home() / ".codex")
-    auth_src = src_home / "auth.json"
-    if auth_src.is_file():
-        with contextlib.suppress(OSError):
-            (codex_dir / "auth.json").symlink_to(auth_src.resolve())
+    if allow_host_auth:
+        raw_home = os.environ.get("CODEX_HOME", "").strip()
+        src_home = pathlib.Path(raw_home) if raw_home else (pathlib.Path.home() / ".codex")
+        auth_src = src_home / "auth.json"
+        if auth_src.is_file():
+            with contextlib.suppress(OSError):
+                dst = codex_dir / "auth.json"
+                dst.write_bytes(auth_src.read_bytes())
+                dst.chmod(0o600)
     return str(codex_dir)
 
 
@@ -528,7 +531,9 @@ def build_harness_argv(
         if for_oci:
             extra_env_out["CODEX_HOME"] = "/tmp/sd-codex-home"
         elif temp_dirs is not None:
-            extra_env_out["CODEX_HOME"] = _prepare_codex_home(temp_dirs)
+            extra_env_out["CODEX_HOME"] = _prepare_codex_home(
+                temp_dirs, allow_host_auth=(request.llm_proxy_url is None)
+            )
         # Sourdough enforces outer OS/OCI containment (read-only mount in review, denied
         # <company_dir>, zero secrets). Nested inner Seatbelt/bwrap fails with EPERM.
         argv = [
@@ -767,8 +772,9 @@ class SubprocessHarnessWorker:
             with contextlib.suppress(OSError, TimeoutError, ValidationError, InvariantError):
                 await self._oci_sandbox.kill_container(cname)
         if proc is not None:
-            with contextlib.suppress(ProcessLookupError, OSError):
-                os.killpg(proc.pid, signal.SIGKILL)
+            if cname is None or proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
             if proc.returncode is None:
                 with contextlib.suppress(TimeoutError, OSError):
                     await asyncio.wait_for(proc.wait(), timeout=2.0)
@@ -820,6 +826,9 @@ class SubprocessHarnessWorker:
                                 ),
                             )
                             await proc.wait()
+                            if cname is not None and proc.returncode == 0:
+                                # OCI `--rm --init` already reaped the container PID namespace.
+                                terminated = True
                     except TimeoutError:
                         timed_out = True
                         killed = True

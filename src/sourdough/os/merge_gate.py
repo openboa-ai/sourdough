@@ -594,7 +594,7 @@ class MergeGate:
 
     async def _three_phase_publish(self, req: _PublishReq) -> tuple[MergeGateResult, bool]:
         """3-phase separately committed write-ahead intent + shielded CAS Git merge + completion."""
-        merge_id = self._company.ids.new_id("audit")
+        merge_id = f"mrg_{self._company.ids.new_id('audit').split('_', 1)[1]}"
         async with self._company.workspace_git_lock:
             live_main = await asyncio.to_thread(self._company.git_ws.main_sha)
             if live_main != req.expected_main_sha:
@@ -811,10 +811,17 @@ class MergeGate:
                 (proposal_id,),
             )
             if cur_p.rowcount == 1:
+                open_props = tx.fetchone(
+                    "SELECT COUNT(*) AS c FROM proposals WHERE task_id = ? "
+                    "AND (status = 'pending' OR fulfillment_status = 'pending')",
+                    (task_id,),
+                )
+                has_other_open = open_props is not None and int(str(open_props["c"])) > 0
+                next_status = "blocked_proposal" if has_other_open else "queued"
                 cur_t = tx.execute(
-                    "UPDATE tasks SET status = 'queued', base_sha = ?, head_sha = ?, "
+                    "UPDATE tasks SET status = ?, base_sha = ?, head_sha = ?, "
                     "updated_at = ? WHERE task_id = ? AND status = 'blocked_proposal'",
-                    (next_base, checked_sha, now, task_id),
+                    (next_status, next_base, checked_sha, now, task_id),
                 )
                 if cur_t.rowcount == 1:
                     self._company.append_task_update(
@@ -896,6 +903,9 @@ class MergeGate:
             receipt = json.dumps(
                 {"merge_id": mid, "merge_sha": merge_sha, "checked_sha": checked, "recovered": True}
             )
+            child_row = tx.fetchone(
+                "SELECT task_id, parent_task_id, mode FROM tasks WHERE task_id = ?", (tid,)
+            )
             tx.execute(
                 "UPDATE tasks SET status = 'done', rollback_sha = ?, pending_merge_id = NULL, "
                 "merge_receipt_json = COALESCE(merge_receipt_json, ?), "
@@ -909,6 +919,10 @@ class MergeGate:
                 "AND fulfillment_status = 'pending'",
                 (tid,),
             )
+            if child_row is not None:
+                self._company.notify_parent_task_tx(
+                    tx, child_row=child_row, outcome_text="done (recovered merge)", now=now
+                )
             self._audit(
                 tx,
                 ("system", "recovery"),

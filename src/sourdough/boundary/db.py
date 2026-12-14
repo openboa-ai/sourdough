@@ -19,6 +19,7 @@ SCHEMA_PATH: Final[pathlib.Path] = pathlib.Path(__file__).with_name("schema.sql"
 DEFAULT_MAX_ROWS: Final[int] = 500
 MAX_QUERY_ROWS: Final[int] = 5_000
 _BUSY_TIMEOUT_MS: Final[int] = 5000
+DatabaseError = sqlite3.Error
 
 
 class ReadSqlTx:
