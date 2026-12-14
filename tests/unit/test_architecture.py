@@ -9,6 +9,7 @@ import re
 import tokenize
 
 from sourdough.foundation.ids import ENTITY_PREFIXES
+from sourdough.kernel.ids import ENTITY_PREFIXES as V3_ENTITY_PREFIXES
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC_ROOT = REPO_ROOT / "src" / "sourdough"
@@ -29,16 +30,27 @@ LAYER_ORDER: dict[str, int] = {
     "cli": 6,
 }
 
+V3_LAYER_ORDER: dict[str, int] = {
+    "kernel": 0,
+    "boundary": 1,
+    "os": 2,
+    "interface": 3,
+}
+
 ADAPTER_ALLOWED_LAYERS: frozenset[str] = frozenset(
     {"foundation", "platform", "security", "adapters"}
 )
 
-PURE_CORE_LAYERS: frozenset[str] = frozenset({"foundation", "security", "runtime", "company"})
+PURE_CORE_LAYERS: frozenset[str] = frozenset(
+    {"foundation", "security", "runtime", "company", "kernel", "os"}
+)
 
 CLOCK_EXEMPT_FILES: frozenset[pathlib.Path] = frozenset(
     {
         SRC_ROOT / "foundation" / "clock.py",
         SRC_ROOT / "foundation" / "ids.py",
+        SRC_ROOT / "kernel" / "clock.py",
+        SRC_ROOT / "kernel" / "ids.py",
     }
 )
 
@@ -132,6 +144,34 @@ def _extract_imports(tree: ast.AST) -> list[tuple[int, str]]:
     return found
 
 
+def _check_v3_layer_edge(
+    py_file: pathlib.Path,
+    src_layer: str,
+    lineno: int,
+    mod: str,
+    tgt_layer: str,
+) -> tuple[bool, str | None]:
+    if src_layer in V3_LAYER_ORDER:
+        if tgt_layer not in V3_LAYER_ORDER:
+            return True, (
+                f"{_rel(py_file)}:{lineno}: [Principle #1] v3 layer '{src_layer}' imports "
+                f"non-v3 module '{mod}' -> HOW TO FIX: Keep v3 strictly isolated on L0-L3."
+            )
+        if V3_LAYER_ORDER[tgt_layer] > V3_LAYER_ORDER[src_layer]:
+            return True, (
+                f"{_rel(py_file)}:{lineno}: [Principle #1] upward v3 import from "
+                f"'{src_layer}' to '{tgt_layer}' ({mod}) "
+                "-> HOW TO FIX: Depend strictly downward (interface -> os -> boundary -> kernel)."
+            )
+        return True, None
+    if tgt_layer in V3_LAYER_ORDER:
+        return True, (
+            f"{_rel(py_file)}:{lineno}: [Principle #1] legacy layer '{src_layer}' imports "
+            f"v3 module '{mod}' -> HOW TO FIX: Keep v2 and v3 modules decoupled until cutover."
+        )
+    return False, None
+
+
 def _check_sourdough_layer_target(
     py_file: pathlib.Path,
     src_layer: str,
@@ -139,6 +179,9 @@ def _check_sourdough_layer_target(
     mod: str,
     tgt_layer: str,
 ) -> str | None:
+    handled, v3_err = _check_v3_layer_edge(py_file, src_layer, lineno, mod, tgt_layer)
+    if handled:
+        return v3_err
     if src_layer == "__init__":
         if tgt_layer not in {"foundation", "__version__"}:
             return (
@@ -194,6 +237,13 @@ def _check_layer_import(
                 "-> HOW TO FIX: Wire external drivers strictly inside L6 composition."
             )
         return None
+    if mod == "sourdough":
+        if src_layer in V3_LAYER_ORDER:
+            return (
+                f"{_rel(py_file)}:{lineno}: [Principle #1] bare `import sourdough` inside "
+                f"v3 layer '{src_layer}' -> HOW TO FIX: Import explicit submodule paths."
+            )
+        return None
     if not mod.startswith("sourdough."):
         return None
     parts = mod.split(".")
@@ -202,14 +252,18 @@ def _check_layer_import(
 
 
 def test_six_layer_acyclic_dag() -> None:
-    """Enforce strict 6-layer DAG across `src/sourdough/` (`PRINCIPLES.md` #1, #2)."""
+    """Enforce strict acyclic layer DAG across `src/sourdough/` (`PRINCIPLES.md` #1, #2)."""
     violations: list[str] = []
     for py_file in _iter_py_files(SRC_ROOT):
         src_layer = _layer_of(py_file)
-        if src_layer not in LAYER_ORDER and src_layer not in {"adapters", "__init__"}:
+        if (
+            src_layer not in LAYER_ORDER
+            and src_layer not in V3_LAYER_ORDER
+            and src_layer not in {"adapters", "__init__"}
+        ):
             violations.append(
                 f"{_rel(py_file)}:1: [Principle #1] unregistered top-level layer '{src_layer}' "
-                "-> HOW TO FIX: Place modules inside canonical L0-L6 packages or adapters/."
+                "-> HOW TO FIX: Place modules inside canonical layer packages."
             )
             continue
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
@@ -221,18 +275,19 @@ def test_six_layer_acyclic_dag() -> None:
 
 
 def test_sqlite_driver_confined_to_platform_db() -> None:
-    """Confine `sqlite3` imports strictly to `src/sourdough/platform/db/` (`PRINCIPLES.md` #4)."""
+    """Confine `sqlite3`/`_sqlite3` imports strictly to `platform/db/` and `boundary/db.py`."""
     violations: list[str] = []
     allowed_dir = SRC_ROOT / "platform" / "db"
+    allowed_v3_db = SRC_ROOT / "boundary" / "db.py"
     for py_file in _iter_py_files(SRC_ROOT) + _iter_py_files(EXTERNAL_ROOT):
-        if allowed_dir in py_file.parents:
+        if allowed_dir in py_file.parents or py_file == allowed_v3_db:
             continue
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         for lineno, mod in _extract_imports(tree):
-            if mod == "sqlite3" or mod.startswith("sqlite3."):
+            if mod in {"sqlite3", "_sqlite3"} or mod.startswith(("sqlite3.", "_sqlite3.")):
                 violations.append(
                     f"{_rel(py_file)}:{lineno}: [Principle #4] direct sqlite3 import outside "
-                    "platform/db/ -> HOW TO FIX: Route SQL via CompanyDatabase handles."
+                    "db runtime -> HOW TO FIX: Route SQL via CompanyDatabase handles."
                 )
     assert violations == [], "\n".join(violations)
 
@@ -887,19 +942,80 @@ def _find_subprocess_violations(tree: ast.AST, *, rel_path: str, in_adapters: bo
 
 
 def test_subprocess_confined_to_adapters_and_no_shell_true() -> None:
-    """Confine host subprocess spawning strictly to `adapters/` and forbid shell execution."""
+    """Confine host subprocess spawning strictly to `adapters/` and `boundary/`."""
     violations: list[str] = []
     adapters_dir = SRC_ROOT / "adapters"
+    boundary_dir = SRC_ROOT / "boundary"
     for py_file in _iter_py_files(SRC_ROOT) + _iter_py_files(EXTERNAL_ROOT):
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         violations.extend(
             _find_subprocess_violations(
                 tree,
                 rel_path=_rel(py_file),
-                in_adapters=adapters_dir in py_file.parents,
+                in_adapters=(adapters_dir in py_file.parents or boundary_dir in py_file.parents),
             )
         )
     assert violations == [], "\n".join(violations)
+
+
+def test_v3_glossary_and_schema_parity() -> None:
+    """Verify exact 11-prefix `kernel/ids.py`, 12-table `schema.sql`, and v3 isolation guards."""
+    expected_v3_prefixes = {
+        "company": "cmp",
+        "agent": "agt",
+        "task": "tsk",
+        "trigger": "trg",
+        "session": "ses",
+        "proposal": "prp",
+        "external_action": "act",
+        "finding": "fnd",
+        "connector": "con",
+        "secret": "sec",
+        "audit": "aud",
+    }
+    assert dict(V3_ENTITY_PREFIXES) == expected_v3_prefixes
+    schema_path = SRC_ROOT / "boundary" / "schema.sql"
+    if schema_path.is_file():
+        schema_text = schema_path.read_text(encoding="utf-8")
+        tables = {m.group(1).lower() for m in _CREATE_TABLE_RE.finditer(schema_text)}
+        assert tables == {
+            "company",
+            "agents",
+            "triggers",
+            "tasks",
+            "sessions",
+            "findings",
+            "secrets",
+            "connectors",
+            "external_actions",
+            "proposals",
+            "budget_windows",
+            "audit_log",
+        }
+    # Confirm legacy external/ never imports v3 layers.
+    for py_file in _iter_py_files(EXTERNAL_ROOT):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for _lineno, mod in _extract_imports(tree):
+            if mod.startswith("sourdough."):
+                assert mod.split(".")[1] not in V3_LAYER_ORDER
+
+    # Self-test v3 upward, cross-version, and bare-import rejection.
+    dummy = SRC_ROOT / "kernel" / "fake.py"
+    for src_l, mod, tgt_l in (
+        ("kernel", "sourdough.boundary.db", "boundary"),
+        ("boundary", "sourdough.os.company", "os"),
+        ("os", "sourdough.interface.http_api", "interface"),
+        ("kernel", "sourdough.foundation.ids", "foundation"),
+        ("company", "sourdough.kernel.ids", "kernel"),
+        ("adapters", "sourdough.boundary.db", "boundary"),
+        ("__init__", "sourdough.kernel.ids", "kernel"),
+    ):
+        assert _check_sourdough_layer_target(dummy, src_l, 1, mod, tgt_l) is not None
+    assert _check_layer_import(dummy, "kernel", 1, "sourdough") is not None
+    assert (
+        _check_sourdough_layer_target(dummy, "boundary", 1, "sourdough.kernel.ids", "kernel")
+        is None
+    )
 
 
 def test_subprocess_guard_catches_violations() -> None:
