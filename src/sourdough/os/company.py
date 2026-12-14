@@ -19,7 +19,7 @@ from sourdough.os.briefing import build_briefing
 from sourdough.os.validators import policy_from_mapping, policy_to_json
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 
     from sourdough.boundary.db import CompanyDatabase, ReadSqlTx, SqlTx
     from sourdough.boundary.git_cli import GitWorkspace
@@ -63,9 +63,13 @@ class CompanyService:
         self._pause_hooks: list[PauseKillCallback] = []
         self.hydrate_scrubber()
 
-    def register_pause_hook(self, hook: PauseKillCallback) -> None:
+    def register_pause_hook(self, hook: PauseKillCallback, *, urgent: bool = False) -> None:
         """Register a sync or async kill hook invoked during `0ms` Company Pause."""
-        if hook not in self._pause_hooks:
+        if hook in self._pause_hooks:
+            return
+        if urgent:
+            self._pause_hooks.insert(0, hook)
+        else:
             self._pause_hooks.append(hook)
 
     def hydrate_scrubber(self) -> int:
@@ -354,13 +358,20 @@ class CompanyService:
 
     async def _run_pause_hooks(self, hooks: Sequence[PauseKillCallback]) -> list[str]:
         errs: list[str] = []
+        pending: list[Awaitable[object]] = []
         for hook in hooks:
             try:
                 res = hook()
                 if inspect.isawaitable(res):
-                    await res
+                    pending.append(res)
             except (OSError, TimeoutError, RuntimeError, ValueError) as exc:
                 errs.append(self.scrubber.scrub_text(str(exc)))
+        if pending:
+            errs.extend(
+                self.scrubber.scrub_text(str(outcome))
+                for outcome in await asyncio.gather(*pending, return_exceptions=True)
+                if isinstance(outcome, Exception)
+            )
         return errs
 
     async def pause_company(

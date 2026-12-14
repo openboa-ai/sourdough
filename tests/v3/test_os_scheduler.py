@@ -930,3 +930,235 @@ async def test_scheduler_round2_regressions(tmp_path: pathlib.Path) -> None:
     finally:
         gw.close()
         db.close()
+
+
+async def _assert_shielded_clone_cancel(sched: Scheduler, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from sourdough.os import triggers as tr_mod
+
+    orig_prep = tr_mod.prepare_session_clone_sync
+    in_prep = threading.Event()
+    release_prep = threading.Event()
+    created_clone: list[pathlib.Path] = []
+
+    def _slow_prep(
+        company: CompanyService,
+        *,
+        session_id: str,
+        task_row: dict[str, object],
+        mode: TaskMode,
+    ) -> tuple[pathlib.Path, str]:
+        in_prep.set()
+        release_prep.wait(timeout=5.0)
+        cdir, sha = orig_prep(company, session_id=session_id, task_row=task_row, mode=mode)
+        created_clone.append(cdir)
+        return cdir, sha
+
+    monkeypatch.setattr(tr_mod, "prepare_session_clone_sync", _slow_prep)
+    assert await sched.tick_dispatch() >= 1
+    for _ in range(40):
+        if in_prep.is_set():
+            break
+        await asyncio.sleep(0.02)
+    assert in_prep.is_set()
+    active_sids = sched.active_session_ids()
+    cancel_t = asyncio.create_task(sched.cancel_all_sessions(reason="cancel"))
+    await asyncio.sleep(0.05)
+    release_prep.set()
+    await cancel_t
+    await sched.wait_idle()
+    assert len(created_clone) == len(active_sids)
+    assert all(not c.exists() for c in created_clone)
+
+
+async def test_scheduler_pause_order_multi_budget_clone_cancel_post_submit_and_decision_wip(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pathlib as _pl
+
+    clock = FixedClock(datetime(2026, 6, 15, 11, 0, 0, tzinfo=UTC))
+    ids = Uuid7IdGenerator(clock)
+    db = CompanyDatabase(tmp_path)
+    gw = OutboundGateway(scrubber=SecretScrubber(), is_production=False, allow_dev_loopback=True)
+    try:
+        ws = GitWorkspace(tmp_path)
+        vault = LocalAesGcmSecretStore(tmp_path)
+        scrubber = SecretScrubber()
+        svc = CompanyService(
+            db=db, git_ws=ws, secret_store=vault, scrubber=scrubber, clock=clock, ids=ids
+        )
+        # Register an async pause hook BEFORE ProposalService/Scheduler to prove urgent sync revoke.
+        tokens_revoked_before_async: list[bool] = []
+        mcp_reg = _InMemoryMcpRegistry()
+        llm_proxy = LlmBudgetProxy(secret_store=vault, scrubber=scrubber)
+
+        async def _earlier_async_pause_hook() -> None:
+            tokens_revoked_before_async.append(len(mcp_reg.active) == 0)
+            await asyncio.sleep(0.02)
+
+        svc.register_pause_hook(_earlier_async_pause_hook)
+        sandbox = _LocalSubprocessSandbox()
+        gate = MergeGate(company=svc, sandbox=sandbox)
+        props = ProposalService(company=svc, merge_gate=gate, egress=gw)
+        await svc.init_company(
+            name="Regress Co",
+            charter_md="# Regress Co\n",
+            policy={
+                "daily_budget_micros": 100_000,
+                "monthly_budget_micros": 500_000,
+                "max_concurrent_sessions": 4,
+            },
+        )
+        ag1 = svc.create_agent(
+            slug="a1", name="A1", harness="scripted", model="m1", writable_path_globs=("src/**",)
+        )
+        ag2 = svc.create_agent(
+            slug="a2", name="A2", harness="scripted", model="m1", writable_path_globs=("src/**",)
+        )
+        a1_id, a2_id = str(ag1["agent_id"]), str(ag2["agent_id"])
+
+        mode_box = ["decision_wip"]
+        started_sids: list[str] = []
+        both_started = asyncio.Event()
+        second_saw_wip: list[bool] = []
+        hold_ev = asyncio.Event()
+
+        async def _handler(req: WorkerSessionRequest) -> WorkerSessionResult:
+            started_sids.append(req.session_id)
+            cdir = _pl.Path(req.clone_dir)
+            if mode_box[0] == "decision_wip":
+                if len(started_sids) == 1:
+                    (cdir / "src").mkdir(exist_ok=True)
+                    (cdir / "src" / "wip.txt").write_text(
+                        "saved before decision\n", encoding="utf-8"
+                    )
+                    dec = props.request_decision(
+                        session_id=req.session_id,
+                        task_id=req.task_id,
+                        agent_id=req.agent_id,
+                        title="Approve WIP direction",
+                        summary="Proceed?",
+                    )
+                    # Founder approves BEFORE worker exits -> task is already 'queued'!
+                    await props.resolve_proposal(
+                        proposal_id=str(dec["proposal_id"]),
+                        action="approve",
+                        expected_payload_sha256=str(dec["payload_sha256"]),
+                    )
+                    return WorkerSessionResult(exit_code=0, summary="waiting after decision")
+                second_saw_wip.append((cdir / "src" / "wip.txt").is_file())
+                (cdir / "src" / "done.txt").write_text("ok\n", encoding="utf-8")
+                res = await gate.submit_from_worker(
+                    session_id=req.session_id,
+                    task_id=req.task_id,
+                    clone_dir=cdir,
+                    summary="finish wip",
+                    expected_update_seq=1,
+                )
+                assert res.status == "merged"
+                # 4. Post-submit proxy metering while session is still active!
+                sched.record_proxy_usage(
+                    req.session_id,
+                    ProxyUsage(
+                        input_tokens=500,
+                        cached_input_tokens=0,
+                        cache_creation_input_tokens=0,
+                        output_tokens=100,
+                        cost_micros=25_000,
+                        cost_basis="exact_proxy",
+                    ),
+                )
+                return WorkerSessionResult(exit_code=0, summary="done after post-submit call")
+            if mode_box[0] == "multi_budget":
+                if len(started_sids) >= 2:
+                    both_started.set()
+                await hold_ev.wait()
+                return WorkerSessionResult(exit_code=0, summary="unblocked")
+            await hold_ev.wait()
+            return WorkerSessionResult(exit_code=0, summary="paused")
+
+        worker = ScriptedWorker(_handler, scrubber=scrubber)
+        sched = Scheduler(
+            company=svc,
+            merge_gate=gate,
+            proposals=props,
+            sandbox=sandbox,
+            worker_factory=lambda _h: worker,
+            mcp_registry=mcp_reg,
+            mcp_url="http://127.0.0.1:9999/mcp",
+            llm_proxy=llm_proxy,
+            llm_proxy_base_url="http://127.0.0.1:9999",
+        )
+        # 5 + 4: Decision WIP preserved across early approval + post-submit proxy usage metered.
+        now = now_utc_str(clock)
+        with db.write_tx() as tx:
+            tx.execute(
+                "INSERT INTO tasks (task_id, agent_id, mode, priority, depth, title, instructions, "
+                "status, created_at, updated_at) "
+                "VALUES ('tsk_wip', ?, 'standard', 1, 0, 'WIP', 'Do', 'queued', ?, ?)",
+                (a1_id, now, now),
+            )
+        assert await sched.tick_dispatch() == 1
+        await sched.wait_idle()
+        assert await sched.tick_dispatch() == 1
+        await sched.wait_idle()
+        assert second_saw_wip == [True]
+        with db.read_tx() as rtx:
+            s2 = rtx.fetchone(
+                "SELECT cost_micros, cost_basis FROM sessions WHERE session_id = ?",
+                (started_sids[1],),
+            )
+        assert s2 is not None
+        assert s2["cost_micros"] == 25_000
+        assert s2["cost_basis"] == "exact_proxy"
+
+        # 2: Company budget exhaustion cancels BOTH concurrent active sessions across agents!
+        mode_box[0] = "multi_budget"
+        started_sids.clear()
+        with db.write_tx() as tx:
+            for tid, aid in (("tsk_b1", a1_id), ("tsk_b2", a2_id)):
+                tx.execute(
+                    "INSERT INTO tasks (task_id, agent_id, mode, priority, depth, title, "
+                    "instructions, status, created_at, updated_at) "
+                    "VALUES (?, ?, 'standard', 1, 0, 'B', 'Run', 'queued', ?, ?)",
+                    (tid, aid, now, now),
+                )
+        assert await sched.tick_dispatch() == 2
+        await asyncio.wait_for(both_started.wait(), timeout=5.0)
+        assert len(sched.active_session_ids()) == 2
+        sched.record_proxy_usage(
+            started_sids[0],
+            ProxyUsage(
+                input_tokens=1000,
+                cached_input_tokens=0,
+                cache_creation_input_tokens=0,
+                output_tokens=500,
+                cost_micros=90_000,
+                cost_basis="exact_proxy",
+            ),
+        )
+        await sched.wait_idle()
+        assert sched.active_session_ids() == ()
+        assert mcp_reg.active == {}
+
+        # 1: Synchronous token revocation runs BEFORE earlier-registered async pause hooks!
+        svc.update_policy({"daily_budget_micros": 1_000_000, "monthly_budget_micros": 5_000_000})
+        mode_box[0] = "pause_order"
+        started_sids.clear()
+        assert await sched.tick_dispatch() >= 1
+        for _ in range(40):
+            if mcp_reg.active:
+                break
+            await asyncio.sleep(0.02)
+        assert len(mcp_reg.active) >= 1
+        await svc.pause_company(reason="Urgent order check")
+        assert tokens_revoked_before_async == [True]
+        await svc.resume_company()
+
+        # 3: Shielded clone preparation awaits thread and cleans up clone dir on mid-prep cancel.
+        await _assert_shielded_clone_cancel(sched, monkeypatch)
+    finally:
+        gw.close()
+        db.close()
