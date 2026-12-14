@@ -341,6 +341,19 @@ def normalize_http_path(raw_path: str) -> str:
     return f"{base}/" if (decoded.endswith("/") and base != "/") else base
 
 
+def _rule_matches_path(norm_path: str, stripped_path: str, rule: ConnectorOperationRule) -> bool:
+    if not rule.path_globs:
+        return True
+    is_elevated = rule.action_risk != "read" or rule.requires_approval
+    candidates = (norm_path, stripped_path) if is_elevated else (norm_path,)
+    for raw_p in rule.path_globs:
+        norm_p = _normalize_http_path_glob(raw_p)
+        pats = (norm_p, "/" if norm_p == "/" else norm_p.rstrip("/")) if is_elevated else (norm_p,)
+        if any(fnmatch.fnmatchcase(cand, pat) for cand in candidates for pat in pats):
+            return True
+    return False
+
+
 def classify_connector_operation(
     *,
     connector_kind: str,
@@ -364,14 +377,7 @@ def classify_connector_operation(
         if rule.tool_names or (not rule.methods and not rule.path_globs):
             continue
         method_ok = not rule.methods or upper_method in {m.strip().upper() for m in rule.methods}
-        is_elevated = rule.action_risk != "read" or rule.requires_approval
-        candidates = (norm_path, stripped_path) if is_elevated else (norm_path,)
-        path_ok = not rule.path_globs or any(
-            fnmatch.fnmatchcase(cand, _normalize_http_path_glob(p))
-            for p in rule.path_globs
-            for cand in candidates
-        )
-        if method_ok and path_ok:
+        if method_ok and _rule_matches_path(norm_path, stripped_path, rule):
             return rule.action_risk, rule.requires_approval, rule.amount_field
     if upper_method in {"GET", "HEAD"}:
         return "read", False, None

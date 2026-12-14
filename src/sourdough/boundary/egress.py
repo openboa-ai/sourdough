@@ -514,7 +514,7 @@ class OutboundGateway:
         if base_path and norm_path == "/":
             full_path = base_path
         elif base_path:
-            full_path = f"{base_path}{norm_path}"
+            full_path = f"{base_path.rstrip('/')}{norm_path}"
         else:
             full_path = norm_path
         pinned_ip = (
