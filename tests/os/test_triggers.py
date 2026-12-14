@@ -9,22 +9,25 @@ import time
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
 
+import pytest
+
 from sourdough.boundary.db import CompanyDatabase
 from sourdough.boundary.git_cli import GitWorkspace
 from sourdough.boundary.secrets import LocalAesGcmSecretStore, SecretScrubber
 from sourdough.kernel.clock import FixedClock, now_utc_str
+from sourdough.kernel.errors import ValidationError
 from sourdough.kernel.ids import Uuid7IdGenerator
+from sourdough.kernel.policy import canonical_ascii_host
 from sourdough.kernel.types import SandboxCommandResult
 from sourdough.os.company import CompanyService
 from sourdough.os.session_ops import should_checkpoint_standard_tx
 from sourdough.os.tasks import has_required_finding_tx, wake_ready_parents
 from sourdough.os.triggers import TriggerEvaluator, compute_next_cron_utc
+from sourdough.os.validators import validate_cron_min_interval
 
 if TYPE_CHECKING:
     import pathlib
     from collections.abc import Mapping, Sequence
-
-    import pytest
 
 
 class _StubSandbox:
@@ -308,3 +311,17 @@ async def test_trigger_evaluator_pagination_overlap_circuit_breaker_and_pause(
         assert bt["base_sha"] is None
     finally:
         db.close()
+
+
+def test_cron_min_interval_and_canonical_host_edge_cases() -> None:
+    # Regression: cross-midnight 60s gap hidden past 2,000 samples must be rejected.
+    with pytest.raises(ValidationError) as exc_info:
+        validate_cron_min_interval("0-50/5,59 0-20/2,23 15 * 1,3,5", 300)
+    assert exc_info.value.code == "trigger_interval_too_short"
+    # Regression: 28-year Gregorian cron (2044 -> 2072) must succeed.
+    validate_cron_min_interval("0 0 * 2 MON#5", 300)
+
+    assert canonical_ascii_host("[0:0:0:0:0:0:0:1]") == "::1"
+    for bad in ("fe80::1%eth0", "api.example.com..", "bad_host/path", "host\\x"):
+        with pytest.raises(ValidationError):
+            canonical_ascii_host(bad)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import ipaddress
 import posixpath
 import re
 import urllib.parse
@@ -14,7 +15,12 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic import ValidationError as PydanticValidationError
 
-from sourdough.kernel.errors import ValidationError, format_pydantic_errors
+from sourdough.kernel.errors import (
+    ForbiddenError,
+    PolicyDeniedError,
+    ValidationError,
+    format_pydantic_errors,
+)
 from sourdough.kernel.ids import canonical_json_sha256
 from sourdough.kernel.types import (
     ActionRisk,
@@ -37,6 +43,7 @@ BUILTIN_PROTECTED_PATH_GLOBS: Final[tuple[str, ...]] = (
 _MAX_CHECK_TIMEOUT_SECONDS: Final[int] = 900
 _MAX_CHECKS_COUNT: Final[int] = 32
 _SKILL_SLUG_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*\Z")
+_HOST_LABEL_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 _MAX_SKILL_SLUG_LEN: Final[int] = 64
 _MAX_SKILL_DESC_LEN: Final[int] = 1024
 FORBIDDEN_HTTP_PCT_TOKENS: Final[tuple[str, ...]] = (
@@ -314,16 +321,113 @@ def evaluate_external_action_policy(
     return PolicyEvaluation(allowed=True)
 
 
+def _has_ascii_ctl(text: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+
+
+def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        return None
+
+
+def canonical_ascii_host(raw_host: str) -> str:
+    """Canonicalize a hostname (IDNA ASCII) or IP literal, rejecting malformed/zone-ID inputs."""
+    clean = raw_host.strip().lower()
+    if clean.startswith("[") and clean.endswith("]"):
+        clean = clean[1:-1]
+    else:
+        clean = clean.removesuffix(".")
+    if not clean or len(clean) > 253 or _has_ascii_ctl(clean) or any(ch.isspace() for ch in clean):
+        raise ValidationError("invalid_url", f"Invalid hostname: {raw_host!r}")
+    if (addr := _parse_ip_literal(clean)) is not None:
+        if isinstance(addr, ipaddress.IPv6Address) and addr.scope_id is not None:
+            raise ValidationError("invalid_url", f"IPv6 zone ID rejected: {raw_host!r}")
+        return str(addr)
+    try:
+        ascii_host = clean.encode("idna").decode("ascii")
+    except UnicodeError as exc:
+        raise ValidationError("invalid_url", f"Invalid IDN hostname: {raw_host!r}") from exc
+    labels = ascii_host.split(".")
+    if (
+        not ascii_host
+        or len(ascii_host) > 253
+        or any(not _HOST_LABEL_RE.fullmatch(x) for x in labels)
+    ):
+        raise ValidationError("invalid_url", f"Malformed hostname: {raw_host!r}")
+    return ascii_host
+
+
+def parse_connector_base_url(base_url: str) -> tuple[str, str, int, str]:
+    """Parse and validate a connector `base_url` into `(scheme, ascii_host, port, base_path)`."""
+    if _has_ascii_ctl(base_url):
+        raise ValidationError("invalid_url", "Connector base_url contains control characters.")
+    clean = base_url.strip()
+    if any(ch.isspace() for ch in clean) or "?" in clean or "#" in clean:
+        raise ValidationError("invalid_url", "Connector base_url must not contain spaces/?/#.")
+    parsed = urllib.parse.urlsplit(clean)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"https", "http"}:
+        raise ForbiddenError("ssrf_scheme_denied", f"Outbound scheme '{scheme}' is forbidden.")
+    if parsed.username is not None or parsed.password is not None:
+        raise ForbiddenError("ssrf_userinfo_denied", "URL userinfo credentials are forbidden.")
+    if not parsed.hostname:
+        raise ValidationError("invalid_url", "Connector base_url must have a valid hostname.")
+    host = canonical_ascii_host(parsed.hostname)
+    try:
+        raw_port = parsed.port
+    except ValueError as exc:
+        raise ValidationError("invalid_url", "Connector base_url has invalid port.") from exc
+    if raw_port is not None and not (1 <= raw_port <= 65535):
+        raise ValidationError("invalid_url", f"Connector base_url port out of range: {raw_port}.")
+    port = raw_port if raw_port is not None else (443 if scheme == "https" else 80)
+    raw_path = parsed.path
+    base_path = "" if raw_path in {"", "/"} else normalize_http_path(raw_path)
+    return scheme, host, port, base_path
+
+
 def normalize_http_path_glob(raw_pattern: str) -> str:
     """Normalize a server-owned HTTP path glob preserving trailing-slash shape."""
     pat = raw_pattern.strip()
-    if not pat.startswith("/") or "\x00" in pat or "\\" in pat or "/../" in f"{pat}/":
+    if not pat.startswith("/") or _has_ascii_ctl(pat) or "\\" in pat or "/../" in f"{pat}/":
         raise ValidationError("invalid_http_path", f"Invalid HTTP path glob: {raw_pattern!r}")
+    if pat.endswith("/**"):
+        pat = f"{pat[:-3].rstrip('/')}/*"
     collapsed = posixpath.normpath(pat)
     while collapsed.startswith("//"):
         collapsed = collapsed[1:]
     base = "/" if collapsed in {"", "/"} else collapsed.rstrip("/")
     return f"{base}/" if (pat.endswith("/") and base != "/") else base
+
+
+def validate_http_allowlist(
+    *,
+    method: str,
+    req_path: str,
+    allowed_methods: Sequence[str],
+    allowed_paths: Sequence[str],
+) -> tuple[str, str, str]:
+    """Validate `(method, req_path)` against allowlists -> `(METHOD, norm_path, query)`."""
+    upper_method = method.strip().upper()
+    if upper_method not in {m.strip().upper() for m in allowed_methods}:
+        raise PolicyDeniedError("method_not_allowlisted", f"Method '{upper_method}' denied.")
+    if (
+        not req_path
+        or _has_ascii_ctl(req_path)
+        or "#" in req_path
+        or any(ch.isspace() for ch in req_path)
+    ):
+        raise ValidationError("invalid_http_path", "Request path contains forbidden chars.")
+    raw_part, _, query = req_path.partition("?")
+    norm_path = normalize_http_path(raw_part)
+    if not any(
+        fnmatch.fnmatchcase(norm_path, normalize_http_path_glob(p))
+        for p in allowed_paths
+        if p.strip()
+    ):
+        raise PolicyDeniedError("path_not_allowlisted", f"Path '{norm_path}' denied.")
+    return upper_method, norm_path, query
 
 
 def normalize_http_path(raw_path: str) -> str:

@@ -101,7 +101,11 @@ def paper_venue() -> Iterator[tuple[str, list[dict[str, object]]]]:
                         {
                             "jsonrpc": "2.0",
                             "id": req.get("id"),
-                            "result": {"protocolVersion": "2025-03-26"},
+                            "result": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": {},
+                                "serverInfo": {"name": "paper-venue", "version": "1.0"},
+                            },
                         }
                     ).encode()
                     self.send_response(200)

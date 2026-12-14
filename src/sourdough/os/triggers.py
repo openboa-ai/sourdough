@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final
+
+from cronsim import CronSim, CronSimError
 
 from sourdough.kernel.clock import format_utc, parse_utc
 from sourdough.kernel.errors import ConflictError, NotFoundError, SourdoughError, ValidationError
@@ -17,8 +19,6 @@ from sourdough.os.session_ops import (
 )
 from sourdough.os.tasks import coerce_task_mode, insert_task_tx
 from sourdough.os.validators import (
-    cron_matches_date,
-    parse_cron_field,
     policy_from_mapping,
     require_row,
     validate_page_bounds,
@@ -34,47 +34,20 @@ if TYPE_CHECKING:
 
 TRIGGER_CIRCUIT_THRESHOLD: Final[int] = 3
 _PRECHECK_TIMEOUT_SECONDS: Final[int] = 30
-_MAX_CRON_SEARCH_DAYS: Final[int] = 10_600
 
 
 def compute_next_cron_utc(expr: str, after_utc: datetime) -> datetime:
     """Compute the earliest strictly-future UTC timestamp matching 5-field Vixie cron `expr`."""
-    parts = expr.strip().split()
-    if len(parts) != 5:
+    clean = expr.strip()
+    if not clean or len(clean) > 256 or len(clean.split()) != 5:
         raise ValidationError("invalid_schedule", f"Expected 5-field cron expression: {expr!r}")
-    minutes = parse_cron_field(parts[0], 0, 59)
-    hours = parse_cron_field(parts[1], 0, 23)
-    doms = frozenset(parse_cron_field(parts[2], 1, 31))
-    months = frozenset(parse_cron_field(parts[3], 1, 12))
-    dows = frozenset(parse_cron_field(parts[4], 0, 7, wrap_sunday=True))
-    dom_restricted, dow_restricted = parts[2] != "*", parts[4] != "*"
-    cursor = after_utc.astimezone(UTC).replace(second=0, microsecond=0) + timedelta(minutes=1)
-    start_date = cursor.date()
-    start_slot = cursor.hour * 60 + cursor.minute
-    day_slots = tuple(h * 60 + m for h in hours for m in minutes)
-    for offset in range(_MAX_CRON_SEARCH_DAYS):
-        cand_date = date.fromordinal(start_date.toordinal() + offset)
-        if not cron_matches_date(
-            cand_date,
-            doms=doms,
-            months=months,
-            dows=dows,
-            dom_restricted=dom_restricted,
-            dow_restricted=dow_restricted,
-        ):
-            continue
-        min_slot = start_slot if offset == 0 else 0
-        for slot in day_slots:
-            if slot >= min_slot:
-                return datetime(
-                    cand_date.year,
-                    cand_date.month,
-                    cand_date.day,
-                    slot // 60,
-                    slot % 60,
-                    tzinfo=UTC,
-                )
-    raise ValidationError("invalid_schedule", f"Cron expression never matches: {expr!r}")
+    anchor = after_utc.astimezone(UTC).replace(second=0, microsecond=0)
+    try:
+        return next(CronSim(clean, anchor)).astimezone(UTC)
+    except (CronSimError, StopIteration) as exc:
+        raise ValidationError(
+            "invalid_schedule", f"Cron expression never matches: {expr!r}"
+        ) from exc
 
 
 def list_triggers(
