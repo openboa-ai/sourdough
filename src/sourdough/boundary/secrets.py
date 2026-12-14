@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
+import fcntl
 import json
 import os
 import re
@@ -21,7 +22,7 @@ from sourdough.kernel.errors import InvariantError, NotFoundError, ValidationErr
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Iterator
 
 REDACTED_TOKEN: Final[str] = "[REDACTED:secret]"
 _REDACTED_BYTES: Final[bytes] = REDACTED_TOKEN.encode("ascii")
@@ -139,9 +140,12 @@ def _expand_secret_variants(secret: str) -> tuple[str, ...]:
         if encoded != secret:
             variants.add(encoded)
             variants.add(_PCT_HEX_RE.sub(lambda m: m.group(0).lower(), encoded))
-    escaped = json.dumps(secret, ensure_ascii=True)[1:-1]
-    if escaped != secret:
-        variants.add(escaped)
+    for ensure_ascii in (True, False):
+        escaped = json.dumps(secret, ensure_ascii=ensure_ascii)[1:-1]
+        if escaped != secret:
+            variants.add(escaped)
+        if "/" in escaped:
+            variants.add(escaped.replace("/", r"\/"))
     raw_bytes = secret.encode("utf-8")
     for encoder in (base64.b64encode, base64.urlsafe_b64encode):
         b64 = encoder(raw_bytes).decode("ascii")
@@ -161,7 +165,24 @@ class LocalAesGcmSecretStore:
         self._company_dir = company_dir.resolve()
         self._key_path = self._company_dir / "vault.key"
         self._enc_path = self._company_dir / "vault.enc"
+        self._lock_path = self._company_dir / "vault.lock"
         self._lock = threading.RLock()
+
+    @contextlib.contextmanager
+    def _vault_lock(self) -> Iterator[None]:
+        """Serialize vault operations across threads, instances, and processes via `vault.lock`."""
+        with self._lock:
+            self._company_dir.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(self._lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
     def _read_existing_key(self) -> bytes | None:
         raw = _read_regular_nofollow(self._key_path, require_0600=True)
@@ -222,7 +243,7 @@ class LocalAesGcmSecretStore:
         """Encrypt `plaintext` with AAD bound to `store_ref` and persist atomically."""
         if not store_ref or "\x00" in store_ref:
             raise ValidationError("invalid_store_ref", "Secret store_ref must be non-empty.")
-        with self._lock:
+        with self._vault_lock():
             vault = self._load_map()
             key = self._load_or_create_key(existing_vault=vault)
             nonce = os.urandom(12)
@@ -235,7 +256,7 @@ class LocalAesGcmSecretStore:
 
     def get(self, store_ref: str) -> str:
         """Decrypt and return `plaintext` in server memory strictly for outbound injection."""
-        with self._lock:
+        with self._vault_lock():
             vault = self._load_map()
             key = self._read_existing_key()
             if key is None:
@@ -266,7 +287,7 @@ class LocalAesGcmSecretStore:
 
     def delete(self, store_ref: str) -> bool:
         """Idempotently delete encrypted payload for `store_ref`."""
-        with self._lock:
+        with self._vault_lock():
             vault = self._load_map()
             if store_ref not in vault:
                 return False
@@ -276,7 +297,7 @@ class LocalAesGcmSecretStore:
 
     def list_refs(self) -> tuple[str, ...]:
         """Return sorted encrypted secret references currently stored on disk."""
-        with self._lock:
+        with self._vault_lock():
             return tuple(sorted(self._load_map()))
 
 

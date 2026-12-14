@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import json
 import sqlite3
 from typing import TYPE_CHECKING
 
@@ -173,3 +175,23 @@ def test_secret_store_aes_gcm_and_scrubber(tmp_path: pathlib.Path) -> None:
     assert "my-top-secret-token+123" not in scrubbed
     assert "sk-ant-abcdef1234567890" not in scrubbed
     assert REDACTED_TOKEN in scrubbed
+
+    # Non-ASCII JSON-escaped variants (`ensure_ascii=False`) are detected and scrubbed.
+    uni_secret = '키"secret/값'
+    scrubber.register(uni_secret)
+    uni_json = json.dumps({"s": uni_secret}, ensure_ascii=False)
+    assert scrubber.contains_secret(uni_json)
+    assert uni_secret not in scrubber.scrub_text(uni_json)
+    assert not scrubber.contains_secret(scrubber.scrub_text(uni_json))
+
+    # Concurrent updates across separate store instances serialize via vault.lock without lost keys.
+    s1 = LocalAesGcmSecretStore(tmp_path / "company")
+    s2 = LocalAesGcmSecretStore(tmp_path / "company")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(s1.put, "sec_a:v1", "alpha-secret-val")
+        f2 = pool.submit(s2.put, "sec_b:v1", "beta-secret-val")
+        f1.result()
+        f2.result()
+    assert s1.list_refs() == ("sec_a:v1", "sec_b:v1")
+    assert s2.get("sec_a:v1") == "alpha-secret-val"
+    assert s1.get("sec_b:v1") == "beta-secret-val"
