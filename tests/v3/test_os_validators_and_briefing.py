@@ -38,9 +38,16 @@ def test_validators_cron_timer_connector_and_policy_guards() -> None:
     with pytest.raises(ValidationError):
         policy_from_mapping({"typo_budget": 1})
 
-    # Strict 5-field cron expansion catches range, wrap-around, and malformed tokens.
+    # Strict 5-field cron expansion catches range, wrap-around, calendar-aware gaps, and bad tokens.
     validate_cron_min_interval("*/5 * * * *", 300)
     validate_cron_min_interval("0 */2 * * *", 3600)
+    # Calendar-restricted schedules honor actual matching day gaps instead of 24h wrap.
+    validate_cron_min_interval("0 0,23 * * 1", 7200)
+    validate_cron_min_interval("0 9 * * 1", 86400 * 3)
+    with pytest.raises(ValidationError):
+        validate_cron_min_interval("0 0,23 * * 1,2", 7200)
+    with pytest.raises(ValidationError):
+        validate_cron_min_interval("0 0 31 2 *", 300)
     for bad in ("0-59 * * * *", "0,59 * * * *", "99 99 99 99 99", "*** /// --- * *"):
         with pytest.raises(ValidationError):
             validate_cron_min_interval(bad, 300)
@@ -76,6 +83,10 @@ def test_validators_cron_timer_connector_and_policy_guards() -> None:
     with pytest.raises(ValidationError):
         validate_auth_injection(
             {"kind": "bearer", "value": "leaked"}, has_secret=True, scrubber=scrubber
+        )
+    with pytest.raises(ValidationError):
+        validate_auth_injection(
+            {"kind": "query", "param": "api_key"}, has_secret=True, scrubber=scrubber
         )
 
 
@@ -119,7 +130,7 @@ def test_briefing_presence_and_git_cli_cas_and_check_pinning(tmp_path: pathlib.P
             tx.execute(
                 "INSERT INTO findings (finding_id, severity, title, summary, status, "
                 "created_at, updated_at) VALUES ('fnd_crit', 'critical', 'C', 'S', 'open', ?, ?)",
-                (now, now),
+                ("2026-06-01T11:00:00.000000Z", now),
             )
             for idx in range(55):
                 tx.execute(
@@ -127,7 +138,48 @@ def test_briefing_presence_and_git_cli_cas_and_check_pinning(tmp_path: pathlib.P
                     "created_at, updated_at) VALUES (?, 'info', 'N', 'S', 'open', ?, ?)",
                     (f"fnd_{idx}", now, now),
                 )
-        assert build_briefing(db, clock)["presence"] == "waiting_on_you"
+        brief = build_briefing(db, clock)
+        assert brief["presence"] == "waiting_on_you"
+        assert brief["truncated"] == {
+            "pending_proposals": False,
+            "recent_merges": False,
+            "open_findings": True,
+        }
+        totals = brief["totals"]
+        assert isinstance(totals, dict)
+        assert totals["open_findings"] == 56
+        assert totals["open_critical_findings"] == 1
+        findings_page1 = brief["open_findings"]
+        assert isinstance(findings_page1, list)
+        assert len(findings_page1) == 50
+        assert findings_page1[0]["finding_id"] == "fnd_crit"
+        page2 = build_briefing(db, clock, open_findings_limit=50, open_findings_offset=50)
+        findings_page2 = page2["open_findings"]
+        assert isinstance(findings_page2, list)
+        assert len(findings_page2) == 6
+        assert page2["truncated"] == {
+            "pending_proposals": False,
+            "recent_merges": False,
+            "open_findings": False,
+        }
+
+        # Tasks stranded on a paused agent must elevate Presence to waiting_on_you.
+        with db.write_tx() as tx:
+            tx.execute("DELETE FROM findings")
+            tx.execute("DELETE FROM proposals")
+            tx.execute("DELETE FROM tasks")
+            tx.execute("UPDATE agents SET status = 'paused' WHERE agent_id = 'agt_1'")
+            tx.execute(
+                "INSERT INTO tasks (task_id, agent_id, mode, priority, depth, title, "
+                "instructions, status, created_at, updated_at) "
+                "VALUES ('tsk_stranded', 'agt_1', 'standard', 2, 0, 'S', 'I', 'queued', ?, ?)",
+                (now, now),
+            )
+        stranded_brief = build_briefing(db, clock)
+        assert stranded_brief["presence"] == "waiting_on_you"
+        stranded_totals = stranded_brief["totals"]
+        assert isinstance(stranded_totals, dict)
+        assert stranded_totals["stranded_paused_agent_tasks"] == 1
     finally:
         db.close()
 

@@ -8,7 +8,7 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import asdict
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Final
 
 from sourdough.kernel.clock import parse_utc
@@ -207,23 +207,85 @@ def parse_cron_field(field: str, lo: int, hi: int, *, wrap_sunday: bool = False)
     return tuple(sorted(vals))
 
 
+_CRON_CYCLE_START_ORD: Final[int] = date(2024, 1, 1).toordinal()
+_CRON_CYCLE_END_ORD: Final[int] = date(2052, 12, 31).toordinal()
+
+
+def cron_matches_date(
+    day: date,
+    *,
+    doms: frozenset[int],
+    months: frozenset[int],
+    dows: frozenset[int],
+    dom_restricted: bool,
+    dow_restricted: bool,
+) -> bool:
+    """Return whether `day` satisfies standard 5-field Vixie cron calendar fields."""
+    if day.month not in months:
+        return False
+    cron_dow = (day.weekday() + 1) % 7
+    if dom_restricted and dow_restricted:
+        return (day.day in doms) or (cron_dow in dows)
+    return (day.day in doms) and (cron_dow in dows)
+
+
+def _min_cron_day_gap(
+    doms: frozenset[int],
+    months: frozenset[int],
+    dows: frozenset[int],
+    *,
+    dom_restricted: bool,
+    dow_restricted: bool,
+) -> int | None:
+    prev_ord: int | None = None
+    min_gap: int | None = None
+    for ordinal in range(_CRON_CYCLE_START_ORD, _CRON_CYCLE_END_ORD + 1):
+        day = date.fromordinal(ordinal)
+        if not cron_matches_date(
+            day,
+            doms=doms,
+            months=months,
+            dows=dows,
+            dom_restricted=dom_restricted,
+            dow_restricted=dow_restricted,
+        ):
+            continue
+        if prev_ord is not None:
+            gap = ordinal - prev_ord
+            if min_gap is None or gap < min_gap:
+                min_gap = gap
+                if min_gap == 1:
+                    return 1
+        prev_ord = ordinal
+    return min_gap
+
+
 def validate_cron_min_interval(expr: str, min_interval_seconds: int) -> None:
-    """Strictly expand all 5 cron fields and enforce minimum inter-fire cadence."""
+    """Strictly expand all 5 cron fields and enforce minimum calendar-aware cadence."""
     parts = expr.strip().split()
     if len(parts) != 5:
         raise ValidationError("invalid_schedule", f"Expected 5-field cron expression: {expr!r}")
     minutes = parse_cron_field(parts[0], 0, 59)
     hours = parse_cron_field(parts[1], 0, 23)
-    parse_cron_field(parts[2], 1, 31)
-    parse_cron_field(parts[3], 1, 12)
-    parse_cron_field(parts[4], 0, 7, wrap_sunday=True)
+    doms = frozenset(parse_cron_field(parts[2], 1, 31))
+    months = frozenset(parse_cron_field(parts[3], 1, 12))
+    dows = frozenset(parse_cron_field(parts[4], 0, 7, wrap_sunday=True))
+    min_day_gap = _min_cron_day_gap(
+        doms,
+        months,
+        dows,
+        dom_restricted=parts[2] != "*",
+        dow_restricted=parts[4] != "*",
+    )
+    if min_day_gap is None:
+        raise ValidationError(
+            "invalid_schedule", f"Cron expression never matches a calendar date: {expr!r}"
+        )
     day_slots = [h * 60 + m for h in hours for m in minutes]
+    candidates = [min_day_gap * 1440 - day_slots[-1] + day_slots[0]]
     if len(day_slots) >= 2:
-        gaps = [b - a for a, b in itertools.pairwise(day_slots)]
-        gaps.append(1440 - day_slots[-1] + day_slots[0])
-        min_minutes = min(gaps)
-    else:
-        min_minutes = 1440
+        candidates.extend(b - a for a, b in itertools.pairwise(day_slots))
+    min_minutes = min(candidates)
     if min_minutes * 60 < min_interval_seconds:
         raise ValidationError(
             "trigger_interval_too_short",
@@ -387,20 +449,6 @@ def _validate_header_auth(
     return out
 
 
-def _validate_query_auth(auth: Mapping[str, object]) -> dict[str, object]:
-    if set(auth) != {"kind", "param"}:
-        raise ValidationError("invalid_auth_injection", "query auth requires {'kind','param'}.")
-    param = auth.get("param")
-    if (
-        not isinstance(param, str)
-        or not param.strip()
-        or has_ctl(param)
-        or any(c.isspace() or c in {"&", "=", "#", "?"} for c in param)
-    ):
-        raise ValidationError("invalid_auth_injection", "Invalid auth query param name.")
-    return {"kind": "query", "param": param.strip()}
-
-
 def validate_auth_injection(
     auth: Mapping[str, object] | None, *, has_secret: bool, scrubber: SecretScrubber
 ) -> dict[str, object]:
@@ -418,6 +466,4 @@ def validate_auth_injection(
         return _validate_basic_auth(auth, scrubber)
     if kind == "header":
         return _validate_header_auth(auth, scrubber)
-    if kind == "query":
-        return _validate_query_auth(auth)
     raise ValidationError("invalid_auth_injection", f"Unsupported auth_injection kind: {kind!r}")
