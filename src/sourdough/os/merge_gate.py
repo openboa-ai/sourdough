@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from sourdough.os.company import CompanyService
 
 _MAX_CHECK_DIAG_CHARS: Final[int] = 8192
-
 SubmitOutcome = Literal[
     "merged",
     "rejected",
@@ -72,15 +71,33 @@ class _PublishReq:
     proposal_id: str | None = None
 
 
+def _fail(name: str, stderr: str) -> dict[str, object]:
+    return {"name": name, "passed": False, "stderr": stderr}
+
+
 def _reject(
-    name: str, stderr: str, message: str, *, checked_sha: str | None = None
+    name: str, stderr: str, message: str, checked_sha: str | None = None
 ) -> MergeGateResult:
     return MergeGateResult(
-        status="rejected",
-        checked_sha=checked_sha,
-        failed_checks=({"name": name, "passed": False, "stderr": stderr},),
-        message=message,
+        "rejected", checked_sha, failed_checks=(_fail(name, stderr),), message=message
     )
+
+
+def _reject_many(
+    checks: Sequence[dict[str, object]], message: str, checked_sha: str
+) -> MergeGateResult:
+    return MergeGateResult("rejected", checked_sha, failed_checks=tuple(checks), message=message)
+
+
+def _undo_body(
+    task_id: str, rev_sha: object, undone_at: object, *, already: bool
+) -> dict[str, object]:
+    return {
+        "task_id": task_id,
+        "reverted_sha": rev_sha,
+        "undone_at": undone_at,
+        "already_undone": already,
+    }
 
 
 class MergeGate:
@@ -119,6 +136,8 @@ class MergeGate:
         task = tx.fetchone("SELECT * FROM tasks WHERE task_id = ?", (task_id,))
         if task is None or task["status"] != "running":
             raise ConflictError("task_not_running", "Task is not running.")
+        if task["pending_merge_id"] is not None:
+            raise ConflictError("merge_in_flight", "Task has an unrecovered pending merge intent.")
         if task["mode"] != "standard":
             raise ValidationError("submit_forbidden_mode", "Only standard tasks may submit.")
         agent = self._require_active_agent(tx, str(task["agent_id"]))
@@ -168,6 +187,8 @@ class MergeGate:
         task = tx.fetchone("SELECT * FROM tasks WHERE task_id = ?", (task_id,))
         if task is None or task["status"] != "blocked_proposal":
             raise ConflictError("task_not_blocked_proposal", "Task is not awaiting proposal merge.")
+        if task["pending_merge_id"] is not None:
+            raise ConflictError("merge_in_flight", "Task has an unrecovered pending merge intent.")
         self._require_active_agent(tx, str(task["agent_id"]))
         return prop, task
 
@@ -178,11 +199,10 @@ class MergeGate:
         unwritable = kp.find_unwritable_paths(changed_paths, writable_globs)
         if unwritable:
             failures.append(
-                {
-                    "name": "writable_path_globs",
-                    "passed": False,
-                    "stderr": f"Paths outside writable_path_globs: {', '.join(unwritable)}",
-                }
+                _fail(
+                    "writable_path_globs",
+                    f"Paths outside writable_path_globs: {', '.join(unwritable)}",
+                )
             )
         for path in changed_paths:
             try:
@@ -190,24 +210,23 @@ class MergeGate:
             except NotFoundError:
                 continue
             except ValidationError as exc:
-                failures.append({"name": "blob_read", "passed": False, "stderr": exc.message})
+                failures.append(_fail("blob_read", exc.message))
                 continue
             if self._company.scrubber.contains_secret_bytes(raw_bytes):
-                msg = f"Potential secret detected in {path}; remove before submitting."
-                failures.append({"name": "secret_leak_scan", "passed": False, "stderr": msg})
+                failures.append(
+                    _fail("secret_leak_scan", f"Potential secret detected in {path}; remove.")
+                )
             low = path.lower()
             if low == ".sourdough/checks.json":
                 try:
                     kp.parse_checks_config(raw_bytes.decode("utf-8"))
                 except (UnicodeDecodeError, ValidationError) as exc:
-                    failures.append({"name": "checks_config", "passed": False, "stderr": str(exc)})
+                    failures.append(_fail("checks_config", str(exc)))
             elif low.startswith("skills/") and low.endswith("/skill.md"):
                 try:
                     kp.validate_skill_frontmatter(path, raw_bytes.decode("utf-8"))
                 except (UnicodeDecodeError, ValidationError) as exc:
-                    failures.append(
-                        {"name": "skill_frontmatter", "passed": False, "stderr": str(exc)}
-                    )
+                    failures.append(_fail("skill_frontmatter", str(exc)))
         return failures
 
     async def _run_standing_checks(
@@ -298,15 +317,33 @@ class MergeGate:
         with self._company.db.read_tx() as tx:
             return self._has_peer_approval_tx(tx, task_id, author_agent_id, checked_sha)
 
-    def _undo_body(
-        self, task_id: str, rev_sha: object, undone_at: object, *, already: bool
-    ) -> dict[str, object]:
-        return {
-            "task_id": task_id,
-            "reverted_sha": rev_sha,
-            "undone_at": undone_at,
-            "already_undone": already,
-        }
+    def _audit(
+        self,
+        tx: SqlTx,
+        actor: tuple[Literal["founder", "agent", "system"], str],
+        event_type: str,
+        res: tuple[str, str],
+        detail: dict[str, object],
+    ) -> None:
+        self._company.record_audit(
+            tx,
+            actor_type=actor[0],
+            actor_id=actor[1],
+            event_type=event_type,
+            resource_type=res[0],
+            resource_id=res[1],
+            detail=detail,
+        )
+
+    def _complete_session_tx(
+        self, tx: SqlTx, now: str, *, sid: str | None = None, tid: str | None = None
+    ) -> None:
+        col, val = ("session_id", sid) if sid is not None else ("task_id", tid)
+        tx.execute(
+            f"UPDATE sessions SET status = 'completed', finished_at = COALESCE(finished_at, ?) "
+            f"WHERE {col} = ? AND status = 'running'",
+            (now, val),
+        )
 
     def _insert_gated_merge_proposal_tx(
         self, tx: SqlTx, req: _GatedReq, agent_id: str, title: str
@@ -320,8 +357,7 @@ class MergeGate:
             "expected_update_seq": req.expected_update_seq,
             "summary": req.summary,
         }
-        pid = self._company.ids.new_id("proposal")
-        now = now_utc_str(self._company.clock)
+        pid, now = self._company.ids.new_id("proposal"), now_utc_str(self._company.clock)
         tx.execute(
             "INSERT INTO proposals (proposal_id, task_id, session_id, agent_id, "
             "external_action_id, stop_kind, action_kind, title, summary, base_main_sha, "
@@ -346,16 +382,18 @@ class MergeGate:
             "updated_at = ? WHERE task_id = ?",
             (req.checked_sha, req.checked_sha, now, req.task_id),
         )
-        self._company.record_audit(
+        self._audit(
             tx,
-            actor_type="agent",
-            actor_id=agent_id,
-            event_type="proposal.opened",
-            resource_type="proposal",
-            resource_id=pid,
-            detail={"stop_kind": "authority_expansion", "checked_sha": req.checked_sha},
+            ("agent", agent_id),
+            "proposal.opened",
+            ("proposal", pid),
+            {"stop_kind": "authority_expansion", "checked_sha": req.checked_sha},
         )
         return pid
+
+    def _emit_prop(self, pid: str, tid: str, sha: str, msg: str) -> MergeGateResult:
+        self._company.emit_event("proposal.opened", {"proposal_id": pid, "task_id": tid})
+        return MergeGateResult("proposal_opened", sha, proposal_id=pid, message=msg)
 
     async def _open_gated_merge_proposal(self, req: _GatedReq, title: str) -> MergeGateResult:
         async with self._company.workspace_git_lock:
@@ -368,12 +406,8 @@ class MergeGate:
                 pid = self._insert_gated_merge_proposal_tx(
                     tx, req, str(guarded[1]["agent_id"]), title
                 )
-        self._company.emit_event("proposal.opened", {"proposal_id": pid, "task_id": req.task_id})
-        return MergeGateResult(
-            status="proposal_opened",
-            checked_sha=req.checked_sha,
-            proposal_id=pid,
-            message="Protected paths require founder Proposal approval.",
+        return self._emit_prop(
+            pid, req.task_id, req.checked_sha, "Protected paths require founder Proposal approval."
         )
 
     async def _spawn_peer_review_or_proposal(self, req: _GatedReq) -> MergeGateResult:
@@ -402,8 +436,10 @@ class MergeGate:
                     title = f"Approve peer-review-gated changes for {task['title']}"
                     proposal_id = self._insert_gated_merge_proposal_tx(tx, req, agent_id, title)
                 else:
-                    review_task_id = self._company.ids.new_id("task")
-                    now = now_utc_str(self._company.clock)
+                    review_task_id, now = (
+                        self._company.ids.new_id("task"),
+                        now_utc_str(self._company.clock),
+                    )
                     instr = (
                         f"Review commit {req.checked_sha} touching {', '.join(req.gated_paths)}. "
                         f"Record a Finding with evidence {{reviewed_sha: '{req.checked_sha}', "
@@ -434,35 +470,29 @@ class MergeGate:
                         "updated_at = ? WHERE task_id = ?",
                         (req.checked_sha, req.checked_sha, now, req.task_id),
                     )
-                    self._company.record_audit(
+                    self._audit(
                         tx,
-                        actor_type="system",
-                        actor_id="merge_gate",
-                        event_type="task.review_spawned",
-                        resource_type="task",
-                        resource_id=review_task_id,
-                        detail={"parent_task_id": req.task_id, "checked_sha": req.checked_sha},
+                        ("system", "merge_gate"),
+                        "task.review_spawned",
+                        ("task", review_task_id),
+                        {"parent_task_id": req.task_id, "checked_sha": req.checked_sha},
                     )
         if proposal_id is not None:
-            self._company.emit_event(
-                "proposal.opened", {"proposal_id": proposal_id, "task_id": req.task_id}
-            )
-            return MergeGateResult(
-                status="proposal_opened",
-                checked_sha=req.checked_sha,
-                proposal_id=proposal_id,
-                message="No distinct active peer/slot available; opened founder Proposal.",
+            return self._emit_prop(
+                proposal_id,
+                req.task_id,
+                req.checked_sha,
+                "No distinct active peer/slot available; opened founder Proposal.",
             )
         return MergeGateResult(
-            status="review_requested",
-            checked_sha=req.checked_sha,
+            "review_requested",
+            req.checked_sha,
             review_task_id=review_task_id,
             message="Spawned clean-room peer review task.",
         )
 
     async def _await_shielded[T](self, coro: Coroutine[object, object, T]) -> tuple[T, bool]:
-        task = asyncio.create_task(coro)
-        cancelled = False
+        task, cancelled = asyncio.create_task(coro), False
         while not task.done():
             try:
                 await asyncio.shield(task)
@@ -479,31 +509,20 @@ class MergeGate:
         req: _PublishReq,
     ) -> MergeGateResult | None:
         globs = tuple(str(g) for g in json.loads(str(agent["writable_path_globs_json"])))
-        unwritable = kp.find_unwritable_paths(req.changed_paths, globs)
-        if unwritable:
+        if unw := kp.find_unwritable_paths(req.changed_paths, globs):
             return _reject(
-                "writable_path_globs",
-                str(unwritable),
-                "Agent writable_path_globs tightened during checks; resubmit.",
-                checked_sha=req.checked_sha,
+                "writable_path_globs", str(unw), "writable_path_globs tightened.", req.checked_sha
             )
-        protected = kp.find_protected_paths(req.changed_paths, policy)
-        if protected:
+        if prot := kp.find_protected_paths(req.changed_paths, policy):
             return _reject(
-                "policy_changed",
-                str(protected),
-                "Protected path policy tightened during checks; resubmit.",
-                checked_sha=req.checked_sha,
+                "policy_changed", str(prot), "Protected path policy tightened.", req.checked_sha
             )
-        peer_paths = kp.find_peer_review_paths(req.changed_paths, policy)
-        if peer_paths and not self._has_peer_approval_tx(
+        peer = kp.find_peer_review_paths(req.changed_paths, policy)
+        if peer and not self._has_peer_approval_tx(
             tx, str(task["task_id"]), str(task["agent_id"]), req.checked_sha
         ):
             return _reject(
-                "peer_review_required",
-                str(peer_paths),
-                "Peer review policy tightened during checks; resubmit.",
-                checked_sha=req.checked_sha,
+                "peer_review_required", str(peer), "Peer review policy tightened.", req.checked_sha
             )
         return None
 
@@ -536,10 +555,13 @@ class MergeGate:
             reval = self._revalidate_live_path_gates_tx(tx, guarded[0], guarded[2], guarded[1], req)
             if reval is not None:
                 return reval
-        tx.execute(
-            "UPDATE tasks SET pending_merge_id = ?, head_sha = ?, updated_at = ? WHERE task_id = ?",
+        cur = tx.execute(
+            "UPDATE tasks SET pending_merge_id = ?, head_sha = ?, updated_at = ? "
+            "WHERE task_id = ? AND pending_merge_id IS NULL",
             (merge_id, req.checked_sha, now_a, req.task_id),
         )
+        if cur.rowcount != 1:
+            raise ConflictError("merge_in_flight", "Task has an unrecovered pending merge intent.")
         return None
 
     def _commit_phase_c_tx(self, req: _PublishReq, merge_id: str, merge_sha: str) -> None:
@@ -560,26 +582,19 @@ class MergeGate:
                 (req.checked_sha, merge_sha, receipt, now_c, now_c, req.task_id),
             )
             if req.session_id is not None:
-                tx.execute(
-                    "UPDATE sessions SET status = 'completed', "
-                    "finished_at = COALESCE(finished_at, ?) "
-                    "WHERE session_id = ? AND status = 'running'",
-                    (now_c, req.session_id),
-                )
+                self._complete_session_tx(tx, now_c, sid=req.session_id)
             if req.proposal_id is not None:
                 tx.execute(
                     "UPDATE proposals SET fulfillment_status = 'completed' "
                     "WHERE proposal_id = ? AND status = 'approved'",
                     (req.proposal_id,),
                 )
-            self._company.record_audit(
+            self._audit(
                 tx,
-                actor_type="system",
-                actor_id="merge_gate",
-                event_type="task.merged",
-                resource_type="task",
-                resource_id=req.task_id,
-                detail={"merge_sha": merge_sha, "checked_sha": req.checked_sha},
+                ("system", "merge_gate"),
+                "task.merged",
+                ("task", req.task_id),
+                {"merge_sha": merge_sha, "checked_sha": req.checked_sha},
             )
 
     async def _three_phase_publish(self, req: _PublishReq) -> tuple[MergeGateResult, bool]:
@@ -588,16 +603,11 @@ class MergeGate:
         async with self._company.workspace_git_lock:
             live_main = await asyncio.to_thread(self._company.git_ws.main_sha)
             if live_main != req.expected_main_sha:
-                res = _reject(
-                    "main_advanced",
-                    "main moved.",
-                    "main advanced while standing checks ran.",
-                    checked_sha=req.checked_sha,
-                )
-                return res, False
-            now_a = now_utc_str(self._company.clock)
+                return _reject(
+                    "main_advanced", "main moved.", "main advanced.", req.checked_sha
+                ), False
             with self._company.db.write_tx() as tx:
-                early = self._phase_a_intent_tx(tx, req, merge_id, now_a)
+                early = self._phase_a_intent_tx(tx, req, merge_id, now_utc_str(self._company.clock))
                 if early is not None:
                     return early, False
             try:
@@ -619,19 +629,14 @@ class MergeGate:
                         (now_utc_str(self._company.clock), req.task_id),
                     )
                 is_conflict = isinstance(exc, ConflictError) and exc.code == "merge_conflict"
-                res = _reject(exc.code, exc.message, exc.message, checked_sha=req.checked_sha)
-                return res, is_conflict
+                return _reject(exc.code, exc.message, exc.message, req.checked_sha), is_conflict
             self._commit_phase_c_tx(req, merge_id, merge_sha)
             if caller_cancelled:
                 raise asyncio.CancelledError
         self._company.emit_event("task.merged", {"task_id": req.task_id, "merge_sha": merge_sha})
-        res = MergeGateResult(
-            status="merged",
-            checked_sha=req.checked_sha,
-            merge_sha=merge_sha,
-            message="Verified and merged into main.",
-        )
-        return res, False
+        return MergeGateResult(
+            "merged", req.checked_sha, merge_sha, message="Verified and merged into main."
+        ), False
 
     def _begin_submit_guard(
         self, session_id: str, task_id: str, expected_seq: int
@@ -654,6 +659,28 @@ class MergeGate:
             )
             writable_globs = tuple(json.loads(str(agent["writable_path_globs_json"])))
             return policy, task, writable_globs, str(task["base_sha"] or "")
+
+    def _requeue_conflict_tx(
+        self, task_id: str, session_id: str, live_main: str, checked_sha: str
+    ) -> None:
+        now = now_utc_str(self._company.clock)
+        with self._company.db.write_tx() as tx:
+            cur = tx.execute(
+                "UPDATE tasks SET status = 'queued', base_sha = ?, head_sha = ?, updated_at = ? "
+                "WHERE task_id = ? AND status = 'running'",
+                (live_main, checked_sha, now, task_id),
+            )
+            self._complete_session_tx(tx, now, sid=session_id)
+            if cur.rowcount == 1:
+                self._company.append_task_update(
+                    tx,
+                    task_id=task_id,
+                    source="system",
+                    text=(
+                        f"Merge conflict against main {live_main}; prior snapshot saved at "
+                        f"{checked_sha}. Re-apply on fresh main checkout."
+                    ),
+                )
 
     async def submit_from_worker(
         self,
@@ -694,29 +721,19 @@ class MergeGate:
         changed = await asyncio.to_thread(gws.list_changed_paths, main_sha, checked_sha)
         if not changed:
             return _reject(
-                "empty_submission",
-                "Submission has no file changes compared to main.",
-                "No file changes detected compared to main.",
-                checked_sha=checked_sha,
+                "empty_submission", "No changes vs main.", "No file changes detected.", checked_sha
             )
         static_failures = await asyncio.to_thread(
             self._check_static_tree_gates, checked_sha, changed, writable_globs
         )
         if static_failures:
-            return MergeGateResult(
-                status="rejected",
-                checked_sha=checked_sha,
-                failed_checks=tuple(static_failures),
-                message="Static policy or secret-leak checks failed.",
-            )
-        check_failures, _ = await self._run_standing_checks(checked_sha, main_sha)
+            return _reject_many(static_failures, "Static checks failed.", checked_sha)
+        check_failures, check_conflict = await self._run_standing_checks(checked_sha, main_sha)
         if check_failures:
-            return MergeGateResult(
-                status="rejected",
-                checked_sha=checked_sha,
-                failed_checks=tuple(check_failures),
-                message="Standing checks failed; fix in workspace and resubmit.",
-            )
+            if check_conflict:
+                live_main = await asyncio.to_thread(gws.main_sha)
+                self._requeue_conflict_tx(task_id, session_id, live_main, checked_sha)
+            return _reject_many(check_failures, "Standing checks failed.", checked_sha)
         protected = kp.find_protected_paths(changed, policy)
         peer_paths = () if protected else kp.find_peer_review_paths(changed, policy)
         if protected or (
@@ -732,11 +749,13 @@ class MergeGate:
                 expected_update_seq,
                 clean_summary,
             )
-            if protected:
-                return await self._open_gated_merge_proposal(
+            return (
+                await self._open_gated_merge_proposal(
                     greq, f"Approve protected-path changes for {task['title']}"
                 )
-            return await self._spawn_peer_review_or_proposal(greq)
+                if protected
+                else await self._spawn_peer_review_or_proposal(greq)
+            )
         pub, is_conflict = await self._three_phase_publish(
             _PublishReq(
                 task_id,
@@ -749,13 +768,9 @@ class MergeGate:
             )
         )
         if is_conflict:
-            live_main = await asyncio.to_thread(gws.main_sha)
-            with self._company.db.write_tx() as tx:
-                tx.execute(
-                    "UPDATE tasks SET base_sha = ?, head_sha = ?, updated_at = ? "
-                    "WHERE task_id = ? AND status = 'running'",
-                    (live_main, checked_sha, now_utc_str(self._company.clock), task_id),
-                )
+            self._requeue_conflict_tx(
+                task_id, session_id, await asyncio.to_thread(gws.main_sha), checked_sha
+            )
         return pub
 
     async def fulfill_approved_gated_merge(
@@ -798,9 +813,7 @@ class MergeGate:
             if pub.status == "merged":
                 return pub
             had_conflict = had_conflict or pub_conflict
-            check_failures = list(pub.failed_checks) or [
-                {"name": pub.status, "passed": False, "stderr": pub.message}
-            ]
+            check_failures = list(pub.failed_checks) or [_fail(pub.status, pub.message)]
         next_base = main_sha if had_conflict else checked_sha
         now = now_utc_str(self._company.clock)
         with self._company.db.write_tx() as tx:
@@ -827,11 +840,10 @@ class MergeGate:
                             "Rebase/fix and submit a new Proposal."
                         ),
                     )
-        return MergeGateResult(
-            status="rejected",
-            checked_sha=checked_sha,
-            failed_checks=tuple(check_failures),
-            message="Approved gated_merge failed against current main; task requeued.",
+        return _reject_many(
+            check_failures,
+            "Approved gated_merge failed against current main; requeued.",
+            checked_sha,
         )
 
     async def undo_task_merge(self, *, task_id: str, reason: str) -> dict[str, object]:
@@ -846,9 +858,7 @@ class MergeGate:
             if task is None:
                 raise NotFoundError("task_not_found", f"Task not found: {task_id}")
             if task["reverted_sha"]:
-                return self._undo_body(
-                    task_id, task["reverted_sha"], task["undone_at"], already=True
-                )
+                return _undo_body(task_id, task["reverted_sha"], task["undone_at"], already=True)
             if task["pending_merge_id"] is not None:
                 raise ConflictError("merge_in_flight", "Task has an unrecovered pending merge.")
             rollback_sha = str(task["rollback_sha"] or "")
@@ -875,19 +885,17 @@ class MergeGate:
                     "WHERE task_id = ?",
                     (revert_sha, now, now, task_id),
                 )
-                self._company.record_audit(
+                self._audit(
                     tx,
-                    actor_type="founder",
-                    actor_id="founder",
-                    event_type="task.undone",
-                    resource_type="task",
-                    resource_id=task_id,
-                    detail={"rollback_sha": rollback_sha, "reverted_sha": revert_sha},
+                    ("founder", "founder"),
+                    "task.undone",
+                    ("task", task_id),
+                    {"rollback_sha": rollback_sha, "reverted_sha": revert_sha},
                 )
             if caller_cancelled:
                 raise asyncio.CancelledError
         self._company.emit_event("task.undone", {"task_id": task_id, "reverted_sha": revert_sha})
-        return self._undo_body(task_id, revert_sha, now, already=False)
+        return _undo_body(task_id, revert_sha, now, already=False)
 
     def _reconcile_one_tx(self, tid: str, mid: str, checked: str, merge_sha: str | None) -> int:
         now = now_utc_str(self._company.clock)
@@ -899,12 +907,7 @@ class MergeGate:
                 )
                 return 0
             receipt = json.dumps(
-                {
-                    "merge_id": mid,
-                    "merge_sha": merge_sha,
-                    "checked_sha": checked,
-                    "recovered": True,
-                }
+                {"merge_id": mid, "merge_sha": merge_sha, "checked_sha": checked, "recovered": True}
             )
             tx.execute(
                 "UPDATE tasks SET status = 'done', rollback_sha = ?, pending_merge_id = NULL, "
@@ -912,25 +915,19 @@ class MergeGate:
                 "completed_at = COALESCE(completed_at, ?), updated_at = ? WHERE task_id = ?",
                 (merge_sha, receipt, now, now, tid),
             )
-            tx.execute(
-                "UPDATE sessions SET status = 'completed', finished_at = COALESCE(finished_at, ?) "
-                "WHERE task_id = ? AND status = 'running'",
-                (now, tid),
-            )
+            self._complete_session_tx(tx, now, tid=tid)
             tx.execute(
                 "UPDATE proposals SET fulfillment_status = 'completed' WHERE task_id = ? "
                 "AND action_kind = 'gated_merge' AND status = 'approved' "
                 "AND fulfillment_status = 'pending'",
                 (tid,),
             )
-            self._company.record_audit(
+            self._audit(
                 tx,
-                actor_type="system",
-                actor_id="recovery",
-                event_type="task.merge_recovered",
-                resource_type="task",
-                resource_id=tid,
-                detail={"merge_id": mid, "merge_sha": merge_sha},
+                ("system", "recovery"),
+                "task.merge_recovered",
+                ("task", tid),
+                {"merge_id": mid, "merge_sha": merge_sha},
             )
             return 1
 

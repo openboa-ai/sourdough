@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
 from sourdough.kernel.errors import ConflictError, InvariantError, NotFoundError, ValidationError
-from sourdough.kernel.policy import normalize_repo_path
+from sourdough.kernel.policy import normalize_repo_path, parse_checks_config
 
 if TYPE_CHECKING:
     import pathlib
@@ -619,6 +619,14 @@ class GitWorkspace:
             new_sha = _validate_sha(_run_git_ok(["rev-parse", "HEAD"], cwd=staging), "merge_sha")
             if new_sha == old_main:
                 raise ValidationError("empty_submission", "Submitted commit is already on main.")
+            checks_file = staging / ".sourdough" / "checks.json"
+            if checks_file.is_symlink():
+                raise ValidationError("invalid_checks_config", "checks.json cannot be symlink.")
+            if checks_file.exists():
+                try:
+                    parse_checks_config(checks_file.read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError, ValidationError) as exc:
+                    raise ValidationError("invalid_checks_config", str(exc)) from exc
             _run_git_ok(["fetch", "--quiet", str(staging), new_sha], cwd=self._bare_dir)
             upd = _run_git(["update-ref", "refs/heads/main", new_sha, old_main], cwd=self._bare_dir)
             if upd.returncode != 0:

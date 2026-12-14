@@ -464,11 +464,25 @@ async def test_merge_gate_live_policy_revalidation_and_conflict_base_advance(
             summary="other",
         )
         (clone_c / "src" / "c.txt").write_text("theirs\n", encoding="utf-8")
-        # Clear checks so merge_into_main itself surfaces merge_conflict cleanly.
+        # Clear checks and add an unrelated concurrent main file; verify conflict requeues cleanly!
         await svc.edit_protected_file(
             rel_path=".sourdough/checks.json", content='{"checks":[]}', message="clear"
         )
-        live_after = git_ws.main_sha()
+        snap_unrel_dir = git_ws.prepare_worker_clone(
+            "ses_unrel", mode="standard", ref_sha=git_ws.main_sha()
+        )
+        (snap_unrel_dir / "src").mkdir(exist_ok=True)
+        (snap_unrel_dir / "src" / "keep_me.txt").write_text("concurrent main\n", encoding="utf-8")
+        snap_u = git_ws.stage_worker_snapshot(
+            snap_unrel_dir, task_id="tsk_u", base_sha=git_ws.main_sha(), message="keep"
+        )
+        live_after = git_ws.merge_into_main(
+            checked_sha=snap_u.commit_sha,
+            expected_main_sha=git_ws.main_sha(),
+            merge_id="aud_u",
+            task_id="tsk_u",
+            summary="keep",
+        )
         conf_res = await plain_gate.submit_from_worker(
             session_id=sid_c,
             task_id=tid_c,
@@ -479,9 +493,115 @@ async def test_merge_gate_live_policy_revalidation_and_conflict_base_advance(
         assert conf_res.status == "rejected"
         assert conf_res.failed_checks[0]["name"] == "merge_conflict"
         with db.read_tx() as tx:
-            c_row = tx.fetchone("SELECT base_sha, head_sha FROM tasks WHERE task_id = ?", (tid_c,))
+            c_row = tx.fetchone(
+                "SELECT status, base_sha, head_sha FROM tasks WHERE task_id = ?", (tid_c,)
+            )
+            c_ses = tx.fetchone("SELECT status FROM sessions WHERE session_id = ?", (sid_c,))
         assert c_row is not None
+        assert c_row["status"] == "queued"
         assert c_row["base_sha"] == live_after
         assert c_row["head_sha"] == conf_res.checked_sha
+        assert c_ses is not None
+        assert c_ses["status"] == "completed"
+        # Stale clone retry is refused so concurrent main file src/keep_me.txt is never reverted!
+        with pytest.raises(ConflictError):
+            await plain_gate.submit_from_worker(
+                session_id=sid_c,
+                task_id=tid_c,
+                clone_dir=clone_c,
+                summary="stale retry",
+                expected_update_seq=1,
+            )
+        assert git_ws.read_file_at_ref("main", "src/keep_me.txt") == "concurrent main\n"
+
+        # 2. Unrecovered pending_merge_id rejects further submission with merge_in_flight.
+        tid_p, sid_p = _seed_running_task_and_session(
+            svc, agent_id=aid, title="InFlight", base_sha=live_after
+        )
+        with db.write_tx() as tx:
+            tx.execute(
+                "UPDATE tasks SET pending_merge_id = 'aud_inflight' WHERE task_id = ?", (tid_p,)
+            )
+        with pytest.raises(ConflictError) as inflight_exc:
+            await plain_gate.submit_from_worker(
+                session_id=sid_p,
+                task_id=tid_p,
+                clone_dir=clone_c,
+                summary="dup",
+                expected_update_seq=0,
+            )
+        assert inflight_exc.value.code == "merge_in_flight"
+
+        # 3. Independently valid .sourdough/checks.json edits merging into duplicate names fail!
+        base_chk_json = (
+            json.dumps(
+                {
+                    "checks": [
+                        {
+                            "name": "c1",
+                            "command": [sys.executable, "-c", "pass"],
+                            "timeout_seconds": 5,
+                        },
+                        {
+                            "name": "mid",
+                            "command": [sys.executable, "-c", "pass"],
+                            "timeout_seconds": 5,
+                        },
+                        {
+                            "name": "c2",
+                            "command": [sys.executable, "-c", "pass"],
+                            "timeout_seconds": 5,
+                        },
+                    ]
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+        await svc.edit_protected_file(
+            rel_path=".sourdough/checks.json", content=base_chk_json, message="two checks"
+        )
+        chk_base = git_ws.main_sha()
+        svc.update_agent(aid, writable_path_globs=("src/**", ".sourdough/checks.json"))
+        tid_k, sid_k = _seed_running_task_and_session(
+            svc, agent_id=aid, title="Rename c2", base_sha=chk_base
+        )
+        clone_k = git_ws.prepare_worker_clone(sid_k, mode="standard", ref_sha=chk_base)
+        (clone_k / ".sourdough" / "checks.json").write_text(
+            base_chk_json.replace('"c2"', '"dup_name"'), encoding="utf-8"
+        )
+        prop_k = await plain_gate.submit_from_worker(
+            session_id=sid_k,
+            task_id=tid_k,
+            clone_dir=clone_k,
+            summary="rename c2",
+            expected_update_seq=0,
+        )
+        assert prop_k.status == "proposal_opened"
+        assert prop_k.proposal_id is not None
+        assert prop_k.checked_sha is not None
+        # Concurrently on main, rename c1 -> dup_name (clean line-level merge -> duplicate names!).
+        await svc.edit_protected_file(
+            rel_path=".sourdough/checks.json",
+            content=base_chk_json.replace('"c1"', '"dup_name"'),
+            message="rename c1",
+        )
+        main_before_dup = git_ws.main_sha()
+        with db.write_tx() as tx:
+            tx.execute(
+                "UPDATE proposals SET status = 'approved', fulfillment_status = 'pending', "
+                "resolved_at = ? WHERE proposal_id = ?",
+                (now_utc_str(clock), prop_k.proposal_id),
+            )
+        dup_res = await plain_gate.fulfill_approved_gated_merge(
+            proposal_id=prop_k.proposal_id,
+            task_id=tid_k,
+            checked_sha=prop_k.checked_sha,
+            expected_update_seq=0,
+            summary="rename c2",
+        )
+        assert dup_res.status == "rejected"
+        assert dup_res.failed_checks[0]["name"] == "invalid_checks_config"
+        assert git_ws.main_sha() == main_before_dup
     finally:
         db.close()
