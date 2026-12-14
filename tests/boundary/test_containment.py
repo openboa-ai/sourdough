@@ -142,6 +142,37 @@ async def test_containment_host_sandbox_and_oci_argv(tmp_path: pathlib.Path) -> 
             provider.wrap_command(
                 work_dir=tmp_path, command=("true",), allow_network=False, writable=True
             )
+        rw_home = tmp_path / "ephemeral_rw"
+        rw_home.mkdir()
+        (rw_home / "seed.txt").write_text("seed-ok", encoding="utf-8")
+        rw_wrapped = provider.wrap_command(
+            work_dir=work_dir,
+            command=(
+                sys.executable,
+                "-c",
+                (
+                    f"import pathlib; p=pathlib.Path({str(rw_home)!r}); "
+                    "assert (p/'seed.txt').read_text()=='seed-ok'; "
+                    "(p/'out.txt').write_text('rw-ok')"
+                ),
+            ),
+            allow_network=False,
+            writable=True,
+            extra_rw_paths=(rw_home,),
+        )
+        rw_res = await _exec_bounded(
+            rw_wrapped, cwd=work_dir, env=_clean_env(None), timeout_seconds=15
+        )
+        assert rw_res.exit_code == 0
+        assert (rw_home / "out.txt").read_text(encoding="utf-8") == "rw-ok"
+        with pytest.raises(ForbiddenError):
+            provider.wrap_command(
+                work_dir=work_dir,
+                command=("true",),
+                allow_network=False,
+                writable=True,
+                extra_rw_paths=(company_dir,),
+            )
         with pytest.raises(ValidationError):
             await provider.run_airgapped_command(
                 work_dir=work_dir,

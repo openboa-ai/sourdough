@@ -110,6 +110,7 @@ class _HostOsWorkerSandbox(Protocol):
         allow_network: bool,
         writable: bool,
         extra_ro_paths: Sequence[pathlib.Path] = (),
+        extra_rw_paths: Sequence[pathlib.Path] = (),
     ) -> list[str]:
         """Wrap command denying `<company_dir>`."""
 
@@ -755,6 +756,7 @@ class SubprocessHarnessWorker:
             allow_network=True,
             writable=writable,
             extra_ro_paths=tuple(temp_files),
+            extra_rw_paths=tuple(temp_dirs),
         )
         return argv, worker_env, None
 

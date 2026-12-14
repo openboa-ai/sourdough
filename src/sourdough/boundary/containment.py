@@ -157,7 +157,12 @@ def _ancestor_literals(company_dir: pathlib.Path, allowed_dir: pathlib.Path) -> 
 
 
 def _build_macos_sbpl(
-    *, company_dir: pathlib.Path, allowed_dir: pathlib.Path, allow_network: bool, writable: bool
+    *,
+    company_dir: pathlib.Path,
+    allowed_dir: pathlib.Path,
+    allow_network: bool,
+    writable: bool,
+    extra_rw_paths: Sequence[pathlib.Path] = (),
 ) -> str:
     """Build macOS SBPL where `<company_dir>` deny strictly overrides `/tmp` write rules."""
     cdir, adir = _escape_sbpl_path(company_dir), _escape_sbpl_path(allowed_dir)
@@ -182,6 +187,9 @@ def _build_macos_sbpl(
     lines.append(f'(allow file-read* process-exec* (subpath "{adir}"))')
     if writable:
         lines.append(f'(allow file-write* (subpath "{adir}"))')
+    for rw in extra_rw_paths:
+        rw_esc = _escape_sbpl_path(rw)
+        lines.append(f'(allow file-read* file-write* (subpath "{rw_esc}"))')
     return "\n".join(lines) + "\n"
 
 
@@ -466,6 +474,21 @@ class HostOsSandboxProvider:
                 raise InvariantError("os_sandbox_missing", "Linux bwrap binary not found.")
             self._backend, self._bin = "bwrap", found
 
+    def _validate_extra_paths(
+        self, paths: Sequence[pathlib.Path], *, code: str, label: str
+    ) -> list[pathlib.Path]:
+        safe: list[pathlib.Path] = []
+        for raw_p in paths:
+            p = raw_p.resolve()
+            if (
+                p == self._company_dir
+                or self._company_dir.is_relative_to(p)
+                or p.is_relative_to(self._company_dir)
+            ):
+                raise ForbiddenError(code, f"{label} cannot overlap with company_dir.")
+            safe.append(p)
+        return safe
+
     def wrap_command(
         self,
         *,
@@ -474,6 +497,7 @@ class HostOsSandboxProvider:
         allow_network: bool,
         writable: bool,
         extra_ro_paths: Sequence[pathlib.Path] = (),
+        extra_rw_paths: Sequence[pathlib.Path] = (),
     ) -> list[str]:
         """Wrap `command` inside OS containment denying `<company_dir>`."""
         cmd = _clean_argv(command)
@@ -484,24 +508,19 @@ class HostOsSandboxProvider:
             raise ForbiddenError(
                 "invalid_work_dir", "work_dir cannot equal or enclose company_dir."
             )
-        safe_ro: list[pathlib.Path] = []
-        for raw_ro in extra_ro_paths:
-            ro = raw_ro.resolve()
-            if (
-                ro == self._company_dir
-                or self._company_dir.is_relative_to(ro)
-                or ro.is_relative_to(self._company_dir)
-            ):
-                raise ForbiddenError(
-                    "invalid_ro_path", "extra_ro_paths cannot overlap with company_dir."
-                )
-            safe_ro.append(ro)
+        safe_ro = self._validate_extra_paths(
+            extra_ro_paths, code="invalid_ro_path", label="extra_ro_paths"
+        )
+        safe_rw = self._validate_extra_paths(
+            extra_rw_paths, code="invalid_rw_path", label="extra_rw_paths"
+        )
         if self._backend == "sandbox-exec":
             profile = _build_macos_sbpl(
                 company_dir=self._company_dir,
                 allowed_dir=resolved,
                 allow_network=allow_network,
                 writable=writable,
+                extra_rw_paths=safe_rw,
             )
             return [self._bin, "-p", profile, "--", *cmd]
         argv = [
@@ -532,6 +551,8 @@ class HostOsSandboxProvider:
         ]
         for ro in safe_ro:
             argv.extend(["--ro-bind", str(ro), str(ro)])
+        for rw in safe_rw:
+            argv.extend(["--bind", str(rw), str(rw)])
         if not allow_network:
             argv.append("--unshare-net")
         return [*argv, "--", *cmd]

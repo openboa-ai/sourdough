@@ -132,8 +132,9 @@ async def test_subprocess_worker_hardening_and_scripted_worker(
             allow_network: bool,
             writable: bool,
             extra_ro_paths: Sequence[pathlib.Path] = (),
+            extra_rw_paths: Sequence[pathlib.Path] = (),
         ) -> list[str]:
-            _ = (work_dir, command, allow_network, writable, extra_ro_paths)
+            _ = (work_dir, command, allow_network, writable, extra_ro_paths, extra_rw_paths)
             escaped_tail = "\\u0073k-" + "live-secret-token-999999999999"
             script = (
                 "import json, os, sys; prompt = sys.stdin.read();"
@@ -423,8 +424,9 @@ async def test_surviving_child_killed_and_per_request_long_context_pricing(
             allow_network: bool,
             writable: bool,
             extra_ro_paths: Sequence[pathlib.Path] = (),
+            extra_rw_paths: Sequence[pathlib.Path] = (),
         ) -> list[str]:
-            _ = (work_dir, command, allow_network, writable, extra_ro_paths)
+            _ = (work_dir, command, allow_network, writable, extra_ro_paths, extra_rw_paths)
             code = (
                 "import os, pathlib, subprocess, sys; "
                 "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
@@ -501,8 +503,9 @@ async def test_surviving_child_killed_and_per_request_long_context_pricing(
             allow_network: bool,
             writable: bool,
             extra_ro_paths: Sequence[pathlib.Path] = (),
+            extra_rw_paths: Sequence[pathlib.Path] = (),
         ) -> list[str]:
-            _ = (work_dir, command, allow_network, writable, extra_ro_paths)
+            _ = (work_dir, command, allow_network, writable, extra_ro_paths, extra_rw_paths)
             code = (
                 "import pathlib, subprocess, sys; "
                 "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
