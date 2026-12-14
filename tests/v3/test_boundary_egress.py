@@ -331,14 +331,40 @@ async def test_egress_ssrf_hardening_and_live_dispatch(local_venue_url: str) -> 
         assert sse_resp.outcome == "succeeded"
         assert "SSE_OK" in sse_resp.body_text
 
-        # MCP negotiates initialize + Mcp-Session-Id and classifies RPC/tool errors.
-        mcp_resp = await dev_gw.dispatch_mcp_tool(
-            base_url=f"{local_venue_url}/mcp",
-            tool_name="get_quote",
-            arguments={"symbol": "SPY"},
-            allowed_hosts=("127.0.0.1",),
-            allowed_tools=("get_quote", "rpc_err", "tool_err"),
-        )
+        # MCP negotiates initialize + Mcp-Session-Id, pins DNS once, and classifies errors.
+        resolve_calls = 0
+        orig_resolve = dev_gw.resolve_and_pin
+
+        async def _counting_resolve(
+            *,
+            base_url: str,
+            req_path: str,
+            allowed_hosts: tuple[str, ...],
+            allowed_methods: tuple[str, ...],
+            allowed_paths: tuple[str, ...],
+            method: str,
+        ) -> object:
+            nonlocal resolve_calls
+            resolve_calls += 1
+            return await orig_resolve(
+                base_url=base_url,
+                req_path=req_path,
+                allowed_hosts=allowed_hosts,
+                allowed_methods=allowed_methods,
+                allowed_paths=allowed_paths,
+                method=method,
+            )
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(dev_gw, "resolve_and_pin", _counting_resolve)
+            mcp_resp = await dev_gw.dispatch_mcp_tool(
+                base_url=f"{local_venue_url}/mcp",
+                tool_name="get_quote",
+                arguments={"symbol": "SPY"},
+                allowed_hosts=("127.0.0.1",),
+                allowed_tools=("get_quote", "rpc_err", "tool_err"),
+            )
+        assert resolve_calls == 1
         assert mcp_resp.outcome == "succeeded"
         assert "SPY=500" in mcp_resp.body_text
 

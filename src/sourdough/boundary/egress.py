@@ -617,15 +617,22 @@ class OutboundGateway:
         secret_value: str | None = None,
         auth_injection: Mapping[str, object] | None = None,
         stop_on_mcp_id: int | None = None,
+        pinned_target: PinnedTarget | None = None,
     ) -> tuple[OutboundResponse, dict[str, str]]:
-        upper_method, target = await self.resolve_and_pin(
-            base_url=base_url,
-            req_path=path,
-            allowed_hosts=allowed_hosts,
-            allowed_methods=allowed_methods,
-            allowed_paths=allowed_paths,
-            method=method,
-        )
+        if pinned_target is not None:
+            upper_method = method.strip().upper()
+            if upper_method not in {m.strip().upper() for m in allowed_methods}:
+                raise PolicyDeniedError("method_not_allowlisted", f"Method '{method}' denied.")
+            target = pinned_target
+        else:
+            upper_method, target = await self.resolve_and_pin(
+                base_url=base_url,
+                req_path=path,
+                allowed_hosts=allowed_hosts,
+                allowed_methods=allowed_methods,
+                allowed_paths=allowed_paths,
+                method=method,
+            )
         if secret_value is not None:
             self._scrubber.register(secret_value)
         headers = _build_outbound_headers(
@@ -739,6 +746,14 @@ class OutboundGateway:
         """Initialize Streamable HTTP MCP session, then invoke one allowlisted tool."""
         if tool_name not in {t.strip() for t in allowed_tools if t.strip()}:
             raise PolicyDeniedError("mcp_tool_not_allowlisted", f"MCP tool '{tool_name}' denied.")
+        _, pinned_target = await self.resolve_and_pin(
+            base_url=base_url,
+            req_path="/",
+            allowed_hosts=allowed_hosts,
+            allowed_methods=("POST",),
+            allowed_paths=("/",),
+            method="POST",
+        )
         base_headers: dict[str, str] = {"Accept": "application/json, text/event-stream"}
         init_resp, init_headers = await self._dispatch_http_raw(
             base_url=base_url,
@@ -761,6 +776,7 @@ class OutboundGateway:
             secret_value=secret_value,
             auth_injection=auth_injection,
             stop_on_mcp_id=1,
+            pinned_target=pinned_target,
         )
         checked_init = _classify_mcp_call_response(init_resp, expected_id=1)
         if checked_init.outcome != "succeeded":
@@ -790,6 +806,7 @@ class OutboundGateway:
                 caller_headers=session_headers,
                 secret_value=secret_value,
                 auth_injection=auth_injection,
+                pinned_target=pinned_target,
             )
             if notif_resp.outcome != "succeeded":
                 return notif_resp
@@ -810,6 +827,7 @@ class OutboundGateway:
                 secret_value=secret_value,
                 auth_injection=auth_injection,
                 stop_on_mcp_id=2,
+                pinned_target=pinned_target,
             )
             return _classify_mcp_call_response(call_resp, expected_id=2)
         finally:
@@ -827,4 +845,5 @@ class OutboundGateway:
                         caller_headers=session_headers,
                         secret_value=secret_value,
                         auth_injection=auth_injection,
+                        pinned_target=pinned_target,
                     )
