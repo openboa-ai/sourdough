@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Final, Literal
 from sourdough.kernel import policy as kp
 from sourdough.kernel.clock import now_utc_str
 from sourdough.kernel.errors import ConflictError, InvariantError, NotFoundError, ValidationError
+from sourdough.os.tasks import insert_task_tx
 
 if TYPE_CHECKING:
     import pathlib
@@ -440,25 +441,19 @@ class MergeGate:
                         f"Record a Finding with evidence {{reviewed_sha: '{req.checked_sha}', "
                         "outcome: 'approved' | 'changes_requested'}."
                     )
-                    tx.execute(
-                        "INSERT INTO tasks (task_id, parent_task_id, agent_id, trigger_id, title, "
-                        "instructions, updates_json, latest_update_seq, mode, priority, depth, "
-                        "status, target_sha, base_sha, head_sha, created_at, updated_at) "
-                        "VALUES (?, ?, ?, NULL, ?, ?, '[]', 0, 'review', ?, ?, 'queued', "
-                        "?, ?, NULL, ?, ?)",
-                        (
-                            review_task_id,
-                            req.task_id,
-                            str(peer["agent_id"]),
-                            f"Clean-room review for {task['title']}",
-                            instr,
-                            priority,
-                            depth + 1,
-                            req.checked_sha,
-                            req.checked_sha,
-                            now,
-                            now,
-                        ),
+                    insert_task_tx(
+                        tx,
+                        task_id=review_task_id,
+                        parent_task_id=req.task_id,
+                        agent_id=str(peer["agent_id"]),
+                        mode="review",
+                        priority=priority,
+                        depth=depth + 1,
+                        title=f"Clean-room review for {task['title']}",
+                        instructions=instr,
+                        target_sha=req.checked_sha,
+                        base_sha=req.checked_sha,
+                        now=now,
                     )
                     tx.execute(
                         "UPDATE tasks SET status = 'waiting_children', base_sha = ?, head_sha = ?, "

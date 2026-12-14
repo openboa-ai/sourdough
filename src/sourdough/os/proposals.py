@@ -21,7 +21,7 @@ from sourdough.os.outbound import (
     unblock_task_if_no_open_proposals_tx,
     upsert_unknown_reconciliation_proposal_tx,
 )
-from sourdough.os.validators import require_row
+from sourdough.os.validators import require_row, validate_page_bounds
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -37,20 +37,6 @@ _VALID_PROPOSAL_ACTIONS: Final[frozenset[str]] = frozenset(
     {"approve", "steer", "reject", "reconcile"}
 )
 _VALID_RECONCILE_OUTCOMES: Final[frozenset[str]] = frozenset({"succeeded", "failed"})
-_MAX_PAGE_LIMIT: Final[int] = 1_000
-_MAX_PAGE_OFFSET: Final[int] = 100_000
-
-
-def _validate_page(limit: int, offset: int) -> tuple[int, int]:
-    if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= _MAX_PAGE_LIMIT):
-        raise ValidationError("invalid_limit", f"limit must be int in 1..{_MAX_PAGE_LIMIT}.")
-    if (
-        isinstance(offset, bool)
-        or not isinstance(offset, int)
-        or not (0 <= offset <= _MAX_PAGE_OFFSET)
-    ):
-        raise ValidationError("invalid_offset", f"offset must be int in 0..{_MAX_PAGE_OFFSET}.")
-    return limit, offset
 
 
 class ProposalService:
@@ -76,7 +62,7 @@ class ProposalService:
         self, *, status: str | None = None, limit: int = 200, offset: int = 0
     ) -> dict[str, object]:
         """List proposals optionally filtered by lifecycle status with bounded pagination."""
-        lim, off = _validate_page(limit, offset)
+        lim, off = validate_page_bounds(limit, offset)
         with self._company.db.read_tx() as tx:
             if status is not None:
                 rows, truncated = tx.fetch_bounded(
@@ -103,7 +89,7 @@ class ProposalService:
         offset: int = 0,
     ) -> dict[str, object]:
         """List external actions optionally filtered by `task_id` and/or `status`."""
-        lim, off = _validate_page(limit, offset)
+        lim, off = validate_page_bounds(limit, offset)
         clauses: list[str] = []
         params: list[object] = []
         if task_id is not None:

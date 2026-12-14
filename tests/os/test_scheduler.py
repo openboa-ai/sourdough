@@ -1246,11 +1246,8 @@ async def _assert_p0_scheduler_regressions(
 ) -> None:
     """Guard idle zero-git dispatch, fail-closed coercers, scrubbed trigger errors, agent pause."""
     from sourdough.kernel.errors import InvariantError
-    from sourdough.os.triggers import (
-        coerce_harness_kind,
-        coerce_task_mode,
-        record_trigger_failure_tx,
-    )
+    from sourdough.os.tasks import coerce_harness_kind, coerce_task_mode
+    from sourdough.os.triggers import record_trigger_failure_tx
 
     with pytest.raises(InvariantError):
         coerce_task_mode("corrupted_mode")

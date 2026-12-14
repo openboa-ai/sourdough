@@ -89,7 +89,7 @@ Core enforces a flat, unidirectional 4-layer dependency graph verified mechanica
 ```mermaid
 flowchart TD
     L3["interface/ (L3)\nControl Plane (/api/v1, /api/v1/events) · Worker Plane (/mcp, /llm-proxy) · sourdough CLI · server.py Composition Root"]
-    L2["os/ (L2 · Unique 0->1 Company OS)\ncompany.py · session_ops.py · triggers.py · merge_gate.py · proposals.py · scheduler.py · mcp_tools.py"]
+    L2["os/ (L2 · Unique 0->1 Company OS)\ncompany.py · tasks.py · session_ops.py · triggers.py · merge_gate.py · proposals.py · scheduler.py · mcp_tools.py"]
     L1["boundary/ (L1 · Concrete Adapters & Containment)\ndb.py & schema.sql · git_cli.py · host_files.py · secrets.py · egress.py · containment.py · workers.py · llm_proxy.py"]
     L0["kernel/ (L0 · 100% Pure, Zero I/O)\nids.py · clock.py · errors.py · types.py · policy.py · ports.py"]
 
