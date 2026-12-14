@@ -124,3 +124,35 @@ def test_git_workspace_zero_trust_staging_deletions_merge_and_revert(
     assert ws.read_file_at_ref("main", "notes/old.txt") == "remove me\n"
     with pytest.raises(NotFoundError):
         ws.read_file_at_ref("main", "src/app.py")
+
+
+def test_git_cli_collision_rejection_gitignore_checkpoint_and_incomplete_init_recovery(
+    tmp_path: pathlib.Path,
+) -> None:
+    # 1. Incomplete bare workspace.git without refs/heads/main is recovered cleanly.
+    incomplete = tmp_path / "workspace.git"
+    incomplete.mkdir(parents=True)
+    (incomplete / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    ws = GitWorkspace(tmp_path)
+    main_sha = ws.init_workspace(charter_md="# Charter\n")
+    assert ws.main_sha() == main_sha
+    with pytest.raises(ConflictError):
+        ws.init_workspace(charter_md="# Duplicate\n")
+
+    # 2. Validated files matched by .gitignore are force-staged into checkpoint snapshots.
+    clone = ws.prepare_worker_clone("ses_ign", mode="standard", ref_sha=main_sha)
+    (clone / ".gitignore").write_text("*.dat\n", encoding="utf-8")
+    (clone / "result.dat").write_text("important checkpoint\n", encoding="utf-8")
+    snap = ws.stage_worker_snapshot(
+        clone, task_id="tsk_ign", base_sha=main_sha, message="checkpoint ignored file"
+    )
+    assert snap.has_changes is True
+    assert ws.read_file_at_ref(snap.commit_sha, "result.dat") == "important checkpoint\n"
+
+    # 3. Noncanonical trailing-whitespace filenames fail closed instead of colliding.
+    (clone / "report.txt").write_text("first\n", encoding="utf-8")
+    (clone / "report.txt ").write_text("second\n", encoding="utf-8")
+    with pytest.raises(ValidationError):
+        ws.stage_worker_snapshot(
+            clone, task_id="tsk_col", base_sha=main_sha, message="collision check"
+        )

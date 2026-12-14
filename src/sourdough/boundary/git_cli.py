@@ -207,7 +207,21 @@ def _collect_worker_file(
     counters[0] += len(data)
     if counters[0] > _MAX_STAGE_TOTAL_BYTES:
         raise ValidationError("stage_byte_limit", "Submission exceeds maximum total size.")
-    files[_assert_safe_repo_path(rel)] = (data, is_exec)
+    norm = _assert_safe_repo_path(rel)
+    if norm != rel or norm in files:
+        raise ValidationError(
+            "unsafe_clone_entry", f"Noncanonical or colliding filename rejected: {rel!r}"
+        )
+    files[norm] = (data, is_exec)
+
+
+def _validate_entry_name(name: str, prefix: str) -> str:
+    if "\\" in name or name != name.strip() or "\x00" in name:
+        raise ValidationError("unsafe_clone_entry", f"Noncanonical filename rejected: {name!r}")
+    rel = f"{prefix}/{name}" if prefix else name
+    if _is_forbidden_git_segment(name):
+        raise ValidationError("unsafe_clone_entry", f"Forbidden git metadata path: {rel}")
+    return rel
 
 
 def _walk_worker_dir(
@@ -225,9 +239,7 @@ def _walk_worker_dir(
     for name in sorted(os.listdir(dir_fd)):
         if not prefix and name == ".git":
             continue
-        rel = f"{prefix}/{name}" if prefix else name
-        if _is_forbidden_git_segment(name):
-            raise ValidationError("unsafe_clone_entry", f"Forbidden git metadata path: {rel}")
+        rel = _validate_entry_name(name, prefix)
         try:
             st = os.lstat(name, dir_fd=dir_fd)
         except OSError as exc:
@@ -319,15 +331,23 @@ class GitWorkspace:
         shutil.rmtree(dest / ".git" / "hooks", ignore_errors=True)
 
     def init_workspace(self, *, charter_md: str, checks_json: str | None = None) -> str:
-        """Initialize bare `workspace.git` with initial `COMPANY.md` commit on `main`."""
+        """Atomically initialize bare `workspace.git` with initial `COMPANY.md` commit on `main`."""
         if self._bare_dir.exists():
-            raise ConflictError("workspace_exists", "workspace.git is already initialized.")
-        self._bare_dir.mkdir(parents=True, exist_ok=True)
-        _run_git_ok(
-            ["init", "--bare", "--initial-branch=main", str(self._bare_dir)], cwd=self._company_dir
-        )
+            if (
+                _run_git(
+                    ["rev-parse", "--verify", "refs/heads/main"], cwd=self._bare_dir
+                ).returncode
+                == 0
+            ):
+                raise ConflictError("workspace_exists", "workspace.git is already initialized.")
+            shutil.rmtree(self._bare_dir, ignore_errors=True)
+        tmp_bare = self._company_dir / f".workspace.git.init.{uuid.uuid4().hex[:12]}"
         staging = self._new_staging_dir("init")
         try:
+            tmp_bare.mkdir(parents=True, exist_ok=True)
+            _run_git_ok(
+                ["init", "--bare", "--initial-branch=main", str(tmp_bare)], cwd=self._company_dir
+            )
             _run_git_ok(["init", "--initial-branch=main"], cwd=staging)
             (staging / "COMPANY.md").write_text(charter_md, encoding="utf-8")
             if checks_json is not None:
@@ -337,11 +357,14 @@ class GitWorkspace:
             _run_git_ok(
                 ["commit", "--quiet", "-m", "chore: initialize company charter"], cwd=staging
             )
-            _run_git_ok(["remote", "add", "origin", str(self._bare_dir)], cwd=staging)
+            _run_git_ok(["remote", "add", "origin", str(tmp_bare)], cwd=staging)
             _run_git_ok(["push", "--quiet", "origin", "HEAD:refs/heads/main"], cwd=staging)
+            tmp_bare.rename(self._bare_dir)
             return self.main_sha()
         finally:
             shutil.rmtree(staging, ignore_errors=True)
+            if tmp_bare.exists():
+                shutil.rmtree(tmp_bare, ignore_errors=True)
 
     def main_sha(self) -> str:
         """Return exact 40-char commit SHA of `refs/heads/main`."""
@@ -461,7 +484,7 @@ class GitWorkspace:
         try:
             self._clone_bare_at(staging, b_sha)
             _mirror_files_into_staging(staging, files)
-            _run_git_ok(["add", "-A"], cwd=staging)
+            _run_git_ok(["add", "-A", "--force", "--", "."], cwd=staging)
             if not _run_git_ok(["status", "--porcelain"], cwd=staging):
                 changed_vs_main = self.list_changed_paths(self.main_sha(), b_sha)
                 return StagedSnapshot(
