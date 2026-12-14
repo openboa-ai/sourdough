@@ -1,0 +1,424 @@
+"""Real-substrate contract tests for L1 `boundary/egress.py`."""
+
+from __future__ import annotations
+
+import gzip
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import TYPE_CHECKING
+
+import pytest
+
+from sourdough.boundary.egress import OutboundGateway, is_globally_routable_ip
+from sourdough.boundary.secrets import REDACTED_TOKEN, SecretScrubber
+from sourdough.kernel.errors import ForbiddenError, PolicyDeniedError, ValidationError
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+
+def _mcp_response_for(
+    raw: str, session_id: str, proto_version: str
+) -> tuple[int, dict[str, str], bytes]:
+    req = json.loads(raw) if raw else {}
+    method = req.get("method")
+    if method == "initialize":
+        body = json.dumps(
+            {"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": "2025-03-26"}}
+        ).encode()
+        return 200, {"Content-Type": "application/json", "Mcp-Session-Id": "sess-42"}, body
+    if proto_version != "2025-03-26":
+        return 400, {}, b"missing negotiated MCP-Protocol-Version"
+    if method == "notifications/initialized":
+        return 202, {}, b""
+    if session_id != "sess-42":
+        return 400, {}, b"missing session"
+    tname = req.get("params", {}).get("name")
+    if tname == "rpc_err":
+        payload: dict[str, object] = {
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "error": {"code": -32000, "message": "boom"},
+        }
+    elif tname == "tool_err":
+        payload = {"jsonrpc": "2.0", "id": req["id"], "result": {"isError": True, "content": []}}
+    else:
+        payload = {
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "result": {"content": [{"type": "text", "text": "SPY=500"}]},
+        }
+    return 200, {"Content-Type": "application/json"}, json.dumps(payload).encode()
+
+
+class _LocalVenueHandler(BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:
+        _ = (format, args)
+
+    def _reply(self, status: int, headers: dict[str, str], body: bytes) -> None:
+        self.send_response(status)
+        for k, v in headers.items():
+            self.send_header(k, v)
+        if body:
+            self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def do_DELETE(self) -> None:
+        if self.headers.get("MCP-Protocol-Version", "") != "2025-03-26":
+            self._reply(400, {}, b"missing protocol version on teardown")
+            return
+        self._reply(204, {}, b"")
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length).decode("utf-8") if length else ""
+        if self.path == "/redirect":
+            self._reply(302, {"Location": "http://169.254.169.254/latest"}, b"")
+            return
+        if self.path == "/gzip-bomb":
+            self._reply(200, {"Content-Encoding": "gzip"}, gzip.compress(b"A" * 200_000))
+            return
+        if self.path == "/slowloris":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            for _ in range(10):
+                self.wfile.write(b"x")
+                self.wfile.flush()
+                time.sleep(0.15)
+            return
+        if self.path == "/flaky":
+            self._reply(503, {}, b"unavailable")
+            return
+        if self.path == "/boundary-secret":
+            secret = "boundary-secret-token-xyz987654321"
+            self._reply(
+                200, {"Content-Type": "text/plain"}, ("A" * 8185 + secret + "Z" * 100).encode()
+            )
+            return
+        if self.path == "/expand-secret":
+            # Raw fits under 8192 bytes (600 * 6 = 3600), but redaction expands > 8192!
+            self._reply(200, {"Content-Type": "text/plain"}, ("sec999 " * 600).encode())
+            return
+        if self.path == "/mcp":
+            req = json.loads(raw) if raw else {}
+            if (
+                req.get("method") == "tools/call"
+                and req.get("params", {}).get("name") == "sse_open"
+            ):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                frame = (
+                    b'data: {"jsonrpc":"2.0","id":2,'
+                    b'"result":{"content":[{"type":"text","text":"SSE_OK"}]}}\n\n'
+                )
+                self.wfile.write(frame)
+                self.wfile.flush()
+                time.sleep(2.0)
+                return
+            st, hdrs, body = _mcp_response_for(
+                raw,
+                self.headers.get("Mcp-Session-Id", ""),
+                self.headers.get("MCP-Protocol-Version", ""),
+            )
+            self._reply(st, hdrs, body)
+            return
+        payload = json.dumps(
+            {
+                "ok": True,
+                "path": self.path,
+                "auth": self.headers.get("Authorization", ""),
+                "override": self.headers.get("X-HTTP-Method-Override", ""),
+                "accept_enc": self.headers.get("Accept-Encoding", ""),
+                "echo": raw,
+            }
+        ).encode()
+        self._reply(200, {"Content-Type": "application/json"}, payload)
+
+
+@pytest.fixture
+def local_venue_url() -> Iterator[str]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _LocalVenueHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+async def test_egress_ssrf_hardening_and_live_dispatch(local_venue_url: str) -> None:
+    assert is_globally_routable_ip("93.184.216.34")
+    for blocked_ip in (
+        "127.0.0.1",
+        "10.0.0.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "::1",
+        "::ffff:169.254.169.254",
+        "64:ff9b::1.2.3.4",
+        "64:ff9b:1::1",
+        "fec0::1",
+        "2001:4860:4860::8888%lo0",
+    ):
+        assert not is_globally_routable_ip(blocked_ip)
+
+    scrubber = SecretScrubber()
+    prod_gw = OutboundGateway(
+        scrubber=scrubber,
+        is_production=True,
+        allow_dev_loopback=True,
+        resolver=lambda _h, _p: ["169.254.169.254"],
+    )
+    try:
+        with pytest.raises(ForbiddenError):
+            await prod_gw.resolve_and_pin(
+                base_url="https://localhost.",
+                req_path="/orders",
+                allowed_hosts=("localhost.",),
+                allowed_methods=("POST",),
+                allowed_paths=("/orders",),
+                method="POST",
+            )
+        with pytest.raises(ValidationError):
+            await prod_gw.resolve_and_pin(
+                base_url="https://api.example.com:0",
+                req_path="/orders",
+                allowed_hosts=("api.example.com",),
+                allowed_methods=("POST",),
+                allowed_paths=("/orders",),
+                method="POST",
+            )
+    finally:
+        prod_gw.close()
+
+    dev_gw = OutboundGateway(
+        scrubber=scrubber,
+        is_production=False,
+        allow_dev_loopback=True,
+        http_timeout_seconds=0.4,
+        max_response_bytes=8192,
+    )
+    try:
+        for bad_path in (
+            "/orders/42%23/comment",
+            "/orders/42%3F/comment",
+            "/orders/%252e%252e/admin",
+            "/orders#frag?admin=true",
+            "/orders?a=1\r\nX-Evil: 1",
+        ):
+            with pytest.raises(ValidationError):
+                await dev_gw.dispatch_http(
+                    base_url=local_venue_url,
+                    method="POST",
+                    path=bad_path,
+                    allowed_hosts=("127.0.0.1",),
+                    allowed_methods=("POST",),
+                    allowed_paths=("/orders/*", "/orders"),
+                )
+
+        with pytest.raises(PolicyDeniedError):
+            await dev_gw.dispatch_http(
+                base_url=local_venue_url,
+                method="POST",
+                path="/forbidden",
+                allowed_hosts=("127.0.0.1",),
+                allowed_methods=("POST",),
+                allowed_paths=("/orders",),
+            )
+
+        with pytest.raises(ValidationError):
+            await dev_gw.dispatch_http(
+                base_url=local_venue_url,
+                method="POST",
+                path="/orders",
+                allowed_hosts=("127.0.0.1",),
+                allowed_methods=("POST",),
+                allowed_paths=("/orders",),
+                secret_value="top-secret-key-999",
+                auth_injection={"kind": "header", "name": "Host"},
+            )
+
+        resp = await dev_gw.dispatch_http(
+            base_url=local_venue_url,
+            method="POST",
+            path="/orders",
+            allowed_hosts=("127.0.0.1",),
+            allowed_methods=("POST",),
+            allowed_paths=("/orders",),
+            body={"qty": 5},
+            caller_headers={"X-HTTP-Method-Override": "DELETE", "Authorization": "Bearer spoof"},
+            secret_value="supersecret123",
+            auth_injection={"kind": "basic", "username": "api"},
+        )
+        assert resp.outcome == "succeeded"
+        assert resp.status_code == 200
+        parsed = json.loads(resp.body_text)
+        assert parsed["override"] == ""
+        assert parsed["accept_enc"] == "identity"
+        assert "YXBpOnN1cGVyc2VjcmV0MTIz" not in resp.body_text
+        assert REDACTED_TOKEN in resp.body_text
+
+        # Trailing slash is preserved AND strictly enforced in allowlist matching.
+        with pytest.raises(PolicyDeniedError):
+            await dev_gw.dispatch_http(
+                base_url=local_venue_url,
+                method="POST",
+                path="/orders/",
+                allowed_hosts=("127.0.0.1",),
+                allowed_methods=("POST",),
+                allowed_paths=("/orders",),
+                body={"qty": 1},
+            )
+        slash_resp = await dev_gw.dispatch_http(
+            base_url=local_venue_url,
+            method="POST",
+            path="/orders/",
+            allowed_hosts=("127.0.0.1",),
+            allowed_methods=("POST",),
+            allowed_paths=("/orders/",),
+            body={"qty": 1},
+        )
+        assert slash_resp.outcome == "succeeded"
+        assert json.loads(slash_resp.body_text)["path"] == "/orders/"
+
+        # Secret straddling max_response_bytes is scrubbed BEFORE truncation.
+        bound_resp = await dev_gw.dispatch_http(
+            base_url=local_venue_url,
+            method="POST",
+            path="/boundary-secret",
+            allowed_hosts=("127.0.0.1",),
+            allowed_methods=("POST",),
+            allowed_paths=("/boundary-secret",),
+            secret_value="boundary-secret-token-xyz987654321",
+            auth_injection={"kind": "bearer"},
+        )
+        assert bound_resp.outcome == "succeeded"
+        assert bound_resp.truncated is True
+        assert "boundary-" not in bound_resp.body_text
+
+        # Redaction expansion beyond max_response_bytes is capped and marked truncated.
+        exp_resp = await dev_gw.dispatch_http(
+            base_url=local_venue_url,
+            method="POST",
+            path="/expand-secret",
+            allowed_hosts=("127.0.0.1",),
+            allowed_methods=("POST",),
+            allowed_paths=("/expand-secret",),
+            secret_value="sec999",
+            auth_injection={"kind": "bearer"},
+        )
+        assert exp_resp.outcome == "succeeded"
+        assert exp_resp.truncated is True
+        assert len(exp_resp.body_text.encode("utf-8")) <= 8192
+        assert "sec999" not in exp_resp.body_text
+
+        # MCP SSE returns immediately upon matching JSON-RPC id even if stream stays open.
+        sse_resp = await dev_gw.dispatch_mcp_tool(
+            base_url=f"{local_venue_url}/mcp",
+            tool_name="sse_open",
+            arguments={},
+            allowed_hosts=("127.0.0.1",),
+            allowed_tools=("sse_open",),
+        )
+        assert sse_resp.outcome == "succeeded"
+        assert "SSE_OK" in sse_resp.body_text
+
+        # MCP negotiates initialize + Mcp-Session-Id, pins DNS once, and classifies errors.
+        resolve_calls = 0
+        orig_resolve = dev_gw.resolve_and_pin
+
+        async def _counting_resolve(
+            *,
+            base_url: str,
+            req_path: str,
+            allowed_hosts: tuple[str, ...],
+            allowed_methods: tuple[str, ...],
+            allowed_paths: tuple[str, ...],
+            method: str,
+        ) -> object:
+            nonlocal resolve_calls
+            resolve_calls += 1
+            return await orig_resolve(
+                base_url=base_url,
+                req_path=req_path,
+                allowed_hosts=allowed_hosts,
+                allowed_methods=allowed_methods,
+                allowed_paths=allowed_paths,
+                method=method,
+            )
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(dev_gw, "resolve_and_pin", _counting_resolve)
+            mcp_resp = await dev_gw.dispatch_mcp_tool(
+                base_url=f"{local_venue_url}/mcp",
+                tool_name="get_quote",
+                arguments={"symbol": "SPY"},
+                allowed_hosts=("127.0.0.1",),
+                allowed_tools=("get_quote", "rpc_err", "tool_err"),
+            )
+        assert resolve_calls == 1
+        assert mcp_resp.outcome == "succeeded"
+        assert "SPY=500" in mcp_resp.body_text
+
+        mcp_rpc_err = await dev_gw.dispatch_mcp_tool(
+            base_url=f"{local_venue_url}/mcp",
+            tool_name="rpc_err",
+            arguments={},
+            allowed_hosts=("127.0.0.1",),
+            allowed_tools=("rpc_err",),
+        )
+        assert mcp_rpc_err.outcome == "failed"
+        assert mcp_rpc_err.error_code == "mcp_rpc_error"
+
+        mcp_tool_err = await dev_gw.dispatch_mcp_tool(
+            base_url=f"{local_venue_url}/mcp",
+            tool_name="tool_err",
+            arguments={},
+            allowed_hosts=("127.0.0.1",),
+            allowed_tools=("tool_err",),
+        )
+        assert mcp_tool_err.outcome == "failed"
+        assert mcp_tool_err.error_code == "mcp_tool_error"
+
+        gz_resp = await dev_gw.dispatch_http(
+            base_url=local_venue_url,
+            method="POST",
+            path="/gzip-bomb",
+            allowed_hosts=("127.0.0.1",),
+            allowed_methods=("POST",),
+            allowed_paths=("/gzip-bomb",),
+        )
+        assert gz_resp.outcome == "unknown"
+        assert gz_resp.error_code == "upstream_unsupported_encoding"
+
+        slow = await dev_gw.dispatch_http(
+            base_url=local_venue_url,
+            method="POST",
+            path="/slowloris",
+            allowed_hosts=("127.0.0.1",),
+            allowed_methods=("POST",),
+            allowed_paths=("/slowloris",),
+        )
+        assert slow.outcome == "unknown"
+        assert slow.error_code == "upstream_timeout"
+
+        redir = await dev_gw.dispatch_http(
+            base_url=local_venue_url,
+            method="POST",
+            path="/redirect",
+            allowed_hosts=("127.0.0.1",),
+            allowed_methods=("POST",),
+            allowed_paths=("/redirect",),
+        )
+        assert redir.outcome == "unknown"
+        assert redir.status_code == 302
+    finally:
+        dev_gw.close()

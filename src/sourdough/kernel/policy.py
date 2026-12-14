@@ -315,18 +315,19 @@ def evaluate_external_action_policy(
 
 
 def _normalize_http_path_glob(raw_pattern: str) -> str:
-    """Normalize a server-owned HTTP path glob without stripping `?` wildcards."""
+    """Normalize a server-owned HTTP path glob preserving trailing-slash shape."""
     pat = raw_pattern.strip()
     if not pat.startswith("/") or "\x00" in pat or "\\" in pat or "/../" in f"{pat}/":
         raise ValidationError("invalid_http_path", f"Invalid HTTP path glob: {raw_pattern!r}")
     collapsed = posixpath.normpath(pat)
     while collapsed.startswith("//"):
         collapsed = collapsed[1:]
-    return "/" if collapsed in {"", "/"} else collapsed.rstrip("/")
+    base = "/" if collapsed in {"", "/"} else collapsed.rstrip("/")
+    return f"{base}/" if (pat.endswith("/") and base != "/") else base
 
 
 def normalize_http_path(raw_path: str) -> str:
-    """Normalize an incoming HTTP request path for fail-closed operation classification."""
+    """Normalize an incoming HTTP request path preserving trailing-slash shape."""
     stripped = raw_path.split("#", 1)[0].split("?", 1)[0].strip()
     if not stripped.startswith("/") or "\x00" in stripped or "\\" in stripped:
         raise ValidationError("invalid_http_path", f"Invalid HTTP path: {raw_path!r}")
@@ -336,7 +337,21 @@ def normalize_http_path(raw_path: str) -> str:
     collapsed = posixpath.normpath(decoded)
     while collapsed.startswith("//"):
         collapsed = collapsed[1:]
-    return "/" if collapsed in {"", "/"} else collapsed.rstrip("/")
+    base = "/" if collapsed in {"", "/"} else collapsed.rstrip("/")
+    return f"{base}/" if (decoded.endswith("/") and base != "/") else base
+
+
+def _rule_matches_path(norm_path: str, stripped_path: str, rule: ConnectorOperationRule) -> bool:
+    if not rule.path_globs:
+        return True
+    is_elevated = rule.action_risk != "read" or rule.requires_approval
+    candidates = (norm_path, stripped_path) if is_elevated else (norm_path,)
+    for raw_p in rule.path_globs:
+        norm_p = _normalize_http_path_glob(raw_p)
+        pats = (norm_p, "/" if norm_p == "/" else norm_p.rstrip("/")) if is_elevated else (norm_p,)
+        if any(fnmatch.fnmatchcase(cand, pat) for cand in candidates for pat in pats):
+            return True
+    return False
 
 
 def classify_connector_operation(
@@ -357,14 +372,12 @@ def classify_connector_operation(
         return "external_write", True, None
     upper_method = method.strip().upper()
     norm_path = normalize_http_path(path)
+    stripped_path = "/" if norm_path == "/" else norm_path.rstrip("/")
     for rule in rules:
         if rule.tool_names or (not rule.methods and not rule.path_globs):
             continue
         method_ok = not rule.methods or upper_method in {m.strip().upper() for m in rule.methods}
-        path_ok = not rule.path_globs or any(
-            fnmatch.fnmatchcase(norm_path, _normalize_http_path_glob(p)) for p in rule.path_globs
-        )
-        if method_ok and path_ok:
+        if method_ok and _rule_matches_path(norm_path, stripped_path, rule):
             return rule.action_risk, rule.requires_approval, rule.amount_field
     if upper_method in {"GET", "HEAD"}:
         return "read", False, None
