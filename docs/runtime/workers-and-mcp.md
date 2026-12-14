@@ -10,7 +10,7 @@ Every `Session` invokes one `WorkerPort` implementation inside its standalone cl
 
 | Adapter | Underlying Runtime | Invocation Contract |
 |---|---|---|
-| **`SubprocessHarnessWorker` (`codex`)** | `codex exec` | `--ephemeral --ignore-user-config --ignore-rules -s workspace-write\|read-only --color never -C <clone_dir> --json` wired to the Worker Plane Listener `/mcp` with explicit per-tool `-c mcp_servers.sourdough.tools.<name>.approval_mode="approve"` so non-interactive execution invokes Sourdough MCP tools cleanly. |
+| **`SubprocessHarnessWorker` (`codex`)** | `codex exec` | `--ephemeral --ignore-user-config --ignore-rules --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --color never -C <clone_dir> --json` (relying strictly on Sourdough's outer OS/OCI `SandboxProvider` with a `0700` per-session ephemeral `CODEX_HOME` and `TMPDIR=/tmp`) wired to the Worker Plane Listener `/mcp` with explicit per-tool `-c mcp_servers.sourdough.tools.<name>.approval_mode="approve"`. |
 | **`SubprocessHarnessWorker` (`claude`)** | `claude -p` | Non-interactive print mode (`--output-format stream-json --mcp-config <ephemeral_mcp_json>`) scoped to `<clone_dir>` with explicit allowed Sourdough MCP tools. |
 | **`SubprocessHarnessWorker` (`gemini`)** | `gemini` | Headless JSON mode pointing at `<clone_dir>` and the ephemeral Sourdough MCP server config. |
 | **`ScriptedWorker`** | Deterministic in-process driver | Executes deterministic scripted worktree edits and real `/mcp` JSON-RPC calls at `$0` cost for CI contract suites and offline black-box evals (`--suite dev`). |
