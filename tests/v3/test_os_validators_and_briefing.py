@@ -180,6 +180,18 @@ def test_briefing_presence_and_git_cli_cas_and_check_pinning(tmp_path: pathlib.P
         stranded_totals = stranded_brief["totals"]
         assert isinstance(stranded_totals, dict)
         assert stranded_totals["stranded_paused_agent_tasks"] == 1
+
+        # Monthly budget exhaustion elevates Presence to waiting_on_you even with 0 active tasks.
+        with db.write_tx() as tx:
+            tx.execute("DELETE FROM tasks")
+            tx.execute("UPDATE agents SET status = 'active' WHERE agent_id = 'agt_1'")
+            tx.execute(
+                "INSERT INTO budget_windows (window_kind, scope_ref, window_key, spent_micros, "
+                "financial_committed_micros, updated_at) "
+                "VALUES ('company_monthly', 'cmp_1', '2026-06', 500000000, 0, ?)",
+                (now,),
+            )
+        assert build_briefing(db, clock)["presence"] == "waiting_on_you"
     finally:
         db.close()
 

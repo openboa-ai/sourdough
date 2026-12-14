@@ -180,7 +180,7 @@ def build_briefing(
             (cid, month_key),
         )
     month_spent = int(str(month_row["spent_micros"])) if month_row else 0
-    budget_blocked = counts["active_tasks"] > 0 and month_spent >= policy.monthly_budget_micros
+    budget_blocked = month_spent >= policy.monthly_budget_micros
     presence: PresenceState
     if (
         comp["status"] != "active"
