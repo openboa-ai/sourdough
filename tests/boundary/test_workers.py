@@ -55,6 +55,42 @@ async def test_subprocess_worker_hardening_and_scripted_worker(
     with pytest.raises(ValidationError):
         build_harness_argv(bad_req, for_oci=False, temp_files=[], extra_env_out={})
 
+    # Codex uses outer-sandboxed flags + ephemeral 0700 CODEX_HOME (cleaned up on exit).
+    cx_tdirs: list[pathlib.Path] = []
+    cx_extra: dict[str, str] = {}
+    cx_req = WorkerSessionRequest(
+        session_id="ses_cx",
+        task_id="tsk_1",
+        agent_id="agt_1",
+        harness="codex",
+        model="gpt-5.6-luna",
+        mode="blind_research",
+        clone_dir=str(clone_dir),
+        log_path=str(tmp_path / "cx.jsonl"),
+        prompt="hello",
+        mcp_url="http://127.0.0.1:4311/mcp",
+        mcp_token="a" * 64,
+        allowed_mcp_tools=("sourdough_record_finding",),
+        timeout_seconds=10,
+    )
+    cx_argv = build_harness_argv(
+        cx_req, for_oci=False, temp_files=[], extra_env_out=cx_extra, temp_dirs=cx_tdirs
+    )
+    assert "--dangerously-bypass-approvals-and-sandbox" in cx_argv
+    assert "--skip-git-repo-check" in cx_argv
+    assert "CODEX_HOME" in cx_extra
+    assert len(cx_tdirs) == 1
+    assert cx_tdirs[0].is_dir()
+    assert (cx_tdirs[0].stat().st_mode & 0o777) == 0o700
+    shutil.rmtree(cx_tdirs[0], ignore_errors=True)
+
+    cx_oci_extra: dict[str, str] = {}
+    cx_oci_argv = build_harness_argv(
+        cx_req, for_oci=True, temp_files=[], extra_env_out=cx_oci_extra
+    )
+    assert "--dangerously-bypass-approvals-and-sandbox" in cx_oci_argv
+    assert cx_oci_extra["CODEX_HOME"] == "/tmp/sd-codex-home"
+
     # Verify Gemini temp configs created 0o600 and cleaned up.
     tfiles: list[pathlib.Path] = []
     extra_g: dict[str, str] = {}

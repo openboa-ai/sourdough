@@ -142,6 +142,20 @@ def _escape_sbpl_path(path: pathlib.Path) -> str:
     return resolved.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def _ancestor_literals(company_dir: pathlib.Path, allowed_dir: pathlib.Path) -> list[str]:
+    """Return literal ancestor paths from `company_dir` down to `allowed_dir.parent`."""
+    c_res, a_res = company_dir.resolve(), allowed_dir.resolve()
+    if not a_res.is_relative_to(c_res):
+        return []
+    out: list[str] = []
+    cur = a_res.parent
+    while cur != c_res and cur.is_relative_to(c_res):
+        out.append(_escape_sbpl_path(cur))
+        cur = cur.parent
+    out.append(_escape_sbpl_path(c_res))
+    return out
+
+
 def _build_macos_sbpl(
     *, company_dir: pathlib.Path, allowed_dir: pathlib.Path, allow_network: bool, writable: bool
 ) -> str:
@@ -160,8 +174,12 @@ def _build_macos_sbpl(
         "(deny file-write*)",
         tmp_rule,
         f'(deny file-read* file-write* process-exec* (subpath "{cdir}"))',
-        f'(allow file-read* process-exec* (subpath "{adir}"))',
     ]
+    ancestors = _ancestor_literals(company_dir, allowed_dir)
+    if ancestors:
+        lit_expr = " ".join(f'(literal "{p}")' for p in ancestors)
+        lines.append(f"(allow file-read-metadata {lit_expr})")
+    lines.append(f'(allow file-read* process-exec* (subpath "{adir}"))')
     if writable:
         lines.append(f'(allow file-write* (subpath "{adir}"))')
     return "\n".join(lines) + "\n"

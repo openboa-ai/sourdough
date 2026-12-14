@@ -159,9 +159,17 @@ def _poll_task_terminal(
     while time.monotonic() < deadline:
         detail = node.api_json("GET", f"/api/v1/tasks/{task_id}", expected_status=200)
         task = detail["task"]
-        if isinstance(task, dict) and task.get("status") in {"done", "failed", "cancelled"}:
+        sessions = detail.get("sessions", [])
+        all_settled = isinstance(sessions, list) and all(
+            isinstance(s, dict) and s.get("exit_code") is not None for s in sessions
+        )
+        if (
+            isinstance(task, dict)
+            and task.get("status") in {"done", "failed", "cancelled"}
+            and all_settled
+        ):
             return detail
-        time.sleep(1.0)
+        time.sleep(0.5)
     raise TimeoutError(f"Task {task_id} did not reach terminal status within {timeout_seconds}s")
 
 

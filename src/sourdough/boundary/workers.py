@@ -161,12 +161,13 @@ def _validate_extra_env(extra: Sequence[tuple[str, str]]) -> dict[str, str]:
 
 def _build_worker_env(request: WorkerSessionRequest, *, for_oci: bool) -> dict[str, str]:
     env: dict[str, str] = (
-        {"LANG": "C.UTF-8", "TERM": "dumb"}
+        {"LANG": "C.UTF-8", "TERM": "dumb", "TMPDIR": "/tmp"}
         if for_oci
         else {k: os.environ[k] for k in _SAFE_CLI_ENV_KEYS if k in os.environ}
     )
     if not for_oci:
         env.setdefault("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
+        env["TMPDIR"] = "/tmp"
     env.update(_validate_extra_env(request.extra_env))
     # Protected Sourdough tokens and proxy URLs are written LAST so extra_env cannot override them.
     env["SOURDOUGH_MCP_TOKEN"] = request.mcp_token
@@ -488,26 +489,55 @@ def _open_log_0600(log_path: pathlib.Path) -> int:
     return fd
 
 
+def _cleanup_temp_paths(
+    temp_files: Sequence[pathlib.Path], temp_dirs: Sequence[pathlib.Path]
+) -> None:
+    for tmp in temp_files:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+    for tdir in temp_dirs:
+        shutil.rmtree(tdir, ignore_errors=True)
+
+
+def _prepare_codex_home(temp_dirs: list[pathlib.Path]) -> str:
+    """Create a 0700 per-session CODEX_HOME under /tmp symlinking read-only auth.json."""
+    codex_dir = pathlib.Path(tempfile.mkdtemp(prefix="sd-codex-home-", dir="/tmp"))
+    temp_dirs.append(codex_dir)
+    raw_home = os.environ.get("CODEX_HOME", "").strip()
+    src_home = pathlib.Path(raw_home) if raw_home else (pathlib.Path.home() / ".codex")
+    auth_src = src_home / "auth.json"
+    if auth_src.is_file():
+        with contextlib.suppress(OSError):
+            (codex_dir / "auth.json").symlink_to(auth_src.resolve())
+    return str(codex_dir)
+
+
 def build_harness_argv(
     request: WorkerSessionRequest,
     *,
     for_oci: bool,
     temp_files: list[pathlib.Path],
     extra_env_out: dict[str, str],
+    temp_dirs: list[pathlib.Path] | None = None,
 ) -> list[str]:
     """Construct validated native CLI argv (prompt always fed via stdin)."""
     _validate_request_fields(request)
-    sandbox_mode = "read-only" if request.mode == "review" else "workspace-write"
     if request.harness == "codex":
         binary = "codex" if for_oci else (shutil.which("codex") or "codex")
+        if for_oci:
+            extra_env_out["CODEX_HOME"] = "/tmp/sd-codex-home"
+        elif temp_dirs is not None:
+            extra_env_out["CODEX_HOME"] = _prepare_codex_home(temp_dirs)
+        # Sourdough enforces outer OS/OCI containment (read-only mount in review, denied
+        # <company_dir>, zero secrets). Nested inner Seatbelt/bwrap fails with EPERM.
         argv = [
             binary,
             "exec",
             "--ephemeral",
             "--ignore-user-config",
             "--ignore-rules",
-            "-s",
-            sandbox_mode,
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--skip-git-repo-check",
             "--color",
             "never",
             "-C",
@@ -687,12 +717,19 @@ class SubprocessHarnessWorker:
         self._killed_sessions: set[str] = set()
 
     def _prepare_launch(
-        self, request: WorkerSessionRequest, temp_files: list[pathlib.Path]
+        self,
+        request: WorkerSessionRequest,
+        temp_files: list[pathlib.Path],
+        temp_dirs: list[pathlib.Path],
     ) -> tuple[list[str], dict[str, str], str | None]:
         for_oci = self._oci_sandbox is not None
         extra_cfg_env: dict[str, str] = {}
         cli_argv = build_harness_argv(
-            request, for_oci=for_oci, temp_files=temp_files, extra_env_out=extra_cfg_env
+            request,
+            for_oci=for_oci,
+            temp_files=temp_files,
+            extra_env_out=extra_cfg_env,
+            temp_dirs=temp_dirs,
         )
         worker_env = _build_worker_env(request, for_oci=for_oci)
         worker_env.update(extra_cfg_env)
@@ -744,6 +781,7 @@ class SubprocessHarnessWorker:
                 exit_code=-9, summary="Session killed before launch.", killed=True
             )
         temp_files: list[pathlib.Path] = []
+        temp_dirs: list[pathlib.Path] = []
         acc = _UsageAccumulator(request.harness, model=request.model, rate_cards=self._rate_cards)
         proc: asyncio.subprocess.Process | None = None
         cname: str | None = None
@@ -751,7 +789,7 @@ class SubprocessHarnessWorker:
         killed = False
         terminated = False
         try:
-            argv, proc_env, cname = self._prepare_launch(request, temp_files)
+            argv, proc_env, cname = self._prepare_launch(request, temp_files, temp_dirs)
             log_fd = _open_log_0600(pathlib.Path(request.log_path))
             with os.fdopen(log_fd, "w", encoding="utf-8") as log_fh:
                 proc = await asyncio.create_subprocess_exec(
@@ -799,9 +837,7 @@ class SubprocessHarnessWorker:
             self._active_procs.pop(request.session_id, None)
             self._active_containers.pop(request.session_id, None)
             self._killed_sessions.discard(request.session_id)
-            for tmp in temp_files:
-                with contextlib.suppress(OSError):
-                    tmp.unlink(missing_ok=True)
+            _cleanup_temp_paths(temp_files, temp_dirs)
         return self._finalize_result(
             proc=proc,
             acc=acc,
