@@ -165,6 +165,9 @@ def _expand_secret_variants(secret: str) -> tuple[str, ...]:
     return tuple(sorted(variants, key=len, reverse=True))
 
 
+type _VaultSig = tuple[int, int, int, int, int, int, int, int, int, int]
+
+
 class LocalAesGcmSecretStore:
     """Server-only per-company AES-256-GCM vault (`<company_dir>/vault.enc` + `vault.key`)."""
 
@@ -175,34 +178,29 @@ class LocalAesGcmSecretStore:
         self._enc_path = self._company_dir / "vault.enc"
         self._lock_path = self._company_dir / "vault.lock"
         self._lock = threading.RLock()
-        self._cache_sig: tuple[int, int, int, int, int, int, int, int, int, int] | None = None
+        self._cache_sig: _VaultSig | None = None
         self._plaintext_cache: dict[str, str] = {}
 
-    def _current_vault_sig(
-        self,
-    ) -> tuple[int, int, int, int, int, int, int, int, int, int] | None:
+    def _current_vault_sig(self) -> _VaultSig | None:
         try:
-            enc_st = os.lstat(self._enc_path)
-            key_st = os.lstat(self._key_path)
+            es, ks = os.lstat(self._enc_path), os.lstat(self._key_path)
         except OSError:
             return None
-        if (
-            not stat.S_ISREG(enc_st.st_mode)
-            or not stat.S_ISREG(key_st.st_mode)
-            or (key_st.st_mode & 0o077) != 0
+        if not (
+            stat.S_ISREG(es.st_mode) and stat.S_ISREG(ks.st_mode) and (ks.st_mode & 0o077) == 0
         ):
             return None
         return (
-            enc_st.st_dev,
-            enc_st.st_ino,
-            enc_st.st_mtime_ns,
-            enc_st.st_ctime_ns,
-            enc_st.st_size,
-            key_st.st_dev,
-            key_st.st_ino,
-            key_st.st_mtime_ns,
-            key_st.st_ctime_ns,
-            key_st.st_size,
+            es.st_dev,
+            es.st_ino,
+            es.st_mtime_ns,
+            es.st_ctime_ns,
+            es.st_size,
+            ks.st_dev,
+            ks.st_ino,
+            ks.st_mtime_ns,
+            ks.st_ctime_ns,
+            ks.st_size,
         )
 
     def _invalidate_cache(self) -> None:
@@ -281,10 +279,7 @@ class LocalAesGcmSecretStore:
         return out
 
     def _cache_store_if_stable(
-        self,
-        pre_sig: tuple[int, int, int, int, int, int, int, int, int, int] | None,
-        store_ref: str,
-        plaintext: str,
+        self, pre_sig: _VaultSig | None, store_ref: str, plaintext: str
     ) -> None:
         post_sig = self._current_vault_sig()
         if pre_sig is not None and post_sig == pre_sig:

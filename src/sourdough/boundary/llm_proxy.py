@@ -81,12 +81,12 @@ def _load_default_model_rates() -> dict[str, ModelRate]:
             raise ValueError(f"Invalid model name in model_rates.json: {name!r}")
     return {
         name: ModelRate(
-            input_micros_per_1m=r.input_micros_per_1m,
-            cached_input_micros_per_1m=r.cached_input_micros_per_1m,
-            cache_creation_input_micros_per_1m=r.cache_creation_input_micros_per_1m,
-            output_micros_per_1m=r.output_micros_per_1m,
-            cache_creation_1h_input_micros_per_1m=r.cache_creation_1h_input_micros_per_1m,
-            long_context=r.long_context,
+            r.input_micros_per_1m,
+            r.cached_input_micros_per_1m,
+            r.cache_creation_input_micros_per_1m,
+            r.output_micros_per_1m,
+            r.cache_creation_1h_input_micros_per_1m,
+            r.long_context,
         )
         for name, r in parsed.items()
     }
@@ -766,17 +766,7 @@ class _StreamMeter:
         self.record_sse_block_sync(block)
         await self.flush_live_partial()
 
-    async def finalize_sse(self) -> ProxyUsage | None:
-        if self._running is None:
-            est = self._effective_partial_counts()
-            if est is None:
-                return None
-            self._mark_aborted()
-            return await self.emit(est, basis="partial_proxy", force=True)
-        counts, dg = _apply_anthropic_1h_fallback(
-            self._binding.provider, self._running, requested_1h_cache=self._req_1h
-        )
-        ok = self._saw_terminal and not self._saw_error and not (counts.unk or dg)
+    async def _finalize_with(self, counts: UsageCounts, *, ok: bool) -> ProxyUsage:
         eff: Literal["exact_proxy", "partial_proxy"] = "exact_proxy" if ok else "partial_proxy"
         if eff == "partial_proxy":
             self._mark_aborted()
@@ -785,19 +775,21 @@ class _StreamMeter:
             self._finalized_exact = True
         return out
 
+    async def finalize_sse(self) -> ProxyUsage | None:
+        if self._running is None:
+            est = self._effective_partial_counts()
+            return None if est is None else await self._finalize_with(est, ok=False)
+        counts, dg = _apply_anthropic_1h_fallback(
+            self._binding.provider, self._running, requested_1h_cache=self._req_1h
+        )
+        ok = self._saw_terminal and not self._saw_error and not (counts.unk or dg)
+        return await self._finalize_with(counts, ok=ok)
+
     async def finalize_json(self, raw_body: bytes) -> ProxyUsage | None:
         counts, ok = _extract_json_body_usage(
             self._binding.provider, raw_body, requested_1h_cache=self._req_1h
         )
-        if counts is None:
-            return None
-        eff: Literal["exact_proxy", "partial_proxy"] = "exact_proxy" if ok else "partial_proxy"
-        if eff == "partial_proxy":
-            self._mark_aborted()
-        out = await self.emit(counts, basis=eff, force=True)
-        if out.cost_basis == "exact_proxy":
-            self._finalized_exact = True
-        return out
+        return None if counts is None else await self._finalize_with(counts, ok=ok)
 
     async def _drain_inflight_emit(self) -> None:
         pending = self._inflight_emit
@@ -993,23 +985,19 @@ class LlmBudgetProxy:
         if binding.provider != provider:
             raise ForbiddenError("provider_pin_violation", "Token bound to a different provider.")
 
-    def _reject_openai_cache_ttl(self, raw_ttl: object, *, label: str) -> None:
+    def _check_openai_ttl(self, raw_ttl: object) -> None:
         if raw_ttl not in {None, "in_memory", "in-memory"}:
             raise PolicyDeniedError(
-                "unsupported_cache_retention", f"Unsupported OpenAI {label}={raw_ttl!r}."
+                "unsupported_cache_retention", f"Unsupported cache TTL: {raw_ttl!r}"
             )
 
     def _inspect_openai_cache_controls(self, payload: dict[str, object]) -> None:
-        self._reject_openai_cache_ttl(
-            payload.get("prompt_cache_retention"), label="prompt_cache_retention"
-        )
+        self._check_openai_ttl(payload.get("prompt_cache_retention"))
         if (pco := payload.get("prompt_cache_options")) is not None:
             if not isinstance(pco, dict):
                 raise ValidationError("invalid_cache_control", "prompt_cache_options must be dict.")
-            self._reject_openai_cache_ttl(pco.get("ttl"), label="prompt_cache_options.ttl")
-            self._reject_openai_cache_ttl(
-                pco.get("retention"), label="prompt_cache_options.retention"
-            )
+            self._check_openai_ttl(pco.get("ttl"))
+            self._check_openai_ttl(pco.get("retention"))
         items = (
             payload.get("input")
             if isinstance(payload.get("input"), list)
@@ -1022,10 +1010,8 @@ class LlmBudgetProxy:
                         raise ValidationError(
                             "invalid_cache_control", "prompt_cache_breakpoint must be dict."
                         )
-                    self._reject_openai_cache_ttl(bp.get("ttl"), label="prompt_cache_breakpoint")
-                    self._reject_openai_cache_ttl(
-                        bp.get("retention"), label="prompt_cache_breakpoint"
-                    )
+                    self._check_openai_ttl(bp.get("ttl"))
+                    self._check_openai_ttl(bp.get("retention"))
 
     def _enforce_openai_body_policy(self, clean_path: str, payload: dict[str, object]) -> None:
         if (tier := payload.get("service_tier")) not in {None, "default", "auto"}:
@@ -1163,15 +1149,17 @@ class LlmBudgetProxy:
     def _scrub_with(self, raw: bytes, api_scrubber: SecretScrubber) -> bytes:
         return self._scrubber.scrub_bytes(api_scrubber.scrub_bytes(raw))
 
-    def _register_inflight_or_fail(
-        self, tok_hash: str, binding: ProxySessionBinding, task: asyncio.Task[object] | None
-    ) -> None:
-        with self._lock:
-            cur = self._by_session.get(binding.session_id)
-            if cur is None or cur[0] != tok_hash or cur[1] is not binding:
-                raise AuthError("proxy_token_revoked", "LLM proxy token was revoked.")
-            if task is not None:
-                self._inflight.setdefault(binding.session_id, set()).add(task)
+    def _bad_gateway_error(
+        self, exc: BaseException, api_scrubber: SecretScrubber
+    ) -> BadGatewayError:
+        safe = api_scrubber.scrub_text(self._scrubber.scrub_text(str(exc)))
+        return BadGatewayError("llm_upstream_error", f"LLM upstream failed: {safe}")
+
+    def _discard_inflight_locked(self, session_id: str, task: asyncio.Task[object] | None) -> None:
+        if task is not None and (grp := self._inflight.get(session_id)) is not None:
+            grp.discard(task)
+            if not grp:
+                self._inflight.pop(session_id, None)
 
     def _handoff_inflight_or_fail(
         self,
@@ -1181,14 +1169,8 @@ class LlmBudgetProxy:
         new_task: asyncio.Task[object] | None,
     ) -> None:
         with self._lock:
-            if (
-                old_task is not None
-                and old_task is not new_task
-                and (grp := self._inflight.get(binding.session_id)) is not None
-            ):
-                grp.discard(old_task)
-                if not grp:
-                    self._inflight.pop(binding.session_id, None)
+            if old_task is not new_task:
+                self._discard_inflight_locked(binding.session_id, old_task)
             cur = self._by_session.get(binding.session_id)
             if cur is None or cur[0] != tok_hash or cur[1] is not binding:
                 raise AuthError("proxy_token_revoked", "LLM proxy token was revoked.")
@@ -1196,13 +1178,8 @@ class LlmBudgetProxy:
                 self._inflight.setdefault(binding.session_id, set()).add(new_task)
 
     def _unregister_inflight(self, session_id: str, task: asyncio.Task[object] | None) -> None:
-        if task is None:
-            return
         with self._lock:
-            if (grp := self._inflight.get(session_id)) is not None:
-                grp.discard(task)
-                if not grp:
-                    self._inflight.pop(session_id, None)
+            self._discard_inflight_locked(session_id, task)
 
     def _make_decompressor(self, resp: httpx.Response) -> zlib._Decompress | None:
         enc = resp.headers.get("content-encoding", "").strip().lower()
@@ -1254,7 +1231,6 @@ class LlmBudgetProxy:
         self,
         resp: httpx.Response,
         decomp: zlib._Decompress | None,
-        *,
         meter: _StreamMeter,
         api_scrubber: SecretScrubber,
         sse_buf: bytearray,
@@ -1268,14 +1244,12 @@ class LlmBudgetProxy:
             while (found := _find_sse_separator(sse_buf, scan_start)) is not None:
                 sep, adv = found
                 frame_bytes = bytes(sse_buf[: sep + adv])
-                block_text = (
-                    bytes(sse_buf[:sep]).decode("utf-8", errors="ignore").replace("\r\n", "\n")
-                )
+                blk = bytes(sse_buf[:sep]).decode("utf-8", errors="ignore").replace("\r\n", "\n")
                 del sse_buf[: sep + adv]
                 scan_start = 0
-                ready.append((block_text, frame_bytes))
-            for block_text, _ in ready:
-                meter.record_sse_block_sync(block_text)
+                ready.append((blk, frame_bytes))
+            for blk, _ in ready:
+                meter.record_sse_block_sync(blk)
             if ready:
                 await meter.flush_live_partial()
             for _, frame_bytes in ready:
@@ -1288,22 +1262,45 @@ class LlmBudgetProxy:
             yield frame_scrubber.scrub_frame(tail)
         stream_ref.final_usage = await meter.finalize_sse()
 
-    async def _stream_json_response(
+    async def _read_json_result(
         self,
         resp: httpx.Response,
         decomp: zlib._Decompress | None,
-        *,
+        ct: str,
+        deadline: float,
+        session_id: str,
+        open_task: asyncio.Task[object] | None,
         meter: _StreamMeter,
         api_scrubber: SecretScrubber,
-        raw_chunks: list[bytes],
-        stream_ref: ProxyStream,
-    ) -> AsyncIterator[bytes]:
-        async for data in self._iter_decompressed_bounded(resp, decomp):
-            raw_chunks += (data,)
-        body = b"".join(raw_chunks)
-        stream_ref.final_usage = await meter.finalize_json(body)
-        if body:
-            yield self._scrub_with(body, api_scrubber)
+    ) -> ProxyResult:
+        raw_chunks: list[bytes] = []
+        metered = False
+        try:
+            async with asyncio.timeout(max(0.001, deadline - time.monotonic())):
+                async for data in self._iter_decompressed_bounded(resp, decomp):
+                    raw_chunks += (data,)
+                body = b"".join(raw_chunks)
+                usage = await meter.finalize_json(body)
+                metered = True
+                return ProxyResult(
+                    resp.status_code,
+                    ct,
+                    self._scrub_with(body, api_scrubber) if body else b"",
+                    usage,
+                )
+        except (httpx.TimeoutException, TimeoutError) as exc:
+            raise GatewayTimeoutError("llm_upstream_timeout", "LLM upstream timed out.") from exc
+        except (httpx.HTTPError, httpx.StreamError) as exc:
+            raise self._bad_gateway_error(exc, api_scrubber) from None
+        finally:
+            try:
+                if not metered:
+                    await meter.finalize_partial_on_abort(raw_chunks, bytearray())
+            finally:
+                try:
+                    await resp.aclose()
+                finally:
+                    self._unregister_inflight(session_id, open_task)
 
     def _require_token_active(self, session_id: str, tok_hash: str) -> None:
         if not self._is_token_active(session_id, tok_hash):
@@ -1311,7 +1308,6 @@ class LlmBudgetProxy:
 
     async def _send_upstream_stream(
         self,
-        *,
         tok_hash: str,
         binding: ProxySessionBinding,
         url: str,
@@ -1320,7 +1316,7 @@ class LlmBudgetProxy:
         api_scrubber: SecretScrubber,
         open_task: asyncio.Task[object] | None,
     ) -> tuple[httpx.Response, zlib._Decompress | None]:
-        self._register_inflight_or_fail(tok_hash, binding, open_task)
+        self._handoff_inflight_or_fail(tok_hash, binding, None, open_task)
         client = self._get_client()
         req = client.build_request("POST", url, content=rewritten, headers=headers)
         try:
@@ -1331,10 +1327,7 @@ class LlmBudgetProxy:
             raise GatewayTimeoutError("llm_upstream_timeout", "LLM upstream timed out.") from exc
         except (httpx.HTTPError, httpx.StreamError) as exc:
             self._unregister_inflight(binding.session_id, open_task)
-            safe_msg = api_scrubber.scrub_text(self._scrubber.scrub_text(str(exc)))
-            raise BadGatewayError(
-                "llm_upstream_error", f"LLM upstream failed: {safe_msg}"
-            ) from None
+            raise self._bad_gateway_error(exc, api_scrubber) from None
         except BaseException:
             self._unregister_inflight(binding.session_id, open_task)
             raise
@@ -1356,8 +1349,8 @@ class LlmBudgetProxy:
         raw_path: str,
         raw_body: bytes,
         caller_headers: Mapping[str, str],
-    ) -> ProxyStream:
-        """Validate request, connect upstream, and return a live scrubbed `ProxyStream`."""
+    ) -> ProxyResult | ProxyStream:
+        """Validate request; buffer non-SSE JSON before headers or return live SSE `ProxyStream`."""
         tok_hash, binding = self._authenticate(bearer_token)
         if binding.provider != provider:
             raise ForbiddenError("provider_pin_violation", "Token bound to a different provider.")
@@ -1369,19 +1362,11 @@ class LlmBudgetProxy:
         url = f"{binding.upstream_base_url}{clean_path}" + (
             f"?{clean_query}" if clean_query else ""
         )
-        deadline = time.monotonic() + self._timeout
-        open_task = asyncio.current_task()
+        deadline, open_task = time.monotonic() + self._timeout, asyncio.current_task()
         resp, decomp = await self._send_upstream_stream(
-            tok_hash=tok_hash,
-            binding=binding,
-            url=url,
-            rewritten=rewritten,
-            headers=headers,
-            api_scrubber=api_scrubber,
-            open_task=open_task,
+            tok_hash, binding, url, rewritten, headers, api_scrubber, open_task
         )
         ct = resp.headers.get("content-type", "application/json")
-        is_sse = ct.lower().startswith("text/event-stream")
         meter = _StreamMeter(
             rate_cards=self._rate_cards,
             on_usage=self._on_usage,
@@ -1393,7 +1378,10 @@ class LlmBudgetProxy:
             request_bytes=len(rewritten),
             billable_status=(200 <= resp.status_code < 300),
         )
-        raw_chunks: list[bytes] = []
+        if not ct.lower().startswith("text/event-stream"):
+            return await self._read_json_result(
+                resp, decomp, ct, deadline, binding.session_id, open_task, meter, api_scrubber
+            )
         sse_buf = bytearray()
         stream_ref: ProxyStream
 
@@ -1404,49 +1392,27 @@ class LlmBudgetProxy:
                 self._unregister_inflight(binding.session_id, open_task)
 
         async def _iter_chunks() -> AsyncGenerator[bytes]:
-            stream_task = asyncio.current_task()
-            metered = False
+            stream_task, metered = asyncio.current_task(), False
             try:
                 self._handoff_inflight_or_fail(tok_hash, binding, open_task, stream_task)
-                rem = max(0.001, deadline - time.monotonic())
-                async with asyncio.timeout(rem):
-                    gen = (
-                        self._stream_sse_response(
-                            resp,
-                            decomp,
-                            meter=meter,
-                            api_scrubber=api_scrubber,
-                            sse_buf=sse_buf,
-                            stream_ref=stream_ref,
-                        )
-                        if is_sse
-                        else self._stream_json_response(
-                            resp,
-                            decomp,
-                            meter=meter,
-                            api_scrubber=api_scrubber,
-                            raw_chunks=raw_chunks,
-                            stream_ref=stream_ref,
-                        )
-                    )
-                    async for out_chunk in gen:
+                async with asyncio.timeout(max(0.001, deadline - time.monotonic())):
+                    async for out_chunk in self._stream_sse_response(
+                        resp, decomp, meter, api_scrubber, sse_buf, stream_ref
+                    ):
                         yield out_chunk
                     metered = True
             except AuthError as exc:
                 raise asyncio.CancelledError("Proxy token revoked before stream read.") from exc
             except (httpx.TimeoutException, TimeoutError) as exc:
                 raise GatewayTimeoutError(
-                    "llm_upstream_timeout", "LLM upstream stream timed out."
+                    "llm_upstream_timeout", "LLM upstream timed out."
                 ) from exc
             except (httpx.HTTPError, httpx.StreamError) as exc:
-                safe_msg = api_scrubber.scrub_text(self._scrubber.scrub_text(str(exc)))
-                raise BadGatewayError(
-                    "llm_upstream_error", f"LLM upstream stream failed: {safe_msg}"
-                ) from None
+                raise self._bad_gateway_error(exc, api_scrubber) from None
             finally:
                 try:
                     if not metered:
-                        await meter.finalize_partial_on_abort(raw_chunks, sse_buf)
+                        await meter.finalize_partial_on_abort([], sse_buf)
                 finally:
                     try:
                         await stream_ref.aclose()
@@ -1454,11 +1420,11 @@ class LlmBudgetProxy:
                         self._unregister_inflight(binding.session_id, stream_task)
 
         stream_ref = ProxyStream(
-            status_code=resp.status_code,
-            content_type=ct,
-            _iter_fn=_iter_chunks,
-            _close_fn=_close_stream,
-            _is_active_fn=lambda: self._is_token_active(binding.session_id, tok_hash),
+            resp.status_code,
+            ct,
+            _iter_chunks,
+            _close_stream,
+            lambda: self._is_token_active(binding.session_id, tok_hash),
         )
         return stream_ref
 
@@ -1472,17 +1438,19 @@ class LlmBudgetProxy:
         caller_headers: Mapping[str, str],
     ) -> ProxyResult:
         """Buffer one complete `open_inference_stream` response for callers needing full bytes."""
-        stream = await self.open_inference_stream(
+        result = await self.open_inference_stream(
             bearer_token=bearer_token,
             provider=provider,
             raw_path=raw_path,
             raw_body=raw_body,
             caller_headers=caller_headers,
         )
+        if isinstance(result, ProxyResult):
+            return result
         try:
-            chunks = [chunk async for chunk in stream.iter_chunks()]
+            chunks = [chunk async for chunk in result.iter_chunks()]
         finally:
-            await stream.aclose()
+            await result.aclose()
         return ProxyResult(
-            stream.status_code, stream.content_type, b"".join(chunks), stream.final_usage
+            result.status_code, result.content_type, b"".join(chunks), result.final_usage
         )

@@ -18,6 +18,7 @@ from sourdough.boundary.llm_proxy import (
     DEFAULT_MODEL_RATES,
     LlmBudgetProxy,
     ProviderName,
+    ProxyStream,
     ProxyUsage,
     _ModelRateSchema,
     compute_token_cost_micros,
@@ -538,6 +539,7 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
         raw_body=b'{"stream_ttfb":true,"input":"hi"}',
         caller_headers={},
     )
+    assert isinstance(stream, ProxyStream)
     t_stream = time.monotonic()
     chunks_seen: list[bytes] = []
     first_chunk_elapsed = 0.0
@@ -888,6 +890,7 @@ async def test_llm_proxy_hardening_regressions(
                 raw_body=json.dumps({"usage_free_sse": True, "input": "x" * 4000}).encode(),
                 caller_headers={},
             )
+            assert isinstance(st_free, ProxyStream)
             async with contextlib.aclosing(st_free.iter_chunks()) as it_free:
                 first = await anext(it_free)
             assert b"hello world" in first
@@ -912,6 +915,7 @@ async def test_llm_proxy_hardening_regressions(
                 raw_body=b'{"coalesced_sse": true}',
                 caller_headers={},
             )
+            assert isinstance(st_coal, ProxyStream)
             async with contextlib.aclosing(st_coal.iter_chunks()) as it_coal:
                 first_c = await anext(it_coal)
             assert b"first-frame-content" in first_c
@@ -939,14 +943,15 @@ async def test_llm_proxy_hardening_regressions(
                     caller_headers={},
                 )
 
-        # Abandoning ProxyStream without iterating closes cleanly and clears _inflight.
+        # Abandoning a live SSE ProxyStream without iterating closes cleanly and clears _inflight.
         abandoned = await proxy.open_inference_stream(
             bearer_token=tok,
             provider="openai",
             raw_path="/v1/responses",
-            raw_body=b"{}",
+            raw_body=b'{"slow_sse": true}',
             caller_headers={},
         )
+        assert isinstance(abandoned, ProxyStream)
         await abandoned.aclose()
         await abandoned.aclose()  # idempotent
         assert "ses_reg" not in proxy._inflight

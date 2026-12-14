@@ -280,7 +280,16 @@ async def test_worker_plane_asgi_streaming_headers_and_0ms_pause_abort(
 
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
-            _ = self.rfile.read(length)
+            raw = self.rfile.read(length)
+            if b"stalled_json" in raw:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                self.wfile.write(b'{"partial": true}')
+                self.wfile.flush()
+                time.sleep(1.5)
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
@@ -375,6 +384,35 @@ async def test_worker_plane_asgi_streaming_headers_and_0ms_pause_abort(
                 m.get("type") == "http.response.body" and m.get("more_body") is False
                 for m in sent_messages
             )
+            # Non-SSE body timeout fails BEFORE headers are sent -> canonical 504 JSON envelope!
+            short_proxy = LlmBudgetProxy(
+                secret_store=vault, scrubber=scrubber, http_timeout_seconds=0.25
+            )
+            try:
+                tok_j = short_proxy.issue_token(
+                    session_id="ses_j504",
+                    task_id="tsk_j504",
+                    agent_id="agt_asgi",
+                    provider="openai",
+                    pinned_model="gpt-6-luna",
+                    secret_store_ref="sec_oa",
+                    upstream_base_url=f"http://127.0.0.1:{port}",
+                )
+                j_app = build_worker_plane_app(
+                    mcp_server=mcp, llm_proxy=short_proxy, scrubber=scrubber
+                )
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=j_app), base_url="http://127.0.0.1:4311"
+                ) as cli:
+                    r504 = await cli.post(
+                        "/llm-proxy/openai/v1/responses",
+                        headers={"Authorization": f"Bearer {tok_j}"},
+                        content=b'{"stalled_json": true}',
+                    )
+                assert r504.status_code == 504
+                assert r504.json()["error"]["code"] == "llm_upstream_timeout"
+            finally:
+                await short_proxy.aclose()
         finally:
             await proxy.aclose()
     finally:

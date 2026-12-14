@@ -9,6 +9,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.datastructures import MutableHeaders
 
+from sourdough.boundary.llm_proxy import ProxyResult
 from sourdough.interface.http_common import (
     extract_bearer_token,
     install_canonical_error_handlers,
@@ -138,14 +139,18 @@ def build_worker_plane_app(
         raw_path = f"/{inference_path}"
         if request.url.query:
             raw_path = f"{raw_path}?{request.url.query}"
-        stream = await llm_proxy.open_inference_stream(
+        result = await llm_proxy.open_inference_stream(
             provider=prov,
             raw_path=raw_path,
             bearer_token=token,
             raw_body=raw,
             caller_headers=dict(request.headers),
         )
-        return _ProxyStreamingResponse(stream)
+        if isinstance(result, ProxyResult):
+            return Response(
+                content=result.body, status_code=result.status_code, media_type=result.content_type
+            )
+        return _ProxyStreamingResponse(result)
 
     return app
 
