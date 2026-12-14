@@ -627,6 +627,10 @@ class TriggerEvaluator:
             if not due:
                 return fired
             for trig in due:
+                with self._company.db.read_tx() as tx:
+                    comp_now = tx.fetchone("SELECT status FROM company WHERE singleton_slot = 1")
+                    if comp_now is None or comp_now["status"] != "active":
+                        return fired
                 cursor_fire = str(trig["next_fire_at"])
                 cursor_id = str(trig["trigger_id"])
                 try:
@@ -768,6 +772,9 @@ class TriggerEvaluator:
         new_enabled = 1 if kind == "cron" else 0
         # Skip precheck completely if an open task already exists for this trigger.
         with self._company.db.read_tx() as tx:
+            comp = tx.fetchone("SELECT status FROM company WHERE singleton_slot = 1")
+            if comp is None or comp["status"] != "active":
+                return False
             open_row = tx.fetchone(
                 "SELECT COUNT(*) AS c FROM tasks WHERE trigger_id = ? "
                 "AND status IN ('queued','running','waiting_children','blocked_proposal')",

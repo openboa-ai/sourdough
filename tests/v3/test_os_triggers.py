@@ -35,6 +35,7 @@ class _StubSandbox:
     def __init__(self) -> None:
         self.calls = 0
         self.mode = "ok"
+        self.entered: asyncio.Event | None = None
 
     async def run_airgapped_command(
         self,
@@ -46,6 +47,8 @@ class _StubSandbox:
     ) -> SandboxCommandResult:
         _ = (work_dir, command, timeout_seconds, env)
         self.calls += 1
+        if self.entered is not None:
+            self.entered.set()
         if self.mode == "sleep":
             await asyncio.sleep(5)
             return SandboxCommandResult(0, "", "", 1, False)
@@ -245,5 +248,31 @@ async def test_trigger_evaluator_pagination_overlap_circuit_breaker_and_pause(
         assert await t_cancel == 0
         assert len(created_clones) == 1
         assert not created_clones[0].exists()
+
+        # 7. Pausing mid-page stops evaluating subsequent triggers (no 2nd precheck launched).
+        monkeypatch.setattr(ws, "prepare_worker_clone", orig_prep)
+        trig_2 = svc.create_trigger(
+            agent_id=aid,
+            kind="cron",
+            schedule_expr="*/15 * * * *",
+            task_template={"title": "Periodic 2", "instructions": "Run 2"},
+            next_fire_at=now_utc_str(clock),
+            precheck_cmd=[sys.executable, "-c", "pass"],
+        )
+        _ = trig_2
+        with db.write_tx() as tx:
+            tx.execute(
+                "UPDATE triggers SET enabled = 1, next_fire_at = ? WHERE trigger_id = ?",
+                (now_utc_str(clock), tid_ov),
+            )
+        calls_before = sb.calls
+        sb.mode = "sleep"
+        sb.entered = asyncio.Event()
+        t_page = asyncio.create_task(ev.tick())
+        await asyncio.wait_for(sb.entered.wait(), timeout=5.0)
+        await svc.pause_company(reason="stop page")
+        await ev.cancel_all_prechecks()
+        assert await t_page == 0
+        assert sb.calls == calls_before + 1
     finally:
         db.close()
