@@ -219,15 +219,22 @@ async def test_worker_plane_isolation_auth_mcp_and_llm_proxy_guards(
                 )
             ).status_code == 401
 
-        # Long (>1024-char) secret crossing a log chunk boundary fails closed across entire chunk.
-        long_secret = "tok-" + ("Z" * 1600) + "-end"
+        # Long (1,615-char) secret read strictly from its interior (offset=700, limit=64)
+        # MUST fail closed across the chunk because context dynamically spans max_variant_bytes!
+        long_secret = "tok-" + ("Z" * 1607) + "-end"
+        assert len(long_secret) == 1615
         scrubber.register(long_secret)
         (tmp_path / "logs").mkdir(exist_ok=True)
         (tmp_path / "logs" / "ses_w.jsonl").write_text(
-            f"head-{long_secret}-tail\n", encoding="utf-8"
+            f"head-{long_secret}-tail\nplain-safe-line\n", encoding="utf-8"
         )
-        chunk = read_session_log_bounded(svc, session_id="ses_w", offset=10, limit=1400)
-        assert chunk["content"] == "[REDACTED]"
+        chunk_mid = read_session_log_bounded(svc, session_id="ses_w", offset=700, limit=64)
+        assert chunk_mid["content"] == "[REDACTED]"
+        chunk_wide = read_session_log_bounded(svc, session_id="ses_w", offset=10, limit=1400)
+        assert chunk_wide["content"] == "[REDACTED]"
+        safe_off = len(f"head-{long_secret}-tail\n")
+        chunk_safe = read_session_log_bounded(svc, session_id="ses_w", offset=safe_off, limit=64)
+        assert chunk_safe["content"] == "plain-safe-line\n"
     finally:
         gw.close()
         db.close()

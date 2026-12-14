@@ -60,7 +60,8 @@ MAX_JSON_DEPTH: Final[int] = 64
 MAX_PAGINATION_OFFSET: Final[int] = 100_000
 MAX_LOG_READ_BYTES: Final[int] = 256 * 1024
 MAX_LOG_OFFSET: Final[int] = 64 * 1024 * 1024
-_LOG_SCRUB_MARGIN: Final[int] = 512
+_LOG_SCRUB_MARGIN: Final[int] = 16_384
+_MAX_LOG_SCRUB_MARGIN: Final[int] = 1_048_576
 _MAX_INT64: Final[int] = (1 << 63) - 1
 _MIN_INT64: Final[int] = -(1 << 63)
 MAX_SSE_SUBSCRIBERS: Final[int] = 64
@@ -631,6 +632,27 @@ def _open_logs_dir_fd(company_dir: pathlib.Path) -> int | None:
             os.close(root_fd)
 
 
+def _open_session_log_fd(company_dir: pathlib.Path, session_id: str) -> int | None:
+    logs_fd = _open_logs_dir_fd(company_dir)
+    if logs_fd is None:
+        return None
+    fflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        try:
+            return os.open(f"{session_id}.jsonl", fflags, dir_fd=logs_fd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno in {errno.ELOOP, errno.ENOTDIR, errno.EISDIR}:
+                raise ForbiddenError(
+                    "invalid_log_path", "Session log must be regular file."
+                ) from exc
+            raise
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(logs_fd)
+
+
 def read_session_log_bounded(
     company: CompanyService, *, session_id: str, offset: int, limit: int
 ) -> dict[str, object]:
@@ -646,43 +668,38 @@ def read_session_log_bounded(
         ses = tx.fetchone("SELECT session_id FROM sessions WHERE session_id = ?", (session_id,))
     if ses is None:
         raise NotFoundError("session_not_found", f"Session not found: {session_id}")
-    empty: dict[str, object] = {
-        "session_id": session_id,
-        "offset": offset,
-        "next_offset": offset,
-        "truncated": False,
-        "content": "",
-    }
-    logs_fd = _open_logs_dir_fd(company.db.company_dir)
-    if logs_fd is None:
-        return empty
-    fflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        try:
-            fd = os.open(f"{session_id}.jsonl", fflags, dir_fd=logs_fd)
-        except FileNotFoundError:
-            return empty
-        except OSError as exc:
-            if exc.errno in {errno.ELOOP, errno.ENOTDIR, errno.EISDIR}:
-                raise ForbiddenError(
-                    "invalid_log_path", "Session log must be regular file."
-                ) from exc
-            raise
-    finally:
-        with contextlib.suppress(OSError):
-            os.close(logs_fd)
+    fd = _open_session_log_fd(company.db.company_dir, session_id)
+    if fd is None:
+        return {
+            "session_id": session_id,
+            "offset": offset,
+            "next_offset": offset,
+            "truncated": False,
+            "content": "",
+        }
     owned_fd: int | None = fd
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ForbiddenError("invalid_log_path", "Session log must be a regular file.")
         size = st.st_size
-        win_start = max(0, offset - _LOG_SCRUB_MARGIN)
+        max_var = company.scrubber.max_variant_bytes()
+        if max_var > _MAX_LOG_SCRUB_MARGIN:
+            next_off = min(size, offset + limit)
+            return {
+                "session_id": session_id,
+                "offset": offset,
+                "next_offset": next_off,
+                "truncated": next_off < size,
+                "content": "[REDACTED]" if offset < size else "",
+            }
+        margin = max(_LOG_SCRUB_MARGIN, max_var + 4)
+        win_start = max(0, offset - margin)
         fh = os.fdopen(fd, "rb")
         owned_fd = None
         with fh:
             fh.seek(win_start)
-            raw_win = fh.read((offset - win_start) + limit + _LOG_SCRUB_MARGIN)
+            raw_win = fh.read((offset - win_start) + limit + margin)
     finally:
         if owned_fd is not None:
             with contextlib.suppress(OSError):
