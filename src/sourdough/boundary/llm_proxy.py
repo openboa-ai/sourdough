@@ -78,7 +78,7 @@ _ANTHROPIC_ALLOW_HEADERS: Final[frozenset[str]] = frozenset(
     {"accept", "user-agent", "anthropic-version", "anthropic-beta"}
 )
 _ALLOWED_ANTHROPIC_BETAS: Final[frozenset[str]] = frozenset(
-    {
+    (
         "prompt-caching-2024-07-31",
         "extended-cache-ttl-2025-04-11",
         "interleaved-thinking-2025-05-14",
@@ -88,17 +88,17 @@ _ALLOWED_ANTHROPIC_BETAS: Final[frozenset[str]] = frozenset(
         "claude-code-20250219",
         "effort-2025-11-24",
         "structured-outputs-2025-11-13",
-    }
+    )
 )
 _DENIED_HOSTED_PAYLOAD_KEYS: Final[frozenset[str]] = frozenset(
-    {"web_search_options", "mcp_servers", "container", "cachedContent", "cached_content"}
+    ("web_search_options", "mcp_servers", "container", "cachedContent", "cached_content")
 )
 _MAX_CALLER_HEADERS: Final[int] = 32
 _MAX_HEADER_VAL_LEN: Final[int] = 1024
 _MAX_REQUEST_BYTES: Final[int] = 10 * 1024 * 1024
 _MAX_RESPONSE_BYTES: Final[int] = 16 * 1024 * 1024
 _OPENAI_CW_DEFAULT_KEYS: Final[frozenset[str]] = frozenset(
-    {
+    (
         "30m",
         "default",
         "in_memory",
@@ -107,17 +107,17 @@ _OPENAI_CW_DEFAULT_KEYS: Final[frozenset[str]] = frozenset(
         "ttl_30m_tokens",
         "cache_write_30m_tokens",
         "cache_write_default_tokens",
-    }
+    )
 )
 _OPENAI_CW_EXT_KEYS: Final[frozenset[str]] = frozenset(
-    {
+    (
         "12h",
         "extended",
         "ephemeral_12h",
         "ttl_12h_tokens",
         "cache_write_12h_tokens",
         "cache_write_extended_tokens",
-    }
+    )
 )
 
 
@@ -149,13 +149,13 @@ class ProxyUsage:
 
 @dataclass(frozen=True, slots=True)
 class _UsageCounts:
-    input_tokens: int
-    cached_input_tokens: int
-    cache_creation_input_tokens: int
-    cache_creation_1h_input_tokens: int
-    output_tokens: int
-    saw_cache_breakdown: bool = False
-    saw_unknown_cache_bucket: bool = False
+    inp: int
+    crd: int
+    cw: int
+    c1h: int
+    out: int
+    bd: bool = False
+    unk: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +166,67 @@ class ProxyResult:
     content_type: str
     body: bytes
     usage: ProxyUsage | None
+
+
+def _is_data_uri(val: object) -> bool:
+    return isinstance(val, str) and val.strip().lower().startswith("data:")
+
+
+def _dicts(node: object) -> list[dict[str, object]]:
+    if isinstance(node, list):
+        return [x for x in node if isinstance(x, dict)]
+    return [node] if isinstance(node, dict) else []
+
+
+def _reject_openai_remote_urls(node: object) -> None:
+    for d in _dicts(node):
+        if d.get("file_url") is not None:
+            raise PolicyDeniedError("remote_content_url_denied", "Remote file_url is denied.")
+        for k in ("image_url", "audio_url", "video_url"):
+            v = d.get(k)
+            raw = v.get("url") if isinstance(v, dict) else v
+            if v is not None and not _is_data_uri(raw):
+                raise PolicyDeniedError("remote_content_url_denied", f"Remote {k} is denied.")
+        url = d.get("url")
+        if (
+            d.get("type") in {"image_url", "input_image", "input_file", "input_audio", "file"}
+            and url is not None
+            and not _is_data_uri(url)
+        ):
+            raise PolicyDeniedError("remote_content_url_denied", "Remote url is denied.")
+        _reject_openai_remote_urls(d.get("content"))
+        _reject_openai_remote_urls(d.get("output"))
+
+
+def _reject_anthropic_remote_urls(node: object) -> None:
+    for d in _dicts(node):
+        src = d.get("source")
+        if isinstance(src, dict) and (src.get("type") == "url" or src.get("url") is not None):
+            raise PolicyDeniedError("remote_content_url_denied", "Anthropic URL source denied.")
+        if d.get("type") in {"image", "document", "url"} and d.get("url") is not None:
+            raise PolicyDeniedError("remote_content_url_denied", "Anthropic remote url denied.")
+        _reject_anthropic_remote_urls(d.get("content"))
+
+
+def _reject_google_remote_urls(node: object) -> None:
+    for d in _dicts(node):
+        if d.get("fileData") is not None or d.get("file_data") is not None:
+            raise PolicyDeniedError("remote_content_url_denied", "Gemini fileData is denied.")
+        _reject_google_remote_urls(d.get("parts"))
+        if isinstance(fr := (d.get("functionResponse") or d.get("function_response")), dict):
+            _reject_google_remote_urls(fr.get("parts"))
+
+
+def _reject_remote_content_urls(provider: ProviderName, payload: dict[str, object]) -> None:
+    if provider == "openai":
+        _reject_openai_remote_urls(payload.get("input"))
+        _reject_openai_remote_urls(payload.get("messages"))
+    elif provider == "anthropic":
+        _reject_anthropic_remote_urls(payload.get("system"))
+        _reject_anthropic_remote_urls(payload.get("messages"))
+    else:
+        for k in ("contents", "systemInstruction", "system_instruction"):
+            _reject_google_remote_urls(payload.get(k))
 
 
 def _nonneg_int(v: object) -> int | None:
@@ -194,18 +255,13 @@ def compute_token_cost_micros(
     cached = min(max(0, cached_input_tokens), inp)
     created = min(max(0, cache_creation_input_tokens, cache_creation_1h_input_tokens), inp - cached)
     c1h = min(max(0, cache_creation_1h_input_tokens), created)
-    r1h = (
-        rate.cache_creation_1h_input_micros_per_1m
-        if rate.cache_creation_1h_input_micros_per_1m is not None
-        else rate.input_micros_per_1m * 2
-    )
-    in_r, cached_r, c5_r, c1h_r, out_r = (
+    r1h = rate.cache_creation_1h_input_micros_per_1m
+    in_r, cached_r, c5_r = (
         rate.input_micros_per_1m,
         rate.cached_input_micros_per_1m,
         rate.cache_creation_input_micros_per_1m,
-        r1h,
-        rate.output_micros_per_1m,
     )
+    c1h_r, out_r = (r1h if r1h is not None else in_r * 2), rate.output_micros_per_1m
     if rate.long_context is not None and inp > rate.long_context[0]:
         _, in_m, out_m, c_m = rate.long_context
         in_r, cached_r = (in_r * in_m) // 10, (cached_r * c_m) // 10
@@ -222,7 +278,7 @@ def compute_token_cost_micros(
 
 def _validate_base_url(raw_url: str) -> str:
     p = urllib.parse.urlsplit(raw_url.strip())
-    if (
+    bad = (
         p.scheme not in {"http", "https"}
         or not p.hostname
         or p.username is not None
@@ -230,7 +286,8 @@ def _validate_base_url(raw_url: str) -> str:
         or p.path not in {"", "/"}
         or p.query
         or p.fragment
-    ):
+    )
+    if bad:
         raise ValidationError("invalid_upstream_url", f"Invalid upstream base URL: {raw_url!r}")
     return f"{p.scheme}://{p.netloc}"
 
@@ -385,17 +442,17 @@ def _extract_usage_from_obj(provider: ProviderName, payload: object) -> _UsageCo
     )
 
 
-def _merge_usage(cur: _UsageCounts | None, nxt: _UsageCounts | None) -> _UsageCounts | None:
-    if nxt is None or cur is None:
-        return cur if nxt is None else nxt
+def _merge_usage(a: _UsageCounts | None, b: _UsageCounts | None) -> _UsageCounts | None:
+    if a is None or b is None:
+        return a or b
     return _UsageCounts(
-        max(cur.input_tokens, nxt.input_tokens),
-        max(cur.cached_input_tokens, nxt.cached_input_tokens),
-        max(cur.cache_creation_input_tokens, nxt.cache_creation_input_tokens),
-        max(cur.cache_creation_1h_input_tokens, nxt.cache_creation_1h_input_tokens),
-        max(cur.output_tokens, nxt.output_tokens),
-        cur.saw_cache_breakdown or nxt.saw_cache_breakdown,
-        cur.saw_unknown_cache_bucket or nxt.saw_unknown_cache_bucket,
+        max(a.inp, b.inp),
+        max(a.crd, b.crd),
+        max(a.cw, b.cw),
+        max(a.c1h, b.c1h),
+        max(a.out, b.out),
+        a.bd or b.bd,
+        a.unk or b.unk,
     )
 
 
@@ -440,20 +497,8 @@ def _extract_sse_usage(provider: ProviderName, text: str) -> tuple[_UsageCounts 
 def _apply_anthropic_1h_fallback(
     provider: ProviderName, c: _UsageCounts, *, requested_1h_cache: bool
 ) -> tuple[_UsageCounts, bool]:
-    if (
-        provider in {"anthropic", "openai"}
-        and requested_1h_cache
-        and not c.saw_cache_breakdown
-        and c.cache_creation_input_tokens > 0
-    ):
-        return (
-            replace(
-                c,
-                cache_creation_1h_input_tokens=c.cache_creation_input_tokens,
-                saw_unknown_cache_bucket=True,
-            ),
-            True,
-        )
+    if provider in {"anthropic", "openai"} and requested_1h_cache and not c.bd and c.cw > 0:
+        return replace(c, c1h=c.cw, unk=True), True
     return c, False
 
 
@@ -483,7 +528,7 @@ def _extract_usage_from_body(
         counts, downgraded = _apply_anthropic_1h_fallback(
             provider, counts, requested_1h_cache=requested_1h_cache
         )
-        if counts.saw_unknown_cache_bucket or downgraded:
+        if counts.unk or downgraded:
             is_complete = False
     return counts, is_complete
 
@@ -510,46 +555,31 @@ class _StreamMeter:
     def emit(
         self, counts: _UsageCounts, *, basis: Literal["exact_proxy", "partial_proxy"]
     ) -> ProxyUsage:
-        eff, _ = _apply_anthropic_1h_fallback(
+        e, _ = _apply_anthropic_1h_fallback(
             self._binding.provider, counts, requested_1h_cache=self._req_1h
         )
-        total_cost = compute_token_cost_micros(
+        cost = compute_token_cost_micros(
             model=self._binding.pinned_model,
-            input_tokens=eff.input_tokens,
-            cached_input_tokens=eff.cached_input_tokens,
-            cache_creation_input_tokens=eff.cache_creation_input_tokens,
-            cache_creation_1h_input_tokens=eff.cache_creation_1h_input_tokens,
-            output_tokens=eff.output_tokens,
+            input_tokens=e.inp,
+            cached_input_tokens=e.crd,
+            cache_creation_input_tokens=e.cw,
+            cache_creation_1h_input_tokens=e.c1h,
+            output_tokens=e.out,
             rate_cards=self._rate_cards,
         )
         r = self._reported
-        deltas = (
-            max(0, eff.input_tokens - r.input_tokens),
-            max(0, eff.cached_input_tokens - r.cached_input_tokens),
-            max(0, eff.cache_creation_input_tokens - r.cache_creation_input_tokens),
-            max(0, eff.output_tokens - r.output_tokens),
-            max(0, total_cost - self._reported_cost),
-            max(0, eff.cache_creation_1h_input_tokens - r.cache_creation_1h_input_tokens),
+        di, dc, dw = max(0, e.inp - r.inp), max(0, e.crd - r.crd), max(0, e.cw - r.cw)
+        do, dm, d1 = (
+            max(0, e.out - r.out),
+            max(0, cost - self._reported_cost),
+            max(0, e.c1h - r.c1h),
         )
-        if any(deltas[:5]):
-            self._reported = _merge_usage(r, eff) or eff
-            self._reported_cost = max(self._reported_cost, total_cost)
+        if di or dc or dw or do or dm:
+            self._reported = _merge_usage(r, e) or e
+            self._reported_cost = max(self._reported_cost, cost)
             if self._on_usage is not None:
-                self._on_usage(
-                    self._binding.session_id,
-                    ProxyUsage(
-                        deltas[0], deltas[1], deltas[2], deltas[3], deltas[4], basis, deltas[5]
-                    ),
-                )
-        return ProxyUsage(
-            eff.input_tokens,
-            eff.cached_input_tokens,
-            eff.cache_creation_input_tokens,
-            eff.output_tokens,
-            total_cost,
-            basis,
-            eff.cache_creation_1h_input_tokens,
-        )
+                self._on_usage(self._binding.session_id, ProxyUsage(di, dc, dw, do, dm, basis, d1))
+        return ProxyUsage(e.inp, e.crd, e.cw, e.out, cost, basis, e.c1h)
 
     def feed_sse(self, data: bytes) -> None:
         if not data:
@@ -700,14 +730,10 @@ class LlmBudgetProxy:
             if isinstance(payload.get("input"), list)
             else payload.get("messages")
         )
-        if isinstance(items, list):
-            for it in items:
-                content = it.get("content") if isinstance(it, dict) else None
-                for blk in content if isinstance(content, list) else ():
-                    if isinstance(blk, dict) and isinstance(
-                        bp := blk.get("prompt_cache_breakpoint"), dict
-                    ):
-                        has_ext = self._check_openai_cache_ttl(bp.get("ttl")) or has_ext
+        for it in _dicts(items):
+            for blk in _dicts(it.get("content")):
+                if isinstance(bp := blk.get("prompt_cache_breakpoint"), dict):
+                    has_ext = self._check_openai_cache_ttl(bp.get("ttl")) or has_ext
         return has_ext
 
     def _enforce_openai_body_policy(self, clean_path: str, payload: dict[str, object]) -> bool:
@@ -757,50 +783,32 @@ class LlmBudgetProxy:
             for tool in tools:
                 self._reject_tool_entry(provider, tool)
 
-    def _check_single_anthropic_cache_control(self, cc: object) -> bool:
+    def _check_cc(self, cc: object) -> bool:
         if cc is None:
             return False
         if not isinstance(cc, dict):
             raise ValidationError("invalid_cache_control", "cache_control must be an object.")
         if cc.get("type") not in {None, "ephemeral"}:
-            raise PolicyDeniedError(
-                "unsupported_cache_type", f"Unsupported type={cc.get('type')!r}."
-            )
-        ttl = cc.get("ttl")
-        if ttl not in {None, "5m", "1h"}:
+            raise PolicyDeniedError("unsupported_cache_type", f"Bad type={cc.get('type')!r}.")
+        if (ttl := cc.get("ttl")) not in {None, "5m", "1h"}:
             raise PolicyDeniedError("unsupported_cache_ttl", f"Unsupported ttl={ttl!r}.")
         return ttl == "1h"
 
-    def _check_block_cache_controls(self, blocks: object, *, allow_tool_result: bool) -> bool:
-        if not isinstance(blocks, list):
-            return False
+    def _check_block_cc(self, blocks: object, *, nested: bool) -> bool:
         has_1h = False
-        for blk in blocks:
-            if not isinstance(blk, dict):
-                continue
+        for blk in _dicts(blocks):
             if "cache_control" in blk:
-                has_1h = self._check_single_anthropic_cache_control(blk["cache_control"]) or has_1h
-            if allow_tool_result and blk.get("type") == "tool_result":
-                has_1h = (
-                    self._check_block_cache_controls(blk.get("content"), allow_tool_result=False)
-                    or has_1h
-                )
+                has_1h = self._check_cc(blk["cache_control"]) or has_1h
+            if nested and blk.get("type") == "tool_result":
+                has_1h = self._check_block_cc(blk.get("content"), nested=False) or has_1h
         return has_1h
 
     def _inspect_anthropic_cache_controls(self, payload: dict[str, object]) -> bool:
-        """Inspect strictly Anthropic protocol-level cache_control fields (not tool schemas)."""
-        has_1h = self._check_single_anthropic_cache_control(payload.get("cache_control"))
+        has_1h = self._check_cc(payload.get("cache_control"))
         for k in ("system", "tools"):
-            has_1h = (
-                self._check_block_cache_controls(payload.get(k), allow_tool_result=False) or has_1h
-            )
-        if isinstance(msgs := payload.get("messages"), list):
-            for msg in msgs:
-                if isinstance(msg, dict):
-                    has_1h = (
-                        self._check_block_cache_controls(msg.get("content"), allow_tool_result=True)
-                        or has_1h
-                    )
+            has_1h = self._check_block_cc(payload.get(k), nested=False) or has_1h
+        for msg in _dicts(payload.get("messages")):
+            has_1h = self._check_block_cc(msg.get("content"), nested=True) or has_1h
         return has_1h
 
     def _prepare_json_body(
@@ -815,6 +823,7 @@ class LlmBudgetProxy:
         if not isinstance(payload, dict):
             raise ValidationError("invalid_json", "LLM proxy request JSON must be an object.")
         self._reject_hosted_provider_tools(binding.provider, payload)
+        _reject_remote_content_urls(binding.provider, payload)
         req_ext = False
         if binding.provider in {"openai", "anthropic"}:
             if (rm := payload.get("model")) is not None and rm != binding.pinned_model:

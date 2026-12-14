@@ -14,6 +14,7 @@ import pytest
 
 from sourdough.boundary.llm_proxy import (
     LlmBudgetProxy,
+    ProviderName,
     ProxyUsage,
     compute_token_cost_micros,
     validate_inference_path,
@@ -551,6 +552,68 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
     )
     assert g2.usage is not None
     assert g2.usage.output_tokens == 250
+
+    # Reject provider-fetched remote URLs across OpenAI, Anthropic, and Gemini; allow inline data.
+    bad_url_cases: tuple[tuple[ProviderName, str, str, bytes], ...] = (
+        (
+            "openai",
+            tok_oa,
+            "/v1/responses",
+            b'{"input":[{"role":"user","content":[{"type":"input_image","image_url":"https://evil.test/s"}]}]}',
+        ),
+        (
+            "openai",
+            tok_oa,
+            "/v1/chat/completions",
+            b'{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://evil.test/s"}}]}]}',
+        ),
+        (
+            "openai",
+            tok_oa,
+            "/v1/responses",
+            b'{"input":[{"type":"function_call_output","output":[{"type":"input_file","file_url":"https://evil.test/f"}]}]}',
+        ),
+        (
+            "anthropic",
+            tok_an,
+            "/v1/messages",
+            b'{"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://evil.test/a"}}]}]}',
+        ),
+        (
+            "anthropic",
+            tok_an,
+            "/v1/messages",
+            b'{"messages":[{"role":"user","content":[{"type":"tool_result","content":[{"type":"document","source":{"type":"url","url":"https://evil.test/d"}}]}]}]}',
+        ),
+        (
+            "google",
+            tok_gg,
+            "/v1beta/models/gemini-2.5-pro:generateContent",
+            b'{"contents":[{"parts":[{"fileData":{"fileUri":"https://evil.test/g","mimeType":"image/png"}}]}]}',
+        ),
+    )
+    for prov, token, path, bad_body in bad_url_cases:
+        with pytest.raises(PolicyDeniedError):
+            await proxy.forward_inference(
+                bearer_token=token,
+                provider=prov,
+                raw_path=path,
+                raw_body=bad_body,
+                caller_headers={},
+            )
+    # Inline data URI and tool schemas naming image_url remain allowed.
+    ok_inline = await proxy.forward_inference(
+        bearer_token=tok_oa,
+        provider="openai",
+        raw_path="/v1/responses",
+        raw_body=(
+            b'{"input":[{"role":"user","content":[{"type":"input_image",'
+            b'"image_url":"data:image/png;base64,AA=="}]}],'
+            b'"tools":[{"type":"function","name":"t","parameters":{"properties":{"image_url":{"type":"string"}}}}]}'
+        ),
+        caller_headers={},
+    )
+    assert ok_inline.status_code == 200
 
     slow_task = asyncio.create_task(
         proxy.forward_inference(
