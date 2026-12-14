@@ -11,20 +11,9 @@ import threading
 import urllib.parse
 from typing import TYPE_CHECKING, Final, Protocol
 
+from sourdough.kernel import errors as err
+from sourdough.kernel import policy as kp
 from sourdough.kernel.clock import format_utc, is_canonical_utc_str, now_utc_str
-from sourdough.kernel.errors import (
-    ConflictError,
-    ForbiddenError,
-    InvariantError,
-    NotFoundError,
-    PausedError,
-    ValidationError,
-)
-from sourdough.kernel.policy import (
-    normalize_repo_path,
-    parse_checks_config,
-    validate_skill_frontmatter,
-)
 from sourdough.os import validators as v
 from sourdough.os.briefing import build_briefing
 from sourdough.os.validators import policy_from_mapping, policy_to_json
@@ -35,20 +24,10 @@ if TYPE_CHECKING:
     from sourdough.boundary.db import CompanyDatabase, ReadSqlTx, SqlTx
     from sourdough.boundary.git_cli import GitWorkspace
     from sourdough.boundary.secrets import SecretScrubber
+    from sourdough.kernel import types as kt
     from sourdough.kernel.clock import Clock
     from sourdough.kernel.ids import IdGenerator
     from sourdough.kernel.ports import SecretStore
-    from sourdough.kernel.types import (
-        ActorType,
-        AgentStatus,
-        CompanyPolicy,
-        ConnectorKind,
-        FindingSeverity,
-        FindingStatus,
-        HarnessKind,
-        SecretScope,
-        TriggerKind,
-    )
 
 __all__ = ("CompanyService", "PauseKillCallback", "policy_from_mapping", "policy_to_json")
 _SEVERITY_RANK: Final[dict[str, int]] = {"info": 0, "warning": 1, "critical": 2}
@@ -101,7 +80,7 @@ class CompanyService:
                     limit=5000,
                 )
             for row in rows:
-                with contextlib.suppress(NotFoundError):
+                with contextlib.suppress(err.NotFoundError):
                     self.scrubber.register(self.secret_store.get(str(row["secret_id"])))
                     count += 1
             if not trunc:
@@ -121,7 +100,7 @@ class CompanyService:
         self,
         tx: SqlTx,
         *,
-        actor_type: ActorType,
+        actor_type: kt.ActorType,
         actor_id: str,
         event_type: str,
         resource_type: str,
@@ -174,7 +153,7 @@ class CompanyService:
             "SELECT updates_json, latest_update_seq FROM tasks WHERE task_id = ?", (task_id,)
         )
         if row is None:
-            raise NotFoundError("task_not_found", f"Task not found: {task_id}")
+            raise err.NotFoundError("task_not_found", f"Task not found: {task_id}")
         raw_updates = json.loads(str(row["updates_json"]))
         updates = list(raw_updates) if isinstance(raw_updates, list) else []
         next_seq, now = int(str(row["latest_update_seq"])) + 1, now_utc_str(self.clock)
@@ -196,14 +175,14 @@ class CompanyService:
         """Return singleton `company` row or raise `404 company_not_initialized`."""
         row = tx.fetchone("SELECT * FROM company WHERE singleton_slot = 1")
         if row is None:
-            raise NotFoundError("company_not_initialized", "Company has not been initialized.")
+            raise err.NotFoundError("company_not_initialized", "Company has not been initialized.")
         return row
 
-    def require_active_company(self, tx: ReadSqlTx) -> tuple[dict[str, object], CompanyPolicy]:
+    def require_active_company(self, tx: ReadSqlTx) -> tuple[dict[str, object], kt.CompanyPolicy]:
         """Return `(company_row, policy)` failing closed with `409 company_paused` if paused."""
         row = self.require_company_row(tx)
         if row["status"] != "active":
-            raise PausedError(
+            raise err.PausedError(
                 "company_paused", f"Company is paused: {row.get('pause_reason') or ''}"
             )
         return row, policy_from_mapping(json.loads(str(row["policy_json"])))
@@ -220,18 +199,20 @@ class CompanyService:
         charter_md: str,
         checks_json: str | None,
         policy: Mapping[str, object] | None,
-    ) -> tuple[str, CompanyPolicy]:
+    ) -> tuple[str, kt.CompanyPolicy]:
         clean_name = name.strip()
         if not clean_name:
-            raise ValidationError("invalid_company_name", "Company name cannot be blank.")
+            raise err.ValidationError("invalid_company_name", "Company name cannot be blank.")
         if not charter_md.strip():
-            raise ValidationError("invalid_charter", "COMPANY.md charter cannot be blank.")
+            raise err.ValidationError("invalid_charter", "COMPANY.md charter cannot be blank.")
         if self.scrubber.contains_secret(charter_md):
-            raise ValidationError("secret_leak_detected", "Charter contains a potential secret.")
+            raise err.ValidationError(
+                "secret_leak_detected", "Charter contains a potential secret."
+            )
         if checks_json is not None:
             if self.scrubber.contains_secret(checks_json):
-                raise ValidationError("secret_leak_detected", "checks.json contains a secret.")
-            parse_checks_config(checks_json)
+                raise err.ValidationError("secret_leak_detected", "checks.json contains a secret.")
+            kp.parse_checks_config(checks_json)
         return clean_name, policy_from_mapping(policy)
 
     def _insert_company_row(
@@ -239,7 +220,7 @@ class CompanyService:
     ) -> None:
         with self.db.write_tx() as tx:
             if tx.fetchone("SELECT company_id FROM company WHERE singleton_slot = 1"):
-                raise ConflictError("company_already_initialized", "Already initialized.")
+                raise err.ConflictError("company_already_initialized", "Already initialized.")
             tx.execute(
                 "INSERT INTO company (company_id, singleton_slot, name, status, pause_reason, "
                 "policy_json, created_at, updated_at) VALUES (?, 1, ?, 'active', NULL, ?, ?, ?)",
@@ -264,27 +245,38 @@ class CompanyService:
         async with self.workspace_git_lock:
             with self.db.read_tx() as tx:
                 if tx.fetchone("SELECT company_id FROM company WHERE singleton_slot = 1"):
-                    raise ConflictError("company_already_initialized", "Already initialized.")
+                    raise err.ConflictError("company_already_initialized", "Already initialized.")
                 cnt = tx.fetchone("SELECT COUNT(*) AS c FROM audit_log")
                 db_empty = cnt is not None and int(str(cnt["c"])) == 0
+            cancelled = False
             if db_empty and self.git_ws.bare_dir.exists():
-                await asyncio.to_thread(shutil.rmtree, self.git_ws.bare_dir, ignore_errors=True)
-            main_sha = await asyncio.to_thread(
-                self.git_ws.init_workspace, charter_md=charter_md, checks_json=checks_json
+                _, c1 = await self._await_shielded(
+                    asyncio.to_thread(shutil.rmtree, self.git_ws.bare_dir, ignore_errors=True)
+                )
+                cancelled = cancelled or c1
+            main_sha, c2 = await self._await_shielded(
+                asyncio.to_thread(
+                    self.git_ws.init_workspace, charter_md=charter_md, checks_json=checks_json
+                )
             )
+            cancelled = cancelled or c2
             company_id, now = self.ids.new_id("company"), now_utc_str(self.clock)
             try:
                 self._insert_company_row(
                     company_id, clean_name, policy_to_json(parsed_policy), main_sha, now
                 )
             except BaseException:
-                await asyncio.to_thread(shutil.rmtree, self.git_ws.bare_dir, ignore_errors=True)
+                await self._await_shielded(
+                    asyncio.to_thread(shutil.rmtree, self.git_ws.bare_dir, ignore_errors=True)
+                )
                 raise
+            if cancelled:
+                raise asyncio.CancelledError
         self.emit_event("company.initialized", {"company_id": company_id, "main_sha": main_sha})
         return {**self.get_company(), "main_sha": main_sha}
 
     def update_policy(self, policy: Mapping[str, object]) -> dict[str, object]:
-        """Validate and persist updated `CompanyPolicy`."""
+        """Validate and persist updated `kt.CompanyPolicy`."""
         parsed = policy_from_mapping(policy)
         now = now_utc_str(self.clock)
         with self.db.write_tx() as tx:
@@ -321,16 +313,16 @@ class CompanyService:
         expected_main_sha: str | None = None,
     ) -> dict[str, object]:
         """Founder-authorized edit to `COMPANY.md`, `.sourdough/checks.json`, or meta-skills."""
-        norm = normalize_repo_path(rel_path)
+        norm = kp.normalize_repo_path(rel_path)
         low = norm.lower()
         if low == "company.md" and not content.strip():
-            raise ValidationError("invalid_charter", "COMPANY.md charter cannot be blank.")
+            raise err.ValidationError("invalid_charter", "COMPANY.md charter cannot be blank.")
         if self.scrubber.contains_secret(content):
-            raise ValidationError("secret_leak_detected", f"Refusing secret leak in {norm}.")
+            raise err.ValidationError("secret_leak_detected", f"Refusing secret leak in {norm}.")
         if low == ".sourdough/checks.json":
-            parse_checks_config(content)
+            kp.parse_checks_config(content)
         elif low.startswith("skills/") and low.endswith("/skill.md"):
-            validate_skill_frontmatter(norm, content)
+            kp.validate_skill_frontmatter(norm, content)
         clean_msg = self.scrubber.scrub_text(message.strip() or f"chore: founder edit {norm}")
         async with self.workspace_git_lock:
             with self.db.read_tx() as tx:
@@ -412,27 +404,30 @@ class CompanyService:
                 "WHERE status = 'running'",
                 (now_after,),
             )
-            running_tasks, _ = tx.fetch_bounded(
-                "SELECT task_id FROM tasks WHERE status = 'running'", limit=5000
-            )
-            for row in running_tasks:
-                tid = str(row["task_id"])
-                kids = tx.fetchone(
-                    "SELECT COUNT(*) AS c FROM tasks WHERE parent_task_id = ? "
-                    "AND status NOT IN ('done', 'failed', 'cancelled')",
-                    (tid,),
+            while True:
+                running_tasks, trunc = tx.fetch_bounded(
+                    "SELECT task_id FROM tasks WHERE status = 'running'", limit=5000
                 )
-                nxt = "waiting_children" if (kids and int(str(kids["c"])) > 0) else "queued"
-                tx.execute(
-                    "UPDATE tasks SET status = ?, updated_at = ? WHERE task_id = ?",
-                    (nxt, now_after, tid),
-                )
-                self.append_task_update(
-                    tx,
-                    task_id=tid,
-                    source="system",
-                    text=f"Company paused ({clean_reason}); task transitioned to {nxt}.",
-                )
+                for row in running_tasks:
+                    tid = str(row["task_id"])
+                    kids = tx.fetchone(
+                        "SELECT COUNT(*) AS c FROM tasks WHERE parent_task_id = ? "
+                        "AND status NOT IN ('done', 'failed', 'cancelled')",
+                        (tid,),
+                    )
+                    nxt = "waiting_children" if (kids and int(str(kids["c"])) > 0) else "queued"
+                    tx.execute(
+                        "UPDATE tasks SET status = ?, updated_at = ? WHERE task_id = ?",
+                        (nxt, now_after, tid),
+                    )
+                    self.append_task_update(
+                        tx,
+                        task_id=tid,
+                        source="system",
+                        text=f"Company paused ({clean_reason}); task transitioned to {nxt}.",
+                    )
+                if not trunc or not running_tasks:
+                    break
             if kill_err_msg is not None:
                 self.record_audit(
                     tx,
@@ -464,7 +459,7 @@ class CompanyService:
         *,
         slug: str,
         name: str,
-        harness: HarnessKind,
+        harness: kt.HarnessKind,
         model: str,
         role_summary: str = "",
         writable_path_globs: Sequence[str] = (),
@@ -473,19 +468,19 @@ class CompanyService:
         """Register one persistent living Agent."""
         clean_slug = v.validate_slug(slug, "agent")
         if harness not in v.VALID_HARNESSES:
-            raise ValidationError("invalid_harness", f"Unsupported harness: {harness!r}")
+            raise err.ValidationError("invalid_harness", f"Unsupported harness: {harness!r}")
         clean_name = name.strip()
         if not clean_name or not model.strip():
-            raise ValidationError("invalid_agent", "Agent name and model must be non-empty.")
+            raise err.ValidationError("invalid_agent", "Agent name and model must be non-empty.")
         if isinstance(daily_budget_micros, bool) or daily_budget_micros < 0:
-            raise ValidationError("invalid_budget", "daily_budget_micros must be >= 0.")
+            raise err.ValidationError("invalid_budget", "daily_budget_micros must be >= 0.")
         globs = list(v.validate_glob_sequence(writable_path_globs, "writable_path_globs"))
         agent_id = self.ids.new_id("agent")
         now = now_utc_str(self.clock)
         with self.db.write_tx() as tx:
             self.require_company_row(tx)
             if tx.fetchone("SELECT agent_id FROM agents WHERE slug = ?", (clean_slug,)):
-                raise ConflictError("agent_slug_exists", f"Agent slug '{clean_slug}' exists.")
+                raise err.ConflictError("agent_slug_exists", f"Agent slug '{clean_slug}' exists.")
             tx.execute(
                 "INSERT INTO agents (agent_id, slug, name, role_summary, harness, model, "
                 "writable_path_globs_json, daily_budget_micros, status, created_at, updated_at) "
@@ -516,7 +511,7 @@ class CompanyService:
     def list_agents(self, *, limit: int = 1000, offset: int = 0) -> dict[str, object]:
         """List registered agents with explicit pagination and truncation indicator."""
         if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
-            raise ValidationError("invalid_offset", "offset must be a non-negative integer.")
+            raise err.ValidationError("invalid_offset", "offset must be a non-negative integer.")
         with self.db.read_tx() as tx:
             rows, trunc = tx.fetch_bounded(
                 "SELECT * FROM agents ORDER BY created_at ASC, agent_id ASC LIMIT -1 OFFSET ?",
@@ -549,7 +544,7 @@ class CompanyService:
         for q in checks:
             row = tx.fetchone(q, (agent_id,))
             if row is not None and int(str(row["c"])) > 0:
-                raise ConflictError("agent_has_active_work", "Resolve active work first.")
+                raise err.ConflictError("agent_has_active_work", "Resolve active work first.")
         tx.execute(
             "UPDATE triggers SET enabled = 0, updated_at = ? WHERE agent_id = ?", (now, agent_id)
         )
@@ -573,7 +568,7 @@ class CompanyService:
         self,
         agent_id: str,
         *,
-        status: AgentStatus | None = None,
+        status: kt.AgentStatus | None = None,
         model: str | None = None,
         writable_path_globs: Sequence[str] | None = None,
         daily_budget_micros: int | None = None,
@@ -581,16 +576,16 @@ class CompanyService:
     ) -> dict[str, object]:
         """Update agent configuration; retiring disables triggers & cancels pending tasks."""
         if status is not None and status not in v.VALID_AGENT_STATUSES:
-            raise ValidationError("invalid_agent_status", f"Invalid agent status: {status!r}")
+            raise err.ValidationError("invalid_agent_status", f"Invalid agent status: {status!r}")
         now = now_utc_str(self.clock)
         with self.db.write_tx() as tx:
             row = tx.fetchone("SELECT * FROM agents WHERE agent_id = ?", (agent_id,))
             if row is None:
-                raise NotFoundError("agent_not_found", f"Agent not found: {agent_id}")
+                raise err.NotFoundError("agent_not_found", f"Agent not found: {agent_id}")
             new_status = status if status is not None else str(row["status"])
             new_model = model.strip() if model is not None else str(row["model"])
             if not new_model:
-                raise ValidationError("invalid_agent", "Agent model cannot be empty.")
+                raise err.ValidationError("invalid_agent", "Agent model cannot be empty.")
             new_globs = (
                 json.dumps(
                     list(v.validate_glob_sequence(writable_path_globs, "writable_path_globs"))
@@ -604,7 +599,7 @@ class CompanyService:
                 else int(str(row["daily_budget_micros"]))
             )
             if isinstance(new_budget, bool) or new_budget < 0:
-                raise ValidationError("invalid_budget", "daily_budget_micros must be >= 0.")
+                raise err.ValidationError("invalid_budget", "daily_budget_micros must be >= 0.")
             new_role = (
                 role_summary.strip() if role_summary is not None else str(row["role_summary"])
             )
@@ -622,20 +617,20 @@ class CompanyService:
         return v.require_row(updated, "agent")
 
     def _check_secret_scope(
-        self, slug: str, existing: Mapping[str, object], scope: SecretScope
+        self, slug: str, existing: Mapping[str, object], scope: kt.SecretScope
     ) -> None:
         if str(existing["scope"]) != scope:
-            raise ConflictError(
+            raise err.ConflictError(
                 "secret_scope_mismatch", f"Secret '{slug}' exists with scope '{existing['scope']}'."
             )
 
-    def set_secret(self, *, slug: str, scope: SecretScope, plaintext: str) -> dict[str, object]:
+    def set_secret(self, *, slug: str, scope: kt.SecretScope, plaintext: str) -> dict[str, object]:
         """Create or rotate one server-side encrypted secret atomically with rollback safety."""
         clean_slug = v.validate_slug(slug, "secret")
         if scope not in v.VALID_SECRET_SCOPES:
-            raise ValidationError("invalid_secret_scope", f"Invalid secret scope: {scope!r}")
+            raise err.ValidationError("invalid_secret_scope", f"Invalid secret scope: {scope!r}")
         if len(plaintext) < 6:
-            raise ValidationError(
+            raise err.ValidationError(
                 "invalid_secret", "Secret value must be at least 6 characters for scrubbing."
             )
         with self._secret_lock:
@@ -647,7 +642,7 @@ class CompanyService:
                     if existing is not None:
                         self._check_secret_scope(clean_slug, existing, scope)
                         secret_id = str(existing["secret_id"])
-                        with contextlib.suppress(NotFoundError):
+                        with contextlib.suppress(err.NotFoundError):
                             old_plaintext = self.secret_store.get(secret_id)
                             self.scrubber.register(old_plaintext)
                         tx.execute(
@@ -673,7 +668,7 @@ class CompanyService:
                     row = tx.fetchone("SELECT * FROM secrets WHERE secret_id = ?", (secret_id,))
             except BaseException:
                 if vault_written and secret_id:
-                    with contextlib.suppress(OSError, InvariantError):
+                    with contextlib.suppress(OSError, err.InvariantError):
                         if old_plaintext is not None:
                             self.secret_store.put(secret_id, old_plaintext)
                         else:
@@ -688,8 +683,8 @@ class CompanyService:
             with self.db.write_tx() as tx:
                 row = tx.fetchone("SELECT * FROM secrets WHERE secret_id = ?", (secret_id,))
                 if row is None:
-                    raise NotFoundError("secret_not_found", f"Secret not found: {secret_id}")
-                with contextlib.suppress(NotFoundError):
+                    raise err.NotFoundError("secret_not_found", f"Secret not found: {secret_id}")
+                with contextlib.suppress(err.NotFoundError):
                     self.scrubber.register(self.secret_store.get(secret_id))
                 tx.execute(
                     "UPDATE secrets SET status = 'revoked', revoked_at = ? WHERE secret_id = ?",
@@ -714,9 +709,9 @@ class CompanyService:
             or any(ord(c) < 32 or c.isspace() for c in clean)
         )
         if bad:
-            raise ValidationError("invalid_connector_url", f"Invalid base_url: {base_url!r}")
+            raise err.ValidationError("invalid_connector_url", f"Invalid base_url: {base_url!r}")
         if p.hostname is None or p.hostname.lower().rstrip(".") not in set(hosts):
-            raise ValidationError(
+            raise err.ValidationError(
                 "invalid_connector_url", "base_url host must be in allowed_hosts."
             )
         return clean
@@ -725,7 +720,7 @@ class CompanyService:
         self,
         *,
         slug: str,
-        kind: ConnectorKind,
+        kind: kt.ConnectorKind,
         base_url: str,
         allowed_hosts: Sequence[str],
         allowed_methods: Sequence[str] = ("GET", "POST"),
@@ -738,12 +733,14 @@ class CompanyService:
         """Register one strictly validated server-owned outbound connector allowlist."""
         clean_slug = v.validate_slug(slug, "connector")
         if kind not in v.VALID_CONNECTOR_KINDS:
-            raise ValidationError("invalid_connector_kind", f"Unsupported kind: {kind!r}")
+            raise err.ValidationError("invalid_connector_kind", f"Unsupported kind: {kind!r}")
         hosts = v.validate_allowed_hosts(allowed_hosts)
         clean_url = self._validate_connector_url(base_url, hosts)
         methods = [m.upper() for m in v.validate_str_list(allowed_methods, "allowed_methods")]
         if not all(v.HTTP_METHOD_RE.fullmatch(m) for m in methods):
-            raise ValidationError("invalid_connector", "Invalid HTTP method in allowed_methods.")
+            raise err.ValidationError(
+                "invalid_connector", "Invalid HTTP method in allowed_methods."
+            )
         paths = [
             v.validate_connector_path_glob(p)
             for p in v.validate_str_list(allowed_paths, "allowed_paths")
@@ -761,11 +758,13 @@ class CompanyService:
                     "SELECT scope, status FROM secrets WHERE secret_id = ?", (secret_id,)
                 )
                 if sec is None or sec["scope"] != "connector" or sec["status"] != "active":
-                    raise ValidationError(
+                    raise err.ValidationError(
                         "invalid_connector_secret", "Need active connector secret."
                     )
             if tx.fetchone("SELECT connector_id FROM connectors WHERE slug = ?", (clean_slug,)):
-                raise ConflictError("connector_slug_exists", f"Connector '{clean_slug}' exists.")
+                raise err.ConflictError(
+                    "connector_slug_exists", f"Connector '{clean_slug}' exists."
+                )
             conn_params = (
                 connector_id,
                 clean_slug,
@@ -803,7 +802,7 @@ class CompanyService:
     def record_finding(
         self,
         *,
-        severity: FindingSeverity,
+        severity: kt.FindingSeverity,
         title: str,
         summary: str,
         evidence: Mapping[str, object] | None = None,
@@ -814,12 +813,16 @@ class CompanyService:
     ) -> dict[str, object]:
         """Persist or owner-safely deduplicate an evidence-backed `Finding`."""
         if severity not in v.VALID_FINDING_SEVERITIES:
-            raise ValidationError("invalid_finding", f"Invalid severity: {severity!r}")
+            raise err.ValidationError("invalid_finding", f"Invalid severity: {severity!r}")
         clean_title = self.scrubber.scrub_text(title.strip())
         if not clean_title:
-            raise ValidationError("invalid_finding", "Finding title cannot be blank.")
+            raise err.ValidationError("invalid_finding", "Finding title cannot be blank.")
         clean_summary = self.scrubber.scrub_text(summary.strip())
         clean_dedup = dedup_key.strip() or None if dedup_key is not None else None
+        if clean_dedup is not None and self.scrubber.contains_secret(clean_dedup):
+            raise err.ValidationError(
+                "secret_leak_detected", "Finding dedup_key cannot contain secret."
+            )
         ev_json = json.dumps(
             v.scrub_json_value(self.scrubber, dict(evidence or {})), sort_keys=True
         )
@@ -833,7 +836,7 @@ class CompanyService:
                     if existing["agent_id"] != agent_id or (
                         task_id is not None and existing["task_id"] != task_id
                     ):
-                        raise ForbiddenError(
+                        raise err.ForbiddenError(
                             "finding_dedup_owner_mismatch",
                             "Cannot overwrite an open finding owned by another agent or task.",
                         )
@@ -878,10 +881,12 @@ class CompanyService:
             created = tx.fetchone("SELECT * FROM findings WHERE finding_id = ?", (finding_id,))
         return v.require_row(created, "finding")
 
-    def update_finding_status(self, finding_id: str, status: FindingStatus) -> dict[str, object]:
+    def update_finding_status(self, finding_id: str, status: kt.FindingStatus) -> dict[str, object]:
         """Acknowledge or dismiss one finding with founder audit logging."""
         if status not in v.VALID_FINDING_STATUSES:
-            raise ValidationError("invalid_finding_status", f"Invalid finding status: {status!r}")
+            raise err.ValidationError(
+                "invalid_finding_status", f"Invalid finding status: {status!r}"
+            )
         now = now_utc_str(self.clock)
         with self.db.write_tx() as tx:
             cur = tx.execute(
@@ -889,7 +894,7 @@ class CompanyService:
                 (status, now, finding_id),
             )
             if cur.rowcount != 1:
-                raise NotFoundError("finding_not_found", f"Finding not found: {finding_id}")
+                raise err.NotFoundError("finding_not_found", f"Finding not found: {finding_id}")
             self._audit_founder(
                 tx, "finding.status_updated", "finding", finding_id, {"status": status}
             )
@@ -900,47 +905,51 @@ class CompanyService:
         self,
         tx: SqlTx,
         agent_id: str,
-        policy: CompanyPolicy,
-        actor_type: ActorType,
+        policy: kt.CompanyPolicy,
+        actor_type: kt.ActorType,
         pre: list[str] | None,
     ) -> None:
         agent = tx.fetchone("SELECT status FROM agents WHERE agent_id = ?", (agent_id,))
         if agent is None:
-            raise NotFoundError("agent_not_found", f"Agent not found: {agent_id}")
+            raise err.NotFoundError("agent_not_found", f"Agent not found: {agent_id}")
         if agent["status"] != "active":
-            raise ConflictError("agent_not_active", "Cannot attach trigger to inactive agent.")
+            raise err.ConflictError("agent_not_active", "Cannot attach trigger to inactive agent.")
         cnt = tx.fetchone(
             "SELECT COUNT(*) AS c FROM triggers WHERE agent_id = ? AND enabled = 1", (agent_id,)
         )
         if cnt is not None and int(str(cnt["c"])) >= policy.max_triggers_per_agent:
-            raise ConflictError("trigger_limit_reached", "Agent reached max_triggers_per_agent.")
+            raise err.ConflictError(
+                "trigger_limit_reached", "Agent reached max_triggers_per_agent."
+            )
         if pre is not None and actor_type == "agent" and not policy.allow_agent_precheck_cmds:
-            raise ValidationError("precheck_forbidden", "Agents cannot set precheck_cmd.")
+            raise err.ValidationError("precheck_forbidden", "Agents cannot set precheck_cmd.")
 
     def create_trigger(
         self,
         *,
         agent_id: str,
-        kind: TriggerKind,
+        kind: kt.TriggerKind,
         schedule_expr: str,
         task_template: Mapping[str, object],
         next_fire_at: str,
         precheck_cmd: Sequence[str] | None = None,
-        actor_type: ActorType = "founder",
+        actor_type: kt.ActorType = "founder",
         actor_id: str = "founder",
     ) -> dict[str, object]:
         """Create one validated `$0`-idle cron/timer trigger enforcing policy caps."""
         if kind not in v.VALID_TRIGGER_KINDS:
-            raise ValidationError("invalid_trigger", f"Unsupported trigger kind: {kind!r}")
+            raise err.ValidationError("invalid_trigger", f"Unsupported trigger kind: {kind!r}")
         clean_expr = schedule_expr.strip()
         if not clean_expr or not is_canonical_utc_str(next_fire_at):
-            raise ValidationError(
+            raise err.ValidationError(
                 "invalid_trigger", "Valid schedule_expr and UTC next_fire_at req."
             )
         clean_pre = v.validate_precheck_cmd(precheck_cmd)
         tpl_title = task_template.get("title")
         if not isinstance(tpl_title, str) or not tpl_title.strip():
-            raise ValidationError("invalid_trigger", "task_template.title must be non-empty str.")
+            raise err.ValidationError(
+                "invalid_trigger", "task_template.title must be non-empty str."
+            )
         scrubbed_tpl = v.scrub_json_value(self.scrubber, dict(task_template))
         now_dt, trigger_id = self.clock.now_utc(), self.ids.new_id("trigger")
         now = format_utc(now_dt)

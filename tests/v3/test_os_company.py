@@ -269,6 +269,15 @@ async def test_company_lifecycle_briefing_secrets_and_pause(tmp_path: pathlib.Pa
         assert cold_svc.hydrate_scrubber() >= 1
         assert cold_scrubber.scrub_text("tok=live-secret-restart-9911") == "tok=[REDACTED:secret]"
 
+        # Secret-bearing finding dedup_key rejected fail-closed.
+        with pytest.raises(ValidationError):
+            svc.record_finding(
+                severity="info",
+                title="clean",
+                summary="clean",
+                dedup_key="key:live-secret-restart-9911",
+            )
+
         resumed = await svc.resume_company()
         assert resumed["status"] == "active"
 
