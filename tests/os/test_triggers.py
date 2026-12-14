@@ -17,12 +17,8 @@ from sourdough.kernel.ids import Uuid7IdGenerator
 from sourdough.kernel.types import SandboxCommandResult
 from sourdough.os.company import CompanyService
 from sourdough.os.session_ops import should_checkpoint_standard_tx
-from sourdough.os.triggers import (
-    TriggerEvaluator,
-    compute_next_cron_utc,
-    has_required_finding_tx,
-    wake_ready_parents,
-)
+from sourdough.os.tasks import has_required_finding_tx, wake_ready_parents
+from sourdough.os.triggers import TriggerEvaluator, compute_next_cron_utc
 
 if TYPE_CHECKING:
     import pathlib
@@ -274,5 +270,41 @@ async def test_trigger_evaluator_pagination_overlap_circuit_breaker_and_pause(
         await ev.cancel_all_prechecks()
         assert await t_page == 0
         assert sb.calls == calls_before + 1
+
+        # 8. Blind-research trigger enqueues task with NULL base_sha.
+        await svc.resume_company()
+        with db.write_tx() as tx:
+            tx.execute("UPDATE triggers SET enabled = 0")
+        trig_blind = svc.create_trigger(
+            agent_id=aid,
+            kind="timer",
+            schedule_expr="2026-06-02T12:00:00.000000Z",
+            task_template={
+                "title": "Blind Trigger",
+                "instructions": "Research cleanly",
+                "mode": "blind_research",
+            },
+            next_fire_at="2026-06-02T12:00:00.000000Z",
+        )
+        clock.set(datetime(2026, 6, 2, 12, 1, 0, tzinfo=UTC))
+        main_sha_calls = 0
+        orig_main_sha = ws.main_sha
+
+        def _counting_main_sha() -> str:
+            nonlocal main_sha_calls
+            main_sha_calls += 1
+            return orig_main_sha()
+
+        monkeypatch.setattr(ws, "main_sha", _counting_main_sha)
+        assert await ev.tick() == 1
+        assert main_sha_calls == 0
+        with db.read_tx() as rtx:
+            bt = rtx.fetchone(
+                "SELECT mode, base_sha FROM tasks WHERE trigger_id = ?",
+                (str(trig_blind["trigger_id"]),),
+            )
+        assert bt is not None
+        assert bt["mode"] == "blind_research"
+        assert bt["base_sha"] is None
     finally:
         db.close()

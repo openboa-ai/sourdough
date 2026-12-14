@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
-import re
 from typing import TYPE_CHECKING, Final
 
 from fastapi import FastAPI, Request, Response
@@ -13,20 +12,12 @@ from fastapi.responses import StreamingResponse
 
 from sourdough.interface import http_common as hc
 from sourdough.interface import schemas
-from sourdough.kernel.clock import format_utc, now_utc_str, parse_utc
-from sourdough.kernel.errors import (
-    AuthError,
-    ConflictError,
-    ForbiddenError,
-    NotFoundError,
-    SourdoughError,
-    ValidationError,
-)
+from sourdough.kernel.errors import AuthError, ForbiddenError, SourdoughError, ValidationError
 from sourdough.kernel.policy import normalize_repo_path
-from sourdough.os import outbound as ob
+from sourdough.os import tasks as tk
 from sourdough.os import triggers as tr
 from sourdough.os.briefing import build_briefing
-from sourdough.os.validators import policy_from_mapping, scrub_json_value
+from sourdough.os.validators import scrub_json_value
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -40,8 +31,6 @@ if TYPE_CHECKING:
 
 _MAX_WORKSPACE_FILE_BYTES: Final[int] = 1024 * 1024
 _SSE_KEEPALIVE_SECONDS: Final[float] = 15.0
-_HEX_40_ANY_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-fA-F]{40}\Z")
-_TERMINAL_TASK_STATUSES: Final[frozenset[str]] = frozenset({"done", "failed", "cancelled"})
 
 
 class _SseResponse(StreamingResponse):
@@ -68,7 +57,7 @@ class _SseResponse(StreamingResponse):
 
 
 class _ControlApi:
-    """Flat, low-complexity handler binder for all 35 Control Plane endpoints."""
+    """Thin L3 HTTP router binding all 35 Control Plane endpoints strictly to L2 services."""
 
     def __init__(
         self,
@@ -178,13 +167,14 @@ class _ControlApi:
 
     async def init_company(self, request: Request) -> dict[str, object]:
         req = await hc.read_model(request, schemas.InitCompanyRequest)
-        res = await self._company.init_company(
-            name=req.name,
-            charter_md=req.charter_md,
-            checks_json=req.checks_json,
-            policy=req.policy,
+        return self._scrub(
+            await self._company.init_company(
+                name=req.name,
+                charter_md=req.charter_md,
+                checks_json=req.checks_json,
+                policy=req.policy,
+            )
         )
-        return self._scrub(res)
 
     async def get_company(self) -> dict[str, object]:
         return self._scrub(self._company.get_company())
@@ -200,8 +190,7 @@ class _ControlApi:
         return self._scrub(await self._company.resume_company())
 
     async def get_workspace_file(self, request: Request) -> dict[str, object]:
-        with self._company.db.read_tx() as tx:
-            self._company.require_company_row(tx)
+        self._company.get_company()
         norm = normalize_repo_path(request.query_params.get("path") or "")
         ref = (request.query_params.get("ref") or "main").strip()
         if ref != "main" and not hc.HEX_40_RE.fullmatch(ref):
@@ -260,13 +249,7 @@ class _ControlApi:
 
     async def list_triggers(self, request: Request) -> dict[str, object]:
         lim, off = hc.parse_pagination(request)
-        with self._company.db.read_tx() as tx:
-            rows, trunc = tx.fetch_bounded(
-                "SELECT * FROM triggers ORDER BY created_at ASC, trigger_id ASC LIMIT ? OFFSET ?",
-                (lim + 1, off),
-                limit=lim,
-            )
-        return self._scrub({"triggers": rows, "truncated": trunc, "limit": lim, "offset": off})
+        return self._scrub(tr.list_triggers(self._company, limit=lim, offset=off))
 
     async def create_trigger(self, request: Request) -> dict[str, object]:
         req = await hc.read_model(request, schemas.CreateTriggerRequest)
@@ -283,302 +266,67 @@ class _ControlApi:
 
     async def patch_trigger(self, trigger_id: str, request: Request) -> dict[str, object]:
         req = await hc.read_model(request, schemas.PatchTriggerRequest)
-        enabled, reset_fail = req.enabled, bool(req.reset_failures)
-        if enabled is None and not reset_fail:
-            raise ValidationError("invalid_patch", "Provide 'enabled' or 'reset_failures'.")
-        now_dt = self._company.clock.now_utc()
-        now = format_utc(now_dt)
-        with self._company.db.write_tx() as tx:
-            comp = self._company.require_company_row(tx)
-            policy = policy_from_mapping(json.loads(str(comp["policy_json"])))
-            row = tx.fetchone("SELECT * FROM triggers WHERE trigger_id = ?", (trigger_id,))
-            if row is None:
-                raise NotFoundError("trigger_not_found", f"Trigger not found: {trigger_id}")
-            was_en = int(str(row["enabled"])) == 1
-            new_en = (1 if enabled else 0) if enabled is not None else int(str(row["enabled"]))
-            raw_next = row["next_fire_at"]
-            next_fire: str | None = str(raw_next) if raw_next is not None else None
-            if not was_en and new_en == 1:
-                ag = tx.fetchone(
-                    "SELECT status FROM agents WHERE agent_id = ?", (str(row["agent_id"]),)
-                )
-                if ag is None or str(ag["status"]) != "active":
-                    raise ConflictError(
-                        "agent_not_active", "Cannot enable trigger for inactive agent."
-                    )
-                cnt = tx.fetchone(
-                    "SELECT COUNT(*) AS c FROM triggers WHERE agent_id = ? AND enabled = 1",
-                    (str(row["agent_id"]),),
-                )
-                if cnt is not None and int(str(cnt["c"])) >= policy.max_triggers_per_agent:
-                    raise ConflictError("trigger_limit_reached", "Agent trigger limit reached.")
-                if str(row["kind"]) == "timer":
-                    if next_fire is None or parse_utc(next_fire) <= now_dt:
-                        raise ConflictError("trigger_expired", "Cannot re-enable expired timer.")
-                elif next_fire is None or parse_utc(next_fire) <= now_dt:
-                    next_fire = format_utc(
-                        tr.compute_next_cron_utc(str(row["schedule_expr"]), now_dt)
-                    )
-            new_fails = 0 if reset_fail else int(str(row["consecutive_failures"]))
-            tx.execute(
-                "UPDATE triggers SET enabled = ?, consecutive_failures = ?, next_fire_at = ?, "
-                "updated_at = ? WHERE trigger_id = ?",
-                (new_en, new_fails, next_fire, now, trigger_id),
+        return self._scrub(
+            tr.patch_trigger(
+                self._company,
+                trigger_id=trigger_id,
+                enabled=req.enabled,
+                reset_failures=bool(req.reset_failures),
             )
-            self._company.record_audit(
-                tx,
-                actor_type="founder",
-                actor_id="founder",
-                event_type="trigger.updated",
-                resource_type="trigger",
-                resource_id=trigger_id,
-                detail={"enabled": bool(new_en), "consecutive_failures": new_fails},
-            )
-            updated = tx.fetchone("SELECT * FROM triggers WHERE trigger_id = ?", (trigger_id,))
-        return self._scrub(dict(updated) if updated is not None else {"trigger_id": trigger_id})
+        )
 
     async def list_tasks(self, request: Request) -> dict[str, object]:
         lim, off = hc.parse_pagination(request)
-        st, ag = request.query_params.get("status"), request.query_params.get("agent_id")
-        clauses: list[str] = []
-        params: list[object] = []
-        if st:
-            clauses.append("status = ?")
-            params.append(st)
-        if ag:
-            clauses.append("agent_id = ?")
-            params.append(ag)
-        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
-        params.extend((lim + 1, off))
-        with self._company.db.read_tx() as tx:
-            rows, trunc = tx.fetch_bounded(
-                f"SELECT * FROM tasks {where}ORDER BY priority ASC, created_at DESC, task_id ASC "
-                "LIMIT ? OFFSET ?",
-                tuple(params),
+        return self._scrub(
+            tk.list_tasks(
+                self._company,
+                status=request.query_params.get("status") or None,
+                agent_id=request.query_params.get("agent_id") or None,
                 limit=lim,
+                offset=off,
             )
-        return self._scrub({"tasks": rows, "truncated": trunc, "limit": lim, "offset": off})
-
-    async def _validate_task_sha(self, mode: str, raw_sha: str | None) -> str | None:
-        if mode != "review":
-            if raw_sha is not None:
-                raise ValidationError(
-                    "unexpected_target_sha", "target_sha is only valid for review tasks."
-                )
-            return None
-        if raw_sha is None or not _HEX_40_ANY_RE.fullmatch(raw_sha.strip()):
-            raise ValidationError(
-                "invalid_target_sha", "review task requires a 40-char hex target_sha."
-            )
-        norm = raw_sha.strip().lower()
-        try:
-            await asyncio.to_thread(self._company.git_ws.list_changed_paths, norm, norm)
-        except SourdoughError as exc:
-            raise NotFoundError("commit_not_found", f"Review target_sha not found: {norm}") from exc
-        return norm
+        )
 
     async def create_task(self, request: Request) -> dict[str, object]:
-        with self._company.db.read_tx() as tx:
-            self._company.require_company_row(tx)
         req = await hc.read_model(request, schemas.CreateTaskRequest)
-        agent_ref = req.agent_id.strip() if req.agent_id is not None else ""
-        agent_slug = req.agent_slug.strip() if req.agent_slug is not None else ""
-        if not agent_ref and not agent_slug:
-            raise ValidationError("invalid_task", "Provide non-empty 'agent_id' or 'agent_slug'.")
-        if agent_ref and agent_slug:
-            raise ValidationError("invalid_task", "Provide only one of 'agent_id' or 'agent_slug'.")
-        mode = req.mode if req.mode is not None else "standard"
-        norm_sha = await self._validate_task_sha(mode, req.target_sha)
-        eff_prio = req.priority if req.priority is not None else 2
-        title = self._company.scrubber.scrub_text(req.title.strip())
-        instr = self._company.scrubber.scrub_text(req.instructions.strip())
-        base_sha: str | None = (
-            None
-            if mode == "blind_research"
-            else await asyncio.to_thread(self._company.git_ws.main_sha)
+        return self._scrub(
+            await tk.create_task(
+                self._company,
+                agent_id=req.agent_id,
+                agent_slug=req.agent_slug,
+                mode=req.mode if req.mode is not None else "standard",
+                target_sha=req.target_sha,
+                priority=req.priority if req.priority is not None else 2,
+                title=req.title,
+                instructions=req.instructions,
+            )
         )
-        task_id, now = self._company.ids.new_id("task"), now_utc_str(self._company.clock)
-        with self._company.db.write_tx() as tx:
-            self._company.require_company_row(tx)
-            ag = (
-                tx.fetchone("SELECT agent_id, status FROM agents WHERE agent_id = ?", (agent_ref,))
-                if agent_ref
-                else tx.fetchone(
-                    "SELECT agent_id, status FROM agents WHERE slug = ?", (agent_slug,)
-                )
-            )
-            if ag is None:
-                raise NotFoundError("agent_not_found", "Target agent not found.")
-            if ag["status"] != "active":
-                raise ConflictError("agent_not_active", "Target agent is not active.")
-            aid = str(ag["agent_id"])
-            tx.execute(
-                "INSERT INTO tasks (task_id, agent_id, mode, priority, depth, title, "
-                "instructions, target_sha, base_sha, status, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, 'queued', ?, ?)",
-                (task_id, aid, mode, eff_prio, title, instr, norm_sha, base_sha, now, now),
-            )
-            self._company.record_audit(
-                tx,
-                actor_type="founder",
-                actor_id="founder",
-                event_type="task.created",
-                resource_type="task",
-                resource_id=task_id,
-                detail={"agent_id": aid, "mode": mode, "priority": eff_prio},
-            )
-            created = tx.fetchone("SELECT * FROM tasks WHERE task_id = ?", (task_id,))
-        self._company.emit_event("task.created", {"task_id": task_id, "agent_id": aid})
-        return self._scrub(dict(created) if created is not None else {"task_id": task_id})
 
     async def get_task(self, task_id: str) -> dict[str, object]:
-        with self._company.db.read_tx() as tx:
-            task = tx.fetchone("SELECT * FROM tasks WHERE task_id = ?", (task_id,))
-            if task is None:
-                raise NotFoundError("task_not_found", f"Task not found: {task_id}")
-            sessions, s_tr = tx.fetch_bounded(
-                "SELECT * FROM sessions WHERE task_id = ? ORDER BY started_at DESC, session_id ASC",
-                (task_id,),
-                limit=50,
-            )
-            props, p_tr = tx.fetch_bounded(
-                "SELECT * FROM proposals WHERE task_id = ? "
-                "ORDER BY created_at DESC, proposal_id ASC",
-                (task_id,),
-                limit=50,
-            )
-            findings, f_tr = tx.fetch_bounded(
-                "SELECT * FROM findings WHERE task_id = ? ORDER BY created_at DESC, finding_id ASC",
-                (task_id,),
-                limit=50,
-            )
-        return self._scrub(
-            {
-                "task": task,
-                "sessions": sessions,
-                "proposals": props,
-                "findings": findings,
-                "truncated": {"sessions": s_tr, "proposals": p_tr, "findings": f_tr},
-            }
-        )
+        return self._scrub(tk.get_task_detail(self._company, task_id))
 
     async def steer_task(self, task_id: str, request: Request) -> dict[str, object]:
         req = await hc.read_model(request, schemas.SteerTaskRequest)
-        note = req.note.strip()
-        with self._company.db.write_tx() as tx:
-            row = tx.fetchone("SELECT status FROM tasks WHERE task_id = ?", (task_id,))
-            if row is None:
-                raise NotFoundError("task_not_found", f"Task not found: {task_id}")
-            if str(row["status"]) in _TERMINAL_TASK_STATUSES:
-                raise ConflictError(
-                    "task_terminal", f"Cannot steer terminal task ({row['status']})."
-                )
-            seq = self._company.append_task_update(tx, task_id=task_id, source="founder", text=note)
-            self._company.record_audit(
-                tx,
-                actor_type="founder",
-                actor_id="founder",
-                event_type="task.steered",
-                resource_type="task",
-                resource_id=task_id,
-                detail={"seq": seq},
-            )
-        self._company.emit_event("task.steered", {"task_id": task_id, "latest_update_seq": seq})
-        return {"task_id": task_id, "latest_update_seq": seq}
+        return tk.steer_task(self._company, task_id=task_id, note=req.note)
 
     async def cancel_task(self, task_id: str) -> dict[str, object]:
-        now = now_utc_str(self._company.clock)
-        async with self._company.workspace_git_lock:
-            with self._company.db.write_tx() as tx:
-                comp = self._company.require_company_row(tx)
-                task = tx.fetchone("SELECT * FROM tasks WHERE task_id = ?", (task_id,))
-                if task is None:
-                    raise NotFoundError("task_not_found", f"Task not found: {task_id}")
-                if str(task["status"]) in _TERMINAL_TASK_STATUSES:
-                    raise ConflictError(
-                        "task_terminal", f"Task already terminal ({task['status']})."
-                    )
-                has_pend_prop = tx.fetchone(
-                    "SELECT 1 FROM proposals WHERE task_id = ? AND fulfillment_status = 'pending'",
-                    (task_id,),
-                )
-                has_exec_ext = tx.fetchone(
-                    "SELECT 1 FROM external_actions WHERE task_id = ? AND status = 'executing'",
-                    (task_id,),
-                )
-                if task["pending_merge_id"] is not None or has_pend_prop or has_exec_ext:
-                    raise ConflictError(
-                        "task_has_inflight_work",
-                        "Cannot cancel task with in-flight merge, fulfillment, or outbound call.",
-                    )
-                tx.execute(
-                    "UPDATE tasks SET status = 'cancelled', completed_at = ?, updated_at = ? "
-                    "WHERE task_id = ?",
-                    (now, now, task_id),
-                )
-                tx.execute(
-                    "UPDATE proposals SET status = 'superseded', resolved_at = ? "
-                    "WHERE task_id = ? AND status = 'pending' AND NOT EXISTS ("
-                    "  SELECT 1 FROM external_actions ea "
-                    "  WHERE ea.external_action_id = proposals.external_action_id "
-                    "  AND ea.status = 'unknown'"
-                    ")",
-                    (now, task_id),
-                )
-                cursor = ""
-                while True:
-                    held_rows, trunc = tx.fetch_bounded(
-                        "SELECT external_action_id, amount_micros, budget_window_key, "
-                        "budget_reserved FROM external_actions "
-                        "WHERE task_id = ? AND status = 'held' AND external_action_id > ? "
-                        "ORDER BY external_action_id ASC",
-                        (task_id, cursor),
-                        limit=200,
-                    )
-                    for ea in held_rows:
-                        cursor = str(ea["external_action_id"])
-                        if int(str(ea["budget_reserved"])) == 1 and ea["amount_micros"] is not None:
-                            ob.release_financial_window(
-                                tx,
-                                company_id=str(comp["company_id"]),
-                                month_key=str(ea["budget_window_key"] or ""),
-                                amount_micros=int(str(ea["amount_micros"])),
-                                now=now,
-                            )
-                        tx.execute(
-                            "UPDATE external_actions SET status = 'cancelled', "
-                            "budget_reserved = 0, updated_at = ? WHERE external_action_id = ?",
-                            (now, cursor),
-                        )
-                    if not held_rows or not trunc:
-                        break
-                self._company.notify_parent_task_tx(
-                    tx, child_row=task, outcome_text="cancelled", now=now
-                )
-                self._company.record_audit(
-                    tx,
-                    actor_type="founder",
-                    actor_id="founder",
-                    event_type="task.cancelled",
-                    resource_type="task",
-                    resource_id=task_id,
-                    detail={},
-                )
-        await self._scheduler.cancel_task_sessions(task_id, reason="cancel")
-        with self._company.db.write_tx() as tx:
-            tx.execute(
-                "UPDATE sessions SET status = 'cancelled', finished_at = COALESCE(finished_at, ?) "
-                "WHERE task_id = ? AND status = 'running'",
-                (now_utc_str(self._company.clock), task_id),
+        return self._scrub(
+            await tk.cancel_task(
+                self._company,
+                task_id=task_id,
+                cancel_sessions=lambda tid: self._scheduler.cancel_task_sessions(
+                    tid, reason="cancel"
+                ),
             )
-            updated = tx.fetchone("SELECT * FROM tasks WHERE task_id = ?", (task_id,))
-        self._company.emit_event("task.cancelled", {"task_id": task_id})
-        return self._scrub(dict(updated) if updated is not None else {"task_id": task_id})
+        )
 
     async def undo_task(self, task_id: str, request: Request) -> dict[str, object]:
         req = await hc.read_model(request, schemas.UndoTaskRequest, allow_empty=True)
-        reason = req.reason or "Founder requested 1-click Undo"
-        return self._scrub(await self._merge_gate.undo_task_merge(task_id=task_id, reason=reason))
+        return self._scrub(
+            await self._merge_gate.undo_task_merge(
+                task_id=task_id, reason=req.reason or "Founder requested 1-click Undo"
+            )
+        )
 
     async def session_logs(self, session_id: str, request: Request) -> dict[str, object]:
         raw_off, raw_lim = request.query_params.get("offset"), request.query_params.get("limit")
@@ -613,17 +361,8 @@ class _ControlApi:
 
     async def list_findings(self, request: Request) -> dict[str, object]:
         lim, off = hc.parse_pagination(request)
-        st = request.query_params.get("status")
-        where = "WHERE status = ? " if st else ""
-        params: tuple[object, ...] = (st, lim + 1, off) if st else (lim + 1, off)
-        with self._company.db.read_tx() as tx:
-            rows, trunc = tx.fetch_bounded(
-                f"SELECT * FROM findings {where}ORDER BY created_at DESC, finding_id ASC "
-                "LIMIT ? OFFSET ?",
-                params,
-                limit=lim,
-            )
-        return self._scrub({"findings": rows, "truncated": trunc, "limit": lim, "offset": off})
+        st = request.query_params.get("status") or None
+        return self._scrub(self._company.list_findings(status=st, limit=lim, offset=off))
 
     async def patch_finding(self, finding_id: str, request: Request) -> dict[str, object]:
         req = await hc.read_model(request, schemas.PatchFindingRequest)
@@ -631,14 +370,7 @@ class _ControlApi:
 
     async def list_secrets(self, request: Request) -> dict[str, object]:
         lim, off = hc.parse_pagination(request)
-        with self._company.db.read_tx() as tx:
-            rows, trunc = tx.fetch_bounded(
-                "SELECT secret_id, slug, scope, version, status, created_at, rotated_at, "
-                "revoked_at FROM secrets ORDER BY slug ASC, secret_id ASC LIMIT ? OFFSET ?",
-                (lim + 1, off),
-                limit=lim,
-            )
-        return self._scrub({"secrets": rows, "truncated": trunc, "limit": lim, "offset": off})
+        return self._scrub(self._company.list_secrets(limit=lim, offset=off))
 
     async def set_secret(self, request: Request) -> dict[str, object]:
         req = await hc.read_model(request, schemas.SetSecretRequest)
@@ -651,13 +383,7 @@ class _ControlApi:
 
     async def list_connectors(self, request: Request) -> dict[str, object]:
         lim, off = hc.parse_pagination(request)
-        with self._company.db.read_tx() as tx:
-            rows, trunc = tx.fetch_bounded(
-                "SELECT * FROM connectors ORDER BY slug ASC, connector_id ASC LIMIT ? OFFSET ?",
-                (lim + 1, off),
-                limit=lim,
-            )
-        return self._scrub({"connectors": rows, "truncated": trunc, "limit": lim, "offset": off})
+        return self._scrub(self._company.list_connectors(limit=lim, offset=off))
 
     async def create_connector(self, request: Request) -> dict[str, object]:
         req = await hc.read_model(request, schemas.CreateConnectorRequest)
@@ -680,26 +406,7 @@ class _ControlApi:
 
     async def patch_connector(self, connector_id: str, request: Request) -> dict[str, object]:
         req = await hc.read_model(request, schemas.PatchConnectorRequest)
-        enabled = req.enabled
-        now = now_utc_str(self._company.clock)
-        with self._company.db.write_tx() as tx:
-            cur = tx.execute(
-                "UPDATE connectors SET enabled = ?, updated_at = ? WHERE connector_id = ?",
-                (1 if enabled else 0, now, connector_id),
-            )
-            if cur.rowcount != 1:
-                raise NotFoundError("connector_not_found", f"Connector not found: {connector_id}")
-            self._company.record_audit(
-                tx,
-                actor_type="founder",
-                actor_id="founder",
-                event_type="connector.updated",
-                resource_type="connector",
-                resource_id=connector_id,
-                detail={"enabled": enabled},
-            )
-            row = tx.fetchone("SELECT * FROM connectors WHERE connector_id = ?", (connector_id,))
-        return self._scrub(dict(row) if row is not None else {"connector_id": connector_id})
+        return self._scrub(self._company.patch_connector(connector_id, enabled=req.enabled))
 
     async def list_ext_actions(self, request: Request) -> dict[str, object]:
         lim, off = hc.parse_pagination(request)
@@ -711,13 +418,7 @@ class _ControlApi:
 
     async def list_audit(self, request: Request) -> dict[str, object]:
         lim, off = hc.parse_pagination(request)
-        with self._company.db.read_tx() as tx:
-            rows, trunc = tx.fetch_bounded(
-                "SELECT * FROM audit_log ORDER BY occurred_at DESC, audit_id DESC LIMIT ? OFFSET ?",
-                (lim + 1, off),
-                limit=lim,
-            )
-        return self._scrub({"audit": rows, "truncated": trunc, "limit": lim, "offset": off})
+        return self._scrub(self._company.list_audit(limit=lim, offset=off))
 
 
 def build_control_plane_app(

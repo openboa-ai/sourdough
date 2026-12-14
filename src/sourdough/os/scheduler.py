@@ -15,6 +15,7 @@ from sourdough.kernel.clock import format_utc, now_utc_str, utc_day_key, utc_mon
 from sourdough.kernel.errors import SourdoughError
 from sourdough.kernel.types import WorkerSessionRequest, WorkerSessionResult
 from sourdough.os import session_ops as sop
+from sourdough.os import tasks as tk
 from sourdough.os import triggers as tr
 from sourdough.os.session_ops import McpSessionRegistry
 from sourdough.os.triggers import TriggerEvaluator
@@ -357,7 +358,7 @@ class Scheduler:
                 return 0
             t_status = str(trow["status"]) if trow is not None else "done"
             if t_status == "running":
-                nxt = "waiting_children" if tr.count_open_children_tx(tx, tid) > 0 else "queued"
+                nxt = "waiting_children" if tk.count_open_children_tx(tx, tid) > 0 else "queued"
                 tx.execute(
                     "UPDATE tasks SET status = ?, base_sha = COALESCE(?, base_sha), "
                     "head_sha = COALESCE(?, head_sha), updated_at = ? "
@@ -394,8 +395,8 @@ class Scheduler:
                 interrupted += await self._recover_one_orphan(orow, now)
             if not trunc:
                 break
-        tr.recover_orphaned_running_tasks(self._company, now)
-        return interrupted, tr.wake_ready_parents(self._company, now)
+        tk.recover_orphaned_running_tasks(self._company, now)
+        return interrupted, tk.wake_ready_parents(self._company, now)
 
     async def recover_on_startup(self) -> dict[str, int]:
         """Execute deterministic `start == recover` crash convergence before opening listeners."""
@@ -431,7 +432,7 @@ class Scheduler:
         """Wake ready parents and dispatch highest-priority tasks across keyset pages."""
         now_dt = self._company.clock.now_utc()
         now, day_key, month_key = format_utc(now_dt), utc_day_key(now_dt), utc_month_key(now_dt)
-        tr.wake_ready_parents(self._company, now)
+        tk.wake_ready_parents(self._company, now)
         with self._company.db.read_tx() as tx:
             comp = tx.fetchone(
                 "SELECT company_id, status, policy_json FROM company WHERE singleton_slot = 1"
@@ -505,7 +506,7 @@ class Scheduler:
                 "WHERE session_id = ? AND status = 'running'",
                 (now, f"Cancelled before launch ({reason or 'cancel'}).", session_id),
             )
-            nxt = "waiting_children" if tr.count_open_children_tx(tx, task_id) > 0 else "queued"
+            nxt = "waiting_children" if tk.count_open_children_tx(tx, task_id) > 0 else "queued"
             tx.execute(
                 "UPDATE tasks SET status = ?, updated_at = ? "
                 "WHERE task_id = ? AND status = 'running'",
@@ -524,7 +525,7 @@ class Scheduler:
         tid, aid, mode = (
             str(cand["task_id"]),
             str(cand["agent_id"]),
-            tr.coerce_task_mode(cand["mode"]),
+            tk.coerce_task_mode(cand["mode"]),
         )
         sid = self._company.ids.new_id("session")
         log_path = self._company.db.company_dir / "logs" / f"{sid}.jsonl"
@@ -561,7 +562,7 @@ class Scheduler:
             ):
                 return False
             harness, model = (
-                tr.coerce_harness_kind(ag["harness"]),
+                tk.coerce_harness_kind(ag["harness"]),
                 str(ag["model"]),
             )
             base_sha: str | None = (
@@ -859,7 +860,7 @@ class Scheduler:
         tid, aid, mode, policy = spec.task_id, spec.agent_id, spec.mode, spec.policy
         is_paused, interrupt_reason = ctx.is_paused, ctx.interrupt_reason
         if is_paused or interrupt_reason in {"pause", "shutdown", "budget"}:
-            nxt = "waiting_children" if tr.count_open_children_tx(tx, tid) > 0 else "queued"
+            nxt = "waiting_children" if tk.count_open_children_tx(tx, tid) > 0 else "queued"
             tx.execute(
                 "UPDATE tasks SET status = ?, updated_at = ? WHERE task_id = ?", (nxt, now, tid)
             )
@@ -871,7 +872,7 @@ class Scheduler:
                 text=f"Session interrupted ({why}); moved to {nxt}.",
             )
             return "interrupted", None
-        if mode == "standard" and tr.count_open_children_tx(tx, tid) > 0:
+        if mode == "standard" and tk.count_open_children_tx(tx, tid) > 0:
             tx.execute(
                 "UPDATE tasks SET status = 'waiting_children', updated_at = ? WHERE task_id = ?",
                 (now, tid),
@@ -879,7 +880,7 @@ class Scheduler:
             return "completed", None
         if mode in {"review", "blind_research"}:
             target_sha = str(task["target_sha"]) if task.get("target_sha") is not None else None
-            found = tr.has_required_finding_tx(
+            found = tk.has_required_finding_tx(
                 tx, task_id=tid, agent_id=aid, mode=mode, target_sha=target_sha
             )
             if (

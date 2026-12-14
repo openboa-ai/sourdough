@@ -23,6 +23,7 @@ from sourdough.kernel.errors import (
     ValidationError,
 )
 from sourdough.os.session_ops import MODE_TOOLS
+from sourdough.os.tasks import insert_task_tx
 from sourdough.os.validators import (
     VALID_FINDING_SEVERITIES,
     VALID_TRIGGER_KINDS,
@@ -685,24 +686,19 @@ class McpToolServer:
                 raise ConflictError("agent_not_active", f"Agent {agent_slug!r} is not active.")
             if mode == "review" and str(ag["agent_id"]) == binding.agent_id:
                 raise ForbiddenError("self_review_forbidden", "Agent cannot assign review to self.")
-            tx.execute(
-                "INSERT INTO tasks (task_id, parent_task_id, agent_id, mode, priority, depth, "
-                "title, instructions, target_sha, base_sha, status, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
-                (
-                    child_id,
-                    binding.task_id,
-                    str(ag["agent_id"]),
-                    mode,
-                    eff_prio,
-                    child_depth,
-                    title,
-                    instructions,
-                    norm_sha,
-                    base_sha,
-                    now,
-                    now,
-                ),
+            created = insert_task_tx(
+                tx,
+                task_id=child_id,
+                parent_task_id=binding.task_id,
+                agent_id=str(ag["agent_id"]),
+                mode=mode,
+                priority=eff_prio,
+                depth=child_depth,
+                title=title,
+                instructions=instructions,
+                target_sha=norm_sha,
+                base_sha=base_sha,
+                now=now,
             )
             self._company.record_audit(
                 tx,
@@ -713,11 +709,10 @@ class McpToolServer:
                 resource_id=child_id,
                 detail={"parent_task_id": binding.task_id, "mode": mode, "depth": child_depth},
             )
-            created = tx.fetchone("SELECT * FROM tasks WHERE task_id = ?", (child_id,))
         self._company.emit_event(
             "task.created", {"task_id": child_id, "parent_task_id": binding.task_id}
         )
-        return dict(created) if created is not None else {"task_id": child_id}
+        return created
 
     def _tool_record_finding(
         self, tok_hash: str, binding: McpSessionBinding, args: Mapping[str, object]

@@ -967,17 +967,91 @@ class CompanyService:
             )
         now = now_utc_str(self.clock)
         with self.db.write_tx() as tx:
-            cur = tx.execute(
-                "UPDATE findings SET status = ?, updated_at = ? WHERE finding_id = ?",
+            updated = tx.returning_one(
+                "UPDATE findings SET status = ?, updated_at = ? WHERE finding_id = ? RETURNING *",
                 (status, now, finding_id),
             )
-            if cur.rowcount != 1:
+            if updated is None:
                 raise err.NotFoundError("finding_not_found", f"Finding not found: {finding_id}")
             self._audit_founder(
                 tx, "finding.status_updated", "finding", finding_id, {"status": status}
             )
-            updated = tx.fetchone("SELECT * FROM findings WHERE finding_id = ?", (finding_id,))
-        return v.require_row(updated, "finding")
+        return updated
+
+    def list_findings(
+        self, *, status: str | None = None, limit: int = 100, offset: int = 0
+    ) -> dict[str, object]:
+        """List findings optionally filtered by `status` with bounded pagination."""
+        lim, off = v.validate_page_bounds(limit, offset)
+        where = "WHERE status = ? " if status else ""
+        params: tuple[object, ...] = (status, lim + 1, off) if status else (lim + 1, off)
+        with self.db.read_tx() as tx:
+            rows, trunc = tx.fetch_bounded(
+                f"SELECT * FROM findings {where}ORDER BY created_at DESC, finding_id ASC "
+                "LIMIT ? OFFSET ?",
+                params,
+                limit=lim,
+            )
+        return {"findings": rows, "truncated": trunc, "limit": lim, "offset": off}
+
+    def list_secrets(self, *, limit: int = 100, offset: int = 0) -> dict[str, object]:
+        """List server-side secret metadata rows (never plaintext or ciphertext)."""
+        lim, off = v.validate_page_bounds(limit, offset)
+        with self.db.read_tx() as tx:
+            rows, trunc = tx.fetch_bounded(
+                "SELECT secret_id, slug, scope, version, status, created_at, rotated_at, "
+                "revoked_at FROM secrets ORDER BY slug ASC, secret_id ASC LIMIT ? OFFSET ?",
+                (lim + 1, off),
+                limit=lim,
+            )
+        return {"secrets": rows, "truncated": trunc, "limit": lim, "offset": off}
+
+    def list_connectors(self, *, limit: int = 100, offset: int = 0) -> dict[str, object]:
+        """List outbound connectors ordered by slug with bounded pagination."""
+        lim, off = v.validate_page_bounds(limit, offset)
+        with self.db.read_tx() as tx:
+            rows, trunc = tx.fetch_bounded(
+                "SELECT * FROM connectors ORDER BY slug ASC, connector_id ASC LIMIT ? OFFSET ?",
+                (lim + 1, off),
+                limit=lim,
+            )
+        return {"connectors": rows, "truncated": trunc, "limit": lim, "offset": off}
+
+    def patch_connector(self, connector_id: str, *, enabled: bool) -> dict[str, object]:
+        """Enable or disable one outbound connector with audit logging."""
+        now = now_utc_str(self.clock)
+        with self.db.write_tx() as tx:
+            updated = tx.returning_one(
+                "UPDATE connectors SET enabled = ?, updated_at = ? "
+                "WHERE connector_id = ? RETURNING *",
+                (1 if enabled else 0, now, connector_id),
+            )
+            if updated is None:
+                raise err.NotFoundError(
+                    "connector_not_found", f"Connector not found: {connector_id}"
+                )
+            self._audit_founder(
+                tx, "connector.updated", "connector", connector_id, {"enabled": enabled}
+            )
+        return updated
+
+    def list_audit(self, *, limit: int = 100, offset: int = 0) -> dict[str, object]:
+        """List append-only audit log entries newest-first with bounded pagination."""
+        lim, off = v.validate_page_bounds(limit, offset)
+        with self.db.read_tx() as tx:
+            rows, trunc = tx.fetch_bounded(
+                "SELECT * FROM audit_log ORDER BY occurred_at DESC, audit_id DESC LIMIT ? OFFSET ?",
+                (lim + 1, off),
+                limit=lim,
+            )
+        return {"audit": rows, "truncated": trunc, "limit": lim, "offset": off}
+
+    def require_session_exists(self, session_id: str) -> None:
+        """Verify that `session_id` exists in `sessions` or fail closed with `404`."""
+        with self.db.read_tx() as tx:
+            row = tx.fetchone("SELECT session_id FROM sessions WHERE session_id = ?", (session_id,))
+        if row is None:
+            raise err.NotFoundError("session_not_found", f"Session not found: {session_id}")
 
     def _check_trigger_agent_capacity(
         self,
@@ -1080,10 +1154,3 @@ class CompanyService:
     def get_briefing(self) -> dict[str, object]:
         """Compute calm `$0`-LLM Briefing and strict 3-state Presence from SQLite."""
         return build_briefing(self.db, self.clock)
-
-    def require_session_exists(self, session_id: str) -> None:
-        """Verify that `session_id` exists in `sessions` or fail closed with `404`."""
-        with self.db.read_tx() as tx:
-            row = tx.fetchone("SELECT session_id FROM sessions WHERE session_id = ?", (session_id,))
-        if row is None:
-            raise err.NotFoundError("session_not_found", f"Session not found: {session_id}")

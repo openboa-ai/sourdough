@@ -1,24 +1,27 @@
-"""L2 `$0`-idle Trigger evaluation, cron progression, budget helpers, and child-task wakeups."""
+"""L2 `$0`-idle Trigger CRUD, cron progression, precheck execution, and circuit breaker."""
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import threading
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Final
 
-from sourdough.kernel.clock import format_utc
-from sourdough.kernel.errors import InvariantError, SourdoughError, ValidationError
+from sourdough.kernel.clock import format_utc, parse_utc
+from sourdough.kernel.errors import ConflictError, NotFoundError, SourdoughError, ValidationError
 from sourdough.os.session_ops import (
     await_uninterruptible,
     record_dedup_system_finding_tx,
     remove_path_sync,
 )
+from sourdough.os.tasks import coerce_task_mode, insert_task_tx
 from sourdough.os.validators import (
     cron_matches_date,
     parse_cron_field,
+    policy_from_mapping,
+    require_row,
+    validate_page_bounds,
     validate_precheck_cmd,
 )
 
@@ -27,115 +30,11 @@ if TYPE_CHECKING:
 
     from sourdough.boundary.db import SqlTx
     from sourdough.kernel.ports import SandboxProvider
-    from sourdough.kernel.types import HarnessKind, TaskMode
     from sourdough.os.company import CompanyService
 
 TRIGGER_CIRCUIT_THRESHOLD: Final[int] = 3
 _PRECHECK_TIMEOUT_SECONDS: Final[int] = 30
 _MAX_CRON_SEARCH_DAYS: Final[int] = 10_600
-
-
-def has_required_finding_tx(
-    tx: SqlTx, *, task_id: str, agent_id: str, mode: TaskMode, target_sha: str | None
-) -> dict[str, object] | None:
-    """Return qualifying non-dismissed agent finding for `review` / `blind_research` completion."""
-    if mode == "review" and not target_sha:
-        return None
-    cursor: tuple[str, str] | None = None
-    while True:
-        if cursor is None:
-            rows, trunc = tx.fetch_bounded(
-                "SELECT finding_id, created_at, title, evidence_json FROM findings "
-                "WHERE task_id = ? AND agent_id = ? AND status != 'dismissed' "
-                "ORDER BY created_at DESC, finding_id DESC",
-                (task_id, agent_id),
-                limit=100,
-            )
-        else:
-            rows, trunc = tx.fetch_bounded(
-                "SELECT finding_id, created_at, title, evidence_json FROM findings "
-                "WHERE task_id = ? AND agent_id = ? AND status != 'dismissed' "
-                "AND (created_at < ? OR (created_at = ? AND finding_id < ?)) "
-                "ORDER BY created_at DESC, finding_id DESC",
-                (task_id, agent_id, cursor[0], cursor[0], cursor[1]),
-                limit=100,
-            )
-        if mode != "review":
-            return rows[0] if rows else None
-        for row in rows:
-            cursor = (str(row["created_at"]), str(row["finding_id"]))
-            with contextlib.suppress(json.JSONDecodeError, TypeError):
-                ev = json.loads(str(row["evidence_json"]))
-                if (
-                    isinstance(ev, dict)
-                    and ev.get("reviewed_sha") == target_sha
-                    and ev.get("outcome") in {"approved", "changes_requested"}
-                ):
-                    return {
-                        "finding_id": row["finding_id"],
-                        "outcome": ev["outcome"],
-                        "reviewed_sha": ev["reviewed_sha"],
-                    }
-        if not rows or not trunc:
-            return None
-
-
-def wake_ready_parents(company: CompanyService, now: str) -> int:
-    """Keyset-paginated wakeup of all `waiting_children` parents with zero open children."""
-    with company.db.read_tx() as rtx:
-        if rtx.fetchone("SELECT 1 FROM tasks WHERE status = 'waiting_children' LIMIT 1") is None:
-            return 0
-    woken, cursor = 0, ""
-    while True:
-        with company.db.write_tx() as tx:
-            rows, trunc = tx.fetch_bounded(
-                "SELECT task_id FROM tasks WHERE status = 'waiting_children' "
-                "AND task_id > ? AND NOT EXISTS ("
-                "  SELECT 1 FROM tasks c WHERE c.parent_task_id = tasks.task_id "
-                "  AND c.status IN ('queued','running','waiting_children','blocked_proposal')"
-                ") ORDER BY task_id ASC",
-                (cursor,),
-                limit=200,
-            )
-            for row in rows:
-                tid = str(row["task_id"])
-                cursor = tid
-                cur = tx.execute(
-                    "UPDATE tasks SET status = 'queued', updated_at = ? "
-                    "WHERE task_id = ? AND status = 'waiting_children'",
-                    (now, tid),
-                )
-                woken += cur.rowcount
-        if not rows or not trunc:
-            return woken
-
-
-def recover_orphaned_running_tasks(company: CompanyService, now: str) -> int:
-    """Requeue any task stranded in `running` without an active running session row."""
-    requeued, cursor = 0, ""
-    while True:
-        with company.db.write_tx() as tx:
-            rows, trunc = tx.fetch_bounded(
-                "SELECT task_id FROM tasks WHERE status = 'running' AND task_id > ? "
-                "AND NOT EXISTS ("
-                "  SELECT 1 FROM sessions s WHERE s.task_id = tasks.task_id "
-                "  AND s.status = 'running'"
-                ") ORDER BY task_id ASC",
-                (cursor,),
-                limit=500,
-            )
-            for row in rows:
-                tid = str(row["task_id"])
-                cursor = tid
-                nxt = "waiting_children" if count_open_children_tx(tx, tid) > 0 else "queued"
-                cur = tx.execute(
-                    "UPDATE tasks SET status = ?, updated_at = ? "
-                    "WHERE task_id = ? AND status = 'running'",
-                    (nxt, now, tid),
-                )
-                requeued += cur.rowcount
-        if not rows or not trunc:
-            return requeued
 
 
 def compute_next_cron_utc(expr: str, after_utc: datetime) -> datetime:
@@ -178,38 +77,92 @@ def compute_next_cron_utc(expr: str, after_utc: datetime) -> datetime:
     raise ValidationError("invalid_schedule", f"Cron expression never matches: {expr!r}")
 
 
-def coerce_task_mode(raw: object) -> TaskMode:
-    """Strictly narrow persisted task mode into `TaskMode` (fail closed on corruption)."""
-    if raw == "standard":
-        return "standard"
-    if raw == "review":
-        return "review"
-    if raw == "blind_research":
-        return "blind_research"
-    raise InvariantError("invalid_persisted_mode", f"Unexpected task mode: {raw!r}")
+def list_triggers(
+    company: CompanyService, *, limit: int = 100, offset: int = 0
+) -> dict[str, object]:
+    """List triggers ordered chronologically with bounded pagination."""
+    lim, off = validate_page_bounds(limit, offset)
+    with company.db.read_tx() as tx:
+        rows, trunc = tx.fetch_bounded(
+            "SELECT * FROM triggers ORDER BY created_at ASC, trigger_id ASC LIMIT ? OFFSET ?",
+            (lim + 1, off),
+            limit=lim,
+        )
+    return {"triggers": rows, "truncated": trunc, "limit": lim, "offset": off}
 
 
-def coerce_harness_kind(raw: object) -> HarnessKind:
-    """Strictly narrow persisted agent harness into `HarnessKind` (fail closed on corruption)."""
-    if raw == "codex":
-        return "codex"
-    if raw == "claude":
-        return "claude"
-    if raw == "gemini":
-        return "gemini"
-    if raw == "scripted":
-        return "scripted"
-    raise InvariantError("invalid_persisted_harness", f"Unexpected agent harness: {raw!r}")
+def patch_trigger(
+    company: CompanyService,
+    *,
+    trigger_id: str,
+    enabled: bool | None,
+    reset_failures: bool,
+) -> dict[str, object]:
+    """Enable/disable a trigger or reset its circuit-breaker counter with audit logging."""
+    if enabled is None and not reset_failures:
+        raise ValidationError("invalid_patch", "Provide 'enabled' or 'reset_failures'.")
+    now_dt = company.clock.now_utc()
+    now = format_utc(now_dt)
+    with company.db.write_tx() as tx:
+        comp = company.require_company_row(tx)
+        policy = policy_from_mapping(json.loads(str(comp["policy_json"])))
+        row = tx.fetchone("SELECT * FROM triggers WHERE trigger_id = ?", (trigger_id,))
+        if row is None:
+            raise NotFoundError("trigger_not_found", f"Trigger not found: {trigger_id}")
+        was_en = int(str(row["enabled"])) == 1
+        new_en = (1 if enabled else 0) if enabled is not None else int(str(row["enabled"]))
+        raw_next = row["next_fire_at"]
+        next_fire: str | None = str(raw_next) if raw_next is not None else None
+        if not was_en and new_en == 1:
+            next_fire = _validate_trigger_reenable_tx(
+                tx,
+                row=row,
+                next_fire=next_fire,
+                now_dt=now_dt,
+                max_triggers=policy.max_triggers_per_agent,
+            )
+        new_fails = 0 if reset_failures else int(str(row["consecutive_failures"]))
+        updated = tx.returning_one(
+            "UPDATE triggers SET enabled = ?, consecutive_failures = ?, next_fire_at = ?, "
+            "updated_at = ? WHERE trigger_id = ? RETURNING *",
+            (new_en, new_fails, next_fire, now, trigger_id),
+        )
+        company.record_audit(
+            tx,
+            actor_type="founder",
+            actor_id="founder",
+            event_type="trigger.updated",
+            resource_type="trigger",
+            resource_id=trigger_id,
+            detail={"enabled": bool(new_en), "consecutive_failures": new_fails},
+        )
+    return require_row(updated, "trigger")
 
 
-def count_open_children_tx(tx: SqlTx, task_id: str) -> int:
-    """Count non-terminal child tasks belonging to `task_id`."""
-    row = tx.fetchone(
-        "SELECT COUNT(*) AS c FROM tasks WHERE parent_task_id = ? "
-        "AND status IN ('queued','running','waiting_children','blocked_proposal')",
-        (task_id,),
+def _validate_trigger_reenable_tx(
+    tx: SqlTx,
+    *,
+    row: dict[str, object],
+    next_fire: str | None,
+    now_dt: datetime,
+    max_triggers: int,
+) -> str | None:
+    ag = tx.fetchone("SELECT status FROM agents WHERE agent_id = ?", (str(row["agent_id"]),))
+    if ag is None or str(ag["status"]) != "active":
+        raise ConflictError("agent_not_active", "Cannot enable trigger for inactive agent.")
+    cnt = tx.fetchone(
+        "SELECT COUNT(*) AS c FROM triggers WHERE agent_id = ? AND enabled = 1",
+        (str(row["agent_id"]),),
     )
-    return int(str(row["c"])) if row is not None else 0
+    if cnt is not None and int(str(cnt["c"])) >= max_triggers:
+        raise ConflictError("trigger_limit_reached", "Agent trigger limit reached.")
+    if str(row["kind"]) == "timer":
+        if next_fire is None or parse_utc(next_fire) <= now_dt:
+            raise ConflictError("trigger_expired", "Cannot re-enable expired timer.")
+        return next_fire
+    if next_fire is None or parse_utc(next_fire) <= now_dt:
+        return format_utc(compute_next_cron_utc(str(row["schedule_expr"]), now_dt))
+    return next_fire
 
 
 def record_trigger_failure_tx(
@@ -392,26 +345,20 @@ class TriggerEvaluator:
             or str(cur_row["next_fire_at"]) > now
         ):
             return False
-        if precheck_status == "overlap_skip":
+        if precheck_status in {"overlap_skip", "error"}:
             tx.execute(
                 "UPDATE triggers SET next_fire_at = ?, enabled = ?, updated_at = ? "
                 "WHERE trigger_id = ?",
                 (next_fire, new_enabled, now, tid),
             )
-            return False
-        if precheck_status == "error":
-            tx.execute(
-                "UPDATE triggers SET next_fire_at = ?, enabled = ?, updated_at = ? "
-                "WHERE trigger_id = ?",
-                (next_fire, new_enabled, now, tid),
-            )
-            record_trigger_failure_tx(
-                self._company,
-                tx,
-                trigger_id=tid,
-                reason="Precheck command timed out or errored.",
-                now=now,
-            )
+            if precheck_status == "error":
+                record_trigger_failure_tx(
+                    self._company,
+                    tx,
+                    trigger_id=tid,
+                    reason="Precheck command timed out or errored.",
+                    now=now,
+                )
             return False
         open_row = tx.fetchone(
             "SELECT COUNT(*) AS c FROM tasks WHERE trigger_id = ? "
@@ -448,22 +395,18 @@ class TriggerEvaluator:
             "consecutive_failures = 0, updated_at = ? WHERE trigger_id = ?",
             (next_fire, now, new_enabled, now, tid),
         )
-        tx.execute(
-            "INSERT INTO tasks (task_id, agent_id, trigger_id, mode, priority, depth, "
-            "title, instructions, base_sha, status, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, 'queued', ?, ?)",
-            (
-                task_id,
-                aid,
-                tid,
-                mode,
-                prio,
-                str(tpl.get("title", f"Trigger {tid}")),
-                str(tpl.get("instructions", "")),
-                main_sha,
-                now,
-                now,
-            ),
+        insert_task_tx(
+            tx,
+            task_id=task_id,
+            agent_id=aid,
+            trigger_id=tid,
+            mode=mode,
+            priority=prio,
+            depth=0,
+            title=str(tpl.get("title", f"Trigger {tid}")),
+            instructions=str(tpl.get("instructions", "")),
+            base_sha=None if mode == "blind_research" else main_sha,
+            now=now,
         )
         self._company.record_audit(
             tx,
@@ -484,7 +427,6 @@ class TriggerEvaluator:
             else str(trig["next_fire_at"])
         )
         new_enabled = 1 if kind == "cron" else 0
-        # Skip precheck completely if an open task already exists for this trigger.
         with self._company.db.read_tx() as tx:
             comp = tx.fetchone("SELECT status FROM company WHERE singleton_slot = 1")
             if comp is None or comp["status"] != "active":
@@ -506,7 +448,13 @@ class TriggerEvaluator:
                         return False
         main_sha: str | None = None
         if precheck_status == "ok":
-            main_sha = await asyncio.to_thread(self._company.git_ws.main_sha)
+            tpl = json.loads(str(trig["task_template_json"]))
+            if not isinstance(tpl, dict):
+                raise ValidationError(
+                    "invalid_trigger", "task_template_json must be a JSON object."
+                )
+            if tpl.get("mode", "standard") != "blind_research":
+                main_sha = await asyncio.to_thread(self._company.git_ws.main_sha)
         with self._company.db.write_tx() as tx:
             return self._enqueue_from_trigger_tx(
                 tx,
@@ -522,12 +470,8 @@ class TriggerEvaluator:
 __all__ = (
     "TRIGGER_CIRCUIT_THRESHOLD",
     "TriggerEvaluator",
-    "coerce_harness_kind",
-    "coerce_task_mode",
     "compute_next_cron_utc",
-    "count_open_children_tx",
-    "has_required_finding_tx",
+    "list_triggers",
+    "patch_trigger",
     "record_trigger_failure_tx",
-    "recover_orphaned_running_tasks",
-    "wake_ready_parents",
 )

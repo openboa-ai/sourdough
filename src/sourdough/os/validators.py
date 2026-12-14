@@ -162,6 +162,17 @@ def require_row(row: dict[str, object] | None, label: str) -> dict[str, object]:
     return row
 
 
+def validate_page_bounds(
+    limit: int, offset: int, *, max_limit: int = 1_000, max_offset: int = 100_000
+) -> tuple[int, int]:
+    """Validate integer pagination bounds failing closed on bools, negatives, or overflows."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= max_limit):
+        raise ValidationError("invalid_limit", f"limit must be int in 1..{max_limit}.")
+    if isinstance(offset, bool) or not isinstance(offset, int) or not (0 <= offset <= max_offset):
+        raise ValidationError("invalid_offset", f"offset must be int in 0..{max_offset}.")
+    return limit, offset
+
+
 def _split_cron_step(atom: str, lo: int, hi: int) -> tuple[str, int, bool]:
     if "/" not in atom:
         return atom, 1, False
