@@ -68,10 +68,6 @@ class ProposalService:
         self._merge_gate = merge_gate
         self._outbound = OutboundExecutor(company=company, egress=egress)
 
-    def cancel_inflight_egress(self) -> int:
-        """Cancel all active outbound gateway tasks synchronously."""
-        return self._outbound.cancel_inflight_egress()
-
     async def cancel_and_drain_inflight_egress(self) -> int:
         """Cancel all active outbound gateway tasks and await fail-closed settlement."""
         return await self._outbound.cancel_and_drain_inflight_egress()

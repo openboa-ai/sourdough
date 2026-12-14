@@ -4,14 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import errno
-import fcntl
 import json
 import math
-import os
 import re
-import secrets
-import stat
 import threading
 import urllib.parse
 from typing import TYPE_CHECKING, Final
@@ -21,10 +16,16 @@ from pydantic import BaseModel
 from pydantic import ValidationError as PydanticValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from sourdough.boundary.host_files import (
+    MAX_LOG_OFFSET,
+    MAX_LOG_READ_BYTES,
+    SESSION_ID_RE,
+    ensure_host_token,
+    read_host_token,
+    read_session_log_file,
+)
 from sourdough.kernel.errors import (
     AuthError,
-    ForbiddenError,
-    NotFoundError,
     PayloadTooLargeError,
     SourdoughError,
     ValidationError,
@@ -33,8 +34,6 @@ from sourdough.kernel.errors import (
 from sourdough.os.validators import scrub_json_value
 
 if TYPE_CHECKING:
-    import pathlib
-
     from fastapi import FastAPI, Request
 
     from sourdough.boundary.secrets import SecretScrubber
@@ -43,15 +42,9 @@ if TYPE_CHECKING:
 MAX_CONTROL_BODY_BYTES: Final[int] = 4 * 1024 * 1024
 MAX_JSON_DEPTH: Final[int] = 64
 MAX_PAGINATION_OFFSET: Final[int] = 100_000
-MAX_LOG_READ_BYTES: Final[int] = 256 * 1024
-MAX_LOG_OFFSET: Final[int] = 64 * 1024 * 1024
-_LOG_SCRUB_MARGIN: Final[int] = 16_384
-_MAX_LOG_SCRUB_MARGIN: Final[int] = 1_048_576
 MAX_SSE_SUBSCRIBERS: Final[int] = 64
 SSE_QUEUE_SIZE: Final[int] = 256
 HEX_40_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{40}\Z")
-HEX_40_ANY_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-fA-F]{40}\Z")
-SESSION_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]{1,80}\Z")
 _SSE_EVENT_CLEAN_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9._:-]+")
 _LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"localhost", "127.0.0.1", "::1"})
 
@@ -140,6 +133,19 @@ async def read_json_obj(request: Request, *, allow_empty: bool = False) -> dict[
     return parsed
 
 
+async def read_model[T: BaseModel](
+    request: Request, model_cls: type[T], *, allow_empty: bool = False
+) -> T:
+    """Read a bounded, finite, depth-checked JSON object and validate into a Pydantic v2 model."""
+    obj = await read_json_obj(request, allow_empty=allow_empty)
+    try:
+        return model_cls.model_validate(obj)
+    except PydanticValidationError as exc:
+        raise ValidationError(
+            "invalid_request", f"Invalid request payload: {format_pydantic_errors(exc)}"
+        ) from exc
+
+
 def extract_bearer_token(header_val: str | None) -> str:
     """Parse strict `Authorization: Bearer <token>` header or fail closed with `401`."""
     if not header_val:
@@ -187,121 +193,6 @@ def install_canonical_error_handlers(app: FastAPI, scrubber: SecretScrubber | No
         return scrubbed_error_response(
             SourdoughError("internal_error", "Internal server error.", http_status=500), scrubber
         )
-
-
-def _read_existing_host_token(dir_fd: int) -> str | None:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open("host.token", flags, dir_fd=dir_fd)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        if exc.errno in {errno.ELOOP, errno.ENOTDIR, errno.EISDIR}:
-            raise ForbiddenError(
-                "invalid_host_token", "host.token must be a regular file."
-            ) from exc
-        raise
-    owned_fd: int | None = fd
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-            raise ForbiddenError(
-                "invalid_host_token", "host.token must be an unlinked regular file."
-            )
-        if (st.st_mode & 0o077) != 0:
-            raise ForbiddenError("invalid_host_token", "host.token permissions must be 0600.")
-        fh = os.fdopen(fd, "rb")
-        owned_fd = None
-        with fh:
-            raw = fh.read(4096)
-    finally:
-        if owned_fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(owned_fd)
-    try:
-        existing = raw.decode("ascii").strip()
-    except UnicodeDecodeError as exc:
-        raise ForbiddenError("invalid_host_token", "host.token is corrupt.") from exc
-    if len(existing) < 32 or any(c.isspace() for c in existing):
-        raise ForbiddenError("invalid_host_token", "host.token is malformed.")
-    return existing
-
-
-def _mint_host_token_atomic(dir_fd: int) -> str:
-    fcntl.flock(dir_fd, fcntl.LOCK_EX)
-    try:
-        existing = _read_existing_host_token(dir_fd)
-        if existing is not None:
-            return existing
-        token = secrets.token_hex(32)
-        tmp_name = f".host.token.{secrets.token_hex(8)}.tmp"
-        wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(tmp_name, wflags, 0o600, dir_fd=dir_fd)
-        owned_fd: int | None = fd
-        replaced = False
-        try:
-            os.fchmod(fd, 0o600)
-            fh = os.fdopen(fd, "w", encoding="ascii")
-            owned_fd = None
-            with fh:
-                fh.write(token + "\n")
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_name, "host.token", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-            replaced = True
-            return token
-        finally:
-            if owned_fd is not None:
-                with contextlib.suppress(OSError):
-                    os.close(owned_fd)
-            if not replaced:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_name, dir_fd=dir_fd)
-    finally:
-        with contextlib.suppress(OSError):
-            fcntl.flock(dir_fd, fcntl.LOCK_UN)
-
-
-def read_host_token(company_dir: pathlib.Path) -> str:
-    """Strictly read existing `0600` `<company_dir>/host.token` without mutating disk."""
-    dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        dir_fd = os.open(str(company_dir), dflags)
-    except FileNotFoundError as exc:
-        raise NotFoundError(
-            "missing_company_dir", f"Company directory not found: {company_dir}"
-        ) from exc
-    except OSError as exc:
-        raise ForbiddenError("invalid_company_dir", "Invalid company directory.") from exc
-    try:
-        existing = _read_existing_host_token(dir_fd)
-        if existing is None:
-            raise NotFoundError(
-                "missing_host_token",
-                f"host.token not found in {company_dir}; start sourdough-server first.",
-            )
-        return existing
-    finally:
-        with contextlib.suppress(OSError):
-            os.close(dir_fd)
-
-
-def ensure_host_token(company_dir: pathlib.Path) -> str:
-    """Atomically read or mint `0600` `<company_dir>/host.token` refusing symlinks/leaks."""
-    company_dir.mkdir(parents=True, exist_ok=True)
-    dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        dir_fd = os.open(str(company_dir), dflags)
-    except OSError as exc:
-        raise ForbiddenError("invalid_company_dir", "Invalid company directory.") from exc
-    try:
-        existing = _read_existing_host_token(dir_fd)
-        if existing is not None:
-            return existing
-        return _mint_host_token_atomic(dir_fd)
-    finally:
-        with contextlib.suppress(OSError):
-            os.close(dir_fd)
 
 
 def is_loopback_host(host_header: str | None) -> bool:
@@ -408,13 +299,13 @@ class EventHub:
             self._subs.discard(entry)
 
     def close_all(self) -> None:
-        """Mark hub closed and terminate all active SSE subscriber streams immediately."""
+        """Mark hub closed, drain pending subscriber queues, and terminate streams immediately."""
         with self._lock:
             self._closed = True
             targets = list(self._subs)
         for loop, q in targets:
             with contextlib.suppress(RuntimeError):
-                loop.call_soon_threadsafe(self._push_drop_oldest, q, None)
+                loop.call_soon_threadsafe(self._close_queue, q)
 
     def publish(self, event_type: str, payload: dict[str, object]) -> None:
         """Deliver one event thread-safely, dropping oldest item on slow subscribers."""
@@ -426,31 +317,28 @@ class EventHub:
         item: tuple[str, dict[str, object]] = (safe_ev, dict(payload))
         for loop, q in targets:
             with contextlib.suppress(RuntimeError):
-                loop.call_soon_threadsafe(self._push_drop_oldest, q, item)
+                loop.call_soon_threadsafe(self._push_if_open, q, item)
 
-    @staticmethod
-    def _push_drop_oldest(
+    def _push_if_open(
+        self,
         q: asyncio.Queue[tuple[str, dict[str, object]] | None],
-        item: tuple[str, dict[str, object]] | None,
+        item: tuple[str, dict[str, object]],
     ) -> None:
+        if self._closed:
+            return
         if q.full():
             with contextlib.suppress(asyncio.QueueEmpty):
                 q.get_nowait()
         with contextlib.suppress(asyncio.QueueFull):
             q.put_nowait(item)
 
-
-async def read_model[T: BaseModel](
-    request: Request, model_cls: type[T], *, allow_empty: bool = False
-) -> T:
-    """Read a bounded, finite, depth-checked JSON object and validate into a Pydantic v2 model."""
-    obj = await read_json_obj(request, allow_empty=allow_empty)
-    try:
-        return model_cls.model_validate(obj)
-    except PydanticValidationError as exc:
-        raise ValidationError(
-            "invalid_request", f"Invalid request payload: {format_pydantic_errors(exc)}"
-        ) from exc
+    @staticmethod
+    def _close_queue(q: asyncio.Queue[tuple[str, dict[str, object]] | None]) -> None:
+        while not q.empty():
+            with contextlib.suppress(asyncio.QueueEmpty):
+                q.get_nowait()
+        with contextlib.suppress(asyncio.QueueFull):
+            q.put_nowait(None)
 
 
 def parse_pagination(request: Request, *, default_limit: int = 100) -> tuple[int, int]:
@@ -468,67 +356,10 @@ def parse_pagination(request: Request, *, default_limit: int = 100) -> tuple[int
     return lim, off
 
 
-def _scrub_windowed_bytes(
-    scrubber: SecretScrubber, pre_b: bytes, core_b: bytes, suf_b: bytes
-) -> str:
-    if not core_b:
-        return ""
-    scrub_core = scrubber.scrub_bytes(core_b)
-    if scrubber.scrub_bytes(pre_b + core_b + suf_b) == (
-        scrubber.scrub_bytes(pre_b) + scrub_core + scrubber.scrub_bytes(suf_b)
-    ):
-        return scrub_core.decode("utf-8", errors="replace")
-    # Secret crosses a byte or UTF-8 boundary: fail closed on the entire affected chunk.
-    return "[REDACTED]"
-
-
-def _open_logs_dir_fd(company_dir: pathlib.Path) -> int | None:
-    dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        root_fd = os.open(str(company_dir), dflags)
-    except OSError as exc:
-        raise ForbiddenError("invalid_log_path", "Company directory inaccessible.") from exc
-    try:
-        try:
-            return os.open("logs", dflags, dir_fd=root_fd)
-        except FileNotFoundError:
-            return None
-        except OSError as exc:
-            if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
-                raise ForbiddenError(
-                    "invalid_log_path", "Logs directory cannot be symlink."
-                ) from exc
-            raise
-    finally:
-        with contextlib.suppress(OSError):
-            os.close(root_fd)
-
-
-def _open_session_log_fd(company_dir: pathlib.Path, session_id: str) -> int | None:
-    logs_fd = _open_logs_dir_fd(company_dir)
-    if logs_fd is None:
-        return None
-    fflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        try:
-            return os.open(f"{session_id}.jsonl", fflags, dir_fd=logs_fd)
-        except FileNotFoundError:
-            return None
-        except OSError as exc:
-            if exc.errno in {errno.ELOOP, errno.ENOTDIR, errno.EISDIR}:
-                raise ForbiddenError(
-                    "invalid_log_path", "Session log must be regular file."
-                ) from exc
-            raise
-    finally:
-        with contextlib.suppress(OSError):
-            os.close(logs_fd)
-
-
 def read_session_log_bounded(
     company: CompanyService, *, session_id: str, offset: int, limit: int
 ) -> dict[str, object]:
-    """Read a bounded, symlink/FIFO-safe, boundary-scrubbed chunk of one session log."""
+    """Validate session existence in DB and read one bounded scrubbed session log chunk."""
     if not SESSION_ID_RE.fullmatch(session_id):
         raise ValidationError("invalid_session_id", f"Invalid session_id: {session_id!r}")
     if offset < 0 or offset > MAX_LOG_OFFSET or limit < 1 or limit > MAX_LOG_READ_BYTES:
@@ -536,63 +367,17 @@ def read_session_log_bounded(
             "invalid_log_range",
             f"offset in 0..{MAX_LOG_OFFSET} and limit in 1..{MAX_LOG_READ_BYTES} required.",
         )
-    with company.db.read_tx() as tx:
-        ses = tx.fetchone("SELECT session_id FROM sessions WHERE session_id = ?", (session_id,))
-    if ses is None:
-        raise NotFoundError("session_not_found", f"Session not found: {session_id}")
-    fd = _open_session_log_fd(company.db.company_dir, session_id)
-    if fd is None:
-        return {
-            "session_id": session_id,
-            "offset": offset,
-            "next_offset": offset,
-            "truncated": False,
-            "content": "",
-        }
-    owned_fd: int | None = fd
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ForbiddenError("invalid_log_path", "Session log must be a regular file.")
-        size = st.st_size
-        max_var = company.scrubber.max_variant_bytes()
-        if max_var > _MAX_LOG_SCRUB_MARGIN:
-            next_off = min(size, offset + limit)
-            return {
-                "session_id": session_id,
-                "offset": offset,
-                "next_offset": next_off,
-                "truncated": next_off < size,
-                "content": "[REDACTED]" if offset < size else "",
-            }
-        margin = max(_LOG_SCRUB_MARGIN, max_var + 4)
-        win_start = max(0, offset - margin)
-        fh = os.fdopen(fd, "rb")
-        owned_fd = None
-        with fh:
-            fh.seek(win_start)
-            raw_win = fh.read((offset - win_start) + limit + margin)
-    finally:
-        if owned_fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(owned_fd)
-    pre_len = max(0, offset - win_start)
-    pre_b = raw_win[:pre_len]
-    core_b = raw_win[pre_len : pre_len + limit]
-    suf_b = raw_win[pre_len + limit :]
-    next_off = offset + len(core_b)
-    text = _scrub_windowed_bytes(company.scrubber, pre_b, core_b, suf_b)
-    return {
-        "session_id": session_id,
-        "offset": offset,
-        "next_offset": next_off,
-        "truncated": next_off < size,
-        "content": text,
-    }
+    company.require_session_exists(session_id)
+    return read_session_log_file(
+        company.db.company_dir,
+        company.scrubber,
+        session_id=session_id,
+        offset=offset,
+        limit=limit,
+    )
 
 
 __all__ = (
-    "HEX_40_ANY_RE",
     "HEX_40_RE",
     "MAX_CONTROL_BODY_BYTES",
     "MAX_JSON_DEPTH",

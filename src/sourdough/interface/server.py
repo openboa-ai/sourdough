@@ -21,10 +21,11 @@ from sourdough.boundary.containment import HostOsSandboxProvider, OciSandboxProv
 from sourdough.boundary.db import CompanyDatabase
 from sourdough.boundary.egress import OutboundGateway
 from sourdough.boundary.git_cli import GitWorkspace
+from sourdough.boundary.host_files import ensure_host_token
 from sourdough.boundary.llm_proxy import DEFAULT_MODEL_RATES, LlmBudgetProxy, ProxyUsage
 from sourdough.boundary.secrets import LocalAesGcmSecretStore, SecretScrubber
 from sourdough.boundary.workers import ScriptedHandler, ScriptedWorker, SubprocessHarnessWorker
-from sourdough.interface.http_common import EventHub, ensure_host_token
+from sourdough.interface.http_common import EventHub
 from sourdough.interface.http_control import build_control_plane_app
 from sourdough.interface.http_worker import build_worker_plane_app
 from sourdough.kernel.clock import Clock, SystemClock
@@ -408,12 +409,8 @@ async def serve_company(
         work_sock.close()
 
 
-def _parse_server_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        prog="sourdough-server", description="Run one Sourdough Sovereign Company OS node."
-    )
-    parser.add_argument("--company-dir", type=pathlib.Path, default=pathlib.Path(".sourdough-node"))
-    parser.add_argument("--port", type=int, default=4310)
+def add_server_run_args(parser: argparse.ArgumentParser) -> None:
+    """Attach shared runtime listener & sandbox flags for `sourdough-server` and `sourdough up`."""
     parser.add_argument("--worker-host", default="127.0.0.1")
     parser.add_argument("--worker-port", type=int, default=4311)
     parser.add_argument("--sandbox", choices=("auto", "oci", "host"), default="auto")
@@ -421,6 +418,15 @@ def _parse_server_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--oci-network", default="sourdough-internal")
     parser.add_argument("--allow-dev-loopback", action="store_true")
     parser.add_argument("--log-level", default="warning")
+
+
+def _parse_server_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="sourdough-server", description="Run one Sourdough Sovereign Company OS node."
+    )
+    parser.add_argument("--company-dir", type=pathlib.Path, default=pathlib.Path(".sourdough-node"))
+    parser.add_argument("--port", type=int, default=4310)
+    add_server_run_args(parser)
     return parser.parse_args(argv)
 
 
@@ -445,7 +451,14 @@ def main(argv: list[str] | None = None) -> None:
     )
 
 
-__all__ = ("SandboxMode", "SourdoughRuntime", "build_runtime", "main", "serve_company")
+__all__ = (
+    "SandboxMode",
+    "SourdoughRuntime",
+    "add_server_run_args",
+    "build_runtime",
+    "main",
+    "serve_company",
+)
 
 if __name__ == "__main__":
     main()

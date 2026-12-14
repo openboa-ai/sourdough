@@ -1080,3 +1080,10 @@ class CompanyService:
     def get_briefing(self) -> dict[str, object]:
         """Compute calm `$0`-LLM Briefing and strict 3-state Presence from SQLite."""
         return build_briefing(self.db, self.clock)
+
+    def require_session_exists(self, session_id: str) -> None:
+        """Verify that `session_id` exists in `sessions` or fail closed with `404`."""
+        with self.db.read_tx() as tx:
+            row = tx.fetchone("SELECT session_id FROM sessions WHERE session_id = ?", (session_id,))
+        if row is None:
+            raise err.NotFoundError("session_not_found", f"Session not found: {session_id}")

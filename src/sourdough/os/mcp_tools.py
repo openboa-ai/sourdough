@@ -22,7 +22,7 @@ from sourdough.kernel.errors import (
     SourdoughError,
     ValidationError,
 )
-from sourdough.os.triggers import MODE_TOOLS
+from sourdough.os.session_ops import MODE_TOOLS
 from sourdough.os.validators import (
     VALID_FINDING_SEVERITIES,
     VALID_TRIGGER_KINDS,

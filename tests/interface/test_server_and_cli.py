@@ -526,3 +526,28 @@ async def test_live_dual_listener_server_signal_cleanup_and_full_cli_roundtrip(
             with contextlib.suppress(asyncio.CancelledError):
                 await srv_task
     assert set(added_sigs) == set(removed_sigs)
+
+
+def test_cli_up_parser_matches_server_flags() -> None:
+    from sourdough.interface.cli import _build_parser
+
+    ns = _build_parser().parse_args(
+        [
+            "up",
+            "--worker-host",
+            "172.18.0.1",
+            "--worker-port",
+            "4312",
+            "--sandbox",
+            "oci",
+            "--oci-image",
+            "sourdough-agent:local",
+            "--oci-network",
+            "custom-net",
+            "--log-level",
+            "info",
+        ]
+    )
+    assert ns.oci_image == "sourdough-agent:local"
+    assert ns.oci_network == "custom-net"
+    assert ns.log_level == "info"

@@ -67,6 +67,10 @@ class SqlTx(ReadSqlTx):
         """Execute one parameterized SQL statement."""
         return self._conn.execute(sql, params)
 
+    def returning_one(self, sql: str, params: Sequence[object] = ()) -> dict[str, object] | None:
+        """Execute one write statement with `RETURNING *` and return the row as a dict."""
+        return self.fetchone(sql, params)
+
 
 class CompanyDatabase:
     """Single-company SQLite 3.45+ WAL store holding an exclusive `node.lock`."""

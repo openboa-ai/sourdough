@@ -5,13 +5,17 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import shutil
 import threading
 from datetime import UTC, date, datetime, timedelta
-from typing import TYPE_CHECKING, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Final
 
 from sourdough.kernel.clock import format_utc
-from sourdough.kernel.errors import InvariantError, NotFoundError, SourdoughError, ValidationError
+from sourdough.kernel.errors import InvariantError, SourdoughError, ValidationError
+from sourdough.os.session_ops import (
+    await_uninterruptible,
+    record_dedup_system_finding_tx,
+    remove_path_sync,
+)
 from sourdough.os.validators import (
     cron_matches_date,
     parse_cron_field,
@@ -21,122 +25,14 @@ from sourdough.os.validators import (
 if TYPE_CHECKING:
     import pathlib
 
-    from sourdough.boundary.db import ReadSqlTx, SqlTx
+    from sourdough.boundary.db import SqlTx
     from sourdough.kernel.ports import SandboxProvider
-    from sourdough.kernel.types import CompanyPolicy, HarnessKind, TaskMode
+    from sourdough.kernel.types import HarnessKind, TaskMode
     from sourdough.os.company import CompanyService
 
 TRIGGER_CIRCUIT_THRESHOLD: Final[int] = 3
 _PRECHECK_TIMEOUT_SECONDS: Final[int] = 30
 _MAX_CRON_SEARCH_DAYS: Final[int] = 10_600
-CRASH_COST_BASIS_SQL: Final[str] = (
-    "CASE WHEN cost_micros IS NULL THEN 'unknown_killed' "
-    "WHEN cost_basis = 'exact_proxy' THEN 'partial_proxy' "
-    "WHEN cost_basis = 'harness_reported' THEN 'unknown_killed' "
-    "ELSE cost_basis END"
-)
-MODE_TOOLS: Final[dict[TaskMode, tuple[str, ...]]] = {
-    "standard": (
-        "sourdough_submit",
-        "sourdough_external_call",
-        "sourdough_request_decision",
-        "sourdough_spawn_task",
-        "sourdough_record_finding",
-        "sourdough_schedule_trigger",
-        "sourdough_company_state",
-    ),
-    "review": (
-        "sourdough_request_decision",
-        "sourdough_record_finding",
-        "sourdough_company_state",
-    ),
-    "blind_research": (
-        "sourdough_external_call",
-        "sourdough_request_decision",
-        "sourdough_record_finding",
-        "sourdough_company_state",
-    ),
-}
-
-
-class McpSessionRegistry(Protocol):
-    """Minimal L2 session-token registry contract consumed by `Scheduler`."""
-
-    def issue_session_token(
-        self,
-        *,
-        session_id: str,
-        task_id: str,
-        agent_id: str,
-        mode: TaskMode,
-        clone_dir: pathlib.Path,
-    ) -> str:
-        """Issue one ephemeral CSPRNG MCP token bound to the running session."""
-
-    def revoke_session(self, session_id: str) -> None:
-        """Revoke one session MCP token immediately."""
-
-    def revoke_all(self) -> int:
-        """Revoke all active session MCP tokens (`0ms` Pause)."""
-
-
-def remove_path_sync(path: pathlib.Path) -> None:
-    """Safely remove a file, symlink, or directory tree without raising OSError."""
-    if path.is_symlink() or (path.exists() and not path.is_dir()):
-        with contextlib.suppress(OSError):
-            path.unlink(missing_ok=True)
-    elif path.exists():
-        shutil.rmtree(path, ignore_errors=True)
-
-
-def clean_dir_children_sync(root: pathlib.Path) -> None:
-    """Remove all files, symlinks, and subdirectories inside `root`."""
-    if not root.exists():
-        return
-    for child in list(root.iterdir()):
-        remove_path_sync(child)
-
-
-def build_worker_prompt(*, task: dict[str, object], mode: TaskMode, charter_md: str) -> str:
-    """Build deterministic worker prompt separating instructions from numbered updates."""
-    lines: list[str] = [
-        f"TASK_ID: {task['task_id']}",
-        f"MODE: {mode}",
-        f"TITLE: {task['title']}",
-        f"LATEST_UPDATE_SEQ: {task['latest_update_seq']}",
-        "",
-    ]
-    if mode != "blind_research" and charter_md.strip():
-        lines.extend(["## Company Charter (COMPANY.md)", charter_md.strip(), ""])
-    lines.extend(["## Original Instructions", str(task["instructions"]).strip(), ""])
-    raw_updates = json.loads(str(task["updates_json"]))
-    if isinstance(raw_updates, list) and raw_updates:
-        lines.append("## Chronological Updates (Newer Facts Supersede Prior Assumptions)")
-        lines.extend(
-            f"- [seq={it.get('seq')} | {it.get('received_at')} | {it.get('source')}] "
-            f"{it.get('text')}"
-            for it in raw_updates
-            if isinstance(it, dict)
-        )
-        lines.append("")
-    if mode == "standard":
-        lines.append(
-            "Deliver completed work by calling `sourdough_submit` with `summary` and "
-            f"`expected_update_seq={task['latest_update_seq']}` (or current `latest_update_seq` "
-            "from `sourdough_company_state`)."
-        )
-    elif mode == "review":
-        lines.append(
-            "Clean-room review on a read-only checkout. Complete strictly by calling "
-            f"`sourdough_record_finding` with `reviewed_sha={task['target_sha']!r}` and "
-            "`outcome` in {'approved', 'changes_requested'}."
-        )
-    else:
-        lines.append(
-            "Blind research task in an isolated empty directory. Complete strictly by "
-            "calling `sourdough_record_finding` with evidence-backed findings."
-        )
-    return "\n".join(lines) + "\n"
 
 
 def has_required_finding_tx(
@@ -316,103 +212,6 @@ def count_open_children_tx(tx: SqlTx, task_id: str) -> int:
     return int(str(row["c"])) if row is not None else 0
 
 
-def increment_budget_windows_tx(
-    tx: SqlTx,
-    *,
-    company_id: str,
-    agent_id: str,
-    day_key: str,
-    month_key: str,
-    cost_micros: int,
-    now: str,
-) -> None:
-    """Atomically add integer operating `cost_micros` across company/agent budget windows."""
-    if cost_micros <= 0:
-        return
-    for wk, scope, key in (
-        ("company_daily", company_id, day_key),
-        ("company_monthly", company_id, month_key),
-        ("agent_daily", agent_id, day_key),
-    ):
-        tx.execute(
-            "INSERT INTO budget_windows (window_kind, scope_ref, window_key, spent_micros, "
-            "financial_committed_micros, updated_at) VALUES (?, ?, ?, ?, 0, ?) "
-            "ON CONFLICT(window_kind, scope_ref, window_key) DO UPDATE SET "
-            "spent_micros = spent_micros + excluded.spent_micros, updated_at = excluded.updated_at",
-            (wk, scope, key, cost_micros, now),
-        )
-
-
-def budget_exhaustion_reason_tx(
-    tx: SqlTx,
-    *,
-    company_id: str,
-    agent_id: str,
-    policy: CompanyPolicy,
-    day_key: str,
-    month_key: str,
-) -> tuple[str, str] | None:
-    """Return `(dedup_key, reason)` if any operating budget ceiling is reached, else None."""
-    ag = tx.fetchone("SELECT daily_budget_micros FROM agents WHERE agent_id = ?", (agent_id,))
-    ag_limit = int(str(ag["daily_budget_micros"])) if ag is not None else 0
-    checks = (
-        ("company_daily", company_id, day_key, policy.daily_budget_micros),
-        ("company_monthly", company_id, month_key, policy.monthly_budget_micros),
-        ("agent_daily", agent_id, day_key, ag_limit),
-    )
-    for wk, scope, wkey, limit in checks:
-        row = tx.fetchone(
-            "SELECT spent_micros FROM budget_windows "
-            "WHERE window_kind = ? AND scope_ref = ? AND window_key = ?",
-            (wk, scope, wkey),
-        )
-        spent = int(str(row["spent_micros"])) if row is not None else 0
-        if spent >= limit:
-            return (
-                f"budget_exhausted:{wk}:{scope}:{wkey}",
-                f"{wk} operating budget exhausted ({spent}/{limit}).",
-            )
-    return None
-
-
-def record_dedup_system_finding_tx(
-    company: CompanyService,
-    tx: SqlTx,
-    *,
-    dedup_key: str,
-    severity: Literal["info", "warning", "critical"],
-    title: str,
-    summary: str,
-    now: str,
-) -> None:
-    """Idempotently create one system-owned open `Finding` keyed by `dedup_key`."""
-    existing = tx.fetchone(
-        "SELECT finding_id FROM findings WHERE status = 'open' AND dedup_key = ?", (dedup_key,)
-    )
-    if existing is not None:
-        return
-    fid = company.ids.new_id("finding")
-    tx.execute(
-        "INSERT INTO findings (finding_id, severity, title, summary, dedup_key, status, "
-        "created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'open', ?, ?)",
-        (fid, severity, title, summary, dedup_key, now, now),
-    )
-
-
-def notify_parent_on_child_terminal_tx(
-    company: CompanyService,
-    tx: SqlTx,
-    *,
-    child_row: dict[str, object],
-    outcome_text: str,
-    now: str,
-) -> str | None:
-    """Append child completion to parent `updates_json` and wake parent when zero children open."""
-    return company.notify_parent_task_tx(
-        tx, child_row=child_row, outcome_text=outcome_text, now=now
-    )
-
-
 def record_trigger_failure_tx(
     company: CompanyService, tx: SqlTx, *, trigger_id: str, reason: str, now: str
 ) -> None:
@@ -440,86 +239,6 @@ def record_trigger_failure_tx(
             summary=f"Disabled after {fails} consecutive failures: {safe_reason}",
             now=now,
         )
-
-
-def should_checkpoint_standard_tx(tx: ReadSqlTx, task_id: str, task_status: str) -> bool:
-    """True when a standard task clone holds unsubmitted WIP (running or non-gated block)."""
-    if task_status == "running":
-        return True
-    if task_status != "blocked_proposal":
-        return False
-    gated = tx.fetchone(
-        "SELECT 1 FROM proposals WHERE task_id = ? AND action_kind = 'gated_merge' "
-        "AND (status = 'pending' OR fulfillment_status = 'pending')",
-        (task_id,),
-    )
-    return gated is None
-
-
-def is_session_launch_allowed(company: CompanyService, session_id: str) -> bool:
-    """Re-verify company active and session still running right before issuing tokens."""
-    with company.db.read_tx() as tx:
-        comp = tx.fetchone("SELECT status FROM company WHERE singleton_slot = 1")
-        ses = tx.fetchone("SELECT status FROM sessions WHERE session_id = ?", (session_id,))
-    return (
-        comp is not None
-        and comp["status"] == "active"
-        and ses is not None
-        and ses["status"] == "running"
-    )
-
-
-def checkpoint_clone_sync(
-    company: CompanyService,
-    *,
-    clone_dir: pathlib.Path,
-    base_sha: str,
-    task_id: str,
-    summary: str,
-) -> tuple[str | None, str | None]:
-    """Commit unsubmitted worker clone edits to `refs/tasks/<task_id>` or return scrubbed error."""
-    if not clone_dir.exists():
-        return None, None
-    try:
-        snap = company.git_ws.stage_worker_snapshot(
-            clone_dir, task_id=task_id, base_sha=base_sha, message=summary
-        )
-    except (SourdoughError, OSError) as exc:
-        return None, company.scrubber.scrub_text(str(exc))[:300]
-    return (snap.commit_sha if snap.has_changes else None), None
-
-
-def prepare_session_clone_sync(
-    company: CompanyService, *, session_id: str, task_row: dict[str, object], mode: TaskMode
-) -> tuple[pathlib.Path, str]:
-    """Prepare isolated per-session clone according to `standard`, `review`, or `blind_research`."""
-    if mode == "blind_research":
-        return company.git_ws.prepare_worker_clone(session_id, mode="blind_research"), ""
-    if mode == "review":
-        target = str(task_row["target_sha"] or task_row["base_sha"] or company.git_ws.main_sha())
-        return company.git_ws.prepare_worker_clone(
-            session_id, mode="review", ref_sha=target
-        ), target
-    start_sha = str(task_row["base_sha"] or company.git_ws.main_sha())
-    return company.git_ws.prepare_worker_clone(
-        session_id, mode="standard", ref_sha=start_sha
-    ), start_sha
-
-
-def read_charter_sync(company: CompanyService) -> str:
-    """Read `COMPANY.md` at live `main` SHA for prompt construction."""
-    with contextlib.suppress(NotFoundError, SourdoughError):
-        return company.git_ws.read_blob_at_ref(company.git_ws.main_sha(), "COMPANY.md").decode(
-            "utf-8", errors="replace"
-        )
-    return ""
-
-
-async def await_uninterruptible[T](fut: asyncio.Future[T]) -> None:
-    """Await a shielded future/task to completion even under overlapping CancelledError."""
-    while not fut.done():
-        with contextlib.suppress(asyncio.CancelledError):
-            await asyncio.shield(fut)
 
 
 class TriggerEvaluator:
@@ -801,30 +520,14 @@ class TriggerEvaluator:
 
 
 __all__ = (
-    "CRASH_COST_BASIS_SQL",
-    "MODE_TOOLS",
     "TRIGGER_CIRCUIT_THRESHOLD",
-    "McpSessionRegistry",
     "TriggerEvaluator",
-    "await_uninterruptible",
-    "budget_exhaustion_reason_tx",
-    "build_worker_prompt",
-    "checkpoint_clone_sync",
-    "clean_dir_children_sync",
     "coerce_harness_kind",
     "coerce_task_mode",
     "compute_next_cron_utc",
     "count_open_children_tx",
     "has_required_finding_tx",
-    "increment_budget_windows_tx",
-    "is_session_launch_allowed",
-    "notify_parent_on_child_terminal_tx",
-    "prepare_session_clone_sync",
-    "read_charter_sync",
-    "record_dedup_system_finding_tx",
     "record_trigger_failure_tx",
     "recover_orphaned_running_tasks",
-    "remove_path_sync",
-    "should_checkpoint_standard_tx",
     "wake_ready_parents",
 )

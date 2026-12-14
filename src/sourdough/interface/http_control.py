@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import re
 from typing import TYPE_CHECKING, Final
 
 from fastapi import FastAPI, Request, Response
@@ -39,6 +40,7 @@ if TYPE_CHECKING:
 
 _MAX_WORKSPACE_FILE_BYTES: Final[int] = 1024 * 1024
 _SSE_KEEPALIVE_SECONDS: Final[float] = 15.0
+_HEX_40_ANY_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-fA-F]{40}\Z")
 _TERMINAL_TASK_STATUSES: Final[frozenset[str]] = frozenset({"done", "failed", "cancelled"})
 
 
@@ -364,7 +366,7 @@ class _ControlApi:
                     "unexpected_target_sha", "target_sha is only valid for review tasks."
                 )
             return None
-        if raw_sha is None or not hc.HEX_40_ANY_RE.fullmatch(raw_sha.strip()):
+        if raw_sha is None or not _HEX_40_ANY_RE.fullmatch(raw_sha.strip()):
             raise ValidationError(
                 "invalid_target_sha", "review task requires a 40-char hex target_sha."
             )
@@ -550,8 +552,8 @@ class _ControlApi:
                         )
                     if not held_rows or not trunc:
                         break
-                tr.notify_parent_on_child_terminal_tx(
-                    self._company, tx, child_row=task, outcome_text="cancelled", now=now
+                self._company.notify_parent_task_tx(
+                    tx, child_row=task, outcome_text="cancelled", now=now
                 )
                 self._company.record_audit(
                     tx,
