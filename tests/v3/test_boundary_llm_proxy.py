@@ -49,13 +49,21 @@ def mock_llm_upstream() -> Iterator[tuple[str, list[dict[str, object]]]]:
                 }
             )
             if self.path == "/v1/messages":
-                sse = (
-                    b'event: message_start\ndata: {"type":"message_start","message":{"usage":'
-                    b'{"input_tokens":1000,"cache_read_input_tokens":2000,'
-                    b'"cache_creation_input_tokens":400,"output_tokens":1}}}\n\n'
-                    b'event: message_delta\ndata: {"type":"message_delta","usage":'
-                    b'{"output_tokens":500}}\n\n'
-                )
+                if req.get("stream_err"):
+                    sse = (
+                        b'event: message_start\ndata: {"type":"message_start","message":{"usage":'
+                        b'{"input_tokens":500,"output_tokens":1}}}\n\n'
+                        b'event: error\ndata: {"type":"error",'
+                        b'"error":{"type":"overloaded_error"}}\n\n'
+                    )
+                else:
+                    sse = (
+                        b'event: message_start\ndata: {"type":"message_start","message":{"usage":'
+                        b'{"input_tokens":1000,"cache_read_input_tokens":2000,'
+                        b'"cache_creation_input_tokens":400,"output_tokens":1}}}\n\n'
+                        b'event: message_delta\ndata: {"type":"message_delta","usage":'
+                        b'{"output_tokens":500}}\n\n'
+                    )
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(sse)))
@@ -210,11 +218,22 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
             caller_headers={},
         )
 
+    with pytest.raises(PolicyDeniedError):
+        await proxy.forward_inference(
+            bearer_token=tok_oa,
+            provider="openai",
+            raw_path="/v1/chat/completions",
+            raw_body=b'{"service_tier": "priority", "messages": []}',
+            caller_headers={},
+        )
+
     res = await proxy.forward_inference(
         bearer_token=tok_oa,
         provider="openai",
         raw_path="v1/chat/completions",
-        raw_body=json.dumps({"stream": True, "use_gzip": True, "messages": []}).encode(),
+        raw_body=json.dumps(
+            {"store": True, "stream": True, "use_gzip": True, "messages": []}
+        ).encode(),
         caller_headers={"Authorization": "Bearer spoof", "OpenAI-Organization": "org-hijack"},
     )
     assert res.status_code == 200
@@ -223,6 +242,7 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
     assert oa_key.encode() not in res.body
     assert REDACTED_TOKEN.encode() in res.body
     parsed = json.loads(res.body.decode("utf-8"))
+    assert parsed["store"] is False
     assert parsed["stream_options"] == {"include_usage": True}
     assert res.usage is not None
     assert res.usage.cost_micros == 1_225_000
@@ -256,6 +276,18 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
         output_tokens=500,
     )
     assert an_res.usage.cost_micros == expected_an
+    assert an_res.usage.cost_basis == "exact_proxy"
+
+    # Anthropic in-stream error event marks usage partial_proxy (never exact_proxy).
+    an_err = await proxy.forward_inference(
+        bearer_token=tok_an,
+        provider="anthropic",
+        raw_path="/v1/messages",
+        raw_body=b'{"stream_err": true, "messages": []}',
+        caller_headers={},
+    )
+    assert an_err.usage is not None
+    assert an_err.usage.cost_basis == "partial_proxy"
 
     tok_gg = proxy.issue_token(
         session_id="ses_gg",

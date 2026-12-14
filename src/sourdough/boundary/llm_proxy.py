@@ -263,36 +263,60 @@ def _merge_usage(
     return (max(cur[0], nxt[0]), max(cur[1], nxt[1]), max(cur[2], nxt[2]), max(cur[3], nxt[3]))
 
 
-def _extract_usage_from_body(
-    provider: ProviderName, raw_body: bytes
-) -> tuple[int, int, int, int] | None:
-    text = raw_body.decode("utf-8", errors="ignore").strip()
-    if not text:
-        return None
+def _extract_sse_usage(
+    provider: ProviderName, text: str
+) -> tuple[tuple[int, int, int, int] | None, bool]:
     merged: tuple[int, int, int, int] | None = None
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError, RecursionError:
-        parsed = None
-    if isinstance(parsed, dict):
-        return _extract_usage_from_obj(provider, parsed)
-    if isinstance(parsed, list):
-        for item in parsed:
-            merged = _merge_usage(merged, _extract_usage_from_obj(provider, item))
-        return merged
+    saw_terminal = False
+    saw_error = False
     for block in text.replace("\r\n", "\n").split("\n\n"):
         data_lines = [ln[5:].lstrip() for ln in block.split("\n") if ln.startswith("data:")]
         if not data_lines:
             continue
         joined = "\n".join(data_lines).strip()
-        if not joined or joined == "[DONE]":
+        if not joined:
+            continue
+        if joined == "[DONE]":
+            saw_terminal = True
             continue
         try:
             evt = json.loads(joined)
         except json.JSONDecodeError, RecursionError:
             continue
+        if isinstance(evt, dict):
+            etype = evt.get("type")
+            if etype in {"error", "response.failed", "response.incomplete"} or evt.get("error"):
+                saw_error = True
+            if etype in {"message_delta", "message_stop", "response.completed"}:
+                saw_terminal = True
+            if provider == "google" and isinstance(evt.get("usageMetadata"), dict):
+                saw_terminal = True
         merged = _merge_usage(merged, _extract_usage_from_obj(provider, evt))
-    return merged
+    return merged, (saw_terminal and not saw_error)
+
+
+def _extract_usage_from_body(
+    provider: ProviderName, raw_body: bytes
+) -> tuple[tuple[int, int, int, int] | None, bool]:
+    """Return `(usage_tuple, is_complete)` where incomplete/in-stream-error SSE yields False."""
+    text = raw_body.decode("utf-8", errors="ignore").strip()
+    if not text:
+        return None, False
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError, RecursionError:
+        parsed = None
+    if isinstance(parsed, dict):
+        return _extract_usage_from_obj(provider, parsed), (parsed.get("error") is None)
+    if isinstance(parsed, list):
+        merged: tuple[int, int, int, int] | None = None
+        has_err = False
+        for item in parsed:
+            if isinstance(item, dict) and item.get("error") is not None:
+                has_err = True
+            merged = _merge_usage(merged, _extract_usage_from_obj(provider, item))
+        return merged, not has_err
+    return _extract_sse_usage(provider, text)
 
 
 class LlmBudgetProxy:
@@ -394,6 +418,25 @@ class LlmBudgetProxy:
                     return stored_hash, binding
         raise AuthError("invalid_proxy_token", "Invalid or revoked LLM proxy token.")
 
+    def _enforce_openai_body_policy(self, clean_path: str, payload: dict[str, object]) -> None:
+        tier = payload.get("service_tier")
+        if tier is not None and tier not in {"default", "auto"}:
+            raise PolicyDeniedError(
+                "unpriced_service_tier",
+                f"OpenAI service_tier={tier!r} is not covered by standard rate cards.",
+            )
+        payload["store"] = False
+        if clean_path == "/v1/responses":
+            if payload.get("background") is True:
+                raise PolicyDeniedError(
+                    "background_mode_denied", "OpenAI background=true is forbidden under ZDR."
+                )
+        elif payload.get("stream") is True:
+            raw_opts = payload.get("stream_options")
+            opts = dict(raw_opts) if isinstance(raw_opts, dict) else {}
+            opts["include_usage"] = True
+            payload["stream_options"] = opts
+
     def _prepare_json_body(
         self, binding: ProxySessionBinding, clean_path: str, raw_body: bytes
     ) -> bytes:
@@ -414,17 +457,7 @@ class LlmBudgetProxy:
                 )
             payload["model"] = binding.pinned_model
         if binding.provider == "openai":
-            if clean_path == "/v1/responses":
-                if payload.get("background") is True:
-                    raise PolicyDeniedError(
-                        "background_mode_denied", "OpenAI background=true is forbidden under ZDR."
-                    )
-                payload["store"] = False
-            elif payload.get("stream") is True:
-                raw_opts = payload.get("stream_options")
-                opts = dict(raw_opts) if isinstance(raw_opts, dict) else {}
-                opts["include_usage"] = True
-                payload["stream_options"] = opts
+            self._enforce_openai_body_policy(clean_path, payload)
         return json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
     def _build_upstream_headers(
@@ -464,10 +497,13 @@ class LlmBudgetProxy:
         *,
         basis: Literal["exact_proxy", "partial_proxy"],
     ) -> ProxyUsage | None:
-        counts = _extract_usage_from_body(binding.provider, body)
+        counts, is_complete = _extract_usage_from_body(binding.provider, body)
         if counts is None:
             return None
         inp, cached, created, out_t = counts
+        effective_basis: Literal["exact_proxy", "partial_proxy"] = (
+            "exact_proxy" if (basis == "exact_proxy" and is_complete) else "partial_proxy"
+        )
         cost = compute_token_cost_micros(
             model=binding.pinned_model,
             input_tokens=inp,
@@ -482,7 +518,7 @@ class LlmBudgetProxy:
             cache_creation_input_tokens=created,
             output_tokens=out_t,
             cost_micros=cost,
-            cost_basis=basis,
+            cost_basis=effective_basis,
         )
         if self._on_usage is not None:
             self._on_usage(binding.session_id, usage)
