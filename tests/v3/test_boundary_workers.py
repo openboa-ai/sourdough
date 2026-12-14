@@ -1,0 +1,502 @@
+"""Real-substrate contract tests for L1 `boundary/workers.py`."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import sys
+from typing import TYPE_CHECKING
+
+import pytest
+
+from sourdough.boundary.containment import HostOsSandboxProvider, OciSandboxProvider
+from sourdough.boundary.llm_proxy import compute_token_cost_micros
+from sourdough.boundary.secrets import SecretScrubber
+from sourdough.boundary.workers import (
+    ScriptedWorker,
+    SubprocessHarnessWorker,
+    _UsageAccumulator,
+    build_harness_argv,
+)
+from sourdough.kernel.errors import ValidationError
+from sourdough.kernel.types import WorkerSessionRequest, WorkerSessionResult
+
+if TYPE_CHECKING:
+    import pathlib
+    from collections.abc import Sequence
+
+
+async def test_subprocess_worker_hardening_and_scripted_worker(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clone_dir = tmp_path / "clone"
+    clone_dir.mkdir()
+    secret_val = "sk-" + "live-secret-token-999999999999"
+    scrubber = SecretScrubber((secret_val,))
+
+    # Build argv checks: TOML/tool injection rejected; Claude & Gemini flags clean.
+    bad_req = WorkerSessionRequest(
+        session_id="ses_1",
+        task_id="tsk_1",
+        agent_id="agt_1",
+        harness="codex",
+        model="gpt-5.6-luna",
+        mode="standard",
+        clone_dir=str(clone_dir),
+        log_path=str(tmp_path / "bad.jsonl"),
+        prompt="- leading-dash prompt",
+        mcp_url="http://127.0.0.1:4311/mcp",
+        mcp_token="a" * 64,
+        allowed_mcp_tools=("bad.tool=1",),
+        timeout_seconds=10,
+    )
+    with pytest.raises(ValidationError):
+        build_harness_argv(bad_req, for_oci=False, temp_files=[], extra_env_out={})
+
+    # Verify Gemini temp configs created 0o600 and cleaned up.
+    tfiles: list[pathlib.Path] = []
+    extra_g: dict[str, str] = {}
+    g_req = WorkerSessionRequest(
+        session_id="ses_g",
+        task_id="tsk_1",
+        agent_id="agt_1",
+        harness="gemini",
+        model="gemini-2.5-pro",
+        mode="standard",
+        clone_dir=str(clone_dir),
+        log_path=str(tmp_path / "g.jsonl"),
+        prompt="hello",
+        mcp_url="http://127.0.0.1:4311/mcp",
+        mcp_token="b" * 64,
+        allowed_mcp_tools=("sourdough_submit",),
+        timeout_seconds=10,
+    )
+    g_argv = build_harness_argv(g_req, for_oci=False, temp_files=tfiles, extra_env_out=extra_g)
+    assert "-e" in g_argv
+    assert "none" in g_argv
+    assert "--output-format" in g_argv
+    assert "GEMINI_CLI_SYSTEM_SETTINGS_PATH" in extra_g
+    assert len(tfiles) == 1
+    assert (tfiles[0].stat().st_mode & 0o777) == 0o600
+    g_cfg = json.loads(tfiles[0].read_text(encoding="utf-8"))
+    assert g_cfg["mcp"]["allowed"] == ["sourdough"]
+    assert g_cfg["mcpServers"]["sourdough"]["includeTools"] == ["sourdough_submit"]
+    assert g_cfg["hooks"]["enabled"] is False
+    tfiles[0].unlink()
+
+    # Live SubprocessHarnessWorker test: stdin prompt, >64 KiB JSONL line, JSON-escaped secret.
+    class _PythonMockSandbox:
+        def wrap_command(
+            self,
+            *,
+            work_dir: pathlib.Path,
+            command: Sequence[str],
+            allow_network: bool,
+            writable: bool,
+            extra_ro_paths: Sequence[pathlib.Path] = (),
+        ) -> list[str]:
+            _ = (work_dir, command, allow_network, writable, extra_ro_paths)
+            escaped_tail = "\\u0073k-" + "live-secret-token-999999999999"
+            script = (
+                "import json, os, sys; prompt = sys.stdin.read();"
+                "print(json.dumps({'big': 'X' * 90000}));"
+                "print(json.dumps({'usage': {'input_tokens': 1000, 'output_tokens': 500}}));"
+                "raw_tok = os.environ['SOURDOUGH_MCP_TOKEN'];"
+                'print(\'{"item":{"type":"agent_message","text":"prompt=\' + prompt '
+                f"+ ' leaked={escaped_tail} tok=' + raw_tok + '\"}}}}')"
+            )
+            return [sys.executable, "-c", script]
+
+    worker = SubprocessHarnessWorker(scrubber=scrubber, host_sandbox=_PythonMockSandbox())
+    env_bad = WorkerSessionRequest(
+        session_id="ses_env",
+        task_id="tsk_1",
+        agent_id="agt_1",
+        harness="codex",
+        model="gpt-5.6-luna",
+        mode="standard",
+        clone_dir=str(clone_dir),
+        log_path=str(tmp_path / "env.jsonl"),
+        prompt="hi",
+        mcp_url="http://127.0.0.1:4311/mcp",
+        mcp_token="c" * 64,
+        allowed_mcp_tools=("sourdough_submit",),
+        timeout_seconds=10,
+        extra_env=(("LD_PRELOAD", "/tmp/evil.so"),),
+    )
+    with pytest.raises(ValidationError):
+        await worker.run_session(env_bad)
+
+    ok_req = WorkerSessionRequest(
+        session_id="ses_live",
+        task_id="tsk_1",
+        agent_id="agt_1",
+        harness="codex",
+        model="gpt-5.6-luna",
+        mode="standard",
+        clone_dir=str(clone_dir),
+        log_path=str(tmp_path / "live.jsonl"),
+        prompt="--resume-safely",
+        mcp_url="http://127.0.0.1:4311/mcp",
+        mcp_token="d" * 64,
+        llm_proxy_url="http://127.0.0.1:4311/llm-proxy",
+        llm_proxy_token="e" * 64,
+        allowed_mcp_tools=("sourdough_submit",),
+        timeout_seconds=15,
+    )
+    res = await worker.run_session(ok_req)
+    assert res.exit_code == 0
+    assert res.cost_basis == "harness_reported"
+    assert res.input_tokens == 1000
+    assert res.output_tokens == 500
+    assert "--resume-safely" in res.summary
+    assert secret_val not in res.summary
+    assert ("d" * 64) not in res.summary
+    log_text = (tmp_path / "live.jsonl").read_text(encoding="utf-8")
+    assert ("d" * 64) not in log_text
+
+    # ScriptedWorker: kill_session vs outer CancelledError + summary scrubbing.
+    inner_cancelled = False
+
+    async def _slow_handler(_req: WorkerSessionRequest) -> WorkerSessionResult:
+        nonlocal inner_cancelled
+        try:
+            await asyncio.sleep(10)
+            return WorkerSessionResult(exit_code=0, summary=secret_val)
+        except asyncio.CancelledError:
+            inner_cancelled = True
+            raise
+
+    sw = ScriptedWorker(_slow_handler, scrubber=scrubber)
+    outer = asyncio.create_task(sw.run_session(ok_req))
+    await asyncio.sleep(0.05)
+    outer.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await outer
+    assert inner_cancelled is True
+
+    # Regression: OCI -i stdin, empty arg in HostOsSandboxProvider, Gemini deltas, Claude 1h.
+    oci = OciSandboxProvider(company_id="cmp_1", docker_bin="docker")
+    oci_argv = oci.build_worker_argv(
+        container_name="sd-wrk-test",
+        clone_dir=clone_dir,
+        internal_network="none",
+        command=["codex", "exec", "-"],
+        writable=True,
+    )
+    assert "-i" in oci_argv
+
+    comp_dir = tmp_path / "company"
+    comp_dir.mkdir()
+    if sys.platform != "darwin" and shutil.which("bwrap") is None:
+        monkeypatch.setattr(
+            shutil, "which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else None
+        )
+    host_sb = HostOsSandboxProvider(company_dir=comp_dir, is_production=False)
+    c_tfiles: list[pathlib.Path] = []
+    c_req = WorkerSessionRequest(
+        session_id="ses_c",
+        task_id="tsk_1",
+        agent_id="agt_1",
+        harness="claude",
+        model="claude-sonnet-4-6",
+        mode="standard",
+        clone_dir=str(clone_dir),
+        log_path=str(tmp_path / "c.jsonl"),
+        prompt="hello",
+        mcp_url="http://127.0.0.1:4311/mcp",
+        mcp_token="f" * 64,
+        allowed_mcp_tools=("sourdough_submit",),
+        timeout_seconds=10,
+    )
+    c_argv = build_harness_argv(c_req, for_oci=False, temp_files=c_tfiles, extra_env_out={})
+    try:
+        wrapped = host_sb.wrap_command(
+            work_dir=clone_dir,
+            command=c_argv,
+            allow_network=True,
+            writable=True,
+            extra_ro_paths=tuple(c_tfiles),
+        )
+        assert "--setting-sources" in wrapped
+        assert "" in wrapped
+    finally:
+        for tf in c_tfiles:
+            tf.unlink(missing_ok=True)
+
+    g_acc = _UsageAccumulator("gemini")
+    g_acc.ingest_line(
+        json.dumps(
+            {"type": "message", "role": "assistant", "content": "The answer is ", "delta": True}
+        )
+    )
+    g_acc.ingest_line(
+        json.dumps({"type": "message", "role": "assistant", "content": "42.", "delta": True})
+    )
+    assert g_acc.last_summary == "The answer is 42."
+    # Multi-turn Gemini: tool event resets delta buffer so final answer isn't crowded out.
+    g_acc.ingest_line(
+        json.dumps({"type": "message", "role": "assistant", "content": "P" * 4500, "delta": True})
+    )
+    g_acc.ingest_line(json.dumps({"type": "tool_use", "tool_name": "sourdough_company_state"}))
+    g_acc.ingest_line(
+        json.dumps({"type": "message", "role": "assistant", "content": "Final ", "delta": True})
+    )
+    g_acc.ingest_line(
+        json.dumps({"type": "message", "role": "assistant", "content": "result.", "delta": True})
+    )
+    assert g_acc.last_summary == "Final result."
+
+    c_acc = _UsageAccumulator("claude", model="claude-sonnet-4-6")
+    c_acc.ingest_line(
+        json.dumps(
+            {
+                "type": "result",
+                "usage": {
+                    "input_tokens": 0,
+                    "cache_creation_input_tokens": 10_000,
+                    "cache_creation": {"ephemeral_1h_input_tokens": 10_000},
+                    "output_tokens": 0,
+                },
+            }
+        )
+    )
+    assert c_acc.cache_creation_1h_tokens == 10_000
+    assert c_acc.cost_micros == 60_000
+    assert (
+        compute_token_cost_micros(
+            model="claude-sonnet-4-6",
+            input_tokens=c_acc.input_tokens,
+            cached_input_tokens=c_acc.cached_tokens,
+            cache_creation_input_tokens=c_acc.cache_creation_tokens,
+            cache_creation_1h_input_tokens=c_acc.cache_creation_1h_tokens,
+            output_tokens=c_acc.output_tokens,
+        )
+        == 60_000
+    )
+
+
+async def test_surviving_child_killed_and_per_request_long_context_pricing(
+    tmp_path: pathlib.Path,
+) -> None:
+    # 1. Per-request long-context pricing: 2 x 150k input on claude-sonnet-4-5 = 930k micros,
+    # NOT 1,845k micros; duplicate msg_id blocks are deduplicated; total_cost_usd respected.
+    c_multi = _UsageAccumulator("claude", model="claude-sonnet-4-5")
+    c_multi.ingest_line(
+        json.dumps(
+            {
+                "type": "assistant",
+                "message": {
+                    "id": "msg_1",
+                    "usage": {"input_tokens": 150_000, "output_tokens": 200},
+                },
+            }
+        )
+    )
+    c_multi.ingest_line(
+        json.dumps(
+            {
+                "type": "assistant",
+                "message": {
+                    "id": "msg_1",
+                    "usage": {"input_tokens": 150_000, "output_tokens": 1_000},
+                },
+            }
+        )
+    )
+    c_multi.ingest_line(
+        json.dumps(
+            {
+                "type": "assistant",
+                "message": {
+                    "id": "msg_2",
+                    "usage": {"input_tokens": 150_000, "output_tokens": 1_000},
+                },
+            }
+        )
+    )
+    c_multi.ingest_line(
+        json.dumps(
+            {
+                "type": "result",
+                "usage": {"input_tokens": 300_000, "output_tokens": 2_000},
+            }
+        )
+    )
+    assert c_multi.input_tokens == 300_000
+    assert c_multi.output_tokens == 2_000
+    assert c_multi.cost_micros == 930_000
+
+    c_usd = _UsageAccumulator("claude", model="claude-sonnet-4-5")
+    c_usd.ingest_line(
+        json.dumps(
+            {
+                "type": "result",
+                "total_cost_usd": 0.93,
+                "usage": {"input_tokens": 300_000, "output_tokens": 2_000},
+            }
+        )
+    )
+    assert c_usd.reported_cost_micros == 930_000
+
+    # Codex multi-turn long-context threshold (gpt-5.4 threshold=272k): 2 x 200k priced standard.
+    single_cost = compute_token_cost_micros(
+        model="gpt-5.4", input_tokens=200_000, cached_input_tokens=0, output_tokens=1_000
+    )
+    codex_acc = _UsageAccumulator("codex", model="gpt-5.4")
+    for _ in range(2):
+        codex_acc.ingest_line(
+            json.dumps(
+                {
+                    "type": "turn.completed",
+                    "usage": {"input_tokens": 200_000, "output_tokens": 1_000},
+                }
+            )
+        )
+    assert codex_acc.input_tokens == 400_000
+    assert codex_acc.cost_micros == 2 * single_cost
+
+    # Gemini total_tokens remainder recovers thinking tokens without double-counting.
+    gem_acc = _UsageAccumulator("gemini", model="gemini-2.5-pro")
+    gem_acc.ingest_line(
+        json.dumps(
+            {
+                "type": "result",
+                "stats": {"input_tokens": 900, "output_tokens": 40, "total_tokens": 1_540},
+            }
+        )
+    )
+    assert gem_acc.output_tokens == 640
+    assert gem_acc.cost_micros == compute_token_cost_micros(
+        model="gemini-2.5-pro", input_tokens=900, cached_input_tokens=0, output_tokens=640
+    )
+
+    # 2. Exited parent + surviving child holding stdout: both timeout and kill_session reap PGID.
+    clone_dir = tmp_path / "clone_pg"
+    clone_dir.mkdir()
+    pid_file = tmp_path / "child.pid"
+
+    class _OrphanChildSandbox:
+        def wrap_command(
+            self,
+            *,
+            work_dir: pathlib.Path,
+            command: Sequence[str],
+            allow_network: bool,
+            writable: bool,
+            extra_ro_paths: Sequence[pathlib.Path] = (),
+        ) -> list[str]:
+            _ = (work_dir, command, allow_network, writable, extra_ro_paths)
+            code = (
+                "import os, pathlib, subprocess, sys; "
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8'); "
+                "os._exit(0)"
+            )
+            return [sys.executable, "-c", code]
+
+    worker = SubprocessHarnessWorker(scrubber=SecretScrubber(), host_sandbox=_OrphanChildSandbox())
+    base_req = WorkerSessionRequest(
+        session_id="ses_pg_timeout",
+        task_id="tsk_1",
+        agent_id="agt_1",
+        harness="codex",
+        model="gpt-5.6-luna",
+        mode="standard",
+        clone_dir=str(clone_dir),
+        log_path=str(tmp_path / "pg_to.jsonl"),
+        prompt="hi",
+        mcp_url="http://127.0.0.1:4311/mcp",
+        mcp_token="a" * 64,
+        allowed_mcp_tools=("sourdough_submit",),
+        timeout_seconds=1,
+    )
+    res_to = await worker.run_session(base_req)
+    assert res_to.timed_out is True
+    assert res_to.killed is True
+    child_pid_to = int(pid_file.read_text(encoding="utf-8"))
+    await asyncio.sleep(0.1)
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid_to, 0)
+
+    pid_file.unlink()
+    kill_req = WorkerSessionRequest(
+        session_id="ses_pg_kill",
+        task_id="tsk_1",
+        agent_id="agt_1",
+        harness="codex",
+        model="gpt-5.6-luna",
+        mode="standard",
+        clone_dir=str(clone_dir),
+        log_path=str(tmp_path / "pg_kill.jsonl"),
+        prompt="hi",
+        mcp_url="http://127.0.0.1:4311/mcp",
+        mcp_token="a" * 64,
+        allowed_mcp_tools=("sourdough_submit",),
+        timeout_seconds=15,
+    )
+    run_task = asyncio.create_task(worker.run_session(kill_req))
+    for _ in range(40):
+        if pid_file.exists():
+            break
+        await asyncio.sleep(0.05)
+    assert pid_file.exists()
+    child_pid_kill = int(pid_file.read_text(encoding="utf-8"))
+    await asyncio.sleep(0.1)  # Give leader time to exit while child keeps stdout open.
+    await worker.kill_session("ses_pg_kill")
+    res_kill = await asyncio.wait_for(run_task, timeout=5.0)
+    assert res_kill.killed is True
+    assert res_kill.exit_code == -9
+    await asyncio.sleep(0.1)
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid_kill, 0)
+
+    # 3. Normal completion with detached background child (redirected stdio) also reaps PGID.
+    pid_file.unlink()
+
+    class _DetachedChildSandbox:
+        def wrap_command(
+            self,
+            *,
+            work_dir: pathlib.Path,
+            command: Sequence[str],
+            allow_network: bool,
+            writable: bool,
+            extra_ro_paths: Sequence[pathlib.Path] = (),
+        ) -> list[str]:
+            _ = (work_dir, command, allow_network, writable, extra_ro_paths)
+            code = (
+                "import pathlib, subprocess, sys; "
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+                "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8')"
+            )
+            return [sys.executable, "-c", code]
+
+    worker_det = SubprocessHarnessWorker(
+        scrubber=SecretScrubber(), host_sandbox=_DetachedChildSandbox()
+    )
+    det_req = WorkerSessionRequest(
+        session_id="ses_pg_normal",
+        task_id="tsk_1",
+        agent_id="agt_1",
+        harness="codex",
+        model="gpt-5.6-luna",
+        mode="standard",
+        clone_dir=str(clone_dir),
+        log_path=str(tmp_path / "pg_det.jsonl"),
+        prompt="hi",
+        mcp_url="http://127.0.0.1:4311/mcp",
+        mcp_token="a" * 64,
+        allowed_mcp_tools=("sourdough_submit",),
+        timeout_seconds=15,
+    )
+    res_det = await worker_det.run_session(det_req)
+    assert res_det.exit_code == 0
+    assert res_det.killed is False
+    child_pid_det = int(pid_file.read_text(encoding="utf-8"))
+    await asyncio.sleep(0.1)
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid_det, 0)
