@@ -19,7 +19,9 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 
-def _mcp_response_for(raw: str, session_id: str) -> tuple[int, dict[str, str], bytes]:
+def _mcp_response_for(
+    raw: str, session_id: str, proto_version: str
+) -> tuple[int, dict[str, str], bytes]:
     req = json.loads(raw) if raw else {}
     method = req.get("method")
     if method == "initialize":
@@ -27,6 +29,8 @@ def _mcp_response_for(raw: str, session_id: str) -> tuple[int, dict[str, str], b
             {"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": "2025-03-26"}}
         ).encode()
         return 200, {"Content-Type": "application/json", "Mcp-Session-Id": "sess-42"}, body
+    if proto_version != "2025-03-26":
+        return 400, {}, b"missing negotiated MCP-Protocol-Version"
     if method == "notifications/initialized":
         return 202, {}, b""
     if session_id != "sess-42":
@@ -64,6 +68,9 @@ class _LocalVenueHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def do_DELETE(self) -> None:
+        if self.headers.get("MCP-Protocol-Version", "") != "2025-03-26":
+            self._reply(400, {}, b"missing protocol version on teardown")
+            return
         self._reply(204, {}, b"")
 
     def do_POST(self) -> None:
@@ -114,7 +121,11 @@ class _LocalVenueHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
                 time.sleep(2.0)
                 return
-            st, hdrs, body = _mcp_response_for(raw, self.headers.get("Mcp-Session-Id", ""))
+            st, hdrs, body = _mcp_response_for(
+                raw,
+                self.headers.get("Mcp-Session-Id", ""),
+                self.headers.get("MCP-Protocol-Version", ""),
+            )
             self._reply(st, hdrs, body)
             return
         payload = json.dumps(

@@ -402,6 +402,20 @@ def _parse_mcp_envelope(body_text: str, expected_id: int) -> dict[str, object] |
     return None
 
 
+def _extract_mcp_init_protocol_version(body_text: str, expected_id: int) -> str | None:
+    env = _parse_mcp_envelope(body_text, expected_id)
+    result = env.get("result") if env is not None else None
+    if not isinstance(result, dict):
+        return None
+    raw_ver = result.get("protocolVersion")
+    if not isinstance(raw_ver, str):
+        return None
+    ver = raw_ver.strip()
+    if not ver or len(ver) > 64 or _has_ascii_ctl(ver):
+        return None
+    return ver
+
+
 def _classify_mcp_call_response(resp: OutboundResponse, expected_id: int) -> OutboundResponse:
     if resp.outcome != "succeeded":
         return resp
@@ -751,12 +765,19 @@ class OutboundGateway:
         checked_init = _classify_mcp_call_response(init_resp, expected_id=1)
         if checked_init.outcome != "succeeded":
             return checked_init
+        proto = _extract_mcp_init_protocol_version(init_resp.body_text, expected_id=1)
+        if proto is None:
+            return OutboundResponse(
+                outcome="unknown",
+                status_code=init_resp.status_code,
+                body_text=init_resp.body_text,
+                error_code="mcp_malformed_envelope",
+            )
         session_headers = dict(base_headers)
-        session_id = init_headers.get("mcp-session-id")
-        if session_id:
+        session_headers["MCP-Protocol-Version"] = proto
+        session_id = init_headers.get("mcp-session-id", "").strip()
+        if session_id and not _has_ascii_ctl(session_id):
             session_headers["Mcp-Session-Id"] = session_id
-        if proto := init_headers.get("mcp-protocol-version"):
-            session_headers["MCP-Protocol-Version"] = proto
         try:
             notif_resp, _ = await self._dispatch_http_raw(
                 base_url=base_url,
