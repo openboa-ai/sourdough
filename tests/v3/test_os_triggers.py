@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import time
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from sourdough.boundary.db import CompanyDatabase
 from sourdough.boundary.git_cli import GitWorkspace
@@ -18,6 +19,7 @@ from sourdough.os.company import CompanyService
 from sourdough.os.triggers import (
     TriggerEvaluator,
     compute_next_cron_utc,
+    has_required_finding_tx,
     should_checkpoint_standard_tx,
     wake_ready_parents,
 )
@@ -25,6 +27,8 @@ from sourdough.os.triggers import (
 if TYPE_CHECKING:
     import pathlib
     from collections.abc import Mapping, Sequence
+
+    import pytest
 
 
 class _StubSandbox:
@@ -64,6 +68,7 @@ def test_compute_next_cron_utc_calendar_aware() -> None:
 
 async def test_trigger_evaluator_pagination_overlap_circuit_breaker_and_pause(
     tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clock = FixedClock(datetime(2026, 6, 1, 10, 0, 0, tzinfo=UTC))
     ids = Uuid7IdGenerator(clock)
@@ -124,9 +129,24 @@ async def test_trigger_evaluator_pagination_overlap_circuit_breaker_and_pause(
         assert await ev.tick() == 0
         assert sb.calls == 1  # Precheck skipped due to open task overlap!
 
-        # 3. Precheck timeout trips 3-strike circuit breaker + opens dedup Finding.
+        # 3. Non-error precheck ('skip') resets consecutive_failures streak before 3-strike breaker.
         with db.write_tx() as tx:
             tx.execute("UPDATE tasks SET status = 'done' WHERE trigger_id = ?", (tid_ov,))
+        sb.mode = "timeout"
+        for _ in range(2):
+            clock.advance(timedelta(minutes=16))
+            assert await ev.tick() == 0
+        sb.mode = "skip"
+        clock.advance(timedelta(minutes=16))
+        assert await ev.tick() == 0
+        with db.read_tx() as rtx:
+            reset_row = rtx.fetchone(
+                "SELECT enabled, consecutive_failures FROM triggers WHERE trigger_id = ?", (tid_ov,)
+            )
+        assert reset_row is not None
+        assert reset_row["enabled"] == 1
+        assert reset_row["consecutive_failures"] == 0
+
         sb.mode = "timeout"
         for _ in range(3):
             clock.advance(timedelta(minutes=16))
@@ -157,7 +177,7 @@ async def test_trigger_evaluator_pagination_overlap_circuit_breaker_and_pause(
         await ev.cancel_all_prechecks()
         assert await tick_task == 0
 
-        # 5. wake_ready_parents + should_checkpoint_standard_tx helpers.
+        # 5. wake_ready_parents, should_checkpoint_standard_tx & paginated has_required_finding_tx.
         base = ws.main_sha()
         with db.write_tx() as tx:
             tx.execute(
@@ -168,6 +188,62 @@ async def test_trigger_evaluator_pagination_overlap_circuit_breaker_and_pause(
                 (aid, base, now, now, aid, base, now, now),
             )
             assert should_checkpoint_standard_tx(tx, "tsk_dec_blk", "blocked_proposal") is True
+            tx.execute(
+                "INSERT INTO tasks (task_id, parent_task_id, agent_id, mode, priority, depth, "
+                "title, instructions, target_sha, base_sha, status, created_at, updated_at) VALUES "
+                "('tsk_rev_pg', 'tsk_parent', ?, 'review', 2, 1, 'R', 'I', ?, ?, 'running', ?, ?)",
+                (aid, base, base, now, now),
+            )
+            tx.execute(
+                "INSERT INTO findings (finding_id, task_id, agent_id, severity, title, summary, "
+                "evidence_json, status, created_at, updated_at) VALUES "
+                "('fnd_000', 'tsk_rev_pg', ?, 'info', 'Verdict', 'ok', ?, 'open', "
+                "'2026-06-01T00:00:00.000000Z', '2026-06-01T00:00:00.000000Z')",
+                (aid, json.dumps({"reviewed_sha": base, "outcome": "approved"})),
+            )
+            for idx in range(105):
+                ts = f"2026-06-01T01:{idx // 60:02d}:{idx % 60:02d}.000000Z"
+                tx.execute(
+                    "INSERT INTO findings (finding_id, task_id, agent_id, severity, title, "
+                    "summary, evidence_json, status, created_at, updated_at) VALUES "
+                    "(?, 'tsk_rev_pg', ?, 'info', 'Note', 'note', '{}', 'open', ?, ?)",
+                    (f"fnd_n_{idx:03d}", aid, ts, ts),
+                )
+            found = has_required_finding_tx(
+                tx, task_id="tsk_rev_pg", agent_id=aid, mode="review", target_sha=base
+            )
+            assert found is not None
+            assert found["finding_id"] == "fnd_000"
+            tx.execute("UPDATE tasks SET status = 'done' WHERE task_id = 'tsk_rev_pg'")
         assert wake_ready_parents(svc, now_utc_str(clock)) == 1
+
+        # 6. Cancellation during prepare_worker_clone waits for clone thread and removes orphan dir.
+        created_clones: list[pathlib.Path] = []
+        orig_prep = ws.prepare_worker_clone
+
+        def _slow_clone(
+            session_id: str,
+            *,
+            mode: Literal["standard", "review", "blind_research"] = "standard",
+            ref_sha: str | None = None,
+        ) -> pathlib.Path:
+            time.sleep(0.15)
+            path = orig_prep(session_id, mode=mode, ref_sha=ref_sha)
+            created_clones.append(path)
+            return path
+
+        monkeypatch.setattr(ws, "prepare_worker_clone", _slow_clone)
+        with db.write_tx() as tx:
+            tx.execute(
+                "UPDATE triggers SET enabled = 1, next_fire_at = ? WHERE trigger_id = ?",
+                (now_utc_str(clock), tid_ov),
+            )
+        sb.mode = "ok"
+        t_cancel = asyncio.create_task(ev.tick())
+        await asyncio.sleep(0.03)
+        await ev.cancel_all_prechecks()
+        assert await t_cancel == 0
+        assert len(created_clones) == 1
+        assert not created_clones[0].exists()
     finally:
         db.close()

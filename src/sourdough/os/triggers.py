@@ -145,29 +145,43 @@ def has_required_finding_tx(
     """Return qualifying non-dismissed agent finding for `review` / `blind_research` completion."""
     if mode == "review" and not target_sha:
         return None
-    rows, _ = tx.fetch_bounded(
-        "SELECT finding_id, title, evidence_json FROM findings "
-        "WHERE task_id = ? AND agent_id = ? AND status != 'dismissed' "
-        "ORDER BY created_at DESC, finding_id DESC",
-        (task_id, agent_id),
-        limit=100,
-    )
-    if mode != "review":
-        return rows[0] if rows else None
-    for row in rows:
-        with contextlib.suppress(json.JSONDecodeError, TypeError):
-            ev = json.loads(str(row["evidence_json"]))
-            if (
-                isinstance(ev, dict)
-                and ev.get("reviewed_sha") == target_sha
-                and ev.get("outcome") in {"approved", "changes_requested"}
-            ):
-                return {
-                    "finding_id": row["finding_id"],
-                    "outcome": ev["outcome"],
-                    "reviewed_sha": ev["reviewed_sha"],
-                }
-    return None
+    cursor: tuple[str, str] | None = None
+    while True:
+        if cursor is None:
+            rows, trunc = tx.fetch_bounded(
+                "SELECT finding_id, created_at, title, evidence_json FROM findings "
+                "WHERE task_id = ? AND agent_id = ? AND status != 'dismissed' "
+                "ORDER BY created_at DESC, finding_id DESC",
+                (task_id, agent_id),
+                limit=100,
+            )
+        else:
+            rows, trunc = tx.fetch_bounded(
+                "SELECT finding_id, created_at, title, evidence_json FROM findings "
+                "WHERE task_id = ? AND agent_id = ? AND status != 'dismissed' "
+                "AND (created_at < ? OR (created_at = ? AND finding_id < ?)) "
+                "ORDER BY created_at DESC, finding_id DESC",
+                (task_id, agent_id, cursor[0], cursor[0], cursor[1]),
+                limit=100,
+            )
+        if mode != "review":
+            return rows[0] if rows else None
+        for row in rows:
+            cursor = (str(row["created_at"]), str(row["finding_id"]))
+            with contextlib.suppress(json.JSONDecodeError, TypeError):
+                ev = json.loads(str(row["evidence_json"]))
+                if (
+                    isinstance(ev, dict)
+                    and ev.get("reviewed_sha") == target_sha
+                    and ev.get("outcome") in {"approved", "changes_requested"}
+                ):
+                    return {
+                        "finding_id": row["finding_id"],
+                        "outcome": ev["outcome"],
+                        "reviewed_sha": ev["reviewed_sha"],
+                    }
+        if not rows or not trunc:
+            return None
 
 
 def wake_ready_parents(company: CompanyService, now: str) -> int:
@@ -537,12 +551,28 @@ class TriggerEvaluator:
         snap_dir: pathlib.Path | None = None
         try:
             head_sha = await asyncio.to_thread(self._company.git_ws.main_sha)
-            snap_dir = await asyncio.to_thread(
-                self._company.git_ws.prepare_worker_clone,
-                snap_id,
-                mode="review",
-                ref_sha=head_sha,
+            clone_task = asyncio.create_task(
+                asyncio.to_thread(
+                    self._company.git_ws.prepare_worker_clone,
+                    snap_id,
+                    mode="review",
+                    ref_sha=head_sha,
+                )
             )
+            cancelled = False
+            while not clone_task.done():
+                try:
+                    await asyncio.shield(clone_task)
+                except asyncio.CancelledError:
+                    cancelled = True
+            try:
+                snap_dir = clone_task.result()
+            except SourdoughError, OSError:
+                if cancelled:
+                    raise asyncio.CancelledError from None
+                return "error"
+            if cancelled:
+                raise asyncio.CancelledError
             res = await self._sandbox.run_airgapped_command(
                 work_dir=snap_dir,
                 command=precheck_cmd,
@@ -672,8 +702,8 @@ class TriggerEvaluator:
         )
         if precheck_status == "skip" or (open_row is not None and int(str(open_row["c"])) > 0):
             tx.execute(
-                "UPDATE triggers SET next_fire_at = ?, enabled = ?, updated_at = ? "
-                "WHERE trigger_id = ?",
+                "UPDATE triggers SET next_fire_at = ?, enabled = ?, consecutive_failures = 0, "
+                "updated_at = ? WHERE trigger_id = ?",
                 (next_fire, new_enabled, now, tid),
             )
             return False
@@ -697,7 +727,7 @@ class TriggerEvaluator:
         task_id = self._company.ids.new_id("task")
         tx.execute(
             "UPDATE triggers SET next_fire_at = ?, last_fired_at = ?, enabled = ?, "
-            "updated_at = ? WHERE trigger_id = ?",
+            "consecutive_failures = 0, updated_at = ? WHERE trigger_id = ?",
             (next_fire, now, new_enabled, now, tid),
         )
         tx.execute(
