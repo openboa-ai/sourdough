@@ -507,6 +507,8 @@ class HostOsSandboxProvider:
             "--bind" if writable else "--ro-bind",
             str(resolved),
             str(resolved),
+            "--remount-ro",
+            str(self._company_dir),
             "--chdir",
             str(resolved),
         ]

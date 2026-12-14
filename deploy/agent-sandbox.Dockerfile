@@ -10,8 +10,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates git jq \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --shell /bin/sh --uid 10002 sandbox \
-    && mkdir -p /workspace /blobs /tmp \
-    && chown -R sandbox:sandbox /workspace /blobs /tmp
+    && mkdir -p /workspace /tmp \
+    && chown -R sandbox:sandbox /workspace /tmp
 
 USER sandbox
 WORKDIR /workspace

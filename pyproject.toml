@@ -4,46 +4,32 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sourdough"
-version = "0.2.0"
+version = "0.3.0"
 description = "put the dough to work"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
     "starlette>=1.0,<2",
     "fastapi>=0.115,<1",
-    "pydantic>=2.10,<3",
     "httpx>=0.28,<1",
-    "httpcore>=1.0,<2",
     "uvicorn>=0.34,<1",
-    "croniter>=6.0,<8",
-    "structlog>=25.1,<27",
-    "opentelemetry-api>=1.30,<2",
     "cryptography>=48.0.1,<52",
-    "dulwich>=0.22,<2",
-    "cbor2>=5.6,<6",
-    "websockets>=14.0,<17",
     "PyYAML>=6.0,<7",
 ]
 
 [project.optional-dependencies]
-otel = [
-    "opentelemetry-sdk>=1.30,<2",
-    "opentelemetry-exporter-otlp-proto-http>=1.30,<2",
-]
 dev = [
     "setuptools>=84.1.0,<86",
     "ruff>=0.14.0,<1",
     "mypy>=1.14,<3",
     "pytest>=8.3,<10",
     "pytest-asyncio>=0.25,<2",
-    "hypothesis>=6.100,<7",
-    "types-croniter>=6.0",
     "types-PyYAML>=6.0",
 ]
 
 [project.scripts]
-sourdough = "sourdough.cli:main"
-sourdough-server = "sourdough.server:main"
+sourdough = "sourdough.interface.cli:main"
+sourdough-server = "sourdough.interface.server:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
@@ -56,13 +42,12 @@ include = ["sourdough*"]
 sourdough = [
     "py.typed",
     "boundary/*.sql",
-    "platform/db/migrations/*.sql",
 ]
 
 [tool.ruff]
 target-version = "py314"
 line-length = 100
-src = ["src", "external", "tests", "evals", "scripts"]
+src = ["src", "tests", "evals", "scripts"]
 
 [tool.ruff.lint]
 select = [
@@ -130,11 +115,7 @@ max-complexity = 10
 [tool.ruff.lint.pylint]
 max-branches = 12
 
-[tool.ruff.lint.flake8-type-checking]
-runtime-evaluated-base-classes = ["pydantic.BaseModel"]
-
 [tool.ruff.lint.per-file-ignores]
-"src/sourdough/cli.py" = ["T20"]
 "tests/**/*.py" = ["SLF001", "S101", "ANN401", "FBT", "D101", "D102", "D103"]
 "evals/**/*.py" = ["S101", "BLE001", "FBT", "D101", "D102", "D103"]
 
@@ -144,7 +125,6 @@ strict = true
 warn_unreachable = true
 disallow_any_generics = true
 mypy_path = "src"
-plugins = ["pydantic.mypy"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

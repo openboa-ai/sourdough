@@ -43,7 +43,6 @@ def build_steps(*, run_all: bool, python_exe: str = sys.executable) -> list[Veri
                 "format",
                 "--check",
                 "src",
-                "external",
                 "tests",
                 "evals",
                 "scripts",
@@ -58,7 +57,6 @@ def build_steps(*, run_all: bool, python_exe: str = sys.executable) -> list[Veri
                 "ruff",
                 "check",
                 "src",
-                "external",
                 "tests",
                 "evals",
                 "scripts",
@@ -73,7 +71,6 @@ def build_steps(*, run_all: bool, python_exe: str = sys.executable) -> list[Veri
                 "mypy",
                 "--strict",
                 "src",
-                "external",
                 "tests",
                 "evals",
                 "scripts",
@@ -81,14 +78,6 @@ def build_steps(*, run_all: bool, python_exe: str = sys.executable) -> list[Veri
             timeout_seconds=300.0,
         ),
     ]
-    if (REPO_ROOT / "scripts" / "export_openapi.py").is_file():
-        steps.append(
-            VerifyStep(
-                name="OpenAPI schema freshness",
-                command=(python_exe, "-m", "scripts.export_openapi", "--check"),
-                timeout_seconds=60.0,
-            )
-        )
 
     if run_all:
         steps.append(
@@ -110,45 +99,6 @@ def build_steps(*, run_all: bool, python_exe: str = sys.executable) -> list[Veri
                 name="Python architecture guard",
                 command=(python_exe, "-m", "pytest", "-q", "tests/unit/test_architecture.py"),
                 timeout_seconds=120.0,
-            )
-        )
-
-    steps.extend(
-        (
-            VerifyStep(
-                name="Client typecheck & Biome lint",
-                command=("npm", "--prefix", "apps/client", "run", "typecheck"),
-                timeout_seconds=180.0,
-            ),
-            VerifyStep(
-                name="Client Yogurt compliance check",
-                command=("npm", "--prefix", "apps/client", "run", "check:yogurt"),
-                timeout_seconds=180.0,
-            ),
-        )
-    )
-
-    if run_all:
-        steps.extend(
-            (
-                VerifyStep(
-                    name="Client full test suite",
-                    command=("npm", "--prefix", "apps/client", "test"),
-                    timeout_seconds=300.0,
-                ),
-                VerifyStep(
-                    name="Client production build",
-                    command=("npm", "--prefix", "apps/client", "run", "build"),
-                    timeout_seconds=300.0,
-                ),
-            )
-        )
-    else:
-        steps.append(
-            VerifyStep(
-                name="Client architecture guard",
-                command=("npm", "--prefix", "apps/client", "test", "--", "architecture.test.ts"),
-                timeout_seconds=180.0,
             )
         )
 
@@ -195,7 +145,7 @@ def _build_parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--all",
         action="store_true",
-        help="Run all checks, pytest, contract scenarios, client tests and build.",
+        help="Run all checks, pytest, and black-box dev contract scenarios.",
     )
     return parser
 

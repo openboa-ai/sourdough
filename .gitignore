@@ -24,17 +24,12 @@ htmlcov/
 /build/
 /dist/
 /src/*.egg-info/
-/external/build/
-/external/dist/
-/external/*.egg-info/
 
-# Optional Phase 3 Board Client build outputs
+# Future web and desktop client build outputs
 /apps/client/node_modules/
 /apps/client/dist/
 /apps/client/.vite/
 /apps/client/vendor/*.tgz
-
-# Optional Phase 3 Native Desktop build outputs
 /apps/desktop/.zig-cache/
 /apps/desktop/zig-out/
 /apps/desktop/.native/
