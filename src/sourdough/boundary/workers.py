@@ -108,6 +108,7 @@ class _HostOsWorkerSandbox(Protocol):
         command: Sequence[str],
         allow_network: bool,
         writable: bool,
+        extra_ro_paths: Sequence[pathlib.Path] = (),
     ) -> list[str]:
         """Wrap command denying `<company_dir>`."""
 
@@ -199,6 +200,8 @@ class _UsageAccumulator:
     """O(1)-memory streaming JSONL usage and summary accumulator across codex/claude/gemini."""
 
     __slots__ = (
+        "_delta_parts",
+        "cache_creation_1h_tokens",
         "cache_creation_tokens",
         "cached_tokens",
         "harness",
@@ -213,30 +216,51 @@ class _UsageAccumulator:
         self.input_tokens = 0
         self.cached_tokens = 0
         self.cache_creation_tokens = 0
+        self.cache_creation_1h_tokens = 0
         self.output_tokens = 0
         self.saw_usage = False
         self.last_summary = ""
+        self._delta_parts: list[str] = []
+
+    def _apply_claude_usage(self, usage: dict[str, object], *, replace_totals: bool) -> None:
+        u_in = _nonneg_int(usage.get("input_tokens"))
+        c_read = _nonneg_int(usage.get("cache_read_input_tokens"))
+        c_write = _nonneg_int(usage.get("cache_creation_input_tokens"))
+        u_out = _nonneg_int(usage.get("output_tokens"))
+        cc = usage.get("cache_creation")
+        c_write_1h = 0
+        c_write_total = c_write or 0
+        if isinstance(cc, dict):
+            k5 = _nonneg_int(cc.get("ephemeral_5m_input_tokens")) or 0
+            k1h = _nonneg_int(cc.get("ephemeral_1h_input_tokens")) or 0
+            c_write_total = max(c_write_total, k5 + k1h)
+            c_write_1h = k1h
+        if (
+            u_in is None
+            and c_read is None
+            and c_write is None
+            and u_out is None
+            and not isinstance(cc, dict)
+        ):
+            return
+        self.saw_usage = True
+        total_in = (u_in or 0) + (c_read or 0) + c_write_total
+        if replace_totals:
+            self.input_tokens = total_in
+            self.cached_tokens = c_read or 0
+            self.cache_creation_tokens = c_write_total
+            self.cache_creation_1h_tokens = c_write_1h
+            self.output_tokens = u_out or 0
+        else:
+            self.input_tokens += total_in
+            self.cached_tokens += c_read or 0
+            self.cache_creation_tokens += c_write_total
+            self.cache_creation_1h_tokens += c_write_1h
+            self.output_tokens += u_out or 0
 
     def _apply_usage(self, usage: dict[str, object], *, replace_totals: bool = False) -> None:
         if self.harness == "claude":
-            u_in = _nonneg_int(usage.get("input_tokens"))
-            c_read = _nonneg_int(usage.get("cache_read_input_tokens"))
-            c_write = _nonneg_int(usage.get("cache_creation_input_tokens"))
-            u_out = _nonneg_int(usage.get("output_tokens"))
-            if u_in is None and c_read is None and c_write is None and u_out is None:
-                return
-            self.saw_usage = True
-            total_in = (u_in or 0) + (c_read or 0) + (c_write or 0)
-            if replace_totals:
-                self.input_tokens = total_in
-                self.cached_tokens = c_read or 0
-                self.cache_creation_tokens = c_write or 0
-                self.output_tokens = u_out or 0
-            else:
-                self.input_tokens += total_in
-                self.cached_tokens += c_read or 0
-                self.cache_creation_tokens += c_write or 0
-                self.output_tokens += u_out or 0
+            self._apply_claude_usage(usage, replace_totals=replace_totals)
             return
         raw_in = (
             usage.get("input_tokens") if "input_tokens" in usage else usage.get("prompt_tokens")
@@ -284,6 +308,20 @@ class _UsageAccumulator:
                 self._apply_usage(msg_u)
         self._extract_summary(evt)
 
+    def _ingest_assistant_message(self, evt: dict[str, object]) -> None:
+        top_content = evt.get("content")
+        if not isinstance(top_content, str):
+            return
+        if evt.get("delta") is True:
+            if sum(len(p) for p in self._delta_parts) < 4096:
+                self._delta_parts.append(top_content)
+            combined = "".join(self._delta_parts).strip()
+            if combined:
+                self.last_summary = combined[:4000]
+        elif top_content.strip():
+            self._delta_parts.clear()
+            self.last_summary = top_content.strip()[:4000]
+
     def _extract_summary(self, evt: dict[str, object]) -> None:
         item = evt.get("item")
         if isinstance(item, dict) and item.get("type") == "agent_message":
@@ -296,10 +334,8 @@ class _UsageAccumulator:
             self.last_summary = res_val.strip()[:4000]
             return
         if evt.get("type") == "message" and evt.get("role") == "assistant":
-            top_content = evt.get("content")
-            if isinstance(top_content, str) and top_content.strip():
-                self.last_summary = top_content.strip()[:4000]
-                return
+            self._ingest_assistant_message(evt)
+            return
         msg = evt.get("message")
         if isinstance(msg, dict):
             content = msg.get("content")
@@ -568,6 +604,7 @@ class SubprocessHarnessWorker:
             command=cli_argv,
             allow_network=True,
             writable=writable,
+            extra_ro_paths=tuple(temp_files),
         )
         return argv, worker_env, None
 
@@ -683,6 +720,7 @@ class SubprocessHarnessWorker:
                     input_tokens=acc.input_tokens,
                     cached_input_tokens=acc.cached_tokens,
                     cache_creation_input_tokens=acc.cache_creation_tokens,
+                    cache_creation_1h_input_tokens=acc.cache_creation_1h_tokens,
                     output_tokens=acc.output_tokens,
                     rate_cards=self._rate_cards,
                 )

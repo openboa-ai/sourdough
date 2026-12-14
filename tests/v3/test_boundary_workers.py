@@ -9,10 +9,13 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from sourdough.boundary.containment import HostOsSandboxProvider, OciSandboxProvider
+from sourdough.boundary.llm_proxy import compute_token_cost_micros
 from sourdough.boundary.secrets import SecretScrubber
 from sourdough.boundary.workers import (
     ScriptedWorker,
     SubprocessHarnessWorker,
+    _UsageAccumulator,
     build_harness_argv,
 )
 from sourdough.kernel.errors import ValidationError
@@ -88,8 +91,9 @@ async def test_subprocess_worker_hardening_and_scripted_worker(tmp_path: pathlib
             command: Sequence[str],
             allow_network: bool,
             writable: bool,
+            extra_ro_paths: Sequence[pathlib.Path] = (),
         ) -> list[str]:
-            _ = (work_dir, command, allow_network, writable)
+            _ = (work_dir, command, allow_network, writable, extra_ro_paths)
             escaped_tail = "\\u0073k-" + "live-secret-token-999999999999"
             script = (
                 "import json, os, sys; prompt = sys.stdin.read();"
@@ -168,3 +172,86 @@ async def test_subprocess_worker_hardening_and_scripted_worker(tmp_path: pathlib
     with pytest.raises(asyncio.CancelledError):
         await outer
     assert inner_cancelled is True
+
+    # Regression: OCI -i stdin, empty arg in HostOsSandboxProvider, Gemini deltas, Claude 1h.
+    oci = OciSandboxProvider(company_id="cmp_1", docker_bin="docker")
+    oci_argv = oci.build_worker_argv(
+        container_name="sd-wrk-test",
+        clone_dir=clone_dir,
+        internal_network="none",
+        command=["codex", "exec", "-"],
+        writable=True,
+    )
+    assert "-i" in oci_argv
+
+    comp_dir = tmp_path / "company"
+    comp_dir.mkdir()
+    host_sb = HostOsSandboxProvider(company_dir=comp_dir, is_production=False)
+    c_tfiles: list[pathlib.Path] = []
+    c_req = WorkerSessionRequest(
+        session_id="ses_c",
+        task_id="tsk_1",
+        agent_id="agt_1",
+        harness="claude",
+        model="claude-sonnet-4-6",
+        mode="standard",
+        clone_dir=str(clone_dir),
+        log_path=str(tmp_path / "c.jsonl"),
+        prompt="hello",
+        mcp_url="http://127.0.0.1:4311/mcp",
+        mcp_token="f" * 64,
+        allowed_mcp_tools=("sourdough_submit",),
+        timeout_seconds=10,
+    )
+    c_argv = build_harness_argv(c_req, for_oci=False, temp_files=c_tfiles, extra_env_out={})
+    try:
+        wrapped = host_sb.wrap_command(
+            work_dir=clone_dir,
+            command=c_argv,
+            allow_network=True,
+            writable=True,
+            extra_ro_paths=tuple(c_tfiles),
+        )
+        assert "--setting-sources" in wrapped
+        assert "" in wrapped
+    finally:
+        for tf in c_tfiles:
+            tf.unlink(missing_ok=True)
+
+    g_acc = _UsageAccumulator("gemini")
+    g_acc.ingest_line(
+        json.dumps(
+            {"type": "message", "role": "assistant", "content": "The answer is ", "delta": True}
+        )
+    )
+    g_acc.ingest_line(
+        json.dumps({"type": "message", "role": "assistant", "content": "42.", "delta": True})
+    )
+    assert g_acc.last_summary == "The answer is 42."
+
+    c_acc = _UsageAccumulator("claude")
+    c_acc.ingest_line(
+        json.dumps(
+            {
+                "type": "result",
+                "usage": {
+                    "input_tokens": 0,
+                    "cache_creation_input_tokens": 10_000,
+                    "cache_creation": {"ephemeral_1h_input_tokens": 10_000},
+                    "output_tokens": 0,
+                },
+            }
+        )
+    )
+    assert c_acc.cache_creation_1h_tokens == 10_000
+    assert (
+        compute_token_cost_micros(
+            model="claude-sonnet-4-6",
+            input_tokens=c_acc.input_tokens,
+            cached_input_tokens=c_acc.cached_tokens,
+            cache_creation_input_tokens=c_acc.cache_creation_tokens,
+            cache_creation_1h_input_tokens=c_acc.cache_creation_1h_tokens,
+            output_tokens=c_acc.output_tokens,
+        )
+        == 60_000
+    )
