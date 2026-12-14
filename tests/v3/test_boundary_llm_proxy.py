@@ -126,6 +126,11 @@ def mock_llm_upstream() -> Iterator[tuple[str, list[dict[str, object]]]]:
                     self.wfile.write(arr)
                 return
             if self.path == "/v1/responses" and req.get("openai_cache_write"):
+                cw_details = (
+                    {"ttl_30m_tokens": 0, "ttl_12h_tokens": 10_000}
+                    if req.get("openai_cache_write") == "12h"
+                    else {"ttl_30m_tokens": 10_000, "ttl_12h_tokens": 0}
+                )
                 cw_payload = json.dumps(
                     {
                         "usage": {
@@ -133,6 +138,7 @@ def mock_llm_upstream() -> Iterator[tuple[str, list[dict[str, object]]]]:
                             "input_tokens_details": {
                                 "cached_tokens": 0,
                                 "cache_write_tokens": 10_000,
+                                "cache_write_tokens_details": cw_details,
                             },
                             "output_tokens": 0,
                         }
@@ -420,20 +426,40 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
             bearer_token=tok_sol,
             provider="openai",
             raw_path="/v1/responses",
-            raw_body=b'{"prompt_cache_retention":"12h","input":"hi"}',
+            raw_body=b'{"prompt_cache_options":{"ttl":"24h"},"input":"hi"}',
             caller_headers={},
         )
     sol_cw = await proxy.forward_inference(
         bearer_token=tok_sol,
         provider="openai",
         raw_path="/v1/responses",
-        raw_body=b'{"openai_cache_write":true,"input":"hi"}',
+        raw_body=b'{"openai_cache_write":"30m","input":"hi"}',
         caller_headers={},
     )
     assert sol_cw.usage is not None
     assert sol_cw.usage.cache_creation_input_tokens == 10_000
     assert sol_cw.usage.cost_micros == 31_250
     assert sol_cw.usage.cost_basis == "exact_proxy"
+    sol_12h = await proxy.forward_inference(
+        bearer_token=tok_sol,
+        provider="openai",
+        raw_path="/v1/responses",
+        raw_body=b'{"openai_cache_write":"12h","prompt_cache_options":{"ttl":"12h"},"input":"hi"}',
+        caller_headers={},
+    )
+    assert sol_12h.usage is not None
+    assert sol_12h.usage.cost_micros == 62_500
+    assert sol_12h.usage.cost_basis == "exact_proxy"
+    # Long-context tier (>272k on gpt-5.4) applies 2x input and 1.5x output multipliers.
+    assert (
+        compute_token_cost_micros(
+            model="gpt-5.4",
+            input_tokens=300_000,
+            cached_input_tokens=0,
+            output_tokens=1_000,
+        )
+        == 1_522_500
+    )
 
     # Real-time streaming metering triggers budget revocation before EOF (no double charge).
     live_deltas: list[ProxyUsage] = []
