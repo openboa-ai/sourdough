@@ -1,0 +1,360 @@
+"""Real-substrate contract tests for L2 `os/merge_gate.py`."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING
+
+import pytest
+
+from sourdough.boundary.db import CompanyDatabase
+from sourdough.boundary.git_cli import GitWorkspace
+from sourdough.boundary.secrets import LocalAesGcmSecretStore, SecretScrubber
+from sourdough.kernel.clock import FixedClock, now_utc_str
+from sourdough.kernel.errors import (
+    ConflictError,
+    ForbiddenError,
+    PausedError,
+    ValidationError,
+)
+from sourdough.kernel.ids import Uuid7IdGenerator
+from sourdough.kernel.types import SandboxCommandResult
+from sourdough.os.company import CompanyService
+from sourdough.os.merge_gate import MergeGate
+
+if TYPE_CHECKING:
+    import pathlib
+    from collections.abc import Mapping, Sequence
+
+
+class _LocalSubprocessSandbox:
+    """Real subprocess sandbox executing standing checks inside isolated check worktrees."""
+
+    async def run_airgapped_command(
+        self,
+        *,
+        work_dir: pathlib.Path,
+        command: Sequence[str],
+        timeout_seconds: int,
+        env: Mapping[str, str] | None = None,
+    ) -> SandboxCommandResult:
+        _ = env
+        proc = await asyncio.create_subprocess_exec(
+            *command,
+            cwd=str(work_dir),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
+        return SandboxCommandResult(
+            exit_code=proc.returncode if proc.returncode is not None else -1,
+            stdout=out_b.decode("utf-8", errors="replace"),
+            stderr=err_b.decode("utf-8", errors="replace"),
+            duration_ms=1,
+            timed_out=False,
+        )
+
+    async def reap_orphans(self) -> int:
+        return 0
+
+
+def _seed_running_task_and_session(
+    svc: CompanyService,
+    *,
+    agent_id: str,
+    title: str,
+    base_sha: str,
+) -> tuple[str, str]:
+    tid = svc.ids.new_id("task")
+    sid = svc.ids.new_id("session")
+    now = now_utc_str(svc.clock)
+    with svc.db.write_tx() as tx:
+        tx.execute(
+            "INSERT INTO tasks (task_id, parent_task_id, agent_id, trigger_id, title, "
+            "instructions, updates_json, latest_update_seq, mode, priority, depth, status, "
+            "target_sha, base_sha, head_sha, created_at, updated_at) VALUES (?, NULL, ?, NULL, "
+            "?, 'Do the work', '[]', 0, 'standard', 1, 0, 'running', NULL, ?, NULL, ?, ?)",
+            (tid, agent_id, title, base_sha, now, now),
+        )
+        tx.execute(
+            "INSERT INTO sessions (session_id, task_id, agent_id, harness, model, mode, status, "
+            "submit_attempts, started_at, cost_basis, log_path) VALUES (?, ?, ?, 'scripted', "
+            "'test-model', 'standard', 'running', 0, ?, 'harness_reported', 'logs/s.jsonl')",
+            (sid, tid, agent_id, now),
+        )
+    return tid, sid
+
+
+async def test_merge_gate_isolated_checks_proposals_peer_review_crash_and_undo(
+    tmp_path: pathlib.Path,
+) -> None:
+    clock = FixedClock(datetime(2026, 6, 2, 10, 0, 0, tzinfo=UTC))
+    ids = Uuid7IdGenerator(clock)
+    db = CompanyDatabase(tmp_path)
+    try:
+        git_ws = GitWorkspace(tmp_path)
+        secret_store = LocalAesGcmSecretStore(tmp_path)
+        secret_token = "prod-secret-" + "value-99887766"
+        scrubber = SecretScrubber((secret_token,))
+        svc = CompanyService(
+            db=db,
+            git_ws=git_ws,
+            secret_store=secret_store,
+            scrubber=scrubber,
+            clock=clock,
+            ids=ids,
+        )
+        checks = {
+            "checks": [
+                {
+                    "name": "mutate_scratch",
+                    "command": [
+                        sys.executable,
+                        "-c",
+                        "open('scratch_poison.txt','w').write('poison')",
+                    ],
+                    "timeout_seconds": 15,
+                },
+                {
+                    "name": "verify_isolated_and_value",
+                    "command": [
+                        sys.executable,
+                        "-c",
+                        (
+                            "import os, sys; assert not os.path.exists('scratch_poison.txt'); "
+                            "assert open('src/value.txt').read().strip() == 'OK'"
+                        ),
+                    ],
+                    "timeout_seconds": 15,
+                },
+            ]
+        }
+        await svc.init_company(
+            name="Studio",
+            charter_md="# Studio Charter\n",
+            checks_json=json.dumps(checks),
+            policy={
+                "require_non_author_review_paths": ["src/strategy/**"],
+                "max_submit_attempts_per_session": 5,
+            },
+        )
+        author = svc.create_agent(
+            slug="author",
+            name="Author",
+            harness="scripted",
+            model="test-model",
+            writable_path_globs=("src/**", "COMPANY.md"),
+        )
+        reviewer = svc.create_agent(
+            slug="reviewer", name="Reviewer", harness="scripted", model="test-model"
+        )
+        author_id = str(author["agent_id"])
+        reviewer_id = str(reviewer["agent_id"])
+        gate = MergeGate(company=svc, sandbox=_LocalSubprocessSandbox())
+
+        # 1. Secret leak REJECTED -> Failing standing check REJECTED -> Fixed & MERGED!
+        base = git_ws.main_sha()
+        tid, sid = _seed_running_task_and_session(
+            svc, agent_id=author_id, title="Deliver value", base_sha=base
+        )
+        clone = git_ws.prepare_worker_clone(sid, mode="standard", ref_sha=base)
+        (clone / "src").mkdir(exist_ok=True)
+        (clone / "src" / "value.txt").write_text(f"leaked {secret_token}\n", encoding="utf-8")
+        leak_res = await gate.submit_from_worker(
+            session_id=sid, task_id=tid, clone_dir=clone, summary="leak", expected_update_seq=0
+        )
+        assert leak_res.status == "rejected"
+        assert leak_res.failed_checks[0]["name"] == "secret_leak_scan"
+
+        # Binary file containing secret fails closed without UnicodeDecodeError crash!
+        (clone / "src" / "bin.dat").write_bytes(b"\xff\xfe" + secret_token.encode("utf-8"))
+        bin_leak = await gate.submit_from_worker(
+            session_id=sid, task_id=tid, clone_dir=clone, summary="bin leak", expected_update_seq=0
+        )
+        assert bin_leak.status == "rejected"
+        assert any(c["name"] == "secret_leak_scan" for c in bin_leak.failed_checks)
+        (clone / "src" / "bin.dat").write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        # Fix secret, still fails standing check -> rejected with diagnostics to live worker.
+        (clone / "src" / "value.txt").write_text("NOT_OK\n", encoding="utf-8")
+        fail_res = await gate.submit_from_worker(
+            session_id=sid, task_id=tid, clone_dir=clone, summary="try 2", expected_update_seq=0
+        )
+        assert fail_res.status == "rejected"
+        assert fail_res.failed_checks[0]["name"] == "verify_isolated_and_value"
+
+        # Mid-task steering forces stale_context until worker cites latest_update_seq.
+        with db.write_tx() as tx:
+            seq = svc.append_task_update(tx, task_id=tid, source="founder", text="Use OK value")
+        assert seq == 1
+        (clone / "src" / "value.txt").write_text("OK\n", encoding="utf-8")
+        stale_res = await gate.submit_from_worker(
+            session_id=sid, task_id=tid, clone_dir=clone, summary="try 3", expected_update_seq=0
+        )
+        assert stale_res.status == "stale_context"
+        assert stale_res.latest_update_seq == 1
+        assert len(stale_res.missed_updates) == 1
+
+        # Resubmit with updated seq=1 -> both isolated checks pass -> merges into main!
+        merged = await gate.submit_from_worker(
+            session_id=sid, task_id=tid, clone_dir=clone, summary="final ok", expected_update_seq=1
+        )
+        assert merged.status == "merged"
+        assert merged.merge_sha == git_ws.main_sha()
+        assert git_ws.read_file_at_ref("main", "src/value.txt") == "OK\n"
+
+        # 2. Protected path triggers gated_merge Proposal; fulfillment merges cleanly!
+        base2 = git_ws.main_sha()
+        tid2, sid2 = _seed_running_task_and_session(
+            svc, agent_id=author_id, title="Update charter", base_sha=base2
+        )
+        clone2 = git_ws.prepare_worker_clone(sid2, mode="standard", ref_sha=base2)
+        (clone2 / "COMPANY.md").write_text("# Studio Charter v2\n", encoding="utf-8")
+        prop_res = await gate.submit_from_worker(
+            session_id=sid2,
+            task_id=tid2,
+            clone_dir=clone2,
+            summary="charter v2",
+            expected_update_seq=0,
+        )
+        assert prop_res.status == "proposal_opened"
+        assert prop_res.proposal_id is not None
+        assert prop_res.checked_sha is not None
+        assert svc.get_briefing()["presence"] == "waiting_on_you"
+        with pytest.raises(ConflictError):
+            await gate.fulfill_approved_gated_merge(
+                proposal_id=prop_res.proposal_id,
+                task_id=tid2,
+                checked_sha=prop_res.checked_sha,
+                expected_update_seq=0,
+                summary="charter v2",
+            )
+        with db.write_tx() as tx:
+            tx.execute(
+                "UPDATE proposals SET status = 'approved', fulfillment_status = 'pending', "
+                "resolved_at = ? WHERE proposal_id = ?",
+                (now_utc_str(clock), prop_res.proposal_id),
+            )
+        assert svc.get_briefing()["presence"] == "working"
+        with pytest.raises(ConflictError):
+            svc.update_agent(author_id, status="retired")
+        fulfilled = await gate.fulfill_approved_gated_merge(
+            proposal_id=prop_res.proposal_id,
+            task_id=tid2,
+            checked_sha=prop_res.checked_sha,
+            expected_update_seq=0,
+            summary="charter v2",
+        )
+        assert fulfilled.status == "merged"
+        assert git_ws.read_file_at_ref("main", "COMPANY.md") == "# Studio Charter v2\n"
+
+        # 3. Peer-review path spawns review task; dedup hijack blocked; peer Finding unblocks!
+        base3 = git_ws.main_sha()
+        tid3, sid3 = _seed_running_task_and_session(
+            svc, agent_id=author_id, title="Add strategy", base_sha=base3
+        )
+        clone3 = git_ws.prepare_worker_clone(sid3, mode="standard", ref_sha=base3)
+        (clone3 / "src" / "strategy").mkdir(parents=True, exist_ok=True)
+        (clone3 / "src" / "strategy" / "alpha.py").write_text("ALPHA = 1\n", encoding="utf-8")
+        rev_res = await gate.submit_from_worker(
+            session_id=sid3, task_id=tid3, clone_dir=clone3, summary="alpha", expected_update_seq=0
+        )
+        assert rev_res.status == "review_requested"
+        assert rev_res.review_task_id is not None
+        assert rev_res.checked_sha is not None
+        svc.record_finding(
+            severity="info",
+            title="Peer note",
+            summary="In progress",
+            evidence={"reviewed_sha": rev_res.checked_sha, "outcome": "changes_requested"},
+            task_id=rev_res.review_task_id,
+            agent_id=reviewer_id,
+            dedup_key="peer-review-note",
+        )
+        with pytest.raises(ForbiddenError):
+            svc.record_finding(
+                severity="info",
+                title="Hijack",
+                summary="Forged",
+                evidence={"reviewed_sha": rev_res.checked_sha, "outcome": "approved"},
+                task_id=tid3,
+                agent_id=author_id,
+                dedup_key="peer-review-note",
+            )
+        svc.record_finding(
+            severity="info",
+            title="Approved alpha",
+            summary="Looks clean",
+            evidence={"reviewed_sha": rev_res.checked_sha, "outcome": "approved"},
+            task_id=rev_res.review_task_id,
+            agent_id=reviewer_id,
+            dedup_key="peer-review-note",
+        )
+        with db.write_tx() as tx:
+            tx.execute(
+                "UPDATE tasks SET status = 'done', completed_at = ? WHERE task_id = ?",
+                (now_utc_str(clock), rev_res.review_task_id),
+            )
+            tx.execute("UPDATE tasks SET status = 'running' WHERE task_id = ?", (tid3,))
+        peer_merged = await gate.submit_from_worker(
+            session_id=sid3, task_id=tid3, clone_dir=clone3, summary="alpha", expected_update_seq=0
+        )
+        assert peer_merged.status == "merged"
+
+        # 4. Crash between Phase B & C converges idempotently via reconcile_pending_merges!
+        base4 = git_ws.main_sha()
+        tid4, sid4 = _seed_running_task_and_session(
+            svc, agent_id=author_id, title="Crash recovery", base_sha=base4
+        )
+        clone4 = git_ws.prepare_worker_clone(sid4, mode="standard", ref_sha=base4)
+        (clone4 / "src" / "recovered.txt").write_text("ok\n", encoding="utf-8")
+        snap4 = git_ws.stage_worker_snapshot(clone4, task_id=tid4, base_sha=base4, message="rec")
+        crash_mid = ids.new_id("audit")
+        with db.write_tx() as tx:
+            tx.execute(
+                "UPDATE tasks SET pending_merge_id = ?, head_sha = ? WHERE task_id = ?",
+                (crash_mid, snap4.commit_sha, tid4),
+            )
+        real_merge_sha = git_ws.merge_into_main(
+            checked_sha=snap4.commit_sha,
+            expected_main_sha=base4,
+            merge_id=crash_mid,
+            task_id=tid4,
+            summary="rec",
+        )
+        assert await gate.reconcile_pending_merges() == 1
+        with db.read_tx() as tx:
+            rec_row = tx.fetchone(
+                "SELECT status, rollback_sha, pending_merge_id FROM tasks WHERE task_id = ?",
+                (tid4,),
+            )
+        assert rec_row is not None
+        assert rec_row["status"] == "done"
+        assert rec_row["rollback_sha"] == real_merge_sha
+        assert rec_row["pending_merge_id"] is None
+
+        # 5. Idempotent 1-click [Undo] works even while Company is PAUSED (while submit fails)!
+        await svc.pause_company(reason="Reviewing merges")
+        with pytest.raises(PausedError):
+            await gate.submit_from_worker(
+                session_id=sid4,
+                task_id=tid4,
+                clone_dir=clone4,
+                summary="blocked",
+                expected_update_seq=0,
+            )
+        undo1 = await gate.undo_task_merge(task_id=tid4, reason="revert recovered")
+        assert undo1["already_undone"] is False
+        undo2 = await gate.undo_task_merge(task_id=tid4, reason="repeat")
+        assert undo2["already_undone"] is True
+        assert undo2["reverted_sha"] == undo1["reverted_sha"]
+
+        with pytest.raises(ValidationError):
+            await svc.edit_protected_file(
+                rel_path=".sourdough/checks.json", content="{bad json", message="broken"
+            )
+    finally:
+        db.close()
