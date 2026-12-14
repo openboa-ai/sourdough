@@ -95,7 +95,7 @@ async def test_containment_host_sandbox_and_oci_argv(tmp_path: pathlib.Path) -> 
         assert exec_ok.exit_code == 0
         assert "exec-ok" in exec_ok.stdout
 
-        # Reading AND writing <company_dir>/vault.key MUST fail!
+        # Reading, writing, stat'ing <company_dir>/vault.key AND listing <company_dir> MUST fail!
         denied_r = await provider.run_airgapped_command(
             work_dir=work_dir,
             command=(sys.executable, "-c", f"open({str(secret_file)!r}).read()"),
@@ -108,6 +108,30 @@ async def test_containment_host_sandbox_and_oci_argv(tmp_path: pathlib.Path) -> 
             timeout_seconds=15,
         )
         assert denied_w.exit_code != 0
+        denied_stat = await provider.run_airgapped_command(
+            work_dir=work_dir,
+            command=(sys.executable, "-c", f"import os; os.stat({str(secret_file)!r})"),
+            timeout_seconds=15,
+        )
+        assert denied_stat.exit_code != 0
+        if sys.platform == "darwin":
+            denied_ls = await provider.run_airgapped_command(
+                work_dir=work_dir,
+                command=(sys.executable, "-c", f"import os; os.listdir({str(company_dir)!r})"),
+                timeout_seconds=15,
+            )
+            assert denied_ls.exit_code != 0
+        # Ancestor metadata canonicalize inside work_dir succeeds on macOS & Linux.
+        canon_ok = await provider.run_airgapped_command(
+            work_dir=work_dir,
+            command=(
+                sys.executable,
+                "-c",
+                f"import pathlib; print(pathlib.Path({str(work_dir)!r}).resolve())",
+            ),
+            timeout_seconds=15,
+        )
+        assert canon_ok.exit_code == 0
         assert secret_file.read_text(encoding="utf-8") == "SECRET_KEY_BYTES"
 
         with pytest.raises(ForbiddenError):
@@ -117,6 +141,37 @@ async def test_containment_host_sandbox_and_oci_argv(tmp_path: pathlib.Path) -> 
         with pytest.raises(ForbiddenError):
             provider.wrap_command(
                 work_dir=tmp_path, command=("true",), allow_network=False, writable=True
+            )
+        rw_home = tmp_path / "ephemeral_rw"
+        rw_home.mkdir()
+        (rw_home / "seed.txt").write_text("seed-ok", encoding="utf-8")
+        rw_wrapped = provider.wrap_command(
+            work_dir=work_dir,
+            command=(
+                sys.executable,
+                "-c",
+                (
+                    f"import pathlib; p=pathlib.Path({str(rw_home)!r}); "
+                    "assert (p/'seed.txt').read_text()=='seed-ok'; "
+                    "(p/'out.txt').write_text('rw-ok')"
+                ),
+            ),
+            allow_network=False,
+            writable=True,
+            extra_rw_paths=(rw_home,),
+        )
+        rw_res = await _exec_bounded(
+            rw_wrapped, cwd=work_dir, env=_clean_env(None), timeout_seconds=15
+        )
+        assert rw_res.exit_code == 0
+        assert (rw_home / "out.txt").read_text(encoding="utf-8") == "rw-ok"
+        with pytest.raises(ForbiddenError):
+            provider.wrap_command(
+                work_dir=work_dir,
+                command=("true",),
+                allow_network=False,
+                writable=True,
+                extra_rw_paths=(company_dir,),
             )
         with pytest.raises(ValidationError):
             await provider.run_airgapped_command(
