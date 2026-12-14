@@ -14,6 +14,7 @@ import tempfile
 import urllib.parse
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Final, Protocol
 
 from sourdough.boundary.llm_proxy import DEFAULT_MODEL_RATES, compute_token_cost_micros
@@ -196,33 +197,94 @@ def _session_scrubber(base: SecretScrubber, request: WorkerSessionRequest) -> Ca
     return _scrub
 
 
+def _parse_usd_micros(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        dec = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    if not dec.is_finite() or dec < 0:
+        return None
+    return int((dec * Decimal(1_000_000)).to_integral_value(rounding=ROUND_HALF_UP))
+
+
 class _UsageAccumulator:
-    """O(1)-memory streaming JSONL usage and summary accumulator across codex/claude/gemini."""
+    """O(1)-memory streaming JSONL usage, per-request cost, and summary accumulator."""
 
     __slots__ = (
         "_delta_parts",
+        "_last_claude_cost",
+        "_last_claude_msg_id",
+        "_last_claude_tokens",
+        "_model",
+        "_rate_cards",
+        "_saw_request_usage",
         "cache_creation_1h_tokens",
         "cache_creation_tokens",
         "cached_tokens",
+        "cost_micros",
+        "cost_unknown",
         "harness",
         "input_tokens",
         "last_summary",
         "output_tokens",
+        "reported_cost_micros",
         "saw_usage",
     )
 
-    def __init__(self, harness: HarnessKind) -> None:
+    def __init__(
+        self,
+        harness: HarnessKind,
+        *,
+        model: str = "",
+        rate_cards: Mapping[str, ModelRate] | None = None,
+    ) -> None:
         self.harness = harness
+        self._model = model
+        self._rate_cards: Mapping[str, ModelRate] = (
+            rate_cards if rate_cards is not None else DEFAULT_MODEL_RATES
+        )
         self.input_tokens = 0
         self.cached_tokens = 0
         self.cache_creation_tokens = 0
         self.cache_creation_1h_tokens = 0
         self.output_tokens = 0
+        self.cost_micros = 0
+        self.cost_unknown = False
+        self.reported_cost_micros: int | None = None
         self.saw_usage = False
+        self._saw_request_usage = False
+        self._last_claude_msg_id: str | None = None
+        self._last_claude_cost = 0
+        self._last_claude_tokens: tuple[int, int, int, int, int] = (0, 0, 0, 0, 0)
         self.last_summary = ""
         self._delta_parts: list[str] = []
 
-    def _apply_claude_usage(self, usage: dict[str, object], *, replace_totals: bool) -> None:
+    def _price_step(self, *, inp: int, cached: int, cw: int, cw1h: int, out: int) -> int:
+        if not self._model:
+            return 0
+        try:
+            return compute_token_cost_micros(
+                model=self._model,
+                input_tokens=inp,
+                cached_input_tokens=cached,
+                cache_creation_input_tokens=cw,
+                cache_creation_1h_input_tokens=cw1h,
+                output_tokens=out,
+                rate_cards=self._rate_cards,
+            )
+        except PolicyDeniedError:
+            self.cost_unknown = True
+            return 0
+
+    def _apply_claude_usage(
+        self,
+        usage: dict[str, object],
+        *,
+        replace_totals: bool,
+        msg_id: str | None = None,
+    ) -> None:
         u_in = _nonneg_int(usage.get("input_tokens"))
         c_read = _nonneg_int(usage.get("cache_read_input_tokens"))
         c_write = _nonneg_int(usage.get("cache_creation_input_tokens"))
@@ -245,22 +307,49 @@ class _UsageAccumulator:
             return
         self.saw_usage = True
         total_in = (u_in or 0) + (c_read or 0) + c_write_total
+        r_read, r_out = c_read or 0, u_out or 0
         if replace_totals:
             self.input_tokens = total_in
-            self.cached_tokens = c_read or 0
+            self.cached_tokens = r_read
             self.cache_creation_tokens = c_write_total
             self.cache_creation_1h_tokens = c_write_1h
-            self.output_tokens = u_out or 0
-        else:
-            self.input_tokens += total_in
-            self.cached_tokens += c_read or 0
-            self.cache_creation_tokens += c_write_total
-            self.cache_creation_1h_tokens += c_write_1h
-            self.output_tokens += u_out or 0
+            self.output_tokens = r_out
+            if not self._saw_request_usage:
+                self.cost_micros = self._price_step(
+                    inp=total_in, cached=r_read, cw=c_write_total, cw1h=c_write_1h, out=r_out
+                )
+            return
+        self._saw_request_usage = True
+        if msg_id is not None and msg_id == self._last_claude_msg_id:
+            p_in, p_rd, p_cw, p_1h, p_out = self._last_claude_tokens
+            self.input_tokens -= p_in
+            self.cached_tokens -= p_rd
+            self.cache_creation_tokens -= p_cw
+            self.cache_creation_1h_tokens -= p_1h
+            self.output_tokens -= p_out
+            self.cost_micros -= self._last_claude_cost
+        step_cost = self._price_step(
+            inp=total_in, cached=r_read, cw=c_write_total, cw1h=c_write_1h, out=r_out
+        )
+        self.input_tokens += total_in
+        self.cached_tokens += r_read
+        self.cache_creation_tokens += c_write_total
+        self.cache_creation_1h_tokens += c_write_1h
+        self.output_tokens += r_out
+        self.cost_micros += step_cost
+        self._last_claude_msg_id = msg_id
+        self._last_claude_tokens = (total_in, r_read, c_write_total, c_write_1h, r_out)
+        self._last_claude_cost = step_cost
 
-    def _apply_usage(self, usage: dict[str, object], *, replace_totals: bool = False) -> None:
+    def _apply_usage(
+        self,
+        usage: dict[str, object],
+        *,
+        replace_totals: bool = False,
+        msg_id: str | None = None,
+    ) -> None:
         if self.harness == "claude":
-            self._apply_claude_usage(usage, replace_totals=replace_totals)
+            self._apply_claude_usage(usage, replace_totals=replace_totals, msg_id=msg_id)
             return
         raw_in = (
             usage.get("input_tokens") if "input_tokens" in usage else usage.get("prompt_tokens")
@@ -284,12 +373,23 @@ class _UsageAccumulator:
             return
         self.saw_usage = True
         t_in = inp or 0
+        t_cached = min(cached or 0, t_in)
+        t_out = (out or 0) + (thoughts or 0)
+        if replace_totals:
+            self.input_tokens, self.cached_tokens, self.output_tokens = t_in, t_cached, t_out
+            if not self._saw_request_usage:
+                self.cost_micros = self._price_step(
+                    inp=t_in, cached=t_cached, cw=0, cw1h=0, out=t_out
+                )
+            return
+        self._saw_request_usage = True
         self.input_tokens += t_in
-        self.cached_tokens += min(cached or 0, t_in)
-        self.output_tokens += (out or 0) + (thoughts or 0)
+        self.cached_tokens += t_cached
+        self.output_tokens += t_out
+        self.cost_micros += self._price_step(inp=t_in, cached=t_cached, cw=0, cw1h=0, out=t_out)
 
     def ingest_line(self, line: str) -> None:
-        """Safely parse one JSONL line and update running token counts and summary."""
+        """Safely parse one JSONL line and update running token counts, cost, and summary."""
         try:
             evt = json.loads(line)
         except json.JSONDecodeError, RecursionError, ValueError:
@@ -297,15 +397,21 @@ class _UsageAccumulator:
         if not isinstance(evt, dict):
             return
         evt_type = evt.get("type")
+        if self.harness == "claude" and evt_type == "result":
+            rep = _parse_usd_micros(evt.get("total_cost_usd"))
+            if rep is not None:
+                self.reported_cost_micros = rep
         usage = evt.get("usage") or evt.get("stats")
         if isinstance(usage, dict):
-            self._apply_usage(
-                usage, replace_totals=(self.harness == "claude" and evt_type == "result")
-            )
+            is_final_totals = evt_type == "result" and self.harness in {"claude", "gemini"}
+            self._apply_usage(usage, replace_totals=is_final_totals)
         elif isinstance(evt.get("message"), dict):
-            msg_u = evt["message"].get("usage")
+            msg = evt["message"]
+            msg_u = msg.get("usage")
+            raw_id = msg.get("id")
+            msg_id = raw_id if isinstance(raw_id, str) and raw_id else None
             if isinstance(msg_u, dict):
-                self._apply_usage(msg_u)
+                self._apply_usage(msg_u, msg_id=msg_id)
         self._extract_summary(evt)
 
     def _ingest_assistant_message(self, evt: dict[str, object]) -> None:
@@ -614,11 +720,12 @@ class SubprocessHarnessWorker:
         if cname is not None and self._oci_sandbox is not None:
             with contextlib.suppress(OSError, TimeoutError, ValidationError, InvariantError):
                 await self._oci_sandbox.kill_container(cname)
-        if proc is not None and proc.returncode is None:
+        if proc is not None:
             with contextlib.suppress(ProcessLookupError, OSError):
                 os.killpg(proc.pid, signal.SIGKILL)
-            with contextlib.suppress(TimeoutError, OSError):
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            if proc.returncode is None:
+                with contextlib.suppress(TimeoutError, OSError):
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
 
     async def run_session(self, request: WorkerSessionRequest) -> WorkerSessionResult:
         """Spawn native harness with stdin prompt, stream scrubbed logs, enforce timeout & reap."""
@@ -630,7 +737,7 @@ class SubprocessHarnessWorker:
                 exit_code=-9, summary="Session killed before launch.", killed=True
             )
         temp_files: list[pathlib.Path] = []
-        acc = _UsageAccumulator(request.harness)
+        acc = _UsageAccumulator(request.harness, model=request.model, rate_cards=self._rate_cards)
         proc: asyncio.subprocess.Process | None = None
         cname: str | None = None
         timed_out = False
@@ -691,7 +798,6 @@ class SubprocessHarnessWorker:
                 with contextlib.suppress(OSError):
                     tmp.unlink(missing_ok=True)
         return self._finalize_result(
-            request=request,
             proc=proc,
             acc=acc,
             scrub=scrub,
@@ -703,7 +809,6 @@ class SubprocessHarnessWorker:
     def _finalize_result(
         self,
         *,
-        request: WorkerSessionRequest,
         proc: asyncio.subprocess.Process | None,
         acc: _UsageAccumulator,
         scrub: Callable[[str], str],
@@ -713,21 +818,10 @@ class SubprocessHarnessWorker:
     ) -> WorkerSessionResult:
         cost: int | None = None
         basis: CostBasis = "unknown_killed"
-        if acc.saw_usage:
-            try:
-                cost = compute_token_cost_micros(
-                    model=request.model,
-                    input_tokens=acc.input_tokens,
-                    cached_input_tokens=acc.cached_tokens,
-                    cache_creation_input_tokens=acc.cache_creation_tokens,
-                    cache_creation_1h_input_tokens=acc.cache_creation_1h_tokens,
-                    output_tokens=acc.output_tokens,
-                    rate_cards=self._rate_cards,
-                )
-                basis = "harness_reported"
-            except PolicyDeniedError:
-                cost = None
-                basis = "unknown_killed"
+        if acc.reported_cost_micros is not None:
+            cost, basis = acc.reported_cost_micros, "harness_reported"
+        elif acc.saw_usage and not acc.cost_unknown:
+            cost, basis = acc.cost_micros, "harness_reported"
         exit_code = (
             -9 if killed else (proc.returncode if proc and proc.returncode is not None else -1)
         )
@@ -752,7 +846,7 @@ class SubprocessHarnessWorker:
             with contextlib.suppress(OSError, TimeoutError, ValidationError, InvariantError):
                 await self._oci_sandbox.kill_container(cname)
         proc = self._active_procs.get(session_id)
-        if proc is not None and proc.returncode is None:
+        if proc is not None:
             with contextlib.suppress(ProcessLookupError, OSError):
                 os.killpg(proc.pid, signal.SIGKILL)
 

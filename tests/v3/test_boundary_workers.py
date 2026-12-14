@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import shutil
 import sys
 from typing import TYPE_CHECKING
 
@@ -26,7 +28,9 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 
-async def test_subprocess_worker_hardening_and_scripted_worker(tmp_path: pathlib.Path) -> None:
+async def test_subprocess_worker_hardening_and_scripted_worker(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     clone_dir = tmp_path / "clone"
     clone_dir.mkdir()
     secret_val = "sk-" + "live-secret-token-999999999999"
@@ -186,6 +190,10 @@ async def test_subprocess_worker_hardening_and_scripted_worker(tmp_path: pathlib
 
     comp_dir = tmp_path / "company"
     comp_dir.mkdir()
+    if sys.platform != "darwin" and shutil.which("bwrap") is None:
+        monkeypatch.setattr(
+            shutil, "which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else None
+        )
     host_sb = HostOsSandboxProvider(company_dir=comp_dir, is_production=False)
     c_tfiles: list[pathlib.Path] = []
     c_req = WorkerSessionRequest(
@@ -229,7 +237,7 @@ async def test_subprocess_worker_hardening_and_scripted_worker(tmp_path: pathlib
     )
     assert g_acc.last_summary == "The answer is 42."
 
-    c_acc = _UsageAccumulator("claude")
+    c_acc = _UsageAccumulator("claude", model="claude-sonnet-4-6")
     c_acc.ingest_line(
         json.dumps(
             {
@@ -244,6 +252,7 @@ async def test_subprocess_worker_hardening_and_scripted_worker(tmp_path: pathlib
         )
     )
     assert c_acc.cache_creation_1h_tokens == 10_000
+    assert c_acc.cost_micros == 60_000
     assert (
         compute_token_cost_micros(
             model="claude-sonnet-4-6",
@@ -255,3 +264,164 @@ async def test_subprocess_worker_hardening_and_scripted_worker(tmp_path: pathlib
         )
         == 60_000
     )
+
+
+async def test_surviving_child_killed_and_per_request_long_context_pricing(
+    tmp_path: pathlib.Path,
+) -> None:
+    # 1. Per-request long-context pricing: 2 x 150k input on claude-sonnet-4-5 = 930k micros,
+    # NOT 1,845k micros; duplicate msg_id blocks are deduplicated; total_cost_usd respected.
+    c_multi = _UsageAccumulator("claude", model="claude-sonnet-4-5")
+    c_multi.ingest_line(
+        json.dumps(
+            {
+                "type": "assistant",
+                "message": {
+                    "id": "msg_1",
+                    "usage": {"input_tokens": 150_000, "output_tokens": 200},
+                },
+            }
+        )
+    )
+    c_multi.ingest_line(
+        json.dumps(
+            {
+                "type": "assistant",
+                "message": {
+                    "id": "msg_1",
+                    "usage": {"input_tokens": 150_000, "output_tokens": 1_000},
+                },
+            }
+        )
+    )
+    c_multi.ingest_line(
+        json.dumps(
+            {
+                "type": "assistant",
+                "message": {
+                    "id": "msg_2",
+                    "usage": {"input_tokens": 150_000, "output_tokens": 1_000},
+                },
+            }
+        )
+    )
+    c_multi.ingest_line(
+        json.dumps(
+            {
+                "type": "result",
+                "usage": {"input_tokens": 300_000, "output_tokens": 2_000},
+            }
+        )
+    )
+    assert c_multi.input_tokens == 300_000
+    assert c_multi.output_tokens == 2_000
+    assert c_multi.cost_micros == 930_000
+
+    c_usd = _UsageAccumulator("claude", model="claude-sonnet-4-5")
+    c_usd.ingest_line(
+        json.dumps(
+            {
+                "type": "result",
+                "total_cost_usd": 0.93,
+                "usage": {"input_tokens": 300_000, "output_tokens": 2_000},
+            }
+        )
+    )
+    assert c_usd.reported_cost_micros == 930_000
+
+    # Codex multi-turn long-context threshold (gpt-5.4 threshold=272k): 2 x 200k priced standard.
+    single_cost = compute_token_cost_micros(
+        model="gpt-5.4", input_tokens=200_000, cached_input_tokens=0, output_tokens=1_000
+    )
+    codex_acc = _UsageAccumulator("codex", model="gpt-5.4")
+    for _ in range(2):
+        codex_acc.ingest_line(
+            json.dumps(
+                {
+                    "type": "turn.completed",
+                    "usage": {"input_tokens": 200_000, "output_tokens": 1_000},
+                }
+            )
+        )
+    assert codex_acc.input_tokens == 400_000
+    assert codex_acc.cost_micros == 2 * single_cost
+
+    # 2. Exited parent + surviving child holding stdout: both timeout and kill_session reap PGID.
+    clone_dir = tmp_path / "clone_pg"
+    clone_dir.mkdir()
+    pid_file = tmp_path / "child.pid"
+
+    class _OrphanChildSandbox:
+        def wrap_command(
+            self,
+            *,
+            work_dir: pathlib.Path,
+            command: Sequence[str],
+            allow_network: bool,
+            writable: bool,
+            extra_ro_paths: Sequence[pathlib.Path] = (),
+        ) -> list[str]:
+            _ = (work_dir, command, allow_network, writable, extra_ro_paths)
+            code = (
+                "import os, pathlib, subprocess, sys; "
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8'); "
+                "os._exit(0)"
+            )
+            return [sys.executable, "-c", code]
+
+    worker = SubprocessHarnessWorker(scrubber=SecretScrubber(), host_sandbox=_OrphanChildSandbox())
+    base_req = WorkerSessionRequest(
+        session_id="ses_pg_timeout",
+        task_id="tsk_1",
+        agent_id="agt_1",
+        harness="codex",
+        model="gpt-5.6-luna",
+        mode="standard",
+        clone_dir=str(clone_dir),
+        log_path=str(tmp_path / "pg_to.jsonl"),
+        prompt="hi",
+        mcp_url="http://127.0.0.1:4311/mcp",
+        mcp_token="a" * 64,
+        allowed_mcp_tools=("sourdough_submit",),
+        timeout_seconds=1,
+    )
+    res_to = await worker.run_session(base_req)
+    assert res_to.timed_out is True
+    assert res_to.killed is True
+    child_pid_to = int(pid_file.read_text(encoding="utf-8"))
+    await asyncio.sleep(0.1)
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid_to, 0)
+
+    pid_file.unlink()
+    kill_req = WorkerSessionRequest(
+        session_id="ses_pg_kill",
+        task_id="tsk_1",
+        agent_id="agt_1",
+        harness="codex",
+        model="gpt-5.6-luna",
+        mode="standard",
+        clone_dir=str(clone_dir),
+        log_path=str(tmp_path / "pg_kill.jsonl"),
+        prompt="hi",
+        mcp_url="http://127.0.0.1:4311/mcp",
+        mcp_token="a" * 64,
+        allowed_mcp_tools=("sourdough_submit",),
+        timeout_seconds=15,
+    )
+    run_task = asyncio.create_task(worker.run_session(kill_req))
+    for _ in range(40):
+        if pid_file.exists():
+            break
+        await asyncio.sleep(0.05)
+    assert pid_file.exists()
+    child_pid_kill = int(pid_file.read_text(encoding="utf-8"))
+    await asyncio.sleep(0.1)  # Give leader time to exit while child keeps stdout open.
+    await worker.kill_session("ses_pg_kill")
+    res_kill = await asyncio.wait_for(run_task, timeout=5.0)
+    assert res_kill.killed is True
+    assert res_kill.exit_code == -9
+    await asyncio.sleep(0.1)
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid_kill, 0)
