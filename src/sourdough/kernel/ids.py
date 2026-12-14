@@ -9,10 +9,12 @@ import re
 import threading
 import time
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+
+    from sourdough.kernel.clock import Clock
 
 EntityKind = Literal[
     "company",
@@ -51,21 +53,42 @@ _UUID_HEX_RE: Final[re.Pattern[str]] = re.compile(
 _MAX_UUID7_MS: Final[int] = (1 << 48) - 1
 
 
-class _Uuid7Generator:
-    """Thread-safe monotonic RFC 9562 UUIDv7 sequence generator."""
+def _encode_uuidv7(ms: int, seq: int) -> str:
+    rand_b = int.from_bytes(os.urandom(8), "big") & ((1 << 62) - 1)
+    value = (ms << 80) | (0x7 << 76) | (seq << 64) | (0x2 << 62) | rand_b
+    raw = f"{value:032x}"
+    return f"{raw[0:8]}-{raw[8:12]}-{raw[12:16]}-{raw[16:20]}-{raw[20:32]}"
 
-    __slots__ = ("_last_ms", "_last_seq", "_lock")
 
-    def __init__(self) -> None:
+class IdGenerator(Protocol):
+    """Injected canonical identifier generator owned by service instances."""
+
+    def new_id(self, kind: EntityKind) -> str:
+        """Return a canonical `<prefix>_<uuidv7>` identifier for `kind`."""
+
+
+class Uuid7IdGenerator:
+    """Thread-safe monotonic RFC 9562 UUIDv7 generator owned by an injected service instance."""
+
+    __slots__ = ("_clock", "_last_ms", "_last_seq", "_lock")
+
+    def __init__(self, clock: Clock | None = None) -> None:
+        """Initialize generator optionally bound to an injected deterministic `Clock`."""
+        self._clock = clock
         self._lock = threading.Lock()
         self._last_ms = 0
         self._last_seq = 0
 
-    def next_ms_and_seq(self) -> tuple[int, int]:
-        """Allocate a strictly monotonic `(timestamp_ms, sequence)` pair."""
+    def _current_ms(self) -> int:
+        if self._clock is not None:
+            return int(self._clock.now_utc().timestamp() * 1000)
+        return time.time_ns() // 1_000_000
+
+    def generate_uuidv7(self) -> str:
+        """Allocate one strictly monotonic RFC 9562 UUIDv7 string."""
         rand_seed = int.from_bytes(os.urandom(2), "big") & 0x7FF
         with self._lock:
-            ms = time.time_ns() // 1_000_000
+            ms = self._current_ms()
             if ms <= self._last_ms:
                 ms = self._last_ms
                 self._last_seq = (self._last_seq + 1) & 0xFFF
@@ -76,30 +99,27 @@ class _Uuid7Generator:
             if ms > _MAX_UUID7_MS:
                 raise OverflowError("UUIDv7 48-bit millisecond timestamp exhausted.")
             self._last_ms = ms
-            return ms, self._last_seq
+            return _encode_uuidv7(ms, self._last_seq)
 
-
-_DEFAULT_GENERATOR: Final[_Uuid7Generator] = _Uuid7Generator()
+    def new_id(self, kind: EntityKind) -> str:
+        """Generate a strictly monotonic `<prefix>_<uuidv7>` identifier for `kind`."""
+        return f"{ENTITY_PREFIXES[kind]}_{self.generate_uuidv7()}"
 
 
 def generate_uuidv7_str(*, timestamp_ms: int | None = None) -> str:
-    """Generate a thread-safe monotonic RFC 9562 UUIDv7 string."""
+    """Generate a stateless RFC 9562 UUIDv7 string with zero module-global mutable state."""
     if timestamp_ms is not None:
         if isinstance(timestamp_ms, bool) or not (0 <= timestamp_ms <= _MAX_UUID7_MS):
             raise ValueError(f"timestamp_ms must be in 0..{_MAX_UUID7_MS}, got {timestamp_ms!r}.")
         ms = timestamp_ms
-        seq = int.from_bytes(os.urandom(2), "big") & 0xFFF
     else:
-        ms, seq = _DEFAULT_GENERATOR.next_ms_and_seq()
-
-    rand_b = int.from_bytes(os.urandom(8), "big") & ((1 << 62) - 1)
-    value = (ms << 80) | (0x7 << 76) | (seq << 64) | (0x2 << 62) | rand_b
-    raw = f"{value:032x}"
-    return f"{raw[0:8]}-{raw[8:12]}-{raw[12:16]}-{raw[16:20]}-{raw[20:32]}"
+        ms = time.time_ns() // 1_000_000
+    seq = int.from_bytes(os.urandom(2), "big") & 0xFFF
+    return _encode_uuidv7(ms, seq)
 
 
 def new_id(kind: EntityKind, *, timestamp_ms: int | None = None) -> str:
-    """Generate a canonical `<prefix>_<uuidv7>` identifier for a first-class entity."""
+    """Generate a stateless canonical `<prefix>_<uuidv7>` identifier for `kind`."""
     return f"{ENTITY_PREFIXES[kind]}_{generate_uuidv7_str(timestamp_ms=timestamp_ms)}"
 
 

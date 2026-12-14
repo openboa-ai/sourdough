@@ -18,6 +18,7 @@ from sourdough.kernel.clock import (
 from sourdough.kernel.errors import ValidationError
 from sourdough.kernel.ids import (
     ENTITY_PREFIXES,
+    Uuid7IdGenerator,
     canonical_json_sha256,
     is_valid_id,
     is_valid_slug,
@@ -45,12 +46,13 @@ def test_ids_and_clock_invariants() -> None:
         assert is_valid_id(generated, kind)
         assert not is_valid_id("bad_id", kind)
 
-    assert new_id("task") < new_id("task")
+    clock = FixedClock(datetime(2026, 6, 15, 12, 30, 0, tzinfo=UTC))
+    gen = Uuid7IdGenerator(clock)
+    assert gen.new_id("task") < gen.new_id("task")
     assert is_valid_slug("lead-quant-1")
     assert not is_valid_slug("Bad_Slug")
     assert canonical_json_sha256({"b": 1, "a": 2}) == canonical_json_sha256({"a": 2, "b": 1})
 
-    clock = FixedClock(datetime(2026, 6, 15, 12, 30, 0, tzinfo=UTC))
     ts = now_utc_str(clock)
     assert is_canonical_utc_str(ts)
     assert ts == "2026-06-15T12:30:00.000000Z"
