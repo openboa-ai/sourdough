@@ -404,20 +404,44 @@ def _cleanup_temp_paths(
         shutil.rmtree(tdir, ignore_errors=True)
 
 
+def _stage_harness_home(
+    temp_dirs: list[pathlib.Path],
+    *,
+    prefix: str,
+    allow_host_auth: bool,
+    src_dir: pathlib.Path,
+    auth_files: tuple[str, ...],
+    dest_subdir: str = "",
+) -> str:
+    """Create a 0700 per-session harness home under /tmp, staging login creds only when allowed."""
+    home_dir = pathlib.Path(tempfile.mkdtemp(prefix=prefix, dir="/tmp"))
+    home_dir.chmod(0o700)
+    temp_dirs.append(home_dir)
+    target_dir = home_dir / dest_subdir if dest_subdir else home_dir
+    if dest_subdir:
+        target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if allow_host_auth:
+        for fname in auth_files:
+            src = src_dir / fname
+            if src.is_file() and not src.is_symlink():
+                with contextlib.suppress(OSError):
+                    dst = target_dir / fname
+                    dst.write_bytes(src.read_bytes())
+                    dst.chmod(0o600)
+    return str(home_dir)
+
+
 def _prepare_codex_home(temp_dirs: list[pathlib.Path], *, allow_host_auth: bool) -> str:
     """Create a 0700 per-session CODEX_HOME under /tmp (never expose host auth in proxy mode)."""
-    codex_dir = pathlib.Path(tempfile.mkdtemp(prefix="sd-codex-home-", dir="/tmp"))
-    temp_dirs.append(codex_dir)
-    if allow_host_auth:
-        raw_home = os.environ.get("CODEX_HOME", "").strip()
-        src_home = pathlib.Path(raw_home) if raw_home else (pathlib.Path.home() / ".codex")
-        auth_src = src_home / "auth.json"
-        if auth_src.is_file():
-            with contextlib.suppress(OSError):
-                dst = codex_dir / "auth.json"
-                dst.write_bytes(auth_src.read_bytes())
-                dst.chmod(0o600)
-    return str(codex_dir)
+    raw_home = os.environ.get("CODEX_HOME", "").strip()
+    src_dir = pathlib.Path(raw_home) if raw_home else (pathlib.Path.home() / ".codex")
+    return _stage_harness_home(
+        temp_dirs,
+        prefix="sd-codex-home-",
+        allow_host_auth=allow_host_auth,
+        src_dir=src_dir,
+        auth_files=("auth.json",),
+    )
 
 
 def _write_sandbox_json(
@@ -463,9 +487,20 @@ def _build_claude_argv(
     for_oci: bool,
     temp_files: list[pathlib.Path],
     temp_dirs: list[pathlib.Path] | None,
+    extra_env_out: dict[str, str],
     ro_mounts_out: list[tuple[pathlib.Path, str]] | None,
 ) -> list[str]:
     binary = "claude" if for_oci else (shutil.which("claude") or "claude")
+    if not for_oci and temp_dirs is not None:
+        raw_cfg = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+        src_dir = pathlib.Path(raw_cfg) if raw_cfg else (pathlib.Path.home() / ".claude")
+        extra_env_out["CLAUDE_CONFIG_DIR"] = _stage_harness_home(
+            temp_dirs,
+            prefix="sd-claude-home-",
+            allow_host_auth=(request.llm_proxy_url is None),
+            src_dir=src_dir,
+            auth_files=(".credentials.json", "credentials.json"),
+        )
     cfg = _write_sandbox_json(
         {
             "mcpServers": {
@@ -516,6 +551,19 @@ def _build_gemini_argv(
     ro_mounts_out: list[tuple[pathlib.Path, str]] | None,
 ) -> list[str]:
     binary = "gemini" if for_oci else (shutil.which("gemini") or "gemini")
+    if not for_oci and temp_dirs is not None:
+        raw_home = os.environ.get("GEMINI_CLI_HOME", "").strip()
+        src_dir = (
+            (pathlib.Path(raw_home) / ".gemini") if raw_home else (pathlib.Path.home() / ".gemini")
+        )
+        extra_env_out["GEMINI_CLI_HOME"] = _stage_harness_home(
+            temp_dirs,
+            prefix="sd-gemini-home-",
+            allow_host_auth=(request.llm_proxy_url is None),
+            src_dir=src_dir,
+            auth_files=("oauth_creds.json", "google_accounts.json"),
+            dest_subdir=".gemini",
+        )
     server_cfg: dict[str, object] = {
         "httpUrl": request.mcp_url,
         "headers": {"Authorization": f"Bearer {request.mcp_token}"},
@@ -592,6 +640,7 @@ def build_harness_argv(
             for_oci=for_oci,
             temp_files=temp_files,
             temp_dirs=temp_dirs,
+            extra_env_out=extra_env_out,
             ro_mounts_out=ro_mounts_out,
         )
     if request.harness == "gemini":

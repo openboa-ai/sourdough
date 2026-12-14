@@ -309,6 +309,75 @@ async def test_subprocess_worker_hardening_and_scripted_worker(
         for td in (*c_oci_tdirs, *g_oci_tdirs):
             shutil.rmtree(td, ignore_errors=True)
 
+    # Host-mode Claude & Gemini stage local CLI login creds ONLY when llm_proxy_url is None.
+    fake_home = tmp_path / "host_home"
+    (fake_home / ".claude").mkdir(parents=True)
+    (fake_home / ".claude" / ".credentials.json").write_text('{"tok":"c"}', encoding="utf-8")
+    (fake_home / ".claude" / "settings.json").write_text('{"skip":true}', encoding="utf-8")
+    (fake_home / ".gemini").mkdir(parents=True)
+    (fake_home / ".gemini" / "oauth_creds.json").write_text('{"tok":"g"}', encoding="utf-8")
+    stage_tfiles: list[pathlib.Path] = []
+    stage_tdirs: list[pathlib.Path] = []
+    c_host_env: dict[str, str] = {}
+    g_host_env: dict[str, str] = {}
+    c_proxy_env: dict[str, str] = {}
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(pathlib.Path, "home", classmethod(lambda _cls: fake_home))
+            mp.delenv("CLAUDE_CONFIG_DIR", raising=False)
+            mp.delenv("GEMINI_CLI_HOME", raising=False)
+            build_harness_argv(
+                c_req,
+                for_oci=False,
+                temp_files=stage_tfiles,
+                temp_dirs=stage_tdirs,
+                extra_env_out=c_host_env,
+            )
+            build_harness_argv(
+                g_req,
+                for_oci=False,
+                temp_files=stage_tfiles,
+                temp_dirs=stage_tdirs,
+                extra_env_out=g_host_env,
+            )
+            c_proxy_req = WorkerSessionRequest(
+                session_id="ses_cp",
+                task_id="tsk_1",
+                agent_id="agt_1",
+                harness="claude",
+                model="claude-sonnet-4-6",
+                mode="standard",
+                clone_dir=str(clone_dir),
+                log_path=str(tmp_path / "cp.jsonl"),
+                prompt="hello",
+                mcp_url="http://127.0.0.1:4311/mcp",
+                mcp_token="f" * 64,
+                llm_proxy_url="http://127.0.0.1:4311/llm-proxy",
+                llm_proxy_token="a" * 64,
+                allowed_mcp_tools=("sourdough_submit",),
+                timeout_seconds=10,
+            )
+            build_harness_argv(
+                c_proxy_req,
+                for_oci=False,
+                temp_files=stage_tfiles,
+                temp_dirs=stage_tdirs,
+                extra_env_out=c_proxy_env,
+            )
+        c_staged = pathlib.Path(c_host_env["CLAUDE_CONFIG_DIR"])
+        assert (c_staged / ".credentials.json").read_text(encoding="utf-8") == '{"tok":"c"}'
+        assert not (c_staged / "settings.json").exists()
+        g_staged = pathlib.Path(g_host_env["GEMINI_CLI_HOME"])
+        assert (g_staged / ".gemini" / "oauth_creds.json").read_text(
+            encoding="utf-8"
+        ) == '{"tok":"g"}'
+        assert not (pathlib.Path(c_proxy_env["CLAUDE_CONFIG_DIR"]) / ".credentials.json").exists()
+    finally:
+        for tf in stage_tfiles:
+            tf.unlink(missing_ok=True)
+        for td in stage_tdirs:
+            shutil.rmtree(td, ignore_errors=True)
+
     g_acc = _UsageAccumulator("gemini")
     g_acc.ingest_line(
         json.dumps(

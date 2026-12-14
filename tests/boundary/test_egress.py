@@ -685,6 +685,30 @@ async def test_egress_real_https_sni_and_ipv4_fallback(tmp_path: pathlib.Path) -
             )
             assert mcp_tls.outcome == "succeeded"
             assert "SPY=500" in mcp_tls.body_text
+
+        # Deferred eviction: evicting an in-use transport MUST NOT close it until released!
+        from sourdough.boundary.egress import PinnedTarget
+
+        t_first = PinnedTarget("https", "first.internal", 443, "93.184.216.34", "/", "")
+        closed_count = 0
+        with pytest.MonkeyPatch.context() as mp:
+            async with gw._borrow_transport(t_first) as active_tr:
+                orig_aclose = active_tr.aclose
+
+                async def _spy_aclose() -> None:
+                    nonlocal closed_count
+                    closed_count += 1
+                    await orig_aclose()
+
+                mp.setattr(active_tr, "aclose", _spy_aclose)
+                for idx in range(66):
+                    other = PinnedTarget("https", f"h{idx}.internal", 443, "93.184.216.34", "/", "")
+                    async with gw._borrow_transport(other):
+                        pass
+                # Active transport was evicted from LRU cache yet stays open until released!
+                assert closed_count == 0
+                assert len(gw._transports) == 64
+            assert closed_count == 1
     finally:
         await gw.aclose()
         server.shutdown()

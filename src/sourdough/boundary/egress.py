@@ -714,6 +714,14 @@ async def _best_effort_mcp_delete(
             await client.delete(logical_url, headers=headers)
 
 
+@dataclass(slots=True)
+class _PooledTransport:
+    loop: asyncio.AbstractEventLoop
+    transport: httpx.AsyncHTTPTransport
+    refcount: int = 0
+    retired: bool = False
+
+
 class OutboundGateway:
     """Single server-side zero-secret chokepoint for SSRF-pinned connector egress."""
 
@@ -741,43 +749,66 @@ class OutboundGateway:
         self._max_response_bytes = max_response_bytes
         self._tls_verify = tls_verify
         self._pool_lock = threading.RLock()
-        self._transports: collections.OrderedDict[
-            tuple[int, str, str, int], tuple[asyncio.AbstractEventLoop, httpx.AsyncHTTPTransport]
-        ] = collections.OrderedDict()
+        self._transports: collections.OrderedDict[tuple[int, str, str, int], _PooledTransport] = (
+            collections.OrderedDict()
+        )
         self._dns_pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=8, thread_name_prefix="sourdough-dns"
         )
 
-    async def _acquire_transport(self, target: PinnedTarget) -> httpx.AsyncHTTPTransport:
-        """Return an isolated per-logical-host HTTP transport (zero cookie jar, strict SNI pool)."""
+    @contextlib.asynccontextmanager
+    async def _borrow_transport(
+        self, target: PinnedTarget
+    ) -> AsyncIterator[httpx.AsyncHTTPTransport]:
+        """Borrow a per-logical-host HTTP transport, deferring eviction close until refcount==0."""
         loop = asyncio.get_running_loop()
         key = (id(loop), target.scheme, target.host, target.port)
-        evicted: tuple[asyncio.AbstractEventLoop, httpx.AsyncHTTPTransport] | None = None
+        evicted_idle: _PooledTransport | None = None
         with self._pool_lock:
             entry = self._transports.get(key)
             if entry is not None:
                 self._transports.move_to_end(key)
-                return entry[1]
-            transport = httpx.AsyncHTTPTransport(verify=self._tls_verify, trust_env=False)
-            self._transports[key] = (loop, transport)
-            if len(self._transports) > _MAX_POOLED_TRANSPORTS:
-                _, evicted = self._transports.popitem(last=False)
-        if evicted is not None and evicted[0] is loop:
+            else:
+                entry = _PooledTransport(
+                    loop=loop,
+                    transport=httpx.AsyncHTTPTransport(verify=self._tls_verify, trust_env=False),
+                )
+                self._transports[key] = entry
+                if len(self._transports) > _MAX_POOLED_TRANSPORTS:
+                    _, evicted = self._transports.popitem(last=False)
+                    evicted.retired = True
+                    if evicted.refcount == 0:
+                        evicted_idle = evicted
+            entry.refcount += 1
+        if evicted_idle is not None and evicted_idle.loop is loop:
             with contextlib.suppress(RuntimeError, OSError):
-                await evicted[1].aclose()
-        return transport
+                await evicted_idle.transport.aclose()
+        try:
+            yield entry.transport
+        finally:
+            with self._pool_lock:
+                entry.refcount -= 1
+                close_now = entry.retired and entry.refcount == 0
+            if close_now and entry.loop is loop:
+                with contextlib.suppress(RuntimeError, OSError):
+                    await entry.transport.aclose()
 
     async def aclose(self) -> None:
-        """Close all per-host HTTP transports on this loop and shut down the DNS executor."""
+        """Close idle per-host HTTP transports on this loop (active ones close on release)."""
         try:
             loop = asyncio.get_running_loop()
+            to_close: list[_PooledTransport] = []
             with self._pool_lock:
                 entries = list(self._transports.values())
                 self._transports.clear()
-            for owner_loop, transport in entries:
-                if owner_loop is loop:
+                for entry in entries:
+                    entry.retired = True
+                    if entry.refcount == 0:
+                        to_close.append(entry)
+            for entry in to_close:
+                if entry.loop is loop:
                     with contextlib.suppress(RuntimeError, OSError):
-                        await transport.aclose()
+                        await entry.transport.aclose()
         finally:
             self.close()
 
@@ -930,9 +961,11 @@ class OutboundGateway:
         }
         if target.scheme == "https" and not _is_ip_literal(target.host):
             ext["sni_hostname"] = target.host
-        transport = await self._acquire_transport(target)
         try:
-            async with asyncio.timeout(self._http_timeout_seconds):
+            async with (
+                asyncio.timeout(self._http_timeout_seconds),
+                self._borrow_transport(target) as transport,
+            ):
                 for idx, ip_str in enumerate(candidates):
                     try:
                         return await self._send_pinned_http_once(
