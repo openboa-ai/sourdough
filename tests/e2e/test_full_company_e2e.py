@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import pathlib
+import subprocess
 import sys
 from typing import TYPE_CHECKING
 
@@ -475,10 +476,80 @@ async def _handle_trade_task(
     return WorkerSessionResult(exit_code=0, summary="Finished trade task")
 
 
+def _spawn_and_sigkill_running_session(company_dir: pathlib.Path) -> tuple[str, str]:
+    """Run a child SourdoughRuntime, let one session reach running + write WIP, then SIGKILL it."""
+    script = """
+import asyncio, pathlib, sys
+import httpx
+from sourdough.interface.server import build_runtime
+from sourdough.kernel.types import WorkerSessionRequest, WorkerSessionResult
+
+async def main() -> None:
+    cdir = pathlib.Path(sys.argv[1])
+    entered = asyncio.Event()
+
+    async def _hang(req: WorkerSessionRequest) -> WorkerSessionResult:
+        clone = pathlib.Path(req.clone_dir)
+        (clone / "src").mkdir(parents=True, exist_ok=True)
+        (clone / "src" / "wip_note.txt").write_text("wip-before-crash", encoding="utf-8")
+        entered.set()
+        await asyncio.Future()
+        return WorkerSessionResult(exit_code=0, summary="unreachable")
+
+    rt = build_runtime(
+        cdir,
+        control_url="http://127.0.0.1:4310",
+        worker_url="http://127.0.0.1:4311",
+        sandbox_mode="host",
+        allow_dev_loopback=True,
+        scripted_handler=_hang,
+    )
+    auth = {"Authorization": f"Bearer {rt.host_token}"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=rt.control_app), base_url="http://127.0.0.1:4310"
+    ) as ctrl:
+        t_row = (
+            await ctrl.post(
+                "/api/v1/tasks",
+                headers=auth,
+                json={"agent_slug": "ops", "title": "Crashable", "instructions": "Crashable"},
+            )
+        ).json()
+        tid = str(t_row["task_id"])
+        await rt.scheduler.tick_once()
+        await asyncio.wait_for(entered.wait(), timeout=10.0)
+        detail = (await ctrl.get(f"/api/v1/tasks/{tid}", headers=auth)).json()
+    sid = str(detail["sessions"][0]["session_id"])
+    sys.stdout.write(f"READY {tid} {sid}\\n")
+    sys.stdout.flush()
+    await asyncio.Future()
+
+asyncio.run(main())
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", script, str(company_dir)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        try:
+            assert proc.stdout is not None
+            line = proc.stdout.readline().strip()
+            assert line.startswith("READY "), (
+                f"Child crash fixture failed: {line!r} | "
+                f"stderr={proc.stderr.read() if proc.stderr else ''}"
+            )
+            _, tid, sid = line.split(" ", 2)
+        finally:
+            proc.kill()
+            proc.wait(timeout=10.0)
+    return tid, sid
+
+
 async def test_e2e_human_stops_financial_reconciliation_pause_and_crash_recovery(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Verify gated_merge, financial stop, unknown drop reconciliation, 0ms pause, and restart."""
+    """Verify gated_merge, financial stop, unknown drop reconciliation, 0ms pause, and SIGKILL."""
     cdir = tmp_path / "e2e_stops"
     venue = _LoopbackVenue()
     await venue.start()
@@ -486,8 +557,6 @@ async def test_e2e_human_stops_financial_reconciliation_pause_and_crash_recovery
     pause_gate = asyncio.Event()
     session_entered = asyncio.Event()
     captured_token: list[str] = []
-    crash_entered = asyncio.Event()
-    crash_restarted = False
 
     async def _handler(req: WorkerSessionRequest) -> WorkerSessionResult:
         work = work_box[0]
@@ -506,11 +575,6 @@ async def test_e2e_human_stops_financial_reconciliation_pause_and_crash_recovery
         if "Execute Trade" in req.prompt:
             return await _handle_trade_task(req, work=work, venue=venue)
         if "Crashable" in req.prompt:
-            if not crash_restarted:
-                (clone / "src").mkdir(parents=True, exist_ok=True)
-                (clone / "src" / "wip_note.txt").write_text("wip-before-crash", encoding="utf-8")
-                crash_entered.set()
-                await asyncio.Future()
             (clone / "src").mkdir(parents=True, exist_ok=True)
             (clone / "src" / "crashed_recovered.txt").write_text(
                 "crash-converged", encoding="utf-8"
@@ -718,32 +782,15 @@ async def test_e2e_human_stops_financial_reconciliation_pause_and_crash_recovery
         assert (await ctrl.get(f"/api/v1/tasks/{t_ps}", headers=auth)).json()["task"][
             "status"
         ] == "done"
-
-        # 4. Abrupt crash with live running session persisted on disk -> recover_on_startup!
-        t_cr = (
-            await ctrl.post(
-                "/api/v1/tasks",
-                headers=auth,
-                json={"agent_slug": "ops", "title": "Crashable", "instructions": "Crashable"},
-            )
-        ).json()["task_id"]
-        await rt.scheduler.tick_once()
-        await asyncio.wait_for(crash_entered.wait(), timeout=5.0)
-        pre_crash = (await ctrl.get(f"/api/v1/tasks/{t_cr}", headers=auth)).json()
-        assert pre_crash["task"]["status"] == "running"
-        orphan_sid = str(pre_crash["sessions"][0]["session_id"])
-        assert pre_crash["sessions"][0]["status"] == "running"
     finally:
-        # Simulate abrupt process termination: close handles without settling running task/session.
-        for bg in list(rt.scheduler._active_tasks.values()):
-            bg.cancel()
         await ctrl.aclose()
         await work.aclose()
-        rt.egress.close()
-        rt.db.close()
+        await rt.shutdown()
+
+    # 4. Real OS-level SIGKILL of a child SourdoughRuntime mid-session -> recover_on_startup!
+    t_cr, orphan_sid = await asyncio.to_thread(_spawn_and_sigkill_running_session, cdir)
 
     # Boot brand-new SourdoughRuntime on same <company_dir> (`start == recover`), recover & finish!
-    crash_restarted = True
     rt2, ctrl2, work2, auth2 = await _build_clients(cdir, _handler)
     work_box[0] = work2
     try:
