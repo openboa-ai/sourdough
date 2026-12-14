@@ -62,7 +62,7 @@ _OCI_FORBIDDEN_NETS: Final[frozenset[str]] = frozenset({"host", "bridge", "defau
 
 
 def _clean_argv(command: Sequence[str]) -> list[str]:
-    if not command or not all(isinstance(a, str) and a and "\x00" not in a for a in command):
+    if not command or not all(isinstance(a, str) and "\x00" not in a for a in command):
         raise ValidationError("invalid_command", "Command must be a non-empty NUL-free argv list.")
     if not command[0].strip():
         raise ValidationError("invalid_command", "Command executable cannot be blank.")
@@ -320,6 +320,7 @@ class OciSandboxProvider:
             self._docker_bin,
             "run",
             "--rm",
+            "-i",
             "--init",
             "--log-driver=none",
             "--user",
@@ -454,6 +455,7 @@ class HostOsSandboxProvider:
         command: Sequence[str],
         allow_network: bool,
         writable: bool,
+        extra_ro_paths: Sequence[pathlib.Path] = (),
     ) -> list[str]:
         """Wrap `command` inside OS containment denying `<company_dir>`."""
         cmd = _clean_argv(command)
@@ -464,6 +466,18 @@ class HostOsSandboxProvider:
             raise ForbiddenError(
                 "invalid_work_dir", "work_dir cannot equal or enclose company_dir."
             )
+        safe_ro: list[pathlib.Path] = []
+        for raw_ro in extra_ro_paths:
+            ro = raw_ro.resolve()
+            if (
+                ro == self._company_dir
+                or self._company_dir.is_relative_to(ro)
+                or ro.is_relative_to(self._company_dir)
+            ):
+                raise ForbiddenError(
+                    "invalid_ro_path", "extra_ro_paths cannot overlap with company_dir."
+                )
+            safe_ro.append(ro)
         if self._backend == "sandbox-exec":
             profile = _build_macos_sbpl(
                 company_dir=self._company_dir,
@@ -496,6 +510,8 @@ class HostOsSandboxProvider:
             "--chdir",
             str(resolved),
         ]
+        for ro in safe_ro:
+            argv.extend(["--ro-bind", str(ro), str(ro)])
         if not allow_network:
             argv.append("--unshare-net")
         return [*argv, "--", *cmd]
