@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gzip
 import json
 import threading
@@ -11,16 +12,28 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING
 
 import pytest
+from pydantic import ValidationError as PydanticValidationError
 
 from sourdough.boundary.llm_proxy import (
+    DEFAULT_MODEL_RATES,
     LlmBudgetProxy,
     ProviderName,
+    ProxyStream,
     ProxyUsage,
+    _ModelRateSchema,
     compute_token_cost_micros,
+    extract_usage_counts,
     validate_inference_path,
 )
 from sourdough.boundary.secrets import REDACTED_TOKEN, LocalAesGcmSecretStore, SecretScrubber
-from sourdough.kernel.errors import AuthError, PolicyDeniedError, ValidationError
+from sourdough.kernel.errors import (
+    AuthError,
+    BadGatewayError,
+    GatewayTimeoutError,
+    PayloadTooLargeError,
+    PolicyDeniedError,
+    ValidationError,
+)
 
 if TYPE_CHECKING:
     import pathlib
@@ -48,6 +61,125 @@ def _anthropic_mock_sse(req: dict[str, object]) -> bytes:
         b'"cache_creation_input_tokens":400,"output_tokens":1}}}\n\n'
         b'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":500}}\n\n'
     )
+
+
+def _write_chunked_secret(handler: BaseHTTPRequestHandler) -> None:
+    handler.send_response(200)
+    handler.send_header("Content-Type", "application/json")
+    handler.end_headers()
+    pad = "x" * 9000
+    sk_val = "sk-proj-" + "supersecret1234567890abcdef"
+    pem_hdr = "-----BEGIN " + "PRIVATE KEY-----"
+    pem_ftr = "-----END " + "PRIVATE KEY-----"
+    leak = (
+        '{"pad":"'
+        + pad
+        + '","k":"'
+        + sk_val
+        + '","pem":"'
+        + pem_hdr
+        + "\\nMIIEvQIBADANBgkqhkiG9w0\\n"
+        + pem_ftr
+        + '","usage":{"input_tokens":10,"output_tokens":5}}'
+    ).encode()
+    for idx in range(0, len(leak), 4096):
+        handler.wfile.write(leak[idx : idx + 4096])
+        handler.wfile.flush()
+
+
+def _write_multi_frame_pem(handler: BaseHTTPRequestHandler) -> None:
+    pem_hdr = "-----BEGIN " + "RSA PRIVATE KEY-----"
+    pem_ftr = "-----END " + "RSA PRIVATE KEY-----"
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/event-stream")
+    handler.end_headers()
+    frames = (
+        f'data: {{"delta":"hi {pem_hdr}\\nMIIE_PART1_SECRET"}}\n\n',
+        'data: {"delta":"MIIE_PART2_BODY_SECRET"}\n\n',
+        f'data: {{"delta":"MIIE_PART3_SECRET\\n{pem_ftr} after_pem_ok"}}\n\n',
+        (
+            'data: {"type":"response.completed","response":'
+            '{"usage":{"input_tokens":40,"output_tokens":10}}}\n\n'
+        ),
+    )
+    for frame in frames:
+        handler.wfile.write(frame.encode("utf-8"))
+        handler.wfile.flush()
+
+
+def _write_stalled_json(handler: BaseHTTPRequestHandler) -> None:
+    payload = b'{"usage":{"input_tokens":2000,"output_tokens":100}}'
+    handler.send_response(200)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Content-Length", str(len(payload) + 10))
+    handler.end_headers()
+    handler.wfile.write(payload)
+    handler.wfile.flush()
+    time.sleep(1.5)
+
+
+def _write_coalesced_sse(handler: BaseHTTPRequestHandler) -> None:
+    # Single write containing BOTH a content frame AND a usage completion frame.
+    combined = (
+        b'data: {"delta":"first-frame-content"}\n\n'
+        b'data: {"type":"response.completed","response":{"usage":'
+        b'{"input_tokens":4000,"output_tokens":300}}}\n\n'
+    )
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/event-stream")
+    handler.send_header("Content-Length", str(len(combined)))
+    handler.end_headers()
+    handler.wfile.write(combined)
+    handler.wfile.flush()
+
+
+def _write_usage_free_sse(handler: BaseHTTPRequestHandler) -> None:
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/event-stream")
+    handler.end_headers()
+    handler.wfile.write(b'data: {"delta":"' + (b"hello world " * 40) + b'"}\n\n')
+    handler.wfile.flush()
+    time.sleep(1.5)
+
+
+def _write_openai_special(handler: BaseHTTPRequestHandler, req: dict[str, object]) -> bool:
+    if req.get("stream_ttfb"):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.end_headers()
+        handler.wfile.write(b'data: {"delta":"chunk-1"}\n\n')
+        handler.wfile.flush()
+        time.sleep(0.5)
+        handler.wfile.write(
+            b'data: {"type":"response.completed","response":{"usage":'
+            b'{"input_tokens":100,"output_tokens":50}}}\n\n'
+        )
+        handler.wfile.flush()
+        return True
+    if req.get("chunked_secret"):
+        _write_chunked_secret(handler)
+        return True
+    if req.get("multi_frame_pem"):
+        _write_multi_frame_pem(handler)
+        return True
+    if req.get("stalled_json"):
+        _write_stalled_json(handler)
+        return True
+    if req.get("coalesced_sse"):
+        _write_coalesced_sse(handler)
+        return True
+    if req.get("usage_free_sse"):
+        _write_usage_free_sse(handler)
+        return True
+    if req.get("slow_sse"):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.end_headers()
+        handler.wfile.write(b'data: {"usage":{"input_tokens":10000,"output_tokens":100}}\n\n')
+        handler.wfile.flush()
+        time.sleep(2.0)
+        return True
+    return False
 
 
 @pytest.fixture
@@ -126,38 +258,7 @@ def mock_llm_upstream() -> Iterator[tuple[str, list[dict[str, object]]]]:
                     self.end_headers()
                     self.wfile.write(arr)
                 return
-            if self.path == "/v1/responses" and req.get("openai_cache_write"):
-                cw_details = (
-                    {"ttl_30m_tokens": 0, "ttl_12h_tokens": 10_000}
-                    if req.get("openai_cache_write") == "12h"
-                    else {"ttl_30m_tokens": 10_000, "ttl_12h_tokens": 0}
-                )
-                cw_payload = json.dumps(
-                    {
-                        "usage": {
-                            "input_tokens": 10_000,
-                            "input_tokens_details": {
-                                "cached_tokens": 0,
-                                "cache_write_tokens": 10_000,
-                                "cache_write_tokens_details": cw_details,
-                            },
-                            "output_tokens": 0,
-                        }
-                    }
-                ).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(cw_payload)))
-                self.end_headers()
-                self.wfile.write(cw_payload)
-                return
-            if self.path == "/v1/responses" and req.get("slow_sse"):
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                self.wfile.write(b'data: {"usage":{"input_tokens":10000,"output_tokens":100}}\n\n')
-                self.wfile.flush()
-                time.sleep(2.0)
+            if self.path == "/v1/responses" and _write_openai_special(self, req):
                 return
             payload = json.dumps(
                 {
@@ -411,8 +512,8 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
     )
     assert an_schema_ok.status_code == 200
 
-    # OpenAI cache_write_tokens priced at 1.25x (31,250 micros for 10k tokens on gpt-6.2-sol),
-    # and extended prompt_cache_retention is rejected fail-closed.
+    # Production rate card excludes test-model; unsupported prompt_cache_retention fails closed.
+    assert "test-model" not in DEFAULT_MODEL_RATES
     tok_sol = proxy.issue_token(
         session_id="ses_sol",
         task_id="tsk_1",
@@ -427,30 +528,77 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
             bearer_token=tok_sol,
             provider="openai",
             raw_path="/v1/responses",
-            raw_body=b'{"prompt_cache_options":{"ttl":"24h"},"input":"hi"}',
+            raw_body=b'{"prompt_cache_retention":"24h","input":"hi"}',
             caller_headers={},
         )
-    sol_cw = await proxy.forward_inference(
+    # True live streaming delivers chunk-1 BEFORE upstream EOF (0ms TTFB, not buffered).
+    stream = await proxy.open_inference_stream(
         bearer_token=tok_sol,
         provider="openai",
         raw_path="/v1/responses",
-        raw_body=b'{"openai_cache_write":"30m","input":"hi"}',
+        raw_body=b'{"stream_ttfb":true,"input":"hi"}',
         caller_headers={},
     )
-    assert sol_cw.usage is not None
-    assert sol_cw.usage.cache_creation_input_tokens == 10_000
-    assert sol_cw.usage.cost_micros == 31_250
-    assert sol_cw.usage.cost_basis == "exact_proxy"
-    sol_12h = await proxy.forward_inference(
-        bearer_token=tok_sol,
+    assert isinstance(stream, ProxyStream)
+    t_stream = time.monotonic()
+    chunks_seen: list[bytes] = []
+    first_chunk_elapsed = 0.0
+    async for ch in stream.iter_chunks():
+        if not chunks_seen:
+            first_chunk_elapsed = time.monotonic() - t_stream
+        chunks_seen.append(ch)
+    assert first_chunk_elapsed < 0.35
+    assert b"chunk-1" in chunks_seen[0]
+    assert stream.final_usage is not None
+    assert stream.final_usage.cost_basis == "exact_proxy"
+
+    # Canonical 413 / 502 / 504 error mapping on oversized body, upstream error, and timeout.
+    with pytest.raises(PayloadTooLargeError):
+        await proxy.forward_inference(
+            bearer_token=tok_sol,
+            provider="openai",
+            raw_path="/v1/responses",
+            raw_body=b"a" * (10 * 1024 * 1024 + 1),
+            caller_headers={},
+        )
+    short_proxy = LlmBudgetProxy(
+        secret_store=store, scrubber=SecretScrubber(), http_timeout_seconds=0.2
+    )
+    tok_short = short_proxy.issue_token(
+        session_id="ses_short",
+        task_id="tsk_1",
+        agent_id="agt_1",
         provider="openai",
-        raw_path="/v1/responses",
-        raw_body=b'{"openai_cache_write":"12h","prompt_cache_options":{"ttl":"12h"},"input":"hi"}',
-        caller_headers={},
+        pinned_model="gpt-6-luna",
+        secret_store_ref="sec_openai",
+        upstream_base_url=base_url,
     )
-    assert sol_12h.usage is not None
-    assert sol_12h.usage.cost_micros == 62_500
-    assert sol_12h.usage.cost_basis == "exact_proxy"
+    with pytest.raises(GatewayTimeoutError):
+        await short_proxy.forward_inference(
+            bearer_token=tok_short,
+            provider="openai",
+            raw_path="/v1/responses",
+            raw_body=b'{"slow_sse":true}',
+            caller_headers={},
+        )
+    tok_bad_up = short_proxy.issue_token(
+        session_id="ses_bad_up",
+        task_id="tsk_1",
+        agent_id="agt_1",
+        provider="openai",
+        pinned_model="gpt-6-luna",
+        secret_store_ref="sec_openai",
+        upstream_base_url="http://127.0.0.1:1",
+    )
+    with pytest.raises(BadGatewayError):
+        await short_proxy.forward_inference(
+            bearer_token=tok_bad_up,
+            provider="openai",
+            raw_path="/v1/responses",
+            raw_body=b"{}",
+            caller_headers={},
+        )
+    await short_proxy.aclose()
     # Long-context tier (>272k on gpt-5.4) applies 2x input and 1.5x output multipliers;
     # Claude 4.6 keeps standard pricing across 1M context and rejects non-global inference_geo.
     assert (
@@ -631,3 +779,207 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
     with pytest.raises(asyncio.CancelledError):
         await slow_task
     assert any(sid == "ses_oa" and u.cost_basis == "partial_proxy" for sid, u in metered)
+    await cap_proxy.aclose()
+    await proxy.aclose()
+
+
+async def test_llm_proxy_hardening_regressions(
+    tmp_path: pathlib.Path,
+    mock_llm_upstream: tuple[str, list[dict[str, object]]],
+) -> None:
+    base_url, _ = mock_llm_upstream
+    store = LocalAesGcmSecretStore(tmp_path)
+    store.put("sec_oa", "sk-" + "regression-secret-999888777")
+    proxy = LlmBudgetProxy(secret_store=store, scrubber=SecretScrubber())
+    try:
+        tok = proxy.issue_token(
+            session_id="ses_reg",
+            task_id="tsk_1",
+            agent_id="agt_1",
+            provider="openai",
+            pinned_model="gpt-6-luna",
+            secret_store_ref="sec_oa",
+            upstream_base_url=base_url,
+        )
+        # Chunk-boundary JSON secret scrubbing leaves zero unredacted suffix.
+        chunked = await proxy.forward_inference(
+            bearer_token=tok,
+            provider="openai",
+            raw_path="/v1/responses",
+            raw_body=b'{"chunked_secret": true}',
+            caller_headers={},
+        )
+        assert b"supersecret1234567890abcdef" not in chunked.body
+        assert b"MIIEvQIBADANBgkqhkiG9w0" not in chunked.body
+        assert REDACTED_TOKEN.encode() in chunked.body
+
+        # Multi-frame SSE PEM private key redacts every intermediate frame across boundaries.
+        pem_sse = await proxy.forward_inference(
+            bearer_token=tok,
+            provider="openai",
+            raw_path="/v1/responses",
+            raw_body=b'{"multi_frame_pem": true}',
+            caller_headers={},
+        )
+        assert b"MIIE_PART1_SECRET" not in pem_sse.body
+        assert b"MIIE_PART2_BODY_SECRET" not in pem_sse.body
+        assert b"MIIE_PART3_SECRET" not in pem_sse.body
+        assert REDACTED_TOKEN.encode() in pem_sse.body
+        assert b"after_pem_ok" in pem_sse.body
+        assert pem_sse.usage is not None
+        assert pem_sse.usage.input_tokens == 40
+        assert pem_sse.usage.output_tokens == 10
+
+        # Stalled non-SSE JSON retains already-received chunks so abort metering records spend.
+        stalled_usage: list[ProxyUsage] = []
+        stall_proxy = LlmBudgetProxy(
+            secret_store=store,
+            scrubber=SecretScrubber(),
+            on_usage=lambda _sid, u: stalled_usage.append(u),
+            http_timeout_seconds=0.25,
+        )
+        try:
+            tok_stall = stall_proxy.issue_token(
+                session_id="ses_stall",
+                task_id="tsk_1",
+                agent_id="agt_1",
+                provider="openai",
+                pinned_model="gpt-6-luna",
+                secret_store_ref="sec_oa",
+                upstream_base_url=base_url,
+            )
+            with pytest.raises(GatewayTimeoutError):
+                await stall_proxy.forward_inference(
+                    bearer_token=tok_stall,
+                    provider="openai",
+                    raw_path="/v1/responses",
+                    raw_body=b'{"stalled_json": true}',
+                    caller_headers={},
+                )
+            assert any(
+                u.input_tokens == 2000
+                and u.output_tokens == 100
+                and u.cost_basis == "partial_proxy"
+                for u in stalled_usage
+            )
+        finally:
+            await stall_proxy.aclose()
+
+        # Early disconnect on usage-free SSE still reserves conservative input+output spend,
+        # AND a coalesced multi-frame read meters frame 2 even if caller stops after frame 1.
+        sse_metered: list[ProxyUsage] = []
+        sse_proxy = LlmBudgetProxy(
+            secret_store=store,
+            scrubber=SecretScrubber(),
+            on_usage=lambda _sid, u: sse_metered.append(u),
+        )
+        try:
+            tok_disc = sse_proxy.issue_token(
+                session_id="ses_disc",
+                task_id="tsk_1",
+                agent_id="agt_1",
+                provider="openai",
+                pinned_model="gpt-6-luna",
+                secret_store_ref="sec_oa",
+                upstream_base_url=base_url,
+            )
+            st_free = await sse_proxy.open_inference_stream(
+                bearer_token=tok_disc,
+                provider="openai",
+                raw_path="/v1/responses",
+                raw_body=json.dumps({"usage_free_sse": True, "input": "x" * 4000}).encode(),
+                caller_headers={},
+            )
+            assert isinstance(st_free, ProxyStream)
+            async with contextlib.aclosing(st_free.iter_chunks()) as it_free:
+                first = await anext(it_free)
+            assert b"hello world" in first
+            await st_free.aclose()
+            assert sum(u.cost_micros for u in sse_metered) > 0
+            assert all(u.cost_basis == "partial_proxy" for u in sse_metered)
+
+            sse_metered.clear()
+            tok_coal = sse_proxy.issue_token(
+                session_id="ses_coal",
+                task_id="tsk_1",
+                agent_id="agt_1",
+                provider="openai",
+                pinned_model="gpt-6-luna",
+                secret_store_ref="sec_oa",
+                upstream_base_url=base_url,
+            )
+            st_coal = await sse_proxy.open_inference_stream(
+                bearer_token=tok_coal,
+                provider="openai",
+                raw_path="/v1/responses",
+                raw_body=b'{"coalesced_sse": true}',
+                caller_headers={},
+            )
+            assert isinstance(st_coal, ProxyStream)
+            async with contextlib.aclosing(st_coal.iter_chunks()) as it_coal:
+                first_c = await anext(it_coal)
+            assert b"first-frame-content" in first_c
+            await st_coal.aclose()
+            assert sum(u.input_tokens for u in sse_metered) >= 4000
+            assert sum(u.output_tokens for u in sse_metered) >= 300
+        finally:
+            await sse_proxy.aclose()
+
+        # OpenAI prompt_cache_options & prompt_cache_breakpoint fail closed on unsupported TTLs.
+        bp_body = (
+            b'{"input": [{"role": "user", "content": [{"type": "text", '
+            b'"prompt_cache_breakpoint": {"ttl": "12h"}}]}]}'
+        )
+        for bad_cache in (
+            b'{"prompt_cache_options": {"ttl": "24h"}, "input": "hi"}',
+            bp_body,
+        ):
+            with pytest.raises(PolicyDeniedError):
+                await proxy.forward_inference(
+                    bearer_token=tok,
+                    provider="openai",
+                    raw_path="/v1/responses",
+                    raw_body=bad_cache,
+                    caller_headers={},
+                )
+
+        # Abandoning a live SSE ProxyStream without iterating closes cleanly and clears _inflight.
+        abandoned = await proxy.open_inference_stream(
+            bearer_token=tok,
+            provider="openai",
+            raw_path="/v1/responses",
+            raw_body=b'{"slow_sse": true}',
+            caller_headers={},
+        )
+        assert isinstance(abandoned, ProxyStream)
+        await abandoned.aclose()
+        await abandoned.aclose()  # idempotent
+        assert "ses_reg" not in proxy._inflight
+
+        # Explicit 0 candidatesTokenCount still recovers thinking tokens from total_tokens.
+        g_zero = extract_usage_counts(
+            "google",
+            {
+                "promptTokenCount": 1000,
+                "cached_input_tokens": 200,
+                "candidatesTokenCount": 0,
+                "total_tokens": 1500,
+            },
+        )
+        assert g_zero is not None
+        assert g_zero.inp == 1000
+        assert g_zero.crd == 200
+        assert g_zero.out == 500
+
+        # Long-context schema rejects 0 threshold and <10 discount multipliers.
+        for bad_lc in ((0, 20, 15, 20), (200_000, 5, 15, 20)):
+            with pytest.raises(PydanticValidationError):
+                _ModelRateSchema(
+                    input_micros_per_1m=100,
+                    cached_input_micros_per_1m=50,
+                    cache_creation_input_micros_per_1m=100,
+                    output_micros_per_1m=200,
+                    long_context=bad_lc,
+                )
+    finally:
+        await proxy.aclose()

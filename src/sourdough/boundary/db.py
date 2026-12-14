@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
 SCHEMA_PATH: Final[pathlib.Path] = pathlib.Path(__file__).with_name("schema.sql")
+SCHEMA_VERSION: Final[int] = 1
 DEFAULT_MAX_ROWS: Final[int] = 500
 MAX_QUERY_ROWS: Final[int] = 5_000
 _BUSY_TIMEOUT_MS: Final[int] = 5000
@@ -73,7 +74,7 @@ class SqlTx(ReadSqlTx):
 
 
 class CompanyDatabase:
-    """Single-company SQLite 3.45+ WAL store holding an exclusive `node.lock`."""
+    """Single-company SQLite 3.45+ WAL store with concurrent reader and `node.lock`."""
 
     def __init__(self, company_dir: pathlib.Path) -> None:
         """Open `<company_dir>/state.db`, acquire `node.lock`, and ensure schema readiness."""
@@ -81,15 +82,19 @@ class CompanyDatabase:
         self._company_dir.mkdir(parents=True, exist_ok=True)
         self._lock_path = self._company_dir / "node.lock"
         self._db_path = self._company_dir / "state.db"
-        self._thread_lock = threading.RLock()
+        self._write_lock = threading.RLock()
+        self._read_lock = threading.RLock()
+        self._local = threading.local()
         self._lock_fd: int | None = None
         self._conn: sqlite3.Connection | None = None
+        self._read_conn: sqlite3.Connection | None = None
         self._tx_depth = 0
-        self._in_read_tx = False
+        self._read_depth = 0
         self._acquire_node_lock()
         try:
             self._conn = self._open_connection()
             self._apply_schema()
+            self._read_conn = self._open_read_connection()
         except BaseException:
             self.close()
             raise
@@ -133,11 +138,32 @@ class CompanyDatabase:
             raise
         return conn
 
+    def _open_read_connection(self) -> sqlite3.Connection:
+        uri = f"{self._db_path.as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, isolation_level=None, check_same_thread=False)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS};")
+            conn.execute("PRAGMA query_only = ON;")
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
     def _apply_schema(self) -> None:
         conn = self._require_conn()
         ddl = SCHEMA_PATH.read_text(encoding="utf-8")
-        with self._thread_lock:
+        with self._write_lock:
+            row = conn.execute("PRAGMA user_version;").fetchone()
+            cur_version = int(row[0]) if row is not None else 0
+            if cur_version < 0 or cur_version > SCHEMA_VERSION:
+                raise InvariantError(
+                    "schema_version_unsupported",
+                    f"Database user_version={cur_version} outside 0..{SCHEMA_VERSION}.",
+                )
             conn.executescript(ddl)
+            if cur_version < SCHEMA_VERSION:
+                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
             conn.execute("PRAGMA foreign_keys = ON;")
             conn.execute("PRAGMA recursive_triggers = ON;")
 
@@ -146,17 +172,27 @@ class CompanyDatabase:
             raise InvariantError("db_closed", "CompanyDatabase has been closed.")
         return self._conn
 
+    def _require_read_conn(self) -> sqlite3.Connection:
+        if self._read_conn is None:
+            raise InvariantError("db_closed", "CompanyDatabase has been closed.")
+        return self._read_conn
+
+    def _local_depth(self, attr: str) -> int:
+        val = getattr(self._local, attr, 0)
+        return val if isinstance(val, int) else 0
+
     @contextlib.contextmanager
     def write_tx(self) -> Iterator[SqlTx]:
         """Execute a serialized `BEGIN IMMEDIATE` transaction (supports nested savepoints)."""
-        with self._thread_lock:
-            if self._in_read_tx:
-                raise InvariantError("write_in_read_tx", "Cannot open write_tx inside read_tx.")
+        if self._local_depth("read_depth") > 0:
+            raise InvariantError("write_in_read_tx", "Cannot open write_tx inside read_tx.")
+        with self._write_lock:
             conn = self._require_conn()
             if self._tx_depth > 0:
                 sp = f"sp_{self._tx_depth}"
                 conn.execute(f"SAVEPOINT {sp};")
                 self._tx_depth += 1
+                self._local.write_depth = self._local_depth("write_depth") + 1
                 try:
                     yield SqlTx(conn)
                     conn.execute(f"RELEASE SAVEPOINT {sp};")
@@ -167,9 +203,11 @@ class CompanyDatabase:
                     raise
                 finally:
                     self._tx_depth -= 1
+                    self._local.write_depth = self._local_depth("write_depth") - 1
                 return
             conn.execute("BEGIN IMMEDIATE;")
             self._tx_depth = 1
+            self._local.write_depth = 1
             try:
                 yield SqlTx(conn)
                 conn.execute("COMMIT;")
@@ -179,48 +217,70 @@ class CompanyDatabase:
                 raise
             finally:
                 self._tx_depth = 0
+                self._local.write_depth = 0
+
+    @contextlib.contextmanager
+    def _nested_read_in_write(self) -> Iterator[ReadSqlTx]:
+        with self._write_lock:
+            conn = self._require_conn()
+            prev_depth = self._local_depth("read_depth")
+            if prev_depth == 0:
+                conn.execute("PRAGMA query_only = ON;")
+            self._local.read_depth = prev_depth + 1
+            try:
+                yield ReadSqlTx(conn)
+            finally:
+                self._local.read_depth = prev_depth
+                if prev_depth == 0:
+                    conn.execute("PRAGMA query_only = OFF;")
 
     @contextlib.contextmanager
     def read_tx(self) -> Iterator[ReadSqlTx]:
-        """Execute a consistent read-only snapshot transaction."""
-        with self._thread_lock:
-            conn = self._require_conn()
-            if self._in_read_tx:
-                yield ReadSqlTx(conn)
-                return
-            if self._tx_depth > 0:
+        """Execute a consistent read-only WAL snapshot (concurrent with active writers)."""
+        if self._local_depth("write_depth") > 0:
+            with self._nested_read_in_write() as tx:
+                yield tx
+            return
+        with self._read_lock:
+            conn = self._require_read_conn()
+            if self._read_depth > 0:
+                self._read_depth += 1
+                self._local.read_depth = self._local_depth("read_depth") + 1
                 try:
-                    conn.execute("PRAGMA query_only = ON;")
-                    self._in_read_tx = True
                     yield ReadSqlTx(conn)
                 finally:
-                    self._in_read_tx = False
-                    conn.execute("PRAGMA query_only = OFF;")
+                    self._read_depth -= 1
+                    self._local.read_depth = self._local_depth("read_depth") - 1
                 return
+            conn.execute("BEGIN DEFERRED;")
+            self._read_depth = 1
+            self._local.read_depth = 1
             try:
-                conn.execute("PRAGMA query_only = ON;")
-                conn.execute("BEGIN DEFERRED;")
-                self._in_read_tx = True
                 yield ReadSqlTx(conn)
             finally:
                 try:
                     if conn.in_transaction:
                         conn.execute("ROLLBACK;")
                 finally:
-                    self._in_read_tx = False
-                    conn.execute("PRAGMA query_only = OFF;")
+                    self._read_depth = 0
+                    self._local.read_depth = 0
 
     def close(self) -> None:
-        """Close the SQLite connection and release `node.lock` idempotently."""
-        with self._thread_lock:
+        """Close SQLite connections and release `node.lock` idempotently."""
+        with self._write_lock, self._read_lock:
+            rconn, self._read_conn = self._read_conn, None
             conn, self._conn = self._conn, None
             fd, self._lock_fd = self._lock_fd, None
             try:
-                if conn is not None:
-                    conn.close()
+                if rconn is not None:
+                    rconn.close()
             finally:
-                if fd is not None:
-                    with contextlib.suppress(OSError):
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-                    with contextlib.suppress(OSError):
-                        os.close(fd)
+                try:
+                    if conn is not None:
+                        conn.close()
+                finally:
+                    if fd is not None:
+                        with contextlib.suppress(OSError):
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                        with contextlib.suppress(OSError):
+                            os.close(fd)

@@ -912,17 +912,20 @@ async def test_scheduler_round2_regressions(tmp_path: pathlib.Path) -> None:
             binding=binding,
             req_1h=False,
         )
-        sse_body = (
-            b'data: {"type":"response.completed","response":{"status":"completed",'
-            b'"usage":{"input_tokens":1000,"output_tokens":200}}}\n\n'
-            b"data: [DONE]\n\n"
+        sse_blocks = (
+            (
+                'data: {"type":"response.completed","response":{"status":"completed",'
+                '"usage":{"input_tokens":1000,"output_tokens":200}}}'
+            ),
+            "data: [DONE]",
         )
-        meter.feed_sse(sse_body)
+        for blk in sse_blocks:
+            await meter.observe_sse_block(blk)
         with db.read_tx() as rtx:
             mid = rtx.fetchone("SELECT cost_basis FROM sessions WHERE session_id = 'ses_sse_ok'")
         assert mid is not None
         assert mid["cost_basis"] == "partial_proxy"
-        meter.finalize(sse_body, basis="exact_proxy")
+        await meter.finalize_sse()
         with db.read_tx() as rtx:
             fin = rtx.fetchone("SELECT cost_basis FROM sessions WHERE session_id = 'ses_sse_ok'")
         assert fin is not None
