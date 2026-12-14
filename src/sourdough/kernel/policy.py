@@ -6,6 +6,7 @@ import fnmatch
 import hashlib
 import json
 import posixpath
+import re
 import urllib.parse
 from typing import TYPE_CHECKING, Final
 
@@ -34,6 +35,9 @@ BUILTIN_PROTECTED_PATH_GLOBS: Final[tuple[str, ...]] = (
 _MAX_CHECK_TIMEOUT_SECONDS: Final[int] = 900
 _MAX_CHECKS_COUNT: Final[int] = 32
 _ALLOWED_CHECK_KEYS: Final[frozenset[str]] = frozenset({"name", "command", "timeout_seconds"})
+_SKILL_SLUG_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*\Z")
+_MAX_SKILL_SLUG_LEN: Final[int] = 64
+_MAX_SKILL_DESC_LEN: Final[int] = 1024
 
 
 class _NoAliasSafeLoader(yaml.SafeLoader):
@@ -154,14 +158,27 @@ def find_peer_review_paths(changed_paths: Sequence[str], policy: CompanyPolicy) 
     )
 
 
+def _extract_skill_dir_slug(path: str) -> str:
+    parts = normalize_repo_path(path).split("/")
+    if len(parts) != 3 or parts[0].lower() != "skills" or parts[2].lower() != "skill.md":
+        raise ValidationError("invalid_skill_path", f"{path}: expected skills/<slug>/SKILL.md.")
+    slug = parts[1]
+    if not _SKILL_SLUG_RE.fullmatch(slug) or len(slug) > _MAX_SKILL_SLUG_LEN:
+        raise ValidationError("invalid_skill_slug", f"{path}: invalid skill slug '{slug}'.")
+    return slug
+
+
 def validate_skill_frontmatter(path: str, content: str) -> tuple[str, str]:
-    """Validate `agentskills.io` `SKILL.md` YAML frontmatter (alias-free, unindented fence)."""
+    """Validate `agentskills.io` `SKILL.md` contract (slug, alias-free YAML, desc cap, body)."""
+    dir_slug = _extract_skill_dir_slug(path)
     lines = content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     if len(lines) < 3 or lines[0].rstrip(" \t") != "---":
         raise ValidationError("invalid_skill_frontmatter", f"{path}: missing YAML frontmatter.")
     end_idx = next((i for i in range(1, len(lines)) if lines[i].rstrip(" \t") == "---"), None)
     if end_idx is None:
         raise ValidationError("invalid_skill_frontmatter", f"{path}: unterminated frontmatter.")
+    if not "\n".join(lines[end_idx + 1 :]).strip():
+        raise ValidationError("invalid_skill_body", f"{path}: skill markdown body is empty.")
     try:
         parsed = yaml.load("\n".join(lines[1:end_idx]), Loader=_NoAliasSafeLoader)
     except yaml.YAMLError as exc:
@@ -169,9 +186,11 @@ def validate_skill_frontmatter(path: str, content: str) -> tuple[str, str]:
     if not isinstance(parsed, dict):
         raise ValidationError("invalid_skill_frontmatter", f"{path}: frontmatter must be a map.")
     name, desc = parsed.get("name"), parsed.get("description")
-    if not (isinstance(name, str) and name.strip() and isinstance(desc, str) and desc.strip()):
-        raise ValidationError("invalid_skill_frontmatter", f"{path}: requires name & description.")
-    return name.strip(), desc.strip()
+    if not isinstance(name, str) or name != dir_slug:
+        raise ValidationError("invalid_skill_name", f"{path}: name must match '{dir_slug}'.")
+    if not isinstance(desc, str) or not (1 <= len(desc.strip()) <= _MAX_SKILL_DESC_LEN):
+        raise ValidationError("invalid_skill_description", f"{path}: invalid description length.")
+    return name, desc.strip()
 
 
 def _parse_single_check(entry: object, index: int) -> StandingCheckSpec:

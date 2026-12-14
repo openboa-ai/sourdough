@@ -102,11 +102,15 @@ def test_policy_globs_skills_checks_and_budgets() -> None:
     assert validate_skill_frontmatter(
         "skills/foo/SKILL.md", "---\nname: foo\ndescription: |\n  ---\n  ok\n---\nbody\n"
     ) == ("foo", "---\nok")
-    with pytest.raises(ValidationError):
-        validate_skill_frontmatter(
-            "skills/bomb/SKILL.md",
-            "---\na: &x [1,2]\nname: foo\ndescription: *x\n---\n",
-        )
+    for bad_path, bad_body in (
+        ("skills/foo/SKILL.md", "---\na: &x [1,2]\nname: foo\ndescription: *x\n---\nbody\n"),
+        ("skills/foo/SKILL.md", "---\nname: wrong\ndescription: ok\n---\nbody\n"),
+        ("skills/foo/SKILL.md", "---\nname: foo\ndescription: ok\n---\n   \n"),
+        ("skills/Bad_Slug/SKILL.md", "---\nname: Bad_Slug\ndescription: ok\n---\nbody\n"),
+        ("skills/foo/SKILL.md", f"---\nname: foo\ndescription: {'x' * 1025}\n---\nbody\n"),
+    ):
+        with pytest.raises(ValidationError):
+            validate_skill_frontmatter(bad_path, bad_body)
 
     checks = parse_checks_config(
         '{"checks":[{"name":"unit","command":["pytest","-q"],"timeout_seconds":60}]}'
