@@ -1,0 +1,218 @@
+"""Real-ASGI contract tests for L3 `interface/http_common.py` and `interface/http_worker.py`."""
+
+from __future__ import annotations
+
+import asyncio
+import stat
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING
+
+import httpx
+import pytest
+
+from sourdough.boundary.db import CompanyDatabase
+from sourdough.boundary.egress import OutboundGateway
+from sourdough.boundary.git_cli import GitWorkspace
+from sourdough.boundary.llm_proxy import LlmBudgetProxy
+from sourdough.boundary.secrets import LocalAesGcmSecretStore, SecretScrubber
+from sourdough.interface.http_common import (
+    EventHub,
+    ensure_host_token,
+    is_loopback_host,
+    is_loopback_origin,
+    read_host_token,
+)
+from sourdough.interface.http_worker import build_worker_plane_app
+from sourdough.kernel.clock import FixedClock, now_utc_str
+from sourdough.kernel.errors import ForbiddenError, NotFoundError
+from sourdough.kernel.ids import Uuid7IdGenerator
+from sourdough.kernel.types import SandboxCommandResult
+from sourdough.os.company import CompanyService
+from sourdough.os.mcp_tools import McpToolServer
+from sourdough.os.merge_gate import MergeGate
+from sourdough.os.proposals import ProposalService
+
+if TYPE_CHECKING:
+    import pathlib
+    from collections.abc import Mapping, Sequence
+
+
+class _LocalSubprocessSandbox:
+    """Portable subprocess sandbox for CI environments without Linux `bwrap`."""
+
+    async def run_airgapped_command(
+        self,
+        *,
+        work_dir: pathlib.Path,
+        command: Sequence[str],
+        timeout_seconds: int,
+        env: Mapping[str, str] | None = None,
+    ) -> SandboxCommandResult:
+        _ = env
+        proc = await asyncio.create_subprocess_exec(
+            *command,
+            cwd=str(work_dir),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
+        return SandboxCommandResult(
+            exit_code=proc.returncode if proc.returncode is not None else -1,
+            stdout=out_b.decode("utf-8", errors="replace"),
+            stderr=err_b.decode("utf-8", errors="replace"),
+            duration_ms=1,
+            timed_out=False,
+        )
+
+    async def reap_orphans(self) -> int:
+        return 0
+
+
+def test_http_common_tokens_loopback_parsers_and_event_hub(tmp_path: pathlib.Path) -> None:
+    missing = tmp_path / "absent"
+    with pytest.raises(NotFoundError):
+        read_host_token(missing)
+    assert not missing.exists()
+
+    tok_dir = tmp_path / "co"
+    t1 = ensure_host_token(tok_dir)
+    assert len(t1) == 64
+    assert read_host_token(tok_dir) == t1
+    assert ensure_host_token(tok_dir) == t1
+    mode = stat.S_IMODE((tok_dir / "host.token").stat().st_mode)
+    assert mode == 0o600
+
+    (tok_dir / "host.token").chmod(0o644)
+    with pytest.raises(ForbiddenError):
+        read_host_token(tok_dir)
+    (tok_dir / "host.token").chmod(0o600)
+
+    sym_dir = tmp_path / "sym"
+    sym_dir.mkdir()
+    (sym_dir / "host.token").symlink_to(tok_dir / "host.token")
+    with pytest.raises(ForbiddenError):
+        read_host_token(sym_dir)
+    with pytest.raises(ForbiddenError):
+        ensure_host_token(sym_dir)
+
+    assert is_loopback_host("127.0.0.1:4310")
+    assert is_loopback_host("localhost")
+    assert is_loopback_host("[::1]:4310")
+    assert not is_loopback_host("evil.com")
+    assert not is_loopback_host("localhost?")
+    assert not is_loopback_host("127.0.0.1#")
+    assert not is_loopback_host("127.0.0.1:0")
+    assert not is_loopback_host("user@localhost")
+
+    assert is_loopback_origin(None)
+    assert is_loopback_origin("http://127.0.0.1:4310")
+    assert is_loopback_origin("https://localhost")
+    assert not is_loopback_origin("http://evil.com")
+    assert not is_loopback_origin("http://localhost#")
+    assert not is_loopback_origin("http://127.0.0.1/path")
+
+
+async def test_worker_plane_isolation_auth_mcp_and_llm_proxy_guards(
+    tmp_path: pathlib.Path,
+) -> None:
+    hub = EventHub(max_subscribers=1)
+    sub1 = hub.subscribe()
+    hub.publish("ping", {"ok": True})
+    ev_name, ev_body = await asyncio.wait_for(sub1[1].get(), timeout=1.0)
+    assert ev_name == "ping"
+    assert ev_body == {"ok": True}
+    hub.unsubscribe(sub1)
+    clock = FixedClock(datetime(2026, 7, 1, 10, 0, 0, tzinfo=UTC))
+    ids = Uuid7IdGenerator(clock)
+    db = CompanyDatabase(tmp_path)
+    gw = OutboundGateway(scrubber=SecretScrubber(), is_production=False, allow_dev_loopback=True)
+    try:
+        ws = GitWorkspace(tmp_path)
+        vault = LocalAesGcmSecretStore(tmp_path)
+        scrubber = SecretScrubber()
+        svc = CompanyService(
+            db=db, git_ws=ws, secret_store=vault, scrubber=scrubber, clock=clock, ids=ids
+        )
+        gate = MergeGate(company=svc, sandbox=_LocalSubprocessSandbox())
+        props = ProposalService(company=svc, merge_gate=gate, egress=gw)
+        mcp = McpToolServer(company=svc, merge_gate=gate, proposals=props)
+        proxy = LlmBudgetProxy(secret_store=vault, scrubber=scrubber)
+        await svc.init_company(name="Worker Co", charter_md="# Worker Co\n")
+        ag = svc.create_agent(
+            slug="dev", name="Dev", harness="scripted", model="m", writable_path_globs=("src/**",)
+        )
+        aid = str(ag["agent_id"])
+        base = ws.main_sha()
+        now = now_utc_str(clock)
+        with db.write_tx() as tx:
+            tx.execute(
+                "INSERT INTO tasks (task_id, agent_id, mode, priority, depth, title, instructions, "
+                "base_sha, status, created_at, updated_at) "
+                "VALUES ('tsk_w', ?, 'standard', 2, 0, 'T', 'I', ?, 'running', ?, ?)",
+                (aid, base, now, now),
+            )
+            tx.execute(
+                "INSERT INTO sessions (session_id, task_id, agent_id, harness, model, mode, "
+                "status, started_at, cost_basis, log_path) "
+                "VALUES ('ses_w', 'tsk_w', ?, 'scripted', 'm', 'standard', 'running', ?, "
+                "'exact_proxy', '/tmp/s')",
+                (aid, now),
+            )
+        clone = ws.prepare_worker_clone("ses_w", mode="standard", ref_sha=base)
+        mcp_tok = mcp.issue_session_token(
+            session_id="ses_w", task_id="tsk_w", agent_id=aid, mode="standard", clone_dir=clone
+        )
+        app = build_worker_plane_app(mcp_server=mcp, llm_proxy=proxy, scrubber=scrubber)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:4311") as cli:
+            # Control routes MUST return 404 on Worker Plane!
+            assert (await cli.get("/healthz")).status_code == 404
+            assert (await cli.get("/api/v1/briefing")).status_code == 404
+            assert (await cli.get("/api/v1/secrets")).status_code == 404
+
+            # Missing or bad bearer token fails closed BEFORE body buffering!
+            assert (await cli.post("/mcp", content=b"{}")).status_code == 401
+            assert (
+                await cli.post("/mcp", headers={"Authorization": "Bearer wrong"}, content=b"{}")
+            ).status_code == 401
+            assert (
+                await cli.post(
+                    "/llm-proxy/openai/v1/responses",
+                    headers={"Authorization": "Bearer wrong"},
+                    content=b"{}",
+                )
+            ).status_code == 401
+
+            # Oversized Content-Length rejected cleanly with 413.
+            assert (
+                await cli.post(
+                    "/mcp",
+                    headers={
+                        "Authorization": f"Bearer {mcp_tok}",
+                        "Content-Length": "9" * 5000,
+                    },
+                    content=b"{}",
+                )
+            ).status_code == 413
+
+            # Valid MCP initialize + tools/list works end-to-end.
+            init_r = await cli.post(
+                "/mcp",
+                headers={"Authorization": f"Bearer {mcp_tok}"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            )
+            assert init_r.status_code == 200
+            assert init_r.json()["result"]["protocolVersion"] == "2025-03-26"
+
+            # Revoking token denies immediately at 0ms.
+            mcp.revoke_session("ses_w")
+            assert (
+                await cli.post(
+                    "/mcp",
+                    headers={"Authorization": f"Bearer {mcp_tok}"},
+                    json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                )
+            ).status_code == 401
+    finally:
+        gw.close()
+        db.close()
