@@ -1,0 +1,965 @@
+"""L2 Priority Scheduler, Worker Session Lifecycle, Budget Enforcement, and `start == recover`."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import threading
+from typing import TYPE_CHECKING, Final, Literal
+
+from sourdough.kernel.clock import format_utc, now_utc_str, utc_day_key, utc_month_key
+from sourdough.kernel.errors import SourdoughError
+from sourdough.kernel.types import (
+    CompanyPolicy,
+    HarnessKind,
+    TaskMode,
+    WorkerSessionRequest,
+    WorkerSessionResult,
+)
+from sourdough.os import triggers as tr
+from sourdough.os.triggers import McpSessionRegistry, TriggerEvaluator
+from sourdough.os.validators import policy_from_mapping
+
+if TYPE_CHECKING:
+    import pathlib
+    from collections.abc import Callable
+
+    from sourdough.boundary.db import SqlTx
+    from sourdough.boundary.llm_proxy import LlmBudgetProxy, ProviderName, ProxyUsage
+    from sourdough.kernel.ports import SandboxProvider, WorkerPort
+    from sourdough.os.company import CompanyService
+    from sourdough.os.merge_gate import MergeGate
+    from sourdough.os.proposals import ProposalService
+
+InterruptReason = Literal["pause", "shutdown", "budget", "cancel"]
+SessionEndStatus = Literal["completed", "failed", "cancelled", "interrupted"]
+
+_HARNESS_PROVIDER: Final[dict[HarnessKind, ProviderName | None]] = {
+    "codex": "openai",
+    "claude": "anthropic",
+    "gemini": "google",
+    "scripted": None,
+}
+
+
+class Scheduler:
+    """Priority worker dispatcher, live budget guard, `0ms` Pause hook, and `start == recover`."""
+
+    def __init__(
+        self,
+        *,
+        company: CompanyService,
+        merge_gate: MergeGate,
+        proposals: ProposalService,
+        sandbox: SandboxProvider,
+        worker_factory: Callable[[HarnessKind], WorkerPort],
+        mcp_registry: McpSessionRegistry,
+        mcp_url: str,
+        llm_proxy: LlmBudgetProxy | None = None,
+        llm_proxy_base_url: str | None = None,
+        tick_interval_seconds: float = 0.5,
+    ) -> None:
+        """Bind L2 services, sandbox, worker factory, MCP registry, and optional BYOK LLM proxy."""
+        self._company = company
+        self._merge_gate = merge_gate
+        self._proposals = proposals
+        self._sandbox = sandbox
+        self._worker_factory = worker_factory
+        self._mcp_registry = mcp_registry
+        self._mcp_url = mcp_url
+        self._llm_proxy = llm_proxy
+        self._llm_proxy_base_url = llm_proxy_base_url
+        self._tick_interval = tick_interval_seconds
+        self._triggers = TriggerEvaluator(company=company, sandbox=sandbox)
+        self._lock = threading.RLock()
+        self._active_tasks: dict[str, asyncio.Task[None]] = {}
+        self._active_workers: dict[str, WorkerPort] = {}
+        self._session_task_ids: dict[str, str] = {}
+        self._proxy_metered_sessions: set[str] = set()
+        self._interrupt_reasons: dict[str, InterruptReason] = {}
+        self._settled_sessions: set[str] = set()
+        self._bg_cancels: set[asyncio.Task[None]] = set()
+        self._loop_task: asyncio.Task[None] | None = None
+        self._stop_event = asyncio.Event()
+        # Register 0ms token revocations before worker kill hooks.
+        self._company.register_pause_hook(self._mcp_registry.revoke_all)
+        if self._llm_proxy is not None:
+            self._company.register_pause_hook(self._llm_proxy.revoke_all)
+        self._company.register_pause_hook(self.cancel_all_sessions)
+
+    def active_session_ids(self) -> tuple[str, ...]:
+        """Return currently running session IDs."""
+        with self._lock:
+            return tuple(self._active_tasks)
+
+    def _schedule_bg_cancel(self, session_id: str, run_task: asyncio.Task[None]) -> None:
+        def _spawn() -> None:
+            t = asyncio.create_task(self.cancel_session(session_id, reason="budget"))
+            with self._lock:
+                self._bg_cancels.add(t)
+            t.add_done_callback(self._discard_bg_cancel)
+
+        with contextlib.suppress(RuntimeError):
+            run_task.get_loop().call_soon_threadsafe(_spawn)
+
+    def _discard_bg_cancel(self, task: asyncio.Task[None]) -> None:
+        with self._lock:
+            self._bg_cancels.discard(task)
+        with contextlib.suppress(asyncio.CancelledError, SourdoughError, OSError, RuntimeError):
+            _ = task.exception()
+
+    async def cancel_session(self, session_id: str, *, reason: InterruptReason = "cancel") -> None:
+        """Immediately revoke session tokens, kill the worker, and await clean settlement."""
+        with self._lock:
+            if session_id in self._active_tasks:
+                self._interrupt_reasons.setdefault(session_id, reason)
+            worker = self._active_workers.get(session_id)
+            run_task = self._active_tasks.get(session_id)
+        self._mcp_registry.revoke_session(session_id)
+        if self._llm_proxy is not None:
+            self._llm_proxy.revoke_session(session_id)
+        if worker is not None:
+            with contextlib.suppress(SourdoughError, OSError, RuntimeError):
+                await worker.kill_session(session_id)
+        if run_task is not None and not run_task.done():
+            run_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await run_task
+
+    async def cancel_task_sessions(
+        self, task_id: str, *, reason: InterruptReason = "cancel"
+    ) -> int:
+        """Cancel any active worker session bound to `task_id`."""
+        with self._lock:
+            sids = [sid for sid, tid in self._session_task_ids.items() if tid == task_id]
+        for sid in sids:
+            await self.cancel_session(sid, reason=reason)
+        return len(sids)
+
+    async def cancel_all_sessions(self, *, reason: InterruptReason = "pause") -> None:
+        """`0ms` kill hook invoked on Company Pause or shutdown: revoke tokens and kill all."""
+        self._mcp_registry.revoke_all()
+        if self._llm_proxy is not None:
+            self._llm_proxy.revoke_all()
+        with self._lock:
+            sids = list(self._active_tasks)
+            for sid in sids:
+                self._interrupt_reasons.setdefault(sid, reason)
+        await asyncio.gather(
+            self._triggers.cancel_all_prechecks(),
+            *(self.cancel_session(sid, reason=reason) for sid in sids),
+            return_exceptions=True,
+        )
+
+    def record_proxy_usage(self, session_id: str, usage: ProxyUsage) -> None:
+        """Live `LlmBudgetProxy` callback: meter exact micros, log Finding, and kill on cap."""
+        now_dt = self._company.clock.now_utc()
+        now, day_key, month_key = format_utc(now_dt), utc_day_key(now_dt), utc_month_key(now_dt)
+        hit: tuple[str, str] | None = None
+        with self._company.db.write_tx() as tx:
+            ses = tx.fetchone(
+                "SELECT agent_id, status FROM sessions WHERE session_id = ?", (session_id,)
+            )
+            if ses is None or ses["status"] != "running":
+                return
+            with self._lock:
+                self._proxy_metered_sessions.add(session_id)
+            agent_id = str(ses["agent_id"])
+            comp = self._company.require_company_row(tx)
+            cid = str(comp["company_id"])
+            policy = policy_from_mapping(json.loads(str(comp["policy_json"])))
+            tx.execute(
+                "UPDATE sessions SET "
+                "input_tokens = COALESCE(input_tokens, 0) + ?, "
+                "cached_input_tokens = COALESCE(cached_input_tokens, 0) + ?, "
+                "output_tokens = COALESCE(output_tokens, 0) + ?, "
+                "cost_micros = COALESCE(cost_micros, 0) + ?, "
+                "cost_basis = ? WHERE session_id = ?",
+                (
+                    usage.input_tokens,
+                    usage.cached_input_tokens,
+                    usage.output_tokens,
+                    usage.cost_micros,
+                    usage.cost_basis,
+                    session_id,
+                ),
+            )
+            tr.increment_budget_windows_tx(
+                tx,
+                company_id=cid,
+                agent_id=agent_id,
+                day_key=day_key,
+                month_key=month_key,
+                cost_micros=usage.cost_micros,
+                now=now,
+            )
+            hit = tr.budget_exhaustion_reason_tx(
+                tx,
+                company_id=cid,
+                agent_id=agent_id,
+                policy=policy,
+                day_key=day_key,
+                month_key=month_key,
+            )
+            if hit is not None:
+                tr.record_dedup_system_finding_tx(
+                    self._company,
+                    tx,
+                    dedup_key=hit[0],
+                    severity="warning",
+                    title="Operating budget limit reached",
+                    summary=hit[1],
+                    now=now,
+                )
+        if hit is not None:
+            with self._lock:
+                self._interrupt_reasons.setdefault(session_id, "budget")
+                run_task = self._active_tasks.get(session_id)
+            if self._llm_proxy is not None:
+                self._llm_proxy.revoke_session(session_id)
+            self._mcp_registry.revoke_session(session_id)
+            if run_task is not None and not run_task.done():
+                self._schedule_bg_cancel(session_id, run_task)
+
+    async def _recover_one_orphan(self, orow: dict[str, object], now: str) -> int:
+        sid, tid = str(orow["session_id"]), str(orow["task_id"])
+        clone_dir = self._company.git_ws.clones_root / sid
+        base_ref = str(orow["base_sha"] or "")
+        with self._company.db.read_tx() as rtx:
+            can_chk = orow["mode"] == "standard" and tr.should_checkpoint_standard_tx(
+                rtx, tid, str(orow["task_status"])
+            )
+        chk_sha, chk_err = None, None
+        if can_chk and base_ref and clone_dir.exists():
+            chk_sha, chk_err = await asyncio.to_thread(
+                tr.checkpoint_clone_sync,
+                self._company,
+                clone_dir=clone_dir,
+                base_sha=base_ref,
+                task_id=tid,
+                summary="crash checkpoint",
+            )
+        with self._company.db.write_tx() as tx:
+            cur = tx.execute(
+                "UPDATE sessions SET status = 'interrupted', finished_at = ?, "
+                f"cost_basis = {tr.CRASH_COST_BASIS_SQL} "
+                "WHERE session_id = ? AND status = 'running'",
+                (now, sid),
+            )
+            if cur.rowcount != 1:
+                return 0
+            trow = tx.fetchone("SELECT status FROM tasks WHERE task_id = ?", (tid,))
+            t_status = str(trow["status"]) if trow is not None else "done"
+            if t_status == "running":
+                nxt = "waiting_children" if tr.count_open_children_tx(tx, tid) > 0 else "queued"
+                tx.execute(
+                    "UPDATE tasks SET status = ?, base_sha = COALESCE(?, base_sha), "
+                    "head_sha = COALESCE(?, head_sha), updated_at = ? "
+                    "WHERE task_id = ? AND status = 'running'",
+                    (nxt, chk_sha, chk_sha, now, tid),
+                )
+            elif chk_sha is not None and tr.should_checkpoint_standard_tx(tx, tid, t_status):
+                tx.execute(
+                    "UPDATE tasks SET base_sha = ?, head_sha = ?, updated_at = ? "
+                    "WHERE task_id = ? AND status = 'blocked_proposal'",
+                    (chk_sha, chk_sha, now, tid),
+                )
+            if chk_err is not None and tr.should_checkpoint_standard_tx(tx, tid, t_status):
+                self._company.append_task_update(
+                    tx,
+                    task_id=tid,
+                    source="system",
+                    text=f"Crash checkpoint failed before cleanup: {chk_err}",
+                )
+            return 1
+
+    async def _recover_orphaned_sessions(self, now: str) -> tuple[int, int]:
+        interrupted, cursor = 0, ""
+        while True:
+            with self._company.db.read_tx() as tx:
+                orphans, trunc = tx.fetch_bounded(
+                    "SELECT s.session_id, s.task_id, t.mode, t.status AS task_status, t.base_sha "
+                    "FROM sessions s JOIN tasks t ON t.task_id = s.task_id "
+                    "WHERE s.status = 'running' AND s.session_id > ? ORDER BY s.session_id ASC",
+                    (cursor,),
+                    limit=500,
+                )
+            if not orphans:
+                break
+            for orow in orphans:
+                cursor = str(orow["session_id"])
+                interrupted += await self._recover_one_orphan(orow, now)
+            if not trunc:
+                break
+        tr.recover_orphaned_running_tasks(self._company, now)
+        return interrupted, tr.wake_ready_parents(self._company, now)
+
+    async def recover_on_startup(self) -> dict[str, int]:
+        """Execute deterministic `start == recover` crash convergence before opening listeners."""
+        now = now_utc_str(self._company.clock)
+        reaped = await self._sandbox.reap_orphans()
+        merges_converged = await self._merge_gate.reconcile_pending_merges()
+        unknown_actions = self._proposals.reconcile_executing_actions_on_startup()
+        interrupted, woken = await self._recover_orphaned_sessions(now)
+        for root in (self._company.git_ws.clones_root, self._company.git_ws.staging_root):
+            await asyncio.to_thread(tr.clean_dir_children_sync, root)
+        return {
+            "reaped_sandboxes": reaped,
+            "merges_converged": merges_converged,
+            "unknown_actions": unknown_actions,
+            "interrupted_sessions": interrupted,
+            "woken_parents": woken,
+        }
+
+    def _resolve_llm_secret_ref_tx(self, tx: SqlTx, provider: ProviderName | None) -> str | None:
+        if provider is None or self._llm_proxy is None or not self._llm_proxy_base_url:
+            return None
+        for slug in (f"{provider}-api-key", provider):
+            row = tx.fetchone(
+                "SELECT secret_id FROM secrets WHERE scope = 'llm_provider' "
+                "AND status = 'active' AND slug = ?",
+                (slug,),
+            )
+            if row is not None:
+                return str(row["secret_id"])
+        return None
+
+    async def tick_triggers(self) -> int:
+        """Evaluate due `$0`-idle cron/timer triggers."""
+        return await self._triggers.tick()
+
+    async def tick_dispatch(self) -> int:
+        """Wake ready parents and dispatch highest-priority tasks across keyset pages."""
+        now_dt = self._company.clock.now_utc()
+        now, day_key, month_key = format_utc(now_dt), utc_day_key(now_dt), utc_month_key(now_dt)
+        tr.wake_ready_parents(self._company, now)
+        with self._company.db.read_tx() as tx:
+            comp = tx.fetchone(
+                "SELECT company_id, status, policy_json FROM company WHERE singleton_slot = 1"
+            )
+            if comp is None or comp["status"] != "active":
+                return 0
+            cid = str(comp["company_id"])
+            policy = policy_from_mapping(json.loads(str(comp["policy_json"])))
+        with self._lock:
+            running_cnt = len(self._active_tasks)
+        slots = max(0, policy.max_concurrent_sessions - running_cnt)
+        if slots == 0:
+            return 0
+        main_sha = await asyncio.to_thread(self._company.git_ws.main_sha)
+        launched = 0
+        cur_prio, cur_created, cur_id = -1, "", ""
+        while launched < slots:
+            with self._company.db.read_tx() as tx:
+                cands, trunc = tx.fetch_bounded(
+                    "SELECT t.task_id, t.agent_id, t.mode, t.priority, t.created_at, t.base_sha "
+                    "FROM tasks t JOIN agents a ON a.agent_id = t.agent_id "
+                    "WHERE t.status = 'queued' AND a.status = 'active' "
+                    "AND NOT EXISTS ("
+                    "  SELECT 1 FROM sessions s WHERE s.task_id = t.task_id "
+                    "  AND s.status = 'running'"
+                    ") AND ("
+                    "  t.priority > ? OR (t.priority = ? AND t.created_at > ?) "
+                    "  OR (t.priority = ? AND t.created_at = ? AND t.task_id > ?)"
+                    ") ORDER BY t.priority ASC, t.created_at ASC, t.task_id ASC",
+                    (cur_prio, cur_prio, cur_created, cur_prio, cur_created, cur_id),
+                    limit=50,
+                )
+            if not cands:
+                break
+            for cand in cands:
+                cur_prio = int(str(cand["priority"]))
+                cur_created = str(cand["created_at"])
+                cur_id = str(cand["task_id"])
+                if launched >= slots:
+                    break
+                if self._claim_and_launch(
+                    cand,
+                    company_id=cid,
+                    main_sha=main_sha,
+                    day_key=day_key,
+                    month_key=month_key,
+                    now=now,
+                ):
+                    launched += 1
+            if not trunc:
+                break
+        return launched
+
+    def _on_run_task_done(
+        self, session_id: str, task_id: str
+    ) -> Callable[[asyncio.Task[None]], None]:
+        def _cleanup(_task: asyncio.Task[None]) -> None:
+            with self._lock:
+                self._active_tasks.pop(session_id, None)
+                self._active_workers.pop(session_id, None)
+                self._session_task_ids.pop(session_id, None)
+                self._proxy_metered_sessions.discard(session_id)
+                settled = session_id in self._settled_sessions
+                self._settled_sessions.discard(session_id)
+                reason = self._interrupt_reasons.pop(session_id, None)
+            if not settled:
+                self._settle_prestart_cancelled(session_id, task_id, reason)
+
+        return _cleanup
+
+    def _settle_prestart_cancelled(
+        self, session_id: str, task_id: str, reason: InterruptReason | None
+    ) -> None:
+        now = now_utc_str(self._company.clock)
+        self._mcp_registry.revoke_session(session_id)
+        if self._llm_proxy is not None:
+            self._llm_proxy.revoke_session(session_id)
+        with self._company.db.write_tx() as tx:
+            tx.execute(
+                "UPDATE sessions SET status = 'interrupted', finished_at = ?, exit_code = -9, "
+                "cost_basis = 'unknown_killed', summary = ? "
+                "WHERE session_id = ? AND status = 'running'",
+                (now, f"Cancelled before launch ({reason or 'cancel'}).", session_id),
+            )
+            nxt = "waiting_children" if tr.count_open_children_tx(tx, task_id) > 0 else "queued"
+            tx.execute(
+                "UPDATE tasks SET status = ?, updated_at = ? "
+                "WHERE task_id = ? AND status = 'running'",
+                (nxt, now, task_id),
+            )
+
+    def _claim_and_launch(
+        self,
+        cand: dict[str, object],
+        *,
+        company_id: str,
+        main_sha: str,
+        day_key: str,
+        month_key: str,
+        now: str,
+    ) -> bool:
+        tid, aid = str(cand["task_id"]), str(cand["agent_id"])
+        mode = tr.coerce_task_mode(cand["mode"])
+        sid = self._company.ids.new_id("session")
+        log_path = self._company.db.company_dir / "logs" / f"{sid}.jsonl"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._company.db.write_tx() as tx:
+            comp = tx.fetchone("SELECT status, policy_json FROM company WHERE singleton_slot = 1")
+            ag = tx.fetchone("SELECT status, harness, model FROM agents WHERE agent_id = ?", (aid,))
+            if comp is None or comp["status"] != "active" or ag is None or ag["status"] != "active":
+                return False
+            fresh_policy = policy_from_mapping(json.loads(str(comp["policy_json"])))
+            run_cnt_row = tx.fetchone("SELECT COUNT(*) AS c FROM sessions WHERE status = 'running'")
+            if (
+                run_cnt_row is not None
+                and int(str(run_cnt_row["c"])) >= fresh_policy.max_concurrent_sessions
+            ):
+                return False
+            if tx.fetchone(
+                "SELECT 1 FROM sessions WHERE task_id = ? AND status = 'running'", (tid,)
+            ):
+                return False
+            hit = tr.budget_exhaustion_reason_tx(
+                tx,
+                company_id=company_id,
+                agent_id=aid,
+                policy=fresh_policy,
+                day_key=day_key,
+                month_key=month_key,
+            )
+            if hit is not None:
+                tr.record_dedup_system_finding_tx(
+                    self._company,
+                    tx,
+                    dedup_key=hit[0],
+                    severity="warning",
+                    title="Operating budget limit reached",
+                    summary=hit[1],
+                    now=now,
+                )
+                return False
+            if tx.fetchone(
+                "SELECT 1 FROM external_actions WHERE task_id = ? AND status = 'unknown'", (tid,)
+            ):
+                return False
+            harness = tr.coerce_harness_kind(ag["harness"])
+            model = str(ag["model"])
+            base_sha = str(cand["base_sha"] or main_sha)
+            cur = tx.execute(
+                "UPDATE tasks SET status = 'running', base_sha = COALESCE(base_sha, ?), "
+                "updated_at = ? WHERE task_id = ? AND status = 'queued'",
+                (base_sha, now, tid),
+            )
+            if cur.rowcount != 1:
+                return False
+            tx.execute(
+                "INSERT INTO sessions (session_id, task_id, agent_id, harness, model, mode, "
+                "status, started_at, cost_basis, log_path) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'running', ?, 'unknown_killed', ?)",
+                (sid, tid, aid, harness, model, mode, now, str(log_path)),
+            )
+            task_row = tx.fetchone("SELECT * FROM tasks WHERE task_id = ?", (tid,))
+            llm_secret_ref = self._resolve_llm_secret_ref_tx(tx, _HARNESS_PROVIDER[harness])
+        if task_row is None:
+            return False
+        run_task = asyncio.create_task(
+            self._run_session(
+                session_id=sid,
+                task_row=task_row,
+                harness=harness,
+                model=model,
+                mode=mode,
+                log_path=log_path,
+                policy=fresh_policy,
+                llm_secret_ref=llm_secret_ref,
+            )
+        )
+        with self._lock:
+            self._active_tasks[sid] = run_task
+            self._session_task_ids[sid] = tid
+        run_task.add_done_callback(self._on_run_task_done(sid, tid))
+        return True
+
+    async def _run_session(
+        self,
+        *,
+        session_id: str,
+        task_row: dict[str, object],
+        harness: HarnessKind,
+        model: str,
+        mode: TaskMode,
+        log_path: pathlib.Path,
+        policy: CompanyPolicy,
+        llm_secret_ref: str | None,
+    ) -> None:
+        tid, aid = str(task_row["task_id"]), str(task_row["agent_id"])
+        clone_dir: pathlib.Path | None = None
+        start_sha = ""
+        result = WorkerSessionResult(
+            exit_code=1, summary="Failed before launch.", killed=False, cost_basis="unknown_killed"
+        )
+        try:
+            prepared_clone, start_sha = await asyncio.to_thread(
+                tr.prepare_session_clone_sync,
+                self._company,
+                session_id=session_id,
+                task_row=task_row,
+                mode=mode,
+            )
+            clone_dir = prepared_clone
+            charter_md = (
+                ""
+                if mode == "blind_research"
+                else await asyncio.to_thread(tr.read_charter_sync, self._company)
+            )
+            with self._lock:
+                aborted = session_id in self._interrupt_reasons
+            if aborted or not tr.is_session_launch_allowed(self._company, session_id):
+                result = WorkerSessionResult(
+                    exit_code=-9, summary="Aborted before token issue.", killed=True
+                )
+                return
+            mcp_token = self._mcp_registry.issue_session_token(
+                session_id=session_id,
+                task_id=tid,
+                agent_id=aid,
+                mode=mode,
+                clone_dir=prepared_clone,
+            )
+            llm_url: str | None = None
+            llm_tok: str | None = None
+            prov = _HARNESS_PROVIDER[harness]
+            if llm_secret_ref and prov and self._llm_proxy and self._llm_proxy_base_url:
+                llm_tok = self._llm_proxy.issue_token(
+                    session_id=session_id,
+                    task_id=tid,
+                    agent_id=aid,
+                    provider=prov,
+                    pinned_model=model,
+                    secret_store_ref=llm_secret_ref,
+                )
+                llm_url = f"{self._llm_proxy_base_url.rstrip('/')}/llm-proxy"
+            req = WorkerSessionRequest(
+                session_id=session_id,
+                task_id=tid,
+                agent_id=aid,
+                harness=harness,
+                model=model,
+                mode=mode,
+                clone_dir=str(prepared_clone),
+                log_path=str(log_path),
+                prompt=tr.build_worker_prompt(task=task_row, mode=mode, charter_md=charter_md),
+                mcp_url=self._mcp_url,
+                mcp_token=mcp_token,
+                allowed_mcp_tools=tr.MODE_TOOLS[mode],
+                timeout_seconds=policy.session_timeout_seconds,
+                llm_proxy_url=llm_url,
+                llm_proxy_token=llm_tok,
+            )
+            worker = self._worker_factory(harness)
+            with self._lock:
+                self._active_workers[session_id] = worker
+            result = await worker.run_session(req)
+        except asyncio.CancelledError:
+            result = WorkerSessionResult(
+                exit_code=-9,
+                summary="Session cancelled.",
+                killed=True,
+                cost_basis="unknown_killed",
+            )
+        except (SourdoughError, OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+            result = WorkerSessionResult(
+                exit_code=1,
+                summary=self._company.scrubber.scrub_text(f"Worker error: {exc}"),
+                cost_basis="unknown_killed",
+            )
+        finally:
+            self._mcp_registry.revoke_session(session_id)
+            if self._llm_proxy is not None:
+                self._llm_proxy.revoke_session(session_id)
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.sleep(0)
+            with self._lock:
+                used_proxy = session_id in self._proxy_metered_sessions
+                interrupt_reason = self._interrupt_reasons.get(session_id)
+            settle_task = asyncio.create_task(
+                self._settle_session(
+                    session_id=session_id,
+                    task_id=tid,
+                    agent_id=aid,
+                    mode=mode,
+                    clone_dir=clone_dir,
+                    start_sha=start_sha,
+                    result=result,
+                    used_proxy=used_proxy,
+                    interrupt_reason=interrupt_reason,
+                    policy=policy,
+                )
+            )
+            await tr.await_uninterruptible(settle_task)
+            if clone_dir is not None:
+                rm_task = asyncio.create_task(asyncio.to_thread(tr.remove_path_sync, clone_dir))
+                await tr.await_uninterruptible(rm_task)
+
+    async def _settle_session(
+        self,
+        *,
+        session_id: str,
+        task_id: str,
+        agent_id: str,
+        mode: TaskMode,
+        clone_dir: pathlib.Path | None,
+        start_sha: str,
+        result: WorkerSessionResult,
+        used_proxy: bool,
+        interrupt_reason: InterruptReason | None,
+        policy: CompanyPolicy,
+    ) -> None:
+        now_dt = self._company.clock.now_utc()
+        now, day_key, month_key = format_utc(now_dt), utc_day_key(now_dt), utc_month_key(now_dt)
+        with self._company.db.read_tx() as tx:
+            pre_task = tx.fetchone("SELECT status FROM tasks WHERE task_id = ?", (task_id,))
+            pre_status = str(pre_task["status"]) if pre_task is not None else "done"
+            can_chk = mode == "standard" and tr.should_checkpoint_standard_tx(
+                tx, task_id, pre_status
+            )
+        chk_sha: str | None = None
+        chk_err: str | None = None
+        if can_chk and clone_dir and start_sha:
+            chk_sha, chk_err = await asyncio.to_thread(
+                tr.checkpoint_clone_sync,
+                self._company,
+                clone_dir=clone_dir,
+                base_sha=start_sha,
+                task_id=task_id,
+                summary="checkpoint",
+            )
+        woken_parent: str | None = None
+        with self._company.db.write_tx() as tx:
+            comp = self._company.require_company_row(tx)
+            cid, is_paused = str(comp["company_id"]), comp["status"] != "active"
+            task = tx.fetchone("SELECT * FROM tasks WHERE task_id = ?", (task_id,))
+            if task is None:
+                return
+            t_st = str(task["status"])
+            if tr.should_checkpoint_standard_tx(tx, task_id, t_st):
+                if chk_sha is not None:
+                    tx.execute(
+                        "UPDATE tasks SET base_sha = ?, head_sha = ?, updated_at = ? "
+                        "WHERE task_id = ? AND status = ?",
+                        (chk_sha, chk_sha, now, task_id, t_st),
+                    )
+                elif chk_err is not None:
+                    self._company.append_task_update(
+                        tx,
+                        task_id=task_id,
+                        source="system",
+                        text=f"WIP checkpoint failed before clone cleanup: {chk_err}",
+                    )
+            self._persist_session_usage_tx(
+                tx,
+                session_id=session_id,
+                company_id=cid,
+                agent_id=agent_id,
+                result=result,
+                used_proxy=used_proxy,
+                day_key=day_key,
+                month_key=month_key,
+                now=now,
+            )
+            ses_status, woken_parent = self._resolve_post_session_status_tx(
+                tx,
+                task=task,
+                mode=mode,
+                result=result,
+                is_paused=is_paused,
+                interrupt_reason=interrupt_reason,
+                policy=policy,
+                now=now,
+            )
+            safe_summary = self._company.scrubber.scrub_text(result.summary)[:2000]
+            tx.execute(
+                "UPDATE sessions SET status = ?, finished_at = ?, exit_code = ?, "
+                "sandbox_id = COALESCE(?, sandbox_id), summary = ? WHERE session_id = ?",
+                (ses_status, now, result.exit_code, result.sandbox_id, safe_summary, session_id),
+            )
+        with self._lock:
+            self._settled_sessions.add(session_id)
+        self._company.emit_event(
+            "session.finished",
+            {"session_id": session_id, "task_id": task_id, "exit_code": result.exit_code},
+        )
+        if woken_parent is not None:
+            self._company.emit_event("task.woken", {"task_id": woken_parent})
+
+    def _resolve_post_session_status_tx(
+        self,
+        tx: SqlTx,
+        *,
+        task: dict[str, object],
+        mode: TaskMode,
+        result: WorkerSessionResult,
+        is_paused: bool,
+        interrupt_reason: InterruptReason | None,
+        policy: CompanyPolicy,
+        now: str,
+    ) -> tuple[SessionEndStatus, str | None]:
+        cur_status = str(task["status"])
+        if cur_status == "running":
+            return self._settle_still_running_task_tx(
+                tx,
+                task=task,
+                mode=mode,
+                result=result,
+                is_paused=is_paused,
+                interrupt_reason=interrupt_reason,
+                policy=policy,
+                now=now,
+            )
+        if cur_status == "done":
+            woken = tr.notify_parent_on_child_terminal_tx(
+                self._company, tx, child_row=task, outcome_text="done", now=now
+            )
+            if isinstance(task.get("trigger_id"), str) and task["trigger_id"]:
+                tx.execute(
+                    "UPDATE triggers SET consecutive_failures = 0, updated_at = ? "
+                    "WHERE trigger_id = ?",
+                    (now, str(task["trigger_id"])),
+                )
+            return "completed", woken
+        if cur_status == "cancelled":
+            return "cancelled", None
+        return ("interrupted" if result.killed else "completed"), None
+
+    def _persist_session_usage_tx(
+        self,
+        tx: SqlTx,
+        *,
+        session_id: str,
+        company_id: str,
+        agent_id: str,
+        result: WorkerSessionResult,
+        used_proxy: bool,
+        day_key: str,
+        month_key: str,
+        now: str,
+    ) -> None:
+        cur_ses = tx.fetchone("SELECT cost_basis FROM sessions WHERE session_id = ?", (session_id,))
+        is_proxy = used_proxy or (
+            cur_ses is not None and cur_ses["cost_basis"] in {"exact_proxy", "partial_proxy"}
+        )
+        if is_proxy:
+            if result.killed or result.timed_out:
+                tx.execute(
+                    "UPDATE sessions SET cost_basis = 'partial_proxy' WHERE session_id = ?",
+                    (session_id,),
+                )
+            return
+        if result.cost_micros is not None:
+            eff_basis = (
+                "unknown_killed" if (result.killed or result.timed_out) else result.cost_basis
+            )
+            tx.execute(
+                "UPDATE sessions SET input_tokens = ?, cached_input_tokens = ?, "
+                "output_tokens = ?, cost_micros = ?, cost_basis = ? WHERE session_id = ?",
+                (
+                    result.input_tokens,
+                    result.cached_input_tokens,
+                    result.output_tokens,
+                    result.cost_micros,
+                    eff_basis,
+                    session_id,
+                ),
+            )
+            tr.increment_budget_windows_tx(
+                tx,
+                company_id=company_id,
+                agent_id=agent_id,
+                day_key=day_key,
+                month_key=month_key,
+                cost_micros=result.cost_micros,
+                now=now,
+            )
+
+    def _settle_still_running_task_tx(
+        self,
+        tx: SqlTx,
+        *,
+        task: dict[str, object],
+        mode: TaskMode,
+        result: WorkerSessionResult,
+        is_paused: bool,
+        interrupt_reason: InterruptReason | None,
+        policy: CompanyPolicy,
+        now: str,
+    ) -> tuple[SessionEndStatus, str | None]:
+        tid, aid = str(task["task_id"]), str(task["agent_id"])
+        if is_paused or interrupt_reason in {"pause", "shutdown", "budget"}:
+            nxt = "waiting_children" if tr.count_open_children_tx(tx, tid) > 0 else "queued"
+            tx.execute(
+                "UPDATE tasks SET status = ?, updated_at = ? WHERE task_id = ?", (nxt, now, tid)
+            )
+            why = "company pause" if is_paused else (interrupt_reason or "interrupt")
+            self._company.append_task_update(
+                tx,
+                task_id=tid,
+                source="system",
+                text=f"Session interrupted ({why}); moved to {nxt}.",
+            )
+            return "interrupted", None
+        if mode == "standard" and tr.count_open_children_tx(tx, tid) > 0:
+            tx.execute(
+                "UPDATE tasks SET status = 'waiting_children', updated_at = ? WHERE task_id = ?",
+                (now, tid),
+            )
+            return "completed", None
+        if mode in {"review", "blind_research"}:
+            target_sha = str(task["target_sha"]) if task.get("target_sha") is not None else None
+            found = tr.has_required_finding_tx(
+                tx, task_id=tid, agent_id=aid, mode=mode, target_sha=target_sha
+            )
+            if (
+                found is not None
+                and result.exit_code == 0
+                and not result.killed
+                and not result.timed_out
+            ):
+                tx.execute(
+                    "UPDATE tasks SET status = 'done', completed_at = ?, updated_at = ? "
+                    "WHERE task_id = ?",
+                    (now, now, tid),
+                )
+                out_txt = (
+                    f"done (review outcome={found.get('outcome')} sha={found.get('reviewed_sha')})"
+                    if mode == "review"
+                    else f"done (finding={found.get('finding_id')})"
+                )
+                woken = tr.notify_parent_on_child_terminal_tx(
+                    self._company, tx, child_row=task, outcome_text=out_txt, now=now
+                )
+                if isinstance(task.get("trigger_id"), str) and task["trigger_id"]:
+                    tx.execute(
+                        "UPDATE triggers SET consecutive_failures = 0, updated_at = ? "
+                        "WHERE trigger_id = ?",
+                        (now, str(task["trigger_id"])),
+                    )
+                return "completed", woken
+        retries = int(str(task["failure_retries"]))
+        if retries < policy.max_failure_retries:
+            diag = self._company.scrubber.scrub_text(result.summary.strip())[:240]
+            base_msg = (
+                "Session timed out; checkpoint saved — resume and finish."
+                if result.timed_out
+                else (
+                    "Session exited without calling `sourdough_submit`."
+                    if mode == "standard"
+                    else "Session exited without recording required `Finding`."
+                )
+            )
+            reason = f"{base_msg} (exit={result.exit_code}" + (f": {diag})" if diag else ")")
+            self._company.append_task_update(tx, task_id=tid, source="system", text=reason)
+            tx.execute(
+                "UPDATE tasks SET status = 'queued', failure_retries = failure_retries + 1, "
+                "updated_at = ? WHERE task_id = ?",
+                (now, tid),
+            )
+            return ("interrupted" if result.killed else "failed"), None
+        tx.execute(
+            "UPDATE tasks SET status = 'failed', completed_at = ?, updated_at = ? "
+            "WHERE task_id = ?",
+            (now, now, tid),
+        )
+        if isinstance(task.get("trigger_id"), str) and task["trigger_id"]:
+            tr.record_trigger_failure_tx(
+                self._company,
+                tx,
+                trigger_id=str(task["trigger_id"]),
+                reason=result.summary[:200],
+                now=now,
+            )
+        woken = tr.notify_parent_on_child_terminal_tx(
+            self._company, tx, child_row=task, outcome_text="failed", now=now
+        )
+        return ("interrupted" if result.killed else "failed"), woken
+
+    async def tick_once(self) -> dict[str, int]:
+        """Run one deterministic scheduler cycle (triggers then priority dispatch)."""
+        fired = await self.tick_triggers()
+        launched = await self.tick_dispatch()
+        return {"triggers_fired": fired, "sessions_launched": launched}
+
+    async def wait_idle(self, *, timeout_seconds: float = 15.0) -> None:
+        """Await completion of all currently active in-flight worker sessions."""
+        async with asyncio.timeout(timeout_seconds):
+            while True:
+                with self._lock:
+                    tasks = [t for t in self._active_tasks.values() if not t.done()]
+                    bg = [t for t in self._bg_cancels if not t.done()]
+                pending = [*tasks, *bg]
+                if not pending:
+                    return
+                await asyncio.gather(*pending, return_exceptions=True)
+
+    def start(self) -> None:
+        """Start the background `$0`-idle scheduler loop on the active event loop."""
+        if self._loop_task is not None and not self._loop_task.done():
+            return
+        self._stop_event.clear()
+        self._loop_task = asyncio.create_task(self._run_loop())
+
+    async def stop(self) -> None:
+        """Gracefully stop the background loop and interrupt active sessions without retry burn."""
+        self._stop_event.set()
+        if self._loop_task is not None:
+            self._loop_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._loop_task
+            self._loop_task = None
+        await self.cancel_all_sessions(reason="shutdown")
+
+    async def _run_loop(self) -> None:
+        while not self._stop_event.is_set():
+            with contextlib.suppress(SourdoughError, OSError, RuntimeError, ValueError):
+                await self.tick_once()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop_event.wait(), timeout=self._tick_interval)
+
+
+__all__ = ("McpSessionRegistry", "Scheduler")

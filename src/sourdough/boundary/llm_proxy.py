@@ -538,15 +538,19 @@ class _StreamMeter:
         rate_cards: Mapping[str, ModelRate],
         on_usage: Callable[[str, ProxyUsage], None] | None,
         is_active: Callable[[], bool],
+        is_aborted: Callable[[], bool],
+        mark_aborted: Callable[[], None],
         binding: ProxySessionBinding,
         req_1h: bool,
     ) -> None:
         self._rate_cards, self._on_usage, self._is_active = rate_cards, on_usage, is_active
+        self._is_aborted, self._mark_aborted = is_aborted, mark_aborted
         self._binding, self._req_1h = binding, req_1h
         self._sse_buf = bytearray()
         self._running: _UsageCounts | None = None
         self._reported = _UsageCounts(0, 0, 0, 0, 0)
         self._reported_cost = 0
+        self._emitted_partial = False
 
     def emit(
         self, counts: _UsageCounts, *, basis: Literal["exact_proxy", "partial_proxy"]
@@ -563,6 +567,9 @@ class _StreamMeter:
             output_tokens=e.out,
             rate_cards=self._rate_cards,
         )
+        eff: Literal["exact_proxy", "partial_proxy"] = (
+            "partial_proxy" if self._is_aborted() else basis
+        )
         r = self._reported
         di, dc, dw = max(0, e.inp - r.inp), max(0, e.crd - r.crd), max(0, e.cw - r.cw)
         do, dm, d1 = (
@@ -570,12 +577,14 @@ class _StreamMeter:
             max(0, cost - self._reported_cost),
             max(0, e.c1h - r.c1h),
         )
-        if di or dc or dw or do or dm:
+        upgrade = eff == "exact_proxy" and self._emitted_partial
+        if di or dc or dw or do or dm or upgrade:
             self._reported = _merge_usage(r, e) or e
             self._reported_cost = max(self._reported_cost, cost)
+            self._emitted_partial = eff == "partial_proxy"
             if self._on_usage is not None:
-                self._on_usage(self._binding.session_id, ProxyUsage(di, dc, dw, do, dm, basis, d1))
-        return ProxyUsage(e.inp, e.crd, e.cw, e.out, cost, basis, e.c1h)
+                self._on_usage(self._binding.session_id, ProxyUsage(di, dc, dw, do, dm, eff, d1))
+        return ProxyUsage(e.inp, e.crd, e.cw, e.out, cost, eff, e.c1h)
 
     def feed_sse(self, data: bytes) -> None:
         if not data:
@@ -610,9 +619,12 @@ class _StreamMeter:
         eff: Literal["exact_proxy", "partial_proxy"] = (
             "exact_proxy" if (basis == "exact_proxy" and ok) else "partial_proxy"
         )
+        if eff == "partial_proxy":
+            self._mark_aborted()
         return self.emit(counts, basis=eff)
 
     def finalize_partial_safe(self, chunks: list[bytes]) -> None:
+        self._mark_aborted()
         with contextlib.suppress(PolicyDeniedError, ValidationError, ValueError, RuntimeError):
             self.finalize(b"".join(chunks), basis="partial_proxy")
 
@@ -639,6 +651,7 @@ class LlmBudgetProxy:
         self._by_token_hash: dict[str, ProxySessionBinding] = {}
         self._by_session: dict[str, tuple[str, ProxySessionBinding]] = {}
         self._inflight: dict[str, set[asyncio.Task[object]]] = {}
+        self._aborted_sessions: set[str] = set()
 
     def issue_token(
         self,
@@ -680,7 +693,17 @@ class LlmBudgetProxy:
         existing = self._by_session.pop(session_id, None)
         if existing is not None:
             self._by_token_hash.pop(existing[0], None)
+        self._aborted_sessions.discard(session_id)
         self._cancel_tasks_threadsafe(self._inflight.pop(session_id, set()))
+
+    def _is_session_aborted(self, session_id: str) -> bool:
+        with self._lock:
+            return session_id in self._aborted_sessions
+
+    def _mark_session_aborted(self, session_id: str) -> None:
+        with self._lock:
+            if session_id in self._by_session:
+                self._aborted_sessions.add(session_id)
 
     def revoke_session(self, session_id: str) -> None:
         """Revoke one session proxy token and cancel any in-flight upstream streams in 0ms."""
@@ -693,6 +716,7 @@ class LlmBudgetProxy:
             count = len(self._by_session)
             self._by_token_hash.clear()
             self._by_session.clear()
+            self._aborted_sessions.clear()
             tasks = {t for grp in self._inflight.values() for t in grp}
             self._inflight.clear()
         self._cancel_tasks_threadsafe(tasks)
@@ -707,6 +731,12 @@ class LlmBudgetProxy:
                 if hmac.compare_digest(stored_hash, tok_hash):
                     return stored_hash, binding
         raise AuthError("invalid_proxy_token", "Invalid or revoked LLM proxy token.")
+
+    def verify_provider_token(self, *, bearer_token: str, provider: ProviderName) -> None:
+        """Fail closed before reading HTTP bodies if bearer token is invalid or wrong provider."""
+        _, binding = self._authenticate(bearer_token)
+        if binding.provider != provider:
+            raise ForbiddenError("provider_pin_violation", "Token bound to a different provider.")
 
     def _check_openai_cache_ttl(self, raw_ttl: object) -> bool:
         if raw_ttl is None or raw_ttl in {"in_memory", "in-memory", "30m", "default"}:
@@ -952,6 +982,8 @@ class LlmBudgetProxy:
             rate_cards=self._rate_cards,
             on_usage=self._on_usage,
             is_active=lambda: self._is_token_active(binding.session_id, tok_hash),
+            is_aborted=lambda: self._is_session_aborted(binding.session_id),
+            mark_aborted=lambda: self._mark_session_aborted(binding.session_id),
             binding=binding,
             req_1h=req_1h,
         )
