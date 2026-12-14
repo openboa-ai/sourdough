@@ -25,45 +25,16 @@ from sourdough.kernel.errors import (
     ValidationError,
 )
 from sourdough.kernel.ids import Uuid7IdGenerator
-from sourdough.kernel.types import SandboxCommandResult
 from sourdough.os.company import CompanyService
 from sourdough.os.merge_gate import MergeGate
 from sourdough.os.proposals import ProposalService
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Iterator
 
 
-class _LocalSubprocessSandbox:
-    """Portable subprocess sandbox for CI environments without Linux `bwrap`."""
-
-    async def run_airgapped_command(
-        self,
-        *,
-        work_dir: pathlib.Path,
-        command: Sequence[str],
-        timeout_seconds: int,
-        env: Mapping[str, str] | None = None,
-    ) -> SandboxCommandResult:
-        _ = env
-        proc = await asyncio.create_subprocess_exec(
-            *command,
-            cwd=str(work_dir),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
-        return SandboxCommandResult(
-            exit_code=proc.returncode if proc.returncode is not None else -1,
-            stdout=out_b.decode("utf-8", errors="replace"),
-            stderr=err_b.decode("utf-8", errors="replace"),
-            duration_ms=1,
-            timed_out=False,
-        )
-
-    async def reap_orphans(self) -> int:
-        return 0
+from tests.sandbox_helpers import LocalSubprocessSandbox as _LocalSubprocessSandbox
 
 
 def _pending_proposals(props: ProposalService) -> list[dict[str, object]]:
@@ -459,7 +430,7 @@ async def test_proposals_financial_stop_reconciliation_decision_and_gated_merge(
         assert gm_resolved["merge_status"] == "merged"
         assert ws.read_file_at_ref("main", "COMPANY.md") == "# Quant Co v2\n"
     finally:
-        gw.close()
+        await gw.aclose()
         db.close()
 
 
@@ -752,7 +723,7 @@ async def test_outbound_security_pause_drain_cross_month_mcp_and_startup_recover
         assert e_done["status"] == "reconciled"
         assert e_done["budget_reserved"] == 1
     finally:
-        gw.close()
+        await gw.aclose()
         db.close()
 
 
@@ -887,5 +858,5 @@ async def test_proposals_cross_task_unknown_financial_guard_and_pagination(
         assert ok["status"] == "approved"
         assert ok["fulfillment_status"] == "completed"
     finally:
-        gw.close()
+        await gw.aclose()
         db.close()

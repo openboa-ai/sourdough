@@ -28,6 +28,27 @@ class WorkerPort(Protocol):
 class SandboxProvider(Protocol):
     """Swappable isolated compute runtime for worker containment and air-gapped checks."""
 
+    @property
+    def is_oci(self) -> bool:
+        """Return True when sessions execute inside an isolated OCI container."""
+
+    def prepare_worker_launch(
+        self,
+        *,
+        session_id: str,
+        work_dir: pathlib.Path,
+        command: Sequence[str],
+        worker_env: Mapping[str, str],
+        writable: bool,
+        internal_network: str = "none",
+        extra_ro_mounts: Sequence[tuple[pathlib.Path, str]] = (),
+        extra_rw_paths: Sequence[pathlib.Path] = (),
+    ) -> tuple[list[str], dict[str, str], str | None]:
+        """Prepare sandboxed subprocess `(argv, host_env, sandbox_id)` for one worker session."""
+
+    async def kill_worker(self, sandbox_id: str) -> None:
+        """Immediately terminate an active worker sandbox (container kill for OCI, no-op host)."""
+
     async def run_airgapped_command(
         self,
         *,

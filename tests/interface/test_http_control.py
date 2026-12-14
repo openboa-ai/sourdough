@@ -29,7 +29,7 @@ from sourdough.interface.http_worker import build_worker_plane_app
 from sourdough.kernel.clock import FixedClock, now_utc_str
 from sourdough.kernel.errors import ForbiddenError, NotFoundError, SourdoughError
 from sourdough.kernel.ids import Uuid7IdGenerator
-from sourdough.kernel.types import SandboxCommandResult, WorkerSessionRequest, WorkerSessionResult
+from sourdough.kernel.types import WorkerSessionRequest, WorkerSessionResult
 from sourdough.os.company import CompanyService
 from sourdough.os.mcp_tools import McpToolServer
 from sourdough.os.merge_gate import MergeGate
@@ -38,41 +38,13 @@ from sourdough.os.scheduler import Scheduler
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import AsyncIterator, Mapping, Sequence
+    from collections.abc import AsyncIterator
 
     from fastapi import FastAPI
     from starlette.types import Message, Scope
 
 
-class _LocalSubprocessSandbox:
-    """Portable subprocess sandbox for CI environments without Linux `bwrap`."""
-
-    async def run_airgapped_command(
-        self,
-        *,
-        work_dir: pathlib.Path,
-        command: Sequence[str],
-        timeout_seconds: int,
-        env: Mapping[str, str] | None = None,
-    ) -> SandboxCommandResult:
-        _ = env
-        proc = await asyncio.create_subprocess_exec(
-            *command,
-            cwd=str(work_dir),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
-        return SandboxCommandResult(
-            exit_code=proc.returncode if proc.returncode is not None else -1,
-            stdout=out_b.decode("utf-8", errors="replace"),
-            stderr=err_b.decode("utf-8", errors="replace"),
-            duration_ms=1,
-            timed_out=False,
-        )
-
-    async def reap_orphans(self) -> int:
-        return 0
+from tests.sandbox_helpers import LocalSubprocessSandbox as _LocalSubprocessSandbox
 
 
 async def _assert_sse_scrubbed_and_unsubscribes(

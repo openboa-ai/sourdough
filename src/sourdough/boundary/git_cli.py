@@ -156,9 +156,27 @@ def _assert_safe_repo_path(raw_path: str) -> str:
     return norm
 
 
-def _read_regular_file_nofollow(
-    parent_fd: int, name: str, rel_path: str, root_dev: int
-) -> tuple[bytes, bool]:
+def _clear_staging_worktree(staging_dir: pathlib.Path) -> None:
+    """Clear all non-`.git` top-level entries in `staging_dir` before streaming files in."""
+    for entry in list(staging_dir.iterdir()):
+        if entry.name == ".git":
+            continue
+        if entry.is_symlink() or not entry.is_dir():
+            entry.unlink()
+        else:
+            shutil.rmtree(entry)
+
+
+def _stream_regular_file_nofollow(
+    parent_fd: int,
+    name: str,
+    rel_path: str,
+    dest_path: pathlib.Path,
+    *,
+    root_dev: int,
+    counters: list[int],
+) -> None:
+    """Copy one verified regular file in 64 KiB chunks directly into `dest_path` (O(1) RAM)."""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(name, flags, dir_fd=parent_fd)
@@ -170,14 +188,28 @@ def _read_regular_file_nofollow(
             raise ValidationError("unsafe_clone_entry", f"Non-regular/hardlinked file: {rel_path}")
         if st.st_size > _MAX_STAGE_FILE_BYTES:
             raise ValidationError("stage_file_too_large", f"File exceeds byte cap: {rel_path}")
-        chunks: list[bytes] = []
-        total = 0
-        while chunk := os.read(fd, 65536):
-            total += len(chunk)
-            if total > _MAX_STAGE_FILE_BYTES:
-                raise ValidationError("stage_file_too_large", f"File grew past cap: {rel_path}")
-            chunks.append(chunk)
-        return b"".join(chunks), bool(st.st_mode & 0o111)
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        mode = 0o755 if (st.st_mode & 0o111) else 0o644
+        out_fd = os.open(str(dest_path), wflags, mode)
+        try:
+            file_total = 0
+            while chunk := os.read(fd, 65536):
+                file_total += len(chunk)
+                if file_total > _MAX_STAGE_FILE_BYTES:
+                    raise ValidationError("stage_file_too_large", f"File grew past cap: {rel_path}")
+                counters[0] += len(chunk)
+                if counters[0] > _MAX_STAGE_TOTAL_BYTES:
+                    raise ValidationError("stage_byte_limit", "Submission exceeds max total size.")
+                view = memoryview(chunk)
+                while view:
+                    written = os.write(out_fd, view)
+                    if written <= 0:
+                        raise OSError("Short write (0 bytes) while staging worker file.")
+                    view = view[written:]
+            os.fchmod(out_fd, mode)
+        finally:
+            os.close(out_fd)
     except OSError as exc:
         raise ValidationError("unsafe_clone_entry", f"Failed reading entry: {rel_path}") from exc
     finally:
@@ -189,9 +221,10 @@ def _walk_worker_subdir(
     name: str,
     rel: str,
     *,
+    staging_dir: pathlib.Path,
     root_dev: int,
     depth: int,
-    files: dict[str, tuple[bytes, bool]],
+    seen: set[str],
     counters: list[int],
 ) -> None:
     counters[1] += 1
@@ -206,7 +239,13 @@ def _walk_worker_subdir(
         if os.fstat(child_fd).st_dev != root_dev:
             raise ValidationError("unsafe_clone_entry", f"Mount crossing rejected: {rel}")
         _walk_worker_dir(
-            child_fd, rel, root_dev=root_dev, depth=depth + 1, files=files, counters=counters
+            child_fd,
+            rel,
+            staging_dir=staging_dir,
+            root_dev=root_dev,
+            depth=depth + 1,
+            seen=seen,
+            counters=counters,
         )
     finally:
         os.close(child_fd)
@@ -217,22 +256,22 @@ def _collect_worker_file(
     name: str,
     rel: str,
     *,
+    staging_dir: pathlib.Path,
     root_dev: int,
-    files: dict[str, tuple[bytes, bool]],
+    seen: set[str],
     counters: list[int],
 ) -> None:
-    if len(files) >= _MAX_STAGE_FILES:
+    if len(seen) >= _MAX_STAGE_FILES:
         raise ValidationError("stage_file_limit", "Submission exceeds maximum file count.")
-    data, is_exec = _read_regular_file_nofollow(dir_fd, name, rel, root_dev)
-    counters[0] += len(data)
-    if counters[0] > _MAX_STAGE_TOTAL_BYTES:
-        raise ValidationError("stage_byte_limit", "Submission exceeds maximum total size.")
     norm = _assert_safe_repo_path(rel)
-    if norm != rel or norm in files:
+    if norm != rel or norm in seen:
         raise ValidationError(
             "unsafe_clone_entry", f"Noncanonical or colliding filename rejected: {rel!r}"
         )
-    files[norm] = (data, is_exec)
+    seen.add(norm)
+    _stream_regular_file_nofollow(
+        dir_fd, name, rel, staging_dir / norm, root_dev=root_dev, counters=counters
+    )
 
 
 def _validate_entry_name(name: str, prefix: str) -> str:
@@ -248,12 +287,13 @@ def _walk_worker_dir(
     dir_fd: int,
     prefix: str,
     *,
+    staging_dir: pathlib.Path,
     root_dev: int,
     depth: int,
-    files: dict[str, tuple[bytes, bool]],
+    seen: set[str],
     counters: list[int],
 ) -> None:
-    """Recursively validate and collect regular files (`counters=[total_bytes, dir_count]`)."""
+    """Recursively validate and stream regular files (`counters=[total_bytes, dir_count]`)."""
     if depth > _MAX_STAGE_DEPTH:
         raise ValidationError("stage_depth_limit", "Submission exceeds maximum directory depth.")
     for name in sorted(os.listdir(dir_fd)):
@@ -270,31 +310,27 @@ def _walk_worker_dir(
             if st.st_dev != root_dev:
                 raise ValidationError("unsafe_clone_entry", f"Mount crossing rejected: {rel}")
             _walk_worker_subdir(
-                dir_fd, name, rel, root_dev=root_dev, depth=depth, files=files, counters=counters
+                dir_fd,
+                name,
+                rel,
+                staging_dir=staging_dir,
+                root_dev=root_dev,
+                depth=depth,
+                seen=seen,
+                counters=counters,
             )
             continue
         if not stat.S_ISREG(st.st_mode):
             raise ValidationError("unsafe_clone_entry", f"Special file rejected: {rel}")
-        _collect_worker_file(dir_fd, name, rel, root_dev=root_dev, files=files, counters=counters)
-
-
-def _mirror_files_into_staging(
-    staging_dir: pathlib.Path, files: dict[str, tuple[bytes, bool]]
-) -> None:
-    """Clear all non-`.git` top-level entries in `staging_dir` and write validated regular files."""
-    for entry in list(staging_dir.iterdir()):
-        if entry.name == ".git":
-            continue
-        if entry.is_symlink() or not entry.is_dir():
-            entry.unlink()
-        else:
-            shutil.rmtree(entry)
-    for rel, (data, is_exec) in files.items():
-        safe_rel = _assert_safe_repo_path(rel)
-        dest = staging_dir / safe_rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
-        dest.chmod(0o755 if is_exec else 0o644)
+        _collect_worker_file(
+            dir_fd,
+            name,
+            rel,
+            staging_dir=staging_dir,
+            root_dev=root_dev,
+            seen=seen,
+            counters=counters,
+        )
 
 
 class GitWorkspace:
@@ -453,6 +489,33 @@ class GitWorkspace:
             return ()
         return tuple(sorted({normalize_repo_path(p) for p in proc.stdout.split("\x00") if p}))
 
+    def _publish_staged_main_cas(self, staging: pathlib.Path, old_main: str, *, label: str) -> str:
+        """Fetch `HEAD` from `staging` into `workspace.git` and atomically CAS `refs/heads/main`."""
+        new_sha = _validate_sha(_run_git_ok(["rev-parse", "HEAD"], cwd=staging), label)
+        _run_git_ok(["fetch", "--quiet", str(staging), new_sha], cwd=self._bare_dir)
+        upd = _run_git(["update-ref", "refs/heads/main", new_sha, old_main], cwd=self._bare_dir)
+        if upd.returncode != 0:
+            raise ConflictError("main_moved", "refs/heads/main advanced concurrently.")
+        return new_sha
+
+    def _find_commit_by_trailer(
+        self, trailer_key: str, expected_value: str, *, merges_only: bool, label: str
+    ) -> str | None:
+        args = ["log", "refs/heads/main", "--first-parent"]
+        if merges_only:
+            args.append("--merges")
+        args.append(f"--format=%H%x00%(trailers:key={trailer_key},valueonly,separator=%x1f)%x00")
+        proc = _run_git(args, cwd=self._bare_dir)
+        if proc.returncode != 0:
+            raise InvariantError("git_failed", f"git log failed: {proc.stderr.strip()[:300]}")
+        parts = proc.stdout.split("\x00")
+        for idx in range(0, len(parts) - 1, 2):
+            sha_raw = parts[idx].strip()
+            vals = [v.strip() for v in parts[idx + 1].split("\x1f") if v.strip()]
+            if sha_raw and expected_value in vals:
+                return _validate_sha(sha_raw, label)
+        return None
+
     def write_protected_file(
         self,
         *,
@@ -480,12 +543,7 @@ class GitWorkspace:
             if not _run_git_ok(["status", "--porcelain"], cwd=staging):
                 return old_main
             _run_git_ok(["commit", "--quiet", "-m", clean_msg], cwd=staging)
-            new_sha = _validate_sha(_run_git_ok(["rev-parse", "HEAD"], cwd=staging), "new_sha")
-            _run_git_ok(["fetch", "--quiet", str(staging), new_sha], cwd=self._bare_dir)
-            upd = _run_git(["update-ref", "refs/heads/main", new_sha, old_main], cwd=self._bare_dir)
-            if upd.returncode != 0:
-                raise ConflictError("main_moved", "refs/heads/main advanced concurrently.")
-            return new_sha
+            return self._publish_staged_main_cas(staging, old_main, label="new_sha")
         finally:
             shutil.rmtree(staging, ignore_errors=True)
 
@@ -515,26 +573,34 @@ class GitWorkspace:
         base_sha: str,
         message: str,
     ) -> StagedSnapshot:
-        """Zero-trust mirror `clone_dir` (excluding `.git/`) into host staging and push task ref."""
+        """Zero-trust stream `clone_dir` (excluding `.git/`) into host staging and push task ref."""
         safe_tid = _validate_ref_token(task_id, "task_id")
         b_sha = _validate_sha(base_sha, "base_sha")
         clean_msg = _validate_commit_message(message)
         dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        files: dict[str, tuple[bytes, bool]] = {}
-        try:
-            root_fd = os.open(str(clone_dir), dir_flags)
-        except OSError as exc:
-            raise ValidationError("unsafe_clone_entry", "Invalid worker clone directory.") from exc
-        try:
-            root_dev = os.fstat(root_fd).st_dev
-            _walk_worker_dir(root_fd, "", root_dev=root_dev, depth=0, files=files, counters=[0, 0])
-        finally:
-            os.close(root_fd)
-
         staging = self._new_staging_dir("stage")
         try:
-            self._clone_bare_at(staging, b_sha)
-            _mirror_files_into_staging(staging, files)
+            try:
+                root_fd = os.open(str(clone_dir), dir_flags)
+            except OSError as exc:
+                raise ValidationError(
+                    "unsafe_clone_entry", "Invalid worker clone directory."
+                ) from exc
+            try:
+                self._clone_bare_at(staging, b_sha)
+                _clear_staging_worktree(staging)
+                root_dev = os.fstat(root_fd).st_dev
+                _walk_worker_dir(
+                    root_fd,
+                    "",
+                    staging_dir=staging,
+                    root_dev=root_dev,
+                    depth=0,
+                    seen=set(),
+                    counters=[0, 0],
+                )
+            finally:
+                os.close(root_fd)
             _run_git_ok(["add", "-A", "--", "."], cwd=staging)
             if not _run_git_ok(["status", "--porcelain"], cwd=staging):
                 changed_vs_main = self.list_changed_paths(self.main_sha(), b_sha)
@@ -636,36 +702,18 @@ class GitWorkspace:
                     parse_checks_config(checks_file.read_text(encoding="utf-8"))
                 except (OSError, UnicodeDecodeError, ValidationError) as exc:
                     raise ValidationError("invalid_checks_config", str(exc)) from exc
-            _run_git_ok(["fetch", "--quiet", str(staging), new_sha], cwd=self._bare_dir)
-            upd = _run_git(["update-ref", "refs/heads/main", new_sha, old_main], cwd=self._bare_dir)
-            if upd.returncode != 0:
-                raise ConflictError("main_moved", "refs/heads/main advanced concurrently.")
-            return new_sha
+            return self._publish_staged_main_cas(staging, old_main, label="merge_sha")
         finally:
             shutil.rmtree(staging, ignore_errors=True)
 
     def find_merge_commit_by_id(self, merge_id: str) -> str | None:
         """Locate a first-parent merge commit on `main` carrying trailer `Sourdough-Merge-Id`."""
-        safe_mid = _validate_ref_token(merge_id, "merge_id")
-        proc = _run_git(
-            [
-                "log",
-                "refs/heads/main",
-                "--first-parent",
-                "--merges",
-                "--format=%H%x00%(trailers:key=Sourdough-Merge-Id,valueonly,separator=%x1f)%x00",
-            ],
-            cwd=self._bare_dir,
+        return self._find_commit_by_trailer(
+            "Sourdough-Merge-Id",
+            _validate_ref_token(merge_id, "merge_id"),
+            merges_only=True,
+            label="merge_sha",
         )
-        if proc.returncode != 0:
-            raise InvariantError("git_failed", f"git log failed: {proc.stderr.strip()[:300]}")
-        parts = proc.stdout.split("\x00")
-        for idx in range(0, len(parts) - 1, 2):
-            sha_raw = parts[idx].strip()
-            vals = [v.strip() for v in parts[idx + 1].split("\x1f") if v.strip()]
-            if sha_raw and safe_mid in vals:
-                return _validate_sha(sha_raw, "merge_sha")
-        return None
 
     def revert_merge_commit(self, *, merge_sha: str, expected_main_sha: str, reason: str) -> str:
         """Revert a `--no-ff` merge commit (`-m 1 --no-commit`) via host staging and CAS ref."""
@@ -692,33 +740,15 @@ class GitWorkspace:
                 f"revert: undo {m_sha[:12]}\n\nReason: {clean_reason}\nSourdough-Revert-Of: {m_sha}"
             )
             _run_git_ok(["commit", "--quiet", "-m", msg], cwd=staging)
-            rev_sha = _validate_sha(_run_git_ok(["rev-parse", "HEAD"], cwd=staging), "revert_sha")
-            _run_git_ok(["fetch", "--quiet", str(staging), rev_sha], cwd=self._bare_dir)
-            upd = _run_git(["update-ref", "refs/heads/main", rev_sha, old_main], cwd=self._bare_dir)
-            if upd.returncode != 0:
-                raise ConflictError("main_moved", "refs/heads/main advanced concurrently.")
-            return rev_sha
+            return self._publish_staged_main_cas(staging, old_main, label="revert_sha")
         finally:
             shutil.rmtree(staging, ignore_errors=True)
 
     def find_revert_commit_for_merge(self, merge_sha: str) -> str | None:
         """Locate a first-parent revert commit on `main` carrying `Sourdough-Revert-Of`."""
-        m_sha = _validate_sha(merge_sha, "merge_sha")
-        proc = _run_git(
-            [
-                "log",
-                "refs/heads/main",
-                "--first-parent",
-                "--format=%H%x00%(trailers:key=Sourdough-Revert-Of,valueonly,separator=%x1f)%x00",
-            ],
-            cwd=self._bare_dir,
+        return self._find_commit_by_trailer(
+            "Sourdough-Revert-Of",
+            _validate_sha(merge_sha, "merge_sha"),
+            merges_only=False,
+            label="revert_sha",
         )
-        if proc.returncode != 0:
-            raise InvariantError("git_failed", f"git log failed: {proc.stderr.strip()[:300]}")
-        parts = proc.stdout.split("\x00")
-        for idx in range(0, len(parts) - 1, 2):
-            sha_raw = parts[idx].strip()
-            vals = [v.strip() for v in parts[idx + 1].split("\x1f") if v.strip()]
-            if sha_raw and m_sha in vals:
-                return _validate_sha(sha_raw, "revert_sha")
-        return None

@@ -31,7 +31,6 @@ from sourdough.interface.http_worker import build_worker_plane_app
 from sourdough.kernel.clock import FixedClock, now_utc_str
 from sourdough.kernel.errors import AuthError, ForbiddenError, NotFoundError
 from sourdough.kernel.ids import Uuid7IdGenerator
-from sourdough.kernel.types import SandboxCommandResult
 from sourdough.os.company import CompanyService
 from sourdough.os.mcp_tools import McpToolServer
 from sourdough.os.merge_gate import MergeGate
@@ -39,40 +38,11 @@ from sourdough.os.proposals import ProposalService
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Mapping, Sequence
 
     from starlette.types import Message, Scope
 
 
-class _LocalSubprocessSandbox:
-    """Portable subprocess sandbox for CI environments without Linux `bwrap`."""
-
-    async def run_airgapped_command(
-        self,
-        *,
-        work_dir: pathlib.Path,
-        command: Sequence[str],
-        timeout_seconds: int,
-        env: Mapping[str, str] | None = None,
-    ) -> SandboxCommandResult:
-        _ = env
-        proc = await asyncio.create_subprocess_exec(
-            *command,
-            cwd=str(work_dir),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
-        return SandboxCommandResult(
-            exit_code=proc.returncode if proc.returncode is not None else -1,
-            stdout=out_b.decode("utf-8", errors="replace"),
-            stderr=err_b.decode("utf-8", errors="replace"),
-            duration_ms=1,
-            timed_out=False,
-        )
-
-    async def reap_orphans(self) -> int:
-        return 0
+from tests.sandbox_helpers import LocalSubprocessSandbox as _LocalSubprocessSandbox
 
 
 def test_http_common_tokens_loopback_parsers_and_event_hub(tmp_path: pathlib.Path) -> None:
@@ -267,7 +237,7 @@ async def test_worker_plane_isolation_auth_mcp_and_llm_proxy_guards(
         chunk_utf8 = read_session_log_bounded(svc, session_id="ses_w", offset=4, limit=12)
         assert chunk_utf8["content"] == "[REDACTED]"
     finally:
-        gw.close()
+        await gw.aclose()
         db.close()
 
 
@@ -418,5 +388,5 @@ async def test_worker_plane_asgi_streaming_headers_and_0ms_pause_abort(
     finally:
         srv.shutdown()
         srv.server_close()
-        gw.close()
+        await gw.aclose()
         db.close()

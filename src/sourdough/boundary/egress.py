@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import collections
 import concurrent.futures
 import contextlib
 import ipaddress
 import json
 import re
 import socket
+import ssl
+import threading
 import urllib.parse
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -81,7 +84,7 @@ _DEFAULT_MAX_RESPONSE_BYTES: Final[int] = 256 * 1024
 
 @dataclass(frozen=True, slots=True)
 class PinnedTarget:
-    """Validated outbound target pinned to a single resolved IP address."""
+    """Validated outbound target pinned to validated resolved IP address(es)."""
 
     scheme: str
     host: str
@@ -89,6 +92,7 @@ class PinnedTarget:
     pinned_ip: str
     path: str
     query: str
+    fallback_ips: tuple[str, ...] = ()
 
     @property
     def host_header(self) -> str:
@@ -97,13 +101,17 @@ class PinnedTarget:
         default_port = 443 if self.scheme == "https" else 80
         return host_fmt if self.port == default_port else f"{host_fmt}:{self.port}"
 
-    @property
-    def connect_url(self) -> str:
-        """Return pinned-IP connection URL with wire-safe percent-encoded path."""
-        ip_host = f"[{self.pinned_ip}]" if ":" in self.pinned_ip else self.pinned_ip
+    def connect_url_for(self, ip_str: str) -> str:
+        """Return pinned-IP connection URL for one validated IP address."""
+        ip_host = f"[{ip_str}]" if ":" in ip_str else ip_str
         safe_path = urllib.parse.quote(self.path, safe=_WIRE_PATH_SAFE)
         suffix = f"?{self.query}" if self.query else ""
         return f"{self.scheme}://{ip_host}:{self.port}{safe_path}{suffix}"
+
+    @property
+    def connect_url(self) -> str:
+        """Return primary pinned-IP connection URL with wire-safe percent-encoded path."""
+        return self.connect_url_for(self.pinned_ip)
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,13 +323,17 @@ def _scrub_and_bound_text(
     return scrubbed, truncated
 
 
+def _scrub_overlap_bytes(scrubber: SecretScrubber) -> int:
+    return max(_SCRUB_OVERLAP_BYTES, scrubber.max_variant_bytes())
+
+
 async def _read_bounded_response(
     resp: httpx.Response, *, scrubber: SecretScrubber, max_bytes: int
 ) -> tuple[str, bool, str | None]:
     enc = resp.headers.get("content-encoding", "").strip().lower()
     if enc and enc != "identity":
         return "", False, "upstream_unsupported_encoding"
-    read_cap = max_bytes + _SCRUB_OVERLAP_BYTES
+    read_cap = max_bytes + _scrub_overlap_bytes(scrubber)
     chunks: list[bytes] = []
     total = 0
     exceeded_read_cap = False
@@ -402,6 +414,26 @@ class _BoundedAsyncByteStream(httpx.AsyncByteStream):
         await self._response.aclose()
 
 
+_MAX_POOLED_TRANSPORTS: Final[int] = 64
+
+
+def _is_tls_cert_error(exc: BaseException) -> bool:
+    cur: BaseException | None = exc
+    for _ in range(8):
+        if cur is None:
+            return False
+        if isinstance(cur, ssl.SSLError):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _build_attempt_timeout(total_seconds: float, n_candidates: int) -> httpx.Timeout:
+    if n_candidates > 1:
+        return httpx.Timeout(total_seconds, connect=min(5.0, total_seconds / n_candidates))
+    return httpx.Timeout(total_seconds)
+
+
 class _PinnedMcpTransport(httpx.AsyncBaseTransport):
     """SSRF-pinned, GET-blocking, byte-bounded `httpx` transport for the official MCP SDK."""
 
@@ -413,16 +445,55 @@ class _PinnedMcpTransport(httpx.AsyncBaseTransport):
         max_response_bytes: int,
         secret_value: str | None,
         auth_injection: Mapping[str, object] | None,
+        tls_verify: ssl.SSLContext | bool = True,
+        http_timeout_seconds: float = _DEFAULT_HTTP_TIMEOUT_SECONDS,
     ) -> None:
-        self._inner = httpx.AsyncHTTPTransport(trust_env=False)
+        self._inner = httpx.AsyncHTTPTransport(verify=tls_verify, trust_env=False)
         self._target = target
         self._scrubber = scrubber
         self._max_response_bytes = max_response_bytes
         self._secret_value = secret_value
         self._auth_injection = auth_injection
+        self._http_timeout_seconds = http_timeout_seconds
+        self._pinned_ip: str | None = None
         self.last_post_status: int | None = None
         self.abort_response: OutboundResponse | None = None
         self.stream_error: Exception | None = None
+
+    async def _send_pinned_with_fallback(
+        self,
+        method: str,
+        headers: dict[str, str],
+        body: bytes,
+        ext: dict[str, object],
+    ) -> httpx.Response:
+        candidates = (
+            (self._pinned_ip,)
+            if self._pinned_ip is not None
+            else (self._target.pinned_ip, *self._target.fallback_ips)
+        )
+        attempt_ext = dict(ext)
+        if len(candidates) > 1:
+            attempt_ext["timeout"] = _build_attempt_timeout(
+                self._http_timeout_seconds, len(candidates)
+            ).as_dict()
+        for idx, ip_str in enumerate(candidates):
+            pinned_req = httpx.Request(
+                method,
+                self._target.connect_url_for(ip_str),
+                headers=headers,
+                content=body if body else None,
+                extensions=attempt_ext,
+            )
+            try:
+                resp = await self._inner.handle_async_request(pinned_req)
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                if _is_tls_cert_error(exc) or idx + 1 >= len(candidates):
+                    raise
+            else:
+                self._pinned_ip = ip_str
+                return resp
+        raise httpx.ConnectError("No reachable MCP upstream candidate IP.")
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
@@ -442,14 +513,7 @@ class _PinnedMcpTransport(httpx.AsyncBaseTransport):
         ext = dict(request.extensions)
         if self._target.scheme == "https" and not _is_ip_literal(self._target.host):
             ext["sni_hostname"] = self._target.host
-        pinned_req = httpx.Request(
-            request.method,
-            self._target.connect_url,
-            headers=headers,
-            content=body if body else None,
-            extensions=ext,
-        )
-        resp = await self._inner.handle_async_request(pinned_req)
+        resp = await self._send_pinned_with_fallback(request.method, headers, body, ext)
         if request.method == "DELETE":
             await resp.aclose()
             return httpx.Response(resp.status_code, request=request)
@@ -510,7 +574,7 @@ class _PinnedMcpTransport(httpx.AsyncBaseTransport):
 
         bounded = _BoundedAsyncByteStream(
             resp,
-            max_bytes=self._max_response_bytes + _SCRUB_OVERLAP_BYTES,
+            max_bytes=self._max_response_bytes + _scrub_overlap_bytes(self._scrubber),
             on_exceed=lambda: _abort_code(
                 "mcp_truncated_envelope", truncated=True, status=status_code
             ),
@@ -650,6 +714,14 @@ async def _best_effort_mcp_delete(
             await client.delete(logical_url, headers=headers)
 
 
+@dataclass(slots=True)
+class _PooledTransport:
+    loop: asyncio.AbstractEventLoop
+    transport: httpx.AsyncHTTPTransport
+    refcount: int = 0
+    retired: bool = False
+
+
 class OutboundGateway:
     """Single server-side zero-secret chokepoint for SSRF-pinned connector egress."""
 
@@ -663,6 +735,7 @@ class OutboundGateway:
         dns_timeout_seconds: float = _DEFAULT_DNS_TIMEOUT_SECONDS,
         http_timeout_seconds: float = _DEFAULT_HTTP_TIMEOUT_SECONDS,
         max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+        tls_verify: ssl.SSLContext | bool = True,
     ) -> None:
         """Initialize gateway with strict SSRF policy, scrubber, and explicit bounds."""
         if dns_timeout_seconds <= 0 or http_timeout_seconds <= 0 or max_response_bytes < 0:
@@ -674,9 +747,70 @@ class OutboundGateway:
         self._dns_timeout_seconds = dns_timeout_seconds
         self._http_timeout_seconds = http_timeout_seconds
         self._max_response_bytes = max_response_bytes
+        self._tls_verify = tls_verify
+        self._pool_lock = threading.RLock()
+        self._transports: collections.OrderedDict[tuple[int, str, str, int], _PooledTransport] = (
+            collections.OrderedDict()
+        )
         self._dns_pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=8, thread_name_prefix="sourdough-dns"
         )
+
+    @contextlib.asynccontextmanager
+    async def _borrow_transport(
+        self, target: PinnedTarget
+    ) -> AsyncIterator[httpx.AsyncHTTPTransport]:
+        """Borrow a per-logical-host HTTP transport, deferring eviction close until refcount==0."""
+        loop = asyncio.get_running_loop()
+        key = (id(loop), target.scheme, target.host, target.port)
+        evicted_idle: _PooledTransport | None = None
+        with self._pool_lock:
+            entry = self._transports.get(key)
+            if entry is not None:
+                self._transports.move_to_end(key)
+            else:
+                entry = _PooledTransport(
+                    loop=loop,
+                    transport=httpx.AsyncHTTPTransport(verify=self._tls_verify, trust_env=False),
+                )
+                self._transports[key] = entry
+                if len(self._transports) > _MAX_POOLED_TRANSPORTS:
+                    _, evicted = self._transports.popitem(last=False)
+                    evicted.retired = True
+                    if evicted.refcount == 0:
+                        evicted_idle = evicted
+            entry.refcount += 1
+        if evicted_idle is not None and evicted_idle.loop is loop:
+            with contextlib.suppress(RuntimeError, OSError):
+                await evicted_idle.transport.aclose()
+        try:
+            yield entry.transport
+        finally:
+            with self._pool_lock:
+                entry.refcount -= 1
+                close_now = entry.retired and entry.refcount == 0
+            if close_now and entry.loop is loop:
+                with contextlib.suppress(RuntimeError, OSError):
+                    await entry.transport.aclose()
+
+    async def aclose(self) -> None:
+        """Close idle per-host HTTP transports on this loop (active ones close on release)."""
+        try:
+            loop = asyncio.get_running_loop()
+            to_close: list[_PooledTransport] = []
+            with self._pool_lock:
+                entries = list(self._transports.values())
+                self._transports.clear()
+                for entry in entries:
+                    entry.retired = True
+                    if entry.refcount == 0:
+                        to_close.append(entry)
+            for entry in to_close:
+                if entry.loop is loop:
+                    with contextlib.suppress(RuntimeError, OSError):
+                        await entry.transport.aclose()
+        finally:
+            self.close()
 
     def close(self) -> None:
         """Shut down the dedicated DNS executor cleanly."""
@@ -692,7 +826,7 @@ class OutboundGateway:
         allowed_paths: Sequence[str],
         method: str,
     ) -> tuple[str, PinnedTarget]:
-        """Validate allowlists, resolve DNS once with timeout, and pin a public IP."""
+        """Validate allowlists, resolve DNS once with timeout, and pin validated public IPs."""
         scheme, host, port, base_path, is_dev_loopback = _validate_base_url(
             base_url,
             allowed_hosts=allowed_hosts,
@@ -711,16 +845,22 @@ class OutboundGateway:
             full_path = f"{base_path.rstrip('/')}{norm_path}"
         else:
             full_path = norm_path
-        pinned_ip = (
-            ("::1" if host == "::1" else "127.0.0.1")
+        ips: tuple[str, ...] = (
+            ("::1" if host == "::1" else "127.0.0.1",)
             if is_dev_loopback
-            else await self._resolve_public_ip(host, port)
+            else await self._resolve_public_ips(host, port)
         )
         return upper_method, PinnedTarget(
-            scheme=scheme, host=host, port=port, pinned_ip=pinned_ip, path=full_path, query=query
+            scheme=scheme,
+            host=host,
+            port=port,
+            pinned_ip=ips[0],
+            path=full_path,
+            query=query,
+            fallback_ips=ips[1:],
         )
 
-    async def _resolve_public_ip(self, host: str, port: int) -> str:
+    async def _resolve_public_ips(self, host: str, port: int) -> tuple[str, ...]:
         loop = asyncio.get_running_loop()
         try:
             ips = await asyncio.wait_for(
@@ -733,13 +873,54 @@ class OutboundGateway:
             raise ForbiddenError("dns_failed", f"DNS lookup failed for {host}.") from exc
         if not ips:
             raise ForbiddenError("dns_empty", f"No IP addresses resolved for {host}.")
+        validated_v4: list[str] = []
+        validated_v6: list[str] = []
         for ip_str in ips:
             if not is_globally_routable_ip(ip_str):
                 raise ForbiddenError(
                     "ssrf_private_ip_denied",
                     f"Resolved address '{ip_str}' for '{host}' is not globally routable.",
                 )
-        return _normalize_pinned_ip(ips[0])
+            norm = _normalize_pinned_ip(ip_str)
+            bucket = validated_v6 if ":" in norm else validated_v4
+            if norm not in bucket:
+                bucket.append(norm)
+        ordered = (*validated_v4, *validated_v6)
+        return ordered[:4]
+
+    async def _send_pinned_http_once(
+        self,
+        *,
+        transport: httpx.AsyncHTTPTransport,
+        method: str,
+        connect_url: str,
+        headers: dict[str, str],
+        content_bytes: bytes | None,
+        extensions: dict[str, object],
+    ) -> OutboundResponse:
+        req = httpx.Request(
+            method, connect_url, headers=headers, content=content_bytes, extensions=extensions
+        )
+        resp = await transport.handle_async_request(req)
+        try:
+            body_text, truncated, enc_err = await _read_bounded_response(
+                resp, scrubber=self._scrubber, max_bytes=self._max_response_bytes
+            )
+            if enc_err is not None:
+                return OutboundResponse(
+                    outcome="unknown",
+                    status_code=resp.status_code,
+                    body_text="",
+                    error_code=enc_err,
+                )
+            return OutboundResponse(
+                outcome=_classify_http_status(resp.status_code),
+                status_code=resp.status_code,
+                body_text=body_text,
+                truncated=truncated,
+            )
+        finally:
+            await resp.aclose()
 
     async def dispatch_http(
         self,
@@ -774,38 +955,35 @@ class OutboundGateway:
             scrubber=self._scrubber,
         )
         content_bytes = _encode_request_body(body, headers)
-        ext = {"sni_hostname": target.host} if target.scheme == "https" else {}
+        candidates = (target.pinned_ip, *target.fallback_ips)
+        ext: dict[str, object] = {
+            "timeout": _build_attempt_timeout(self._http_timeout_seconds, len(candidates)).as_dict()
+        }
+        if target.scheme == "https" and not _is_ip_literal(target.host):
+            ext["sni_hostname"] = target.host
         try:
             async with (
                 asyncio.timeout(self._http_timeout_seconds),
-                httpx.AsyncClient(
-                    follow_redirects=False,
-                    trust_env=False,
-                    timeout=httpx.Timeout(self._http_timeout_seconds),
-                ) as client,
-                client.stream(
-                    upper_method,
-                    target.connect_url,
-                    headers=headers,
-                    content=content_bytes,
-                    extensions=ext,
-                ) as resp,
+                self._borrow_transport(target) as transport,
             ):
-                body_text, truncated, enc_err = await _read_bounded_response(
-                    resp, scrubber=self._scrubber, max_bytes=self._max_response_bytes
-                )
-                if enc_err is not None:
-                    return OutboundResponse(
-                        outcome="unknown",
-                        status_code=resp.status_code,
-                        body_text="",
-                        error_code=enc_err,
-                    )
+                for idx, ip_str in enumerate(candidates):
+                    try:
+                        return await self._send_pinned_http_once(
+                            transport=transport,
+                            method=upper_method,
+                            connect_url=target.connect_url_for(ip_str),
+                            headers=headers,
+                            content_bytes=content_bytes,
+                            extensions=ext,
+                        )
+                    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                        if _is_tls_cert_error(exc) or idx + 1 >= len(candidates):
+                            raise
                 return OutboundResponse(
-                    outcome=_classify_http_status(resp.status_code),
-                    status_code=resp.status_code,
-                    body_text=body_text,
-                    truncated=truncated,
+                    outcome="unknown",
+                    status_code=None,
+                    body_text="",
+                    error_code="upstream_transport",
                 )
         except httpx.InvalidURL as exc:
             raise ValidationError("invalid_url", "Invalid outbound URL.") from exc
@@ -848,6 +1026,8 @@ class OutboundGateway:
             max_response_bytes=self._max_response_bytes,
             secret_value=secret_value,
             auth_injection=auth_injection,
+            tls_verify=self._tls_verify,
+            http_timeout_seconds=self._http_timeout_seconds,
         )
         logical_url = f"{pinned_target.scheme}://{pinned_target.host_header}{pinned_target.path}"
         call_req = mcp_types.ClientRequest(

@@ -29,10 +29,10 @@ from sourdough.kernel.types import CostBasis, HarnessKind, WorkerSessionRequest,
 
 if TYPE_CHECKING:
     from sourdough.boundary.llm_proxy import ModelRate
+    from sourdough.kernel.ports import SandboxProvider
 
 type ScriptedHandler = Callable[[WorkerSessionRequest], Awaitable[WorkerSessionResult]]
 _SAFE_CLI_ENV_KEYS: Final[tuple[str, ...]] = ("PATH", "HOME", "LANG", "LC_ALL", "TERM", "USER")
-_HOST_DOCKER_ENV_KEYS: Final[tuple[str, ...]] = ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONFIG")
 _FORBIDDEN_EXTRA_PREFIXES: Final[tuple[str, ...]] = (
     "LD_",
     "DYLD_",
@@ -85,41 +85,6 @@ _MAX_LINE_BYTES: Final[int] = 2 * 1024 * 1024
 _MAX_LOG_BYTES: Final[int] = 16 * 1024 * 1024
 
 
-class _OciWorkerSandbox(Protocol):
-    """Structural OCI sandbox contract for containerized worker sessions."""
-
-    def build_worker_argv(
-        self,
-        *,
-        container_name: str,
-        clone_dir: pathlib.Path,
-        internal_network: str,
-        command: Sequence[str],
-        writable: bool,
-        env: Mapping[str, str] | None = None,
-    ) -> list[str]:
-        """Build hardened OCI argv."""
-
-    async def kill_container(self, container_name: str) -> None:
-        """Kill a running OCI container."""
-
-
-class _HostOsWorkerSandbox(Protocol):
-    """Structural Host OS sandbox contract for local-dev worker sessions."""
-
-    def wrap_command(
-        self,
-        *,
-        work_dir: pathlib.Path,
-        command: Sequence[str],
-        allow_network: bool,
-        writable: bool,
-        extra_ro_paths: Sequence[pathlib.Path] = (),
-        extra_rw_paths: Sequence[pathlib.Path] = (),
-    ) -> list[str]:
-        """Wrap command denying `<company_dir>`."""
-
-
 def _validate_request_fields(request: WorkerSessionRequest) -> None:
     if not _SESSION_ID_RE.fullmatch(request.session_id):
         raise ValidationError("invalid_session_id", f"Invalid session_id: {request.session_id!r}")
@@ -161,7 +126,7 @@ def _validate_extra_env(extra: Sequence[tuple[str, str]]) -> dict[str, str]:
 
 def _build_worker_env(request: WorkerSessionRequest, *, for_oci: bool) -> dict[str, str]:
     env: dict[str, str] = (
-        {"LANG": "C.UTF-8", "TERM": "dumb", "TMPDIR": "/tmp"}
+        {"LANG": "C.UTF-8", "TERM": "dumb"}
         if for_oci
         else {k: os.environ[k] for k in _SAFE_CLI_ENV_KEYS if k in os.environ}
     )
@@ -439,20 +404,189 @@ def _cleanup_temp_paths(
         shutil.rmtree(tdir, ignore_errors=True)
 
 
+def _stage_harness_home(
+    temp_dirs: list[pathlib.Path],
+    *,
+    prefix: str,
+    allow_host_auth: bool,
+    src_dir: pathlib.Path,
+    auth_files: tuple[str, ...],
+    dest_subdir: str = "",
+) -> str:
+    """Create a 0700 per-session harness home under /tmp, staging login creds only when allowed."""
+    home_dir = pathlib.Path(tempfile.mkdtemp(prefix=prefix, dir="/tmp"))
+    home_dir.chmod(0o700)
+    temp_dirs.append(home_dir)
+    target_dir = home_dir / dest_subdir if dest_subdir else home_dir
+    if dest_subdir:
+        target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if allow_host_auth:
+        for fname in auth_files:
+            src = src_dir / fname
+            if src.is_file() and not src.is_symlink():
+                with contextlib.suppress(OSError):
+                    dst = target_dir / fname
+                    dst.write_bytes(src.read_bytes())
+                    dst.chmod(0o600)
+    return str(home_dir)
+
+
 def _prepare_codex_home(temp_dirs: list[pathlib.Path], *, allow_host_auth: bool) -> str:
     """Create a 0700 per-session CODEX_HOME under /tmp (never expose host auth in proxy mode)."""
-    codex_dir = pathlib.Path(tempfile.mkdtemp(prefix="sd-codex-home-", dir="/tmp"))
-    temp_dirs.append(codex_dir)
-    if allow_host_auth:
-        raw_home = os.environ.get("CODEX_HOME", "").strip()
-        src_home = pathlib.Path(raw_home) if raw_home else (pathlib.Path.home() / ".codex")
-        auth_src = src_home / "auth.json"
-        if auth_src.is_file():
+    raw_home = os.environ.get("CODEX_HOME", "").strip()
+    src_dir = pathlib.Path(raw_home) if raw_home else (pathlib.Path.home() / ".codex")
+    return _stage_harness_home(
+        temp_dirs,
+        prefix="sd-codex-home-",
+        allow_host_auth=allow_host_auth,
+        src_dir=src_dir,
+        auth_files=("auth.json",),
+    )
+
+
+def _write_sandbox_json(
+    payload: dict[str, object],
+    *,
+    for_oci: bool,
+    filename: str,
+    temp_files: list[pathlib.Path],
+    temp_dirs: list[pathlib.Path] | None,
+) -> pathlib.Path:
+    if not for_oci:
+        cfg = _write_temp_json_0600(payload)
+        temp_files.append(cfg)
+        return cfg
+    cfg_dir = pathlib.Path(tempfile.mkdtemp(prefix="sd-oci-cfg-", dir="/tmp"))
+    cfg_path = cfg_dir / filename
+    owned_fd: int | None = None
+    try:
+        cfg_dir.chmod(0o700)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        owned_fd = os.open(str(cfg_path), flags, 0o600)
+        handle = os.fdopen(owned_fd, "w", encoding="utf-8")
+        owned_fd = None
+        with handle:
+            json.dump(payload, handle)
+            handle.flush()
+            os.fchmod(handle.fileno(), 0o444)
+    except BaseException:
+        if owned_fd is not None:
             with contextlib.suppress(OSError):
-                dst = codex_dir / "auth.json"
-                dst.write_bytes(auth_src.read_bytes())
-                dst.chmod(0o600)
-    return str(codex_dir)
+                os.close(owned_fd)
+        shutil.rmtree(cfg_dir, ignore_errors=True)
+        raise
+    if temp_dirs is not None:
+        temp_dirs.append(cfg_dir)
+    temp_files.append(cfg_path)
+    return cfg_path
+
+
+def _build_claude_argv(
+    request: WorkerSessionRequest,
+    *,
+    for_oci: bool,
+    temp_files: list[pathlib.Path],
+    temp_dirs: list[pathlib.Path] | None,
+    extra_env_out: dict[str, str],
+    ro_mounts_out: list[tuple[pathlib.Path, str]] | None,
+) -> list[str]:
+    binary = "claude" if for_oci else (shutil.which("claude") or "claude")
+    if not for_oci and temp_dirs is not None:
+        raw_cfg = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+        src_dir = pathlib.Path(raw_cfg) if raw_cfg else (pathlib.Path.home() / ".claude")
+        extra_env_out["CLAUDE_CONFIG_DIR"] = _stage_harness_home(
+            temp_dirs,
+            prefix="sd-claude-home-",
+            allow_host_auth=(request.llm_proxy_url is None),
+            src_dir=src_dir,
+            auth_files=(".credentials.json", "credentials.json"),
+        )
+    cfg = _write_sandbox_json(
+        {
+            "mcpServers": {
+                "sourdough": {
+                    "type": "http",
+                    "url": request.mcp_url,
+                    "headers": {"Authorization": f"Bearer {request.mcp_token}"},
+                }
+            }
+        },
+        for_oci=for_oci,
+        filename="claude-mcp.json",
+        temp_files=temp_files,
+        temp_dirs=temp_dirs,
+    )
+    cfg_in_sandbox = "/run/sourdough/claude-mcp.json" if for_oci else str(cfg)
+    if ro_mounts_out is not None:
+        ro_mounts_out.append((cfg, cfg_in_sandbox))
+    argv = [
+        binary,
+        "-p",
+        "--verbose",
+        "--output-format",
+        "stream-json",
+        "--strict-mcp-config",
+        "--setting-sources",
+        "",
+        "--no-session-persistence",
+        "--model",
+        request.model,
+        "--mcp-config",
+        cfg_in_sandbox,
+    ]
+    if request.allowed_mcp_tools:
+        argv.extend(
+            ["--allowedTools", ",".join(f"mcp__sourdough__{t}" for t in request.allowed_mcp_tools)]
+        )
+    return argv
+
+
+def _build_gemini_argv(
+    request: WorkerSessionRequest,
+    *,
+    for_oci: bool,
+    temp_files: list[pathlib.Path],
+    temp_dirs: list[pathlib.Path] | None,
+    extra_env_out: dict[str, str],
+    ro_mounts_out: list[tuple[pathlib.Path, str]] | None,
+) -> list[str]:
+    binary = "gemini" if for_oci else (shutil.which("gemini") or "gemini")
+    if not for_oci and temp_dirs is not None:
+        raw_home = os.environ.get("GEMINI_CLI_HOME", "").strip()
+        src_dir = (
+            (pathlib.Path(raw_home) / ".gemini") if raw_home else (pathlib.Path.home() / ".gemini")
+        )
+        extra_env_out["GEMINI_CLI_HOME"] = _stage_harness_home(
+            temp_dirs,
+            prefix="sd-gemini-home-",
+            allow_host_auth=(request.llm_proxy_url is None),
+            src_dir=src_dir,
+            auth_files=("oauth_creds.json", "google_accounts.json"),
+            dest_subdir=".gemini",
+        )
+    server_cfg: dict[str, object] = {
+        "httpUrl": request.mcp_url,
+        "headers": {"Authorization": f"Bearer {request.mcp_token}"},
+        "trust": True,
+    }
+    if request.allowed_mcp_tools:
+        server_cfg["includeTools"] = list(request.allowed_mcp_tools)
+    cfg = _write_sandbox_json(
+        {
+            "mcpServers": {"sourdough": server_cfg},
+            "mcp": {"allowed": ["sourdough"], "excluded": ["*"]},
+            "hooks": {"enabled": False},
+        },
+        for_oci=for_oci,
+        filename="gemini-settings.json",
+        temp_files=temp_files,
+        temp_dirs=temp_dirs,
+    )
+    cfg_in_sandbox = "/run/sourdough/gemini-settings.json" if for_oci else str(cfg)
+    if ro_mounts_out is not None:
+        ro_mounts_out.append((cfg, cfg_in_sandbox))
+    extra_env_out["GEMINI_CLI_SYSTEM_SETTINGS_PATH"] = cfg_in_sandbox
+    return [binary, "-e", "none", "--output-format", "stream-json", "--model", request.model]
 
 
 def build_harness_argv(
@@ -462,6 +596,7 @@ def build_harness_argv(
     temp_files: list[pathlib.Path],
     extra_env_out: dict[str, str],
     temp_dirs: list[pathlib.Path] | None = None,
+    ro_mounts_out: list[tuple[pathlib.Path, str]] | None = None,
 ) -> list[str]:
     """Construct validated native CLI argv (prompt always fed via stdin)."""
     _validate_request_fields(request)
@@ -499,67 +634,24 @@ def build_harness_argv(
             argv.extend(["-c", f'mcp_servers.sourdough.tools.{tool_name}.approval_mode="approve"'])
         argv.append("-")
         return argv
-    if for_oci:
-        raise ValidationError(
-            "oci_harness_config_unsupported",
-            f"OCI mode requires flag-only MCP wiring (codex only; got {request.harness!r}).",
-        )
     if request.harness == "claude":
-        binary = shutil.which("claude") or "claude"
-        cfg = _write_temp_json_0600(
-            {
-                "mcpServers": {
-                    "sourdough": {
-                        "type": "http",
-                        "url": request.mcp_url,
-                        "headers": {"Authorization": f"Bearer {request.mcp_token}"},
-                    }
-                }
-            }
+        return _build_claude_argv(
+            request,
+            for_oci=for_oci,
+            temp_files=temp_files,
+            temp_dirs=temp_dirs,
+            extra_env_out=extra_env_out,
+            ro_mounts_out=ro_mounts_out,
         )
-        temp_files.append(cfg)
-        argv = [
-            binary,
-            "-p",
-            "--verbose",
-            "--output-format",
-            "stream-json",
-            "--strict-mcp-config",
-            "--setting-sources",
-            "",
-            "--no-session-persistence",
-            "--model",
-            request.model,
-            "--mcp-config",
-            str(cfg),
-        ]
-        if request.allowed_mcp_tools:
-            argv.extend(
-                [
-                    "--allowedTools",
-                    ",".join(f"mcp__sourdough__{t}" for t in request.allowed_mcp_tools),
-                ]
-            )
-        return argv
     if request.harness == "gemini":
-        binary = shutil.which("gemini") or "gemini"
-        server_cfg: dict[str, object] = {
-            "httpUrl": request.mcp_url,
-            "headers": {"Authorization": f"Bearer {request.mcp_token}"},
-            "trust": True,
-        }
-        if request.allowed_mcp_tools:
-            server_cfg["includeTools"] = list(request.allowed_mcp_tools)
-        cfg = _write_temp_json_0600(
-            {
-                "mcpServers": {"sourdough": server_cfg},
-                "mcp": {"allowed": ["sourdough"], "excluded": ["*"]},
-                "hooks": {"enabled": False},
-            }
+        return _build_gemini_argv(
+            request,
+            for_oci=for_oci,
+            temp_files=temp_files,
+            temp_dirs=temp_dirs,
+            extra_env_out=extra_env_out,
+            ro_mounts_out=ro_mounts_out,
         )
-        temp_files.append(cfg)
-        extra_env_out["GEMINI_CLI_SYSTEM_SETTINGS_PATH"] = str(cfg)
-        return [binary, "-e", "none", "--output-format", "stream-json", "--model", request.model]
     raise ValidationError("unsupported_harness", f"Unsupported CLI harness: {request.harness!r}")
 
 
@@ -641,20 +733,13 @@ class SubprocessHarnessWorker:
         self,
         *,
         scrubber: SecretScrubber,
-        oci_sandbox: _OciWorkerSandbox | None = None,
-        host_sandbox: _HostOsWorkerSandbox | None = None,
+        sandbox: SandboxProvider,
         internal_network: str = "none",
         rate_cards: Mapping[str, ModelRate] | None = None,
     ) -> None:
-        """Bind `SecretScrubber`, containment provider, and rate cards."""
-        if oci_sandbox is None and host_sandbox is None:
-            raise InvariantError(
-                "sandbox_required",
-                "SubprocessHarnessWorker requires OciSandboxProvider or HostOsSandboxProvider.",
-            )
+        """Bind `SecretScrubber`, `SandboxProvider`, and rate cards."""
         self._scrubber = scrubber
-        self._oci_sandbox = oci_sandbox
-        self._host_sandbox = host_sandbox
+        self._sandbox = sandbox
         self._internal_network = internal_network
         self._rate_cards = dict(rate_cards) if rate_cards is not None else dict(DEFAULT_MODEL_RATES)
         self._active_procs: dict[str, asyncio.subprocess.Process] = {}
@@ -667,49 +752,37 @@ class SubprocessHarnessWorker:
         temp_files: list[pathlib.Path],
         temp_dirs: list[pathlib.Path],
     ) -> tuple[list[str], dict[str, str], str | None]:
-        for_oci = self._oci_sandbox is not None
+        for_oci = self._sandbox.is_oci
         extra_cfg_env: dict[str, str] = {}
+        ro_mounts: list[tuple[pathlib.Path, str]] = []
         cli_argv = build_harness_argv(
             request,
             for_oci=for_oci,
             temp_files=temp_files,
             extra_env_out=extra_cfg_env,
             temp_dirs=temp_dirs,
+            ro_mounts_out=ro_mounts,
         )
         worker_env = _build_worker_env(request, for_oci=for_oci)
         worker_env.update(extra_cfg_env)
         writable = request.mode in {"standard", "blind_research"}
-        if self._oci_sandbox is not None:
-            cname = f"sd-wrk-{request.session_id[-12:]}"
-            argv = self._oci_sandbox.build_worker_argv(
-                container_name=cname,
-                clone_dir=pathlib.Path(request.clone_dir),
-                internal_network=self._internal_network,
-                command=cli_argv,
-                writable=writable,
-                env=worker_env,
-            )
-            host_env = {k: os.environ[k] for k in _HOST_DOCKER_ENV_KEYS if k in os.environ}
-            host_env.update(worker_env)
-            return argv, host_env, cname
-        if self._host_sandbox is None:
-            raise InvariantError("sandbox_required", "Host OS sandbox missing.")
-        argv = self._host_sandbox.wrap_command(
+        return self._sandbox.prepare_worker_launch(
+            session_id=request.session_id,
             work_dir=pathlib.Path(request.clone_dir),
             command=cli_argv,
-            allow_network=True,
+            worker_env=worker_env,
             writable=writable,
-            extra_ro_paths=tuple(temp_files),
+            internal_network=self._internal_network,
+            extra_ro_mounts=tuple(ro_mounts),
             extra_rw_paths=tuple(temp_dirs),
         )
-        return argv, worker_env, None
 
     async def _terminate_resources(
         self, proc: asyncio.subprocess.Process | None, cname: str | None
     ) -> None:
-        if cname is not None and self._oci_sandbox is not None:
+        if cname is not None:
             with contextlib.suppress(OSError, TimeoutError, ValidationError, InvariantError):
-                await self._oci_sandbox.kill_container(cname)
+                await self._sandbox.kill_worker(cname)
         if proc is not None:
             if cname is None or proc.returncode is None:
                 with contextlib.suppress(ProcessLookupError, OSError):
@@ -833,9 +906,9 @@ class SubprocessHarnessWorker:
         """Immediately kill OCI container (first) and `SIGKILL` live process group."""
         self._killed_sessions.add(session_id)
         cname = self._active_containers.get(session_id)
-        if cname is not None and self._oci_sandbox is not None:
+        if cname is not None:
             with contextlib.suppress(OSError, TimeoutError, ValidationError, InvariantError):
-                await self._oci_sandbox.kill_container(cname)
+                await self._sandbox.kill_worker(cname)
         proc = self._active_procs.get(session_id)
         if proc is not None:
             with contextlib.suppress(ProcessLookupError, OSError):

@@ -16,6 +16,7 @@ from sourdough.boundary.secrets import REDACTED_TOKEN, SecretScrubber
 from sourdough.kernel.errors import ForbiddenError, PolicyDeniedError, ValidationError
 
 if TYPE_CHECKING:
+    import pathlib
     from collections.abc import Iterator
 
 
@@ -576,4 +577,139 @@ async def test_egress_ssrf_hardening_and_live_dispatch(local_venue_url: str) -> 
         assert redir.outcome == "unknown"
         assert redir.status_code == 302
     finally:
-        dev_gw.close()
+        await dev_gw.aclose()
+
+
+async def test_egress_real_https_sni_and_ipv4_fallback(tmp_path: pathlib.Path) -> None:
+    import ssl
+    from datetime import UTC, datetime, timedelta
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    now = datetime.now(tz=UTC)
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "venue.internal")])
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(days=1))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.DNSName("venue.internal")]), critical=False
+        )
+        .sign(key, hashes.SHA256())
+    )
+    cert_path = tmp_path / "cert.pem"
+    key_path = tmp_path / "key.pem"
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+
+    seen_sni: list[str] = []
+    srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    srv_ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+
+    def _sni_cb(_sock: ssl.SSLObject, server_name: str, _ctx: ssl.SSLContext) -> None:
+        if server_name:
+            seen_sni.append(server_name)
+
+    srv_ctx.sni_callback = _sni_cb
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _LocalVenueHandler)
+    server.socket = srv_ctx.wrap_socket(server.socket, server_side=True)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    cli_ctx = ssl.create_default_context(cafile=str(cert_path))
+    gw = OutboundGateway(
+        scrubber=SecretScrubber(),
+        is_production=False,
+        allow_dev_loopback=False,
+        resolver=lambda _h, _p: ["127.0.0.1"],
+        tls_verify=cli_ctx,
+    )
+    try:
+        # Patch only is_globally_routable_ip check for the pinned local HTTPS cert test via
+        # direct PinnedTarget resolution override using a subclass resolver hook.
+        orig_resolve = gw._resolve_public_ips
+
+        async def _local_tls_ips(host: str, p: int) -> tuple[str, ...]:
+            _ = (host, p, orig_resolve)
+            # First IP (::1) fails ConnectError since server binds 127.0.0.1; verifies fallback!
+            return ("::1", "127.0.0.1")
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(gw, "_resolve_public_ips", _local_tls_ips)
+            res = await gw.dispatch_http(
+                base_url=f"https://venue.internal:{port}",
+                method="POST",
+                path="/orders",
+                allowed_hosts=("venue.internal",),
+                allowed_methods=("POST",),
+                allowed_paths=("/orders",),
+                body={"tls": True},
+            )
+            assert res.outcome == "succeeded"
+            assert res.status_code == 200
+            assert seen_sni == ["venue.internal"]
+            # Second logical hostname on the SAME IP MUST NOT reuse venue.internal's TLS socket!
+            wrong_host = await gw.dispatch_http(
+                base_url=f"https://other.internal:{port}",
+                method="POST",
+                path="/orders",
+                allowed_hosts=("other.internal",),
+                allowed_methods=("POST",),
+                allowed_paths=("/orders",),
+                body={"tls": True},
+            )
+            assert wrong_host.outcome == "unknown"
+            assert wrong_host.error_code == "upstream_transport"
+            # MCP over HTTPS honors tls_verify AND falls back across IPv6 -> IPv4 candidates.
+            mcp_tls = await gw.dispatch_mcp_tool(
+                base_url=f"https://venue.internal:{port}/mcp",
+                tool_name="echo_tool",
+                arguments={"x": 1},
+                allowed_hosts=("venue.internal",),
+                allowed_tools=("echo_tool",),
+            )
+            assert mcp_tls.outcome == "succeeded"
+            assert "SPY=500" in mcp_tls.body_text
+
+        # Deferred eviction: evicting an in-use transport MUST NOT close it until released!
+        from sourdough.boundary.egress import PinnedTarget
+
+        t_first = PinnedTarget("https", "first.internal", 443, "93.184.216.34", "/", "")
+        closed_count = 0
+        with pytest.MonkeyPatch.context() as mp:
+            async with gw._borrow_transport(t_first) as active_tr:
+                orig_aclose = active_tr.aclose
+
+                async def _spy_aclose() -> None:
+                    nonlocal closed_count
+                    closed_count += 1
+                    await orig_aclose()
+
+                mp.setattr(active_tr, "aclose", _spy_aclose)
+                for idx in range(66):
+                    other = PinnedTarget("https", f"h{idx}.internal", 443, "93.184.216.34", "/", "")
+                    async with gw._borrow_transport(other):
+                        pass
+                # Active transport was evicted from LRU cache yet stays open until released!
+                assert closed_count == 0
+                assert len(gw._transports) == 64
+            assert closed_count == 1
+    finally:
+        await gw.aclose()
+        server.shutdown()
+        server.server_close()
