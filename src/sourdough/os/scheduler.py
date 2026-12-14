@@ -11,13 +11,7 @@ from typing import TYPE_CHECKING, Final, Literal
 
 from sourdough.kernel.clock import format_utc, now_utc_str, utc_day_key, utc_month_key
 from sourdough.kernel.errors import SourdoughError
-from sourdough.kernel.types import (
-    CompanyPolicy,
-    HarnessKind,
-    TaskMode,
-    WorkerSessionRequest,
-    WorkerSessionResult,
-)
+from sourdough.kernel.types import WorkerSessionRequest, WorkerSessionResult
 from sourdough.os import triggers as tr
 from sourdough.os.triggers import McpSessionRegistry, TriggerEvaluator
 from sourdough.os.validators import policy_from_mapping
@@ -29,6 +23,7 @@ if TYPE_CHECKING:
     from sourdough.boundary.db import ReadSqlTx, SqlTx
     from sourdough.boundary.llm_proxy import LlmBudgetProxy, ProviderName, ProxyUsage
     from sourdough.kernel.ports import SandboxProvider, WorkerPort
+    from sourdough.kernel.types import CompanyPolicy, HarnessKind, TaskMode
     from sourdough.os.company import CompanyService
     from sourdough.os.merge_gate import MergeGate
     from sourdough.os.proposals import ProposalService
