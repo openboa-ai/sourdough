@@ -506,31 +506,27 @@ def _extract_usage_from_body(
     provider: ProviderName, raw_body: bytes, *, requested_1h_cache: bool = False
 ) -> tuple[_UsageCounts | None, bool]:
     """Return `(usage_counts, is_complete)` where incomplete/in-stream-error SSE yields False."""
-    text = raw_body.decode("utf-8", errors="ignore").strip()
-    if not text:
+    if not (text := raw_body.decode("utf-8", errors="ignore").strip()):
         return None, False
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError, RecursionError:
         parsed = None
-    counts: _UsageCounts | None
     if isinstance(parsed, dict):
-        counts, is_complete = _extract_usage_from_obj(provider, parsed), parsed.get("error") is None
+        counts, ok = _extract_usage_from_obj(provider, parsed), parsed.get("error") is None
     elif isinstance(parsed, list):
-        merged: _UsageCounts | None = None
-        has_err = any(isinstance(it, dict) and it.get("error") is not None for it in parsed)
+        counts = None
         for item in parsed:
-            merged = _merge_usage(merged, _extract_usage_from_obj(provider, item))
-        counts, is_complete = merged, not has_err
+            counts = _merge_usage(counts, _extract_usage_from_obj(provider, item))
+        ok = not any(isinstance(it, dict) and it.get("error") is not None for it in parsed)
     else:
-        counts, is_complete = _extract_sse_usage(provider, text)
+        counts, ok = _extract_sse_usage(provider, text)
     if counts is not None:
-        counts, downgraded = _apply_anthropic_1h_fallback(
+        counts, dg = _apply_anthropic_1h_fallback(
             provider, counts, requested_1h_cache=requested_1h_cache
         )
-        if counts.unk or downgraded:
-            is_complete = False
-    return counts, is_complete
+        ok = ok and not (counts.unk or dg)
+    return counts, ok
 
 
 class _StreamMeter:
@@ -767,9 +763,7 @@ class LlmBudgetProxy:
     ) -> None:
         for key in _DENIED_HOSTED_PAYLOAD_KEYS:
             if payload.get(key) is not None:
-                raise PolicyDeniedError(
-                    "provider_hosted_tool_denied", f"Hosted payload field {key!r} is denied."
-                )
+                raise PolicyDeniedError("provider_hosted_tool_denied", f"Field {key!r} is denied.")
         if provider == "anthropic":
             for fld, ok_vals, code in (
                 ("speed", {None, "standard"}, "unpriced_speed_mode"),
@@ -778,10 +772,8 @@ class LlmBudgetProxy:
             ):
                 if payload.get(fld) not in ok_vals:
                     raise PolicyDeniedError(code, f"Anthropic {fld}={payload.get(fld)!r} unpriced.")
-        tools = payload.get("tools")
-        if isinstance(tools, list):
-            for tool in tools:
-                self._reject_tool_entry(provider, tool)
+        for tool in _dicts(payload.get("tools")):
+            self._reject_tool_entry(provider, tool)
 
     def _check_cc(self, cc: object) -> bool:
         if cc is None:
@@ -977,11 +969,9 @@ class LlmBudgetProxy:
                 body_bytes = await self._stream_bounded_body(resp, decoded_chunks, meter=meter)
                 metered = True
                 usage = meter.finalize(body_bytes, basis="exact_proxy")
+                ct = resp.headers.get("content-type", "application/json")
                 return ProxyResult(
-                    resp.status_code,
-                    resp.headers.get("content-type", "application/json"),
-                    self._scrub_response_bytes(body_bytes, api_key),
-                    usage,
+                    resp.status_code, ct, self._scrub_response_bytes(body_bytes, api_key), usage
                 )
         except asyncio.CancelledError, TimeoutError, ValidationError:
             if not metered:
@@ -997,8 +987,7 @@ class LlmBudgetProxy:
         finally:
             if current_task is not None:
                 with self._lock:
-                    grp = self._inflight.get(binding.session_id)
-                    if grp is not None:
+                    if (grp := self._inflight.get(binding.session_id)) is not None:
                         grp.discard(current_task)
                         if not grp:
                             self._inflight.pop(binding.session_id, None)
