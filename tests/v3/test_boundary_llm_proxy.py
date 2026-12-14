@@ -56,6 +56,16 @@ def mock_llm_upstream() -> Iterator[tuple[str, list[dict[str, object]]]]:
                         b'event: error\ndata: {"type":"error",'
                         b'"error":{"type":"overloaded_error"}}\n\n'
                     )
+                elif req.get("cache_1h_case"):
+                    sse = (
+                        b'event: message_start\ndata: {"type":"message_start","message":{"usage":'
+                        b'{"input_tokens":0,"cache_read_input_tokens":0,'
+                        b'"cache_creation_input_tokens":10000,'
+                        b'"cache_creation":{"ephemeral_5m_input_tokens":0,'
+                        b'"ephemeral_1h_input_tokens":10000},"output_tokens":0}}}\n\n'
+                        b'event: message_delta\ndata: {"type":"message_delta","usage":'
+                        b'{"output_tokens":0}}\n\n'
+                    )
                 else:
                     sse = (
                         b'event: message_start\ndata: {"type":"message_start","message":{"usage":'
@@ -285,6 +295,53 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
     )
     assert an_res.usage.cost_micros == expected_an
     assert an_res.usage.cost_basis == "exact_proxy"
+
+    # Anthropic 1-hour cache writes are priced at 2x base input (60,000 micros for 10k tokens).
+    an_1h = await proxy.forward_inference(
+        bearer_token=tok_an,
+        provider="anthropic",
+        raw_path="/v1/messages",
+        raw_body=json.dumps(
+            {
+                "cache_1h_case": True,
+                "system": [
+                    {
+                        "type": "text",
+                        "text": "ctx",
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                    }
+                ],
+                "messages": [],
+            }
+        ).encode(),
+        caller_headers={},
+    )
+    assert an_1h.usage is not None
+    assert an_1h.usage.cache_creation_input_tokens == 10_000
+    assert an_1h.usage.cache_creation_1h_input_tokens == 10_000
+    assert an_1h.usage.cost_micros == 60_000
+    assert an_1h.usage.cost_basis == "exact_proxy"
+
+    # Unsupported Anthropic cache_control TTL fails closed before reaching upstream.
+    with pytest.raises(PolicyDeniedError):
+        await proxy.forward_inference(
+            bearer_token=tok_an,
+            provider="anthropic",
+            raw_path="/v1/messages",
+            raw_body=json.dumps(
+                {
+                    "system": [
+                        {
+                            "type": "text",
+                            "text": "ctx",
+                            "cache_control": {"type": "ephemeral", "ttl": "24h"},
+                        }
+                    ],
+                    "messages": [],
+                }
+            ).encode(),
+            caller_headers={},
+        )
 
     # Anthropic in-stream error event marks usage partial_proxy (never exact_proxy).
     an_err = await proxy.forward_inference(
