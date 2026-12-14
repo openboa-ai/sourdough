@@ -52,7 +52,9 @@ class _SseResponse(StreamingResponse):
         content: AsyncIterator[str],
         *,
         hub: hc.EventHub,
-        entry: tuple[asyncio.AbstractEventLoop, asyncio.Queue[tuple[str, dict[str, object]]]],
+        entry: tuple[
+            asyncio.AbstractEventLoop, asyncio.Queue[tuple[str, dict[str, object]] | None]
+        ],
     ) -> None:
         super().__init__(content, media_type="text/event-stream")
         self._hub = hub
@@ -157,12 +159,13 @@ class _ControlApi:
                 if await request.is_disconnected():
                     return
                 try:
-                    ev_type, payload = await asyncio.wait_for(
-                        q.get(), timeout=_SSE_KEEPALIVE_SECONDS
-                    )
+                    item = await asyncio.wait_for(q.get(), timeout=_SSE_KEEPALIVE_SECONDS)
                 except TimeoutError:
                     yield ": keepalive\n\n"
                     continue
+                if item is None:
+                    return
+                ev_type, payload = item
                 safe_ev = hc.sanitize_sse_event_name(ev_type, self._company.scrubber)
                 safe_pl = scrub_json_value(self._company.scrubber, payload)
                 try:
