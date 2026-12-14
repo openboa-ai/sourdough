@@ -437,6 +437,34 @@ class LlmBudgetProxy:
             opts["include_usage"] = True
             payload["stream_options"] = opts
 
+    def _reject_hosted_provider_tools(
+        self, provider: ProviderName, payload: dict[str, object]
+    ) -> None:
+        if "web_search_options" in payload:
+            raise PolicyDeniedError(
+                "provider_hosted_tool_denied",
+                "Provider-hosted web_search_options is denied; use OutboundGateway.",
+            )
+        tools = payload.get("tools")
+        if not isinstance(tools, list):
+            return
+        for tool in tools:
+            if not isinstance(tool, dict):
+                continue
+            if provider == "google":
+                if any(k not in {"functionDeclarations", "function_declarations"} for k in tool):
+                    raise PolicyDeniedError(
+                        "provider_hosted_tool_denied",
+                        "Google provider-hosted tools are denied; use Sourdough connectors.",
+                    )
+            else:
+                ttype = tool.get("type")
+                if ttype is not None and ttype not in {"function", "custom"}:
+                    raise PolicyDeniedError(
+                        "provider_hosted_tool_denied",
+                        f"Provider-hosted tool type {ttype!r} is denied under LlmBudgetProxy.",
+                    )
+
     def _prepare_json_body(
         self, binding: ProxySessionBinding, clean_path: str, raw_body: bytes
     ) -> bytes:
@@ -448,6 +476,7 @@ class LlmBudgetProxy:
             raise ValidationError("invalid_json", "LLM proxy requires valid finite JSON.") from exc
         if not isinstance(payload, dict):
             raise ValidationError("invalid_json", "LLM proxy request JSON must be an object.")
+        self._reject_hosted_provider_tools(binding.provider, payload)
         if binding.provider in {"openai", "anthropic"}:
             req_model = payload.get("model")
             if req_model is not None and req_model != binding.pinned_model:

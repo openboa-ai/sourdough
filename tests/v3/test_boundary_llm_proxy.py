@@ -226,6 +226,14 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
             raw_body=b'{"service_tier": "priority", "messages": []}',
             caller_headers={},
         )
+    with pytest.raises(PolicyDeniedError):
+        await proxy.forward_inference(
+            bearer_token=tok_oa,
+            provider="openai",
+            raw_path="/v1/responses",
+            raw_body=b'{"tools": [{"type": "web_search_preview"}], "input": "hi"}',
+            caller_headers={},
+        )
 
     res = await proxy.forward_inference(
         bearer_token=tok_oa,
