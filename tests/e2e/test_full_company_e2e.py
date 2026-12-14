@@ -150,6 +150,7 @@ async def _handle_delivery_task(
     ctrl: httpx.AsyncClient,
     auth: dict[str, str],
     steered_flag: list[bool],
+    critical_outcomes: list[str],
 ) -> WorkerSessionResult:
     clone = pathlib.Path(req.clone_dir)
     if req.mode == "review":
@@ -234,7 +235,9 @@ async def _handle_delivery_task(
         {"summary": "Critical spec", "expected_update_seq": seq},
     )
     assert rc == 200
-    assert res["status"] in {"review_requested", "merged"}
+    expected = "review_requested" if seq == 0 else "merged"
+    assert res["status"] == expected
+    critical_outcomes.append(str(res["status"]))
     return WorkerSessionResult(exit_code=0, summary=f"Critical submit: {res['status']}")
 
 
@@ -247,6 +250,7 @@ async def test_e2e_delivery_check_recovery_steering_peer_review_and_undo(
     ctrl_box: list[httpx.AsyncClient] = []
     auth_box: list[dict[str, str]] = []
     steered_flag: list[bool] = []
+    critical_outcomes: list[str] = []
 
     async def _handler(req: WorkerSessionRequest) -> WorkerSessionResult:
         return await _handle_delivery_task(
@@ -255,6 +259,7 @@ async def test_e2e_delivery_check_recovery_steering_peer_review_and_undo(
             ctrl=ctrl_box[0],
             auth=auth_box[0],
             steered_flag=steered_flag,
+            critical_outcomes=critical_outcomes,
         )
 
     rt, ctrl, work, auth = await _build_clients(cdir, _handler)
@@ -372,8 +377,26 @@ async def test_e2e_delivery_check_recovery_steering_peer_review_and_undo(
         ).json()["task_id"]
         await _run_until_idle(rt, ticks=12)
         t3_task = (await ctrl.get(f"/api/v1/tasks/{t3}", headers=auth)).json()["task"]
+        assert critical_outcomes == ["review_requested", "merged"]
         assert t3_task["status"] == "done"
         assert t3_task["rollback_sha"]
+        all_tasks = (await ctrl.get("/api/v1/tasks", headers=auth)).json()["tasks"]
+        review_children = [
+            row
+            for row in all_tasks
+            if row["parent_task_id"] == t3 and row["mode"] == "review" and row["status"] == "done"
+        ]
+        assert len(review_children) == 1
+        assert review_children[0]["agent_id"] != t3_task["agent_id"]
+        assert review_children[0]["target_sha"] == t3_task["head_sha"]
+        all_findings = (await ctrl.get("/api/v1/findings", headers=auth)).json()["findings"]
+        assert any(
+            f["task_id"] == review_children[0]["task_id"]
+            and f["agent_id"] == review_children[0]["agent_id"]
+            and json.loads(str(f["evidence_json"])).get("outcome") == "approved"
+            and json.loads(str(f["evidence_json"])).get("reviewed_sha") == t3_task["head_sha"]
+            for f in all_findings
+        )
         u1 = (
             await ctrl.post(
                 f"/api/v1/tasks/{t3}/undo", headers=auth, json={"reason": "Revert critical spec"}
@@ -463,6 +486,8 @@ async def test_e2e_human_stops_financial_reconciliation_pause_and_crash_recovery
     pause_gate = asyncio.Event()
     session_entered = asyncio.Event()
     captured_token: list[str] = []
+    crash_entered = asyncio.Event()
+    crash_restarted = False
 
     async def _handler(req: WorkerSessionRequest) -> WorkerSessionResult:
         work = work_box[0]
@@ -480,6 +505,26 @@ async def test_e2e_human_stops_financial_reconciliation_pause_and_crash_recovery
             return WorkerSessionResult(exit_code=0, summary="Awaiting charter approval")
         if "Execute Trade" in req.prompt:
             return await _handle_trade_task(req, work=work, venue=venue)
+        if "Crashable" in req.prompt:
+            if not crash_restarted:
+                (clone / "src").mkdir(parents=True, exist_ok=True)
+                (clone / "src" / "wip_note.txt").write_text("wip-before-crash", encoding="utf-8")
+                crash_entered.set()
+                await asyncio.Future()
+            (clone / "src").mkdir(parents=True, exist_ok=True)
+            (clone / "src" / "crashed_recovered.txt").write_text(
+                "crash-converged", encoding="utf-8"
+            )
+            seq = await _current_seq(work, req.mcp_token)
+            rc, res = await _mcp_call(
+                work,
+                req.mcp_token,
+                "sourdough_submit",
+                {"summary": "Recovered after crash", "expected_update_seq": seq},
+            )
+            assert rc == 200
+            assert res["status"] == "merged"
+            return WorkerSessionResult(exit_code=0, summary="Recovered after crash")
         if not pause_gate.is_set():
             captured_token.append(req.mcp_token)
             session_entered.set()
@@ -648,7 +693,7 @@ async def test_e2e_human_stops_financial_reconciliation_pause_and_crash_recovery
             "status"
         ] == "done"
 
-        # 3. 0ms Company Pause mid-session -> immediate token revocation -> full runtime restart!
+        # 3. 0ms Company Pause mid-session -> immediate token revocation -> resume -> abrupt crash!
         t_ps = (
             await ctrl.post(
                 "/api/v1/tasks",
@@ -668,17 +713,51 @@ async def test_e2e_human_stops_financial_reconciliation_pause_and_crash_recovery
         assert (await ctrl.get(f"/api/v1/tasks/{t_ps}", headers=auth)).json()["task"][
             "status"
         ] == "queued"
+        assert (await ctrl.post("/api/v1/company/resume", headers=auth)).status_code == 200
+        await _run_until_idle(rt)
+        assert (await ctrl.get(f"/api/v1/tasks/{t_ps}", headers=auth)).json()["task"][
+            "status"
+        ] == "done"
+
+        # 4. Abrupt crash with live running session persisted on disk -> recover_on_startup!
+        t_cr = (
+            await ctrl.post(
+                "/api/v1/tasks",
+                headers=auth,
+                json={"agent_slug": "ops", "title": "Crashable", "instructions": "Crashable"},
+            )
+        ).json()["task_id"]
+        await rt.scheduler.tick_once()
+        await asyncio.wait_for(crash_entered.wait(), timeout=5.0)
+        pre_crash = (await ctrl.get(f"/api/v1/tasks/{t_cr}", headers=auth)).json()
+        assert pre_crash["task"]["status"] == "running"
+        orphan_sid = str(pre_crash["sessions"][0]["session_id"])
+        assert pre_crash["sessions"][0]["status"] == "running"
     finally:
+        # Simulate abrupt process termination: close handles without settling running task/session.
+        for bg in list(rt.scheduler._active_tasks.values()):
+            bg.cancel()
         await ctrl.aclose()
         await work.aclose()
-        await rt.shutdown()
+        rt.egress.close()
+        rt.db.close()
 
-    # Boot brand-new SourdoughRuntime on same <company_dir> (`start == recover`), resume, converge!
+    # Boot brand-new SourdoughRuntime on same <company_dir> (`start == recover`), recover & finish!
+    crash_restarted = True
     rt2, ctrl2, work2, auth2 = await _build_clients(cdir, _handler)
     work_box[0] = work2
     try:
+        # Before recovery, durable crash state (running task + running session) is still persisted.
+        before_rec = (await ctrl2.get(f"/api/v1/tasks/{t_cr}", headers=auth2)).json()
+        assert before_rec["task"]["status"] == "running"
+        assert before_rec["sessions"][0]["status"] == "running"
         await rt2.scheduler.recover_on_startup()
-        assert (await ctrl2.post("/api/v1/company/resume", headers=auth2)).status_code == 200
+        after_rec = (await ctrl2.get(f"/api/v1/tasks/{t_cr}", headers=auth2)).json()
+        assert after_rec["task"]["status"] == "queued"
+        assert any(
+            s["session_id"] == orphan_sid and s["status"] == "interrupted"
+            for s in after_rec["sessions"]
+        )
         await _run_until_idle(rt2)
         br = (await ctrl2.get("/api/v1/briefing", headers=auth2)).json()
         assert br["presence"] == "quiet"
@@ -687,6 +766,18 @@ async def test_e2e_human_stops_financial_reconciliation_pause_and_crash_recovery
                 "/api/v1/workspace/file", headers=auth2, params={"path": "src/resumed.txt"}
             )
         ).json()["content"] == "recovered"
+        assert (
+            await ctrl2.get(
+                "/api/v1/workspace/file",
+                headers=auth2,
+                params={"path": "src/crashed_recovered.txt"},
+            )
+        ).json()["content"] == "crash-converged"
+        assert (
+            await ctrl2.get(
+                "/api/v1/workspace/file", headers=auth2, params={"path": "src/wip_note.txt"}
+            )
+        ).json()["content"] == "wip-before-crash"
         audit_text = (await ctrl2.get("/api/v1/audit", headers=auth2)).text
         assert _SECRET_VAL not in audit_text
     finally:
