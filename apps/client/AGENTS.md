@@ -59,11 +59,4 @@ Every TypeScript repository enforces this contract through one automated local/C
 
 ## Scoped Verification (This Repository)
 
-This contract applies to all TypeScript and React code under `apps/client/`. See [PRINCIPLES.md](../../PRINCIPLES.md), [Web Client README](README.md), and [Verification & Engineering Workflow](../../docs/reference/verification.md) for repository bindings.
-
-```sh
-npm --prefix apps/client run typecheck
-npm --prefix apps/client run check:yogurt
-npm --prefix apps/client test -- architecture.test.ts
-npm --prefix apps/client test
-```
+This contract applies to all TypeScript and React code added under `apps/client/`. See [PRINCIPLES.md](../../PRINCIPLES.md), [Web Client README](README.md), and [Verification & Engineering Workflow](../../docs/reference/verification.md) for repository bindings.

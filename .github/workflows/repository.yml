@@ -23,7 +23,6 @@ jobs:
     timeout-minutes: 3
     outputs:
       run_python: ${{ steps.scope.outputs.run_python }}
-      run_client: ${{ steps.scope.outputs.run_client }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,6 +53,8 @@ jobs:
                   return p.suffix == ".md"
               if p.parts[0] == ".github":
                   return len(p.parts) >= 2 and p.parts[1] in {"CODEOWNERS", "dependabot.yml", "PULL_REQUEST_TEMPLATE.md", "ISSUE_TEMPLATE"}
+              if p.name == "README.md" and p.parts[0] == "apps":
+                  return True
               return len(p.parts) == 1 and (
                   p.suffix == ".md" or p.name in {".editorconfig", ".gitattributes", ".gitignore", "LICENSE"}
               )
@@ -92,18 +93,14 @@ jobs:
 
           if diff_base is None:
               print("run_python=true")
-              print("run_client=true")
           else:
               raw = subprocess.check_output(
                   ["git", "diff", "--name-only", "--no-renames", "-z", diff_base, head_sha, "--"]
               )
               paths = [os.fsdecode(v) for v in raw.split(b"\0") if v]
               code_paths = [p for p in paths if not docs_or_meta_only(p)]
-              touches_ci = any(p.startswith(".github/workflows/") for p in code_paths)
-              run_client = touches_ci or any(p.startswith("apps/client/") for p in code_paths)
-              run_python = touches_ci or any(not p.startswith("apps/client/") for p in code_paths)
+              run_python = bool(code_paths)
               print(f"run_python={'true' if run_python else 'false'}")
-              print(f"run_client={'true' if run_client else 'false'}")
           PY
 
   hygiene:
@@ -220,18 +217,23 @@ jobs:
           python-version-file: .python-version
           cache: pip
           cache-dependency-path: requirements-dev.lock
-      - name: Install locked tooling and candidate package
+      - name: Install locked tooling, bubblewrap, and candidate package
+        shell: bash
         run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --unshare-pid --unshare-ipc --unshare-uts --unshare-net --ro-bind / / --dev /dev --proc /proc -- /bin/true
           python -m pip install --require-hashes -r requirements-dev.lock
           python -m pip install --no-build-isolation --no-deps .
-          python -m pip install --no-build-isolation --no-deps ./external
       - name: Run format, lint, typecheck, and zero-skip test gates
         shell: bash
         run: |
           set -euo pipefail
-          python -m ruff format --check src external tests evals
-          python -m ruff check src external tests evals
-          python -m mypy --strict src external tests evals
+          python -m ruff format --check src tests evals scripts
+          python -m ruff check src tests evals scripts
+          python -m mypy --strict src tests evals scripts
           junit_report="${RUNNER_TEMP}/pytest-junit.xml"
           python -m pytest -q --junitxml="$junit_report" tests
           python3 -I - "$junit_report" <<'PY'
@@ -243,35 +245,6 @@ jobs:
           if total < 1 or skipped > 0:
               raise SystemExit(f"Required pytest suite must run >= 1 test with 0 skips (tests={total}, skipped={skipped})")
           PY
-
-  client:
-    name: Client checks
-    needs: naming
-    if: ${{ needs.naming.outputs.run_client == 'true' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    env:
-      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: apps/client/package-lock.json
-      - name: Install, check Yogurt compliance, test, and build Board Client
-        working-directory: apps/client
-        shell: bash
-        run: |
-          set -euo pipefail
-          npm ci
-          npm run typecheck
-          npm run check:yogurt
-          npm test
-          npm run build
 
   evals-offline:
     name: Offline black-box evals
@@ -289,28 +262,25 @@ jobs:
           python-version-file: .python-version
           cache: pip
           cache-dependency-path: requirements-dev.lock
-      - name: Install locked tooling and candidate package
+      - name: Install locked tooling, bubblewrap, and candidate package
+        shell: bash
         run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --unshare-pid --unshare-ipc --unshare-uts --unshare-net --ro-bind / / --dev /dev --proc /proc -- /bin/true
           python -m pip install --require-hashes -r requirements-dev.lock
           python -m pip install --no-build-isolation --no-deps .
-          python -m pip install --no-build-isolation --no-deps ./external
       - name: Run deterministic $0 black-box evals (dev suite)
         shell: bash
         run: |
           set -euo pipefail
           python -m evals.run_evals --suite dev --markdown-summary "$GITHUB_STEP_SUMMARY"
-      - name: Upload eval reports
-        if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v7.0.0
-        with:
-          name: evals-offline-reports
-          path: evals/runs/
-          if-no-files-found: ignore
-          retention-days: 14
 
   required:
     name: Required CI
-    needs: [naming, hygiene, product, client, evals-offline]
+    needs: [naming, hygiene, product, evals-offline]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -320,15 +290,12 @@ jobs:
           NAMING: ${{ needs.naming.result }}
           HYGIENE: ${{ needs.hygiene.result }}
           RUN_PYTHON: ${{ needs.naming.outputs.run_python }}
-          RUN_CLIENT: ${{ needs.naming.outputs.run_client }}
           PRODUCT: ${{ needs.product.result }}
-          CLIENT: ${{ needs.client.result }}
           EVALS_OFFLINE: ${{ needs.evals-offline.result }}
         shell: bash
         run: |
           printf 'Contribution names=%s, Repository hygiene=%s\n' "$NAMING" "$HYGIENE"
           [[ "$NAMING" == success && "$HYGIENE" == success ]]
-          printf 'run_python=%s (Product=%s, Evals=%s) | run_client=%s (Client=%s)\n' \
-            "$RUN_PYTHON" "$PRODUCT" "$EVALS_OFFLINE" "$RUN_CLIENT" "$CLIENT"
+          printf 'run_python=%s (Product=%s, Evals=%s)\n' \
+            "$RUN_PYTHON" "$PRODUCT" "$EVALS_OFFLINE"
           [[ ("$RUN_PYTHON" == false && "$PRODUCT" == skipped && "$EVALS_OFFLINE" == skipped) || ("$RUN_PYTHON" == true && "$PRODUCT" == success && "$EVALS_OFFLINE" == success) ]]
-          [[ ("$RUN_CLIENT" == false && "$CLIENT" == skipped) || ("$RUN_CLIENT" == true && "$CLIENT" == success) ]]

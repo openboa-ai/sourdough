@@ -55,8 +55,8 @@ FORBIDDEN_DRIFT_FK_RE = re.compile(
 )
 
 STALE_PORT_DRIFT_RE = re.compile(
-    r"\b(?:AuthProvider|HarnessProvider|StateStore|EventBus"
-    r"|(?:7|Seven|8|Eight|9|Nine)\s+Swappable\s+(?:Infrastructure\s+)?Ports?)\b",
+    r"\b(?:AuthProvider|HarnessProvider|StateStore|EventBus|SessionRunner"
+    r"|(?:4|Four|5|Five|6|Six|7|Seven|8|Eight|9|Nine)\s+Swappable\s+(?:Infrastructure\s+)?Ports?)\b",
     re.IGNORECASE,
 )
 
@@ -327,8 +327,8 @@ def _check_doc_content(path: Path, rel: str, text: str) -> list[str]:
             text,
             STALE_PORT_DRIFT_RE,
             "stale infrastructure port reference {repr_token} "
-            "(Core defines Six Swappable Infrastructure Ports on embedded SQLite WAL "
-            "and a single in-process SessionRunner).",
+            "(Core defines Three Swappable Infrastructure Ports on embedded SQLite WAL "
+            "and a harness-native Company OS).",
         )
     )
     problems.extend(

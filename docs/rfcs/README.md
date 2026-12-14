@@ -17,7 +17,7 @@ This directory holds **strictly active, unmerged architectural proposals** befor
 
 ## 2. When to Write an RFC & Required Review Sections
 
-Draft a concise proposal whenever a change introduces or alters a durable commitment: persisted SQLite WAL schema, one of the Six Swappable Infrastructure Ports, public HTTP/SSE or `E2EE` Relay API, security trust boundary, or Company OS state machine. Reviewers check for three sections:
+Draft a concise proposal whenever a change introduces or alters a durable commitment: persisted SQLite WAL schema, one of the Three Swappable Infrastructure Ports, public `/api/v1` or `/mcp` contracts, security trust boundaries, or Company OS state machines. Reviewers check for three sections:
 - **Thesis & Premise Check:** Plain-prose statement of the problem, what simpler alternatives were evaluated and cut (`TASTE.md`), and which `WHITEPAPER.md` / `PRINCIPLES.md` laws apply.
 - **Contract & Boundary Changes:** Exact data model, port, API, or security invariant delta.
 - **Failure Modes & Independent Verification Plan:** How normal, denied, concurrent, and crash-recovery paths will be proven mechanically before merge.
