@@ -2,22 +2,22 @@
 
 from __future__ import annotations
 
-import ipaddress
 import itertools
 import json
 import re
 from collections.abc import Mapping
 from dataclasses import asdict
-from datetime import date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Annotated, Final, Literal
 
+from cronsim import CronSim, CronSimError
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
 from pydantic import ValidationError as PydanticValidationError
 
 from sourdough.kernel.clock import parse_utc
 from sourdough.kernel.errors import InvariantError, ValidationError, format_pydantic_errors
 from sourdough.kernel.ids import SLUG_PATTERN
-from sourdough.kernel.policy import normalize_http_path
+from sourdough.kernel.policy import canonical_ascii_host, normalize_http_path
 from sourdough.kernel.types import ActionRisk, CompanyPolicy
 
 if TYPE_CHECKING:
@@ -34,7 +34,6 @@ VALID_FINDING_STATUSES: Final[frozenset[str]] = frozenset({"open", "acknowledged
 VALID_FINDING_SEVERITIES: Final[frozenset[str]] = frozenset({"info", "warning", "critical"})
 HTTP_METHOD_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Z]{2,16}\Z")
 _HEADER_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,64}\Z")
-_HOST_LABEL_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 _FORBIDDEN_AUTH_HEADERS: Final[frozenset[str]] = frozenset(
     {
         "host",
@@ -173,136 +172,69 @@ def validate_page_bounds(
     return limit, offset
 
 
-def _split_cron_step(atom: str, lo: int, hi: int) -> tuple[str, int, bool]:
-    if "/" not in atom:
-        return atom, 1, False
-    base, _, raw_step = atom.partition("/")
-    if "/" in raw_step or not raw_step.isdigit():
-        raise ValidationError("invalid_schedule", f"Invalid cron step: {atom!r}")
-    step = int(raw_step)
-    if step < 1 or step > (hi - lo + 1):
-        raise ValidationError("invalid_schedule", f"Cron step out of range: {atom!r}")
-    return base, step, True
+_CRON_ANCHOR_UTC: Final[datetime] = datetime(2023, 12, 31, 23, 59, tzinfo=UTC)
+_CRON_CYCLE_YEARS: Final[int] = 29
 
 
-def _parse_cron_atom(atom: str, lo: int, hi: int) -> set[int]:
-    if not atom:
-        raise ValidationError("invalid_schedule", "Empty cron field token.")
-    base, step, has_step = _split_cron_step(atom, lo, hi)
-    if base == "*":
-        return set(range(lo, hi + 1, step))
-    if "-" in base:
-        a_s, _, b_s = base.partition("-")
-        if not a_s.isdigit() or not b_s.isdigit():
-            raise ValidationError("invalid_schedule", f"Invalid cron range: {atom!r}")
-        a, b = int(a_s), int(b_s)
-        if not (lo <= a <= b <= hi):
-            raise ValidationError("invalid_schedule", f"Cron range out of bounds: {atom!r}")
-        return set(range(a, b + 1, step))
-    if has_step or not base.isdigit():
-        raise ValidationError("invalid_schedule", f"Invalid cron value: {atom!r}")
-    val = int(base)
-    if not (lo <= val <= hi):
-        raise ValidationError("invalid_schedule", f"Cron value out of bounds: {atom!r}")
-    return {val}
+def _collect_cron_day_slots(min_expr: str, hour_expr: str) -> list[int]:
+    it = CronSim(f"{min_expr} {hour_expr} * * *", _CRON_ANCHOR_UTC)
+    slots: list[int] = []
+    for dt in it:
+        if dt.year != 2024 or dt.month != 1 or dt.day != 1:
+            break
+        slots.append(dt.hour * 60 + dt.minute)
+    return slots
 
 
-def parse_cron_field(field: str, lo: int, hi: int, *, wrap_sunday: bool = False) -> tuple[int, ...]:
-    """Strictly parse and expand one 5-field cron token into sorted integer values."""
-    if not field or len(field) > 64:
-        raise ValidationError("invalid_schedule", f"Invalid cron field: {field!r}")
-    vals: set[int] = set()
-    for atom in field.split(","):
-        vals.update(_parse_cron_atom(atom, lo, hi))
-    if wrap_sunday and 7 in vals:
-        vals.discard(7)
-        vals.add(0)
-    return tuple(sorted(vals))
-
-
-_CRON_CYCLE_START_ORD: Final[int] = date(2024, 1, 1).toordinal()
-_CRON_CYCLE_END_ORD: Final[int] = date(2052, 12, 31).toordinal()
-
-
-def cron_matches_date(
-    day: date,
-    *,
-    doms: frozenset[int],
-    months: frozenset[int],
-    dows: frozenset[int],
-    dom_restricted: bool,
-    dow_restricted: bool,
-) -> bool:
-    """Return whether `day` satisfies standard 5-field Vixie cron calendar fields."""
-    if day.month not in months:
-        return False
-    cron_dow = (day.weekday() + 1) % 7
-    if dom_restricted and dow_restricted:
-        return (day.day in doms) or (cron_dow in dows)
-    return (day.day in doms) and (cron_dow in dows)
-
-
-def _min_cron_day_gap(
-    doms: frozenset[int],
-    months: frozenset[int],
-    dows: frozenset[int],
-    *,
-    dom_restricted: bool,
-    dow_restricted: bool,
-) -> int | None:
-    prev_ord: int | None = None
+def _min_cron_day_gap(dom_expr: str, mon_expr: str, dow_expr: str) -> int | None:
+    it = CronSim(f"0 0 {dom_expr} {mon_expr} {dow_expr}", _CRON_ANCHOR_UTC)
+    prev = next(it, None)
+    if prev is None:
+        return None
+    end_year = prev.year + _CRON_CYCLE_YEARS
     min_gap: int | None = None
-    for ordinal in range(_CRON_CYCLE_START_ORD, _CRON_CYCLE_END_ORD + 1):
-        day = date.fromordinal(ordinal)
-        if not cron_matches_date(
-            day,
-            doms=doms,
-            months=months,
-            dows=dows,
-            dom_restricted=dom_restricted,
-            dow_restricted=dow_restricted,
-        ):
-            continue
-        if prev_ord is not None:
-            gap = ordinal - prev_ord
-            if min_gap is None or gap < min_gap:
-                min_gap = gap
-                if min_gap == 1:
-                    return 1
-        prev_ord = ordinal
+    for cur in it:
+        if cur.year > end_year:
+            break
+        gap = (cur.date() - prev.date()).days
+        if min_gap is None or gap < min_gap:
+            min_gap = gap
+            if min_gap == 1:
+                return 1
+        prev = cur
     return min_gap
 
 
 def validate_cron_min_interval(expr: str, min_interval_seconds: int) -> None:
-    """Strictly expand all 5 cron fields and enforce minimum calendar-aware cadence."""
-    parts = expr.strip().split()
-    if len(parts) != 5:
+    """Validate 5-field Vixie cron via `cronsim` and enforce exact calendar-aware cadence."""
+    clean = expr.strip()
+    parts = clean.split()
+    if not clean or len(clean) > 256 or len(parts) != 5:
         raise ValidationError("invalid_schedule", f"Expected 5-field cron expression: {expr!r}")
-    minutes = parse_cron_field(parts[0], 0, 59)
-    hours = parse_cron_field(parts[1], 0, 23)
-    doms = frozenset(parse_cron_field(parts[2], 1, 31))
-    months = frozenset(parse_cron_field(parts[3], 1, 12))
-    dows = frozenset(parse_cron_field(parts[4], 0, 7, wrap_sunday=True))
-    min_day_gap = _min_cron_day_gap(
-        doms,
-        months,
-        dows,
-        dom_restricted=parts[2] != "*",
-        dow_restricted=parts[4] != "*",
-    )
-    if min_day_gap is None:
+    try:
+        full_it = CronSim(clean, _CRON_ANCHOR_UTC)
+        if next(full_it, None) is None:
+            raise ValidationError("invalid_schedule", f"Cron never fires: {expr!r}")
+        slots = _collect_cron_day_slots(parts[0], parts[1])
+        min_day_gap = _min_cron_day_gap(parts[2], parts[3], parts[4])
+    except CronSimError as exc:
         raise ValidationError(
-            "invalid_schedule", f"Cron expression never matches a calendar date: {expr!r}"
+            "invalid_schedule", f"Invalid cron expression {expr!r}: {exc}"
+        ) from exc
+    if not slots:
+        raise ValidationError("invalid_schedule", f"Cron has no daily slots: {expr!r}")
+    gaps_min = [b - a for a, b in itertools.pairwise(slots)]
+    if min_day_gap is not None:
+        gaps_min.append(min_day_gap * 1440 - slots[-1] + slots[0])
+    if not gaps_min:
+        raise ValidationError(
+            "invalid_schedule", f"Cron expression never repeats within calendar cycle: {expr!r}"
         )
-    day_slots = [h * 60 + m for h in hours for m in minutes]
-    candidates = [min_day_gap * 1440 - day_slots[-1] + day_slots[0]]
-    if len(day_slots) >= 2:
-        candidates.extend(b - a for a, b in itertools.pairwise(day_slots))
-    min_minutes = min(candidates)
-    if min_minutes * 60 < min_interval_seconds:
+    min_gap_s = min(gaps_min) * 60
+    if min_gap_s < min_interval_seconds:
         raise ValidationError(
             "trigger_interval_too_short",
-            f"Cron cadence ({min_minutes * 60}s) is below policy min {min_interval_seconds}s.",
+            f"Cron cadence ({min_gap_s}s) is below policy min {min_interval_seconds}s.",
         )
 
 
@@ -354,21 +286,10 @@ def validate_str_list(raw: object, label: str, *, allow_empty: bool = False) -> 
 
 
 def _validate_single_host(raw: str) -> str:
-    host = raw.strip().lower().rstrip(".")
-    if not host or len(host) > 253 or has_ctl(host) or any(c.isspace() for c in host):
-        raise ValidationError("invalid_connector_host", f"Invalid host: {raw!r}")
-    if any(ch in host for ch in ("/", "*", "@", "?", "#", "\\", "\x00")):
-        raise ValidationError("invalid_connector_host", f"Forbidden host characters: {raw!r}")
-    if ":" in host:
-        bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
-        try:
-            return str(ipaddress.IPv6Address(bare))
-        except ValueError as exc:
-            raise ValidationError("invalid_connector_host", f"Invalid host/port: {raw!r}") from exc
-    labels = host.split(".")
-    if any(not _HOST_LABEL_RE.fullmatch(lbl) for lbl in labels):
-        raise ValidationError("invalid_connector_host", f"Invalid hostname syntax: {raw!r}")
-    return host
+    try:
+        return canonical_ascii_host(raw)
+    except ValidationError as exc:
+        raise ValidationError("invalid_connector_host", exc.message) from exc
 
 
 def validate_allowed_hosts(raw: Sequence[str]) -> list[str]:

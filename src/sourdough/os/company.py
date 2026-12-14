@@ -8,7 +8,6 @@ import inspect
 import json
 import shutil
 import threading
-import urllib.parse
 from typing import TYPE_CHECKING, Final, Protocol
 
 from sourdough.kernel import errors as err
@@ -776,23 +775,16 @@ class CompanyService:
             return v.require_row(updated, "secret")
 
     def _validate_connector_url(self, base_url: str, hosts: Sequence[str]) -> str:
-        clean = base_url.strip()
-        p = urllib.parse.urlsplit(clean)
-        bad = (
-            p.scheme not in {"https", "http"}
-            or not p.hostname
-            or p.username is not None
-            or p.password is not None
-            or p.fragment
-            or any(ord(c) < 32 or c.isspace() for c in clean)
-        )
-        if bad:
-            raise err.ValidationError("invalid_connector_url", f"Invalid base_url: {base_url!r}")
-        if p.hostname is None or p.hostname.lower().rstrip(".") not in set(hosts):
+        try:
+            _, host, _, _ = kp.parse_connector_base_url(base_url)
+            allowed = {kp.canonical_ascii_host(h) for h in hosts}
+        except (err.ValidationError, err.ForbiddenError) as exc:
+            raise err.ValidationError("invalid_connector_url", exc.message) from exc
+        if host not in allowed:
             raise err.ValidationError(
                 "invalid_connector_url", "base_url host must be in allowed_hosts."
             )
-        return clean
+        return base_url.strip()
 
     def create_connector(
         self,

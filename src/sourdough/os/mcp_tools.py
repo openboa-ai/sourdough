@@ -1,4 +1,4 @@
-"""L2 Streamable HTTP JSON-RPC 2.0 `/mcp` server and per-session `mcp_token` registry."""
+"""L2 Streamable HTTP JSON-RPC 2.0 `/mcp` server powered by official `mcp.types` + Pydantic v2."""
 
 from __future__ import annotations
 
@@ -11,7 +11,11 @@ import re
 import secrets
 import threading
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Annotated, Final, Literal
+
+import mcp.types as mtypes
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import ValidationError as PydanticValidationError
 
 from sourdough.kernel.clock import now_utc_str, parse_utc
 from sourdough.kernel.errors import (
@@ -21,22 +25,17 @@ from sourdough.kernel.errors import (
     NotFoundError,
     SourdoughError,
     ValidationError,
+    format_pydantic_errors,
 )
+from sourdough.kernel.types import FindingSeverity, TaskMode, TriggerKind
 from sourdough.os.session_ops import MODE_TOOLS
 from sourdough.os.tasks import insert_task_tx
-from sourdough.os.validators import (
-    VALID_FINDING_SEVERITIES,
-    VALID_TRIGGER_KINDS,
-    policy_from_mapping,
-    scrub_json_value,
-)
+from sourdough.os.validators import policy_from_mapping, scrub_json_value
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Mapping
 
     from sourdough.boundary.db import ReadSqlTx
-    from sourdough.kernel.types import FindingSeverity, TaskMode, TriggerKind
     from sourdough.os.company import CompanyService
     from sourdough.os.merge_gate import MergeGate
     from sourdough.os.proposals import ProposalService
@@ -47,140 +46,183 @@ _MAX_JSON_DEPTH: Final[int] = 64
 _MAX_TASK_DEPTH: Final[int] = 3
 _HEX_64_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}\Z")
 _HEX_40_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-fA-F]{40}\Z")
-_VALID_TASK_MODES: Final[frozenset[str]] = frozenset({"standard", "review", "blind_research"})
-_VALID_TRIGGER_MODES: Final[frozenset[str]] = frozenset({"standard", "blind_research"})
-_VALID_REVIEW_OUTCOMES: Final[frozenset[str]] = frozenset({"approved", "changes_requested"})
+_TOOL_FORBIDDEN_CODE: Final[int] = -32003
 
-_TOOL_SCHEMAS: Final[dict[str, dict[str, object]]] = {
-    "sourdough_submit": {
-        "name": "sourdough_submit",
-        "description": "Submit completed workspace changes to the deterministic Merge Gate.",
-        "inputSchema": {
-            "type": "object",
-            "required": ["summary", "expected_update_seq"],
-            "properties": {
-                "summary": {"type": "string", "minLength": 1},
-                "expected_update_seq": {"type": "integer", "minimum": 0},
-            },
-            "additionalProperties": False,
-        },
-    },
-    "sourdough_external_call": {
-        "name": "sourdough_external_call",
-        "description": "Execute an allowlisted outbound connector call via OutboundGateway.",
-        "inputSchema": {
-            "type": "object",
-            "required": ["connector_slug", "client_call_id"],
-            "properties": {
-                "connector_slug": {"type": "string", "minLength": 1},
-                "client_call_id": {"type": "string", "minLength": 1},
-                "method": {"type": "string"},
-                "path": {"type": "string"},
-                "tool_name": {"type": "string"},
-                "body": {},
-                "arguments": {"type": "object"},
-                "claimed_amount_micros": {"type": "integer", "minimum": 0},
-            },
-            "additionalProperties": False,
-        },
-    },
-    "sourdough_request_decision": {
-        "name": "sourdough_request_decision",
-        "description": "Escalate an unresolvable product or strategic decision to the founder.",
-        "inputSchema": {
-            "type": "object",
-            "required": ["title", "summary"],
-            "properties": {
-                "title": {"type": "string", "minLength": 1},
-                "summary": {"type": "string", "minLength": 1},
-                "options": {"type": "array", "items": {"type": "string"}},
-            },
-            "additionalProperties": False,
-        },
-    },
-    "sourdough_spawn_task": {
-        "name": "sourdough_spawn_task",
-        "description": "Spawn a scoped child task for an active teammate (depth <= 3).",
-        "inputSchema": {
-            "type": "object",
-            "required": ["agent_slug", "title", "instructions"],
-            "properties": {
-                "agent_slug": {"type": "string", "minLength": 1},
-                "title": {"type": "string", "minLength": 1},
-                "instructions": {"type": "string", "minLength": 1},
-                "mode": {"type": "string", "enum": ["standard", "review", "blind_research"]},
-                "priority": {"type": "integer", "enum": [1, 2, 3]},
-                "target_sha": {"type": "string"},
-            },
-            "additionalProperties": False,
-        },
-    },
-    "sourdough_record_finding": {
-        "name": "sourdough_record_finding",
-        "description": "Record an evidence-backed Finding or clean-room review outcome.",
-        "inputSchema": {
-            "type": "object",
-            "required": ["severity", "title", "summary"],
-            "properties": {
-                "severity": {"type": "string", "enum": ["info", "warning", "critical"]},
-                "title": {"type": "string", "minLength": 1},
-                "summary": {"type": "string", "minLength": 1},
-                "evidence": {"type": "object"},
-                "dedup_key": {"type": "string"},
-                "reviewed_sha": {"type": "string"},
-                "outcome": {"type": "string", "enum": ["approved", "changes_requested"]},
-            },
-            "additionalProperties": False,
-        },
-    },
-    "sourdough_schedule_trigger": {
-        "name": "sourdough_schedule_trigger",
-        "description": "Register a $0-idle cron or one-shot timer trigger for this agent.",
-        "inputSchema": {
-            "type": "object",
-            "required": ["kind", "schedule_expr", "next_fire_at", "task_template"],
-            "properties": {
-                "kind": {"type": "string", "enum": ["cron", "timer"]},
-                "schedule_expr": {"type": "string", "minLength": 1},
-                "next_fire_at": {"type": "string", "minLength": 1},
-                "task_template": {"type": "object"},
-                "precheck_cmd": {"type": "array", "items": {"type": "string"}},
-            },
-            "additionalProperties": False,
-        },
-    },
-    "sourdough_company_state": {
-        "name": "sourdough_company_state",
-        "description": "Strictly read-only snapshot of task updates, children, findings, limits.",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-    },
+NonNegInt = Annotated[int, Field(ge=0)]
+TaskPriority = Annotated[int, Field(ge=1, le=3)]
+
+
+class _StrictToolArgs(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
+
+
+def _non_blank(val: str) -> str:
+    if not val.strip():
+        raise ValueError("Argument must be a non-empty string.")
+    return val
+
+
+def _strip_if_str(val: object) -> object:
+    return val.strip() if isinstance(val, str) else val
+
+
+class _SubmitArgs(_StrictToolArgs):
+    summary: str
+    expected_update_seq: NonNegInt
+
+    @field_validator("summary")
+    @classmethod
+    def _v_summary(cls, v: str) -> str:
+        return _non_blank(v)
+
+
+class _ExternalCallArgs(_StrictToolArgs):
+    connector_slug: str
+    client_call_id: str
+    method: str | None = None
+    path: str | None = None
+    tool_name: str | None = None
+    body: object = None
+    arguments: dict[str, object] | None = None
+    claimed_amount_micros: NonNegInt | None = None
+
+    @field_validator("connector_slug", "client_call_id")
+    @classmethod
+    def _v_req(cls, v: str) -> str:
+        return _non_blank(v)
+
+    @field_validator("method", "path")
+    @classmethod
+    def _v_opt_non_blank(cls, v: str | None) -> str | None:
+        return _non_blank(v) if v is not None else None
+
+
+class _RequestDecisionArgs(_StrictToolArgs):
+    title: str
+    summary: str
+    options: list[str] = Field(default_factory=list)
+
+    @field_validator("title", "summary")
+    @classmethod
+    def _v_req(cls, v: str) -> str:
+        return _non_blank(v)
+
+
+class _SpawnTaskArgs(_StrictToolArgs):
+    agent_slug: str
+    title: str
+    instructions: str
+    mode: TaskMode | None = None
+    priority: TaskPriority | None = None
+    target_sha: str | None = None
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _v_mode(cls, v: object) -> object:
+        return _strip_if_str(v)
+
+    @field_validator("agent_slug", "title", "instructions")
+    @classmethod
+    def _v_req(cls, v: str) -> str:
+        return _non_blank(v)
+
+
+class _RecordFindingArgs(_StrictToolArgs):
+    severity: FindingSeverity
+    title: str
+    summary: str
+    evidence: dict[str, object] | None = None
+    dedup_key: str | None = None
+    reviewed_sha: str | None = None
+    outcome: Literal["approved", "changes_requested"] | None = None
+
+    @field_validator("severity", "outcome", mode="before")
+    @classmethod
+    def _v_enums(cls, v: object) -> object:
+        return _strip_if_str(v)
+
+    @field_validator("title", "summary")
+    @classmethod
+    def _v_req(cls, v: str) -> str:
+        return _non_blank(v)
+
+
+class _TriggerTemplateArgs(_StrictToolArgs):
+    title: str
+    instructions: str | None = None
+    mode: Literal["standard", "blind_research"] = "standard"
+    priority: TaskPriority = 3
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _v_mode(cls, v: object) -> object:
+        return _strip_if_str(v)
+
+    @field_validator("title")
+    @classmethod
+    def _v_title(cls, v: str) -> str:
+        return _non_blank(v)
+
+
+class _ScheduleTriggerArgs(_StrictToolArgs):
+    kind: TriggerKind
+    schedule_expr: str
+    next_fire_at: str
+    task_template: _TriggerTemplateArgs
+    precheck_cmd: list[str] | None = None
+
+    @field_validator("kind", mode="before")
+    @classmethod
+    def _v_kind(cls, v: object) -> object:
+        return _strip_if_str(v)
+
+    @field_validator("schedule_expr", "next_fire_at")
+    @classmethod
+    def _v_req(cls, v: str) -> str:
+        return _non_blank(v)
+
+
+class _CompanyStateArgs(_StrictToolArgs):
+    pass
+
+
+_TOOL_REGISTRY: Final[dict[str, tuple[str, type[_StrictToolArgs]]]] = {
+    "sourdough_submit": (
+        "Submit completed workspace changes to the deterministic Merge Gate.",
+        _SubmitArgs,
+    ),
+    "sourdough_external_call": (
+        "Execute an allowlisted outbound connector call via OutboundGateway.",
+        _ExternalCallArgs,
+    ),
+    "sourdough_request_decision": (
+        "Escalate an unresolvable product or strategic decision to the founder.",
+        _RequestDecisionArgs,
+    ),
+    "sourdough_spawn_task": (
+        "Spawn a scoped child task for an active teammate (depth <= 3).",
+        _SpawnTaskArgs,
+    ),
+    "sourdough_record_finding": (
+        "Record an evidence-backed Finding or clean-room review outcome.",
+        _RecordFindingArgs,
+    ),
+    "sourdough_schedule_trigger": (
+        "Register a $0-idle cron or one-shot timer trigger for this agent.",
+        _ScheduleTriggerArgs,
+    ),
+    "sourdough_company_state": (
+        "Strictly read-only snapshot of task updates, children, findings, limits.",
+        _CompanyStateArgs,
+    ),
 }
-
-_TOOL_ALLOWED_KEYS: Final[dict[str, frozenset[str]]] = {
-    "sourdough_submit": frozenset({"summary", "expected_update_seq"}),
-    "sourdough_external_call": frozenset(
-        {
-            "connector_slug",
-            "client_call_id",
-            "method",
-            "path",
-            "tool_name",
-            "body",
-            "arguments",
-            "claimed_amount_micros",
-        }
-    ),
-    "sourdough_request_decision": frozenset({"title", "summary", "options"}),
-    "sourdough_spawn_task": frozenset(
-        {"agent_slug", "title", "instructions", "mode", "priority", "target_sha"}
-    ),
-    "sourdough_record_finding": frozenset(
-        {"severity", "title", "summary", "evidence", "dedup_key", "reviewed_sha", "outcome"}
-    ),
-    "sourdough_schedule_trigger": frozenset(
-        {"kind", "schedule_expr", "next_fire_at", "task_template", "precheck_cmd"}
-    ),
-    "sourdough_company_state": frozenset(),
+_TOOL_DEFINITIONS: Final[dict[str, mtypes.Tool]] = {
+    name: mtypes.Tool(
+        name=name,
+        description=desc,
+        inputSchema=model_cls.model_json_schema(),
+    )
+    for name, (desc, model_cls) in _TOOL_REGISTRY.items()
 }
 
 
@@ -218,44 +260,31 @@ def _check_json_depth(value: object, *, max_depth: int = _MAX_JSON_DEPTH) -> Non
             stack.extend((item, depth + 1) for item in cur)
 
 
-def _jsonrpc_ok(req_id: object, result: dict[str, object]) -> dict[str, object]:
-    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+def _rpc_ok(req_id: str | int, result: dict[str, object]) -> dict[str, object]:
+    return mtypes.JSONRPCResponse(jsonrpc="2.0", id=req_id, result=result).model_dump(
+        by_alias=True, exclude_none=True
+    )
 
 
-def _jsonrpc_err(req_id: object, code: int, message: str) -> dict[str, object]:
-    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+def _rpc_err(req_id: str | int | None, code: int, message: str) -> dict[str, object]:
+    if req_id is None:
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": code, "message": message}}
+    return mtypes.JSONRPCError(
+        jsonrpc="2.0", id=req_id, error=mtypes.ErrorData(code=code, message=message)
+    ).model_dump(by_alias=True, exclude_none=True)
 
 
-def _req_str(args: Mapping[str, object], key: str) -> str:
-    val = args.get(key)
-    if not isinstance(val, str) or not val.strip():
-        raise ValidationError("invalid_argument", f"Argument {key!r} must be a non-empty string.")
-    return val
-
-
-def _opt_str(args: Mapping[str, object], key: str) -> str | None:
-    val = args.get(key)
-    if val is None:
-        return None
-    if not isinstance(val, str):
-        raise ValidationError("invalid_argument", f"Argument {key!r} must be a string.")
-    return val
-
-
-def _req_int(args: Mapping[str, object], key: str) -> int:
-    val = args.get(key)
-    if isinstance(val, bool) or not isinstance(val, int):
-        raise ValidationError("invalid_argument", f"Argument {key!r} must be an integer.")
-    return val
-
-
-def _opt_int(args: Mapping[str, object], key: str) -> int | None:
-    val = args.get(key)
-    if val is None:
-        return None
-    if isinstance(val, bool) or not isinstance(val, int):
-        raise ValidationError("invalid_argument", f"Argument {key!r} must be an integer.")
-    return val
+def _tool_result_dict(payload: dict[str, object], *, is_error: bool) -> dict[str, object]:
+    res = mtypes.CallToolResult(
+        content=[
+            mtypes.TextContent(
+                type="text", text=json.dumps(payload, sort_keys=True, allow_nan=False)
+            )
+        ],
+        structuredContent=payload,
+        isError=is_error,
+    )
+    return res.model_dump(by_alias=True, exclude_none=True)
 
 
 class McpToolServer:
@@ -371,7 +400,7 @@ class McpToolServer:
         self, raw_body: bytes
     ) -> tuple[dict[str, object] | None, tuple[int, dict[str, object] | None] | None]:
         if len(raw_body) > _MAX_MCP_BODY_BYTES:
-            return None, (413, _jsonrpc_err(None, -32600, "MCP request exceeds 4 MiB limit."))
+            return None, (413, _rpc_err(None, mtypes.INVALID_REQUEST, "MCP request exceeds 4 MiB."))
         try:
             msg = json.loads(
                 raw_body.decode("utf-8"),
@@ -380,22 +409,34 @@ class McpToolServer:
             )
             _check_json_depth(msg)
         except UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError:
-            return None, (400, _jsonrpc_err(None, -32700, "Parse error: expected finite JSON."))
+            return None, (
+                400,
+                _rpc_err(None, mtypes.PARSE_ERROR, "Parse error: expected finite JSON."),
+            )
         if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
-            return None, (400, _jsonrpc_err(None, -32600, "Invalid JSON-RPC 2.0 envelope."))
+            return None, (
+                400,
+                _rpc_err(None, mtypes.INVALID_REQUEST, "Invalid JSON-RPC 2.0 envelope."),
+            )
         method = msg.get("method")
         if not isinstance(method, str) or not method.strip():
-            return None, (400, _jsonrpc_err(None, -32600, "JSON-RPC method must be non-empty str."))
-        is_notif = method.startswith("notifications/")
-        if is_notif:
+            return None, (
+                400,
+                _rpc_err(None, mtypes.INVALID_REQUEST, "JSON-RPC method must be non-empty str."),
+            )
+        if method.startswith("notifications/"):
             if "id" in msg:
-                return None, (400, _jsonrpc_err(None, -32600, "Notifications must not include id."))
+                return None, (
+                    400,
+                    _rpc_err(None, mtypes.INVALID_REQUEST, "Notifications must not include id."),
+                )
             return msg, None
-        if "id" not in msg:
-            return None, (400, _jsonrpc_err(None, -32600, "JSON-RPC requests require an id."))
         rid = msg.get("id")
-        if isinstance(rid, bool) or not isinstance(rid, (str, int)):
-            return None, (400, _jsonrpc_err(None, -32600, "JSON-RPC id must be string or int."))
+        if "id" not in msg or isinstance(rid, bool) or not isinstance(rid, (str, int)):
+            return None, (
+                400,
+                _rpc_err(None, mtypes.INVALID_REQUEST, "JSON-RPC requests require string/int id."),
+            )
         return msg, None
 
     async def handle_jsonrpc(
@@ -405,57 +446,69 @@ class McpToolServer:
         tok_hash, binding = self._authenticate(bearer_token)
         msg, err_resp = self._parse_jsonrpc_envelope(raw_body)
         if err_resp is not None or msg is None:
-            return err_resp if err_resp is not None else (400, _jsonrpc_err(None, -32600, "Bad"))
+            return err_resp or (400, _rpc_err(None, mtypes.INVALID_REQUEST, "Bad request."))
         method = str(msg["method"])
         if method.startswith("notifications/"):
             return 202, None
-        req_id = msg["id"]
+        raw_id = msg["id"]
+        req_id: str | int = raw_id if isinstance(raw_id, (str, int)) else str(raw_id)
         params = msg.get("params")
         if (
             method in {"initialize", "ping", "tools/list"}
             and params is not None
             and not isinstance(params, dict)
         ):
-            return 200, _jsonrpc_err(req_id, -32602, "params must be a JSON object.")
+            return 200, _rpc_err(req_id, mtypes.INVALID_PARAMS, "params must be a JSON object.")
         if method == "initialize":
-            return 200, _jsonrpc_ok(
-                req_id,
-                {
-                    "protocolVersion": _MCP_PROTOCOL_VERSION,
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "sourdough-os", "version": "3.0.0"},
-                },
+            init = mtypes.InitializeResult(
+                protocolVersion=_MCP_PROTOCOL_VERSION,
+                capabilities=mtypes.ServerCapabilities(tools=mtypes.ToolsCapability()),
+                serverInfo=mtypes.Implementation(name="sourdough-os", version="3.0.0"),
             )
+            return 200, _rpc_ok(req_id, init.model_dump(by_alias=True, exclude_none=True))
         if method == "ping":
-            return 200, _jsonrpc_ok(req_id, {})
+            return 200, _rpc_ok(req_id, {})
         if method == "tools/list":
-            tools = [_TOOL_SCHEMAS[name] for name in MODE_TOOLS[binding.mode]]
-            return 200, _jsonrpc_ok(req_id, {"tools": tools})
+            listed = mtypes.ListToolsResult(
+                tools=[_TOOL_DEFINITIONS[name] for name in MODE_TOOLS[binding.mode]]
+            )
+            return 200, _rpc_ok(req_id, listed.model_dump(by_alias=True, exclude_none=True))
         if method == "tools/call":
             return 200, await self._handle_tool_call(tok_hash, binding, req_id, params)
         safe_method = self._company.scrubber.scrub_text(method)[:64]
-        return 200, _jsonrpc_err(req_id, -32601, f"Method not found: {safe_method!r}")
+        return 200, _rpc_err(req_id, mtypes.METHOD_NOT_FOUND, f"Method not found: {safe_method!r}")
 
     async def _handle_tool_call(
-        self, tok_hash: str, binding: McpSessionBinding, req_id: object, params: object
+        self, tok_hash: str, binding: McpSessionBinding, req_id: str | int, params: object
     ) -> dict[str, object]:
         if not isinstance(params, dict):
-            return _jsonrpc_err(req_id, -32602, "tools/call params must be an object.")
+            return _rpc_err(req_id, mtypes.INVALID_PARAMS, "tools/call params must be an object.")
         name = params.get("name")
         raw_args = params.get("arguments", {})
         if not isinstance(name, str) or not isinstance(raw_args, dict):
-            return _jsonrpc_err(req_id, -32602, "tools/call requires string name and object args.")
-        if name not in MODE_TOOLS[binding.mode]:
-            return _jsonrpc_err(
-                req_id, -32003, f"Tool {name!r} forbidden in mode {binding.mode!r}."
+            return _rpc_err(
+                req_id, mtypes.INVALID_PARAMS, "tools/call requires string name and object args."
             )
-        unknown_keys = set(raw_args) - _TOOL_ALLOWED_KEYS[name]
+        if name not in MODE_TOOLS[binding.mode]:
+            safe_name = self._company.scrubber.scrub_text(name)[:64]
+            return _rpc_err(
+                req_id,
+                _TOOL_FORBIDDEN_CODE,
+                f"Tool {safe_name!r} forbidden in mode {binding.mode!r}.",
+            )
+        _, model_cls = _TOOL_REGISTRY[name]
+        unknown_keys = set(raw_args) - set(model_cls.model_fields)
         if unknown_keys:
-            return _jsonrpc_err(
-                req_id, -32602, f"Unexpected tool arguments: {sorted(unknown_keys)}"
+            safe_keys = [self._company.scrubber.scrub_text(k)[:64] for k in sorted(unknown_keys)]
+            return _rpc_err(
+                req_id, mtypes.INVALID_PARAMS, f"Unexpected tool arguments: {safe_keys}"
             )
         try:
-            payload = await self._dispatch_tool(tok_hash, binding, name, raw_args)
+            try:
+                parsed_args = model_cls.model_validate(raw_args)
+            except PydanticValidationError as exc:
+                raise ValidationError("invalid_argument", format_pydantic_errors(exc)) from exc
+            payload = await self._dispatch_tool(tok_hash, binding, name, parsed_args)
         except AuthError:
             raise
         except SourdoughError as exc:
@@ -465,70 +518,45 @@ class McpToolServer:
                     "message": self._company.scrubber.scrub_text(exc.message),
                 }
             }
-            return _jsonrpc_ok(
-                req_id,
-                {
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": json.dumps(err_obj, sort_keys=True, allow_nan=False),
-                        }
-                    ],
-                    "structuredContent": err_obj,
-                    "isError": True,
-                },
-            )
+            return _rpc_ok(req_id, _tool_result_dict(err_obj, is_error=True))
         safe = scrub_json_value(self._company.scrubber, payload)
         safe_dict = safe if isinstance(safe, dict) else {"result": safe}
-        return _jsonrpc_ok(
-            req_id,
-            {
-                "content": [
-                    {"type": "text", "text": json.dumps(safe_dict, sort_keys=True, allow_nan=False)}
-                ],
-                "structuredContent": safe_dict,
-                "isError": False,
-            },
-        )
+        return _rpc_ok(req_id, _tool_result_dict(safe_dict, is_error=False))
 
     async def _dispatch_tool(
         self,
         tok_hash: str,
         binding: McpSessionBinding,
         name: str,
-        args: Mapping[str, object],
+        args: _StrictToolArgs,
     ) -> dict[str, object]:
-        if name == "sourdough_company_state":
+        if isinstance(args, _CompanyStateArgs):
             return self._tool_company_state(tok_hash, binding)
         with self._company.db.read_tx() as tx:
             self._require_running_session_tx(tx, binding, tok_hash)
-        if name == "sourdough_submit":
+        if isinstance(args, _SubmitArgs):
             return await self._tool_submit(binding, args)
-        if name == "sourdough_external_call":
+        if isinstance(args, _ExternalCallArgs):
             return await self._tool_external_call(binding, args)
-        if name == "sourdough_request_decision":
+        if isinstance(args, _RequestDecisionArgs):
             return self._tool_request_decision(tok_hash, binding, args)
-        if name == "sourdough_spawn_task":
+        if isinstance(args, _SpawnTaskArgs):
             return await self._tool_spawn_task(tok_hash, binding, args)
-        if name == "sourdough_record_finding":
+        if isinstance(args, _RecordFindingArgs):
             return self._tool_record_finding(tok_hash, binding, args)
-        if name == "sourdough_schedule_trigger":
+        if isinstance(args, _ScheduleTriggerArgs):
             return self._tool_schedule_trigger(tok_hash, binding, args)
         raise ForbiddenError("unknown_tool", f"Unknown tool: {name!r}")
 
     async def _tool_submit(
-        self, binding: McpSessionBinding, args: Mapping[str, object]
+        self, binding: McpSessionBinding, args: _SubmitArgs
     ) -> dict[str, object]:
-        summary = _req_str(args, "summary")
-        expected_seq = _req_int(args, "expected_update_seq")
-        if expected_seq < 0:
-            raise ValidationError("invalid_argument", "expected_update_seq must be >= 0.")
         res = await self._merge_gate.submit_from_worker(
             session_id=binding.session_id,
             task_id=binding.task_id,
             clone_dir=binding.clone_dir,
-            summary=summary,
-            expected_update_seq=expected_seq,
+            summary=args.summary,
+            expected_update_seq=args.expected_update_seq,
         )
         if res.status in {"merged", "proposal_opened", "review_requested"} or any(
             c.get("name") == "merge_conflict" for c in res.failed_checks
@@ -558,33 +586,21 @@ class McpToolServer:
             self.revoke_session(binding.session_id)
 
     async def _tool_external_call(
-        self, binding: McpSessionBinding, args: Mapping[str, object]
+        self, binding: McpSessionBinding, args: _ExternalCallArgs
     ) -> dict[str, object]:
-        raw_mcp_args = args.get("arguments")
-        if raw_mcp_args is not None and not isinstance(raw_mcp_args, dict):
-            raise ValidationError("invalid_argument", "arguments must be a JSON object.")
-        raw_method = _opt_str(args, "method")
-        if raw_method is not None and not raw_method.strip():
-            raise ValidationError("invalid_argument", "method cannot be empty.")
-        raw_path = _opt_str(args, "path")
-        if raw_path is not None and not raw_path.strip():
-            raise ValidationError("invalid_argument", "path cannot be empty.")
-        claimed = _opt_int(args, "claimed_amount_micros")
-        if claimed is not None and claimed < 0:
-            raise ValidationError("invalid_argument", "claimed_amount_micros must be >= 0.")
         try:
             res = await self._proposals.execute_outbound_action(
                 session_id=binding.session_id,
                 task_id=binding.task_id,
                 agent_id=binding.agent_id,
-                connector_slug=_req_str(args, "connector_slug"),
-                client_call_id=_req_str(args, "client_call_id"),
-                method=raw_method if raw_method is not None else "POST",
-                path=raw_path if raw_path is not None else "/",
-                tool_name=_opt_str(args, "tool_name"),
-                body=args.get("body"),
-                arguments=raw_mcp_args,
-                claimed_amount_micros=claimed,
+                connector_slug=args.connector_slug,
+                client_call_id=args.client_call_id,
+                method=args.method if args.method is not None else "POST",
+                path=args.path if args.path is not None else "/",
+                tool_name=args.tool_name,
+                body=args.body,
+                arguments=args.arguments,
+                claimed_amount_micros=args.claimed_amount_micros,
             )
         except BaseException:
             self._revoke_if_task_stopped(binding)
@@ -594,73 +610,54 @@ class McpToolServer:
         return res
 
     def _tool_request_decision(
-        self, tok_hash: str, binding: McpSessionBinding, args: Mapping[str, object]
+        self, tok_hash: str, binding: McpSessionBinding, args: _RequestDecisionArgs
     ) -> dict[str, object]:
-        raw_opts = args.get("options", ())
-        if isinstance(raw_opts, (str, bytes)) or not isinstance(raw_opts, (list, tuple)):
-            raise ValidationError("invalid_argument", "options must be a list of strings.")
-        if not all(isinstance(o, str) for o in raw_opts):
-            raise ValidationError("invalid_argument", "options entries must be strings.")
-        opts = tuple(str(o) for o in raw_opts)
         with self._company.db.write_tx() as tx:
             self._require_running_session_tx(tx, binding, tok_hash)
             prop = self._proposals.request_decision(
                 session_id=binding.session_id,
                 task_id=binding.task_id,
                 agent_id=binding.agent_id,
-                title=_req_str(args, "title"),
-                summary=_req_str(args, "summary"),
-                options=opts,
+                title=args.title,
+                summary=args.summary,
+                options=tuple(args.options),
             )
         self.revoke_session(binding.session_id)
         return prop
 
-    def _validate_spawn_args(
-        self, args: Mapping[str, object]
-    ) -> tuple[str, str, str, TaskMode, str | None, int | None]:
-        agent_slug = _req_str(args, "agent_slug").strip()
-        title = self._company.scrubber.scrub_text(_req_str(args, "title").strip())
-        instructions = self._company.scrubber.scrub_text(_req_str(args, "instructions").strip())
-        raw_mode = _opt_str(args, "mode")
-        if raw_mode is None:
-            mode: TaskMode = "standard"
-        else:
-            clean_mode = raw_mode.strip()
-            if clean_mode not in _VALID_TASK_MODES:
-                raise ValidationError("invalid_mode", f"Unsupported task mode: {raw_mode!r}")
-            mode = (
-                "review"
-                if clean_mode == "review"
-                else ("blind_research" if clean_mode == "blind_research" else "standard")
-            )
-        raw_sha = _opt_str(args, "target_sha")
+    async def _resolve_spawn_shas(
+        self, mode: TaskMode, target_sha: str | None
+    ) -> tuple[str | None, str | None]:
         norm_sha: str | None = None
         if mode == "review":
-            if raw_sha is None or not _HEX_40_RE.fullmatch(raw_sha.strip()):
+            if target_sha is None or not _HEX_40_RE.fullmatch(target_sha.strip()):
                 raise ValidationError(
                     "invalid_target_sha", "review child task requires a 40-char hex target_sha."
                 )
-            norm_sha = raw_sha.strip().lower()
-        elif raw_sha is not None:
-            raise ValidationError("unexpected_target_sha", "target_sha is only valid for review.")
-        return agent_slug, title, instructions, mode, norm_sha, _opt_int(args, "priority")
-
-    async def _tool_spawn_task(
-        self, tok_hash: str, binding: McpSessionBinding, args: Mapping[str, object]
-    ) -> dict[str, object]:
-        agent_slug, title, instructions, mode, norm_sha, req_prio = self._validate_spawn_args(args)
-        if mode == "review" and norm_sha is not None:
+            norm_sha = target_sha.strip().lower()
             try:
                 await asyncio.to_thread(self._company.git_ws.list_changed_paths, norm_sha, norm_sha)
             except SourdoughError as exc:
                 raise NotFoundError(
                     "commit_not_found", f"Review target_sha not found: {norm_sha}"
                 ) from exc
+        elif target_sha is not None:
+            raise ValidationError("unexpected_target_sha", "target_sha is only valid for review.")
         base_sha: str | None = (
             None
             if mode == "blind_research"
             else await asyncio.to_thread(self._company.git_ws.main_sha)
         )
+        return norm_sha, base_sha
+
+    async def _tool_spawn_task(
+        self, tok_hash: str, binding: McpSessionBinding, args: _SpawnTaskArgs
+    ) -> dict[str, object]:
+        mode: TaskMode = args.mode if args.mode is not None else "standard"
+        norm_sha, base_sha = await self._resolve_spawn_shas(mode, args.target_sha)
+        title = self._company.scrubber.scrub_text(args.title.strip())
+        instructions = self._company.scrubber.scrub_text(args.instructions.strip())
+        agent_slug = args.agent_slug.strip()
         now, child_id = now_utc_str(self._company.clock), self._company.ids.new_id("task")
         with self._company.db.write_tx() as tx:
             _, policy = self._company.require_active_company(tx)
@@ -669,8 +666,8 @@ class McpToolServer:
             if child_depth > _MAX_TASK_DEPTH:
                 raise ValidationError("max_depth_exceeded", "Task nesting depth cannot exceed 3.")
             parent_prio = int(str(parent["priority"]))
-            eff_prio = parent_prio if req_prio is None else req_prio
-            if eff_prio not in {1, 2, 3} or eff_prio < parent_prio:
+            eff_prio = parent_prio if args.priority is None else args.priority
+            if eff_prio < parent_prio:
                 raise ValidationError(
                     "invalid_priority", f"Child priority ({eff_prio}) must be in {parent_prio}..3."
                 )
@@ -715,100 +712,59 @@ class McpToolServer:
         return created
 
     def _tool_record_finding(
-        self, tok_hash: str, binding: McpSessionBinding, args: Mapping[str, object]
+        self, tok_hash: str, binding: McpSessionBinding, args: _RecordFindingArgs
     ) -> dict[str, object]:
-        raw_sev = _req_str(args, "severity").strip()
-        if raw_sev not in VALID_FINDING_SEVERITIES:
-            raise ValidationError("invalid_finding", f"Invalid severity: {raw_sev!r}")
-        severity: FindingSeverity = (
-            "critical" if raw_sev == "critical" else ("warning" if raw_sev == "warning" else "info")
-        )
-        raw_ev = args.get("evidence")
-        if raw_ev is not None and not isinstance(raw_ev, dict):
-            raise ValidationError("invalid_finding", "evidence must be an object.")
-        evidence: dict[str, object] = dict(raw_ev) if isinstance(raw_ev, dict) else {}
-        reviewed_sha = _opt_str(args, "reviewed_sha")
-        outcome = _opt_str(args, "outcome")
-        if reviewed_sha is not None:
-            clean_sha = reviewed_sha.strip()
+        evidence: dict[str, object] = dict(args.evidence) if args.evidence is not None else {}
+        if args.reviewed_sha is not None:
+            clean_sha = args.reviewed_sha.strip()
             evidence["reviewed_sha"] = (
                 clean_sha.lower() if _HEX_40_RE.fullmatch(clean_sha) else clean_sha
             )
-        if outcome is not None:
-            if outcome.strip() not in _VALID_REVIEW_OUTCOMES:
-                raise ValidationError("invalid_finding", f"Invalid review outcome: {outcome!r}")
-            evidence["outcome"] = outcome.strip()
+        if args.outcome is not None:
+            evidence["outcome"] = args.outcome
         with self._company.db.write_tx() as tx:
             self._require_running_session_tx(tx, binding, tok_hash)
             return self._company.record_finding(
-                severity=severity,
-                title=_req_str(args, "title"),
-                summary=_req_str(args, "summary"),
+                severity=args.severity,
+                title=args.title,
+                summary=args.summary,
                 evidence=evidence,
                 task_id=binding.task_id,
                 session_id=binding.session_id,
                 agent_id=binding.agent_id,
-                dedup_key=_opt_str(args, "dedup_key"),
+                dedup_key=args.dedup_key,
             )
-
-    def _validate_trigger_args(
-        self, args: Mapping[str, object]
-    ) -> tuple[TriggerKind, dict[str, object], int, str, list[str] | None]:
-        raw_kind = _req_str(args, "kind").strip()
-        if raw_kind not in VALID_TRIGGER_KINDS:
-            raise ValidationError("invalid_trigger", f"Unsupported trigger kind: {raw_kind!r}")
-        kind: TriggerKind = "cron" if raw_kind == "cron" else "timer"
-        tpl = args.get("task_template")
-        if not isinstance(tpl, dict):
-            raise ValidationError("invalid_trigger", "task_template must be a JSON object.")
-        raw_tpl_mode = tpl.get("mode", "standard")
-        if not isinstance(raw_tpl_mode, str) or raw_tpl_mode not in _VALID_TRIGGER_MODES:
-            raise ValidationError(
-                "invalid_trigger", "task_template.mode must be 'standard' or 'blind_research'."
-            )
-        raw_prio = tpl.get("priority", 3)
-        if isinstance(raw_prio, bool) or not isinstance(raw_prio, int) or raw_prio not in {1, 2, 3}:
-            raise ValidationError("invalid_trigger", "task_template.priority must be 1, 2, or 3.")
-        next_fire = _req_str(args, "next_fire_at")
-        raw_pre = args.get("precheck_cmd")
-        pre_cmd: list[str] | None = None
-        if raw_pre is not None:
-            if isinstance(raw_pre, (str, bytes)) or not isinstance(raw_pre, list):
-                raise ValidationError("invalid_precheck_cmd", "precheck_cmd must be list of str.")
-            if not all(isinstance(x, str) for x in raw_pre):
-                raise ValidationError("invalid_precheck_cmd", "precheck_cmd entries must be str.")
-            pre_cmd = list(raw_pre)
-        return kind, tpl, raw_prio, next_fire, pre_cmd
 
     def _tool_schedule_trigger(
-        self, tok_hash: str, binding: McpSessionBinding, args: Mapping[str, object]
+        self, tok_hash: str, binding: McpSessionBinding, args: _ScheduleTriggerArgs
     ) -> dict[str, object]:
-        kind, tpl, raw_prio, next_fire, pre_cmd = self._validate_trigger_args(args)
         now_dt = self._company.clock.now_utc()
-        if kind == "cron":
+        if args.kind == "cron":
             try:
-                fire_dt = parse_utc(next_fire)
+                fire_dt = parse_utc(args.next_fire_at)
             except ValueError as exc:
                 raise ValidationError("invalid_trigger", "next_fire_at must be valid UTC.") from exc
             if fire_dt < now_dt:
                 raise ValidationError(
                     "invalid_trigger", "Agent cron trigger next_fire_at cannot be in the past."
                 )
+        tpl = args.task_template.model_dump(exclude_none=True)
         with self._company.db.write_tx() as tx:
             task = self._require_running_session_tx(tx, binding, tok_hash)
             parent_prio = int(str(task["priority"]))
-            if raw_prio < parent_prio:
+            if args.task_template.priority < parent_prio:
                 raise ValidationError(
                     "invalid_priority",
-                    f"Trigger task priority ({raw_prio}) cannot preempt caller ({parent_prio}).",
+                    f"Trigger task priority ({args.task_template.priority}) cannot preempt caller "
+                    f"({parent_prio}).",
                 )
             return self._company.create_trigger(
                 agent_id=binding.agent_id,
-                kind=kind,
-                schedule_expr=_req_str(args, "schedule_expr"),
+                kind=args.kind,
+                schedule_expr=args.schedule_expr,
                 task_template=tpl,
-                next_fire_at=next_fire,
-                precheck_cmd=pre_cmd,
+                next_fire_at=args.next_fire_at,
+                precheck_cmd=args.precheck_cmd,
                 actor_type="agent",
                 actor_id=binding.agent_id,
             )

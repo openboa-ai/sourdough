@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import fnmatch
 import json
 import threading
 from collections.abc import Mapping
@@ -25,7 +24,7 @@ from sourdough.kernel.policy import (
     classify_connector_operation,
     compute_task_idempotency_key,
     evaluate_external_action_policy,
-    normalize_http_path,
+    validate_http_allowlist,
 )
 from sourdough.kernel.types import ActionRisk, ConnectorOperationRule, StopKind
 from sourdough.os.validators import has_ctl, scrub_json_value
@@ -37,17 +36,6 @@ if TYPE_CHECKING:
 
 _MAX_CALL_ID_LEN: Final[int] = 128
 _MAX_INT64: Final[int] = (1 << 63) - 1
-_FORBIDDEN_PCT_TOKENS: Final[tuple[str, ...]] = (
-    "%2f",
-    "%5c",
-    "%2e",
-    "%25",
-    "%3f",
-    "%23",
-    "%00",
-    "%0d",
-    "%0a",
-)
 
 
 def parse_operation_rules(raw_json: str) -> tuple[ConnectorOperationRule, ...]:
@@ -263,40 +251,18 @@ def upsert_unknown_reconciliation_proposal_tx(
     return prop_id
 
 
-def _normalize_allow_glob(pattern: str) -> str:
-    clean = pattern.strip()
-    if clean.endswith("/**"):
-        return clean[:-3].rstrip("/") + "/*"
-    return clean
-
-
 def _validate_http_connector_allowlist(
     *, conn: Mapping[str, object], method: str, path: str
 ) -> tuple[str, str]:
-    upper_method = method.strip().upper()
-    allowed_methods = {
-        str(m).strip().upper() for m in json.loads(str(conn["allowed_methods_json"]))
-    }
-    if upper_method not in allowed_methods:
-        raise PolicyDeniedError("method_not_allowlisted", f"Method '{upper_method}' denied.")
-    clean_path = path.strip()
-    if (
-        not clean_path
-        or has_ctl(clean_path)
-        or "#" in clean_path
-        or any(c.isspace() for c in clean_path)
-    ):
-        raise ValidationError("invalid_http_path", "Request path contains forbidden chars.")
-    raw_part, _, query = clean_path.partition("?")
-    low_raw = raw_part.lower()
-    if any(tok in low_raw for tok in _FORBIDDEN_PCT_TOKENS):
-        raise ValidationError("invalid_http_path", "Encoded traversal or control token rejected.")
-    norm_path = normalize_http_path(raw_part)
+    allowed_methods = [str(m) for m in json.loads(str(conn["allowed_methods_json"]))]
     allowed_paths = [str(p) for p in json.loads(str(conn["allowed_paths_json"])) if str(p).strip()]
-    if not any(fnmatch.fnmatchcase(norm_path, _normalize_allow_glob(p)) for p in allowed_paths):
-        raise PolicyDeniedError("path_not_allowlisted", f"Path '{norm_path}' denied.")
-    _ = query
-    return upper_method, clean_path
+    upper_method, _, _ = validate_http_allowlist(
+        method=method,
+        req_path=path,
+        allowed_methods=allowed_methods,
+        allowed_paths=allowed_paths,
+    )
+    return upper_method, path.strip()
 
 
 class OutboundExecutor:

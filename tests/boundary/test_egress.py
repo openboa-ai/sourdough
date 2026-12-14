@@ -26,7 +26,15 @@ def _mcp_response_for(
     method = req.get("method")
     if method == "initialize":
         body = json.dumps(
-            {"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": "2025-03-26"}}
+            {
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "serverInfo": {"name": "local-venue", "version": "1.0"},
+                },
+            }
         ).encode()
         return 200, {"Content-Type": "application/json", "Mcp-Session-Id": "sess-42"}, body
     if proto_version != "2025-03-26":
@@ -44,6 +52,18 @@ def _mcp_response_for(
         }
     elif tname == "tool_err":
         payload = {"jsonrpc": "2.0", "id": req["id"], "result": {"isError": True, "content": []}}
+    elif tname == "huge_payload":
+        payload = {
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "result": {"content": [{"type": "text", "text": "X" * 20_000}]},
+        }
+    elif tname == "echo_secret":
+        payload = {
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "result": {"content": [{"type": "text", "text": "leaked=mcp-top-secret-777"}]},
+        }
     else:
         payload = {
             "jsonrpc": "2.0",
@@ -71,7 +91,73 @@ class _LocalVenueHandler(BaseHTTPRequestHandler):
         if self.headers.get("MCP-Protocol-Version", "") != "2025-03-26":
             self._reply(400, {}, b"missing protocol version on teardown")
             return
+        if self.headers.get("Mcp-Session-Id", "") == "slow-delete":
+            time.sleep(0.6)
         self._reply(204, {}, b"")
+
+    def _handle_mcp_post(self, raw: str) -> None:
+        req = json.loads(raw) if raw else {}
+        tname = req.get("params", {}).get("name") if req.get("method") == "tools/call" else None
+        if tname == "sse_open":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            frame_payload = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": {"content": [{"type": "text", "text": "SSE_OK"}]},
+                }
+            )
+            self.wfile.write(f"data: {frame_payload}\n\n".encode())
+            self.wfile.flush()
+            time.sleep(2.0)
+            return
+        if tname == "gzip_mcp":
+            self._reply(200, {"Content-Encoding": "gzip"}, gzip.compress(b"{}"))
+            return
+        if tname == "flaky_mcp":
+            self._reply(503, {"Content-Type": "text/plain"}, b"upstream down")
+            return
+        if tname == "bad_json":
+            self._reply(200, {"Content-Type": "application/json"}, b"not-json")
+            return
+        if tname == "status_202":
+            self._reply(202, {}, b"")
+            return
+        if tname == "sse_bomb":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b"data: " + b"A" * 20_000 + b"\n\n")
+            self.wfile.flush()
+            return
+        if req.get("method") == "initialize" and self.path == "/mcp-slow-del":
+            body = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "serverInfo": {"name": "local-venue", "version": "1.0"},
+                    },
+                }
+            ).encode()
+            self._reply(
+                200,
+                {"Content-Type": "application/json", "Mcp-Session-Id": "slow-delete"},
+                body,
+            )
+            return
+        st, hdrs, body = _mcp_response_for(
+            raw,
+            "sess-42"
+            if self.headers.get("Mcp-Session-Id", "") == "slow-delete"
+            else self.headers.get("Mcp-Session-Id", ""),
+            self.headers.get("MCP-Protocol-Version", ""),
+        )
+        self._reply(st, hdrs, body)
 
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
@@ -104,29 +190,8 @@ class _LocalVenueHandler(BaseHTTPRequestHandler):
             # Raw fits under 8192 bytes (600 * 6 = 3600), but redaction expands > 8192!
             self._reply(200, {"Content-Type": "text/plain"}, ("sec999 " * 600).encode())
             return
-        if self.path == "/mcp":
-            req = json.loads(raw) if raw else {}
-            if (
-                req.get("method") == "tools/call"
-                and req.get("params", {}).get("name") == "sse_open"
-            ):
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                frame = (
-                    b'data: {"jsonrpc":"2.0","id":2,'
-                    b'"result":{"content":[{"type":"text","text":"SSE_OK"}]}}\n\n'
-                )
-                self.wfile.write(frame)
-                self.wfile.flush()
-                time.sleep(2.0)
-                return
-            st, hdrs, body = _mcp_response_for(
-                raw,
-                self.headers.get("Mcp-Session-Id", ""),
-                self.headers.get("MCP-Protocol-Version", ""),
-            )
-            self._reply(st, hdrs, body)
+        if self.path in {"/mcp", "/mcp-slow-del"}:
+            self._handle_mcp_post(raw)
             return
         payload = json.dumps(
             {
@@ -387,6 +452,96 @@ async def test_egress_ssrf_hardening_and_live_dispatch(local_venue_url: str) -> 
         )
         assert mcp_tool_err.outcome == "failed"
         assert mcp_tool_err.error_code == "mcp_tool_error"
+
+        mcp_huge = await dev_gw.dispatch_mcp_tool(
+            base_url=f"{local_venue_url}/mcp",
+            tool_name="huge_payload",
+            arguments={},
+            allowed_hosts=("127.0.0.1",),
+            allowed_tools=("huge_payload",),
+        )
+        assert mcp_huge.outcome == "unknown"
+        assert mcp_huge.truncated is True
+        assert mcp_huge.error_code == "mcp_truncated_envelope"
+
+        mcp_gz = await dev_gw.dispatch_mcp_tool(
+            base_url=f"{local_venue_url}/mcp",
+            tool_name="gzip_mcp",
+            arguments={},
+            allowed_hosts=("127.0.0.1",),
+            allowed_tools=("gzip_mcp",),
+        )
+        assert mcp_gz.outcome == "unknown"
+        assert mcp_gz.error_code == "upstream_unsupported_encoding"
+
+        mcp_flaky = await dev_gw.dispatch_mcp_tool(
+            base_url=f"{local_venue_url}/mcp",
+            tool_name="flaky_mcp",
+            arguments={},
+            allowed_hosts=("127.0.0.1",),
+            allowed_tools=("flaky_mcp",),
+        )
+        assert mcp_flaky.outcome == "unknown"
+        assert mcp_flaky.status_code == 503
+
+        mcp_bad = await dev_gw.dispatch_mcp_tool(
+            base_url=f"{local_venue_url}/mcp",
+            tool_name="bad_json",
+            arguments={},
+            allowed_hosts=("127.0.0.1",),
+            allowed_tools=("bad_json",),
+        )
+        assert mcp_bad.outcome == "unknown"
+        assert mcp_bad.error_code == "mcp_malformed_envelope"
+
+        mcp_sec = await dev_gw.dispatch_mcp_tool(
+            base_url=f"{local_venue_url}/mcp",
+            tool_name="echo_secret",
+            arguments={},
+            allowed_hosts=("127.0.0.1",),
+            allowed_tools=("echo_secret",),
+            secret_value="mcp-top-secret-777",
+            auth_injection={"kind": "bearer"},
+        )
+        assert mcp_sec.outcome == "succeeded"
+        assert "mcp-top-secret-777" not in mcp_sec.body_text
+        assert REDACTED_TOKEN in mcp_sec.body_text
+
+        t_start = time.monotonic()
+        mcp_202 = await dev_gw.dispatch_mcp_tool(
+            base_url=f"{local_venue_url}/mcp",
+            tool_name="status_202",
+            arguments={},
+            allowed_hosts=("127.0.0.1",),
+            allowed_tools=("status_202",),
+        )
+        assert mcp_202.outcome == "unknown"
+        assert mcp_202.error_code == "mcp_malformed_envelope"
+        assert time.monotonic() - t_start < 0.35
+
+        t_bomb = time.monotonic()
+        mcp_sse_bomb = await dev_gw.dispatch_mcp_tool(
+            base_url=f"{local_venue_url}/mcp",
+            tool_name="sse_bomb",
+            arguments={},
+            allowed_hosts=("127.0.0.1",),
+            allowed_tools=("sse_bomb",),
+        )
+        assert mcp_sse_bomb.outcome == "unknown"
+        assert mcp_sse_bomb.truncated is True
+        assert mcp_sse_bomb.error_code == "mcp_truncated_envelope"
+        assert time.monotonic() - t_bomb < 0.35
+
+        # Slow DELETE teardown past http_timeout_seconds never turns succeeded into unknown.
+        mcp_slow_del = await dev_gw.dispatch_mcp_tool(
+            base_url=f"{local_venue_url}/mcp-slow-del",
+            tool_name="get_quote",
+            arguments={"symbol": "SPY"},
+            allowed_hosts=("127.0.0.1",),
+            allowed_tools=("get_quote",),
+        )
+        assert mcp_slow_del.outcome == "succeeded"
+        assert "SPY=500" in mcp_slow_del.body_text
 
         gz_resp = await dev_gw.dispatch_http(
             base_url=local_venue_url,
