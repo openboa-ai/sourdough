@@ -328,9 +328,8 @@ class OutboundExecutor:
                 task.cancel()
                 cancelled += 1
         if entries:
-            with contextlib.suppress(TimeoutError):
-                async with asyncio.timeout(5.0):
-                    await asyncio.gather(*(ev.wait() for _, ev in entries), return_exceptions=True)
+            async with asyncio.timeout(5.0):
+                await asyncio.gather(*(ev.wait() for _, ev in entries), return_exceptions=True)
         return cancelled
 
     def load_active_connector_secret(self, tx: SqlTx, secret_id: object) -> str | None:
@@ -714,6 +713,13 @@ class OutboundExecutor:
                     eff_path,
                     None,
                 )
+            if risk == "financial" and tx.fetchone(
+                "SELECT 1 FROM external_actions "
+                "WHERE connector_id = ? AND action_risk = 'financial' AND status = 'unknown' "
+                "LIMIT 1",
+                (connector_id,),
+            ):
+                raise ConflictError("unknown_action_pending", "Reconcile unknown financial first.")
             if risk in {"external_write", "financial"} and tx.fetchone(
                 "SELECT 1 FROM external_actions "
                 "WHERE task_id = ? AND connector_id = ? AND status = 'unknown' LIMIT 1",
@@ -792,7 +798,7 @@ class OutboundExecutor:
         path: str,
         body: object | None,
         arguments: Mapping[str, object] | None,
-    ) -> tuple[str, str]:
+    ) -> tuple[str, str, object | None, dict[str, object] | None]:
         if arguments is not None and not isinstance(arguments, Mapping):
             raise ValidationError(
                 "invalid_outbound_payload", "MCP arguments must be a JSON object."
@@ -811,7 +817,10 @@ class OutboundExecutor:
             ) from exc
         if self._company.scrubber.contains_secret(raw):
             raise ForbiddenError("secret_in_outbound_request", "Outbound body contains secret.")
-        return raw, sha
+        snap = json.loads(raw)
+        snap_args = snap.get("arguments") if clean_tool is not None else None
+        snap_body = None if clean_tool is not None else snap.get("body")
+        return raw, sha, snap_body, snap_args if isinstance(snap_args, dict) else None
 
     async def execute_outbound_action(
         self,
@@ -833,7 +842,7 @@ class OutboundExecutor:
         if not clean_cid or len(clean_cid) > _MAX_CALL_ID_LEN or has_ctl(clean_cid):
             raise ValidationError("invalid_client_call_id", "Invalid client_call_id.")
         clean_tool = tool_name.strip() if tool_name is not None else None
-        raw_req_str, req_sha = self._serialize_request(
+        raw_req_str, req_sha, snap_body, snap_args = self._serialize_request(
             clean_tool=clean_tool, method=method, path=path, body=body, arguments=arguments
         )
         short, company_id, ext_id, conn, eff_method, eff_path, secret_val = (
@@ -846,8 +855,8 @@ class OutboundExecutor:
                 method=method,
                 path=path,
                 clean_tool=clean_tool,
-                body=body,
-                arguments=arguments,
+                body=snap_body,
+                arguments=snap_args,
                 claimed_amount_micros=claimed_amount_micros,
                 req_sha=req_sha,
                 raw_req_str=raw_req_str,
@@ -867,8 +876,8 @@ class OutboundExecutor:
             method=eff_method,
             path=eff_path,
             tool_name=clean_tool,
-            body=body,
-            arguments=arguments,
+            body=snap_body,
+            arguments=snap_args,
             secret_value=secret_val,
         )
 

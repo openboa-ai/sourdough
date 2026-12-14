@@ -31,29 +31,31 @@ class _OrderServer:
         self.mode = "ok"
         parent = self
 
-        class _Handler(BaseHTTPRequestHandler):
-            def _handle_post(self) -> None:
-                length = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(length).decode("utf-8", errors="replace")
-                parent.calls.append(
-                    {"path": self.path, "auth": self.headers.get("Authorization"), "body": raw}
-                )
-                if parent.mode == "drop":
-                    self.connection.close()
-                    return
-                body = json.dumps({"ok": True, "order_id": f"ord_{len(parent.calls)}"}).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+        def _handle_post(handler: BaseHTTPRequestHandler) -> None:
+            length = int(handler.headers.get("Content-Length", "0"))
+            raw = handler.rfile.read(length).decode("utf-8", errors="replace")
+            parent.calls.append(
+                {"path": handler.path, "auth": handler.headers.get("Authorization"), "body": raw}
+            )
+            if parent.mode == "drop":
+                handler.connection.close()
+                return
+            body = json.dumps({"ok": True, "order_id": f"ord_{len(parent.calls)}"}).encode()
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body)
 
-            def log_message(self, format: str, *args: object) -> None:
-                _ = (format, args)
+        def _log_message(handler: BaseHTTPRequestHandler, fmt: str, *args: object) -> None:
+            _ = (handler, fmt, args)
 
-        _Handler.do_POST = _Handler._handle_post
-
-        self._srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        handler_cls = type(
+            "_OrderHandler",
+            (BaseHTTPRequestHandler,),
+            {"do_POST": _handle_post, "log_message": _log_message},
+        )
+        self._srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
         self.port = self._srv.server_address[1]
         self._thread = Thread(target=self._srv.serve_forever, daemon=True)
         self._thread.start()
