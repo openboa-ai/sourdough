@@ -469,14 +469,25 @@ class CompanyService:
         clean_slug = v.validate_slug(slug, "agent")
         if harness not in v.VALID_HARNESSES:
             raise err.ValidationError("invalid_harness", f"Unsupported harness: {harness!r}")
-        clean_name = name.strip()
-        if not clean_name or not model.strip():
+        clean_name, clean_model = name.strip(), model.strip()
+        if not clean_name or not clean_model:
             raise err.ValidationError("invalid_agent", "Agent name and model must be non-empty.")
         if isinstance(daily_budget_micros, bool) or daily_budget_micros < 0:
             raise err.ValidationError("invalid_budget", "daily_budget_micros must be >= 0.")
         globs = list(v.validate_glob_sequence(writable_path_globs, "writable_path_globs"))
-        agent_id = self.ids.new_id("agent")
-        now = now_utc_str(self.clock)
+        agent_id, now = self.ids.new_id("agent"), now_utc_str(self.clock)
+        params = (
+            agent_id,
+            clean_slug,
+            clean_name,
+            role_summary.strip(),
+            harness,
+            clean_model,
+            json.dumps(globs),
+            daily_budget_micros,
+            now,
+            now,
+        )
         with self.db.write_tx() as tx:
             self.require_company_row(tx)
             if tx.fetchone("SELECT agent_id FROM agents WHERE slug = ?", (clean_slug,)):
@@ -485,26 +496,10 @@ class CompanyService:
                 "INSERT INTO agents (agent_id, slug, name, role_summary, harness, model, "
                 "writable_path_globs_json, daily_budget_micros, status, created_at, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)",
-                (
-                    agent_id,
-                    clean_slug,
-                    clean_name,
-                    role_summary.strip(),
-                    harness,
-                    model.strip(),
-                    json.dumps(globs),
-                    daily_budget_micros,
-                    now,
-                    now,
-                ),
+                params,
             )
-            self._audit_founder(
-                tx,
-                "agent.created",
-                "agent",
-                agent_id,
-                {"slug": clean_slug, "harness": harness, "model": model.strip()},
-            )
+            detail = {"slug": clean_slug, "harness": harness, "model": clean_model}
+            self._audit_founder(tx, "agent.created", "agent", agent_id, detail)
             created = tx.fetchone("SELECT * FROM agents WHERE agent_id = ?", (agent_id,))
         return v.require_row(created, "agent")
 
@@ -586,13 +581,12 @@ class CompanyService:
             new_model = model.strip() if model is not None else str(row["model"])
             if not new_model:
                 raise err.ValidationError("invalid_agent", "Agent model cannot be empty.")
-            new_globs = (
-                json.dumps(
+            if writable_path_globs is not None:
+                new_globs = json.dumps(
                     list(v.validate_glob_sequence(writable_path_globs, "writable_path_globs"))
                 )
-                if writable_path_globs is not None
-                else str(row["writable_path_globs_json"])
-            )
+            else:
+                new_globs = str(row["writable_path_globs_json"])
             new_budget = (
                 daily_budget_micros
                 if daily_budget_micros is not None
@@ -610,9 +604,8 @@ class CompanyService:
                 "daily_budget_micros = ?, role_summary = ?, updated_at = ? WHERE agent_id = ?",
                 (new_status, new_model, new_globs, new_budget, new_role, now, agent_id),
             )
-            self._audit_founder(
-                tx, "agent.updated", "agent", agent_id, {"status": new_status, "model": new_model}
-            )
+            detail = {"status": new_status, "model": new_model}
+            self._audit_founder(tx, "agent.updated", "agent", agent_id, detail)
             updated = tx.fetchone("SELECT * FROM agents WHERE agent_id = ?", (agent_id,))
         return v.require_row(updated, "agent")
 
