@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import json
 import pathlib
-import subprocess
 import sys
 from typing import TYPE_CHECKING
 
@@ -476,7 +475,7 @@ async def _handle_trade_task(
     return WorkerSessionResult(exit_code=0, summary="Finished trade task")
 
 
-def _spawn_and_sigkill_running_session(company_dir: pathlib.Path) -> tuple[str, str]:
+async def _spawn_and_sigkill_running_session(company_dir: pathlib.Path) -> tuple[str, str]:
     """Run a child SourdoughRuntime, let one session reach running + write WIP, then SIGKILL it."""
     script = """
 import asyncio, pathlib, sys
@@ -526,23 +525,31 @@ async def main() -> None:
 
 asyncio.run(main())
 """
-    with subprocess.Popen(
-        [sys.executable, "-c", script, str(company_dir)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    ) as proc:
-        try:
-            assert proc.stdout is not None
-            line = proc.stdout.readline().strip()
-            assert line.startswith("READY "), (
-                f"Child crash fixture failed: {line!r} | "
-                f"stderr={proc.stderr.read() if proc.stderr else ''}"
-            )
-            _, tid, sid = line.split(" ", 2)
-        finally:
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        script,
+        str(company_dir),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        assert proc.stdout is not None
+        raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=15.0)
+        line = raw_line.decode("utf-8", errors="replace").strip()
+        if not line.startswith("READY "):
+            if proc.returncode is None:
+                proc.kill()
+            stderr_txt = ""
+            if proc.stderr is not None:
+                raw_err = await asyncio.wait_for(proc.stderr.read(), timeout=5.0)
+                stderr_txt = raw_err.decode("utf-8", errors="replace")
+            raise AssertionError(f"Child crash fixture failed: {line!r} | stderr={stderr_txt}")
+        _, tid, sid = line.split(" ", 2)
+    finally:
+        if proc.returncode is None:
             proc.kill()
-            proc.wait(timeout=10.0)
+        await asyncio.wait_for(proc.wait(), timeout=10.0)
     return tid, sid
 
 
@@ -555,6 +562,8 @@ async def test_e2e_human_stops_financial_reconciliation_pause_and_crash_recovery
     await venue.start()
     work_box: list[httpx.AsyncClient] = []
     pause_gate = asyncio.Event()
+    pause_cancel_observed = asyncio.Event()
+    pause_cleanup_gate = asyncio.Event()
     session_entered = asyncio.Event()
     captured_token: list[str] = []
 
@@ -592,7 +601,14 @@ async def test_e2e_human_stops_financial_reconciliation_pause_and_crash_recovery
         if not pause_gate.is_set():
             captured_token.append(req.mcp_token)
             session_entered.set()
-            await pause_gate.wait()
+            try:
+                await pause_gate.wait()
+            except asyncio.CancelledError:
+                pause_cancel_observed.set()
+                while not pause_cleanup_gate.is_set():
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await pause_cleanup_gate.wait()
+                raise
             return WorkerSessionResult(exit_code=-9, summary="Killed on pause", killed=True)
         (clone / "src").mkdir(parents=True, exist_ok=True)
         (clone / "src" / "resumed.txt").write_text("recovered", encoding="utf-8")
@@ -757,7 +773,7 @@ async def test_e2e_human_stops_financial_reconciliation_pause_and_crash_recovery
             "status"
         ] == "done"
 
-        # 3. 0ms Company Pause mid-session -> immediate token revocation -> resume -> abrupt crash!
+        # 3. 0ms Company Pause mid-session -> immediate token revocation before teardown -> resume!
         t_ps = (
             await ctrl.post(
                 "/api/v1/tasks",
@@ -767,13 +783,20 @@ async def test_e2e_human_stops_financial_reconciliation_pause_and_crash_recovery
         ).json()["task_id"]
         await rt.scheduler.tick_once()
         await asyncio.wait_for(session_entered.wait(), timeout=5.0)
-        assert (
-            await ctrl.post("/api/v1/company/pause", headers=auth, json={"reason": "E2E pause"})
-        ).status_code == 200
-        pause_gate.set()
-        await rt.scheduler.wait_idle(timeout_seconds=10.0)
+        pause_task = asyncio.create_task(
+            ctrl.post("/api/v1/company/pause", headers=auth, json={"reason": "E2E pause"})
+        )
+        await asyncio.wait_for(pause_cancel_observed.wait(), timeout=5.0)
+        # Verify 0ms revocation while the worker session is still mid-cancellation (pre-settlement).
+        assert rt.scheduler.active_session_ids()
+        assert not pause_task.done()
         revoked_code, _ = await _mcp_call(work, captured_token[0], "sourdough_company_state", {})
         assert revoked_code == 401
+        pause_gate.set()
+        pause_cleanup_gate.set()
+        pause_resp = await asyncio.wait_for(pause_task, timeout=10.0)
+        assert pause_resp.status_code == 200
+        await rt.scheduler.wait_idle(timeout_seconds=10.0)
         assert (await ctrl.get(f"/api/v1/tasks/{t_ps}", headers=auth)).json()["task"][
             "status"
         ] == "queued"
@@ -783,12 +806,14 @@ async def test_e2e_human_stops_financial_reconciliation_pause_and_crash_recovery
             "status"
         ] == "done"
     finally:
+        pause_gate.set()
+        pause_cleanup_gate.set()
         await ctrl.aclose()
         await work.aclose()
         await rt.shutdown()
 
     # 4. Real OS-level SIGKILL of a child SourdoughRuntime mid-session -> recover_on_startup!
-    t_cr, orphan_sid = await asyncio.to_thread(_spawn_and_sigkill_running_session, cdir)
+    t_cr, orphan_sid = await _spawn_and_sigkill_running_session(cdir)
 
     # Boot brand-new SourdoughRuntime on same <company_dir> (`start == recover`), recover & finish!
     rt2, ctrl2, work2, auth2 = await _build_clients(cdir, _handler)
