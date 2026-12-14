@@ -37,6 +37,20 @@ _VALID_PROPOSAL_ACTIONS: Final[frozenset[str]] = frozenset(
     {"approve", "steer", "reject", "reconcile"}
 )
 _VALID_RECONCILE_OUTCOMES: Final[frozenset[str]] = frozenset({"succeeded", "failed"})
+_MAX_PAGE_LIMIT: Final[int] = 1_000
+_MAX_PAGE_OFFSET: Final[int] = 100_000
+
+
+def _validate_page(limit: int, offset: int) -> tuple[int, int]:
+    if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= _MAX_PAGE_LIMIT):
+        raise ValidationError("invalid_limit", f"limit must be int in 1..{_MAX_PAGE_LIMIT}.")
+    if (
+        isinstance(offset, bool)
+        or not isinstance(offset, int)
+        or not (0 <= offset <= _MAX_PAGE_OFFSET)
+    ):
+        raise ValidationError("invalid_offset", f"offset must be int in 0..{_MAX_PAGE_OFFSET}.")
+    return limit, offset
 
 
 class ProposalService:
@@ -62,35 +76,49 @@ class ProposalService:
         """Cancel all active outbound gateway tasks and await fail-closed settlement."""
         return await self._outbound.cancel_and_drain_inflight_egress()
 
-    def list_proposals(self, *, status: str | None = None) -> list[dict[str, object]]:
-        """List proposals optionally filtered by lifecycle status."""
+    def list_proposals(
+        self, *, status: str | None = None, limit: int = 200, offset: int = 0
+    ) -> dict[str, object]:
+        """List proposals optionally filtered by lifecycle status with bounded pagination."""
+        lim, off = _validate_page(limit, offset)
         with self._company.db.read_tx() as tx:
             if status is not None:
-                rows, _ = tx.fetch_bounded(
-                    "SELECT * FROM proposals WHERE status = ? ORDER BY created_at DESC",
-                    (status,),
-                    limit=200,
+                rows, truncated = tx.fetch_bounded(
+                    "SELECT * FROM proposals WHERE status = ? "
+                    "ORDER BY created_at DESC, proposal_id ASC LIMIT ? OFFSET ?",
+                    (status, lim + 1, off),
+                    limit=lim,
                 )
             else:
-                rows, _ = tx.fetch_bounded(
-                    "SELECT * FROM proposals ORDER BY created_at DESC", limit=200
+                rows, truncated = tx.fetch_bounded(
+                    "SELECT * FROM proposals "
+                    "ORDER BY created_at DESC, proposal_id ASC LIMIT ? OFFSET ?",
+                    (lim + 1, off),
+                    limit=lim,
                 )
-        return rows
+        return {"proposals": rows, "truncated": truncated, "limit": lim, "offset": off}
 
-    def list_external_actions(self, *, task_id: str | None = None) -> list[dict[str, object]]:
-        """List external actions optionally filtered by `task_id`."""
+    def list_external_actions(
+        self, *, task_id: str | None = None, limit: int = 200, offset: int = 0
+    ) -> dict[str, object]:
+        """List external actions optionally filtered by `task_id` with bounded pagination."""
+        lim, off = _validate_page(limit, offset)
         with self._company.db.read_tx() as tx:
             if task_id is not None:
-                rows, _ = tx.fetch_bounded(
-                    "SELECT * FROM external_actions WHERE task_id = ? ORDER BY created_at DESC",
-                    (task_id,),
-                    limit=200,
+                rows, truncated = tx.fetch_bounded(
+                    "SELECT * FROM external_actions WHERE task_id = ? "
+                    "ORDER BY created_at DESC, external_action_id ASC LIMIT ? OFFSET ?",
+                    (task_id, lim + 1, off),
+                    limit=lim,
                 )
             else:
-                rows, _ = tx.fetch_bounded(
-                    "SELECT * FROM external_actions ORDER BY created_at DESC", limit=200
+                rows, truncated = tx.fetch_bounded(
+                    "SELECT * FROM external_actions "
+                    "ORDER BY created_at DESC, external_action_id ASC LIMIT ? OFFSET ?",
+                    (lim + 1, off),
+                    limit=lim,
                 )
-        return rows
+        return {"external_actions": rows, "truncated": truncated, "limit": lim, "offset": off}
 
     async def execute_outbound_action(
         self,
@@ -497,10 +525,19 @@ class ProposalService:
             )
             if ext_row is None or str(ext_row["status"]) != "held":
                 raise ConflictError("action_not_held", "External action is no longer held.")
-            if str(ext_row["action_risk"]) in {"external_write", "financial"} and tx.fetchone(
+            risk = str(ext_row["action_risk"])
+            connector_id = str(ext_row["connector_id"])
+            if risk == "financial" and tx.fetchone(
+                "SELECT 1 FROM external_actions "
+                "WHERE connector_id = ? AND action_risk = 'financial' AND status = 'unknown' "
+                "LIMIT 1",
+                (connector_id,),
+            ):
+                raise ConflictError("unknown_action_pending", "Reconcile unknown financial first.")
+            if risk in {"external_write", "financial"} and tx.fetchone(
                 "SELECT 1 FROM external_actions "
                 "WHERE task_id = ? AND connector_id = ? AND status = 'unknown' LIMIT 1",
-                (task_id, str(ext_row["connector_id"])),
+                (task_id, connector_id),
             ):
                 raise ConflictError("unknown_action_pending", "Reconcile unknown action first.")
             conn = tx.fetchone(

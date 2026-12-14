@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from sourdough.boundary.containment import HostOsSandboxProvider
 from sourdough.boundary.db import CompanyDatabase
 from sourdough.boundary.egress import OutboundGateway
 from sourdough.boundary.git_cli import GitWorkspace
@@ -26,13 +25,52 @@ from sourdough.kernel.errors import (
     ValidationError,
 )
 from sourdough.kernel.ids import Uuid7IdGenerator
+from sourdough.kernel.types import SandboxCommandResult
 from sourdough.os.company import CompanyService
 from sourdough.os.merge_gate import MergeGate
 from sourdough.os.proposals import ProposalService
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping, Sequence
+
+
+class _LocalSubprocessSandbox:
+    """Portable subprocess sandbox for CI environments without Linux `bwrap`."""
+
+    async def run_airgapped_command(
+        self,
+        *,
+        work_dir: pathlib.Path,
+        command: Sequence[str],
+        timeout_seconds: int,
+        env: Mapping[str, str] | None = None,
+    ) -> SandboxCommandResult:
+        _ = env
+        proc = await asyncio.create_subprocess_exec(
+            *command,
+            cwd=str(work_dir),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
+        return SandboxCommandResult(
+            exit_code=proc.returncode if proc.returncode is not None else -1,
+            stdout=out_b.decode("utf-8", errors="replace"),
+            stderr=err_b.decode("utf-8", errors="replace"),
+            duration_ms=1,
+            timed_out=False,
+        )
+
+    async def reap_orphans(self) -> int:
+        return 0
+
+
+def _pending_proposals(props: ProposalService) -> list[dict[str, object]]:
+    page = props.list_proposals(status="pending")
+    rows = page["proposals"]
+    assert isinstance(rows, list)
+    return [r for r in rows if isinstance(r, dict)]
 
 
 @pytest.fixture
@@ -160,9 +198,7 @@ async def test_proposals_financial_stop_reconciliation_decision_and_gated_merge(
         svc = CompanyService(
             db=db, git_ws=ws, secret_store=vault, scrubber=scrubber, clock=clock, ids=ids
         )
-        gate = MergeGate(
-            company=svc, sandbox=HostOsSandboxProvider(company_dir=tmp_path, is_production=False)
-        )
+        gate = MergeGate(company=svc, sandbox=_LocalSubprocessSandbox())
         props = ProposalService(company=svc, merge_gate=gate, egress=gw)
         await svc.init_company(
             name="Quant Co",
@@ -295,7 +331,7 @@ async def test_proposals_financial_stop_reconciliation_decision_and_gated_merge(
         assert r_held["status"] == "held_for_approval"
         assert _budget_committed(svc) == 50_000_000
         prop_id = str(r_held["proposal_id"])
-        prop_row = props.list_proposals(status="pending")[0]
+        prop_row = _pending_proposals(props)[0]
         sha = str(prop_row["payload_sha256"])
         # Wrong payload_sha256 fails closed; reconcile on held fails closed.
         with pytest.raises(ConflictError):
@@ -359,7 +395,7 @@ async def test_proposals_financial_stop_reconciliation_decision_and_gated_merge(
             )
         with db.write_tx() as tx:
             tx.execute("UPDATE tasks SET status = 'blocked_proposal' WHERE task_id = ?", (tid2,))
-        rec_prop = props.list_proposals(status="pending")[0]
+        rec_prop = _pending_proposals(props)[0]
         rec_sha = str(rec_prop["payload_sha256"])
         # Reconcile as failed while PAUSED releases the 30M reservation cleanly!
         await svc.pause_company(reason="Investigating 503")
@@ -410,7 +446,7 @@ async def test_proposals_financial_stop_reconciliation_decision_and_gated_merge(
         )
         assert gm.status == "proposal_opened"
         assert gm.proposal_id is not None
-        gm_row = props.list_proposals(status="pending")[0]
+        gm_row = _pending_proposals(props)[0]
         gm_resolved = await props.resolve_proposal(
             proposal_id=str(gm_row["proposal_id"]),
             action="approve",
@@ -439,9 +475,7 @@ async def test_outbound_security_pause_drain_cross_month_mcp_and_startup_recover
         svc = CompanyService(
             db=db, git_ws=ws, secret_store=vault, scrubber=scrubber, clock=clock, ids=ids
         )
-        gate = MergeGate(
-            company=svc, sandbox=HostOsSandboxProvider(company_dir=tmp_path, is_production=False)
-        )
+        gate = MergeGate(company=svc, sandbox=_LocalSubprocessSandbox())
         props = ProposalService(company=svc, merge_gate=gate, egress=gw)
         await svc.init_company(
             name="Hardened Co",
@@ -528,7 +562,7 @@ async def test_outbound_security_pause_drain_cross_month_mcp_and_startup_recover
                 tool_name="delete_all",
                 arguments={},
             )
-        assert props.list_proposals(status="pending") == []
+        assert _pending_proposals(props) == []
 
         # 2. Secret exfiltration, NaN, bool, and int64 overflow fail closed cleanly (403/422).
         with pytest.raises(ForbiddenError):
@@ -597,7 +631,7 @@ async def test_outbound_security_pause_drain_cross_month_mcp_and_startup_recover
         with pytest.raises(asyncio.CancelledError):
             await inflight
         assert _budget_committed(svc) == 50_000_000
-        unk_props = props.list_proposals(status="pending")
+        unk_props = _pending_proposals(props)
         assert len(unk_props) == 1
         # Advance clock into NEXT MONTH (2026-07) and reconcile failed while PAUSED!
         clock.advance(timedelta(hours=2))
@@ -653,9 +687,7 @@ async def test_outbound_security_pause_drain_cross_month_mcp_and_startup_recover
         )
         assert gm.status == "proposal_opened"
         assert gm.proposal_id is not None
-        gm_row = next(
-            p for p in props.list_proposals(status="pending") if p["proposal_id"] == gm.proposal_id
-        )
+        gm_row = next(p for p in _pending_proposals(props) if p["proposal_id"] == gm.proposal_id)
         svc.update_agent(aid, status="paused")
         with pytest.raises(ConflictError):
             await props.resolve_proposal(
@@ -663,9 +695,7 @@ async def test_outbound_security_pause_drain_cross_month_mcp_and_startup_recover
                 action="approve",
                 expected_payload_sha256=str(gm_row["payload_sha256"]),
             )
-        assert any(
-            p["proposal_id"] == gm.proposal_id for p in props.list_proposals(status="pending")
-        )
+        assert any(p["proposal_id"] == gm.proposal_id for p in _pending_proposals(props))
         svc.update_agent(aid, status="active")
 
         # 7. Startup recovery settles orphaned executing actions, stale fulfillments, & re-blocks!
@@ -700,9 +730,7 @@ async def test_outbound_security_pause_drain_cross_month_mcp_and_startup_recover
         assert e_orph is not None
         assert e_orph["status"] == "unknown"
         orph_prop = next(
-            p
-            for p in props.list_proposals(status="pending")
-            if p["external_action_id"] == "ext_orph"
+            p for p in _pending_proposals(props) if p["external_action_id"] == "ext_orph"
         )
         await props.resolve_proposal(
             proposal_id=str(orph_prop["proposal_id"]),
@@ -719,6 +747,141 @@ async def test_outbound_security_pause_drain_cross_month_mcp_and_startup_recover
         assert e_done is not None
         assert e_done["status"] == "reconciled"
         assert e_done["budget_reserved"] == 1
+    finally:
+        gw.close()
+        db.close()
+
+
+async def test_proposals_cross_task_unknown_financial_guard_and_pagination(
+    tmp_path: pathlib.Path,
+    paper_venue: tuple[str, list[dict[str, object]]],
+) -> None:
+    venue_url, _ = paper_venue
+    clock = FixedClock(datetime(2026, 7, 1, 9, 0, 0, tzinfo=UTC))
+    ids = Uuid7IdGenerator(clock)
+    db = CompanyDatabase(tmp_path)
+    gw = OutboundGateway(scrubber=SecretScrubber(), is_production=False, allow_dev_loopback=True)
+    try:
+        ws = GitWorkspace(tmp_path)
+        vault = LocalAesGcmSecretStore(tmp_path)
+        scrubber = SecretScrubber()
+        svc = CompanyService(
+            db=db, git_ws=ws, secret_store=vault, scrubber=scrubber, clock=clock, ids=ids
+        )
+        gate = MergeGate(company=svc, sandbox=_LocalSubprocessSandbox())
+        props = ProposalService(company=svc, merge_gate=gate, egress=gw)
+        await svc.init_company(
+            name="Guard Co",
+            charter_md="# Guard Co\n",
+            policy={
+                "financial_auto_approve_micros": 100_000_000,
+                "financial_monthly_limit_micros": 500_000_000,
+            },
+        )
+        trader = svc.create_agent(slug="trader", name="Trader", harness="scripted", model="m")
+        aid = str(trader["agent_id"])
+        sec = svc.set_secret(slug="k", scope="connector", plaintext="k-secret-val-123456")
+        svc.create_connector(
+            slug="paper",
+            kind="http",
+            base_url=venue_url,
+            allowed_hosts=("127.0.0.1",),
+            allowed_methods=("POST",),
+            allowed_paths=("/v1/*",),
+            operation_rules=[
+                {
+                    "action_risk": "financial",
+                    "methods": ["POST"],
+                    "path_globs": ["/v1/*"],
+                    "amount_field": "amt",
+                }
+            ],
+            secret_id=str(sec["secret_id"]),
+            auth_injection={"kind": "bearer"},
+        )
+        base = ws.main_sha()
+        # Task A holds an over-threshold financial order; Task B hits 503 unknown on same connector.
+        t_a, s_a = _seed_task(svc, agent_id=aid, mode="standard", base_sha=base)
+        held = await props.execute_outbound_action(
+            session_id=s_a,
+            task_id=t_a,
+            agent_id=aid,
+            connector_slug="paper",
+            client_call_id="held-a",
+            method="POST",
+            path="/v1/orders",
+            body={"amt": 150_000_000},
+        )
+        assert held["status"] == "held_for_approval"
+        held_prop_id = str(held["proposal_id"])
+
+        clock.advance(timedelta(seconds=5))
+        t_b, s_b = _seed_task(svc, agent_id=aid, mode="standard", base_sha=base)
+        unk = await props.execute_outbound_action(
+            session_id=s_b,
+            task_id=t_b,
+            agent_id=aid,
+            connector_slug="paper",
+            client_call_id="unk-b",
+            method="POST",
+            path="/v1/flaky-order",
+            body={"amt": 10_000_000},
+        )
+        assert unk["status"] == "unknown"
+
+        # Pagination exposes truncated metadata and walks all proposals & external actions cleanly.
+        p1 = props.list_proposals(status="pending", limit=1, offset=0)
+        assert p1["truncated"] is True
+        assert p1["limit"] == 1
+        assert p1["offset"] == 0
+        rows1 = p1["proposals"]
+        assert isinstance(rows1, list)
+        assert len(rows1) == 1
+        p2 = props.list_proposals(status="pending", limit=1, offset=1)
+        assert p2["truncated"] is False
+        rows2 = p2["proposals"]
+        assert isinstance(rows2, list)
+        assert len(rows2) == 1
+        assert rows1[0]["proposal_id"] != rows2[0]["proposal_id"]
+
+        e1 = props.list_external_actions(limit=1, offset=0)
+        assert e1["truncated"] is True
+        e2 = props.list_external_actions(limit=1, offset=1)
+        assert e2["truncated"] is False
+        with pytest.raises(ValidationError):
+            props.list_proposals(limit=0)
+        with pytest.raises(ValidationError):
+            props.list_proposals(limit=True)
+        with pytest.raises(ValidationError):
+            props.list_external_actions(offset=-1)
+
+        all_pending = _pending_proposals(props)
+        held_row = next(p for p in all_pending if p["proposal_id"] == held_prop_id)
+        unk_row = next(p for p in all_pending if p["proposal_id"] != held_prop_id)
+
+        # Approving Task A's held financial order MUST fail closed while Task B's unknown persists!
+        with pytest.raises(ConflictError) as exc_info:
+            await props.resolve_proposal(
+                proposal_id=held_prop_id,
+                action="approve",
+                expected_payload_sha256=str(held_row["payload_sha256"]),
+            )
+        assert exc_info.value.code == "unknown_action_pending"
+
+        # Reconciling Task B's unknown unblocks approving Task A's held financial order.
+        await props.resolve_proposal(
+            proposal_id=str(unk_row["proposal_id"]),
+            action="reconcile",
+            expected_payload_sha256=str(unk_row["payload_sha256"]),
+            reconcile_outcome="failed",
+        )
+        ok = await props.resolve_proposal(
+            proposal_id=held_prop_id,
+            action="approve",
+            expected_payload_sha256=str(held_row["payload_sha256"]),
+        )
+        assert ok["status"] == "approved"
+        assert ok["fulfillment_status"] == "completed"
     finally:
         gw.close()
         db.close()
