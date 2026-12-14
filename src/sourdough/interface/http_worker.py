@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Final
 
 from fastapi import FastAPI, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.datastructures import MutableHeaders
 
 from sourdough.interface.http_common import (
     extract_bearer_token,
@@ -15,14 +17,61 @@ from sourdough.interface.http_common import (
 from sourdough.kernel.errors import AuthError, NotFoundError
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-    from sourdough.boundary.llm_proxy import LlmBudgetProxy, ProviderName
+    from sourdough.boundary.llm_proxy import LlmBudgetProxy, ProviderName, ProxyStream
     from sourdough.boundary.secrets import SecretScrubber
     from sourdough.os.mcp_tools import McpToolServer
 
 _MAX_MCP_HTTP_BYTES: Final[int] = 4 * 1024 * 1024
 _MAX_LLM_HTTP_BYTES: Final[int] = 10 * 1024 * 1024
+
+
+class _SecurityHeadersMiddleware:
+    """Pure ASGI security-header middleware that preserves streaming aborts and errors."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+
+        async def _send(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers.setdefault("Cache-Control", "no-store")
+                headers.setdefault("X-Content-Type-Options", "nosniff")
+            await send(message)
+
+        await self._app(scope, receive, _send)
+
+
+class _ProxyStreamingResponse(StreamingResponse):
+    """StreamingResponse guaranteeing `ProxyStream.aclose()` and explicit abort on 0ms revoke."""
+
+    def __init__(self, stream: ProxyStream) -> None:
+        super().__init__(
+            stream.iter_chunks(), status_code=stream.status_code, media_type=stream.content_type
+        )
+        self._stream = stream
+
+    async def stream_response(self, send: Send) -> None:
+        if self._stream.is_revoked():
+            raise AuthError("proxy_token_revoked", "LLM proxy token was revoked.")
+        try:
+            await super().stream_response(send)
+        except asyncio.CancelledError as exc:
+            if self._stream.is_revoked():
+                raise AuthError("proxy_token_revoked", "LLM proxy stream aborted.") from exc
+            raise
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._stream.aclose()
 
 
 def _single_header(request: Request, name: str) -> str | None:
@@ -66,15 +115,7 @@ def build_worker_plane_app(
     """Build isolated Worker Plane ASGI app exposing ONLY `/mcp` and `/llm-proxy/{provider}/*`."""
     app = FastAPI(title="Sourdough Worker Plane", docs_url=None, redoc_url=None, openapi_url=None)
     install_canonical_error_handlers(app, scrubber)
-
-    @app.middleware("http")
-    async def _security_headers(
-        request: Request, call_next: Callable[[Request], Awaitable[Response]]
-    ) -> Response:
-        resp = await call_next(request)
-        resp.headers.setdefault("Cache-Control", "no-store")
-        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
-        return resp
+    app.add_middleware(_SecurityHeadersMiddleware)
 
     @app.post("/mcp")
     async def _post_mcp(request: Request) -> Response:
@@ -97,14 +138,14 @@ def build_worker_plane_app(
         raw_path = f"/{inference_path}"
         if request.url.query:
             raw_path = f"{raw_path}?{request.url.query}"
-        res = await llm_proxy.forward_inference(
+        stream = await llm_proxy.open_inference_stream(
             provider=prov,
             raw_path=raw_path,
             bearer_token=token,
             raw_body=raw,
             caller_headers=dict(request.headers),
         )
-        return Response(content=res.body, status_code=res.status_code, media_type=res.content_type)
+        return _ProxyStreamingResponse(stream)
 
     return app
 

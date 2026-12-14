@@ -175,6 +175,39 @@ class LocalAesGcmSecretStore:
         self._enc_path = self._company_dir / "vault.enc"
         self._lock_path = self._company_dir / "vault.lock"
         self._lock = threading.RLock()
+        self._cache_sig: tuple[int, int, int, int, int, int, int, int, int, int] | None = None
+        self._plaintext_cache: dict[str, str] = {}
+
+    def _current_vault_sig(
+        self,
+    ) -> tuple[int, int, int, int, int, int, int, int, int, int] | None:
+        try:
+            enc_st = os.lstat(self._enc_path)
+            key_st = os.lstat(self._key_path)
+        except OSError:
+            return None
+        if (
+            not stat.S_ISREG(enc_st.st_mode)
+            or not stat.S_ISREG(key_st.st_mode)
+            or (key_st.st_mode & 0o077) != 0
+        ):
+            return None
+        return (
+            enc_st.st_dev,
+            enc_st.st_ino,
+            enc_st.st_mtime_ns,
+            enc_st.st_ctime_ns,
+            enc_st.st_size,
+            key_st.st_dev,
+            key_st.st_ino,
+            key_st.st_mtime_ns,
+            key_st.st_ctime_ns,
+            key_st.st_size,
+        )
+
+    def _invalidate_cache(self) -> None:
+        self._cache_sig = None
+        self._plaintext_cache.clear()
 
     @contextlib.contextmanager
     def _vault_lock(self) -> Iterator[None]:
@@ -247,6 +280,21 @@ class LocalAesGcmSecretStore:
             out[ref] = {"n": entry["n"], "c": entry["c"]}
         return out
 
+    def _cache_store_if_stable(
+        self,
+        pre_sig: tuple[int, int, int, int, int, int, int, int, int, int] | None,
+        store_ref: str,
+        plaintext: str,
+    ) -> None:
+        post_sig = self._current_vault_sig()
+        if pre_sig is not None and post_sig == pre_sig:
+            if self._cache_sig != pre_sig:
+                self._plaintext_cache.clear()
+                self._cache_sig = pre_sig
+            self._plaintext_cache[store_ref] = plaintext
+        else:
+            self._invalidate_cache()
+
     def put(self, store_ref: str, plaintext: str) -> None:
         """Encrypt `plaintext` with AAD bound to `store_ref` and persist atomically."""
         if not store_ref or "\x00" in store_ref:
@@ -260,11 +308,22 @@ class LocalAesGcmSecretStore:
                 "n": base64.b64encode(nonce).decode("ascii"),
                 "c": base64.b64encode(ct).decode("ascii"),
             }
+            self._invalidate_cache()
             _atomic_write_0600(self._enc_path, json.dumps(vault, sort_keys=True).encode("utf-8"))
 
     def get(self, store_ref: str) -> str:
         """Decrypt and return `plaintext` in server memory strictly for outbound injection."""
+        with self._lock:
+            sig = self._current_vault_sig()
+            if sig is not None and sig == self._cache_sig:
+                if store_ref in self._plaintext_cache:
+                    return self._plaintext_cache[store_ref]
+            else:
+                self._invalidate_cache()
         with self._vault_lock():
+            pre_sig = self._current_vault_sig()
+            if pre_sig is None or pre_sig != self._cache_sig:
+                self._invalidate_cache()
             vault = self._load_map()
             key = self._read_existing_key()
             if key is None:
@@ -286,17 +345,21 @@ class LocalAesGcmSecretStore:
                     "corrupt_vault_record", f"Invalid AES-GCM lengths for {store_ref}."
                 )
             try:
-                plaintext = AESGCM(key).decrypt(nonce, ct, store_ref.encode("utf-8"))
-                return plaintext.decode("utf-8")
+                plaintext = (
+                    AESGCM(key).decrypt(nonce, ct, store_ref.encode("utf-8")).decode("utf-8")
+                )
             except (InvalidTag, ValueError, UnicodeDecodeError) as exc:
                 raise InvariantError(
                     "secret_decrypt_failed", f"Decrypt failed for {store_ref}."
                 ) from exc
+            self._cache_store_if_stable(pre_sig, store_ref, plaintext)
+            return plaintext
 
     def delete(self, store_ref: str) -> bool:
         """Idempotently delete encrypted payload for `store_ref`."""
         with self._vault_lock():
             vault = self._load_map()
+            self._invalidate_cache()
             if store_ref not in vault:
                 return False
             del vault[store_ref]

@@ -17,7 +17,12 @@ from dataclasses import replace
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Final, Protocol
 
-from sourdough.boundary.llm_proxy import DEFAULT_MODEL_RATES, compute_token_cost_micros
+from sourdough.boundary.llm_proxy import (
+    DEFAULT_MODEL_RATES,
+    ProviderName,
+    compute_token_cost_micros,
+    extract_usage_counts,
+)
 from sourdough.boundary.secrets import SecretScrubber
 from sourdough.kernel.errors import InvariantError, PolicyDeniedError, ValidationError
 from sourdough.kernel.types import CostBasis, HarnessKind, WorkerSessionRequest, WorkerSessionResult
@@ -113,12 +118,6 @@ class _HostOsWorkerSandbox(Protocol):
         extra_rw_paths: Sequence[pathlib.Path] = (),
     ) -> list[str]:
         """Wrap command denying `<company_dir>`."""
-
-
-def _nonneg_int(value: object) -> int | None:
-    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-        return value
-    return None
 
 
 def _validate_request_fields(request: WorkerSessionRequest) -> None:
@@ -280,68 +279,12 @@ class _UsageAccumulator:
             self.cost_unknown = True
             return 0
 
-    def _apply_claude_usage(
-        self,
-        usage: dict[str, object],
-        *,
-        replace_totals: bool,
-        msg_id: str | None = None,
-    ) -> None:
-        u_in = _nonneg_int(usage.get("input_tokens"))
-        c_read = _nonneg_int(usage.get("cache_read_input_tokens"))
-        c_write = _nonneg_int(usage.get("cache_creation_input_tokens"))
-        u_out = _nonneg_int(usage.get("output_tokens"))
-        cc = usage.get("cache_creation")
-        c_write_1h = 0
-        c_write_total = c_write or 0
-        if isinstance(cc, dict):
-            k5 = _nonneg_int(cc.get("ephemeral_5m_input_tokens")) or 0
-            k1h = _nonneg_int(cc.get("ephemeral_1h_input_tokens")) or 0
-            c_write_total = max(c_write_total, k5 + k1h)
-            c_write_1h = k1h
-        if (
-            u_in is None
-            and c_read is None
-            and c_write is None
-            and u_out is None
-            and not isinstance(cc, dict)
-        ):
-            return
-        self.saw_usage = True
-        total_in = (u_in or 0) + (c_read or 0) + c_write_total
-        r_read, r_out = c_read or 0, u_out or 0
-        if replace_totals:
-            self.input_tokens = total_in
-            self.cached_tokens = r_read
-            self.cache_creation_tokens = c_write_total
-            self.cache_creation_1h_tokens = c_write_1h
-            self.output_tokens = r_out
-            if not self._saw_request_usage:
-                self.cost_micros = self._price_step(
-                    inp=total_in, cached=r_read, cw=c_write_total, cw1h=c_write_1h, out=r_out
-                )
-            return
-        self._saw_request_usage = True
-        if msg_id is not None and msg_id == self._last_claude_msg_id:
-            p_in, p_rd, p_cw, p_1h, p_out = self._last_claude_tokens
-            self.input_tokens -= p_in
-            self.cached_tokens -= p_rd
-            self.cache_creation_tokens -= p_cw
-            self.cache_creation_1h_tokens -= p_1h
-            self.output_tokens -= p_out
-            self.cost_micros -= self._last_claude_cost
-        step_cost = self._price_step(
-            inp=total_in, cached=r_read, cw=c_write_total, cw1h=c_write_1h, out=r_out
-        )
-        self.input_tokens += total_in
-        self.cached_tokens += r_read
-        self.cache_creation_tokens += c_write_total
-        self.cache_creation_1h_tokens += c_write_1h
-        self.output_tokens += r_out
-        self.cost_micros += step_cost
-        self._last_claude_msg_id = msg_id
-        self._last_claude_tokens = (total_in, r_read, c_write_total, c_write_1h, r_out)
-        self._last_claude_cost = step_cost
+    def _provider(self) -> ProviderName:
+        if self.harness == "claude":
+            return "anthropic"
+        if self.harness == "gemini":
+            return "google"
+        return "openai"
 
     def _apply_usage(
         self,
@@ -350,51 +293,47 @@ class _UsageAccumulator:
         replace_totals: bool = False,
         msg_id: str | None = None,
     ) -> None:
-        if self.harness == "claude":
-            self._apply_claude_usage(usage, replace_totals=replace_totals, msg_id=msg_id)
-            return
-        raw_in = (
-            usage.get("input_tokens") if "input_tokens" in usage else usage.get("prompt_tokens")
-        )
-        raw_out = (
-            usage.get("output_tokens")
-            if "output_tokens" in usage
-            else usage.get("completion_tokens")
-        )
-        inp = _nonneg_int(raw_in)
-        out = _nonneg_int(raw_out)
-        thoughts = _nonneg_int(
-            usage.get("thoughts_tokens") or usage.get("thinking_tokens") or usage.get("thoughts")
-        )
-        if thoughts is None and self.harness == "gemini":
-            total_tok = _nonneg_int(usage.get("total_tokens"))
-            if total_tok is not None and inp is not None and out is not None:
-                rem = total_tok - inp - out
-                if rem > 0:
-                    thoughts = rem
-        cached = _nonneg_int(usage.get("cached_input_tokens") or usage.get("cached"))
-        if cached is None:
-            details = usage.get("input_tokens_details") or usage.get("prompt_tokens_details")
-            if isinstance(details, dict):
-                cached = _nonneg_int(details.get("cached_tokens"))
-        if inp is None and cached is None and out is None and thoughts is None:
+        counts = extract_usage_counts(self._provider(), usage)
+        if counts is None:
             return
         self.saw_usage = True
-        t_in = inp or 0
-        t_cached = min(cached or 0, t_in)
-        t_out = (out or 0) + (thoughts or 0)
         if replace_totals:
-            self.input_tokens, self.cached_tokens, self.output_tokens = t_in, t_cached, t_out
+            self.input_tokens = counts.inp
+            self.cached_tokens = counts.crd
+            self.cache_creation_tokens = counts.cw
+            self.cache_creation_1h_tokens = counts.c1h
+            self.output_tokens = counts.out
             if not self._saw_request_usage:
                 self.cost_micros = self._price_step(
-                    inp=t_in, cached=t_cached, cw=0, cw1h=0, out=t_out
+                    inp=counts.inp,
+                    cached=counts.crd,
+                    cw=counts.cw,
+                    cw1h=counts.c1h,
+                    out=counts.out,
                 )
             return
         self._saw_request_usage = True
-        self.input_tokens += t_in
-        self.cached_tokens += t_cached
-        self.output_tokens += t_out
-        self.cost_micros += self._price_step(inp=t_in, cached=t_cached, cw=0, cw1h=0, out=t_out)
+        if self.harness == "claude" and msg_id is not None and msg_id == self._last_claude_msg_id:
+            p_in, p_rd, p_cw, p_1h, p_out = self._last_claude_tokens
+            self.input_tokens -= p_in
+            self.cached_tokens -= p_rd
+            self.cache_creation_tokens -= p_cw
+            self.cache_creation_1h_tokens -= p_1h
+            self.output_tokens -= p_out
+            self.cost_micros -= self._last_claude_cost
+        step_cost = self._price_step(
+            inp=counts.inp, cached=counts.crd, cw=counts.cw, cw1h=counts.c1h, out=counts.out
+        )
+        self.input_tokens += counts.inp
+        self.cached_tokens += counts.crd
+        self.cache_creation_tokens += counts.cw
+        self.cache_creation_1h_tokens += counts.c1h
+        self.output_tokens += counts.out
+        self.cost_micros += step_cost
+        if self.harness == "claude":
+            self._last_claude_msg_id = msg_id
+            self._last_claude_tokens = (counts.inp, counts.crd, counts.cw, counts.c1h, counts.out)
+            self._last_claude_cost = step_cost
 
     def ingest_line(self, line: str) -> None:
         """Safely parse one JSONL line and update running token counts, cost, and summary."""

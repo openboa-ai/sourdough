@@ -121,17 +121,50 @@ def test_sqlite_wal_lock_schema_and_audit_immutability(tmp_path: pathlib.Path) -
             rows, truncated = rtx.fetch_bounded("SELECT audit_id FROM audit_log", limit=1)
             assert len(rows) == 1
             assert not truncated
+            ver_row = rtx.fetchone("PRAGMA user_version;")
+            assert ver_row is not None
+            assert int(str(next(iter(ver_row.values())))) == 1
             with pytest.raises(ValidationError):
                 rtx.fetch_bounded("SELECT audit_id FROM audit_log", limit=10_000)
             with pytest.raises(InvariantError), db.write_tx():
                 pass
+
+        # True WAL concurrency: reader thread runs without blocking while writer holds write_tx.
+        def _concurrent_read() -> str:
+            with db.read_tx() as rtx2:
+                r = rtx2.fetchone("SELECT name FROM company WHERE company_id = ?", (cid,))
+                assert r is not None
+                return str(r["name"])
+
+        with (
+            db.write_tx() as wtx,
+            concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            wtx.execute("UPDATE company SET name = 'Uncommitted' WHERE company_id = ?", (cid,))
+            assert pool.submit(_concurrent_read).result(timeout=2.0) == "Acme"
     finally:
         db.close()
+
+    # Future or negative PRAGMA user_version fails closed on reopen.
+    for bad_ver in (99, -5):
+        raw_conn = sqlite3.connect(str(company_dir / "state.db"))
+        try:
+            raw_conn.execute(f"PRAGMA user_version = {bad_ver};")
+            raw_conn.commit()
+        finally:
+            raw_conn.close()
+        with pytest.raises(InvariantError):
+            CompanyDatabase(company_dir)
 
 
 def test_secret_store_aes_gcm_and_scrubber(tmp_path: pathlib.Path) -> None:
     store = LocalAesGcmSecretStore(tmp_path / "company")
     secret_val = "sk-live-super-secret-value-987654321"
+    store.put("sec_1:v1", secret_val)
+    assert store.get("sec_1:v1") == secret_val
+    assert store.get("sec_1:v1") == secret_val  # cache hit
+    store.put("sec_1:v1", "rotated-secret-val")
+    assert store.get("sec_1:v1") == "rotated-secret-val"  # cache invalidated on put
     store.put("sec_1:v1", secret_val)
     assert store.get("sec_1:v1") == secret_val
     assert store.list_refs() == ("sec_1:v1",)
@@ -152,6 +185,14 @@ def test_secret_store_aes_gcm_and_scrubber(tmp_path: pathlib.Path) -> None:
         store.get("sec_1:v1")
     with pytest.raises(InvariantError):
         store.put("sec_2:v1", "other")
+    key_path.write_bytes(saved_key)
+    key_path.chmod(0o600)
+    # Prime cache, then truncate vault.key externally -> cache MUST invalidate immediately.
+    assert store.get("sec_1:v1") == secret_val
+    key_path.write_bytes(b"short-corrupt-key")
+    key_path.chmod(0o600)
+    with pytest.raises(InvariantError):
+        store.get("sec_1:v1")
     key_path.write_bytes(saved_key)
     key_path.chmod(0o600)
 

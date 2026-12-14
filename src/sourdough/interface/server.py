@@ -73,15 +73,20 @@ class SourdoughRuntime:
     worker_url: str
 
     async def shutdown(self) -> None:
-        """Stop scheduler, drain active sessions and outbound egress, then close DB cleanly."""
+        """Stop scheduler, drain active sessions and outbound egress, then close pools & DB."""
         try:
             try:
                 await self.scheduler.stop()
             finally:
                 await self.proposals.cancel_and_drain_inflight_egress()
         finally:
-            self.egress.close()
-            self.db.close()
+            try:
+                await self.llm_proxy.aclose()
+            finally:
+                try:
+                    self.egress.close()
+                finally:
+                    self.db.close()
 
 
 def _is_production_env(*, explicit: bool) -> bool:

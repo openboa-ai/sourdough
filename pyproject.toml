@@ -44,6 +44,7 @@ include = ["sourdough*"]
 sourdough = [
     "py.typed",
     "boundary/*.sql",
+    "boundary/*.json",
 ]
 
 [tool.ruff]

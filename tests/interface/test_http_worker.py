@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import stat
+import threading
+import time
 from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING
 
 import httpx
@@ -26,7 +29,7 @@ from sourdough.interface.http_common import (
 )
 from sourdough.interface.http_worker import build_worker_plane_app
 from sourdough.kernel.clock import FixedClock, now_utc_str
-from sourdough.kernel.errors import ForbiddenError, NotFoundError
+from sourdough.kernel.errors import AuthError, ForbiddenError, NotFoundError
 from sourdough.kernel.ids import Uuid7IdGenerator
 from sourdough.kernel.types import SandboxCommandResult
 from sourdough.os.company import CompanyService
@@ -37,6 +40,8 @@ from sourdough.os.proposals import ProposalService
 if TYPE_CHECKING:
     import pathlib
     from collections.abc import Mapping, Sequence
+
+    from starlette.types import Message, Scope
 
 
 class _LocalSubprocessSandbox:
@@ -262,5 +267,118 @@ async def test_worker_plane_isolation_auth_mcp_and_llm_proxy_guards(
         chunk_utf8 = read_session_log_bounded(svc, session_id="ses_w", offset=4, limit=12)
         assert chunk_utf8["content"] == "[REDACTED]"
     finally:
+        gw.close()
+        db.close()
+
+
+async def test_worker_plane_asgi_streaming_headers_and_0ms_pause_abort(
+    tmp_path: pathlib.Path,
+) -> None:
+    class _SlowSseHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            _ = (format, args)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b'data: {"usage":{"input_tokens":500,"output_tokens":10}}\n\n')
+            self.wfile.flush()
+            time.sleep(2.0)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _SlowSseHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    clock = FixedClock(datetime(2026, 7, 1, 10, 0, 0, tzinfo=UTC))
+    db = CompanyDatabase(tmp_path)
+    gw = OutboundGateway(scrubber=SecretScrubber(), is_production=False, allow_dev_loopback=True)
+    try:
+        ws = GitWorkspace(tmp_path)
+        vault = LocalAesGcmSecretStore(tmp_path)
+        vault.put("sec_oa", "sk-" + "live-asgi-stream-key-123456")
+        scrubber = SecretScrubber()
+        svc = CompanyService(
+            db=db,
+            git_ws=ws,
+            secret_store=vault,
+            scrubber=scrubber,
+            clock=clock,
+            ids=Uuid7IdGenerator(clock),
+        )
+        gate = MergeGate(company=svc, sandbox=_LocalSubprocessSandbox())
+        props = ProposalService(company=svc, merge_gate=gate, egress=gw)
+        mcp = McpToolServer(company=svc, merge_gate=gate, proposals=props)
+        proxy = LlmBudgetProxy(secret_store=vault, scrubber=scrubber)
+        try:
+            tok = proxy.issue_token(
+                session_id="ses_asgi",
+                task_id="tsk_asgi",
+                agent_id="agt_asgi",
+                provider="openai",
+                pinned_model="gpt-6-luna",
+                secret_store_ref="sec_oa",
+                upstream_base_url=f"http://127.0.0.1:{port}",
+            )
+            app = build_worker_plane_app(mcp_server=mcp, llm_proxy=proxy, scrubber=scrubber)
+            sent_messages: list[Message] = []
+            first_body_seen = asyncio.Event()
+            body_sent = False
+            disconnect_ev = asyncio.Event()
+
+            async def _receive() -> Message:
+                nonlocal body_sent
+                if not body_sent:
+                    body_sent = True
+                    return {"type": "http.request", "body": b"{}", "more_body": False}
+                await disconnect_ev.wait()
+                return {"type": "http.disconnect"}
+
+            async def _send(msg: Message) -> None:
+                sent_messages.append(msg)
+                if msg.get("type") == "http.response.body" and msg.get("body"):
+                    first_body_seen.set()
+
+            scope: Scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/llm-proxy/openai/v1/responses",
+                "raw_path": b"/llm-proxy/openai/v1/responses",
+                "query_string": b"",
+                "headers": [
+                    (b"authorization", f"Bearer {tok}".encode("ascii")),
+                    (b"content-type", b"application/json"),
+                ],
+                "client": ("127.0.0.1", 55555),
+                "server": ("127.0.0.1", 4311),
+            }
+            req_task = asyncio.create_task(app(scope, _receive, _send))
+            await asyncio.wait_for(first_body_seen.wait(), timeout=2.0)
+            proxy.revoke_all()
+            with pytest.raises(RuntimeError) as exc_info:
+                await asyncio.wait_for(req_task, timeout=1.5)
+            assert isinstance(exc_info.value.__cause__, AuthError)
+
+            start_msg = next(m for m in sent_messages if m.get("type") == "http.response.start")
+            raw_headers = start_msg["headers"]
+            assert isinstance(raw_headers, list)
+            hdrs = {k.lower(): v for k, v in raw_headers}
+            assert hdrs[b"cache-control"] == b"no-store"
+            assert hdrs[b"x-content-type-options"] == b"nosniff"
+            # Pure ASGI middleware MUST NOT fabricate a clean EOF frame after 0ms pause abort!
+            assert not any(
+                m.get("type") == "http.response.body" and m.get("more_body") is False
+                for m in sent_messages
+            )
+        finally:
+            await proxy.aclose()
+    finally:
+        srv.shutdown()
+        srv.server_close()
         gw.close()
         db.close()
