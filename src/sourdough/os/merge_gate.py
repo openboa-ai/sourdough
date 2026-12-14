@@ -89,15 +89,8 @@ def _reject_many(
     return MergeGateResult("rejected", checked_sha, failed_checks=tuple(checks), message=message)
 
 
-def _undo_body(
-    task_id: str, rev_sha: object, undone_at: object, *, already: bool
-) -> dict[str, object]:
-    return {
-        "task_id": task_id,
-        "reverted_sha": rev_sha,
-        "undone_at": undone_at,
-        "already_undone": already,
-    }
+def _undo_body(tid: str, sha: object, at: object, *, already: bool) -> dict[str, object]:
+    return {"task_id": tid, "reverted_sha": sha, "undone_at": at, "already_undone": already}
 
 
 class MergeGate:
@@ -112,10 +105,12 @@ class MergeGate:
         self, task_row: dict[str, object], expected_seq: int
     ) -> tuple[dict[str, object], ...]:
         raw = json.loads(str(task_row["updates_json"]))
-        if not isinstance(raw, list):
-            return ()
-        return tuple(
-            u for u in raw if isinstance(u, dict) and int(str(u.get("seq", 0))) > expected_seq
+        return (
+            tuple(
+                u for u in raw if isinstance(u, dict) and int(str(u.get("seq", 0))) > expected_seq
+            )
+            if isinstance(raw, list)
+            else ()
         )
 
     def _require_active_agent(self, tx: ReadSqlTx, agent_id: str) -> dict[str, object]:
@@ -623,13 +618,12 @@ class MergeGate:
                 )
             except (ConflictError, ValidationError) as exc:
                 with self._company.db.write_tx() as tx:
-                    tx.execute(
-                        "UPDATE tasks SET pending_merge_id = NULL, updated_at = ? "
-                        "WHERE task_id = ?",
-                        (now_utc_str(self._company.clock), req.task_id),
+                    sql = (
+                        "UPDATE tasks SET pending_merge_id = NULL, updated_at = ? WHERE task_id = ?"
                     )
-                is_conflict = isinstance(exc, ConflictError) and exc.code == "merge_conflict"
-                return _reject(exc.code, exc.message, exc.message, req.checked_sha), is_conflict
+                    tx.execute(sql, (now_utc_str(self._company.clock), req.task_id))
+                is_c = isinstance(exc, ConflictError) and exc.code == "merge_conflict"
+                return _reject(exc.code, exc.message, exc.message, req.checked_sha), is_c
             self._commit_phase_c_tx(req, merge_id, merge_sha)
             if caller_cancelled:
                 raise asyncio.CancelledError
@@ -664,6 +658,7 @@ class MergeGate:
         self, task_id: str, session_id: str, live_main: str, checked_sha: str
     ) -> None:
         now = now_utc_str(self._company.clock)
+        msg = f"Merge conflict vs main {live_main}; saved {checked_sha}. Re-apply on fresh main."
         with self._company.db.write_tx() as tx:
             cur = tx.execute(
                 "UPDATE tasks SET status = 'queued', base_sha = ?, head_sha = ?, updated_at = ? "
@@ -672,15 +667,7 @@ class MergeGate:
             )
             self._complete_session_tx(tx, now, sid=session_id)
             if cur.rowcount == 1:
-                self._company.append_task_update(
-                    tx,
-                    task_id=task_id,
-                    source="system",
-                    text=(
-                        f"Merge conflict against main {live_main}; prior snapshot saved at "
-                        f"{checked_sha}. Re-apply on fresh main checkout."
-                    ),
-                )
+                self._company.append_task_update(tx, task_id=task_id, source="system", text=msg)
 
     async def submit_from_worker(
         self,
