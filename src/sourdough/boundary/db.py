@@ -1,0 +1,221 @@
+"""Embedded SQLite 3.45+ WAL database runtime with exclusive `node.lock` and `BEGIN IMMEDIATE`."""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import os
+import pathlib
+import sqlite3
+import threading
+from typing import TYPE_CHECKING, Final
+
+from sourdough.kernel.errors import ConflictError, InvariantError, ValidationError
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
+
+SCHEMA_PATH: Final[pathlib.Path] = pathlib.Path(__file__).with_name("schema.sql")
+DEFAULT_MAX_ROWS: Final[int] = 500
+MAX_QUERY_ROWS: Final[int] = 5_000
+_BUSY_TIMEOUT_MS: Final[int] = 5000
+
+
+class ReadSqlTx:
+    """Bounded read-only SQL handle scoped to a consistent snapshot."""
+
+    __slots__ = ("_conn",)
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        """Bind read-only wrapper to an open SQLite connection."""
+        self._conn = conn
+
+    def fetchone(self, sql: str, params: Sequence[object] = ()) -> dict[str, object] | None:
+        """Execute a query and return the first row as a plain dict, or None."""
+        with contextlib.closing(self._conn.execute(sql, params)) as cursor:
+            row = cursor.fetchone()
+            return dict(row) if row is not None else None
+
+    def fetch_bounded(
+        self,
+        sql: str,
+        params: Sequence[object] = (),
+        *,
+        limit: int = DEFAULT_MAX_ROWS,
+    ) -> tuple[list[dict[str, object]], bool]:
+        """Execute a query returning at most `limit` rows plus a `truncated` indicator."""
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not (1 <= limit <= MAX_QUERY_ROWS)
+        ):
+            raise ValidationError(
+                "invalid_limit", f"Query limit must be int in 1..{MAX_QUERY_ROWS}."
+            )
+        with contextlib.closing(self._conn.execute(sql, params)) as cursor:
+            raw_rows = cursor.fetchmany(limit + 1)
+            return [dict(r) for r in raw_rows[:limit]], len(raw_rows) > limit
+
+
+class SqlTx(ReadSqlTx):
+    """Read-write SQL handle scoped to a serialized `BEGIN IMMEDIATE` transaction."""
+
+    __slots__ = ()
+
+    def execute(self, sql: str, params: Sequence[object] = ()) -> sqlite3.Cursor:
+        """Execute one parameterized SQL statement."""
+        return self._conn.execute(sql, params)
+
+
+class CompanyDatabase:
+    """Single-company SQLite 3.45+ WAL store holding an exclusive `node.lock`."""
+
+    def __init__(self, company_dir: pathlib.Path) -> None:
+        """Open `<company_dir>/state.db`, acquire `node.lock`, and ensure schema readiness."""
+        self._company_dir = company_dir.resolve()
+        self._company_dir.mkdir(parents=True, exist_ok=True)
+        self._lock_path = self._company_dir / "node.lock"
+        self._db_path = self._company_dir / "state.db"
+        self._thread_lock = threading.RLock()
+        self._lock_fd: int | None = None
+        self._conn: sqlite3.Connection | None = None
+        self._tx_depth = 0
+        self._in_read_tx = False
+        self._acquire_node_lock()
+        try:
+            self._conn = self._open_connection()
+            self._apply_schema()
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def company_dir(self) -> pathlib.Path:
+        """Return resolved root directory of the bound Sovereign Company."""
+        return self._company_dir
+
+    @property
+    def db_path(self) -> pathlib.Path:
+        """Return path to `<company_dir>/state.db`."""
+        return self._db_path
+
+    def _acquire_node_lock(self) -> None:
+        fd = os.open(str(self._lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(fd)
+            raise ConflictError("node_locked", f"{self._company_dir} is already locked.") from exc
+        self._lock_fd = fd
+
+    def _configure_pragmas(self, conn: sqlite3.Connection) -> None:
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS};")
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA recursive_triggers = ON;")
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = FULL;")
+        mode_row = conn.execute("PRAGMA journal_mode;").fetchone()
+        if mode_row is None or str(mode_row[0]).lower() != "wal":
+            raise InvariantError("sqlite_wal_required", "Failed to enable SQLite WAL mode.")
+
+    def _open_connection(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self._db_path), isolation_level=None, check_same_thread=False)
+        try:
+            self._configure_pragmas(conn)
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    def _apply_schema(self) -> None:
+        conn = self._require_conn()
+        ddl = SCHEMA_PATH.read_text(encoding="utf-8")
+        with self._thread_lock:
+            conn.executescript(ddl)
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.execute("PRAGMA recursive_triggers = ON;")
+
+    def _require_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise InvariantError("db_closed", "CompanyDatabase has been closed.")
+        return self._conn
+
+    @contextlib.contextmanager
+    def write_tx(self) -> Iterator[SqlTx]:
+        """Execute a serialized `BEGIN IMMEDIATE` transaction (supports nested savepoints)."""
+        with self._thread_lock:
+            if self._in_read_tx:
+                raise InvariantError("write_in_read_tx", "Cannot open write_tx inside read_tx.")
+            conn = self._require_conn()
+            if self._tx_depth > 0:
+                sp = f"sp_{self._tx_depth}"
+                conn.execute(f"SAVEPOINT {sp};")
+                self._tx_depth += 1
+                try:
+                    yield SqlTx(conn)
+                    conn.execute(f"RELEASE SAVEPOINT {sp};")
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.execute(f"ROLLBACK TO SAVEPOINT {sp};")
+                        conn.execute(f"RELEASE SAVEPOINT {sp};")
+                    raise
+                finally:
+                    self._tx_depth -= 1
+                return
+            conn.execute("BEGIN IMMEDIATE;")
+            self._tx_depth = 1
+            try:
+                yield SqlTx(conn)
+                conn.execute("COMMIT;")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+            finally:
+                self._tx_depth = 0
+
+    @contextlib.contextmanager
+    def read_tx(self) -> Iterator[ReadSqlTx]:
+        """Execute a consistent read-only snapshot transaction."""
+        with self._thread_lock:
+            conn = self._require_conn()
+            if self._in_read_tx:
+                yield ReadSqlTx(conn)
+                return
+            if self._tx_depth > 0:
+                try:
+                    conn.execute("PRAGMA query_only = ON;")
+                    self._in_read_tx = True
+                    yield ReadSqlTx(conn)
+                finally:
+                    self._in_read_tx = False
+                    conn.execute("PRAGMA query_only = OFF;")
+                return
+            try:
+                conn.execute("PRAGMA query_only = ON;")
+                conn.execute("BEGIN DEFERRED;")
+                self._in_read_tx = True
+                yield ReadSqlTx(conn)
+            finally:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                finally:
+                    self._in_read_tx = False
+                    conn.execute("PRAGMA query_only = OFF;")
+
+    def close(self) -> None:
+        """Close the SQLite connection and release `node.lock` idempotently."""
+        with self._thread_lock:
+            conn, self._conn = self._conn, None
+            fd, self._lock_fd = self._lock_fd, None
+            try:
+                if conn is not None:
+                    conn.close()
+            finally:
+                if fd is not None:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
