@@ -23,45 +23,18 @@ from sourdough.interface.cli import main as cli_main
 from sourdough.interface.server import build_runtime, serve_company
 from sourdough.kernel.clock import now_utc_str
 from sourdough.kernel.errors import ForbiddenError, ValidationError
-from sourdough.kernel.types import SandboxCommandResult
+from tests.sandbox_helpers import LocalSubprocessSandbox
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable
 
 
-class _PortableHostSandbox:
+class _PortableHostSandbox(LocalSubprocessSandbox):
     """Fallback host sandbox stub for Linux CI runners without `bwrap` installed."""
 
     def __init__(self, *, company_dir: pathlib.Path, is_production: bool = False) -> None:
         _ = (company_dir, is_production)
-
-    async def run_airgapped_command(
-        self,
-        *,
-        work_dir: pathlib.Path,
-        command: Sequence[str],
-        timeout_seconds: int,
-        env: Mapping[str, str] | None = None,
-    ) -> SandboxCommandResult:
-        _ = env
-        proc = await asyncio.create_subprocess_exec(
-            *command,
-            cwd=str(work_dir),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
-        return SandboxCommandResult(
-            exit_code=proc.returncode if proc.returncode is not None else -1,
-            stdout=out_b.decode("utf-8", errors="replace"),
-            stderr=err_b.decode("utf-8", errors="replace"),
-            duration_ms=1,
-            timed_out=False,
-        )
-
-    async def reap_orphans(self) -> int:
-        return 0
 
 
 def _ensure_portable_host_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:

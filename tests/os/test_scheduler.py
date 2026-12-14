@@ -20,7 +20,6 @@ from sourdough.kernel.clock import FixedClock, now_utc_str
 from sourdough.kernel.ids import Uuid7IdGenerator
 from sourdough.kernel.types import (
     HarnessKind,
-    SandboxCommandResult,
     TaskMode,
     WorkerSessionRequest,
     WorkerSessionResult,
@@ -33,40 +32,11 @@ from sourdough.os.triggers import compute_next_cron_utc
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Mapping, Sequence
 
     from sourdough.kernel.ports import WorkerPort
 
 
-class _LocalSubprocessSandbox:
-    """Portable subprocess sandbox for CI environments without Linux `bwrap`."""
-
-    async def run_airgapped_command(
-        self,
-        *,
-        work_dir: pathlib.Path,
-        command: Sequence[str],
-        timeout_seconds: int,
-        env: Mapping[str, str] | None = None,
-    ) -> SandboxCommandResult:
-        _ = env
-        proc = await asyncio.create_subprocess_exec(
-            *command,
-            cwd=str(work_dir),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
-        return SandboxCommandResult(
-            exit_code=proc.returncode if proc.returncode is not None else -1,
-            stdout=out_b.decode("utf-8", errors="replace"),
-            stderr=err_b.decode("utf-8", errors="replace"),
-            duration_ms=1,
-            timed_out=False,
-        )
-
-    async def reap_orphans(self) -> int:
-        return 0
+from tests.sandbox_helpers import LocalSubprocessSandbox as _LocalSubprocessSandbox
 
 
 class _InMemoryMcpRegistry:
@@ -382,7 +352,7 @@ async def test_scheduler_triggers_priority_modes_budget_pause_and_recovery(
         assert tr_row["consecutive_failures"] == 0
         assert json.loads(json.dumps(rec))["woken_parents"] == 1
     finally:
-        gw.close()
+        await gw.aclose()
         db.close()
 
 
@@ -765,7 +735,7 @@ async def test_scheduler_negative_edge_cases_and_blockers(
             "woken_parents": 0,
         }
     finally:
-        gw.close()
+        await gw.aclose()
         db.close()
 
 
@@ -931,7 +901,7 @@ async def test_scheduler_round2_regressions(tmp_path: pathlib.Path) -> None:
         assert fin is not None
         assert fin["cost_basis"] == "exact_proxy"
     finally:
-        gw.close()
+        await gw.aclose()
         db.close()
 
 
@@ -1231,7 +1201,7 @@ async def test_scheduler_pause_order_multi_budget_clone_cancel_post_submit_and_d
             monkeypatch=monkeypatch,
         )
     finally:
-        gw.close()
+        await gw.aclose()
         db.close()
 
 

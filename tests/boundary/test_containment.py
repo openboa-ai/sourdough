@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+import pathlib
 import shutil
 import stat
 import sys
-from typing import TYPE_CHECKING
+import tempfile
 
 import pytest
 
@@ -16,11 +17,9 @@ from sourdough.boundary.containment import (
     OciSandboxProvider,
     _clean_env,
     _exec_bounded,
+    _sensitive_home_paths,
 )
 from sourdough.kernel.errors import ForbiddenError, InvariantError, ValidationError
-
-if TYPE_CHECKING:
-    import pathlib
 
 
 async def test_exec_bounded_preserves_timeout_diagnostics_and_handles_cancel(
@@ -165,6 +164,60 @@ async def test_containment_host_sandbox_and_oci_argv(tmp_path: pathlib.Path) -> 
         )
         assert rw_res.exit_code == 0
         assert (rw_home / "out.txt").read_text(encoding="utf-8") == "rw-ok"
+        # Review mode (`writable=False`): /tmp writes succeed while work_dir writes fail.
+        rev_wrapped = provider.wrap_command(
+            work_dir=work_dir,
+            command=(
+                sys.executable,
+                "-c",
+                (
+                    "import pathlib, tempfile; "
+                    "p = pathlib.Path(tempfile.mktemp(dir='/tmp')); "
+                    "p.write_text('ok'); p.unlink(); print('TMP_OK'); "
+                    f"open({str(work_dir / 'blocked.txt')!r}, 'w').write('no')"
+                ),
+            ),
+            allow_network=False,
+            writable=False,
+        )
+        rev_res = await _exec_bounded(
+            rev_wrapped, cwd=work_dir, env=_clean_env(None), timeout_seconds=15
+        )
+        assert "TMP_OK" in rev_res.stdout
+        assert rev_res.exit_code != 0
+        assert not (work_dir / "blocked.txt").exists()
+        # Even when work_dir itself sits directly under /tmp outside company_dir, review mode
+        # MUST still deny writes into work_dir (and extra_ro_paths).
+        tmp_work = pathlib.Path(tempfile.mkdtemp(prefix="sd-rev-tmp-", dir="/tmp"))
+        try:
+            rev_tmp_wrapped = provider.wrap_command(
+                work_dir=tmp_work,
+                command=(
+                    sys.executable,
+                    "-c",
+                    f"open({str(tmp_work / 'blocked.txt')!r}, 'w').write('no')",
+                ),
+                allow_network=False,
+                writable=False,
+            )
+            rev_tmp_res = await _exec_bounded(
+                rev_tmp_wrapped, cwd=tmp_work, env=_clean_env(None), timeout_seconds=15
+            )
+            assert rev_tmp_res.exit_code != 0
+            assert not (tmp_work / "blocked.txt").exists()
+        finally:
+            shutil.rmtree(tmp_work, ignore_errors=True)
+        # Sensitive $HOME credential dirs are enumerated safely (and symlink-to-HOME is ignored).
+        fake_home = tmp_path / "fake_home"
+        fake_home.mkdir()
+        (fake_home / ".ssh").mkdir()
+        (fake_home / ".aws").symlink_to(fake_home)
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(pathlib.Path, "home", classmethod(lambda _cls: fake_home))
+            denied_creds = _sensitive_home_paths(company_dir, work_dir, (), ())
+        assert (fake_home / ".ssh").resolve() in denied_creds
+        assert fake_home.resolve() not in denied_creds
+
         with pytest.raises(ForbiddenError):
             provider.wrap_command(
                 work_dir=work_dir,
@@ -202,6 +255,8 @@ async def test_containment_host_sandbox_and_oci_argv(tmp_path: pathlib.Path) -> 
                 command=("python3", "-c", "print(1)"),
                 writable=False,
             )
+        cfg_file = tmp_path / "claude-mcp.json"
+        cfg_file.write_text("{}", encoding="utf-8")
         argv = oci.build_worker_argv(
             container_name="sd-test",
             clone_dir=work_dir,
@@ -209,7 +264,69 @@ async def test_containment_host_sandbox_and_oci_argv(tmp_path: pathlib.Path) -> 
             command=("python3", "-c", "print(1)"),
             writable=False,
             env={"SOURDOUGH_MCP_TOKEN": "super-secret-tok"},
+            extra_ro_mounts=((cfg_file, "/run/sourdough/claude-mcp.json"),),
         )
+        assert any(
+            f"source={cfg_file.resolve()},target=/run/sourdough/claude-mcp.json,readonly" in arg
+            for arg in argv
+        )
+        # Reject mount traversal, non-/run/sourdough targets, duplicates, and docker env hijack.
+        for bad_target in ("/etc/passwd", "/run/sourdough/../etc/passwd", "/run/sourdough/"):
+            with pytest.raises(ValidationError):
+                oci.build_worker_argv(
+                    container_name="sd-test",
+                    clone_dir=work_dir,
+                    internal_network="none",
+                    command=("python3", "-c", "print(1)"),
+                    writable=False,
+                    extra_ro_mounts=((cfg_file, bad_target),),
+                )
+        with pytest.raises(ValidationError):
+            oci.build_worker_argv(
+                container_name="sd-test",
+                clone_dir=work_dir,
+                internal_network="none",
+                command=("python3", "-c", "print(1)"),
+                writable=False,
+                extra_ro_mounts=(
+                    (cfg_file, "/run/sourdough/a.json"),
+                    (cfg_file, "/run/sourdough/a.json"),
+                ),
+            )
+        for bad_env_key in (
+            "DOCKER_HOST",
+            "DOCKER_CONFIG",
+            "PATH",
+            "HOME",
+            "TMPDIR",
+            "HTTP_PROXY",
+            "GODEBUG",
+            "SSLKEYLOGFILE",
+        ):
+            with pytest.raises(ValidationError):
+                oci.build_worker_argv(
+                    container_name="sd-test",
+                    clone_dir=work_dir,
+                    internal_network="none",
+                    command=("python3", "-c", "print(1)"),
+                    writable=False,
+                    env={bad_env_key: "hijack"},
+                )
+        # All three harnesses' proxy env vars (incl. GOOGLE_GEMINI_BASE_URL) pass OCI validation.
+        launch_argv, _, _ = oci.prepare_worker_launch(
+            session_id="ses_gemini_proxy_1234",
+            work_dir=work_dir,
+            command=("gemini",),
+            worker_env={
+                "OPENAI_BASE_URL": "http://172.18.0.1:4311/llm-proxy/openai/v1",
+                "ANTHROPIC_BASE_URL": "http://172.18.0.1:4311/llm-proxy/anthropic",
+                "GOOGLE_GEMINI_BASE_URL": "http://172.18.0.1:4311/llm-proxy/google",
+                "GEMINI_API_KEY": "tok",
+            },
+            writable=True,
+            internal_network="none",
+        )
+        assert "GOOGLE_GEMINI_BASE_URL" in launch_argv
         expected_user = (
             f"{os.getuid()}:{os.getgid()}"
             if (os.getuid() > 0 and os.getgid() > 0)

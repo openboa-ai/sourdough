@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import os
 import pathlib
+import posixpath
 import re
 import shutil
 import signal
@@ -40,6 +41,44 @@ _FORBIDDEN_ENV_PREFIXES: Final[tuple[str, ...]] = ("LD_", "DYLD_")
 _FORBIDDEN_ENV_NAMES: Final[frozenset[str]] = frozenset(
     {"BASH_ENV", "ENV", "IFS", "PROMPT_COMMAND"}
 )
+_OCI_FORBIDDEN_ENV_PREFIXES: Final[tuple[str, ...]] = (
+    "LD_",
+    "DYLD_",
+    "DOCKER_",
+    "PODMAN_",
+    "SSL_CERT_",
+    "SSH_",
+    "XDG_",
+)
+_OCI_FORBIDDEN_ENV_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "BASH_ENV",
+        "ENV",
+        "IFS",
+        "PROMPT_COMMAND",
+        "PATH",
+        "HOME",
+        "USER",
+        "TMPDIR",
+        "OPENSSL_CONF",
+        "SSLKEYLOGFILE",
+        "GODEBUG",
+        "GOMAXPROCS",
+        "GOTRACEBACK",
+        "GOGC",
+        "GOMEMLIMIT",
+        "GOROOT",
+        "GOPATH",
+        "GOBIN",
+        "GOCACHE",
+        "GOFLAGS",
+        "GOENV",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+    }
+)
 
 
 def _default_oci_user() -> str:
@@ -50,7 +89,7 @@ def _default_oci_user() -> str:
 def _docker_client_env(extra: Mapping[str, str] | None) -> dict[str, str]:
     base = {k: os.environ[k] for k in _DOCKER_ENV_KEYS if k in os.environ}
     base.setdefault("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
-    base.update(_validate_extra_env(extra))
+    base.update(_validate_extra_env(extra, for_oci=True))
     return base
 
 
@@ -69,7 +108,11 @@ def _clean_argv(command: Sequence[str]) -> list[str]:
     return list(command)
 
 
-def _validate_extra_env(extra: Mapping[str, str] | None) -> dict[str, str]:
+def _validate_extra_env(
+    extra: Mapping[str, str] | None, *, for_oci: bool = False
+) -> dict[str, str]:
+    names = _OCI_FORBIDDEN_ENV_NAMES if for_oci else _FORBIDDEN_ENV_NAMES
+    prefixes = _OCI_FORBIDDEN_ENV_PREFIXES if for_oci else _FORBIDDEN_ENV_PREFIXES
     out: dict[str, str] = {}
     for k, v in (extra or {}).items():
         if not isinstance(k, str) or not isinstance(v, str):
@@ -80,8 +123,9 @@ def _validate_extra_env(extra: Mapping[str, str] | None) -> dict[str, str]:
             not k
             or "=" in k
             or bad_ch
-            or up in _FORBIDDEN_ENV_NAMES
-            or up.startswith(_FORBIDDEN_ENV_PREFIXES)
+            or up in names
+            or up.startswith(prefixes)
+            or (for_oci and up.endswith("_PROXY"))
         ):
             raise ValidationError("invalid_env", f"Forbidden or invalid env variable: {k!r}")
         out[k] = v
@@ -156,30 +200,70 @@ def _ancestor_literals(company_dir: pathlib.Path, allowed_dir: pathlib.Path) -> 
     return out
 
 
+_SENSITIVE_HOME_DIRS: Final[tuple[str, ...]] = (
+    ".ssh",
+    ".aws",
+    ".kube",
+    ".gnupg",
+    ".docker",
+    ".config/gh",
+    ".codex",
+    ".claude",
+    ".gemini",
+)
+
+
+def _sensitive_home_paths(
+    company_dir: pathlib.Path,
+    allowed_dir: pathlib.Path,
+    extra_ro: Sequence[pathlib.Path],
+    extra_rw: Sequence[pathlib.Path],
+) -> list[pathlib.Path]:
+    """Return existing `$HOME` credential dirs safe to deny without colliding with active mounts."""
+    try:
+        home = pathlib.Path.home().resolve()
+    except RuntimeError:
+        return []
+    keep = (
+        company_dir.resolve(),
+        allowed_dir.resolve(),
+        *(p.resolve() for p in extra_ro),
+        *(p.resolve() for p in extra_rw),
+    )
+    out: list[pathlib.Path] = []
+    for name in _SENSITIVE_HOME_DIRS:
+        cand = (home / name).resolve()
+        if not cand.exists() or cand == home or home.is_relative_to(cand):
+            continue
+        if any(k == cand or k.is_relative_to(cand) or cand.is_relative_to(k) for k in keep):
+            continue
+        out.append(cand)
+    return out
+
+
 def _build_macos_sbpl(
     *,
     company_dir: pathlib.Path,
     allowed_dir: pathlib.Path,
     allow_network: bool,
     writable: bool,
+    extra_ro_paths: Sequence[pathlib.Path] = (),
     extra_rw_paths: Sequence[pathlib.Path] = (),
 ) -> str:
-    """Build macOS SBPL where `<company_dir>` deny strictly overrides `/tmp` write rules."""
+    """Build macOS SBPL where `<company_dir>` and `$HOME` creds stay denied while `/tmp` works."""
     cdir, adir = _escape_sbpl_path(company_dir), _escape_sbpl_path(allowed_dir)
     net_rule = "(allow network*)" if allow_network else "(deny network*)"
-    tmp_rule = (
-        '(allow file-write* (subpath "/private/tmp") (subpath "/tmp") (literal "/dev/null"))'
-        if writable
-        else '(allow file-write* (literal "/dev/null"))'
-    )
     lines = [
         "(version 1)",
         "(allow default)",
         net_rule,
         "(deny file-write*)",
-        tmp_rule,
+        '(allow file-write* (subpath "/private/tmp") (subpath "/tmp") (literal "/dev/null"))',
         f'(deny file-read* file-write* process-exec* (subpath "{cdir}"))',
     ]
+    for cred_dir in _sensitive_home_paths(company_dir, allowed_dir, extra_ro_paths, extra_rw_paths):
+        cred_esc = _escape_sbpl_path(cred_dir)
+        lines.append(f'(deny file-read* file-write* process-exec* (subpath "{cred_esc}"))')
     ancestors = _ancestor_literals(company_dir, allowed_dir)
     if ancestors:
         lit_expr = " ".join(f'(literal "{p}")' for p in ancestors)
@@ -187,6 +271,11 @@ def _build_macos_sbpl(
     lines.append(f'(allow file-read* process-exec* (subpath "{adir}"))')
     if writable:
         lines.append(f'(allow file-write* (subpath "{adir}"))')
+    else:
+        lines.append(f'(deny file-write* (subpath "{adir}"))')
+    for ro in extra_ro_paths:
+        ro_esc = _escape_sbpl_path(ro)
+        lines.append(f'(deny file-write* (subpath "{ro_esc}"))')
     for rw in extra_rw_paths:
         rw_esc = _escape_sbpl_path(rw)
         lines.append(f'(allow file-read* file-write* (subpath "{rw_esc}"))')
@@ -306,7 +395,8 @@ class OciSandboxProvider:
         pids_limit: int = 256,
     ) -> None:
         """Configure validated OCI sandbox bounds, non-root UID, and labels for orphan reaping."""
-        if not shutil.which(docker_bin):
+        resolved_docker = shutil.which(docker_bin)
+        if not resolved_docker:
             raise InvariantError("oci_runtime_missing", f"OCI runtime '{docker_bin}' not found.")
         if (
             isinstance(pids_limit, bool)
@@ -317,10 +407,42 @@ class OciSandboxProvider:
         self._company_id = _validate_oci_token(company_id, "company_id")
         self._image = _validate_oci_flag(image, "image")
         self._user = _validate_oci_user(user if user is not None else _default_oci_user())
-        self._docker_bin = docker_bin
+        self._docker_bin = resolved_docker
         self._memory_limit = _validate_oci_flag(memory_limit, "memory_limit")
         self._cpu_limit = _validate_oci_flag(cpu_limit, "cpu_limit")
         self._pids_limit = pids_limit
+
+    @property
+    def is_oci(self) -> bool:
+        """Return True (`OciSandboxProvider` runs inside an isolated OCI container)."""
+        return True
+
+    def _validate_mount_spec(
+        self,
+        host_path: pathlib.Path,
+        target: str,
+        *,
+        writable: bool,
+        require_sourdough_prefix: bool = False,
+    ) -> str:
+        resolved_path = host_path.resolve()
+        if not resolved_path.exists():
+            raise ValidationError("invalid_mount_path", "OCI bind mount source does not exist.")
+        resolved = str(resolved_path)
+        if any(ch in resolved for ch in (",", ":", "\x00", "\r", "\n")):
+            raise ValidationError("invalid_mount_path", "Unsafe character in OCI bind mount path.")
+        bad_target = (
+            not target.startswith("/")
+            or posixpath.normpath(target) != target
+            or any(ch in {",", ":"} or ord(ch) < 32 or ch.isspace() for ch in target)
+            or (
+                require_sourdough_prefix
+                and (not target.startswith("/run/sourdough/") or len(target) <= 15)
+            )
+        )
+        if bad_target:
+            raise ValidationError("invalid_mount_path", f"Unsafe OCI mount target: {target!r}")
+        return f"type=bind,source={resolved},target={target}" + ("" if writable else ",readonly")
 
     def build_worker_argv(
         self,
@@ -331,17 +453,13 @@ class OciSandboxProvider:
         command: Sequence[str],
         writable: bool,
         env: Mapping[str, str] | None = None,
+        extra_ro_mounts: Sequence[tuple[pathlib.Path, str]] = (),
     ) -> list[str]:
         """Construct hardened non-root OCI argv with key-only `-e` env forwarding."""
         cmd = _clean_argv(command)
         cname = _validate_oci_token(container_name, "container_name")
         net = _validate_oci_network(internal_network)
-        resolved = str(clone_dir.resolve())
-        if any(ch in resolved for ch in (",", ":", "\x00", "\r", "\n")):
-            raise ValidationError("invalid_mount_path", "Unsafe character in OCI bind mount path.")
-        mount_spec = f"type=bind,source={resolved},target=/workspace" + (
-            "" if writable else ",readonly"
-        )
+        mount_spec = self._validate_mount_spec(clone_dir, "/workspace", writable=writable)
         argv = [
             self._docker_bin,
             "run",
@@ -375,9 +493,54 @@ class OciSandboxProvider:
             "-w",
             "/workspace",
         ]
-        for k in _validate_extra_env(env):
+        seen_targets: set[str] = {"/workspace"}
+        for src_path, dst_path in extra_ro_mounts:
+            if dst_path in seen_targets:
+                raise ValidationError(
+                    "duplicate_mount_target", f"Duplicate OCI mount target: {dst_path!r}"
+                )
+            seen_targets.add(dst_path)
+            argv.extend(
+                [
+                    "--mount",
+                    self._validate_mount_spec(
+                        src_path, dst_path, writable=False, require_sourdough_prefix=True
+                    ),
+                ]
+            )
+        for k in _validate_extra_env(env, for_oci=True):
             argv.extend(["-e", k])
         return [*argv, self._image, *cmd]
+
+    def prepare_worker_launch(
+        self,
+        *,
+        session_id: str,
+        work_dir: pathlib.Path,
+        command: Sequence[str],
+        worker_env: Mapping[str, str],
+        writable: bool,
+        internal_network: str = "none",
+        extra_ro_mounts: Sequence[tuple[pathlib.Path, str]] = (),
+        extra_rw_paths: Sequence[pathlib.Path] = (),
+    ) -> tuple[list[str], dict[str, str], str | None]:
+        """Build OCI worker container argv + host docker env and return container name."""
+        _ = extra_rw_paths
+        cname = f"sd-wrk-{session_id[-12:]}"
+        argv = self.build_worker_argv(
+            container_name=cname,
+            clone_dir=work_dir,
+            internal_network=internal_network,
+            command=command,
+            writable=writable,
+            env=worker_env,
+            extra_ro_mounts=extra_ro_mounts,
+        )
+        return argv, _docker_client_env(worker_env), cname
+
+    async def kill_worker(self, sandbox_id: str) -> None:
+        """Immediately kill a managed OCI worker container by name."""
+        await self.kill_container(sandbox_id)
 
     async def run_airgapped_command(
         self,
@@ -536,6 +699,7 @@ class HostOsSandboxProvider:
                 allowed_dir=resolved,
                 allow_network=allow_network,
                 writable=writable,
+                extra_ro_paths=safe_ro,
                 extra_rw_paths=safe_rw,
             )
             return [self._bin, "-p", profile, "--", *cmd]
@@ -565,6 +729,9 @@ class HostOsSandboxProvider:
             "--chdir",
             str(resolved),
         ]
+        for cred_dir in _sensitive_home_paths(self._company_dir, resolved, safe_ro, safe_rw):
+            if cred_dir.is_dir():
+                argv.extend(["--tmpfs", str(cred_dir), "--remount-ro", str(cred_dir)])
         for ro in safe_ro:
             argv.extend(["--ro-bind", str(ro), str(ro)])
         for rw in safe_rw:
@@ -572,6 +739,39 @@ class HostOsSandboxProvider:
         if not allow_network:
             argv.append("--unshare-net")
         return [*argv, "--", *cmd]
+
+    @property
+    def is_oci(self) -> bool:
+        """Return False (`HostOsSandboxProvider` wraps local host subprocesses)."""
+        return False
+
+    def prepare_worker_launch(
+        self,
+        *,
+        session_id: str,
+        work_dir: pathlib.Path,
+        command: Sequence[str],
+        worker_env: Mapping[str, str],
+        writable: bool,
+        internal_network: str = "none",
+        extra_ro_mounts: Sequence[tuple[pathlib.Path, str]] = (),
+        extra_rw_paths: Sequence[pathlib.Path] = (),
+    ) -> tuple[list[str], dict[str, str], str | None]:
+        """Wrap local-dev worker command with OS containment denying `<company_dir>`."""
+        _ = (session_id, internal_network)
+        argv = self.wrap_command(
+            work_dir=work_dir,
+            command=command,
+            allow_network=True,
+            writable=writable,
+            extra_ro_paths=tuple(src for src, _ in extra_ro_mounts),
+            extra_rw_paths=extra_rw_paths,
+        )
+        return argv, dict(worker_env), None
+
+    async def kill_worker(self, sandbox_id: str) -> None:
+        """No-op for host OS workers terminated via process-group `SIGKILL`."""
+        _ = sandbox_id
 
     async def run_airgapped_command(
         self,

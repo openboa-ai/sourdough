@@ -23,9 +23,10 @@ from sourdough.boundary.workers import (
 )
 from sourdough.kernel.errors import ValidationError
 from sourdough.kernel.types import WorkerSessionRequest, WorkerSessionResult
+from tests.sandbox_helpers import LocalSubprocessSandbox
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
 
 async def test_subprocess_worker_hardening_and_scripted_worker(
@@ -123,18 +124,28 @@ async def test_subprocess_worker_hardening_and_scripted_worker(
     tfiles[0].unlink()
 
     # Live SubprocessHarnessWorker test: stdin prompt, >64 KiB JSONL line, JSON-escaped secret.
-    class _PythonMockSandbox:
-        def wrap_command(
+    class _PythonMockSandbox(LocalSubprocessSandbox):
+        def prepare_worker_launch(
             self,
             *,
+            session_id: str,
             work_dir: pathlib.Path,
             command: Sequence[str],
-            allow_network: bool,
+            worker_env: Mapping[str, str],
             writable: bool,
-            extra_ro_paths: Sequence[pathlib.Path] = (),
+            internal_network: str = "none",
+            extra_ro_mounts: Sequence[tuple[pathlib.Path, str]] = (),
             extra_rw_paths: Sequence[pathlib.Path] = (),
-        ) -> list[str]:
-            _ = (work_dir, command, allow_network, writable, extra_ro_paths, extra_rw_paths)
+        ) -> tuple[list[str], dict[str, str], str | None]:
+            _ = (
+                session_id,
+                work_dir,
+                command,
+                writable,
+                internal_network,
+                extra_ro_mounts,
+                extra_rw_paths,
+            )
             escaped_tail = "\\u0073k-" + "live-secret-token-999999999999"
             script = (
                 "import json, os, sys; prompt = sys.stdin.read();"
@@ -144,9 +155,9 @@ async def test_subprocess_worker_hardening_and_scripted_worker(
                 'print(\'{"item":{"type":"agent_message","text":"prompt=\' + prompt '
                 f"+ ' leaked={escaped_tail} tok=' + raw_tok + '\"}}}}')"
             )
-            return [sys.executable, "-c", script]
+            return [sys.executable, "-c", script], dict(worker_env), None
 
-    worker = SubprocessHarnessWorker(scrubber=scrubber, host_sandbox=_PythonMockSandbox())
+    worker = SubprocessHarnessWorker(scrubber=scrubber, sandbox=_PythonMockSandbox())
     env_bad = WorkerSessionRequest(
         session_id="ses_env",
         task_id="tsk_1",
@@ -249,7 +260,40 @@ async def test_subprocess_worker_hardening_and_scripted_worker(
         timeout_seconds=10,
     )
     c_argv = build_harness_argv(c_req, for_oci=False, temp_files=c_tfiles, extra_env_out={})
+    c_oci_tfiles: list[pathlib.Path] = []
+    c_oci_tdirs: list[pathlib.Path] = []
+    c_oci_mounts: list[tuple[pathlib.Path, str]] = []
+    c_oci_argv = build_harness_argv(
+        c_req,
+        for_oci=True,
+        temp_files=c_oci_tfiles,
+        temp_dirs=c_oci_tdirs,
+        extra_env_out={},
+        ro_mounts_out=c_oci_mounts,
+    )
+    g_oci_tfiles: list[pathlib.Path] = []
+    g_oci_tdirs: list[pathlib.Path] = []
+    g_oci_mounts: list[tuple[pathlib.Path, str]] = []
+    g_oci_env: dict[str, str] = {}
+    build_harness_argv(
+        g_req,
+        for_oci=True,
+        temp_files=g_oci_tfiles,
+        temp_dirs=g_oci_tdirs,
+        extra_env_out=g_oci_env,
+        ro_mounts_out=g_oci_mounts,
+    )
     try:
+        assert "/run/sourdough/claude-mcp.json" in c_oci_argv
+        assert len(c_oci_mounts) == 1
+        assert c_oci_mounts[0][1] == "/run/sourdough/claude-mcp.json"
+        assert (c_oci_mounts[0][0].stat().st_mode & 0o777) == 0o444
+        assert (c_oci_mounts[0][0].parent.stat().st_mode & 0o777) == 0o700
+        assert g_oci_env["GEMINI_CLI_SYSTEM_SETTINGS_PATH"] == "/run/sourdough/gemini-settings.json"
+        assert len(g_oci_mounts) == 1
+        assert g_oci_mounts[0][1] == "/run/sourdough/gemini-settings.json"
+        assert (g_oci_mounts[0][0].stat().st_mode & 0o777) == 0o444
+        assert (g_oci_mounts[0][0].parent.stat().st_mode & 0o777) == 0o700
         wrapped = host_sb.wrap_command(
             work_dir=clone_dir,
             command=c_argv,
@@ -260,8 +304,10 @@ async def test_subprocess_worker_hardening_and_scripted_worker(
         assert "--setting-sources" in wrapped
         assert "" in wrapped
     finally:
-        for tf in c_tfiles:
+        for tf in (*c_tfiles, *c_oci_tfiles, *g_oci_tfiles):
             tf.unlink(missing_ok=True)
+        for td in (*c_oci_tdirs, *g_oci_tdirs):
+            shutil.rmtree(td, ignore_errors=True)
 
     g_acc = _UsageAccumulator("gemini")
     g_acc.ingest_line(
@@ -415,27 +461,37 @@ async def test_surviving_child_killed_and_per_request_long_context_pricing(
     clone_dir.mkdir()
     pid_file = tmp_path / "child.pid"
 
-    class _OrphanChildSandbox:
-        def wrap_command(
+    class _OrphanChildSandbox(LocalSubprocessSandbox):
+        def prepare_worker_launch(
             self,
             *,
+            session_id: str,
             work_dir: pathlib.Path,
             command: Sequence[str],
-            allow_network: bool,
+            worker_env: Mapping[str, str],
             writable: bool,
-            extra_ro_paths: Sequence[pathlib.Path] = (),
+            internal_network: str = "none",
+            extra_ro_mounts: Sequence[tuple[pathlib.Path, str]] = (),
             extra_rw_paths: Sequence[pathlib.Path] = (),
-        ) -> list[str]:
-            _ = (work_dir, command, allow_network, writable, extra_ro_paths, extra_rw_paths)
+        ) -> tuple[list[str], dict[str, str], str | None]:
+            _ = (
+                session_id,
+                work_dir,
+                command,
+                writable,
+                internal_network,
+                extra_ro_mounts,
+                extra_rw_paths,
+            )
             code = (
                 "import os, pathlib, subprocess, sys; "
                 "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
                 f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8'); "
                 "os._exit(0)"
             )
-            return [sys.executable, "-c", code]
+            return [sys.executable, "-c", code], dict(worker_env), None
 
-    worker = SubprocessHarnessWorker(scrubber=SecretScrubber(), host_sandbox=_OrphanChildSandbox())
+    worker = SubprocessHarnessWorker(scrubber=SecretScrubber(), sandbox=_OrphanChildSandbox())
     base_req = WorkerSessionRequest(
         session_id="ses_pg_timeout",
         task_id="tsk_1",
@@ -494,29 +550,37 @@ async def test_surviving_child_killed_and_per_request_long_context_pricing(
     # 3. Normal completion with detached background child (redirected stdio) also reaps PGID.
     pid_file.unlink()
 
-    class _DetachedChildSandbox:
-        def wrap_command(
+    class _DetachedChildSandbox(LocalSubprocessSandbox):
+        def prepare_worker_launch(
             self,
             *,
+            session_id: str,
             work_dir: pathlib.Path,
             command: Sequence[str],
-            allow_network: bool,
+            worker_env: Mapping[str, str],
             writable: bool,
-            extra_ro_paths: Sequence[pathlib.Path] = (),
+            internal_network: str = "none",
+            extra_ro_mounts: Sequence[tuple[pathlib.Path, str]] = (),
             extra_rw_paths: Sequence[pathlib.Path] = (),
-        ) -> list[str]:
-            _ = (work_dir, command, allow_network, writable, extra_ro_paths, extra_rw_paths)
+        ) -> tuple[list[str], dict[str, str], str | None]:
+            _ = (
+                session_id,
+                work_dir,
+                command,
+                writable,
+                internal_network,
+                extra_ro_mounts,
+                extra_rw_paths,
+            )
             code = (
                 "import pathlib, subprocess, sys; "
                 "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
                 "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
                 f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8')"
             )
-            return [sys.executable, "-c", code]
+            return [sys.executable, "-c", code], dict(worker_env), None
 
-    worker_det = SubprocessHarnessWorker(
-        scrubber=SecretScrubber(), host_sandbox=_DetachedChildSandbox()
-    )
+    worker_det = SubprocessHarnessWorker(scrubber=SecretScrubber(), sandbox=_DetachedChildSandbox())
     det_req = WorkerSessionRequest(
         session_id="ses_pg_normal",
         task_id="tsk_1",

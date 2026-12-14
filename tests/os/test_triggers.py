@@ -36,6 +36,28 @@ class _StubSandbox:
         self.mode = "ok"
         self.entered: asyncio.Event | None = None
 
+    @property
+    def is_oci(self) -> bool:
+        return False
+
+    def prepare_worker_launch(
+        self,
+        *,
+        session_id: str,
+        work_dir: pathlib.Path,
+        command: Sequence[str],
+        worker_env: Mapping[str, str],
+        writable: bool,
+        internal_network: str = "none",
+        extra_ro_mounts: Sequence[tuple[pathlib.Path, str]] = (),
+        extra_rw_paths: Sequence[pathlib.Path] = (),
+    ) -> tuple[list[str], dict[str, str], str | None]:
+        _ = (session_id, work_dir, writable, internal_network, extra_ro_mounts, extra_rw_paths)
+        return list(command), dict(worker_env), None
+
+    async def kill_worker(self, sandbox_id: str) -> None:
+        _ = sandbox_id
+
     async def run_airgapped_command(
         self,
         *,

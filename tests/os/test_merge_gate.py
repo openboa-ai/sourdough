@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import sys
 from datetime import UTC, datetime
@@ -21,7 +20,6 @@ from sourdough.kernel.errors import (
     ValidationError,
 )
 from sourdough.kernel.ids import Uuid7IdGenerator
-from sourdough.kernel.types import SandboxCommandResult
 from sourdough.os.company import CompanyService
 from sourdough.os.merge_gate import MergeGate
 
@@ -29,36 +27,10 @@ if TYPE_CHECKING:
     import pathlib
     from collections.abc import Mapping, Sequence
 
+    from sourdough.kernel.types import SandboxCommandResult
 
-class _LocalSubprocessSandbox:
-    """Real subprocess sandbox executing standing checks inside isolated check worktrees."""
 
-    async def run_airgapped_command(
-        self,
-        *,
-        work_dir: pathlib.Path,
-        command: Sequence[str],
-        timeout_seconds: int,
-        env: Mapping[str, str] | None = None,
-    ) -> SandboxCommandResult:
-        _ = env
-        proc = await asyncio.create_subprocess_exec(
-            *command,
-            cwd=str(work_dir),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
-        return SandboxCommandResult(
-            exit_code=proc.returncode if proc.returncode is not None else -1,
-            stdout=out_b.decode("utf-8", errors="replace"),
-            stderr=err_b.decode("utf-8", errors="replace"),
-            duration_ms=1,
-            timed_out=False,
-        )
-
-    async def reap_orphans(self) -> int:
-        return 0
+from tests.sandbox_helpers import LocalSubprocessSandbox as _LocalSubprocessSandbox
 
 
 def _seed_running_task_and_session(

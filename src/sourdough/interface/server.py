@@ -84,7 +84,7 @@ class SourdoughRuntime:
                 await self.llm_proxy.aclose()
             finally:
                 try:
-                    self.egress.close()
+                    await self.egress.aclose()
                 finally:
                     self.db.close()
 
@@ -132,7 +132,7 @@ def _resolve_sandbox(
     sandbox_mode: SandboxMode,
     is_production: bool,
     oci_image: str,
-) -> tuple[SandboxProvider, OciSandboxProvider | None, HostOsSandboxProvider | None]:
+) -> SandboxProvider:
     if sandbox_mode == "host" and is_production:
         raise ForbiddenError(
             "production_sandbox_required",
@@ -142,10 +142,8 @@ def _resolve_sandbox(
         cid_tag = (
             f"sd_{hashlib.sha256(str(company_dir.resolve()).encode('utf-8')).hexdigest()[:12]}"
         )
-        oci = OciSandboxProvider(company_id=cid_tag, image=oci_image)
-        return oci, oci, None
-    host = HostOsSandboxProvider(company_dir=company_dir, is_production=is_production)
-    return host, None, host
+        return OciSandboxProvider(company_id=cid_tag, image=oci_image)
+    return HostOsSandboxProvider(company_dir=company_dir, is_production=is_production)
 
 
 async def _disabled_scripted(_req: WorkerSessionRequest) -> WorkerSessionResult:
@@ -172,13 +170,13 @@ def build_runtime(
     """Construct a fully wired Sovereign Company runtime with split Control & Worker apps."""
     is_prod = _is_production_env(explicit=production)
     resolved_dir = company_dir.resolve()
-    sandbox, oci_sb, host_sb = _resolve_sandbox(
+    sandbox = _resolve_sandbox(
         company_dir=resolved_dir,
         sandbox_mode=sandbox_mode,
         is_production=is_prod,
         oci_image=oci_image,
     )
-    if oci_sb is not None:
+    if sandbox.is_oci:
         w_hostname = (urllib.parse.urlsplit(worker_url).hostname or "").strip().lower()
         if w_hostname in {"", "localhost", "127.0.0.1", "::1"}:
             raise ValidationError(
@@ -226,8 +224,7 @@ def build_runtime(
         )
         sub_worker = SubprocessHarnessWorker(
             scrubber=scrubber,
-            oci_sandbox=oci_sb,
-            host_sandbox=host_sb,
+            sandbox=sandbox,
             internal_network=oci_internal_network,
         )
         script_worker = ScriptedWorker(

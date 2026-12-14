@@ -223,5 +223,5 @@ async def test_outbound_executor_idempotency_financial_stop_unknown_and_pause(
         await asyncio.sleep(0)
     finally:
         srv.close()
-        gw.close()
+        await gw.aclose()
         db.close()
