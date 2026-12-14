@@ -11,6 +11,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import StreamingResponse
 
 from sourdough.interface import http_common as hc
+from sourdough.interface import schemas
 from sourdough.kernel.clock import format_utc, now_utc_str, parse_utc
 from sourdough.kernel.errors import (
     AuthError,
@@ -39,9 +40,6 @@ if TYPE_CHECKING:
 _MAX_WORKSPACE_FILE_BYTES: Final[int] = 1024 * 1024
 _SSE_KEEPALIVE_SECONDS: Final[float] = 15.0
 _TERMINAL_TASK_STATUSES: Final[frozenset[str]] = frozenset({"done", "failed", "cancelled"})
-_VALID_TRIGGER_MODES: Final[frozenset[str]] = frozenset({"standard", "blind_research"})
-_TRIGGER_PATCH_KEYS: Final[frozenset[str]] = frozenset({"enabled", "reset_failures"})
-_CONNECTOR_PATCH_KEYS: Final[frozenset[str]] = frozenset({"enabled"})
 
 
 class _SseResponse(StreamingResponse):
@@ -177,12 +175,12 @@ class _ControlApi:
         return _SseResponse(_stream(), hub=self._event_hub, entry=entry)
 
     async def init_company(self, request: Request) -> dict[str, object]:
-        body = await hc.read_json_obj(request)
+        req = await hc.read_model(request, schemas.InitCompanyRequest)
         res = await self._company.init_company(
-            name=hc.req_str(body, "name"),
-            charter_md=hc.req_str(body, "charter_md"),
-            checks_json=hc.opt_str(body, "checks_json"),
-            policy=hc.opt_dict(body, "policy"),
+            name=req.name,
+            charter_md=req.charter_md,
+            checks_json=req.checks_json,
+            policy=req.policy,
         )
         return self._scrub(res)
 
@@ -193,10 +191,8 @@ class _ControlApi:
         return self._scrub(self._company.update_policy(await hc.read_json_obj(request)))
 
     async def pause_company(self, request: Request) -> dict[str, object]:
-        body = await hc.read_json_obj(request, allow_empty=True)
-        return self._scrub(
-            await self._company.pause_company(reason=hc.opt_str(body, "reason") or "Founder paused")
-        )
+        req = await hc.read_model(request, schemas.PauseCompanyRequest, allow_empty=True)
+        return self._scrub(await self._company.pause_company(reason=req.reason or "Founder paused"))
 
     async def resume_company(self) -> dict[str, object]:
         return self._scrub(await self._company.resume_company())
@@ -215,16 +211,13 @@ class _ControlApi:
         return {"path": norm, "ref": ref, "content": content}
 
     async def put_protected_file(self, request: Request) -> dict[str, object]:
-        body = await hc.read_json_obj(request)
-        raw_content = body.get("content")
-        if not isinstance(raw_content, str):
-            raise ValidationError("invalid_field", "Field 'content' must be a string.")
+        req = await hc.read_model(request, schemas.PutProtectedFileRequest)
         return self._scrub(
             await self._company.edit_protected_file(
-                rel_path=hc.req_str(body, "path"),
-                content=raw_content,
-                message=hc.opt_str(body, "message") or "",
-                expected_main_sha=hc.opt_str(body, "expected_main_sha"),
+                rel_path=req.path,
+                content=req.content,
+                message=req.message or "",
+                expected_main_sha=req.expected_main_sha,
             )
         )
 
@@ -233,32 +226,33 @@ class _ControlApi:
         return self._scrub(self._company.list_agents(limit=lim, offset=off))
 
     async def create_agent(self, request: Request) -> dict[str, object]:
-        body = await hc.read_json_obj(request)
-        budget = hc.opt_int(body, "daily_budget_micros")
-        globs = hc.opt_str_list(body, "writable_path_globs")
+        req = await hc.read_model(request, schemas.CreateAgentRequest)
         return self._scrub(
             self._company.create_agent(
-                slug=hc.req_str(body, "slug"),
-                name=hc.opt_str(body, "name") or hc.req_str(body, "slug"),
-                harness=hc.narrow_harness(hc.req_str(body, "harness").strip()),
-                model=hc.req_str(body, "model"),
-                role_summary=hc.opt_str(body, "role_summary") or "",
-                writable_path_globs=tuple(globs) if globs is not None else (),
-                daily_budget_micros=budget if budget is not None else 5_000_000,
+                slug=req.slug,
+                name=req.name or req.slug,
+                harness=req.harness,
+                model=req.model,
+                role_summary=req.role_summary or "",
+                writable_path_globs=(
+                    tuple(req.writable_path_globs) if req.writable_path_globs is not None else ()
+                ),
+                daily_budget_micros=(
+                    req.daily_budget_micros if req.daily_budget_micros is not None else 5_000_000
+                ),
             )
         )
 
     async def patch_agent(self, agent_id: str, request: Request) -> dict[str, object]:
-        body = await hc.read_json_obj(request)
-        raw_st = hc.opt_str(body, "status")
+        req = await hc.read_model(request, schemas.PatchAgentRequest)
         return self._scrub(
             self._company.update_agent(
                 agent_id,
-                status=hc.narrow_agent_status(raw_st.strip()) if raw_st is not None else None,
-                model=hc.opt_str(body, "model"),
-                writable_path_globs=hc.opt_str_list(body, "writable_path_globs"),
-                daily_budget_micros=hc.opt_int(body, "daily_budget_micros"),
-                role_summary=hc.opt_str(body, "role_summary"),
+                status=req.status,
+                model=req.model,
+                writable_path_globs=req.writable_path_globs,
+                daily_budget_micros=req.daily_budget_micros,
+                role_summary=req.role_summary,
             )
         )
 
@@ -273,38 +267,21 @@ class _ControlApi:
         return self._scrub({"triggers": rows, "truncated": trunc, "limit": lim, "offset": off})
 
     async def create_trigger(self, request: Request) -> dict[str, object]:
-        body = await hc.read_json_obj(request)
-        tpl = hc.opt_dict(body, "task_template")
-        if tpl is None:
-            raise ValidationError("invalid_trigger", "task_template must be a JSON object.")
-        raw_mode = tpl.get("mode", "standard")
-        if not isinstance(raw_mode, str) or raw_mode not in _VALID_TRIGGER_MODES:
-            raise ValidationError(
-                "invalid_trigger", "task_template.mode must be 'standard' or 'blind_research'."
-            )
-        raw_prio = tpl.get("priority", 3)
-        if isinstance(raw_prio, bool) or not isinstance(raw_prio, int) or raw_prio not in {1, 2, 3}:
-            raise ValidationError("invalid_trigger", "task_template.priority must be 1, 2, or 3.")
-        if "instructions" in tpl and not isinstance(tpl["instructions"], str):
-            raise ValidationError("invalid_trigger", "task_template.instructions must be string.")
+        req = await hc.read_model(request, schemas.CreateTriggerRequest)
         return self._scrub(
             self._company.create_trigger(
-                agent_id=hc.req_str(body, "agent_id"),
-                kind=hc.narrow_trigger_kind(hc.req_str(body, "kind").strip()),
-                schedule_expr=hc.req_str(body, "schedule_expr"),
-                task_template=tpl,
-                next_fire_at=hc.req_str(body, "next_fire_at"),
-                precheck_cmd=hc.opt_str_list(body, "precheck_cmd"),
+                agent_id=req.agent_id,
+                kind=req.kind,
+                schedule_expr=req.schedule_expr,
+                task_template=req.task_template.model_dump(exclude_none=True),
+                next_fire_at=req.next_fire_at,
+                precheck_cmd=req.precheck_cmd,
             )
         )
 
     async def patch_trigger(self, trigger_id: str, request: Request) -> dict[str, object]:
-        body = await hc.read_json_obj(request)
-        extra = set(body) - _TRIGGER_PATCH_KEYS
-        if extra:
-            raise ValidationError("invalid_patch", f"Unsupported trigger fields: {sorted(extra)}")
-        enabled = hc.opt_bool(body, "enabled")
-        reset_fail = hc.opt_bool(body, "reset_failures") or False
+        req = await hc.read_model(request, schemas.PatchTriggerRequest)
+        enabled, reset_fail = req.enabled, bool(req.reset_failures)
         if enabled is None and not reset_fail:
             raise ValidationError("invalid_patch", "Provide 'enabled' or 'reset_failures'.")
         now_dt = self._company.clock.now_utc()
@@ -401,23 +378,18 @@ class _ControlApi:
     async def create_task(self, request: Request) -> dict[str, object]:
         with self._company.db.read_tx() as tx:
             self._company.require_company_row(tx)
-        body = await hc.read_json_obj(request)
-        raw_aid, raw_slug = hc.opt_str(body, "agent_id"), hc.opt_str(body, "agent_slug")
-        agent_ref = raw_aid.strip() if raw_aid is not None else ""
-        agent_slug = raw_slug.strip() if raw_slug is not None else ""
+        req = await hc.read_model(request, schemas.CreateTaskRequest)
+        agent_ref = req.agent_id.strip() if req.agent_id is not None else ""
+        agent_slug = req.agent_slug.strip() if req.agent_slug is not None else ""
         if not agent_ref and not agent_slug:
             raise ValidationError("invalid_task", "Provide non-empty 'agent_id' or 'agent_slug'.")
         if agent_ref and agent_slug:
             raise ValidationError("invalid_task", "Provide only one of 'agent_id' or 'agent_slug'.")
-        raw_mode = hc.opt_str(body, "mode")
-        mode = hc.narrow_task_mode(raw_mode.strip() if raw_mode is not None else "standard")
-        norm_sha = await self._validate_task_sha(mode, hc.opt_str(body, "target_sha"))
-        prio = hc.opt_int(body, "priority")
-        eff_prio = 2 if prio is None else prio
-        if eff_prio not in {1, 2, 3}:
-            raise ValidationError("invalid_priority", "priority must be 1, 2, or 3.")
-        title = self._company.scrubber.scrub_text(hc.req_str(body, "title").strip())
-        instr = self._company.scrubber.scrub_text(hc.req_str(body, "instructions").strip())
+        mode = req.mode if req.mode is not None else "standard"
+        norm_sha = await self._validate_task_sha(mode, req.target_sha)
+        eff_prio = req.priority if req.priority is not None else 2
+        title = self._company.scrubber.scrub_text(req.title.strip())
+        instr = self._company.scrubber.scrub_text(req.instructions.strip())
         base_sha: str | None = (
             None
             if mode == "blind_research"
@@ -489,8 +461,8 @@ class _ControlApi:
         )
 
     async def steer_task(self, task_id: str, request: Request) -> dict[str, object]:
-        body = await hc.read_json_obj(request)
-        note = hc.req_str(body, "note").strip()
+        req = await hc.read_model(request, schemas.SteerTaskRequest)
+        note = req.note.strip()
         with self._company.db.write_tx() as tx:
             row = tx.fetchone("SELECT status FROM tasks WHERE task_id = ?", (task_id,))
             if row is None:
@@ -602,8 +574,8 @@ class _ControlApi:
         return self._scrub(dict(updated) if updated is not None else {"task_id": task_id})
 
     async def undo_task(self, task_id: str, request: Request) -> dict[str, object]:
-        body = await hc.read_json_obj(request, allow_empty=True)
-        reason = hc.opt_str(body, "reason") or "Founder requested 1-click Undo"
+        req = await hc.read_model(request, schemas.UndoTaskRequest, allow_empty=True)
+        reason = req.reason or "Founder requested 1-click Undo"
         return self._scrub(await self._merge_gate.undo_task_merge(task_id=task_id, reason=reason))
 
     async def session_logs(self, session_id: str, request: Request) -> dict[str, object]:
@@ -625,19 +597,15 @@ class _ControlApi:
         return self._scrub(self._proposals.list_proposals(status=st, limit=lim, offset=off))
 
     async def resolve_proposal(self, proposal_id: str, request: Request) -> dict[str, object]:
-        body = await hc.read_json_obj(request)
-        note = hc.opt_str(body, "resolution_note")
-        if note is None:
-            note = hc.opt_str(body, "note") or ""
+        req = await hc.read_model(request, schemas.ResolveProposalRequest)
+        note = req.resolution_note if req.resolution_note is not None else (req.note or "")
         return self._scrub(
             await self._proposals.resolve_proposal(
                 proposal_id=proposal_id,
-                action=hc.narrow_resolve_action(hc.req_str(body, "action").strip()),
-                expected_payload_sha256=hc.req_str(body, "expected_payload_sha256").strip(),
+                action=req.action,
+                expected_payload_sha256=req.expected_payload_sha256.strip(),
                 resolution_note=note,
-                reconcile_outcome=hc.narrow_reconcile_outcome(
-                    hc.opt_str(body, "reconcile_outcome")
-                ),
+                reconcile_outcome=req.reconcile_outcome,
             )
         )
 
@@ -656,12 +624,8 @@ class _ControlApi:
         return self._scrub({"findings": rows, "truncated": trunc, "limit": lim, "offset": off})
 
     async def patch_finding(self, finding_id: str, request: Request) -> dict[str, object]:
-        body = await hc.read_json_obj(request)
-        return self._scrub(
-            self._company.update_finding_status(
-                finding_id, hc.narrow_finding_status(hc.req_str(body, "status").strip())
-            )
-        )
+        req = await hc.read_model(request, schemas.PatchFindingRequest)
+        return self._scrub(self._company.update_finding_status(finding_id, req.status))
 
     async def list_secrets(self, request: Request) -> dict[str, object]:
         lim, off = hc.parse_pagination(request)
@@ -675,16 +639,9 @@ class _ControlApi:
         return self._scrub({"secrets": rows, "truncated": trunc, "limit": lim, "offset": off})
 
     async def set_secret(self, request: Request) -> dict[str, object]:
-        body = await hc.read_json_obj(request)
-        raw_val = body.get("plaintext")
-        if not isinstance(raw_val, str):
-            raise ValidationError("invalid_secret", "Field 'plaintext' must be a string.")
+        req = await hc.read_model(request, schemas.SetSecretRequest)
         return self._scrub(
-            self._company.set_secret(
-                slug=hc.req_str(body, "slug"),
-                scope=hc.narrow_secret_scope(hc.req_str(body, "scope").strip()),
-                plaintext=raw_val,
-            )
+            self._company.set_secret(slug=req.slug, scope=req.scope, plaintext=req.plaintext)
         )
 
     async def revoke_secret(self, secret_id: str) -> dict[str, object]:
@@ -701,40 +658,27 @@ class _ControlApi:
         return self._scrub({"connectors": rows, "truncated": trunc, "limit": lim, "offset": off})
 
     async def create_connector(self, request: Request) -> dict[str, object]:
-        body = await hc.read_json_obj(request)
-        hosts = hc.opt_str_list(body, "allowed_hosts")
-        if not hosts:
-            raise ValidationError("invalid_connector", "allowed_hosts must be a non-empty list.")
-        raw_rules = body.get("operation_rules", [])
-        if not isinstance(raw_rules, list) or not all(isinstance(r, dict) for r in raw_rules):
-            raise ValidationError("invalid_connector", "operation_rules must be a list of objects.")
-        raw_kind = hc.opt_str(body, "kind")
-        methods = hc.opt_str_list(body, "allowed_methods")
-        paths = hc.opt_str_list(body, "allowed_paths")
-        tools = hc.opt_str_list(body, "allowed_tools")
+        req = await hc.read_model(request, schemas.CreateConnectorRequest)
         return self._scrub(
             self._company.create_connector(
-                slug=hc.req_str(body, "slug"),
-                kind=hc.narrow_connector_kind(raw_kind.strip() if raw_kind is not None else "http"),
-                base_url=hc.req_str(body, "base_url"),
-                allowed_hosts=hosts,
-                allowed_methods=methods if methods is not None else ("GET", "POST"),
-                allowed_paths=paths if paths is not None else ("/",),
-                allowed_tools=tools if tools is not None else (),
-                operation_rules=raw_rules,
-                secret_id=hc.opt_str(body, "secret_id"),
-                auth_injection=hc.opt_dict(body, "auth_injection"),
+                slug=req.slug,
+                kind=req.kind if req.kind is not None else "http",
+                base_url=req.base_url,
+                allowed_hosts=req.allowed_hosts,
+                allowed_methods=(
+                    req.allowed_methods if req.allowed_methods is not None else ("GET", "POST")
+                ),
+                allowed_paths=req.allowed_paths if req.allowed_paths is not None else ("/",),
+                allowed_tools=req.allowed_tools if req.allowed_tools is not None else (),
+                operation_rules=req.operation_rules if req.operation_rules is not None else (),
+                secret_id=req.secret_id,
+                auth_injection=req.auth_injection,
             )
         )
 
     async def patch_connector(self, connector_id: str, request: Request) -> dict[str, object]:
-        body = await hc.read_json_obj(request)
-        extra = set(body) - _CONNECTOR_PATCH_KEYS
-        if extra:
-            raise ValidationError("invalid_patch", f"Unsupported connector fields: {sorted(extra)}")
-        enabled = hc.opt_bool(body, "enabled")
-        if enabled is None:
-            raise ValidationError("invalid_patch", "Field 'enabled' boolean is required.")
+        req = await hc.read_model(request, schemas.PatchConnectorRequest)
+        enabled = req.enabled
         now = now_utc_str(self._company.clock)
         with self._company.db.write_tx() as tx:
             cur = tx.execute(
@@ -757,26 +701,10 @@ class _ControlApi:
 
     async def list_ext_actions(self, request: Request) -> dict[str, object]:
         lim, off = hc.parse_pagination(request)
-        st, tid = request.query_params.get("status"), request.query_params.get("task_id")
-        clauses: list[str] = []
-        params: list[object] = []
-        if st:
-            clauses.append("status = ?")
-            params.append(st)
-        if tid:
-            clauses.append("task_id = ?")
-            params.append(tid)
-        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
-        params.extend((lim + 1, off))
-        with self._company.db.read_tx() as tx:
-            rows, trunc = tx.fetch_bounded(
-                f"SELECT * FROM external_actions {where}"
-                "ORDER BY created_at DESC, external_action_id ASC LIMIT ? OFFSET ?",
-                tuple(params),
-                limit=lim,
-            )
+        st = request.query_params.get("status") or None
+        tid = request.query_params.get("task_id") or None
         return self._scrub(
-            {"external_actions": rows, "truncated": trunc, "limit": lim, "offset": off}
+            self._proposals.list_external_actions(status=st, task_id=tid, limit=lim, offset=off)
         )
 
     async def list_audit(self, request: Request) -> dict[str, object]:

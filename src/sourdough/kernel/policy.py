@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
-import json
 import posixpath
 import re
 import urllib.parse
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Final
 
 import yaml
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import ValidationError as PydanticValidationError
 
-from sourdough.kernel.errors import ValidationError
+from sourdough.kernel.errors import ValidationError, format_pydantic_errors
 from sourdough.kernel.ids import canonical_json_sha256
 from sourdough.kernel.types import (
     ActionRisk,
@@ -34,10 +36,20 @@ BUILTIN_PROTECTED_PATH_GLOBS: Final[tuple[str, ...]] = (
 
 _MAX_CHECK_TIMEOUT_SECONDS: Final[int] = 900
 _MAX_CHECKS_COUNT: Final[int] = 32
-_ALLOWED_CHECK_KEYS: Final[frozenset[str]] = frozenset({"name", "command", "timeout_seconds"})
 _SKILL_SLUG_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 _MAX_SKILL_SLUG_LEN: Final[int] = 64
 _MAX_SKILL_DESC_LEN: Final[int] = 1024
+FORBIDDEN_HTTP_PCT_TOKENS: Final[tuple[str, ...]] = (
+    "%2f",
+    "%5c",
+    "%2e",
+    "%25",
+    "%3f",
+    "%23",
+    "%00",
+    "%0d",
+    "%0a",
+)
 
 
 class _NoAliasSafeLoader(yaml.SafeLoader):
@@ -60,10 +72,10 @@ def normalize_repo_path(raw_path: str) -> str:
     return norm
 
 
-def _normalize_glob_segments(pattern: str) -> tuple[str, ...] | None:
-    raw = pattern.replace("\\", "/").strip().lower()
+def _glob_matches_ci(normalized_path: str, pattern: str) -> bool:
+    raw = pattern.replace("\\", "/").strip()
     if not raw or "\x00" in raw:
-        return None
+        return False
     if raw.endswith("/"):
         raw = f"{raw}**"
     parts: list[str] = []
@@ -71,38 +83,20 @@ def _normalize_glob_segments(pattern: str) -> tuple[str, ...] | None:
         if seg in {"", "."}:
             continue
         if seg == "..":
-            return None
+            return False
         if seg == "**" and parts and parts[-1] == "**":
             continue
         parts.append(seg)
-    return tuple(parts) if parts else None
-
-
-def _match_segments_dp(path_parts: Sequence[str], pat_parts: Sequence[str]) -> bool:
-    n_path, n_pat = len(path_parts), len(pat_parts)
-    dp = [False] * (n_pat + 1)
-    dp[0] = True
-    for j in range(1, n_pat + 1):
-        if pat_parts[j - 1] == "**":
-            dp[j] = dp[j - 1]
-    for i in range(1, n_path + 1):
-        nxt = [False] * (n_pat + 1)
-        seg = path_parts[i - 1]
-        for j in range(1, n_pat + 1):
-            pat = pat_parts[j - 1]
-            if pat == "**":
-                nxt[j] = nxt[j - 1] or dp[j]
-            elif fnmatch.fnmatchcase(seg, pat):
-                nxt[j] = dp[j - 1]
-        dp = nxt
-    return dp[n_pat]
-
-
-def _glob_matches_ci(normalized_path: str, pattern: str) -> bool:
-    pat_parts = _normalize_glob_segments(pattern)
-    if pat_parts is None:
+    if not parts:
         return False
-    return _match_segments_dp(normalized_path.lower().split("/"), pat_parts)
+    path = PurePosixPath(normalized_path)
+    if path.full_match("/".join(parts), case_sensitive=False):
+        return True
+    return (
+        len(parts) > 1
+        and parts[-1] == "**"
+        and path.full_match("/".join(parts[:-1]), case_sensitive=False)
+    )
 
 
 def matches_any_glob(normalized_path: str, patterns: Sequence[str]) -> bool:
@@ -193,41 +187,47 @@ def validate_skill_frontmatter(path: str, content: str) -> tuple[str, str]:
     return name, desc.strip()
 
 
-def _parse_single_check(entry: object, index: int) -> StandingCheckSpec:
-    if not isinstance(entry, dict):
-        raise ValidationError("invalid_checks_config", f"Check #{index} must be an object.")
-    unknown = set(entry) - _ALLOWED_CHECK_KEYS
-    if unknown:
-        raise ValidationError("invalid_checks_config", f"Check #{index} unknown keys: {unknown}.")
-    name, cmd, timeout = entry.get("name"), entry.get("command"), entry.get("timeout_seconds", 120)
-    if not isinstance(name, str) or not name.strip() or "\x00" in name:
-        raise ValidationError("invalid_checks_config", f"Check #{index} missing valid name.")
-    if not (
-        isinstance(cmd, list)
-        and cmd
-        and all(isinstance(p, str) and p and "\x00" not in p for p in cmd)
-        and cmd[0].strip()
-    ):
-        raise ValidationError("invalid_checks_config", f"Check {name!r} requires valid argv list.")
-    if isinstance(timeout, bool) or not isinstance(timeout, int):
-        raise ValidationError("invalid_checks_config", f"Check {name!r} timeout must be int.")
-    if not (1 <= timeout <= _MAX_CHECK_TIMEOUT_SECONDS):
-        raise ValidationError("invalid_checks_config", f"Check {name!r} timeout out of range.")
-    return StandingCheckSpec(name=name.strip(), command=tuple(cmd), timeout_seconds=timeout)
+class _StandingCheckModel(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
+
+    name: str
+    command: list[str] = Field(min_length=1)
+    timeout_seconds: int = Field(default=120, ge=1, le=_MAX_CHECK_TIMEOUT_SECONDS)
+
+    @field_validator("name")
+    @classmethod
+    def _clean_name(cls, value: str) -> str:
+        if not value.strip() or "\x00" in value:
+            raise ValueError("Check name must be non-blank and NUL-free.")
+        return value.strip()
+
+    @field_validator("command")
+    @classmethod
+    def _clean_command(cls, value: list[str]) -> list[str]:
+        if not value[0].strip() or any(not p or "\x00" in p for p in value):
+            raise ValueError("Check command requires non-empty NUL-free argv entries.")
+        return value
+
+
+class _ChecksConfigModel(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
+
+    checks: list[_StandingCheckModel] = Field(max_length=_MAX_CHECKS_COUNT)
 
 
 def parse_checks_config(raw_json: str) -> tuple[StandingCheckSpec, ...]:
-    """Strictly parse `.sourdough/checks.json`, failing closed on unknown keys or bad commands."""
+    """Strictly parse `.sourdough/checks.json` via Pydantic v2, failing closed on bad entries."""
     try:
-        loaded = json.loads(raw_json)
-    except json.JSONDecodeError as exc:
-        raise ValidationError("invalid_checks_config", "Malformed .sourdough/checks.json.") from exc
-    if not isinstance(loaded, dict) or set(loaded) != {"checks"}:
-        raise ValidationError("invalid_checks_config", ".sourdough/checks.json expects {'checks'}.")
-    raw_checks = loaded["checks"]
-    if not isinstance(raw_checks, list) or len(raw_checks) > _MAX_CHECKS_COUNT:
-        raise ValidationError("invalid_checks_config", "Invalid or excessive checks list.")
-    specs = tuple(_parse_single_check(item, idx) for idx, item in enumerate(raw_checks))
+        parsed = _ChecksConfigModel.model_validate_json(raw_json)
+    except PydanticValidationError as exc:
+        raise ValidationError(
+            "invalid_checks_config",
+            f"Invalid .sourdough/checks.json: {format_pydantic_errors(exc)}",
+        ) from exc
+    specs = tuple(
+        StandingCheckSpec(name=c.name, command=tuple(c.command), timeout_seconds=c.timeout_seconds)
+        for c in parsed.checks
+    )
     if len({s.name for s in specs}) != len(specs):
         raise ValidationError("invalid_checks_config", "Duplicate check name in checks.json.")
     return specs
@@ -314,7 +314,7 @@ def evaluate_external_action_policy(
     return PolicyEvaluation(allowed=True)
 
 
-def _normalize_http_path_glob(raw_pattern: str) -> str:
+def normalize_http_path_glob(raw_pattern: str) -> str:
     """Normalize a server-owned HTTP path glob preserving trailing-slash shape."""
     pat = raw_pattern.strip()
     if not pat.startswith("/") or "\x00" in pat or "\\" in pat or "/../" in f"{pat}/":
@@ -327,10 +327,13 @@ def _normalize_http_path_glob(raw_pattern: str) -> str:
 
 
 def normalize_http_path(raw_path: str) -> str:
-    """Normalize an incoming HTTP request path preserving trailing-slash shape."""
+    """Normalize an incoming HTTP request path, rejecting traversal & encoded smuggling."""
     stripped = raw_path.split("#", 1)[0].split("?", 1)[0].strip()
     if not stripped.startswith("/") or "\x00" in stripped or "\\" in stripped:
         raise ValidationError("invalid_http_path", f"Invalid HTTP path: {raw_path!r}")
+    low = stripped.lower()
+    if any(tok in low for tok in FORBIDDEN_HTTP_PCT_TOKENS):
+        raise ValidationError("invalid_http_path", f"Encoded path smuggling rejected: {raw_path!r}")
     decoded = urllib.parse.unquote(stripped)
     if "\x00" in decoded or "\\" in decoded or "/../" in f"{decoded}/":
         raise ValidationError("invalid_http_path", f"Path traversal rejected: {raw_path!r}")
@@ -347,7 +350,7 @@ def _rule_matches_path(norm_path: str, stripped_path: str, rule: ConnectorOperat
     is_elevated = rule.action_risk != "read" or rule.requires_approval
     candidates = (norm_path, stripped_path) if is_elevated else (norm_path,)
     for raw_p in rule.path_globs:
-        norm_p = _normalize_http_path_glob(raw_p)
+        norm_p = normalize_http_path_glob(raw_p)
         pats = (norm_p, "/" if norm_p == "/" else norm_p.rstrip("/")) if is_elevated else (norm_p,)
         if any(fnmatch.fnmatchcase(cand, pat) for cand in candidates for pat in pats):
             return True

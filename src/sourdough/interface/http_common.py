@@ -17,43 +17,28 @@ import urllib.parse
 from typing import TYPE_CHECKING, Final
 
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+from pydantic import ValidationError as PydanticValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from sourdough.kernel.errors import (
     AuthError,
     ForbiddenError,
     NotFoundError,
+    PayloadTooLargeError,
     SourdoughError,
     ValidationError,
+    format_pydantic_errors,
 )
-from sourdough.os.validators import (
-    VALID_AGENT_STATUSES,
-    VALID_CONNECTOR_KINDS,
-    VALID_FINDING_STATUSES,
-    VALID_HARNESSES,
-    VALID_SECRET_SCOPES,
-    VALID_TRIGGER_KINDS,
-    scrub_json_value,
-)
+from sourdough.os.validators import scrub_json_value
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Mapping
 
     from fastapi import FastAPI, Request
 
     from sourdough.boundary.secrets import SecretScrubber
-    from sourdough.kernel.types import (
-        AgentStatus,
-        ConnectorKind,
-        FindingStatus,
-        HarnessKind,
-        SecretScope,
-        TaskMode,
-        TriggerKind,
-    )
     from sourdough.os.company import CompanyService
-    from sourdough.os.proposals import ProposalAction, ReconcileOutcome
 
 MAX_CONTROL_BODY_BYTES: Final[int] = 4 * 1024 * 1024
 MAX_JSON_DEPTH: Final[int] = 64
@@ -62,8 +47,6 @@ MAX_LOG_READ_BYTES: Final[int] = 256 * 1024
 MAX_LOG_OFFSET: Final[int] = 64 * 1024 * 1024
 _LOG_SCRUB_MARGIN: Final[int] = 16_384
 _MAX_LOG_SCRUB_MARGIN: Final[int] = 1_048_576
-_MAX_INT64: Final[int] = (1 << 63) - 1
-_MIN_INT64: Final[int] = -(1 << 63)
 MAX_SSE_SUBSCRIBERS: Final[int] = 64
 SSE_QUEUE_SIZE: Final[int] = 256
 HEX_40_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{40}\Z")
@@ -71,10 +54,6 @@ HEX_40_ANY_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-fA-F]{40}\Z")
 SESSION_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]{1,80}\Z")
 _SSE_EVENT_CLEAN_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9._:-]+")
 _LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"localhost", "127.0.0.1", "::1"})
-_VALID_RESOLVE_ACTIONS: Final[frozenset[str]] = frozenset(
-    {"approve", "steer", "reject", "reconcile"}
-)
-_VALID_TASK_MODES: Final[frozenset[str]] = frozenset({"standard", "review", "blind_research"})
 
 
 def _reject_non_finite(token: str) -> object:
@@ -119,18 +98,16 @@ async def read_bounded_body(request: Request, *, max_bytes: int) -> bytes:
                 "invalid_content_length", "Invalid Content-Length header.", http_status=400
             )
         if len(raw_len) > 18 or int(raw_len) > max_bytes:
-            raise ValidationError(
+            raise PayloadTooLargeError(
                 "payload_too_large",
                 f"Request body exceeds {max_bytes} byte limit.",
-                http_status=413,
             )
     buf = bytearray()
     async for chunk in request.stream():
         if len(buf) + len(chunk) > max_bytes:
-            raise ValidationError(
+            raise PayloadTooLargeError(
                 "payload_too_large",
                 f"Request body exceeds {max_bytes} byte limit.",
-                http_status=413,
             )
         buf.extend(chunk)
     return bytes(buf)
@@ -463,64 +440,17 @@ class EventHub:
             q.put_nowait(item)
 
 
-def req_str(obj: Mapping[str, object], key: str) -> str:
-    """Extract required non-empty string field."""
-    val = obj.get(key)
-    if not isinstance(val, str) or not val.strip():
-        raise ValidationError("invalid_field", f"Field {key!r} must be a non-empty string.")
-    return val
-
-
-def opt_str(obj: Mapping[str, object], key: str) -> str | None:
-    """Extract optional string field."""
-    val = obj.get(key)
-    if val is None:
-        return None
-    if not isinstance(val, str):
-        raise ValidationError("invalid_field", f"Field {key!r} must be a string.")
-    return val
-
-
-def opt_int(obj: Mapping[str, object], key: str) -> int | None:
-    """Extract optional int64 field rejecting bools and SQLite overflows."""
-    val = obj.get(key)
-    if val is None:
-        return None
-    if isinstance(val, bool) or not isinstance(val, int) or not (_MIN_INT64 <= val <= _MAX_INT64):
-        raise ValidationError("invalid_field", f"Field {key!r} must be a valid 64-bit integer.")
-    return val
-
-
-def opt_bool(obj: Mapping[str, object], key: str) -> bool | None:
-    """Extract optional boolean field."""
-    val = obj.get(key)
-    if val is None:
-        return None
-    if not isinstance(val, bool):
-        raise ValidationError("invalid_field", f"Field {key!r} must be a boolean.")
-    return val
-
-
-def opt_str_list(obj: Mapping[str, object], key: str) -> list[str] | None:
-    """Extract optional list of strings."""
-    val = obj.get(key)
-    if val is None:
-        return None
-    if isinstance(val, (str, bytes)) or not isinstance(val, list):
-        raise ValidationError("invalid_field", f"Field {key!r} must be a list of strings.")
-    if not all(isinstance(x, str) for x in val):
-        raise ValidationError("invalid_field", f"All entries in {key!r} must be strings.")
-    return list(val)
-
-
-def opt_dict(obj: Mapping[str, object], key: str) -> dict[str, object] | None:
-    """Extract optional JSON object field."""
-    val = obj.get(key)
-    if val is None:
-        return None
-    if not isinstance(val, dict):
-        raise ValidationError("invalid_field", f"Field {key!r} must be a JSON object.")
-    return val
+async def read_model[T: BaseModel](
+    request: Request, model_cls: type[T], *, allow_empty: bool = False
+) -> T:
+    """Read a bounded, finite, depth-checked JSON object and validate into a Pydantic v2 model."""
+    obj = await read_json_obj(request, allow_empty=allow_empty)
+    try:
+        return model_cls.model_validate(obj)
+    except PydanticValidationError as exc:
+        raise ValidationError(
+            "invalid_request", f"Invalid request payload: {format_pydantic_errors(exc)}"
+        ) from exc
 
 
 def parse_pagination(request: Request, *, default_limit: int = 100) -> tuple[int, int]:
@@ -536,88 +466,6 @@ def parse_pagination(request: Request, *, default_limit: int = 100) -> tuple[int
             "invalid_pagination", f"limit must be 1..1000 and offset in 0..{MAX_PAGINATION_OFFSET}."
         )
     return lim, off
-
-
-def narrow_harness(raw: str) -> HarnessKind:
-    """Narrow validated harness name into `HarnessKind`."""
-    if raw not in VALID_HARNESSES:
-        raise ValidationError("invalid_harness", f"Unsupported harness: {raw!r}")
-    if raw == "codex":
-        return "codex"
-    if raw == "claude":
-        return "claude"
-    return "gemini" if raw == "gemini" else "scripted"
-
-
-def narrow_agent_status(raw: str) -> AgentStatus:
-    """Narrow validated agent status string."""
-    if raw not in VALID_AGENT_STATUSES:
-        raise ValidationError("invalid_agent_status", f"Invalid agent status: {raw!r}")
-    if raw == "active":
-        return "active"
-    return "paused" if raw == "paused" else "retired"
-
-
-def narrow_secret_scope(raw: str) -> SecretScope:
-    """Narrow validated secret scope string."""
-    if raw not in VALID_SECRET_SCOPES:
-        raise ValidationError("invalid_secret_scope", f"Invalid secret scope: {raw!r}")
-    return "connector" if raw == "connector" else "llm_provider"
-
-
-def narrow_connector_kind(raw: str) -> ConnectorKind:
-    """Narrow validated connector kind string."""
-    if raw not in VALID_CONNECTOR_KINDS:
-        raise ValidationError("invalid_connector_kind", f"Invalid connector kind: {raw!r}")
-    return "http" if raw == "http" else "mcp"
-
-
-def narrow_trigger_kind(raw: str) -> TriggerKind:
-    """Narrow validated trigger kind string."""
-    if raw not in VALID_TRIGGER_KINDS:
-        raise ValidationError("invalid_trigger", f"Invalid trigger kind: {raw!r}")
-    return "cron" if raw == "cron" else "timer"
-
-
-def narrow_finding_status(raw: str) -> FindingStatus:
-    """Narrow validated finding status string."""
-    if raw not in VALID_FINDING_STATUSES:
-        raise ValidationError("invalid_finding_status", f"Invalid finding status: {raw!r}")
-    if raw == "open":
-        return "open"
-    return "acknowledged" if raw == "acknowledged" else "dismissed"
-
-
-def narrow_resolve_action(raw: str) -> ProposalAction:
-    """Narrow validated proposal resolution action."""
-    if raw not in _VALID_RESOLVE_ACTIONS:
-        raise ValidationError("invalid_action", f"Unsupported resolution action: {raw!r}")
-    if raw == "approve":
-        return "approve"
-    if raw == "steer":
-        return "steer"
-    return "reject" if raw == "reject" else "reconcile"
-
-
-def narrow_reconcile_outcome(raw: str | None) -> ReconcileOutcome | None:
-    """Narrow optional reconciliation outcome into `'succeeded' | 'failed' | None`."""
-    if raw is None:
-        return None
-    clean = raw.strip()
-    if clean == "succeeded":
-        return "succeeded"
-    if clean == "failed":
-        return "failed"
-    raise ValidationError("invalid_reconcile_outcome", f"Invalid reconcile_outcome: {raw!r}")
-
-
-def narrow_task_mode(raw: str) -> TaskMode:
-    """Narrow validated task mode string."""
-    if raw not in _VALID_TASK_MODES:
-        raise ValidationError("invalid_mode", f"Unsupported task mode: {raw!r}")
-    if raw == "review":
-        return "review"
-    return "blind_research" if raw == "blind_research" else "standard"
 
 
 def _scrub_windowed_bytes(
@@ -761,26 +609,12 @@ __all__ = (
     "install_canonical_error_handlers",
     "is_loopback_host",
     "is_loopback_origin",
-    "narrow_agent_status",
-    "narrow_connector_kind",
-    "narrow_finding_status",
-    "narrow_harness",
-    "narrow_reconcile_outcome",
-    "narrow_resolve_action",
-    "narrow_secret_scope",
-    "narrow_task_mode",
-    "narrow_trigger_kind",
-    "opt_bool",
-    "opt_dict",
-    "opt_int",
-    "opt_str",
-    "opt_str_list",
     "parse_pagination",
     "read_bounded_body",
     "read_host_token",
     "read_json_obj",
+    "read_model",
     "read_session_log_bounded",
-    "req_str",
     "sanitize_sse_event_name",
     "scrubbed_error_response",
 )

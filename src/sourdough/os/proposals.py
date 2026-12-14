@@ -99,25 +99,32 @@ class ProposalService:
         return {"proposals": rows, "truncated": truncated, "limit": lim, "offset": off}
 
     def list_external_actions(
-        self, *, task_id: str | None = None, limit: int = 200, offset: int = 0
+        self,
+        *,
+        task_id: str | None = None,
+        status: str | None = None,
+        limit: int = 200,
+        offset: int = 0,
     ) -> dict[str, object]:
-        """List external actions optionally filtered by `task_id` with bounded pagination."""
+        """List external actions optionally filtered by `task_id` and/or `status`."""
         lim, off = _validate_page(limit, offset)
+        clauses: list[str] = []
+        params: list[object] = []
+        if task_id is not None:
+            clauses.append("task_id = ?")
+            params.append(task_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        params.extend((lim + 1, off))
         with self._company.db.read_tx() as tx:
-            if task_id is not None:
-                rows, truncated = tx.fetch_bounded(
-                    "SELECT * FROM external_actions WHERE task_id = ? "
-                    "ORDER BY created_at DESC, external_action_id ASC LIMIT ? OFFSET ?",
-                    (task_id, lim + 1, off),
-                    limit=lim,
-                )
-            else:
-                rows, truncated = tx.fetch_bounded(
-                    "SELECT * FROM external_actions "
-                    "ORDER BY created_at DESC, external_action_id ASC LIMIT ? OFFSET ?",
-                    (lim + 1, off),
-                    limit=lim,
-                )
+            rows, truncated = tx.fetch_bounded(
+                f"SELECT * FROM external_actions {where}"
+                "ORDER BY created_at DESC, external_action_id ASC LIMIT ? OFFSET ?",
+                tuple(params),
+                limit=lim,
+            )
         return {"external_actions": rows, "truncated": truncated, "limit": lim, "offset": off}
 
     async def execute_outbound_action(

@@ -8,8 +8,11 @@ import os
 import re
 import threading
 import time
+import uuid
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol
+
+from sourdough.kernel.clock import SystemClock
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -51,6 +54,7 @@ _UUID_HEX_RE: Final[re.Pattern[str]] = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z"
 )
 _MAX_UUID7_MS: Final[int] = (1 << 48) - 1
+_STDLIB_UUID7_LOCK: Final[threading.Lock] = threading.Lock()
 
 
 def _encode_uuidv7(ms: int, seq: int) -> str:
@@ -73,22 +77,21 @@ class Uuid7IdGenerator:
     __slots__ = ("_clock", "_last_ms", "_last_seq", "_lock")
 
     def __init__(self, clock: Clock | None = None) -> None:
-        """Initialize generator optionally bound to an injected deterministic `Clock`."""
-        self._clock = clock
+        """Initialize generator using fast wall clock unless a custom `Clock` is injected."""
+        self._clock = None if (clock is None or type(clock) is SystemClock) else clock
         self._lock = threading.Lock()
         self._last_ms = 0
         self._last_seq = 0
 
-    def _current_ms(self) -> int:
-        if self._clock is not None:
-            return int(self._clock.now_utc().timestamp() * 1000)
-        return time.time_ns() // 1_000_000
-
     def generate_uuidv7(self) -> str:
-        """Allocate one strictly monotonic RFC 9562 UUIDv7 string."""
+        """Allocate one thread-safe strictly monotonic RFC 9562 UUIDv7 string."""
         rand_seed = int.from_bytes(os.urandom(2), "big") & 0x7FF
         with self._lock:
-            ms = self._current_ms()
+            ms = (
+                time.time_ns() // 1_000_000
+                if self._clock is None
+                else int(self._clock.now_utc().timestamp() * 1000)
+            )
             if ms <= self._last_ms:
                 ms = self._last_ms
                 self._last_seq = (self._last_seq + 1) & 0xFFF
@@ -107,15 +110,14 @@ class Uuid7IdGenerator:
 
 
 def generate_uuidv7_str(*, timestamp_ms: int | None = None) -> str:
-    """Generate a stateless RFC 9562 UUIDv7 string with zero module-global mutable state."""
-    if timestamp_ms is not None:
-        if isinstance(timestamp_ms, bool) or not (0 <= timestamp_ms <= _MAX_UUID7_MS):
-            raise ValueError(f"timestamp_ms must be in 0..{_MAX_UUID7_MS}, got {timestamp_ms!r}.")
-        ms = timestamp_ms
-    else:
-        ms = time.time_ns() // 1_000_000
+    """Generate an RFC 9562 UUIDv7 string via lock-guarded Python 3.14 stdlib `uuid.uuid7()`."""
+    if timestamp_ms is None:
+        with _STDLIB_UUID7_LOCK:
+            return str(uuid.uuid7())
+    if isinstance(timestamp_ms, bool) or not (0 <= timestamp_ms <= _MAX_UUID7_MS):
+        raise ValueError(f"timestamp_ms must be in 0..{_MAX_UUID7_MS}, got {timestamp_ms!r}.")
     seq = int.from_bytes(os.urandom(2), "big") & 0xFFF
-    return _encode_uuidv7(ms, seq)
+    return _encode_uuidv7(timestamp_ms, seq)
 
 
 def new_id(kind: EntityKind, *, timestamp_ms: int | None = None) -> str:

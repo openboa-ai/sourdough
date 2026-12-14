@@ -15,7 +15,12 @@ from sourdough.kernel.clock import (
     utc_day_key,
     utc_month_key,
 )
-from sourdough.kernel.errors import ValidationError
+from sourdough.kernel.errors import (
+    BadGatewayError,
+    GatewayTimeoutError,
+    PayloadTooLargeError,
+    ValidationError,
+)
 from sourdough.kernel.ids import (
     ENTITY_PREFIXES,
     Uuid7IdGenerator,
@@ -78,6 +83,7 @@ def test_policy_globs_skills_checks_and_budgets() -> None:
     protected = find_protected_paths(
         (
             "company.md",
+            ".sourdough",
             ".Sourdough/checks.json",
             "Skills/Learning/SKILL.md",
             "src/trading/risk/limit.py",
@@ -87,11 +93,15 @@ def test_policy_globs_skills_checks_and_budgets() -> None:
     )
     assert protected == (
         ".Sourdough/checks.json",
+        ".sourdough",
         "Skills/Learning/SKILL.md",
         "company.md",
         "secrets/key.pem",
         "src/trading/risk/limit.py",
     )
+    assert find_peer_review_paths(("src/strategy",), policy) == ("src/strategy",)
+    assert parse_utc("2026-01-01T00:00:00z") == datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+    assert parse_utc("2026-01-01t00:00:00z") == datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
     assert find_unwritable_paths(("docs/a.md", "docs/private/secret.md"), ("docs/*.md",)) == (
         "docs/private/secret.md",
     )
@@ -192,3 +202,19 @@ def test_policy_globs_skills_checks_and_budgets() -> None:
         "tsk_1", "con_1", "call_1"
     )
     assert len(compute_proposal_payload_sha256({"checked_sha": "abc"})) == 64
+
+    # New HTTP error status codes & encoded path smuggling guard in L0 normalize_http_path.
+    assert PayloadTooLargeError("too_large", "too big").http_status == 413
+    assert BadGatewayError("bad_gw", "upstream").http_status == 502
+    assert GatewayTimeoutError("gw_to", "timeout").http_status == 504
+    for smuggled in ("/v1/%2e%2e/admin", "/v1/orders%2fsecret", "/v1/%252e%252e"):
+        with pytest.raises(ValidationError):
+            classify_connector_operation(
+                connector_kind="http", rules=rules, method="GET", path=smuggled
+            )
+    # Default Uuid7IdGenerator keeps thread-safe monotonic ordering without custom Clock overhead.
+    sys_gen = Uuid7IdGenerator()
+    a, b = sys_gen.new_id("task"), sys_gen.new_id("task")
+    assert is_valid_id(a, "task")
+    assert is_valid_id(b, "task")
+    assert a < b

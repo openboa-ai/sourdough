@@ -80,11 +80,7 @@ class FixedClock:
 
 def format_utc(dt: datetime) -> str:
     """Format a timezone-aware datetime into fixed-width 27-char UTC RFC 3339."""
-    utc = _require_aware_utc(dt)
-    return (
-        f"{utc.year:04d}-{utc.month:02d}-{utc.day:02d}"
-        f"T{utc.hour:02d}:{utc.minute:02d}:{utc.second:02d}.{utc.microsecond:06d}Z"
-    )
+    return _require_aware_utc(dt).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def now_utc_str(clock: Clock) -> str:
@@ -96,7 +92,7 @@ def parse_utc(raw: str) -> datetime:
     """Parse a strict ASCII RFC 3339 timestamp string into a timezone-aware UTC datetime."""
     if not raw or _RFC3339_RE.fullmatch(raw) is None:
         raise ValueError(f"Timestamp {raw!r} is not valid RFC 3339 with timezone offset.")
-    normalized = f"{raw[:-1]}+00:00" if raw[-1] in {"Z", "z"} else raw
+    normalized = f"{raw[:-1]}Z" if raw.endswith("z") else raw
     return _require_aware_utc(datetime.fromisoformat(normalized))
 
 

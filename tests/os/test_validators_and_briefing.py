@@ -88,6 +88,32 @@ def test_validators_cron_timer_connector_and_policy_guards() -> None:
         validate_auth_injection(
             {"kind": "query", "param": "api_key"}, has_secret=True, scrubber=scrubber
         )
+    for forbidden_hdr in ("Host", "Content-Length", "Transfer-Encoding", "Connection"):
+        with pytest.raises(ValidationError):
+            validate_auth_injection(
+                {"kind": "header", "name": forbidden_hdr}, has_secret=True, scrubber=scrubber
+            )
+    with pytest.raises(ValidationError) as secret_err:
+        validate_auth_injection(
+            {"kind": "bearer", "value": "unregistered-secret-value-999"},
+            has_secret=True,
+            scrubber=scrubber,
+        )
+    assert "unregistered-secret-value-999" not in str(secret_err.value)
+    with pytest.raises(ValidationError) as tag_err:
+        validate_auth_injection(
+            {"kind": "unregistered-tag-secret-777"},
+            has_secret=True,
+            scrubber=scrubber,
+        )
+    assert "unregistered-tag-secret-777" not in str(tag_err.value)
+    with pytest.raises(ValidationError):
+        validate_operation_rules([{"action_risk": "read", "unknown_extra_key": True}])
+    with pytest.raises(ValidationError):
+        validate_operation_rules([{"action_risk": "read", "methods": None}])
+    assert validate_operation_rules([{"action_risk": "read", "methods": (" GET ",)}]) == [
+        {"action_risk": "read", "requires_approval": False, "methods": ["GET"]}
+    ]
 
 
 def test_briefing_presence_and_git_cli_cas_and_check_pinning(tmp_path: pathlib.Path) -> None:
