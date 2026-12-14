@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import fcntl
 import json
 import math
 import os
@@ -249,36 +250,38 @@ def _read_existing_host_token(dir_fd: int) -> str | None:
 
 
 def _mint_host_token_atomic(dir_fd: int) -> str:
-    token = secrets.token_hex(32)
-    tmp_name = f".host.token.{secrets.token_hex(8)}.tmp"
-    wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(tmp_name, wflags, 0o600, dir_fd=dir_fd)
-    owned_fd: int | None = fd
+    fcntl.flock(dir_fd, fcntl.LOCK_EX)
     try:
-        os.fchmod(fd, 0o600)
-        fh = os.fdopen(fd, "w", encoding="ascii")
-        owned_fd = None
-        with fh:
-            fh.write(token + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
+        existing = _read_existing_host_token(dir_fd)
+        if existing is not None:
+            return existing
+        token = secrets.token_hex(32)
+        tmp_name = f".host.token.{secrets.token_hex(8)}.tmp"
+        wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp_name, wflags, 0o600, dir_fd=dir_fd)
+        owned_fd: int | None = fd
+        replaced = False
         try:
-            os.link(tmp_name, "host.token", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        except FileExistsError:
-            winner = _read_existing_host_token(dir_fd)
-            if winner is not None:
-                return winner
-            raise ForbiddenError(
-                "invalid_host_token", "Failed to read concurrent host.token."
-            ) from None
-        else:
+            os.fchmod(fd, 0o600)
+            fh = os.fdopen(fd, "w", encoding="ascii")
+            owned_fd = None
+            with fh:
+                fh.write(token + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, "host.token", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            replaced = True
             return token
+        finally:
+            if owned_fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(owned_fd)
+            if not replaced:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name, dir_fd=dir_fd)
     finally:
-        if owned_fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(owned_fd)
         with contextlib.suppress(OSError):
-            os.unlink(tmp_name, dir_fd=dir_fd)
+            fcntl.flock(dir_fd, fcntl.LOCK_UN)
 
 
 def read_host_token(company_dir: pathlib.Path) -> str:
@@ -595,18 +598,15 @@ def narrow_task_mode(raw: str) -> TaskMode:
 
 
 def _scrub_windowed_chunk(scrubber: SecretScrubber, prefix: str, core: str, suffix: str) -> str:
-    scrub_core = scrubber.scrub_text(core)
     if not core:
         return ""
+    scrub_core = scrubber.scrub_text(core)
     scrub_pre = scrubber.scrub_text(prefix)
     scrub_suf = scrubber.scrub_text(suffix)
     if scrubber.scrub_text(prefix + core + suffix) == scrub_pre + scrub_core + scrub_suf:
         return scrub_core
-    # Secret crosses a chunk boundary: fail closed on the boundary-crossing slice!
-    if len(core) <= 2 * _LOG_SCRUB_MARGIN:
-        return "[REDACTED]"
-    mid = core[_LOG_SCRUB_MARGIN:-_LOG_SCRUB_MARGIN]
-    return f"[REDACTED]{scrubber.scrub_text(mid)}[REDACTED]"
+    # Secret crosses a chunk boundary: fail closed on the entire affected chunk.
+    return "[REDACTED]"
 
 
 def _open_logs_dir_fd(company_dir: pathlib.Path) -> int | None:

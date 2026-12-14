@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import stat
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -21,6 +22,7 @@ from sourdough.interface.http_common import (
     is_loopback_host,
     is_loopback_origin,
     read_host_token,
+    read_session_log_bounded,
 )
 from sourdough.interface.http_worker import build_worker_plane_app
 from sourdough.kernel.clock import FixedClock, now_utc_str
@@ -75,12 +77,15 @@ def test_http_common_tokens_loopback_parsers_and_event_hub(tmp_path: pathlib.Pat
     assert not missing.exists()
 
     tok_dir = tmp_path / "co"
-    t1 = ensure_host_token(tok_dir)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: ensure_host_token(tok_dir), range(16)))
+    t1 = results[0]
     assert len(t1) == 64
+    assert all(tok == t1 for tok in results)
     assert read_host_token(tok_dir) == t1
-    assert ensure_host_token(tok_dir) == t1
-    mode = stat.S_IMODE((tok_dir / "host.token").stat().st_mode)
-    assert mode == 0o600
+    st = (tok_dir / "host.token").stat()
+    assert stat.S_IMODE(st.st_mode) == 0o600
+    assert st.st_nlink == 1
 
     (tok_dir / "host.token").chmod(0o644)
     with pytest.raises(ForbiddenError):
@@ -213,6 +218,16 @@ async def test_worker_plane_isolation_auth_mcp_and_llm_proxy_guards(
                     json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
                 )
             ).status_code == 401
+
+        # Long (>1024-char) secret crossing a log chunk boundary fails closed across entire chunk.
+        long_secret = "tok-" + ("Z" * 1600) + "-end"
+        scrubber.register(long_secret)
+        (tmp_path / "logs").mkdir(exist_ok=True)
+        (tmp_path / "logs" / "ses_w.jsonl").write_text(
+            f"head-{long_secret}-tail\n", encoding="utf-8"
+        )
+        chunk = read_session_log_bounded(svc, session_id="ses_w", offset=10, limit=1400)
+        assert chunk["content"] == "[REDACTED]"
     finally:
         gw.close()
         db.close()
