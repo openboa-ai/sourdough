@@ -14,6 +14,7 @@ Each protocol has **one** authoritative statically typed **Quint** model (`specs
 | Protocol | Live Implementation | Single-Source Quint Spec | Live MBT Harness |
 |---|---|---|---|
 | **OutboundGateway** (financial reservation, cross-month rollover, `UNKNOWN` circuit stop, `0ms` Pause, crash recovery, founder reconciliation) | `src/sourdough/company/outbound.py`, `src/sourdough/company/proposals.py` | `outbound_gateway.qnt` | `tests/company/test_outbound_formal_mbt.py` |
+| **MergeGate** (3-phase SQLite + bare Git publish, `expected_update_seq` freshness, `gated_merge` SHA pinning, `start == recover` convergence, `0ms` Pause barrier, idempotent 1-click `[Undo]`) | `src/sourdough/company/merge_gate.py`, `src/sourdough/company/proposals.py`, `src/sourdough/company/scheduler.py` | `merge_gate.qnt` | `tests/company/test_merge_gate_formal_mbt.py` |
 
 ## Running Locally
 
