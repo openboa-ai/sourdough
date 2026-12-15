@@ -18,7 +18,7 @@ Sourdough owns strictly the **agent-native Company OS seam** and its **external 
 | **Workers, Containment & MCP** | `platform/` · `company/` | [Native Harnesses, Containment, LLM Proxy & MCP Tools](runtime/workers-and-mcp.md) |
 | **Security & Outbound Gateway** | `platform/` · `company/` | [Trust Boundaries, Secrets, Outbound Gateway & Policy](security/boundaries-and-gateway.md) |
 | **Company OS** *(Unique 0->1)* | `company/` (L2) | [Operating Model, Merge Gate, Autonomy & Human Experience](company-os/operating-model.md) |
-| **Interface & Verification** | `api/` (L3) · CI | [Headless API, CLI & Deployment Profiles](reference/api-and-cli.md) · [Verification, Measurement & Engineering Workflow](reference/verification.md) · [AI-Native SDLC](sdlc.md) |
+| **Interface & Verification** | `api/` (L3) · CI | [Headless API, CLI & Deployment Profiles](reference/api-and-cli.md) · [Verification, Measurement & Engineering Workflow](reference/verification.md) |
 | **Active RFCs** | Pre-merge only | [Proposed RFCs](rfcs/README.md) |
 
 ---
