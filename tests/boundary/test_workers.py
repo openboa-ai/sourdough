@@ -821,3 +821,29 @@ async def test_worker_oci_staging_path_proxy_url_validation_and_multiline_pem_sc
     assert acc2.input_tokens == 120
     assert acc2.output_tokens == 30
     assert "turn.completed" not in "".join(unterm_buf)
+
+    # Regression: a registered secret crossing or exceeding the 4,000-char summary cutoff is
+    # scrubbed BEFORE truncation so no partial secret prefix survives in sessions.summary.
+    boundary_secret = "BOUNDARY_SECRET_" + ("Z" * 80)
+    huge_secret = "HUGE_SECRET_" + ("Q" * 4500)
+    sec_scrubber = SecretScrubber((boundary_secret, huge_secret))
+    stateless_scrub, _ = _session_scrubbers(sec_scrubber, c_req)
+    acc3 = _UsageAccumulator(
+        "codex", model="gpt-5.6-luna", rate_cards={}, summary_scrub=stateless_scrub
+    )
+    acc3.ingest_line(
+        json.dumps(
+            {
+                "type": "item.completed",
+                "item": {"type": "agent_message", "text": ("A" * 3980) + boundary_secret},
+            }
+        )
+    )
+    assert "BOUNDARY_SECRET_" not in acc3.last_summary
+    acc3.ingest_line(
+        json.dumps(
+            {"type": "item.completed", "item": {"type": "agent_message", "text": huge_secret}}
+        )
+    )
+    assert "HUGE_SECRET_" not in acc3.last_summary
+    assert "[REDACTED:secret]" in acc3.last_summary

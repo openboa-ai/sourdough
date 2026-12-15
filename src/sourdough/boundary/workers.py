@@ -234,12 +234,14 @@ class _UsageAccumulator:
         *,
         model: str = "",
         rate_cards: Mapping[str, ModelRate] | None = None,
+        summary_scrub: Callable[[str], str] | None = None,
     ) -> None:
         self.harness = harness
         self._model = model
         self._rate_cards: Mapping[str, ModelRate] = (
             rate_cards if rate_cards is not None else DEFAULT_MODEL_RATES
         )
+        self._summary_scrub = summary_scrub
         self.input_tokens = 0
         self.cached_tokens = 0
         self.cache_creation_tokens = 0
@@ -355,30 +357,39 @@ class _UsageAccumulator:
                 self._apply_usage(msg_u, msg_id=msg_id)
         self._extract_summary(evt)
 
+    def _set_summary(self, raw_text: str) -> None:
+        clean = self._summary_scrub(raw_text) if self._summary_scrub is not None else raw_text
+        stripped = clean.strip()
+        if stripped:
+            self.last_summary = stripped[:4000]
+
     def _ingest_assistant_message(self, evt: dict[str, object]) -> None:
         top_content = evt.get("content")
         if not isinstance(top_content, str):
             return
         if evt.get("delta") is True:
-            if sum(len(p) for p in self._delta_parts) < 4096:
-                self._delta_parts.append(top_content)
-            combined = "".join(self._delta_parts).strip()
-            if combined:
-                self.last_summary = combined[:4000]
+            piece = (
+                self._summary_scrub(top_content)
+                if (self._summary_scrub is not None and len(top_content) > 65_536)
+                else top_content
+            )
+            if sum(len(p) for p in self._delta_parts) < 65_536:
+                self._delta_parts.append(piece)
+            self._set_summary("".join(self._delta_parts))
         elif top_content.strip():
             self._delta_parts.clear()
-            self.last_summary = top_content.strip()[:4000]
+            self._set_summary(top_content)
 
     def _extract_summary(self, evt: dict[str, object]) -> None:
         item = evt.get("item")
         if isinstance(item, dict) and item.get("type") == "agent_message":
             text = item.get("text")
             if isinstance(text, str) and text.strip():
-                self.last_summary = text.strip()[:4000]
+                self._set_summary(text)
                 return
         res_val = evt.get("result")
         if isinstance(res_val, str) and res_val.strip():
-            self.last_summary = res_val.strip()[:4000]
+            self._set_summary(res_val)
             return
         if evt.get("type") == "message" and evt.get("role") == "assistant":
             self._ingest_assistant_message(evt)
@@ -388,7 +399,7 @@ class _UsageAccumulator:
         if isinstance(msg, dict):
             content = msg.get("content")
             if isinstance(content, str) and content.strip():
-                self.last_summary = content.strip()[:4000]
+                self._set_summary(content)
 
 
 def _write_temp_json_0600(payload: dict[str, object]) -> pathlib.Path:
@@ -902,7 +913,12 @@ class SubprocessHarnessWorker:
             return pre
         temp_files: list[pathlib.Path] = []
         temp_dirs: list[pathlib.Path] = []
-        acc = _UsageAccumulator(request.harness, model=request.model, rate_cards=self._rate_cards)
+        acc = _UsageAccumulator(
+            request.harness,
+            model=request.model,
+            rate_cards=self._rate_cards,
+            summary_scrub=scrub,
+        )
         proc: asyncio.subprocess.Process | None = None
         cname: str | None = None
         timed_out = False
