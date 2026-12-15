@@ -215,6 +215,7 @@ class _UsageAccumulator:
         "_model",
         "_rate_cards",
         "_saw_request_usage",
+        "_summary_scrub",
         "cache_creation_1h_tokens",
         "cache_creation_tokens",
         "cached_tokens",
