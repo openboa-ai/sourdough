@@ -4,7 +4,7 @@ Every capability in Sourdough is headless-first: one `sourdough-server` instance
 
 ---
 
-## 1. Headless HTTP & SSE API (`interface/http_control.py` & `interface/http_worker.py`)
+## 1. Headless HTTP & SSE API (`api/control.py` & `api/worker.py`)
 
 Sourdough runs **two isolated HTTP listeners**:
 1. **Control Plane Listener (`127.0.0.1:<port>` ONLY):** Serves `/healthz`, `/api/v1/*`, and `/api/v1/events`. Every `/api/v1/*` route enforces `Authorization: Bearer <host.token>` and strict loopback `Host` header validation. Errors return `{"error": {"code": "...", "message": "...", "detail": {...}}}`.
@@ -21,7 +21,7 @@ Sourdough runs **two isolated HTTP listeners**:
 
 ---
 
-## 2. CLI Reference (`interface/cli.py`)
+## 2. CLI Reference (`cli.py`)
 
 `sourdough` provides full parity with `/api/v1` over loopback HTTP (`host.token` read automatically from `<company_dir>/host.token`):
 

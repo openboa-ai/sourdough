@@ -4,7 +4,7 @@ Sourdough never reimplements an agent harness (file editing loops, bash runners,
 
 ---
 
-## 1. `WorkerPort` Adapters (`boundary/workers.py`)
+## 1. `WorkerPort` Adapters (`platform/workers.py`)
 
 Every `Session` invokes one `WorkerPort` implementation inside its standalone clone (`clones/<session_id>/`) with a stripped environment containing zero company secrets and two distinct per-session CSPRNG ephemeral Bearer tokens (`SOURDOUGH_MCP_TOKEN` for `/mcp`; `SOURDOUGH_LLM_TOKEN` for `/llm-proxy/*` in BYOK mode—both revoked in `0ms` on session exit or `Company Pause`):
 
@@ -33,7 +33,7 @@ Sourdough separates production containment from zero-API-key local developer con
 
 ---
 
-## 3. Streamable HTTP Company OS MCP Surface (`/mcp`, `os/mcp_tools.py`)
+## 3. Streamable HTTP Company OS MCP Surface (`/mcp`, `company/mcp_tools.py`)
 
 The Worker Plane Listener mounts `POST /mcp` (Streamable HTTP JSON-RPC 2.0). Every call validates `Authorization: Bearer <mcp_token>` against the active session registry (revoked in `0ms` on session exit, terminal/blocked task transition, or `Company Pause`), enforces mode-based tool visibility server-side, and rejects any mutating tool with `409 task_not_running` unless `tasks.status == 'running'`:
 

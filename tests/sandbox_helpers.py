@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING
 
-from sourdough.kernel.types import SandboxCommandResult
+from sourdough.domain.types import SandboxCommandResult
 
 if TYPE_CHECKING:
     import pathlib

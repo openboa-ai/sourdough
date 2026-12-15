@@ -13,12 +13,12 @@ Sourdough owns strictly the **agent-native Company OS seam** and its **external 
 
 | Domain | Owning Layer | Authoritative Specification |
 |---|---|---|
-| **Architecture & Vocabulary** | `kernel/` (L0) | [System Architecture](architecture/system.md) · [Glossary & Naming Canon](architecture/glossary.md) |
-| **Storage & Git Workspace** | `boundary/` (L1) | [Sovereign Node, SQLite WAL Schema & Git Workspace](platform/storage.md) |
-| **Workers, Containment & MCP** | `boundary/` · `os/` | [Native Harnesses, Containment, LLM Proxy & MCP Tools](runtime/workers-and-mcp.md) |
-| **Security & Outbound Gateway** | `boundary/` · `os/` | [Trust Boundaries, Secrets, Outbound Gateway & Policy](security/boundaries-and-gateway.md) |
-| **Company OS** *(Unique 0->1)* | `os/` (L2) | [Operating Model, Merge Gate, Autonomy & Human Experience](company-os/operating-model.md) |
-| **Interface & Verification** | `interface/` (L3) · CI | [Headless API, CLI & Deployment Profiles](reference/api-and-cli.md) · [Verification, Measurement & Engineering Workflow](reference/verification.md) |
+| **Architecture & Vocabulary** | `domain/` (L0) | [System Architecture](architecture/system.md) · [Glossary & Naming Canon](architecture/glossary.md) |
+| **Storage & Git Workspace** | `platform/` (L1) | [Sovereign Node, SQLite WAL Schema & Git Workspace](platform/storage.md) |
+| **Workers, Containment & MCP** | `platform/` · `company/` | [Native Harnesses, Containment, LLM Proxy & MCP Tools](runtime/workers-and-mcp.md) |
+| **Security & Outbound Gateway** | `platform/` · `company/` | [Trust Boundaries, Secrets, Outbound Gateway & Policy](security/boundaries-and-gateway.md) |
+| **Company OS** *(Unique 0->1)* | `company/` (L2) | [Operating Model, Merge Gate, Autonomy & Human Experience](company-os/operating-model.md) |
+| **Interface & Verification** | `api/` (L3) · CI | [Headless API, CLI & Deployment Profiles](reference/api-and-cli.md) · [Verification, Measurement & Engineering Workflow](reference/verification.md) |
 | **Active RFCs** | Pre-merge only | [Proposed RFCs](rfcs/README.md) |
 
 ---

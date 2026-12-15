@@ -14,7 +14,7 @@ Real organizational autonomy is only possible where hard boundaries execute dete
 
 ---
 
-## 2. Server-Only `SecretStore` & `SecretScrubber` (`boundary/secrets.py`)
+## 2. Server-Only `SecretStore` & `SecretScrubber` (`platform/secrets.py`)
 
 - **`LocalAesGcmSecretStore`:** Stores secret payloads inside `<company_dir>/vault.enc` encrypted with AES-256-GCM using a `0600` per-company 256-bit key (`vault.key`). SQLite `secrets` stores only metadata (`secret_id`, `slug`, `scope`: `connector | llm_provider`, `version`, `status`)—plaintext never enters SQLite, Git, worker environments, or prompts.
 - **Scope Separation, Rotation & Revocation:** `OutboundGateway` accepts only `scope = 'connector'` secrets; `LlmBudgetProxy` accepts only `scope = 'llm_provider'` secrets. Calling `POST /api/v1/secrets` with an existing active `slug` rotates ciphertext atomically (`version += 1`). Revoking marks `status = 'revoked'` and deletes ciphertext immediately so queued or new calls fail closed.
@@ -22,7 +22,7 @@ Real organizational autonomy is only possible where hard boundaries execute dete
 
 ---
 
-## 3. Single-Chokepoint `OutboundGateway` (`boundary/egress.py`)
+## 3. Single-Chokepoint `OutboundGateway` (`platform/egress.py`)
 
 Every external network call via `sourdough_external_call` (`standard` and `blind_research` modes only—strictly forbidden in `review` mode) routes through `OutboundGateway`:
 
@@ -45,7 +45,7 @@ Every external network call via `sourdough_external_call` (`standard` and `blind
 
 ## 4. Deterministic `Policy`, Exact Integer `Budget` & 4 Human Stops
 
-All policy decisions run synchronously in pure code (`kernel/policy.py`) backed by SQLite `company.policy_json` and `budget_windows`:
+All policy decisions run synchronously in pure code (`domain/policy.py`) backed by SQLite `company.policy_json` and `budget_windows`:
 
 - **Hard Spend Ceilings:** Exact integer `company_daily`, `company_monthly`, and `agent_daily` operating limits (`spent_micros`) plus monthly autonomous financial ceiling (`financial_committed_micros`). Breaching an operating ceiling blocks new sessions and records a deduplicated `Finding`.
 - **The 4 Irreducible Human Stops (`proposals`):**

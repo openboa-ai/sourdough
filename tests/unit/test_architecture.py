@@ -8,7 +8,7 @@ import pathlib
 import re
 import tokenize
 
-from sourdough.kernel.ids import ENTITY_PREFIXES
+from sourdough.domain.ids import ENTITY_PREFIXES
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC_ROOT = REPO_ROOT / "src" / "sourdough"
@@ -17,18 +17,20 @@ SCRIPTS_ROOT = REPO_ROOT / "scripts"
 DEPLOY_ROOT = REPO_ROOT / "deploy"
 
 LAYER_ORDER: dict[str, int] = {
-    "kernel": 0,
-    "boundary": 1,
-    "os": 2,
-    "interface": 3,
+    "domain": 0,
+    "platform": 1,
+    "company": 2,
+    "api": 3,
+    "server": 3,
+    "cli": 3,
 }
 
-PURE_CORE_LAYERS: frozenset[str] = frozenset({"kernel", "os"})
+PURE_CORE_LAYERS: frozenset[str] = frozenset({"domain", "company"})
 
 CLOCK_EXEMPT_FILES: frozenset[pathlib.Path] = frozenset(
     {
-        SRC_ROOT / "kernel" / "clock.py",
-        SRC_ROOT / "kernel" / "ids.py",
+        SRC_ROOT / "domain" / "clock.py",
+        SRC_ROOT / "domain" / "ids.py",
     }
 )
 
@@ -187,13 +189,13 @@ def _check_layer_import(py_file: pathlib.Path, src_layer: str, lineno: int, mod:
     if tgt_layer not in LAYER_ORDER:
         return (
             f"{_rel(py_file)}:{lineno}: [Principle #1] unknown target layer '{tgt_layer}' ({mod}) "
-            "-> HOW TO FIX: Use the 4-layer DAG (kernel/boundary/os/interface)."
+            "-> HOW TO FIX: Use the 4-layer DAG (domain/platform/company/api + root cli/server)."
         )
     if LAYER_ORDER[tgt_layer] > LAYER_ORDER[src_layer]:
         return (
             f"{_rel(py_file)}:{lineno}: [Principle #1] upward import from '{src_layer}' to "
             f"'{tgt_layer}' ({mod}) -> HOW TO FIX: Depend strictly downward "
-            "(interface -> os -> boundary -> kernel)."
+            "(api|server|cli -> company -> platform -> domain)."
         )
     return None
 
@@ -206,7 +208,8 @@ def test_four_layer_acyclic_dag() -> None:
         if src_layer not in LAYER_ORDER and src_layer != "__init__":
             violations.append(
                 f"{_rel(py_file)}:1: [Principle #1] unregistered top-level layer '{src_layer}' "
-                "-> HOW TO FIX: Place modules inside kernel/, boundary/, os/, or interface/."
+                "-> HOW TO FIX: Place modules inside domain/, platform/, company/, api/, "
+                "or root cli.py/server.py."
             )
             continue
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
@@ -216,23 +219,25 @@ def test_four_layer_acyclic_dag() -> None:
                 violations.append(err)
     assert violations == [], "\n".join(violations)
     # Self-test upward, relative, and bare-import rejection.
-    dummy = SRC_ROOT / "kernel" / "fake.py"
+    dummy = SRC_ROOT / "domain" / "fake.py"
     for src_l, mod in (
-        ("kernel", "sourdough.boundary.db"),
-        ("boundary", "sourdough.os.company"),
-        ("os", "sourdough.interface.http_control"),
-        ("__init__", "sourdough.kernel.ids"),
-        ("kernel", "sourdough"),
-        ("kernel", "<relative:1:ids>"),
+        ("domain", "sourdough.platform.db"),
+        ("platform", "sourdough.company.company"),
+        ("company", "sourdough.api.control"),
+        ("company", "sourdough.server"),
+        ("company", "sourdough.cli"),
+        ("__init__", "sourdough.domain.ids"),
+        ("domain", "sourdough"),
+        ("domain", "<relative:1:ids>"),
     ):
         assert _check_layer_import(dummy, src_l, 1, mod) is not None
-    assert _check_layer_import(dummy, "boundary", 1, "sourdough.kernel.ids") is None
+    assert _check_layer_import(dummy, "platform", 1, "sourdough.domain.ids") is None
 
 
-def test_sqlite_driver_confined_to_boundary_db() -> None:
-    """Confine `sqlite3`/`_sqlite3` imports strictly to `boundary/db.py`."""
+def test_sqlite_driver_confined_to_platform_db() -> None:
+    """Confine `sqlite3`/`_sqlite3` imports strictly to `platform/db.py`."""
     violations: list[str] = []
-    allowed_db = SRC_ROOT / "boundary" / "db.py"
+    allowed_db = SRC_ROOT / "platform" / "db.py"
     for py_file in _iter_py_files(SRC_ROOT):
         if py_file == allowed_db:
             continue
@@ -241,7 +246,7 @@ def test_sqlite_driver_confined_to_boundary_db() -> None:
             if mod in {"sqlite3", "_sqlite3"} or mod.startswith(("sqlite3.", "_sqlite3.")):
                 violations.append(
                     f"{_rel(py_file)}:{lineno}: [Principle #4] direct sqlite3 import outside "
-                    "boundary/db.py -> HOW TO FIX: Route SQL via CompanyDatabase handles."
+                    "platform/db.py -> HOW TO FIX: Route SQL via CompanyDatabase handles."
                 )
     assert violations == [], "\n".join(violations)
 
@@ -458,9 +463,9 @@ def test_zero_mutable_module_globals_in_src() -> None:
 
 
 def test_glossary_and_schema_parity() -> None:
-    """Verify exact 11-prefix `kernel/ids.py` and 12-table `boundary/schema.sql` parity."""
+    """Verify exact 11-prefix `domain/ids.py` and 12-table `platform/schema.sql` parity."""
     assert dict(ENTITY_PREFIXES) == EXPECTED_GLOSSARY_PREFIXES
-    schema_text = (SRC_ROOT / "boundary" / "schema.sql").read_text(encoding="utf-8")
+    schema_text = (SRC_ROOT / "platform" / "schema.sql").read_text(encoding="utf-8")
     tables = {m.group(1).lower() for m in _CREATE_TABLE_RE.finditer(schema_text)}
     assert tables == EXPECTED_SCHEMA_TABLES
 
@@ -573,40 +578,48 @@ def test_zero_intra_layer_import_cycles() -> None:
 
 def test_import_cycle_guard_catches_both_import_forms() -> None:
     """Self-test intra-layer cycle guard on both `from pkg.mod import x` and `from pkg import m`."""
-    known = frozenset({"sourdough.os.a", "sourdough.os.b"})
+    known = frozenset({"sourdough.company.a", "sourdough.company.b"})
     direct_graph = {
-        "sourdough.os.a": _extract_module_deps(ast.parse("from sourdough.os.b import foo"), known),
-        "sourdough.os.b": _extract_module_deps(ast.parse("from sourdough.os.a import bar"), known),
+        "sourdough.company.a": _extract_module_deps(
+            ast.parse("from sourdough.company.b import foo"), known
+        ),
+        "sourdough.company.b": _extract_module_deps(
+            ast.parse("from sourdough.company.a import bar"), known
+        ),
     }
-    assert _find_import_cycles(direct_graph) == [["sourdough.os.a", "sourdough.os.b"]]
+    assert _find_import_cycles(direct_graph) == [["sourdough.company.a", "sourdough.company.b"]]
     submod_graph = {
-        "sourdough.os.a": _extract_module_deps(ast.parse("from sourdough.os import b"), known),
-        "sourdough.os.b": _extract_module_deps(ast.parse("from sourdough.os import a"), known),
+        "sourdough.company.a": _extract_module_deps(
+            ast.parse("from sourdough.company import b"), known
+        ),
+        "sourdough.company.b": _extract_module_deps(
+            ast.parse("from sourdough.company import a"), known
+        ),
     }
-    assert _find_import_cycles(submod_graph) == [["sourdough.os.a", "sourdough.os.b"]]
+    assert _find_import_cycles(submod_graph) == [["sourdough.company.a", "sourdough.company.b"]]
 
 
-def _check_subprocess_import(node: ast.Import, *, rel_path: str, in_boundary: bool) -> list[str]:
+def _check_subprocess_import(node: ast.Import, *, rel_path: str, in_platform: bool) -> list[str]:
     violations: list[str] = []
     for alias in node.names:
         mod = alias.name
         if mod == "pty" or mod.startswith("pty."):
             violations.append(
                 f"{rel_path}:{node.lineno}: [Principle #4] disallowed `{mod}` import "
-                "-> HOW TO FIX: Use argv-list `create_subprocess_exec` inside boundary/."
+                "-> HOW TO FIX: Use argv-list `create_subprocess_exec` inside platform/."
             )
-        elif not in_boundary and (
+        elif not in_platform and (
             mod in {"subprocess", "asyncio.subprocess"} or mod.startswith("subprocess.")
         ):
             violations.append(
                 f"{rel_path}:{node.lineno}: [Principle #4] `{mod}` import outside "
-                "boundary/ -> HOW TO FIX: Confine host subprocess execution to boundary/."
+                "platform/ -> HOW TO FIX: Confine host subprocess execution to platform/."
             )
     return violations
 
 
 def _check_subprocess_import_from(
-    node: ast.ImportFrom, *, rel_path: str, in_boundary: bool
+    node: ast.ImportFrom, *, rel_path: str, in_platform: bool
 ) -> list[str]:
     mod = node.module
     if not mod:
@@ -615,14 +628,14 @@ def _check_subprocess_import_from(
     if mod == "pty" or mod.startswith("pty."):
         violations.append(
             f"{rel_path}:{node.lineno}: [Principle #4] disallowed `{mod}` import "
-            "-> HOW TO FIX: Use argv-list `create_subprocess_exec` inside boundary/."
+            "-> HOW TO FIX: Use argv-list `create_subprocess_exec` inside platform/."
         )
-    elif not in_boundary and (
+    elif not in_platform and (
         mod in {"subprocess", "asyncio.subprocess"} or mod.startswith("subprocess.")
     ):
         violations.append(
-            f"{rel_path}:{node.lineno}: [Principle #4] `{mod}` import outside boundary/ "
-            "-> HOW TO FIX: Confine host subprocess execution strictly to boundary/."
+            f"{rel_path}:{node.lineno}: [Principle #4] `{mod}` import outside platform/ "
+            "-> HOW TO FIX: Confine host subprocess execution strictly to platform/."
         )
     for alias in node.names:
         name = alias.name
@@ -632,35 +645,35 @@ def _check_subprocess_import_from(
             violations.append(
                 f"{rel_path}:{node.lineno}: [Principle #4] disallowed import "
                 f"`from {mod} import {name}` -> HOW TO FIX: Use argv-list "
-                "`create_subprocess_exec` inside boundary/."
+                "`create_subprocess_exec` inside platform/."
             )
         elif (
-            not in_boundary
+            not in_platform
             and mod == "asyncio"
             and name in {"create_subprocess_exec", "subprocess"}
         ):
             violations.append(
                 f"{rel_path}:{node.lineno}: [Principle #4] `asyncio.{name}` "
-                "outside boundary/ -> HOW TO FIX: Confine subprocesses to boundary/."
+                "outside platform/ -> HOW TO FIX: Confine subprocesses to platform/."
             )
     return violations
 
 
-def _check_subprocess_imports(tree: ast.AST, *, rel_path: str, in_boundary: bool) -> list[str]:
+def _check_subprocess_imports(tree: ast.AST, *, rel_path: str, in_platform: bool) -> list[str]:
     violations: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             violations.extend(
-                _check_subprocess_import(node, rel_path=rel_path, in_boundary=in_boundary)
+                _check_subprocess_import(node, rel_path=rel_path, in_platform=in_platform)
             )
         elif isinstance(node, ast.ImportFrom):
             violations.extend(
-                _check_subprocess_import_from(node, rel_path=rel_path, in_boundary=in_boundary)
+                _check_subprocess_import_from(node, rel_path=rel_path, in_platform=in_platform)
             )
     return violations
 
 
-def _check_subprocess_call(node: ast.Call, *, rel_path: str, in_boundary: bool) -> list[str]:
+def _check_subprocess_call(node: ast.Call, *, rel_path: str, in_platform: bool) -> list[str]:
     violations: list[str] = []
     func = node.func
     attr = (
@@ -671,7 +684,7 @@ def _check_subprocess_call(node: ast.Call, *, rel_path: str, in_boundary: bool) 
     if attr in _BANNED_SHELL_EXEC_ATTRS or attr in _BANNED_PROCESS_EXEC_ATTRS:
         violations.append(
             f"{rel_path}:{node.lineno}: [Principle #4] disallowed process/shell call `{attr}()` "
-            "-> HOW TO FIX: Use argv-list `create_subprocess_exec` inside boundary/."
+            "-> HOW TO FIX: Use argv-list `create_subprocess_exec` inside platform/."
         )
     elif (
         isinstance(func, ast.Attribute)
@@ -681,12 +694,12 @@ def _check_subprocess_call(node: ast.Call, *, rel_path: str, in_boundary: bool) 
     ):
         violations.append(
             f"{rel_path}:{node.lineno}: [Principle #4] `pty.spawn()` call "
-            "-> HOW TO FIX: Use argv-list `create_subprocess_exec` inside boundary/."
+            "-> HOW TO FIX: Use argv-list `create_subprocess_exec` inside platform/."
         )
-    elif not in_boundary and attr in _BOUNDARY_ONLY_SUBPROCESS_ATTRS:
+    elif not in_platform and attr in _BOUNDARY_ONLY_SUBPROCESS_ATTRS:
         violations.append(
-            f"{rel_path}:{node.lineno}: [Principle #4] `{attr}()` outside boundary/ "
-            "-> HOW TO FIX: Confine host subprocess execution strictly to boundary/."
+            f"{rel_path}:{node.lineno}: [Principle #4] `{attr}()` outside platform/ "
+            "-> HOW TO FIX: Confine host subprocess execution strictly to platform/."
         )
     violations.extend(
         f"{rel_path}:{node.lineno}: [Principle #4] non-False `shell=` subprocess argument "
@@ -698,25 +711,25 @@ def _check_subprocess_call(node: ast.Call, *, rel_path: str, in_boundary: bool) 
     return violations
 
 
-def _find_subprocess_violations(tree: ast.AST, *, rel_path: str, in_boundary: bool) -> list[str]:
-    violations = _check_subprocess_imports(tree, rel_path=rel_path, in_boundary=in_boundary)
+def _find_subprocess_violations(tree: ast.AST, *, rel_path: str, in_platform: bool) -> list[str]:
+    violations = _check_subprocess_imports(tree, rel_path=rel_path, in_platform=in_platform)
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             violations.extend(
-                _check_subprocess_call(node, rel_path=rel_path, in_boundary=in_boundary)
+                _check_subprocess_call(node, rel_path=rel_path, in_platform=in_platform)
             )
     return violations
 
 
-def test_subprocess_confined_to_boundary_and_no_shell_true() -> None:
-    """Confine host subprocess spawning strictly to `boundary/` with zero shell execution."""
+def test_subprocess_confined_to_platform_and_no_shell_true() -> None:
+    """Confine host subprocess spawning strictly to `platform/` with zero shell execution."""
     violations: list[str] = []
-    boundary_dir = SRC_ROOT / "boundary"
+    platform_dir = SRC_ROOT / "platform"
     for py_file in _iter_py_files(SRC_ROOT):
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         violations.extend(
             _find_subprocess_violations(
-                tree, rel_path=_rel(py_file), in_boundary=(boundary_dir in py_file.parents)
+                tree, rel_path=_rel(py_file), in_platform=(platform_dir in py_file.parents)
             )
         )
     assert violations == [], "\n".join(violations)
@@ -727,58 +740,62 @@ def test_subprocess_guard_catches_violations() -> None:
     bad_cases: tuple[tuple[str, str, bool], ...] = (
         (
             "import subprocess\nsubprocess.run(['echo', 'ok'])",
-            "src/sourdough/interface/cli.py",
+            "src/sourdough/cli.py",
             False,
         ),
-        ("import asyncio\nasyncio.create_subprocess_exec('codex')", "src/sourdough/os/x.py", False),
+        (
+            "import asyncio\nasyncio.create_subprocess_exec('codex')",
+            "src/sourdough/company/x.py",
+            False,
+        ),
         (
             "from asyncio import create_subprocess_exec as cse\ncse('codex')",
-            "src/sourdough/os/x.py",
+            "src/sourdough/company/x.py",
             False,
         ),
-        ("import asyncio.subprocess", "src/sourdough/os/x.py", False),
+        ("import asyncio.subprocess", "src/sourdough/company/x.py", False),
         (
             "from asyncio import create_subprocess_shell as css\ncss('sh')",
-            "src/sourdough/boundary/x.py",
+            "src/sourdough/platform/x.py",
             True,
         ),
-        ("from os import system as run_sh\nrun_sh('id')", "src/sourdough/boundary/x.py", True),
-        ("from os import popen as p\np('id')", "src/sourdough/boundary/x.py", True),
-        ("loop.subprocess_exec(proto, 'codex')", "src/sourdough/os/x.py", False),
-        ("loop.subprocess_shell(proto, 'sh')", "src/sourdough/boundary/x.py", True),
-        ("os.posix_spawn('/bin/sh', ['sh'], {})", "src/sourdough/boundary/x.py", True),
-        ("import pty\npty.spawn('/bin/sh')", "src/sourdough/boundary/x.py", True),
+        ("from os import system as run_sh\nrun_sh('id')", "src/sourdough/platform/x.py", True),
+        ("from os import popen as p\np('id')", "src/sourdough/platform/x.py", True),
+        ("loop.subprocess_exec(proto, 'codex')", "src/sourdough/company/x.py", False),
+        ("loop.subprocess_shell(proto, 'sh')", "src/sourdough/platform/x.py", True),
+        ("os.posix_spawn('/bin/sh', ['sh'], {})", "src/sourdough/platform/x.py", True),
+        ("import pty\npty.spawn('/bin/sh')", "src/sourdough/platform/x.py", True),
         (
             "import subprocess\nsubprocess.run('ls', shell=True)",
-            "src/sourdough/boundary/x.py",
+            "src/sourdough/platform/x.py",
             True,
         ),
-        ("import subprocess\nsubprocess.run('ls', shell=1)", "src/sourdough/boundary/x.py", True),
+        ("import subprocess\nsubprocess.run('ls', shell=1)", "src/sourdough/platform/x.py", True),
         (
             "import subprocess\nsubprocess.run('ls', shell=flag)",
-            "src/sourdough/boundary/x.py",
+            "src/sourdough/platform/x.py",
             True,
         ),
     )
-    for code, rel_path, in_boundary in bad_cases:
+    for code, rel_path, in_platform in bad_cases:
         hits = _find_subprocess_violations(
-            ast.parse(code), rel_path=rel_path, in_boundary=in_boundary
+            ast.parse(code), rel_path=rel_path, in_platform=in_platform
         )
         assert hits, f"Expected violation for: {code!r}"
 
     assert (
         _find_subprocess_violations(
             ast.parse("import asyncio\nasyncio.create_subprocess_exec('codex')"),
-            rel_path="src/sourdough/boundary/workers.py",
-            in_boundary=True,
+            rel_path="src/sourdough/platform/workers.py",
+            in_platform=True,
         )
         == []
     )
     assert (
         _find_subprocess_violations(
             ast.parse("import subprocess\nsubprocess.run(['codex'], shell=False)"),
-            rel_path="src/sourdough/boundary/git_cli.py",
-            in_boundary=True,
+            rel_path="src/sourdough/platform/git_cli.py",
+            in_platform=True,
         )
         == []
     )

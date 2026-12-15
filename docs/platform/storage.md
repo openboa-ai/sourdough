@@ -22,7 +22,7 @@ One `sourdough-server` instance binds to **one physically self-contained company
 
 ---
 
-## 2. SQLite 3.45+ WAL Durability Contract (`boundary/db.py`)
+## 2. SQLite 3.45+ WAL Durability Contract (`platform/db.py`)
 
 - **Strict Connection Pragmas:** Every connection enables `PRAGMA foreign_keys = ON`, `PRAGMA recursive_triggers = ON`, `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = FULL`, and `PRAGMA busy_timeout = 5000`.
 - **Single-Writer Serialization:** Every mutating transaction opens with `BEGIN IMMEDIATE` under the company's exclusive `node.lock`. All external network, Git, `SecretStore`, `WorkerPort`, and `SandboxProvider` I/O executes strictly **outside** open SQLite transactions.
@@ -57,7 +57,7 @@ One `sourdough-server` instance binds to **one physically self-contained company
 
 ---
 
-## 4. Standard `git` CLI Workspace & Host-Staged Clone Isolation (`boundary/git_cli.py`)
+## 4. Standard `git` CLI Workspace & Host-Staged Clone Isolation (`platform/git_cli.py`)
 
 Sourdough standardizes directly on the host `git` CLI (`argv` lists, `shell=False`, explicit timeouts, zero embedded Git-library dependency) while **never trusting worker-writable `.git/` metadata**:
 

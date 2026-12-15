@@ -11,8 +11,8 @@ from typing import TYPE_CHECKING
 
 import httpx
 
-from sourdough.interface.server import SourdoughRuntime, build_runtime
-from sourdough.kernel.types import WorkerSessionRequest, WorkerSessionResult
+from sourdough.domain.types import WorkerSessionRequest, WorkerSessionResult
+from sourdough.server import SourdoughRuntime, build_runtime
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -480,8 +480,8 @@ async def _spawn_and_sigkill_running_session(company_dir: pathlib.Path) -> tuple
     script = """
 import asyncio, pathlib, sys
 import httpx
-from sourdough.interface.server import build_runtime
-from sourdough.kernel.types import WorkerSessionRequest, WorkerSessionResult
+from sourdough.server import build_runtime
+from sourdough.domain.types import WorkerSessionRequest, WorkerSessionResult
 
 async def main() -> None:
     cdir = pathlib.Path(sys.argv[1])
