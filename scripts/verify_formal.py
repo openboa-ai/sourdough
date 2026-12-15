@@ -76,6 +76,33 @@ QUINT_TARGETS: Final[tuple[QuintTarget, ...]] = (
         ),
         mbt_test="tests/company/test_outbound_formal_mbt.py",
     ),
+    QuintTarget(
+        name="merge_gate",
+        spec="merge_gate.qnt",
+        invariant="allInvariants",
+        observations=(
+            "reachedNormalMerged",
+            "reachedNormalStaleReject",
+            "reachedNormalPhaseACrashRecovery",
+            "reachedGatedPhaseACrashRecovery",
+            "reachedPhaseBCrashConvergence",
+            "reachedProtectedPhaseBCrashConvergence",
+            "reachedProtectedSecondRevisionMerged",
+            "reachedUndoCrashRecoverStep",
+            "reachedPostCrashUndoRetry",
+            "reachedIdempotentUndoReplay",
+            "reachedProtectedApprovedMerged",
+            "reachedStaleProposalRequeued",
+            "reachedProtectedRejectedCancelled",
+            "reachedWorkerReclaimActive",
+        ),
+        mutant_steps=(
+            "mutantStaleMergeStep",
+            "mutantDoubleRevertStep",
+            "mutantFakeDoneRecoveryStep",
+        ),
+        mbt_test="tests/company/test_merge_gate_formal_mbt.py",
+    ),
 )
 
 
