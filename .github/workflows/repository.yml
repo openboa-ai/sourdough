@@ -235,7 +235,7 @@ jobs:
           python -m ruff check src tests evals scripts
           python -m mypy --strict src tests evals scripts
           junit_report="${RUNNER_TEMP}/pytest-junit.xml"
-          python -m pytest -q --junitxml="$junit_report" tests
+          python -m pytest -q -m "not formal_mbt" --junitxml="$junit_report" tests
           python3 -I - "$junit_report" <<'PY'
           import sys, xml.etree.ElementTree as ET
           root = ET.parse(sys.argv[1]).getroot()
@@ -283,24 +283,51 @@ jobs:
     needs: naming
     if: ${{ needs.naming.outputs.run_python == 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
           persist-credentials: false
-      - name: Download and verify pinned tla2tools.jar
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+          cache: pip
+          cache-dependency-path: requirements-dev.lock
+      - name: Install locked Python dependencies and candidate package
         shell: bash
         run: |
           set -euo pipefail
-          jar="${RUNNER_TEMP}/tla2tools-v1.7.4.jar"
-          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 60 "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar" -o "$jar"
-          printf '%s  %s\n' "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88" "$jar" | sha256sum -c -
-      - name: Run TLA+ exhaustive BFS, coverage, and negative mutation gates
+          python -m pip install --require-hashes -r requirements-dev.lock
+          python -m pip install --no-build-isolation --no-deps .
+      - name: Download and verify pinned Quint CLI and Rust evaluator
         shell: bash
+        env:
+          QUINT_HOME: ${{ runner.temp }}/quint-home
         run: |
           set -euo pipefail
-          python3 -I scripts/verify_formal.py --tla-only --jar "${RUNNER_TEMP}/tla2tools-v1.7.4.jar"
+          quint_bin="${RUNNER_TEMP}/quint"
+          eval_tgz="${RUNNER_TEMP}/quint_evaluator.tar.gz"
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 \
+            "https://github.com/quint-co/quint/releases/download/v0.35.0/quint-linux-amd64" \
+            -o "$quint_bin"
+          printf '%s  %s\n' "97168714b661bda7383383f1104e1482d2fc5bda245ac8f49d292c17464c0b39" "$quint_bin" | sha256sum -c -
+          chmod +x "$quint_bin"
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 \
+            "https://github.com/quint-co/quint/releases/download/evaluator/v0.8.0/quint_evaluator-x86_64-unknown-linux-gnu.tar.gz" \
+            -o "$eval_tgz"
+          printf '%s  %s\n' "774020b648a887f511d040fd564a8223c62a996b80f8dc50ea24d8630235be51" "$eval_tgz" | sha256sum -c -
+          eval_dir="${QUINT_HOME}/rust-evaluator-v0.8.0"
+          mkdir -p "$eval_dir"
+          tar -xzf "$eval_tgz" -C "$eval_dir"
+          chmod +x "${eval_dir}/quint_evaluator"
+      - name: Run Quint design verification and ephemeral live MBT conformance
+        shell: bash
+        env:
+          QUINT_HOME: ${{ runner.temp }}/quint-home
+        run: |
+          set -euo pipefail
+          python scripts/verify_formal.py --all --quint "${RUNNER_TEMP}/quint"
 
   required:
     name: Required CI

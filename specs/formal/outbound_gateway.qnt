@@ -1,6 +1,6 @@
-// Typed Quint formal model for Sourdough's OutboundExecutor + ProposalService.
-// Matches OutboundGateway.tla 1:1 and emits deterministic ITF JSON traces with explicit
-// lastOp step metadata for direct Model-Based Testing against the live Python implementation.
+// Single-source Quint formal protocol model for Sourdough's OutboundExecutor + ProposalService.
+// Verified by scripts/verify_formal.py (50,000-sample Rust simulation, milestone observations,
+// negative mutants) and replayed live via ephemeral ITF traces in test_outbound_formal_mbt.py.
 module outbound_gateway {
   type ActionStatus =
     | SNone

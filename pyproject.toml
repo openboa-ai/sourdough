@@ -136,3 +136,6 @@ mypy_path = "src"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+markers = [
+    "formal_mbt: live Model-Based Conformance Tests driven by freshly exported Quint ITF traces",
+]

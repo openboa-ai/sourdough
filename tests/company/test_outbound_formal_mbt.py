@@ -5,11 +5,18 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import pathlib
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final
 
 import pytest
+from scripts.verify_formal import (
+    TRACES_ENV_VAR,
+    export_target_traces,
+    get_target,
+    trace_slot_names,
+)
 
 from sourdough.company.company import CompanyService
 from sourdough.company.connectors import ConnectorRegistry
@@ -19,19 +26,23 @@ from sourdough.company.proposals import ProposalService
 from sourdough.domain.clock import FixedClock, now_utc_str
 from sourdough.domain.errors import ConflictError
 from sourdough.domain.ids import Uuid7IdGenerator
-from sourdough.platform.containment import HostOsSandboxProvider
 from sourdough.platform.db import CompanyDatabase
 from sourdough.platform.egress import OutboundGateway, OutboundResponse
 from sourdough.platform.git_cli import GitWorkspace
 from sourdough.platform.secrets import LocalAesGcmSecretStore, SecretScrubber
+from tests.sandbox_helpers import LocalSubprocessSandbox
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from scripts.verify_formal import QuintTarget
+
     from sourdough.company.proposals import ReconcileOutcome
 
-REPO_ROOT: Final[pathlib.Path] = pathlib.Path(__file__).resolve().parents[2]
-TRACES_DIR: Final[pathlib.Path] = REPO_ROOT / "specs" / "formal" / "traces"
+pytestmark = pytest.mark.formal_mbt
+
+TARGET: Final[QuintTarget] = get_target("outbound_gateway")
+TRACE_SLOTS: Final[tuple[str, ...]] = trace_slot_names(TARGET)
 MICRO_UNIT: Final[int] = 1_000_000
 ACTION_COSTS: Final[tuple[tuple[str, int], ...]] = (("a1", 2 * MICRO_UNIT), ("a2", 3 * MICRO_UNIT))
 MONTH_KEYS: Final[tuple[tuple[str, str], ...]] = (("m1", "2026-06"), ("m2", "2026-07"))
@@ -144,10 +155,7 @@ class _OutboundMbtHarness:
             ids=self.ids,
         )
         ex = OutboundExecutor(company=comp, egress=gw)
-        mg = MergeGate(
-            company=comp,
-            sandbox=HostOsSandboxProvider(company_dir=self.tmp_path, is_production=False),
-        )
+        mg = MergeGate(company=comp, sandbox=LocalSubprocessSandbox())
         props = ProposalService(company=comp, merge_gate=mg, outbound=ex)
         return comp, ex, props
 
@@ -539,9 +547,6 @@ class _OutboundMbtHarness:
         self._orphaned_tasks.clear()
 
 
-ITF_FILES: Final[tuple[pathlib.Path, ...]] = tuple(
-    sorted(TRACES_DIR.glob("outbound_gateway_*.itf.json"))
-)
 EXPECTED_OP_KINDS: Final[frozenset[str]] = frozenset(
     {
         "agent_submit_auto",
@@ -561,11 +566,26 @@ EXPECTED_OP_KINDS: Final[frozenset[str]] = frozenset(
 )
 
 
-def test_outbound_gateway_itf_traces_cover_all_protocol_ops() -> None:
-    """Anti-gaming coverage guard: committed ITF traces must exercise all 13 protocol ops."""
+@pytest.fixture(scope="session")
+def outbound_traces(tmp_path_factory: pytest.TempPathFactory) -> dict[str, pathlib.Path]:
+    """Resolve freshly exported ITF traces from `verify_formal.py` or generate them on the fly."""
+    env_dir = os.environ.get(TRACES_ENV_VAR)
+    if env_dir:
+        base = pathlib.Path(env_dir)
+        traces = {slot: base / f"{TARGET.name}_{slot}.itf.json" for slot in TRACE_SLOTS}
+        missing = [slot for slot, path in traces.items() if not path.is_file()]
+        assert not missing, f"Missing exported ITF traces in {base}: {missing}"
+        return traces
+    return export_target_traces(TARGET, tmp_path_factory.mktemp("outbound_gateway_itf"))
+
+
+def test_outbound_gateway_itf_traces_cover_all_protocol_ops(
+    outbound_traces: dict[str, pathlib.Path],
+) -> None:
+    """Anti-gaming coverage guard: live exported ITF traces must exercise all 13 protocol ops."""
     seen_ops: set[str] = set()
     saw_approved_succeeded = False
-    for path in ITF_FILES:
+    for path in outbound_traces.values():
         states = json.loads(path.read_text(encoding="utf-8"))["states"]
         approved_targets: set[str] = set()
         for state in states[1:]:
@@ -581,12 +601,14 @@ def test_outbound_gateway_itf_traces_cover_all_protocol_ops() -> None:
     assert saw_approved_succeeded, "Expected at least one founder_approve_held -> complete_success"
 
 
-@pytest.mark.parametrize("trace_path", ITF_FILES, ids=[p.stem for p in ITF_FILES])
+@pytest.mark.parametrize("trace_slot", TRACE_SLOTS)
 async def test_outbound_gateway_itf_trace_conformance(
-    tmp_path: pathlib.Path, trace_path: pathlib.Path
+    tmp_path: pathlib.Path,
+    outbound_traces: dict[str, pathlib.Path],
+    trace_slot: str,
 ) -> None:
-    """Replay every Quint-generated OutboundGateway ITF trace against live Sourdough services."""
-    assert len(ITF_FILES) >= 8
+    """Replay every freshly exported OutboundGateway ITF trace against live Sourdough services."""
+    trace_path = outbound_traces[trace_slot]
     payload = json.loads(trace_path.read_text(encoding="utf-8"))
     states = payload["states"]
     assert isinstance(states, list)
