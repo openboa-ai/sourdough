@@ -15,13 +15,12 @@ import pytest
 from sourdough.domain.errors import ValidationError
 from sourdough.domain.types import WorkerSessionRequest, WorkerSessionResult
 from sourdough.platform.containment import HostOsSandboxProvider, OciSandboxProvider
+from sourdough.platform.harness_cli import UsageAccumulator, build_harness_argv
 from sourdough.platform.llm_codec import compute_token_cost_micros
 from sourdough.platform.secrets import SecretScrubber
 from sourdough.platform.workers import (
     ScriptedWorker,
     SubprocessHarnessWorker,
-    _UsageAccumulator,
-    build_harness_argv,
 )
 from tests.sandbox_helpers import LocalSubprocessSandbox
 
@@ -378,7 +377,7 @@ async def test_subprocess_worker_hardening_and_scripted_worker(
         for td in stage_tdirs:
             shutil.rmtree(td, ignore_errors=True)
 
-    g_acc = _UsageAccumulator("gemini")
+    g_acc = UsageAccumulator("gemini")
     g_acc.ingest_line(
         json.dumps(
             {"type": "message", "role": "assistant", "content": "The answer is ", "delta": True}
@@ -401,7 +400,7 @@ async def test_subprocess_worker_hardening_and_scripted_worker(
     )
     assert g_acc.last_summary == "Final result."
 
-    c_acc = _UsageAccumulator("claude", model="claude-sonnet-4-6")
+    c_acc = UsageAccumulator("claude", model="claude-sonnet-4-6")
     c_acc.ingest_line(
         json.dumps(
             {
@@ -435,7 +434,7 @@ async def test_surviving_child_killed_and_per_request_long_context_pricing(
 ) -> None:
     # 1. Per-request long-context pricing: 2 x 150k input on claude-sonnet-4-5 = 930k micros,
     # NOT 1,845k micros; duplicate msg_id blocks are deduplicated; total_cost_usd respected.
-    c_multi = _UsageAccumulator("claude", model="claude-sonnet-4-5")
+    c_multi = UsageAccumulator("claude", model="claude-sonnet-4-5")
     c_multi.ingest_line(
         json.dumps(
             {
@@ -481,7 +480,7 @@ async def test_surviving_child_killed_and_per_request_long_context_pricing(
     assert c_multi.output_tokens == 2_000
     assert c_multi.cost_micros == 930_000
 
-    c_usd = _UsageAccumulator("claude", model="claude-sonnet-4-5")
+    c_usd = UsageAccumulator("claude", model="claude-sonnet-4-5")
     c_usd.ingest_line(
         json.dumps(
             {
@@ -497,7 +496,7 @@ async def test_surviving_child_killed_and_per_request_long_context_pricing(
     single_cost = compute_token_cost_micros(
         model="gpt-5.4", input_tokens=200_000, cached_input_tokens=0, output_tokens=1_000
     )
-    codex_acc = _UsageAccumulator("codex", model="gpt-5.4")
+    codex_acc = UsageAccumulator("codex", model="gpt-5.4")
     for _ in range(2):
         codex_acc.ingest_line(
             json.dumps(
@@ -511,7 +510,7 @@ async def test_surviving_child_killed_and_per_request_long_context_pricing(
     assert codex_acc.cost_micros == 2 * single_cost
 
     # Gemini total_tokens remainder recovers thinking tokens without double-counting.
-    gem_acc = _UsageAccumulator("gemini", model="gemini-2.5-pro")
+    gem_acc = UsageAccumulator("gemini", model="gemini-2.5-pro")
     gem_acc.ingest_line(
         json.dumps(
             {
@@ -677,7 +676,7 @@ async def test_surviving_child_killed_and_per_request_long_context_pricing(
 def test_codex_home_never_exposes_host_auth_when_llm_proxy_configured(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from sourdough.platform.workers import _prepare_codex_home
+    from sourdough.platform.harness_cli import _prepare_codex_home
 
     fake_home = tmp_path / "codex_home"
     fake_home.mkdir()
@@ -762,11 +761,7 @@ async def test_worker_oci_staging_path_proxy_url_validation_and_multiline_pem_sc
         build_harness_argv(bad_proxy, for_oci=False, temp_files=[], extra_env_out={})
 
     # Multi-line PEM private key body emitted on stdout is redacted across lines in log file.
-    from sourdough.platform.workers import (
-        _session_scrubbers,
-        _stream_process_output,
-        _UsageAccumulator,
-    )
+    from sourdough.platform.workers import _session_scrubbers, _stream_process_output
 
     pem_hdr = "".join(("-----BEGIN ", "PRIVATE KEY-----"))
     pem_ftr = "".join(("-----END ", "PRIVATE KEY-----"))
@@ -783,7 +778,7 @@ async def test_worker_oci_staging_path_proxy_url_validation_and_multiline_pem_sc
         def flush(self) -> None:
             pass
 
-    acc = _UsageAccumulator("codex", model="gpt-5.6-luna", rate_cards={})
+    acc = UsageAccumulator("codex", model="gpt-5.6-luna", rate_cards={})
     _, stream_scrub = _session_scrubbers(SecretScrubber(), c_req)
     await _stream_process_output(
         stream,
@@ -812,7 +807,7 @@ async def test_worker_oci_staging_path_proxy_url_validation_and_multiline_pem_sc
         def flush(self) -> None:
             pass
 
-    acc2 = _UsageAccumulator("codex", model="gpt-5.6-luna", rate_cards={})
+    acc2 = UsageAccumulator("codex", model="gpt-5.6-luna", rate_cards={})
     _, stream_scrub2 = _session_scrubbers(SecretScrubber(), c_req)
     await _stream_process_output(
         unterm_stream, log_fh=_UntermWriter(), scrub=stream_scrub2, acc=acc2
@@ -828,7 +823,7 @@ async def test_worker_oci_staging_path_proxy_url_validation_and_multiline_pem_sc
     huge_secret = "HUGE_SECRET_" + ("Q" * 4500)
     sec_scrubber = SecretScrubber((boundary_secret, huge_secret))
     stateless_scrub, _ = _session_scrubbers(sec_scrubber, c_req)
-    acc3 = _UsageAccumulator(
+    acc3 = UsageAccumulator(
         "codex", model="gpt-5.6-luna", rate_cards={}, summary_scrub=stateless_scrub
     )
     acc3.ingest_line(
