@@ -11,10 +11,12 @@ from typing import TYPE_CHECKING
 import pytest
 
 from sourdough.company.company import CompanyService
+from sourdough.company.connectors import ConnectorRegistry
 from sourdough.company.merge_gate import MergeGate
+from sourdough.company.outbound import OutboundExecutor
 from sourdough.company.proposals import ProposalService
 from sourdough.company.scheduler import Scheduler
-from sourdough.company.triggers import compute_next_cron_utc
+from sourdough.company.triggers import create_trigger
 from sourdough.domain.clock import FixedClock, now_utc_str
 from sourdough.domain.ids import Uuid7IdGenerator
 from sourdough.domain.types import (
@@ -72,14 +74,6 @@ class _InMemoryMcpRegistry:
         return n
 
 
-def test_compute_next_cron_utc_calendar_aware() -> None:
-    # Monday 2026-06-01 00:00 -> next 0 23 * * 1 is 2026-06-01 23:00; after 23:00 -> next Monday!
-    t0 = datetime(2026, 6, 1, 0, 0, 0, tzinfo=UTC)
-    assert compute_next_cron_utc("0 23 * * 1", t0) == datetime(2026, 6, 1, 23, 0, 0, tzinfo=UTC)
-    t1 = datetime(2026, 6, 1, 23, 0, 0, tzinfo=UTC)
-    assert compute_next_cron_utc("0 23 * * 1", t1) == datetime(2026, 6, 8, 23, 0, 0, tzinfo=UTC)
-
-
 async def test_scheduler_triggers_priority_modes_budget_pause_and_recovery(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -96,7 +90,8 @@ async def test_scheduler_triggers_priority_modes_budget_pause_and_recovery(
         )
         sandbox = _LocalSubprocessSandbox()
         gate = MergeGate(company=svc, sandbox=sandbox)
-        props = ProposalService(company=svc, merge_gate=gate, egress=gw)
+        outbound = OutboundExecutor(company=svc, egress=gw)
+        props = ProposalService(company=svc, merge_gate=gate, outbound=outbound)
         mcp_reg = _InMemoryMcpRegistry()
         proxy = LlmBudgetProxy(secret_store=vault, scrubber=scrubber)
         dispatched_order: list[str] = []
@@ -244,7 +239,8 @@ async def test_scheduler_triggers_priority_modes_budget_pause_and_recovery(
         assert r2["status"] == "failed"
 
         # 3. $0-idle Triggers: precheck skip ($0), fire once, overlap skip, timer disables itself.
-        svc.create_trigger(
+        create_trigger(
+            svc,
             agent_id=aid,
             kind="timer",
             schedule_expr="2026-06-01T10:10:00.000000Z",
@@ -252,7 +248,8 @@ async def test_scheduler_triggers_priority_modes_budget_pause_and_recovery(
             next_fire_at="2026-06-01T10:10:00.000000Z",
             precheck_cmd=[sys.executable, "-c", "raise SystemExit(1)"],
         )
-        trig_cron = svc.create_trigger(
+        trig_cron = create_trigger(
+            svc,
             agent_id=aid,
             kind="cron",
             schedule_expr="*/15 * * * *",
@@ -431,7 +428,8 @@ async def test_scheduler_negative_edge_cases_and_blockers(
         )
         sandbox = _LocalSubprocessSandbox()
         gate = MergeGate(company=svc, sandbox=sandbox)
-        props = ProposalService(company=svc, merge_gate=gate, egress=gw)
+        outbound = OutboundExecutor(company=svc, egress=gw)
+        props = ProposalService(company=svc, merge_gate=gate, outbound=outbound)
         mcp_reg = _InMemoryMcpRegistry()
         seen_reqs: list[WorkerSessionRequest] = []
         mode_actions: dict[str, str] = {}
@@ -463,7 +461,7 @@ async def test_scheduler_negative_edge_cases_and_blockers(
                 "max_failure_retries": 1,
             },
         )
-        svc.set_secret(
+        ConnectorRegistry(company=svc).set_secret(
             slug="openai-api-key", scope="llm_provider", plaintext="sk-openai-edge-12345"
         )
         a1 = svc.create_agent(
@@ -758,7 +756,8 @@ async def test_scheduler_round2_regressions(tmp_path: pathlib.Path) -> None:
         )
         sandbox = _LocalSubprocessSandbox()
         gate = MergeGate(company=svc, sandbox=sandbox)
-        props = ProposalService(company=svc, merge_gate=gate, egress=gw)
+        outbound = OutboundExecutor(company=svc, egress=gw)
+        props = ProposalService(company=svc, merge_gate=gate, outbound=outbound)
         mcp_reg = _InMemoryMcpRegistry()
 
         async def _script(req: WorkerSessionRequest) -> WorkerSessionResult:
@@ -1030,7 +1029,8 @@ async def test_scheduler_pause_order_multi_budget_clone_cancel_post_submit_and_d
         svc.register_pause_hook(_earlier_async_pause_hook)
         sandbox = _LocalSubprocessSandbox()
         gate = MergeGate(company=svc, sandbox=sandbox)
-        props = ProposalService(company=svc, merge_gate=gate, egress=gw)
+        outbound = OutboundExecutor(company=svc, egress=gw)
+        props = ProposalService(company=svc, merge_gate=gate, outbound=outbound)
         await svc.init_company(
             name="Regress Co",
             charter_md="# Regress Co\n",
@@ -1246,7 +1246,8 @@ async def _assert_p0_scheduler_regressions(
     monkeypatch.setattr(ws, "main_sha", orig_main_sha)
 
     scrubber.register("super-secret-trigger-err-12345")
-    tr_row = svc.create_trigger(
+    tr_row = create_trigger(
+        svc,
         agent_id=agent_id,
         kind="timer",
         schedule_expr="2026-06-16T10:00:00.000000Z",

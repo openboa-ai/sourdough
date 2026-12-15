@@ -21,8 +21,10 @@ from sourdough.api.common import EventHub
 from sourdough.api.control import build_control_plane_app
 from sourdough.api.worker import build_worker_plane_app
 from sourdough.company.company import CompanyService
+from sourdough.company.connectors import ConnectorRegistry
 from sourdough.company.mcp_tools import McpToolServer
 from sourdough.company.merge_gate import MergeGate
+from sourdough.company.outbound import OutboundExecutor
 from sourdough.company.proposals import ProposalService
 from sourdough.company.scheduler import Scheduler
 from sourdough.domain.clock import Clock, SystemClock
@@ -61,6 +63,8 @@ class SourdoughRuntime:
     sandbox: SandboxProvider
     egress: OutboundGateway
     company: CompanyService
+    connectors: ConnectorRegistry
+    outbound: OutboundExecutor
     merge_gate: MergeGate
     proposals: ProposalService
     mcp_server: McpToolServer
@@ -80,7 +84,7 @@ class SourdoughRuntime:
             try:
                 await self.scheduler.stop()
             finally:
-                await self.proposals.cancel_and_drain_inflight_egress()
+                await self.outbound.cancel_and_drain_inflight_egress()
         finally:
             try:
                 await self.llm_proxy.aclose()
@@ -209,9 +213,13 @@ def build_runtime(
             ids=ids,
             on_event=event_hub.publish,
         )
+        connectors = ConnectorRegistry(company=company)
+        outbound = OutboundExecutor(company=company, egress=egress)
         merge_gate = MergeGate(company=company, sandbox=sandbox)
-        proposals = ProposalService(company=company, merge_gate=merge_gate, egress=egress)
-        mcp_server = McpToolServer(company=company, merge_gate=merge_gate, proposals=proposals)
+        proposals = ProposalService(company=company, merge_gate=merge_gate, outbound=outbound)
+        mcp_server = McpToolServer(
+            company=company, merge_gate=merge_gate, proposals=proposals, outbound=outbound
+        )
         sched_box: list[Scheduler] = []
 
         def _on_proxy_usage(session_id: str, usage: ProxyUsage) -> None:
@@ -253,6 +261,7 @@ def build_runtime(
         sched_box.append(scheduler)
         control_app = build_control_plane_app(
             company=company,
+            connectors=connectors,
             merge_gate=merge_gate,
             proposals=proposals,
             scheduler=scheduler,
@@ -271,6 +280,8 @@ def build_runtime(
             sandbox=sandbox,
             egress=egress,
             company=company,
+            connectors=connectors,
+            outbound=outbound,
             merge_gate=merge_gate,
             proposals=proposals,
             mcp_server=mcp_server,

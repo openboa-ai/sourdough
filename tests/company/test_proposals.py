@@ -12,8 +12,11 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from sourdough.company.briefing import build_briefing
 from sourdough.company.company import CompanyService
+from sourdough.company.connectors import ConnectorRegistry
 from sourdough.company.merge_gate import MergeGate
+from sourdough.company.outbound import OutboundExecutor
 from sourdough.company.proposals import ProposalService
 from sourdough.domain.clock import FixedClock, now_utc_str
 from sourdough.domain.errors import (
@@ -153,7 +156,7 @@ def _seed_task(svc: CompanyService, *, agent_id: str, mode: str, base_sha: str) 
 
 
 def _budget_committed(svc: CompanyService) -> int:
-    budget = svc.get_briefing()["budget"]
+    budget = build_briefing(svc.db, svc.clock)["budget"]
     assert isinstance(budget, dict)
     return int(str(budget["financial_monthly_committed_micros"]))
 
@@ -175,7 +178,8 @@ async def test_proposals_financial_stop_reconciliation_decision_and_gated_merge(
             db=db, git_ws=ws, secret_store=vault, scrubber=scrubber, clock=clock, ids=ids
         )
         gate = MergeGate(company=svc, sandbox=_LocalSubprocessSandbox())
-        props = ProposalService(company=svc, merge_gate=gate, egress=gw)
+        outbound = OutboundExecutor(company=svc, egress=gw)
+        props = ProposalService(company=svc, merge_gate=gate, outbound=outbound)
         await svc.init_company(
             name="Quant Co",
             charter_md="# Quant Co\n",
@@ -192,10 +196,10 @@ async def test_proposals_financial_stop_reconciliation_decision_and_gated_merge(
             writable_path_globs=("src/**", "COMPANY.md"),
         )
         tid_agent = str(trader["agent_id"])
-        sec = svc.set_secret(
+        sec = ConnectorRegistry(company=svc).set_secret(
             slug="broker-key", scope="connector", plaintext="broker-" + "live-secret-7777"
         )
-        svc.create_connector(
+        ConnectorRegistry(company=svc).create_connector(
             slug="paper",
             kind="http",
             base_url=venue_url,
@@ -217,7 +221,7 @@ async def test_proposals_financial_stop_reconciliation_decision_and_gated_merge(
         # 1. Clean-room review mode is strictly forbidden from calling external connectors.
         rtid, rsid = _seed_task(svc, agent_id=tid_agent, mode="review", base_sha=base)
         with pytest.raises(ForbiddenError):
-            await props.execute_outbound_action(
+            await outbound.execute_outbound_action(
                 session_id=rsid,
                 task_id=rtid,
                 agent_id=tid_agent,
@@ -231,7 +235,7 @@ async def test_proposals_financial_stop_reconciliation_decision_and_gated_merge(
         # 2. Autonomous financial order succeeds, reserves exact micros, and deduplicates safely.
         tid1, sid1 = _seed_task(svc, agent_id=tid_agent, mode="standard", base_sha=base)
         with pytest.raises(ValidationError):
-            await props.execute_outbound_action(
+            await outbound.execute_outbound_action(
                 session_id=sid1,
                 task_id=tid1,
                 agent_id=tid_agent,
@@ -241,7 +245,7 @@ async def test_proposals_financial_stop_reconciliation_decision_and_gated_merge(
                 path="/v1/orders",
                 body={"symbol": "SPY"},
             )
-        r1 = await props.execute_outbound_action(
+        r1 = await outbound.execute_outbound_action(
             session_id=sid1,
             task_id=tid1,
             agent_id=tid_agent,
@@ -254,7 +258,7 @@ async def test_proposals_financial_stop_reconciliation_decision_and_gated_merge(
         assert r1["status"] == "succeeded"
         assert len(calls) == 1
         # Exact duplicate idempotency_key returns stored receipt without re-dispatching.
-        r1_dup = await props.execute_outbound_action(
+        r1_dup = await outbound.execute_outbound_action(
             session_id=sid1,
             task_id=tid1,
             agent_id=tid_agent,
@@ -267,7 +271,7 @@ async def test_proposals_financial_stop_reconciliation_decision_and_gated_merge(
         assert r1_dup["deduplicated"] is True
         assert len(calls) == 1
         with pytest.raises(ConflictError):
-            await props.execute_outbound_action(
+            await outbound.execute_outbound_action(
                 session_id=sid1,
                 task_id=tid1,
                 agent_id=tid_agent,
@@ -280,7 +284,7 @@ async def test_proposals_financial_stop_reconciliation_decision_and_gated_merge(
         assert _budget_committed(svc) == 50_000_000
 
         # 3. Deterministic 400 failure releases financial reservation cleanly.
-        r_bad = await props.execute_outbound_action(
+        r_bad = await outbound.execute_outbound_action(
             session_id=sid1,
             task_id=tid1,
             agent_id=tid_agent,
@@ -294,7 +298,7 @@ async def test_proposals_financial_stop_reconciliation_decision_and_gated_merge(
         assert _budget_committed(svc) == 50_000_000
 
         # 4. Over-threshold order holds without reserving quota; approving debits & dispatches!
-        r_held = await props.execute_outbound_action(
+        r_held = await outbound.execute_outbound_action(
             session_id=sid1,
             task_id=tid1,
             agent_id=tid_agent,
@@ -343,7 +347,7 @@ async def test_proposals_financial_stop_reconciliation_decision_and_gated_merge(
                 "financial_monthly_limit_micros": 500_000_000,
             }
         )
-        r_unk = await props.execute_outbound_action(
+        r_unk = await outbound.execute_outbound_action(
             session_id=sid2,
             task_id=tid2,
             agent_id=tid_agent,
@@ -359,7 +363,7 @@ async def test_proposals_financial_stop_reconciliation_decision_and_gated_merge(
         with db.write_tx() as tx:
             tx.execute("UPDATE tasks SET status = 'running' WHERE task_id = ?", (tid2,))
         with pytest.raises(ConflictError):
-            await props.execute_outbound_action(
+            await outbound.execute_outbound_action(
                 session_id=sid2,
                 task_id=tid2,
                 agent_id=tid_agent,
@@ -452,7 +456,8 @@ async def test_outbound_security_pause_drain_cross_month_mcp_and_startup_recover
             db=db, git_ws=ws, secret_store=vault, scrubber=scrubber, clock=clock, ids=ids
         )
         gate = MergeGate(company=svc, sandbox=_LocalSubprocessSandbox())
-        props = ProposalService(company=svc, merge_gate=gate, egress=gw)
+        outbound = OutboundExecutor(company=svc, egress=gw)
+        props = ProposalService(company=svc, merge_gate=gate, outbound=outbound)
         await svc.init_company(
             name="Hardened Co",
             charter_md="# Hardened Co\n",
@@ -470,8 +475,10 @@ async def test_outbound_security_pause_drain_cross_month_mcp_and_startup_recover
         )
         aid = str(agent["agent_id"])
         secret_tok = "topsecret-" + "outbound-value-9911"
-        sec = svc.set_secret(slug="ops-key", scope="connector", plaintext=secret_tok)
-        svc.create_connector(
+        sec = ConnectorRegistry(company=svc).set_secret(
+            slug="ops-key", scope="connector", plaintext=secret_tok
+        )
+        ConnectorRegistry(company=svc).create_connector(
             slug="paper",
             kind="http",
             base_url=venue_url,
@@ -489,7 +496,7 @@ async def test_outbound_security_pause_drain_cross_month_mcp_and_startup_recover
             secret_id=str(sec["secret_id"]),
             auth_injection={"kind": "bearer"},
         )
-        svc.create_connector(
+        ConnectorRegistry(company=svc).create_connector(
             slug="mcp-broker",
             kind="mcp",
             base_url=f"{venue_url}/mcp",
@@ -507,7 +514,7 @@ async def test_outbound_security_pause_drain_cross_month_mcp_and_startup_recover
 
         # 1. Disallowed HTTP method/path & MCP tool fail closed BEFORE creating any held proposal.
         with pytest.raises(PolicyDeniedError):
-            await props.execute_outbound_action(
+            await outbound.execute_outbound_action(
                 session_id=s1,
                 task_id=t1,
                 agent_id=aid,
@@ -518,7 +525,7 @@ async def test_outbound_security_pause_drain_cross_month_mcp_and_startup_recover
                 body={"amt": 1},
             )
         with pytest.raises(PolicyDeniedError):
-            await props.execute_outbound_action(
+            await outbound.execute_outbound_action(
                 session_id=s1,
                 task_id=t1,
                 agent_id=aid,
@@ -529,7 +536,7 @@ async def test_outbound_security_pause_drain_cross_month_mcp_and_startup_recover
                 body={"amt": 1},
             )
         with pytest.raises(PolicyDeniedError):
-            await props.execute_outbound_action(
+            await outbound.execute_outbound_action(
                 session_id=s1,
                 task_id=t1,
                 agent_id=aid,
@@ -542,7 +549,7 @@ async def test_outbound_security_pause_drain_cross_month_mcp_and_startup_recover
 
         # 2. Secret exfiltration, NaN, bool, and int64 overflow fail closed cleanly (403/422).
         with pytest.raises(ForbiddenError):
-            await props.execute_outbound_action(
+            await outbound.execute_outbound_action(
                 session_id=s1,
                 task_id=t1,
                 agent_id=aid,
@@ -554,7 +561,7 @@ async def test_outbound_security_pause_drain_cross_month_mcp_and_startup_recover
             )
         for bad_amt in (float("nan"), True, 1 << 64, -5):
             with pytest.raises(ValidationError):
-                await props.execute_outbound_action(
+                await outbound.execute_outbound_action(
                     session_id=s1,
                     task_id=t1,
                     agent_id=aid,
@@ -567,7 +574,7 @@ async def test_outbound_security_pause_drain_cross_month_mcp_and_startup_recover
 
         # 3. blind_research mode allowed + MCP connector works end-to-end.
         tb, sb = _seed_task(svc, agent_id=aid, mode="blind_research", base_sha=base)
-        rmcp = await props.execute_outbound_action(
+        rmcp = await outbound.execute_outbound_action(
             session_id=sb,
             task_id=tb,
             agent_id=aid,
@@ -577,7 +584,7 @@ async def test_outbound_security_pause_drain_cross_month_mcp_and_startup_recover
             arguments={"sym": "SPY"},
         )
         assert rmcp["status"] == "succeeded"
-        rmcp_trade = await props.execute_outbound_action(
+        rmcp_trade = await outbound.execute_outbound_action(
             session_id=sb,
             task_id=tb,
             agent_id=aid,
@@ -591,7 +598,7 @@ async def test_outbound_security_pause_drain_cross_month_mcp_and_startup_recover
 
         # 4. 0ms Pause cancels & drains inflight HTTP call -> settles unknown + retains 2026-06!
         inflight = asyncio.create_task(
-            props.execute_outbound_action(
+            outbound.execute_outbound_action(
                 session_id=s1,
                 task_id=t1,
                 agent_id=aid,
@@ -745,7 +752,8 @@ async def test_proposals_cross_task_unknown_financial_guard_and_pagination(
             db=db, git_ws=ws, secret_store=vault, scrubber=scrubber, clock=clock, ids=ids
         )
         gate = MergeGate(company=svc, sandbox=_LocalSubprocessSandbox())
-        props = ProposalService(company=svc, merge_gate=gate, egress=gw)
+        outbound = OutboundExecutor(company=svc, egress=gw)
+        props = ProposalService(company=svc, merge_gate=gate, outbound=outbound)
         await svc.init_company(
             name="Guard Co",
             charter_md="# Guard Co\n",
@@ -756,8 +764,10 @@ async def test_proposals_cross_task_unknown_financial_guard_and_pagination(
         )
         trader = svc.create_agent(slug="trader", name="Trader", harness="scripted", model="m")
         aid = str(trader["agent_id"])
-        sec = svc.set_secret(slug="k", scope="connector", plaintext="k-secret-val-123456")
-        svc.create_connector(
+        sec = ConnectorRegistry(company=svc).set_secret(
+            slug="k", scope="connector", plaintext="k-secret-val-123456"
+        )
+        ConnectorRegistry(company=svc).create_connector(
             slug="paper",
             kind="http",
             base_url=venue_url,
@@ -778,7 +788,7 @@ async def test_proposals_cross_task_unknown_financial_guard_and_pagination(
         base = ws.main_sha()
         # Task A holds an over-threshold financial order; Task B hits 503 unknown on same connector.
         t_a, s_a = _seed_task(svc, agent_id=aid, mode="standard", base_sha=base)
-        held = await props.execute_outbound_action(
+        held = await outbound.execute_outbound_action(
             session_id=s_a,
             task_id=t_a,
             agent_id=aid,
@@ -793,7 +803,7 @@ async def test_proposals_cross_task_unknown_financial_guard_and_pagination(
 
         clock.advance(timedelta(seconds=5))
         t_b, s_b = _seed_task(svc, agent_id=aid, mode="standard", base_sha=base)
-        unk = await props.execute_outbound_action(
+        unk = await outbound.execute_outbound_action(
             session_id=s_b,
             task_id=t_b,
             agent_id=aid,
@@ -881,7 +891,7 @@ async def test_reject_proposal_guards_executing_actions_and_supersedes_siblings(
         await svc.init_company(name="RejectGuardCo", charter_md="# Charter\n")
         ag = svc.create_agent(slug="lead", name="Lead", harness="scripted", model="m1")
         aid = str(ag["agent_id"])
-        con = svc.create_connector(
+        con = ConnectorRegistry(company=svc).create_connector(
             slug="broker",
             kind="http",
             base_url="http://127.0.0.1:9999",
@@ -936,7 +946,8 @@ async def test_reject_proposal_guards_executing_actions_and_supersedes_siblings(
                 (aid, "d" * 64, now),
             )
         gate = MergeGate(company=svc, sandbox=LocalSubprocessSandbox())
-        props = ProposalService(company=svc, merge_gate=gate, egress=gw)
+        outbound = OutboundExecutor(company=svc, egress=gw)
+        props = ProposalService(company=svc, merge_gate=gate, outbound=outbound)
         with pytest.raises(ConflictError) as exec_err:
             await props.resolve_proposal(
                 proposal_id="prp_main", action="reject", expected_payload_sha256="c" * 64

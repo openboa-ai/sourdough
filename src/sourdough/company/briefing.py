@@ -5,31 +5,16 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
-from sourdough.company.validators import policy_from_mapping
+from sourdough.company.validators import (
+    policy_from_mapping,
+    require_company_row,
+    validate_page_bounds,
+)
 from sourdough.domain.clock import Clock, utc_day_key, utc_month_key
-from sourdough.domain.errors import NotFoundError, ValidationError
 
 if TYPE_CHECKING:
     from sourdough.domain.types import PresenceState
     from sourdough.platform.db import CompanyDatabase, ReadSqlTx
-
-
-def require_company_row(tx: ReadSqlTx) -> dict[str, object]:
-    """Fetch the singleton company row or fail closed with `company_not_initialized`."""
-    row = tx.fetchone("SELECT * FROM company WHERE singleton_slot = 1")
-    if row is None:
-        raise NotFoundError("company_not_initialized", "Company has not been initialized yet.")
-    return row
-
-
-def _validate_offset(value: int, field: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise ValidationError("invalid_offset", f"{field} must be a non-negative integer.")
-    return value
-
-
-def _row_count(row: dict[str, object] | None) -> int:
-    return int(str(row["c"])) if row is not None else 0
 
 
 def _fetch_briefing_collections(
@@ -81,62 +66,48 @@ def _fetch_briefing_collections(
 
 def _fetch_briefing_counts(tx: ReadSqlTx, *, day_key: str) -> dict[str, int]:
     return {
-        "pending_proposals": _row_count(
-            tx.fetchone("SELECT COUNT(*) AS c FROM proposals WHERE status = 'pending'")
+        "pending_proposals": tx.fetch_int(
+            "SELECT COUNT(*) FROM proposals WHERE status = 'pending'"
         ),
-        "recent_merges": _row_count(
-            tx.fetchone(
-                "SELECT COUNT(*) AS c FROM tasks WHERE status = 'done' AND rollback_sha IS NOT NULL"
-            )
+        "recent_merges": tx.fetch_int(
+            "SELECT COUNT(*) FROM tasks WHERE status = 'done' AND rollback_sha IS NOT NULL"
         ),
-        "open_findings": _row_count(
-            tx.fetchone("SELECT COUNT(*) AS c FROM findings WHERE status = 'open'")
+        "open_findings": tx.fetch_int("SELECT COUNT(*) FROM findings WHERE status = 'open'"),
+        "open_critical_findings": tx.fetch_int(
+            "SELECT COUNT(*) FROM findings WHERE status = 'open' AND severity = 'critical'"
         ),
-        "open_critical_findings": _row_count(
-            tx.fetchone(
-                "SELECT COUNT(*) AS c FROM findings WHERE status = 'open' AND severity = 'critical'"
-            )
+        "active_tasks": tx.fetch_int(
+            "SELECT COUNT(*) FROM tasks t JOIN agents a ON a.agent_id = t.agent_id "
+            "WHERE a.status = 'active' AND t.status IN ('queued','running','waiting_children')"
         ),
-        "active_tasks": _row_count(
-            tx.fetchone(
-                "SELECT COUNT(*) AS c FROM tasks t JOIN agents a ON a.agent_id = t.agent_id "
-                "WHERE a.status = 'active' AND t.status IN ('queued','running','waiting_children')"
-            )
+        "stranded_paused_agent_tasks": tx.fetch_int(
+            "SELECT COUNT(*) FROM tasks t JOIN agents a ON a.agent_id = t.agent_id "
+            "WHERE a.status = 'paused' AND t.status IN ('queued','running','waiting_children')"
         ),
-        "stranded_paused_agent_tasks": _row_count(
-            tx.fetchone(
-                "SELECT COUNT(*) AS c FROM tasks t JOIN agents a ON a.agent_id = t.agent_id "
-                "WHERE a.status = 'paused' AND t.status IN ('queued','running','waiting_children')"
-            )
+        "stranded_budget_agent_tasks": tx.fetch_int(
+            "SELECT COUNT(*) FROM tasks t JOIN agents a ON a.agent_id = t.agent_id "
+            "LEFT JOIN budget_windows bw ON bw.window_kind = 'agent_daily' "
+            "AND bw.scope_ref = a.agent_id AND bw.window_key = ? "
+            "WHERE a.status = 'active' AND t.status = 'queued' "
+            "AND COALESCE(bw.spent_micros, 0) >= a.daily_budget_micros",
+            (day_key,),
         ),
-        "stranded_budget_agent_tasks": _row_count(
-            tx.fetchone(
-                "SELECT COUNT(*) AS c FROM tasks t JOIN agents a ON a.agent_id = t.agent_id "
-                "LEFT JOIN budget_windows bw ON bw.window_kind = 'agent_daily' "
-                "AND bw.scope_ref = a.agent_id AND bw.window_key = ? "
-                "WHERE a.status = 'active' AND t.status = 'queued' "
-                "AND COALESCE(bw.spent_micros, 0) >= a.daily_budget_micros",
-                (day_key,),
-            )
+        "blocked_tasks": tx.fetch_int(
+            "SELECT COUNT(*) FROM tasks t WHERE t.status = 'blocked_proposal' "
+            "AND NOT EXISTS ("
+            "SELECT 1 FROM proposals p JOIN agents a ON a.agent_id = t.agent_id "
+            "WHERE p.task_id = t.task_id AND p.status = 'approved' "
+            "AND p.fulfillment_status = 'pending' AND a.status = 'active'"
+            ")"
         ),
-        "blocked_tasks": _row_count(
-            tx.fetchone(
-                "SELECT COUNT(*) AS c FROM tasks t WHERE t.status = 'blocked_proposal' "
-                "AND NOT EXISTS ("
-                "SELECT 1 FROM proposals p JOIN agents a ON a.agent_id = t.agent_id "
-                "WHERE p.task_id = t.task_id AND p.status = 'approved' "
-                "AND p.fulfillment_status = 'pending' AND a.status = 'active'"
-                ")"
-            )
+        "unknown_external_actions": tx.fetch_int(
+            "SELECT COUNT(*) FROM external_actions WHERE status = 'unknown'"
         ),
-        "unknown_external_actions": _row_count(
-            tx.fetchone("SELECT COUNT(*) AS c FROM external_actions WHERE status = 'unknown'")
+        "executing_external_actions": tx.fetch_int(
+            "SELECT COUNT(*) FROM external_actions WHERE status = 'executing'"
         ),
-        "executing_external_actions": _row_count(
-            tx.fetchone("SELECT COUNT(*) AS c FROM external_actions WHERE status = 'executing'")
-        ),
-        "pending_fulfillments": _row_count(
-            tx.fetchone("SELECT COUNT(*) AS c FROM proposals WHERE fulfillment_status = 'pending'")
+        "pending_fulfillments": tx.fetch_int(
+            "SELECT COUNT(*) FROM proposals WHERE fulfillment_status = 'pending'"
         ),
     }
 
@@ -153,9 +124,15 @@ def build_briefing(
     open_findings_offset: int = 0,
 ) -> dict[str, object]:
     """Compute calm `$0`-LLM Briefing and strict 3-state Presence from SQLite."""
-    _validate_offset(pending_proposals_offset, "pending_proposals_offset")
-    _validate_offset(recent_merges_offset, "recent_merges_offset")
-    _validate_offset(open_findings_offset, "open_findings_offset")
+    pending_proposals_limit, pending_proposals_offset = validate_page_bounds(
+        pending_proposals_limit, pending_proposals_offset
+    )
+    recent_merges_limit, recent_merges_offset = validate_page_bounds(
+        recent_merges_limit, recent_merges_offset
+    )
+    open_findings_limit, open_findings_offset = validate_page_bounds(
+        open_findings_limit, open_findings_offset
+    )
     now_dt = clock.now_utc()
     day_key, month_key = utc_day_key(now_dt), utc_month_key(now_dt)
     with db.read_tx() as tx:

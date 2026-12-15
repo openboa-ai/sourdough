@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import hmac
 import json
-import math
 import re
 import secrets
 import threading
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, Literal
 
 import mcp.types as mtypes
@@ -18,12 +17,17 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic import ValidationError as PydanticValidationError
 
 from sourdough.company.session_ops import MODE_TOOLS
-from sourdough.company.tasks import insert_task_tx
-from sourdough.company.validators import policy_from_mapping, scrub_json_value
-from sourdough.domain.clock import now_utc_str, parse_utc
+from sourdough.company.tasks import spawn_child_task
+from sourdough.company.triggers import create_trigger
+from sourdough.company.validators import (
+    parse_finite_json,
+    policy_from_mapping,
+    require_running_worker_tx,
+    scrub_json_value,
+)
+from sourdough.domain.clock import parse_utc
 from sourdough.domain.errors import (
     AuthError,
-    ConflictError,
     ForbiddenError,
     NotFoundError,
     SourdoughError,
@@ -34,16 +38,16 @@ from sourdough.domain.types import FindingSeverity, TaskMode, TriggerKind
 
 if TYPE_CHECKING:
     import pathlib
+    from collections.abc import Mapping
 
     from sourdough.company.company import CompanyService
     from sourdough.company.merge_gate import MergeGate
+    from sourdough.company.outbound import OutboundExecutor
     from sourdough.company.proposals import ProposalService
     from sourdough.platform.db import ReadSqlTx
 
 _MCP_PROTOCOL_VERSION: Final[str] = "2025-03-26"
 _MAX_MCP_BODY_BYTES: Final[int] = 4 * 1024 * 1024
-_MAX_JSON_DEPTH: Final[int] = 64
-_MAX_TASK_DEPTH: Final[int] = 3
 _HEX_64_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}\Z")
 _HEX_40_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-fA-F]{40}\Z")
 _TOOL_FORBIDDEN_CODE: Final[int] = -32003
@@ -186,44 +190,48 @@ class _CompanyStateArgs(_StrictToolArgs):
     pass
 
 
-_TOOL_REGISTRY: Final[dict[str, tuple[str, type[_StrictToolArgs]]]] = {
-    "sourdough_submit": (
-        "Submit completed workspace changes to the deterministic Merge Gate.",
-        _SubmitArgs,
-    ),
-    "sourdough_external_call": (
-        "Execute an allowlisted outbound connector call via OutboundGateway.",
-        _ExternalCallArgs,
-    ),
-    "sourdough_request_decision": (
-        "Escalate an unresolvable product or strategic decision to the founder.",
-        _RequestDecisionArgs,
-    ),
-    "sourdough_spawn_task": (
-        "Spawn a scoped child task for an active teammate (depth <= 3).",
-        _SpawnTaskArgs,
-    ),
-    "sourdough_record_finding": (
-        "Record an evidence-backed Finding or clean-room review outcome.",
-        _RecordFindingArgs,
-    ),
-    "sourdough_schedule_trigger": (
-        "Register a $0-idle cron or one-shot timer trigger for this agent.",
-        _ScheduleTriggerArgs,
-    ),
-    "sourdough_company_state": (
-        "Strictly read-only snapshot of task updates, children, findings, limits.",
-        _CompanyStateArgs,
-    ),
-}
-_TOOL_DEFINITIONS: Final[dict[str, mtypes.Tool]] = {
-    name: mtypes.Tool(
-        name=name,
-        description=desc,
-        inputSchema=model_cls.model_json_schema(),
-    )
-    for name, (desc, model_cls) in _TOOL_REGISTRY.items()
-}
+_TOOL_REGISTRY: Final[Mapping[str, tuple[str, type[_StrictToolArgs]]]] = MappingProxyType(
+    {
+        "sourdough_submit": (
+            "Submit completed workspace changes to the deterministic Merge Gate.",
+            _SubmitArgs,
+        ),
+        "sourdough_external_call": (
+            "Execute an allowlisted outbound connector call via OutboundGateway.",
+            _ExternalCallArgs,
+        ),
+        "sourdough_request_decision": (
+            "Escalate an unresolvable product or strategic decision to the founder.",
+            _RequestDecisionArgs,
+        ),
+        "sourdough_spawn_task": (
+            "Spawn a scoped child task for an active teammate (depth <= 3).",
+            _SpawnTaskArgs,
+        ),
+        "sourdough_record_finding": (
+            "Record an evidence-backed Finding or clean-room review outcome.",
+            _RecordFindingArgs,
+        ),
+        "sourdough_schedule_trigger": (
+            "Register a $0-idle cron or one-shot timer trigger for this agent.",
+            _ScheduleTriggerArgs,
+        ),
+        "sourdough_company_state": (
+            "Strictly read-only snapshot of task updates, children, findings, limits.",
+            _CompanyStateArgs,
+        ),
+    }
+)
+_TOOL_DEFINITIONS: Final[Mapping[str, mtypes.Tool]] = MappingProxyType(
+    {
+        name: mtypes.Tool(
+            name=name,
+            description=desc,
+            inputSchema=model_cls.model_json_schema(),
+        )
+        for name, (desc, model_cls) in _TOOL_REGISTRY.items()
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,29 +243,6 @@ class McpSessionBinding:
     agent_id: str
     mode: TaskMode
     clone_dir: pathlib.Path
-
-
-def _reject_non_finite(token: str) -> object:
-    raise ValueError(f"Non-finite JSON constant rejected: {token!r}")
-
-
-def _parse_finite_float(raw: str) -> float:
-    val = float(raw)
-    if not math.isfinite(val):
-        raise ValueError(f"Non-finite float literal rejected: {raw!r}")
-    return val
-
-
-def _check_json_depth(value: object, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
-    stack: list[tuple[object, int]] = [(value, 1)]
-    while stack:
-        cur, depth = stack.pop()
-        if depth > max_depth:
-            raise ValueError(f"JSON nesting depth exceeds {max_depth}.")
-        if isinstance(cur, dict):
-            stack.extend((v, depth + 1) for v in cur.values())
-        elif isinstance(cur, list):
-            stack.extend((item, depth + 1) for item in cur)
 
 
 def _rpc_ok(req_id: str | int, result: dict[str, object]) -> dict[str, object]:
@@ -296,11 +281,13 @@ class McpToolServer:
         company: CompanyService,
         merge_gate: MergeGate,
         proposals: ProposalService,
+        outbound: OutboundExecutor,
     ) -> None:
         """Bind L2 services, initialize `0ms` token registry, and self-register pause hook."""
         self._company = company
         self._merge_gate = merge_gate
         self._proposals = proposals
+        self._outbound = outbound
         self._lock = threading.RLock()
         self._by_hash: dict[str, McpSessionBinding] = {}
         self._by_session: dict[str, str] = {}
@@ -369,32 +356,14 @@ class McpToolServer:
         if not self._is_token_active(binding.session_id, tok_hash):
             raise AuthError("invalid_mcp_token", "MCP session token was revoked.")
         self._company.require_active_company(tx)
-        ag = tx.fetchone("SELECT status FROM agents WHERE agent_id = ?", (binding.agent_id,))
-        if ag is None or str(ag["status"]) != "active":
-            raise ConflictError("agent_not_active", "Agent is not active.")
-        task = tx.fetchone(
-            "SELECT agent_id, mode, status, priority, depth FROM tasks WHERE task_id = ?",
-            (binding.task_id,),
+        return require_running_worker_tx(
+            tx,
+            session_id=binding.session_id,
+            task_id=binding.task_id,
+            agent_id=binding.agent_id,
+            expected_mode=binding.mode,
+            missing_as_not_found=False,
         )
-        if (
-            task is None
-            or str(task["status"]) != "running"
-            or str(task["agent_id"]) != binding.agent_id
-            or str(task["mode"]) != binding.mode
-        ):
-            raise ConflictError("task_not_running", "Task is not running.")
-        ses = tx.fetchone(
-            "SELECT task_id, agent_id, status FROM sessions WHERE session_id = ?",
-            (binding.session_id,),
-        )
-        if (
-            ses is None
-            or str(ses["status"]) != "running"
-            or str(ses["task_id"]) != binding.task_id
-            or str(ses["agent_id"]) != binding.agent_id
-        ):
-            raise ConflictError("session_not_running", "Session is not running.")
-        return task
 
     def _parse_jsonrpc_envelope(
         self, raw_body: bytes
@@ -402,12 +371,7 @@ class McpToolServer:
         if len(raw_body) > _MAX_MCP_BODY_BYTES:
             return None, (413, _rpc_err(None, mtypes.INVALID_REQUEST, "MCP request exceeds 4 MiB."))
         try:
-            msg = json.loads(
-                raw_body.decode("utf-8"),
-                parse_constant=_reject_non_finite,
-                parse_float=_parse_finite_float,
-            )
-            _check_json_depth(msg)
+            msg = parse_finite_json(raw_body)
         except UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError:
             return None, (
                 400,
@@ -589,7 +553,7 @@ class McpToolServer:
         self, binding: McpSessionBinding, args: _ExternalCallArgs
     ) -> dict[str, object]:
         try:
-            res = await self._proposals.execute_outbound_action(
+            res = await self._outbound.execute_outbound_action(
                 session_id=binding.session_id,
                 task_id=binding.task_id,
                 agent_id=binding.agent_id,
@@ -625,91 +589,22 @@ class McpToolServer:
         self.revoke_session(binding.session_id)
         return prop
 
-    async def _resolve_spawn_shas(
-        self, mode: TaskMode, target_sha: str | None
-    ) -> tuple[str | None, str | None]:
-        norm_sha: str | None = None
-        if mode == "review":
-            if target_sha is None or not _HEX_40_RE.fullmatch(target_sha.strip()):
-                raise ValidationError(
-                    "invalid_target_sha", "review child task requires a 40-char hex target_sha."
-                )
-            norm_sha = target_sha.strip().lower()
-            try:
-                await asyncio.to_thread(self._company.git_ws.list_changed_paths, norm_sha, norm_sha)
-            except SourdoughError as exc:
-                raise NotFoundError(
-                    "commit_not_found", f"Review target_sha not found: {norm_sha}"
-                ) from exc
-        elif target_sha is not None:
-            raise ValidationError("unexpected_target_sha", "target_sha is only valid for review.")
-        base_sha: str | None = (
-            None
-            if mode == "blind_research"
-            else await asyncio.to_thread(self._company.git_ws.main_sha)
-        )
-        return norm_sha, base_sha
-
     async def _tool_spawn_task(
         self, tok_hash: str, binding: McpSessionBinding, args: _SpawnTaskArgs
     ) -> dict[str, object]:
         mode: TaskMode = args.mode if args.mode is not None else "standard"
-        norm_sha, base_sha = await self._resolve_spawn_shas(mode, args.target_sha)
-        title = self._company.scrubber.scrub_text(args.title.strip())
-        instructions = self._company.scrubber.scrub_text(args.instructions.strip())
-        agent_slug = args.agent_slug.strip()
-        now, child_id = now_utc_str(self._company.clock), self._company.ids.new_id("task")
-        with self._company.db.write_tx() as tx:
-            _, policy = self._company.require_active_company(tx)
-            parent = self._require_running_session_tx(tx, binding, tok_hash)
-            child_depth = int(str(parent["depth"])) + 1
-            if child_depth > _MAX_TASK_DEPTH:
-                raise ValidationError("max_depth_exceeded", "Task nesting depth cannot exceed 3.")
-            parent_prio = int(str(parent["priority"]))
-            eff_prio = parent_prio if args.priority is None else args.priority
-            if eff_prio < parent_prio:
-                raise ValidationError(
-                    "invalid_priority", f"Child priority ({eff_prio}) must be in {parent_prio}..3."
-                )
-            cnt_row = tx.fetchone(
-                "SELECT COUNT(*) AS c FROM tasks WHERE parent_task_id = ?", (binding.task_id,)
-            )
-            if cnt_row is not None and int(str(cnt_row["c"])) >= policy.max_children_per_task:
-                raise ConflictError("max_children_exceeded", "Task reached max_children_per_task.")
-            ag = tx.fetchone("SELECT agent_id, status FROM agents WHERE slug = ?", (agent_slug,))
-            if ag is None:
-                raise NotFoundError("agent_not_found", f"Agent not found: {agent_slug!r}")
-            if str(ag["status"]) != "active":
-                raise ConflictError("agent_not_active", f"Agent {agent_slug!r} is not active.")
-            if mode == "review" and str(ag["agent_id"]) == binding.agent_id:
-                raise ForbiddenError("self_review_forbidden", "Agent cannot assign review to self.")
-            created = insert_task_tx(
-                tx,
-                task_id=child_id,
-                parent_task_id=binding.task_id,
-                agent_id=str(ag["agent_id"]),
-                mode=mode,
-                priority=eff_prio,
-                depth=child_depth,
-                title=title,
-                instructions=instructions,
-                target_sha=norm_sha,
-                base_sha=base_sha,
-                now=now,
-            )
-            self._company.record_audit(
-                tx,
-                actor_type="agent",
-                actor_id=binding.agent_id,
-                event_type="task.spawned",
-                resource_type="task",
-                resource_id=child_id,
-                detail={"parent_task_id": binding.task_id, "mode": mode, "depth": child_depth},
-            )
-        self._company.emit_event(
-            "task.created", {"task_id": child_id, "parent_task_id": binding.task_id}
+        return await spawn_child_task(
+            self._company,
+            parent_task_id=binding.task_id,
+            caller_agent_id=binding.agent_id,
+            agent_slug=args.agent_slug,
+            mode=mode,
+            priority=args.priority,
+            target_sha=args.target_sha,
+            title=args.title,
+            instructions=args.instructions,
+            verify_parent_tx=lambda tx: self._require_running_session_tx(tx, binding, tok_hash),
         )
-        return created
 
     def _tool_record_finding(
         self, tok_hash: str, binding: McpSessionBinding, args: _RecordFindingArgs
@@ -771,7 +666,8 @@ class McpToolServer:
                     f"Trigger task priority ({args.task_template.priority}) cannot preempt caller "
                     f"({parent_prio}).",
                 )
-            return self._company.create_trigger(
+            return create_trigger(
+                self._company,
                 agent_id=binding.agent_id,
                 kind=args.kind,
                 schedule_expr=args.schedule_expr,

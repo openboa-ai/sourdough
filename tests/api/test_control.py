@@ -21,8 +21,10 @@ from sourdough.api.common import (
 from sourdough.api.control import build_control_plane_app
 from sourdough.api.worker import build_worker_plane_app
 from sourdough.company.company import CompanyService
+from sourdough.company.connectors import ConnectorRegistry
 from sourdough.company.mcp_tools import McpToolServer
 from sourdough.company.merge_gate import MergeGate
+from sourdough.company.outbound import OutboundExecutor
 from sourdough.company.proposals import ProposalService
 from sourdough.company.scheduler import Scheduler
 from sourdough.domain.clock import FixedClock, now_utc_str
@@ -143,9 +145,11 @@ async def test_control_and_worker_plane_security_crud_mcp_undo_and_sse(
             on_event=hub.publish,
         )
         sandbox = _LocalSubprocessSandbox()
+        connectors = ConnectorRegistry(company=svc)
         gate = MergeGate(company=svc, sandbox=sandbox)
-        props = ProposalService(company=svc, merge_gate=gate, egress=gw)
-        mcp = McpToolServer(company=svc, merge_gate=gate, proposals=props)
+        outbound = OutboundExecutor(company=svc, egress=gw)
+        props = ProposalService(company=svc, merge_gate=gate, outbound=outbound)
+        mcp = McpToolServer(company=svc, merge_gate=gate, proposals=props, outbound=outbound)
         proxy = LlmBudgetProxy(
             secret_store=vault, scrubber=scrubber, rate_cards=None, on_usage=lambda *_: None
         )
@@ -170,6 +174,7 @@ async def test_control_and_worker_plane_security_crud_mcp_undo_and_sse(
         host_token = ensure_host_token(tmp_path)
         ctrl_app = build_control_plane_app(
             company=svc,
+            connectors=connectors,
             merge_gate=gate,
             proposals=props,
             scheduler=sched,
@@ -536,9 +541,11 @@ async def test_interface_hardening_cancel_proposals_triggers_logs_and_sse(
             on_event=hub.publish,
         )
         sandbox = _LocalSubprocessSandbox()
+        connectors = ConnectorRegistry(company=svc)
         gate = MergeGate(company=svc, sandbox=sandbox)
-        props = ProposalService(company=svc, merge_gate=gate, egress=gw)
-        mcp = McpToolServer(company=svc, merge_gate=gate, proposals=props)
+        outbound = OutboundExecutor(company=svc, egress=gw)
+        props = ProposalService(company=svc, merge_gate=gate, outbound=outbound)
+        mcp = McpToolServer(company=svc, merge_gate=gate, proposals=props, outbound=outbound)
         proxy = LlmBudgetProxy(
             secret_store=vault, scrubber=scrubber, rate_cards=None, on_usage=lambda *_: None
         )
@@ -565,6 +572,7 @@ async def test_interface_hardening_cancel_proposals_triggers_logs_and_sse(
         host_token = ensure_host_token(tmp_path)
         ctrl_app = build_control_plane_app(
             company=svc,
+            connectors=connectors,
             merge_gate=gate,
             proposals=props,
             scheduler=sched,

@@ -90,7 +90,9 @@ _BANNED_CLOCK_ENV_PAIRS: frozenset[tuple[str, str]] = frozenset(
         ("os", "getenvb"),
     }
 )
-_MUTABLE_CTOR_NAMES: frozenset[str] = frozenset({"dict", "list", "set"})
+_MUTABLE_CTOR_NAMES: frozenset[str] = frozenset(
+    {"dict", "list", "set", "bytearray", "defaultdict", "deque", "Counter", "OrderedDict"}
+)
 FORBIDDEN_CORE_TERMS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("sqlalchemy", re.compile(r"\bsqlalchemy\b", re.IGNORECASE)),
     ("alembic", re.compile(r"\balembic\b", re.IGNORECASE)),
@@ -366,7 +368,7 @@ def _collect_clock_env_imports(tree: ast.AST) -> tuple[dict[str, str], dict[str,
 
 
 def test_pure_core_no_direct_wall_clock_or_env() -> None:
-    """Keep pure domain cores deterministic by banning wall-clock and `os.environ` reads."""
+    """Keep pure core layers (`domain/`, `company/`) free of wall-clock and `os.environ` reads."""
     violations: list[str] = []
     for py_file in _iter_py_files(SRC_ROOT):
         layer = _layer_of(py_file)
@@ -380,7 +382,7 @@ def test_pure_core_no_direct_wall_clock_or_env() -> None:
                 if (resolved, node.attr) in _BANNED_CLOCK_ENV_PAIRS:
                     violations.append(
                         f"{_rel(py_file)}:{node.lineno}: [Principle #3] direct "
-                        f"`{resolved}.{node.attr}` in pure domain layer "
+                        f"`{resolved}.{node.attr}` in pure core layer `{layer}/` "
                         "-> HOW TO FIX: Inject `Clock` or explicit config."
                     )
             elif (
@@ -395,13 +397,13 @@ def test_pure_core_no_direct_wall_clock_or_env() -> None:
                 ):
                     violations.append(
                         f"{_rel(py_file)}:{node.lineno}: [Principle #3] direct "
-                        f"`datetime.{node.value.attr}.{node.attr}` in pure domain layer "
+                        f"`datetime.{node.value.attr}.{node.attr}` in pure core layer `{layer}/` "
                         "-> HOW TO FIX: Inject `Clock` or explicit config."
                     )
             elif isinstance(node, ast.Name) and node.id in direct_banned:
                 violations.append(
                     f"{_rel(py_file)}:{node.lineno}: [Principle #3] direct "
-                    f"`{direct_banned[node.id]}` in pure domain layer "
+                    f"`{direct_banned[node.id]}` in pure core layer `{layer}/` "
                     "-> HOW TO FIX: Inject `Clock` or explicit config."
                 )
     assert violations == [], "\n".join(violations)
@@ -430,36 +432,87 @@ def test_zero_broad_contextlib_suppress() -> None:
 
 
 def _is_mutable_initializer(value: ast.AST | None) -> bool:
-    if isinstance(value, (ast.List, ast.Set, ast.Dict)):
+    if isinstance(value, (ast.List, ast.Set, ast.Dict, ast.ListComp, ast.SetComp, ast.DictComp)):
         return True
-    return (
-        isinstance(value, ast.Call)
-        and isinstance(value.func, ast.Name)
-        and value.func.id in _MUTABLE_CTOR_NAMES
-    )
+    if isinstance(value, ast.Tuple):
+        return any(_is_mutable_initializer(elt) for elt in value.elts)
+    if isinstance(value, ast.Call):
+        if isinstance(value.func, ast.Name) and value.func.id in _MUTABLE_CTOR_NAMES:
+            return True
+        if (
+            isinstance(value.func, ast.Attribute)
+            and isinstance(value.func.value, ast.Name)
+            and value.func.value.id == "dict"
+            and value.func.attr == "fromkeys"
+        ):
+            return True
+    return False
+
+
+def _assign_target_names(target: ast.AST) -> list[str]:
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return [name for elt in target.elts for name in _assign_target_names(elt)]
+    return []
+
+
+def _find_mutable_module_globals(tree: ast.Module, *, rel_path: str) -> list[str]:
+    violations: list[str] = []
+    for stmt in tree.body:
+        if (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and _is_mutable_initializer(stmt.value)
+        ):
+            violations.append(
+                f"{rel_path}:{stmt.lineno}: [Principle #3] mutable module global "
+                f"'{stmt.target.id}' -> HOW TO FIX: Use `tuple`/`frozenset`/`MappingProxyType` "
+                "or instance state."
+            )
+        elif isinstance(stmt, ast.Assign) and _is_mutable_initializer(stmt.value):
+            violations.extend(
+                f"{rel_path}:{stmt.lineno}: [Principle #3] mutable module global '{name}' "
+                "-> HOW TO FIX: Use `tuple`/`frozenset`/`MappingProxyType` or instance state."
+                for tgt in stmt.targets
+                for name in _assign_target_names(tgt)
+            )
+    return violations
 
 
 def test_zero_mutable_module_globals_in_src() -> None:
-    """Ban mutable module-level global lists/sets/dicts across production packages."""
+    """Ban ALL mutable module-level globals (including UPPERCASE) across `src/sourdough/`."""
     violations: list[str] = []
     for py_file in _iter_py_files(SRC_ROOT):
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        for stmt in tree.body:
-            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-                name = stmt.target.id
-                if _is_mutable_initializer(stmt.value) and not name.isupper():
-                    violations.append(
-                        f"{_rel(py_file)}:{stmt.lineno}: [Principle #3] mutable module global "
-                        f"'{name}' -> HOW TO FIX: Use `tuple`/`frozenset` or instance state."
-                    )
-            elif isinstance(stmt, ast.Assign) and _is_mutable_initializer(stmt.value):
-                violations.extend(
-                    f"{_rel(py_file)}:{stmt.lineno}: [Principle #3] mutable module "
-                    f"global '{tgt.id}' -> HOW TO FIX: Use immutable constant or class."
-                    for tgt in stmt.targets
-                    if isinstance(tgt, ast.Name) and not tgt.id.isupper()
-                )
+        violations.extend(_find_mutable_module_globals(tree, rel_path=_rel(py_file)))
     assert violations == [], "\n".join(violations)
+
+    for bad_code in (
+        "UPPER_MAP = {'a': 1}",
+        "UPPER_LIST: list[int] = [1, 2]",
+        "UPPER_SET = {x for x in (1, 2)}",
+        "UPPER_COMP = [x for x in (1, 2)]",
+        "UPPER_DCOMP = {k: k for k in ('a',)}",
+        "CACHE = dict()",
+        "A, B = [], {}",
+        "BUF = bytearray()",
+        "KEYS = dict.fromkeys(('a', 'b'))",
+        "DD = defaultdict(list)",
+    ):
+        assert _find_mutable_module_globals(ast.parse(bad_code), rel_path="src/sourdough/x.py")
+    assert (
+        _find_mutable_module_globals(
+            ast.parse(
+                "from types import MappingProxyType\n"
+                "OK_TUP = (1, 2)\n"
+                "OK_SET = frozenset({'a'})\n"
+                "OK_MAP = MappingProxyType({'a': 1})\n"
+            ),
+            rel_path="src/sourdough/x.py",
+        )
+        == []
+    )
 
 
 def test_glossary_and_schema_parity() -> None:

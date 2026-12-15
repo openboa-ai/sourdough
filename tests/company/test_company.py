@@ -8,7 +8,10 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from sourdough.company.briefing import build_briefing
 from sourdough.company.company import CompanyService
+from sourdough.company.connectors import ConnectorRegistry
+from sourdough.company.triggers import create_trigger
 from sourdough.domain.clock import FixedClock, now_utc_str
 from sourdough.domain.errors import ConflictError, ForbiddenError, ValidationError
 from sourdough.domain.ids import Uuid7IdGenerator
@@ -63,11 +66,12 @@ async def test_company_lifecycle_briefing_secrets_and_pause(tmp_path: pathlib.Pa
             clock=clock,
             ids=ids,
         )
+        connectors = ConnectorRegistry(company=svc)
         init_res = await svc.init_company(name="Acme Co", charter_md="# Acme Charter\n")
         assert init_res["name"] == "Acme Co"
         with pytest.raises(ConflictError):
             await svc.init_company(name="Dup", charter_md="# Dup\n")
-        assert svc.get_briefing()["presence"] == "quiet"
+        assert build_briefing(db, clock)["presence"] == "quiet"
 
         # Agent CRUD + trigger + retirement cancels queued work and disables triggers.
         lead = svc.create_agent(
@@ -78,7 +82,8 @@ async def test_company_lifecycle_briefing_secrets_and_pause(tmp_path: pathlib.Pa
             writable_path_globs=("src/**", "skills/**"),
         )
         lead_id = str(lead["agent_id"])
-        svc.create_trigger(
+        create_trigger(
+            svc,
             agent_id=lead_id,
             kind="timer",
             schedule_expr="2026-06-01T13:00:00.000000Z",
@@ -87,7 +92,8 @@ async def test_company_lifecycle_briefing_secrets_and_pause(tmp_path: pathlib.Pa
         )
         for bad_cron in ("0-59 * * * *", "0,59 * * * *", "99 99 99 99 99", "*** /// --- * *"):
             with pytest.raises(ValidationError):
-                svc.create_trigger(
+                create_trigger(
+                    svc,
                     agent_id=lead_id,
                     kind="cron",
                     schedule_expr=bad_cron,
@@ -95,7 +101,8 @@ async def test_company_lifecycle_briefing_secrets_and_pause(tmp_path: pathlib.Pa
                     next_fire_at="2026-06-01T13:00:00.000000Z",
                 )
         with pytest.raises(ValidationError):
-            svc.create_trigger(
+            create_trigger(
+                svc,
                 agent_id=lead_id,
                 kind="timer",
                 schedule_expr="2026-06-01T12:00:05.000000Z",
@@ -104,14 +111,14 @@ async def test_company_lifecycle_briefing_secrets_and_pause(tmp_path: pathlib.Pa
             )
         # Secrets create/rotate/revoke + scope mismatch + scrubber min-length guard.
         with pytest.raises(ValidationError):
-            svc.set_secret(slug="too-short", scope="connector", plaintext="abcde")
+            connectors.set_secret(slug="too-short", scope="connector", plaintext="abcde")
         sec_val_1 = "connector-" + "secret-v1-abcdef"
         sec_val_2 = "connector-" + "secret-v2-ghijkl"
-        sec = svc.set_secret(slug="broker-api", scope="connector", plaintext=sec_val_1)
+        sec = connectors.set_secret(slug="broker-api", scope="connector", plaintext=sec_val_1)
         assert sec["version"] == 1
         with pytest.raises(ConflictError):
-            svc.set_secret(slug="broker-api", scope="llm_provider", plaintext="other-secret")
-        sec2 = svc.set_secret(slug="broker-api", scope="connector", plaintext=sec_val_2)
+            connectors.set_secret(slug="broker-api", scope="llm_provider", plaintext="other-secret")
+        sec2 = connectors.set_secret(slug="broker-api", scope="connector", plaintext=sec_val_2)
         assert sec2["version"] == 2
         # Agent listing exposes explicit pagination & truncation metadata.
         svc.create_agent(slug="peer", name="Peer", harness="scripted", model="test-model")
@@ -121,14 +128,14 @@ async def test_company_lifecycle_briefing_secrets_and_pause(tmp_path: pathlib.Pa
         page2 = svc.list_agents(limit=1, offset=1)
         assert page2["truncated"] is False
         with pytest.raises(ValidationError):
-            svc.create_connector(
+            connectors.create_connector(
                 slug="bad-host",
                 kind="http",
                 base_url="https://api.example.com",
                 allowed_hosts=(".",),
             )
         with pytest.raises(ValidationError):
-            svc.create_connector(
+            connectors.create_connector(
                 slug="bad-auth",
                 kind="http",
                 base_url="https://api.example.com",
@@ -137,7 +144,7 @@ async def test_company_lifecycle_briefing_secrets_and_pause(tmp_path: pathlib.Pa
                 auth_injection={"kind": "header", "name": "X-Auth", "prefix": "Bearer \r\nX: 1"},
             )
         with pytest.raises(ValidationError):
-            svc.create_connector(
+            connectors.create_connector(
                 slug="bad-path",
                 kind="http",
                 base_url="https://api.example.com",
@@ -145,21 +152,21 @@ async def test_company_lifecycle_briefing_secrets_and_pause(tmp_path: pathlib.Pa
                 allowed_paths=("/api/#/../evil",),
             )
         with pytest.raises(ValidationError):
-            svc.create_connector(
+            connectors.create_connector(
                 slug="bad-rule",
                 kind="http",
                 base_url="https://api.example.com",
                 allowed_hosts=("api.example.com",),
                 operation_rules=[{"action_risk": "financial", "amount_field": 123}],
             )
-        svc.create_connector(
+        connectors.create_connector(
             slug="broker",
             kind="http",
             base_url="https://api.example.com",
             allowed_hosts=("api.example.com",),
             secret_id=str(sec2["secret_id"]),
         )
-        revoked = svc.revoke_secret(str(sec2["secret_id"]))
+        revoked = connectors.revoke_secret(str(sec2["secret_id"]))
         assert revoked["status"] == "revoked"
         assert (
             scrubber.scrub_text(f"a={sec_val_1} b={sec_val_2}")
@@ -223,7 +230,7 @@ async def test_company_lifecycle_briefing_secrets_and_pause(tmp_path: pathlib.Pa
         tid, sid = _seed_running_task_and_session(
             svc, agent_id=lead_id, title="Active task", base_sha=git_ws.main_sha()
         )
-        assert svc.get_briefing()["presence"] == "working"
+        assert build_briefing(db, clock)["presence"] == "working"
         hook_calls: list[str] = []
         svc.register_pause_hook(lambda: hook_calls.append("sync_hook"))
 
@@ -237,7 +244,7 @@ async def test_company_lifecycle_briefing_secrets_and_pause(tmp_path: pathlib.Pa
         assert hook_calls == ["sync_hook", "async_kill"]
         assert paused["status"] == "paused"
         assert pem_hdr not in str(paused["pause_reason"])
-        assert svc.get_briefing()["presence"] == "waiting_on_you"
+        assert build_briefing(db, clock)["presence"] == "waiting_on_you"
         with db.read_tx() as tx:
             t_row = tx.fetchone(
                 "SELECT status, latest_update_seq FROM tasks WHERE task_id = ?", (tid,)
@@ -253,7 +260,7 @@ async def test_company_lifecycle_briefing_secrets_and_pause(tmp_path: pathlib.Pa
         assert s_row["cost_basis"] == "unknown_killed"
 
         # Restart scrubber hydration reloads active secret plaintexts into a fresh scrubber.
-        sec_active = svc.set_secret(
+        sec_active = connectors.set_secret(
             slug="restart-key", scope="llm_provider", plaintext="live-secret-restart-9911"
         )
         assert sec_active["version"] == 1

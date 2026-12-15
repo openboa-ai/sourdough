@@ -35,6 +35,21 @@ def build_steps(*, run_all: bool, python_exe: str = sys.executable) -> list[Veri
             timeout_seconds=60.0,
         ),
         VerifyStep(
+            name="GitHub scripts unit tests",
+            command=(
+                python_exe,
+                "-I",
+                "-m",
+                "unittest",
+                "discover",
+                "-s",
+                ".github/scripts",
+                "-p",
+                "test_*.py",
+            ),
+            timeout_seconds=60.0,
+        ),
+        VerifyStep(
             name="Python format check",
             command=(
                 python_exe,

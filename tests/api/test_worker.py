@@ -26,6 +26,7 @@ from sourdough.api.worker import build_worker_plane_app
 from sourdough.company.company import CompanyService
 from sourdough.company.mcp_tools import McpToolServer
 from sourdough.company.merge_gate import MergeGate
+from sourdough.company.outbound import OutboundExecutor
 from sourdough.company.proposals import ProposalService
 from sourdough.domain.clock import FixedClock, now_utc_str
 from sourdough.domain.errors import AuthError, ForbiddenError, NotFoundError
@@ -131,8 +132,9 @@ async def test_worker_plane_isolation_auth_mcp_and_llm_proxy_guards(
             db=db, git_ws=ws, secret_store=vault, scrubber=scrubber, clock=clock, ids=ids
         )
         gate = MergeGate(company=svc, sandbox=_LocalSubprocessSandbox())
-        props = ProposalService(company=svc, merge_gate=gate, egress=gw)
-        mcp = McpToolServer(company=svc, merge_gate=gate, proposals=props)
+        outbound = OutboundExecutor(company=svc, egress=gw)
+        props = ProposalService(company=svc, merge_gate=gate, outbound=outbound)
+        mcp = McpToolServer(company=svc, merge_gate=gate, proposals=props, outbound=outbound)
         proxy = LlmBudgetProxy(secret_store=vault, scrubber=scrubber)
         await svc.init_company(name="Worker Co", charter_md="# Worker Co\n")
         ag = svc.create_agent(
@@ -288,8 +290,9 @@ async def test_worker_plane_asgi_streaming_headers_and_0ms_pause_abort(
             ids=Uuid7IdGenerator(clock),
         )
         gate = MergeGate(company=svc, sandbox=_LocalSubprocessSandbox())
-        props = ProposalService(company=svc, merge_gate=gate, egress=gw)
-        mcp = McpToolServer(company=svc, merge_gate=gate, proposals=props)
+        outbound = OutboundExecutor(company=svc, egress=gw)
+        props = ProposalService(company=svc, merge_gate=gate, outbound=outbound)
+        mcp = McpToolServer(company=svc, merge_gate=gate, proposals=props, outbound=outbound)
         proxy = LlmBudgetProxy(secret_store=vault, scrubber=scrubber)
         try:
             tok = proxy.issue_token(

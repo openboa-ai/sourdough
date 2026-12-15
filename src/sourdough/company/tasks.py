@@ -8,10 +8,15 @@ import json
 import re
 from typing import TYPE_CHECKING, Final
 
-from sourdough.company.validators import require_row, validate_page_bounds
+from sourdough.company.validators import (
+    count_open_children_tx,
+    require_row,
+    validate_page_bounds,
+)
 from sourdough.domain.clock import now_utc_str
 from sourdough.domain.errors import (
     ConflictError,
+    ForbiddenError,
     InvariantError,
     NotFoundError,
     SourdoughError,
@@ -23,9 +28,10 @@ if TYPE_CHECKING:
 
     from sourdough.company.company import CompanyService
     from sourdough.domain.types import HarnessKind, TaskMode
-    from sourdough.platform.db import SqlTx
+    from sourdough.platform.db import ReadSqlTx, SqlTx
 
 _HEX_40_ANY_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-fA-F]{40}\Z")
+_MAX_TASK_DEPTH: Final[int] = 3
 _TERMINAL_TASK_STATUSES: Final[frozenset[str]] = frozenset({"done", "failed", "cancelled"})
 
 
@@ -153,23 +159,29 @@ def get_task_detail(company: CompanyService, task_id: str) -> dict[str, object]:
     }
 
 
-async def _validate_task_sha(company: CompanyService, mode: str, raw_sha: str | None) -> str | None:
-    if mode != "review":
-        if raw_sha is not None:
+async def resolve_task_shas(
+    company: CompanyService, mode: TaskMode, raw_sha: str | None
+) -> tuple[str | None, str | None]:
+    """Validate optional `target_sha` (required for `review`) and resolve live `base_sha`."""
+    norm_sha: str | None = None
+    if mode == "review":
+        if raw_sha is None or not _HEX_40_ANY_RE.fullmatch(raw_sha.strip()):
             raise ValidationError(
-                "unexpected_target_sha", "target_sha is only valid for review tasks."
+                "invalid_target_sha", "review task requires a 40-char hex target_sha."
             )
-        return None
-    if raw_sha is None or not _HEX_40_ANY_RE.fullmatch(raw_sha.strip()):
-        raise ValidationError(
-            "invalid_target_sha", "review task requires a 40-char hex target_sha."
-        )
-    norm = raw_sha.strip().lower()
-    try:
-        await asyncio.to_thread(company.git_ws.list_changed_paths, norm, norm)
-    except SourdoughError as exc:
-        raise NotFoundError("commit_not_found", f"Review target_sha not found: {norm}") from exc
-    return norm
+        norm_sha = raw_sha.strip().lower()
+        try:
+            await asyncio.to_thread(company.git_ws.list_changed_paths, norm_sha, norm_sha)
+        except SourdoughError as exc:
+            raise NotFoundError(
+                "commit_not_found", f"Review target_sha not found: {norm_sha}"
+            ) from exc
+    elif raw_sha is not None:
+        raise ValidationError("unexpected_target_sha", "target_sha is only valid for review tasks.")
+    base_sha: str | None = (
+        None if mode == "blind_research" else await asyncio.to_thread(company.git_ws.main_sha)
+    )
+    return norm_sha, base_sha
 
 
 def _validate_task_inputs(
@@ -210,12 +222,9 @@ async def create_task(
     eff_mode, eff_prio, raw_title, raw_instr = _validate_task_inputs(
         mode=mode, priority=priority, title=title, instructions=instructions
     )
-    norm_sha = await _validate_task_sha(company, eff_mode, target_sha)
+    norm_sha, base_sha = await resolve_task_shas(company, eff_mode, target_sha)
     clean_title = company.scrubber.scrub_text(raw_title)
     clean_instr = company.scrubber.scrub_text(raw_instr)
-    base_sha: str | None = (
-        None if eff_mode == "blind_research" else await asyncio.to_thread(company.git_ws.main_sha)
-    )
     task_id, now = company.ids.new_id("task"), now_utc_str(company.clock)
     with company.db.write_tx() as tx:
         company.require_company_row(tx)
@@ -252,6 +261,82 @@ async def create_task(
             detail={"agent_id": aid, "mode": eff_mode, "priority": eff_prio},
         )
     company.emit_event("task.created", {"task_id": task_id, "agent_id": aid})
+    return created
+
+
+async def spawn_child_task(
+    company: CompanyService,
+    *,
+    parent_task_id: str,
+    caller_agent_id: str,
+    agent_slug: str,
+    mode: TaskMode,
+    priority: int | None,
+    target_sha: str | None,
+    title: str,
+    instructions: str,
+    verify_parent_tx: Callable[[ReadSqlTx], dict[str, object]],
+) -> dict[str, object]:
+    """Validate and enqueue a depth-bounded child task on behalf of a running parent session."""
+    eff_mode, _, raw_title, raw_instr = _validate_task_inputs(
+        mode=mode,
+        priority=3 if priority is None else priority,
+        title=title,
+        instructions=instructions,
+    )
+    norm_sha, base_sha = await resolve_task_shas(company, eff_mode, target_sha)
+    clean_title = company.scrubber.scrub_text(raw_title)
+    clean_instr = company.scrubber.scrub_text(raw_instr)
+    clean_slug = agent_slug.strip()
+    now, child_id = now_utc_str(company.clock), company.ids.new_id("task")
+    with company.db.write_tx() as tx:
+        _, policy = company.require_active_company(tx)
+        parent = verify_parent_tx(tx)
+        child_depth = int(str(parent["depth"])) + 1
+        if child_depth > _MAX_TASK_DEPTH:
+            raise ValidationError("max_depth_exceeded", "Task nesting depth cannot exceed 3.")
+        parent_prio = int(str(parent["priority"]))
+        eff_prio = parent_prio if priority is None else priority
+        if eff_prio < parent_prio:
+            raise ValidationError(
+                "invalid_priority", f"Child priority ({eff_prio}) must be in {parent_prio}..3."
+            )
+        if (
+            tx.fetch_int("SELECT COUNT(*) FROM tasks WHERE parent_task_id = ?", (parent_task_id,))
+            >= policy.max_children_per_task
+        ):
+            raise ConflictError("max_children_exceeded", "Task reached max_children_per_task.")
+        ag = tx.fetchone("SELECT agent_id, status FROM agents WHERE slug = ?", (clean_slug,))
+        if ag is None:
+            raise NotFoundError("agent_not_found", f"Agent not found: {clean_slug!r}")
+        if str(ag["status"]) != "active":
+            raise ConflictError("agent_not_active", f"Agent {clean_slug!r} is not active.")
+        if eff_mode == "review" and str(ag["agent_id"]) == caller_agent_id:
+            raise ForbiddenError("self_review_forbidden", "Agent cannot assign review to self.")
+        created = insert_task_tx(
+            tx,
+            task_id=child_id,
+            parent_task_id=parent_task_id,
+            agent_id=str(ag["agent_id"]),
+            mode=eff_mode,
+            priority=eff_prio,
+            depth=child_depth,
+            title=clean_title,
+            instructions=clean_instr,
+            target_sha=norm_sha,
+            base_sha=base_sha,
+            now=now,
+        )
+        company.record_audit(
+            tx,
+            actor_type="agent",
+            actor_id=caller_agent_id,
+            event_type="task.spawned",
+            resource_type="task",
+            resource_id=child_id,
+            detail={"parent_task_id": parent_task_id, "mode": mode, "depth": child_depth},
+        )
+    company.emit_event("task.created", {"task_id": child_id, "parent_task_id": parent_task_id})
     return created
 
 
@@ -395,16 +480,6 @@ def has_required_finding_tx(
             return None
 
 
-def count_open_children_tx(tx: SqlTx, task_id: str) -> int:
-    """Count non-terminal child tasks belonging to `task_id`."""
-    row = tx.fetchone(
-        "SELECT COUNT(*) AS c FROM tasks WHERE parent_task_id = ? "
-        "AND status IN ('queued','running','waiting_children','blocked_proposal')",
-        (task_id,),
-    )
-    return int(str(row["c"])) if row is not None else 0
-
-
 def wake_ready_parents(company: CompanyService, now: str) -> int:
     """Keyset-paginated wakeup of all `waiting_children` parents with zero open children."""
     with company.db.read_tx() as rtx:
@@ -474,6 +549,8 @@ __all__ = (
     "insert_task_tx",
     "list_tasks",
     "recover_orphaned_running_tasks",
+    "resolve_task_shas",
+    "spawn_child_task",
     "steer_task",
     "wake_ready_parents",
 )

@@ -9,8 +9,10 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from sourdough.company.briefing import build_briefing
 from sourdough.company.company import CompanyService
 from sourdough.company.merge_gate import MergeGate
+from sourdough.company.triggers import create_trigger
 from sourdough.domain.clock import FixedClock, now_utc_str
 from sourdough.domain.errors import (
     ConflictError,
@@ -203,7 +205,7 @@ async def test_merge_gate_isolated_checks_proposals_peer_review_crash_and_undo(
         assert prop_res.status == "proposal_opened"
         assert prop_res.proposal_id is not None
         assert prop_res.checked_sha is not None
-        assert svc.get_briefing()["presence"] == "waiting_on_you"
+        assert build_briefing(db, clock)["presence"] == "waiting_on_you"
         with pytest.raises(ConflictError):
             await gate.fulfill_approved_gated_merge(
                 proposal_id=prop_res.proposal_id,
@@ -218,7 +220,7 @@ async def test_merge_gate_isolated_checks_proposals_peer_review_crash_and_undo(
                 "resolved_at = ? WHERE proposal_id = ?",
                 (now_utc_str(clock), prop_res.proposal_id),
             )
-        assert svc.get_briefing()["presence"] == "working"
+        assert build_briefing(db, clock)["presence"] == "working"
         with pytest.raises(ConflictError):
             svc.update_agent(author_id, status="retired")
         fulfilled = await gate.fulfill_approved_gated_merge(
@@ -608,7 +610,8 @@ async def test_approved_gated_merge_notifies_parent_resets_trigger_and_emits_pro
             writable_path_globs=("COMPANY.md",),
         )
         aid = str(ag["agent_id"])
-        trig = svc.create_trigger(
+        trig = create_trigger(
+            svc,
             agent_id=aid,
             kind="timer",
             schedule_expr="2026-06-02T12:00:00.000000Z",

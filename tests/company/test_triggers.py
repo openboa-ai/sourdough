@@ -14,7 +14,7 @@ import pytest
 from sourdough.company.company import CompanyService
 from sourdough.company.session_ops import should_checkpoint_standard_tx
 from sourdough.company.tasks import has_required_finding_tx, wake_ready_parents
-from sourdough.company.triggers import TriggerEvaluator, compute_next_cron_utc
+from sourdough.company.triggers import TriggerEvaluator, compute_next_cron_utc, create_trigger
 from sourdough.company.validators import validate_cron_min_interval
 from sourdough.domain.clock import FixedClock, now_utc_str
 from sourdough.domain.errors import ValidationError
@@ -140,7 +140,8 @@ async def test_trigger_evaluator_pagination_overlap_circuit_breaker_and_pause(
         assert tr_last["enabled"] == 0
 
         # 2. Overlap skip bypasses precheck completely (0 sandbox calls!) and doesn't trip breaker.
-        trig_ov = svc.create_trigger(
+        trig_ov = create_trigger(
+            svc,
             agent_id=aid,
             kind="cron",
             schedule_expr="*/15 * * * *",
@@ -275,7 +276,8 @@ async def test_trigger_evaluator_pagination_overlap_circuit_breaker_and_pause(
 
         # 7. Pausing mid-page stops evaluating subsequent triggers (no 2nd precheck launched).
         monkeypatch.setattr(ws, "prepare_worker_clone", orig_prep)
-        trig_2 = svc.create_trigger(
+        trig_2 = create_trigger(
+            svc,
             agent_id=aid,
             kind="cron",
             schedule_expr="*/15 * * * *",
@@ -303,7 +305,8 @@ async def test_trigger_evaluator_pagination_overlap_circuit_breaker_and_pause(
         await svc.resume_company()
         with db.write_tx() as tx:
             tx.execute("UPDATE triggers SET enabled = 0")
-        trig_blind = svc.create_trigger(
+        trig_blind = create_trigger(
+            svc,
             agent_id=aid,
             kind="timer",
             schedule_expr="2026-06-02T12:00:00.000000Z",
@@ -372,14 +375,16 @@ async def test_corrupt_trigger_trips_circuit_without_starving_later_triggers(
         await svc.init_company(name="TrgDbErrCo", charter_md="# Charter\n")
         ag = svc.create_agent(slug="a1", name="A1", harness="scripted", model="m1")
         aid = str(ag["agent_id"])
-        t_bad = svc.create_trigger(
+        t_bad = create_trigger(
+            svc,
             agent_id=aid,
             kind="timer",
             schedule_expr="2026-06-01T12:10:00.000000Z",
             task_template={"title": "Will corrupt", "instructions": "Bad"},
             next_fire_at="2026-06-01T12:10:00.000000Z",
         )
-        t_good = svc.create_trigger(
+        t_good = create_trigger(
+            svc,
             agent_id=aid,
             kind="timer",
             schedule_expr="2026-06-01T12:11:00.000000Z",

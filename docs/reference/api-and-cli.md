@@ -23,7 +23,7 @@ Sourdough runs **two isolated HTTP listeners**:
 
 ## 2. CLI Reference (`cli.py`)
 
-`sourdough` provides full parity with `/api/v1` over loopback HTTP (`host.token` read automatically from `<company_dir>/host.token`):
+`sourdough` provides core operator lifecycle commands over loopback HTTP (`host.token` read automatically from `<company_dir>/host.token`), while `/api/v1` exposes the full headless control plane:
 
 ```sh
 sourdough up [--company-dir PATH] [--port 4310] [--worker-host 127.0.0.1] [--worker-port 4311] [--sandbox auto|oci|host] [--oci-image IMAGE] [--oci-network NET] [--allow-dev-loopback] [--log-level LEVEL]  # Boot local Sovereign Node (shares flags with sourdough-server)

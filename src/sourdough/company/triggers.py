@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Final
 
 from cronsim import CronSim, CronSimError
 
+from sourdough.company import validators as v
 from sourdough.company.session_ops import (
     await_uninterruptible,
     record_dedup_system_finding_tx,
@@ -22,15 +23,17 @@ from sourdough.company.validators import (
     validate_page_bounds,
     validate_precheck_cmd,
 )
-from sourdough.domain.clock import format_utc, parse_utc
+from sourdough.domain.clock import format_utc, is_canonical_utc_str, parse_utc
 from sourdough.domain.errors import ConflictError, NotFoundError, SourdoughError, ValidationError
 from sourdough.platform.db import DatabaseError
 
 if TYPE_CHECKING:
     import pathlib
+    from collections.abc import Mapping, Sequence
 
     from sourdough.company.company import CompanyService
     from sourdough.domain.ports import SandboxProvider
+    from sourdough.domain.types import ActorType, CompanyPolicy, TriggerKind
     from sourdough.platform.db import SqlTx
 
 TRIGGER_CIRCUIT_THRESHOLD: Final[int] = 3
@@ -49,6 +52,99 @@ def compute_next_cron_utc(expr: str, after_utc: datetime) -> datetime:
         raise ValidationError(
             "invalid_schedule", f"Cron expression never matches: {expr!r}"
         ) from exc
+
+
+def _check_trigger_agent_capacity(
+    tx: SqlTx,
+    agent_id: str,
+    policy: CompanyPolicy,
+    actor_type: ActorType,
+    pre: list[str] | None,
+) -> None:
+    agent = tx.fetchone("SELECT status FROM agents WHERE agent_id = ?", (agent_id,))
+    if agent is None:
+        raise NotFoundError("agent_not_found", f"Agent not found: {agent_id}")
+    if agent["status"] != "active":
+        raise ConflictError("agent_not_active", "Cannot attach trigger to inactive agent.")
+    cnt = tx.fetch_int(
+        "SELECT COUNT(*) FROM triggers WHERE agent_id = ? AND enabled = 1", (agent_id,)
+    )
+    if cnt >= policy.max_triggers_per_agent:
+        raise ConflictError("trigger_limit_reached", "Agent reached max_triggers_per_agent.")
+    if pre is not None and actor_type == "agent" and not policy.allow_agent_precheck_cmds:
+        raise ValidationError("precheck_forbidden", "Agents cannot set precheck_cmd.")
+
+
+def create_trigger(
+    company: CompanyService,
+    *,
+    agent_id: str,
+    kind: TriggerKind,
+    schedule_expr: str,
+    task_template: Mapping[str, object],
+    next_fire_at: str,
+    precheck_cmd: Sequence[str] | None = None,
+    actor_type: ActorType = "founder",
+    actor_id: str = "founder",
+) -> dict[str, object]:
+    """Create one validated `$0`-idle cron/timer trigger enforcing policy caps."""
+    if kind not in v.VALID_TRIGGER_KINDS:
+        raise ValidationError("invalid_trigger", f"Unsupported trigger kind: {kind!r}")
+    clean_expr = schedule_expr.strip()
+    if not clean_expr or not is_canonical_utc_str(next_fire_at):
+        raise ValidationError("invalid_trigger", "Valid schedule_expr and UTC next_fire_at req.")
+    clean_pre = validate_precheck_cmd(precheck_cmd)
+    tpl_title = task_template.get("title")
+    if not isinstance(tpl_title, str) or not tpl_title.strip():
+        raise ValidationError("invalid_trigger", "task_template.title must be non-empty str.")
+    scrubbed_tpl = v.scrub_json_value(company.scrubber, dict(task_template))
+    now_dt, trigger_id = company.clock.now_utc(), company.ids.new_id("trigger")
+    now = format_utc(now_dt)
+    with company.db.write_tx() as tx:
+        if actor_type == "agent":
+            _, policy = company.require_active_company(tx)
+        else:
+            policy = policy_from_mapping(
+                json.loads(str(company.require_company_row(tx)["policy_json"]))
+            )
+        if kind == "cron":
+            v.validate_cron_min_interval(clean_expr, policy.min_trigger_interval_seconds)
+        else:
+            v.validate_timer_schedule(
+                clean_expr, next_fire_at, now_dt, policy.min_trigger_interval_seconds
+            )
+        _check_trigger_agent_capacity(tx, agent_id, policy, actor_type, clean_pre)
+        pre_json = json.dumps(clean_pre) if clean_pre is not None else None
+        tpl_json = json.dumps(scrubbed_tpl, sort_keys=True)
+        t_params = (
+            trigger_id,
+            agent_id,
+            kind,
+            clean_expr,
+            pre_json,
+            tpl_json,
+            next_fire_at,
+            now,
+            now,
+        )
+        tx.execute(
+            "INSERT INTO triggers (trigger_id, agent_id, kind, schedule_expr, "
+            "precheck_cmd_json, task_template_json, enabled, next_fire_at, last_fired_at, "
+            "consecutive_failures, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, 1, ?, NULL, 0, ?, ?)",
+            t_params,
+        )
+        company.record_audit(
+            tx,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            event_type="trigger.created",
+            resource_type="trigger",
+            resource_id=trigger_id,
+            detail={"agent_id": agent_id, "kind": kind, "schedule_expr": clean_expr},
+        )
+        created = tx.fetchone("SELECT * FROM triggers WHERE trigger_id = ?", (trigger_id,))
+    return require_row(created, "trigger")
 
 
 def list_triggers(
@@ -124,11 +220,11 @@ def _validate_trigger_reenable_tx(
     ag = tx.fetchone("SELECT status FROM agents WHERE agent_id = ?", (str(row["agent_id"]),))
     if ag is None or str(ag["status"]) != "active":
         raise ConflictError("agent_not_active", "Cannot enable trigger for inactive agent.")
-    cnt = tx.fetchone(
-        "SELECT COUNT(*) AS c FROM triggers WHERE agent_id = ? AND enabled = 1",
+    cnt = tx.fetch_int(
+        "SELECT COUNT(*) FROM triggers WHERE agent_id = ? AND enabled = 1",
         (str(row["agent_id"]),),
     )
-    if cnt is not None and int(str(cnt["c"])) >= max_triggers:
+    if cnt >= max_triggers:
         raise ConflictError("trigger_limit_reached", "Agent trigger limit reached.")
     if str(row["kind"]) == "timer":
         if next_fire is None or parse_utc(next_fire) <= now_dt:
@@ -340,12 +436,12 @@ class TriggerEvaluator:
                     now=now,
                 )
             return None
-        open_row = tx.fetchone(
-            "SELECT COUNT(*) AS c FROM tasks WHERE trigger_id = ? "
+        open_cnt = tx.fetch_int(
+            "SELECT COUNT(*) FROM tasks WHERE trigger_id = ? "
             "AND status IN ('queued','running','waiting_children','blocked_proposal')",
             (tid,),
         )
-        if precheck_status == "skip" or (open_row is not None and int(str(open_row["c"])) > 0):
+        if precheck_status == "skip" or open_cnt > 0:
             tx.execute(
                 "UPDATE triggers SET next_fire_at = ?, enabled = ?, consecutive_failures = 0, "
                 "updated_at = ? WHERE trigger_id = ?",
@@ -414,12 +510,14 @@ class TriggerEvaluator:
             comp = tx.fetchone("SELECT status FROM company WHERE singleton_slot = 1")
             if comp is None or comp["status"] != "active":
                 return False
-            open_row = tx.fetchone(
-                "SELECT COUNT(*) AS c FROM tasks WHERE trigger_id = ? "
-                "AND status IN ('queued','running','waiting_children','blocked_proposal')",
-                (tid,),
+            has_open = (
+                tx.fetch_int(
+                    "SELECT COUNT(*) FROM tasks WHERE trigger_id = ? "
+                    "AND status IN ('queued','running','waiting_children','blocked_proposal')",
+                    (tid,),
+                )
+                > 0
             )
-            has_open = open_row is not None and int(str(open_row["c"])) > 0
         precheck_status = "overlap_skip" if has_open else "ok"
         if not has_open:
             precheck_raw = trig.get("precheck_cmd_json")
@@ -458,6 +556,7 @@ __all__ = (
     "TRIGGER_CIRCUIT_THRESHOLD",
     "TriggerEvaluator",
     "compute_next_cron_utc",
+    "create_trigger",
     "list_triggers",
     "patch_trigger",
     "record_trigger_failure_tx",
