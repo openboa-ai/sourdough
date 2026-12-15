@@ -57,6 +57,7 @@ In an **AI-Native SDLC**, where humans and autonomous agents build and evolve so
 
 ### 7. Independent Verification, Causal Observability & Radical Honesty
 - **Define objective success criteria before building**, and verify behavior independently across **stable public boundaries** (normal, denied, concurrent, failure, and recovery paths)—never trusting builder self-reports, exit code zero alone, or brittle mocks of private internals.
+- For high-consequence concurrent, crash-recoverable, financial, or multi-phase state machines, verify the abstract protocol and explicit fault model mechanically **before implementation**—keeping invariants and fault models independent of the transitions under test, requiring full action coverage and deliberate negative-mutant failure checks, and anchoring production code to the verified model via model-based tests or trace conformance.
 - Wherever probabilistic or non-deterministic components exist, separate fast, offline, 100%-reproducible **deterministic regression verification** from multi-trial **capability evaluation** inspecting both execution traces and final real-world outcomes. On high-stakes deliverables, isolate creators from verifiers so self-grading and test-weakening cannot pass.
 - Shift architectural enforcement left into **automated mechanical checks** (dependency direction, type contracts, boundary fitness) so structural rules cannot silently decay in prose.
 - Build end-to-end **causal traceability and deterministic reproducibility** from Day 0 (protecting privacy), and practice **radical honesty**: expose missing, partial, or uncertain reality plainly—never fabricating reassuring zeros, silently truncating bounded queries, weakening assertions, or swallowing broad exceptions.
@@ -85,7 +86,7 @@ In an **AI-Native SDLC**, where humans and autonomous agents build and evolve so
 - **Blind retries of uncertain external mutations**, untested disaster-only fallback paths, or unbounded loops, queries, queues, and retries.
 - **Dishonest failure handling:** swallowing broad exceptions, silent truncation without partial-coverage indicators, or coercing missing values to `0`.
 - **Speculative `N=1` abstractions**, premature performance hacks before measurement, shallow pass-through sharding, **or runaway God-files and monolithic PR batches** that overwhelm human and agent review.
-- **Tautological verification:** tests coupled to mocked private internals, weakening tests to turn broken code green, or accepting self-attestation in place of boundary proof.
+- **Tautological verification:** tests coupled to mocked private internals, weakening tests or models (such as dropping fault transitions or writing vacuous invariants) to turn broken code green, or accepting self-attestation in place of boundary proof.
 - **Specification and code drift:** letting documentation, contracts, implementation, and verification diverge across turns.
 
 ---
