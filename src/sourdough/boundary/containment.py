@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
 _MAX_OUTPUT_BYTES: Final[int] = 128 * 1024
-_DEFAULT_OCI_IMAGE: Final[str] = "python:3.14-slim"
+_DEFAULT_OCI_IMAGE: Final[str] = "sourdough-agent:local"
 _FALLBACK_OCI_USER: Final[str] = "65532:65532"
 _SAFE_ENV_KEYS: Final[tuple[str, ...]] = ("PATH", "LANG", "LC_ALL", "TERM")
 _DOCKER_ENV_KEYS: Final[tuple[str, ...]] = (
@@ -317,11 +317,11 @@ async def _kill_and_reap(
     on_kill_cmd: Sequence[str] | None,
     kill_env: Mapping[str, str] | None,
 ) -> None:
-    with contextlib.suppress(ProcessLookupError, OSError):
-        os.killpg(proc.pid, signal.SIGKILL)
     if on_kill_cmd:
         with contextlib.suppress(TimeoutError, OSError):
             await _run_control_cmd(on_kill_cmd, timeout=5.0, env=kill_env)
+    with contextlib.suppress(ProcessLookupError, OSError):
+        os.killpg(proc.pid, signal.SIGKILL)
     try:
         await asyncio.wait_for(proc.wait(), timeout=2.0)
     except TimeoutError:
@@ -542,6 +542,34 @@ class OciSandboxProvider:
         """Immediately kill a managed OCI worker container by name."""
         await self.kill_container(sandbox_id)
 
+    async def verify_network(self, internal_network: str) -> None:
+        """Fail-closed verify that a non-`none` OCI network has Docker `Internal=true`."""
+        net = _validate_oci_network(internal_network)
+        if net == "none":
+            return
+        try:
+            rc, out_b, err_b = await _run_control_cmd(
+                (self._docker_bin, "network", "inspect", "--format", "{{.Internal}}", "--", net),
+                timeout=10.0,
+                env=_docker_client_env(None),
+            )
+        except (TimeoutError, OSError) as exc:
+            raise InvariantError(
+                "oci_network_inspect_failed",
+                f"Failed to verify OCI network {net!r}: {exc}",
+            ) from exc
+        if rc != 0:
+            detail = (err_b or out_b).decode("utf-8", errors="replace").strip()[:300]
+            raise InvariantError(
+                "oci_network_inspect_failed",
+                f"docker network inspect {net!r} failed (rc={rc}): {detail}",
+            )
+        if out_b.decode("utf-8", errors="replace").strip().lower() != "true":
+            raise ForbiddenError(
+                "oci_network_not_internal",
+                f"OCI network {net!r} is not marked --internal; refusing to launch worker.",
+            )
+
     async def run_airgapped_command(
         self,
         *,
@@ -566,7 +594,7 @@ class OciSandboxProvider:
             cwd=work_dir,
             env=_docker_client_env(env),
             timeout_seconds=timeout_seconds,
-            on_timeout_kill=(self._docker_bin, "kill", "--", cname),
+            on_timeout_kill=(self._docker_bin, "rm", "-f", "--", cname),
             kill_env=docker_env,
         )
 
@@ -772,6 +800,10 @@ class HostOsSandboxProvider:
     async def kill_worker(self, sandbox_id: str) -> None:
         """No-op for host OS workers terminated via process-group `SIGKILL`."""
         _ = sandbox_id
+
+    async def verify_network(self, internal_network: str) -> None:
+        """No-op for local-dev host OS sandboxes."""
+        _ = internal_network
 
     async def run_airgapped_command(
         self,

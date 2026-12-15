@@ -7,8 +7,9 @@ import hmac
 import json
 from typing import TYPE_CHECKING, Final
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
+from starlette.datastructures import Headers, MutableHeaders
 
 from sourdough.interface import http_common as hc
 from sourdough.interface import schemas
@@ -22,8 +23,9 @@ from sourdough.os.validators import scrub_json_value
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
 
-    from starlette.types import Receive, Scope, Send
+    from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+    from sourdough.boundary.secrets import SecretScrubber
     from sourdough.os.company import CompanyService
     from sourdough.os.merge_gate import MergeGate
     from sourdough.os.proposals import ProposalService
@@ -421,6 +423,55 @@ class _ControlApi:
         return self._scrub(self._company.list_audit(limit=lim, offset=off))
 
 
+class _ControlSecurityMiddleware:
+    """Pure ASGI Control Plane loopback/Origin/Bearer gate preserving live SSE disconnects."""
+
+    def __init__(self, app: ASGIApp, *, host_token: str, scrubber: SecretScrubber) -> None:
+        self._app = app
+        self._host_token = host_token
+        self._scrubber = scrubber
+
+    def _validate_request(self, scope: Scope) -> SourdoughError | None:
+        headers = Headers(scope=scope)
+        hosts = headers.getlist("host")
+        if len(hosts) != 1 or not hc.is_loopback_host(hosts[0]):
+            return ForbiddenError("forbidden_host", "Control Plane accepts single loopback Host.")
+        origins = headers.getlist("origin")
+        if len(origins) > 1 or (origins and not hc.is_loopback_origin(origins[0])):
+            return ForbiddenError("forbidden_origin", "Non-loopback or duplicate Origin rejected.")
+        if scope.get("method") == "GET" and scope.get("path") == "/healthz":
+            return None
+        auths = headers.getlist("authorization")
+        if len(auths) != 1:
+            return AuthError("missing_auth", "Single Authorization Bearer header required.")
+        try:
+            tok = hc.extract_bearer_token(auths[0])
+        except SourdoughError as exc:
+            return exc
+        if not hmac.compare_digest(tok.encode("utf-8"), self._host_token.encode("utf-8")):
+            return AuthError("invalid_host_token", "Invalid host bearer token.")
+        return None
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+        err = self._validate_request(scope)
+        if err is not None:
+            resp = hc.scrubbed_error_response(err, self._scrubber)
+            await resp(scope, receive, send)
+            return
+
+        async def _send(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers.setdefault("Cache-Control", "no-store")
+                headers.setdefault("X-Content-Type-Options", "nosniff")
+            await send(message)
+
+        await self._app(scope, receive, _send)
+
+
 def build_control_plane_app(
     *,
     company: CompanyService,
@@ -443,43 +494,7 @@ def build_control_plane_app(
     company.scrubber.register(host_token)
     app = FastAPI(title="Sourdough Control Plane", docs_url=None, redoc_url=None, openapi_url=None)
     hc.install_canonical_error_handlers(app, company.scrubber)
-
-    @app.middleware("http")
-    async def _security_gate(
-        request: Request, call_next: Callable[[Request], Awaitable[Response]]
-    ) -> Response:
-        hosts = request.headers.getlist("host")
-        if len(hosts) != 1 or not hc.is_loopback_host(hosts[0]):
-            return hc.scrubbed_error_response(
-                ForbiddenError("forbidden_host", "Control Plane accepts single loopback Host."),
-                company.scrubber,
-            )
-        origins = request.headers.getlist("origin")
-        if len(origins) > 1 or (origins and not hc.is_loopback_origin(origins[0])):
-            return hc.scrubbed_error_response(
-                ForbiddenError("forbidden_origin", "Non-loopback or duplicate Origin rejected."),
-                company.scrubber,
-            )
-        if not (request.method == "GET" and request.url.path == "/healthz"):
-            auths = request.headers.getlist("authorization")
-            if len(auths) != 1:
-                return hc.scrubbed_error_response(
-                    AuthError("missing_auth", "Single Authorization Bearer header required."),
-                    company.scrubber,
-                )
-            try:
-                tok = hc.extract_bearer_token(auths[0])
-            except SourdoughError as exc:
-                return hc.scrubbed_error_response(exc, company.scrubber)
-            if not hmac.compare_digest(tok.encode("utf-8"), host_token.encode("utf-8")):
-                return hc.scrubbed_error_response(
-                    AuthError("invalid_host_token", "Invalid host bearer token."),
-                    company.scrubber,
-                )
-        resp = await call_next(request)
-        resp.headers.setdefault("Cache-Control", "no-store")
-        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
-        return resp
+    app.add_middleware(_ControlSecurityMiddleware, host_token=host_token, scrubber=company.scrubber)
 
     _ControlApi(
         company=company,

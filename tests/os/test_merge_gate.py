@@ -22,6 +22,7 @@ from sourdough.kernel.errors import (
 from sourdough.kernel.ids import Uuid7IdGenerator
 from sourdough.os.company import CompanyService
 from sourdough.os.merge_gate import MergeGate
+from tests.sandbox_helpers import LocalSubprocessSandbox
 
 if TYPE_CHECKING:
     import pathlib
@@ -575,5 +576,116 @@ async def test_merge_gate_live_policy_revalidation_and_conflict_base_advance(
         assert dup_res.status == "rejected"
         assert dup_res.failed_checks[0]["name"] == "invalid_checks_config"
         assert git_ws.main_sha() == main_before_dup
+    finally:
+        db.close()
+
+
+async def test_approved_gated_merge_notifies_parent_resets_trigger_and_emits_proposal_created(
+    tmp_path: pathlib.Path,
+) -> None:
+    clock = FixedClock(datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC))
+    events: list[tuple[str, dict[str, object]]] = []
+    db = CompanyDatabase(tmp_path)
+    try:
+        git_ws = GitWorkspace(tmp_path)
+        store = LocalAesGcmSecretStore(tmp_path)
+        scrubber = SecretScrubber()
+        svc = CompanyService(
+            db=db,
+            git_ws=git_ws,
+            secret_store=store,
+            scrubber=scrubber,
+            clock=clock,
+            ids=Uuid7IdGenerator(clock),
+            on_event=lambda et, payload: events.append((et, payload)),
+        )
+        await svc.init_company(name="GatedNotifyCo", charter_md="# Charter\n")
+        ag = svc.create_agent(
+            slug="lead",
+            name="Lead",
+            harness="scripted",
+            model="test-model",
+            writable_path_globs=("COMPANY.md",),
+        )
+        aid = str(ag["agent_id"])
+        trig = svc.create_trigger(
+            agent_id=aid,
+            kind="timer",
+            schedule_expr="2026-06-02T12:00:00.000000Z",
+            task_template={"title": "Trg", "instructions": "Run"},
+            next_fire_at="2026-06-02T12:00:00.000000Z",
+        )
+        trg_id = str(trig["trigger_id"])
+        base = git_ws.main_sha()
+        now = now_utc_str(clock)
+        with db.write_tx() as tx:
+            tx.execute(
+                "UPDATE triggers SET consecutive_failures = 2 WHERE trigger_id = ?", (trg_id,)
+            )
+            tx.execute(
+                "INSERT INTO tasks (task_id, agent_id, mode, priority, depth, title, "
+                "instructions, status, base_sha, created_at, updated_at) "
+                "VALUES ('tsk_parent', ?, 'standard', 2, 0, 'Parent', 'Wait', "
+                "'waiting_children', ?, ?, ?)",
+                (aid, base, now, now),
+            )
+            tx.execute(
+                "INSERT INTO tasks (task_id, parent_task_id, agent_id, trigger_id, mode, "
+                "priority, depth, title, instructions, status, base_sha, created_at, updated_at) "
+                "VALUES ('tsk_child', 'tsk_parent', ?, ?, 'standard', 2, 1, 'Child', 'Edit', "
+                "'running', ?, ?, ?)",
+                (aid, trg_id, base, now, now),
+            )
+            tx.execute(
+                "INSERT INTO sessions (session_id, task_id, agent_id, harness, model, mode, "
+                "status, started_at, cost_basis, log_path) "
+                "VALUES ('ses_child', 'tsk_child', ?, 'scripted', 'test-model', 'standard', "
+                "'running', ?, 'unknown_killed', 'logs/ses_child.jsonl')",
+                (aid, now),
+            )
+        gate = MergeGate(company=svc, sandbox=LocalSubprocessSandbox())
+        clone = git_ws.prepare_worker_clone("ses_child", mode="standard", ref_sha=base)
+        (clone / "COMPANY.md").write_text("# Updated Charter\n", encoding="utf-8")
+        res = await gate.submit_from_worker(
+            session_id="ses_child",
+            task_id="tsk_child",
+            clone_dir=clone,
+            summary="update charter",
+            expected_update_seq=0,
+        )
+        assert res.status == "proposal_opened"
+        assert res.proposal_id is not None
+        assert res.checked_sha is not None
+        assert any(et == "proposal.created" for et, _ in events)
+        assert not any(et == "proposal.opened" for et, _ in events)
+        with db.write_tx() as tx:
+            tx.execute(
+                "UPDATE proposals SET status = 'approved', fulfillment_status = 'pending', "
+                "resolved_at = ? WHERE proposal_id = ?",
+                (now, res.proposal_id),
+            )
+        done = await gate.fulfill_approved_gated_merge(
+            proposal_id=res.proposal_id,
+            task_id="tsk_child",
+            checked_sha=res.checked_sha,
+            expected_update_seq=0,
+            summary="update charter",
+        )
+        assert done.status == "merged"
+        assert any(et == "task.woken" and p.get("task_id") == "tsk_parent" for et, p in events)
+        with db.read_tx() as tx:
+            parent = tx.fetchone(
+                "SELECT status, latest_update_seq, updates_json FROM tasks WHERE task_id = ?",
+                ("tsk_parent",),
+            )
+            trg_row = tx.fetchone(
+                "SELECT consecutive_failures FROM triggers WHERE trigger_id = ?", (trg_id,)
+            )
+        assert parent is not None
+        assert parent["status"] == "queued"
+        assert int(str(parent["latest_update_seq"])) == 1
+        assert "merged" in str(parent["updates_json"])
+        assert trg_row is not None
+        assert int(str(trg_row["consecutive_failures"])) == 0
     finally:
         db.close()

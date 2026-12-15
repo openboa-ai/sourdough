@@ -69,6 +69,8 @@ def _run_git(
             env=_git_env(),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout_seconds,
             check=False,
         )
@@ -133,7 +135,7 @@ def _sanitize_summary(summary: str) -> str:
     for raw in summary.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         cleaned = "".join(ch for ch in raw if ch >= " " or ch == "\t").strip()
         low = cleaned.lower()
-        if low.startswith(("sourdough-merge-id:", "sourdough-task-id:")):
+        if low.startswith("sourdough-") and ":" in low:
             continue
         if cleaned:
             lines.append(cleaned)
@@ -737,7 +739,8 @@ class GitWorkspace:
                 raise ConflictError("revert_noop", f"Reverting {m_sha} produced no changes.")
             clean_reason = _sanitize_summary(reason) if reason.strip() else "Founder undo"
             msg = (
-                f"revert: undo {m_sha[:12]}\n\nReason: {clean_reason}\nSourdough-Revert-Of: {m_sha}"
+                f"revert: undo {m_sha[:12]}\n\nReason: {clean_reason}\n\n"
+                f"Sourdough-Revert-Of: {m_sha}"
             )
             _run_git_ok(["commit", "--quiet", "-m", msg], cwd=staging)
             return self._publish_staged_main_cas(staging, old_main, label="revert_sha")

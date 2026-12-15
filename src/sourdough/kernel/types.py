@@ -175,3 +175,30 @@ class PolicyEvaluation:
     code: str = "ok"
     reason: str = ""
     matched_paths: tuple[str, ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True, slots=True)
+class BearerAuth:
+    """Server-owned `Authorization: Bearer <secret>` outbound auth injection config."""
+
+    kind: Literal["bearer"] = "bearer"
+
+
+@dataclass(frozen=True, slots=True)
+class BasicAuth:
+    """Server-owned `Authorization: Basic base64(username:secret)` outbound auth config."""
+
+    username: str
+    kind: Literal["basic"] = "basic"
+
+
+@dataclass(frozen=True, slots=True)
+class HeaderAuth:
+    """Server-owned custom header (`<name>: <prefix><secret>`) outbound auth config."""
+
+    name: str
+    prefix: str = ""
+    kind: Literal["header"] = "header"
+
+
+type AuthInjection = BearerAuth | BasicAuth | HeaderAuth

@@ -288,8 +288,42 @@ class ProposalService:
             )
             if action == "reject":
                 child_row = tx.fetchone(
-                    "SELECT task_id, parent_task_id, mode FROM tasks WHERE task_id = ?",
+                    "SELECT task_id, parent_task_id, mode, pending_merge_id "
+                    "FROM tasks WHERE task_id = ?",
                     (task_id,),
+                )
+                if child_row is not None and child_row["pending_merge_id"] is not None:
+                    raise ConflictError(
+                        "merge_in_flight",
+                        "Cannot reject proposal while task has an unrecovered pending merge.",
+                    )
+                if tx.fetchone(
+                    "SELECT 1 FROM external_actions WHERE task_id = ? AND status = 'executing'",
+                    (task_id,),
+                ):
+                    raise ConflictError(
+                        "external_action_executing",
+                        "Cannot reject proposal while an external action is executing.",
+                    )
+                if tx.fetchone(
+                    "SELECT 1 FROM proposals WHERE task_id = ? AND fulfillment_status = 'pending'",
+                    (task_id,),
+                ):
+                    raise ConflictError(
+                        "proposal_fulfillment_in_flight",
+                        "Cannot reject proposal while another proposal fulfillment is in flight.",
+                    )
+                tx.execute(
+                    "UPDATE proposals SET status = 'superseded', resolved_at = ? "
+                    "WHERE task_id = ? AND proposal_id != ? AND status = 'pending' "
+                    "AND (external_action_id IS NULL OR external_action_id NOT IN "
+                    "(SELECT external_action_id FROM external_actions WHERE status = 'unknown'))",
+                    (now, task_id, prop_id),
+                )
+                tx.execute(
+                    "UPDATE external_actions SET status = 'cancelled', updated_at = ? "
+                    "WHERE task_id = ? AND status = 'held'",
+                    (now, task_id),
                 )
                 cur = tx.execute(
                     "UPDATE tasks SET status = 'cancelled', completed_at = ?, updated_at = ? "

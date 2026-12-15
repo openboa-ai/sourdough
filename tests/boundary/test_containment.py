@@ -356,3 +356,31 @@ async def test_oci_reap_orphans_fails_honestly_when_docker_errors(
     )
     with pytest.raises(InvariantError, match="daemon unreachable"):
         await oci.reap_orphans()
+
+
+async def test_oci_verify_network_enforces_docker_internal_flag(tmp_path: pathlib.Path) -> None:
+    fake_docker = tmp_path / "fake-docker"
+    fake_docker.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "network" ] && [ "$2" = "inspect" ]; then\n'
+        '  case "$6" in\n'
+        '    ok-net) echo "true"; exit 0 ;;\n'
+        '    open-net) echo "false"; exit 0 ;;\n'
+        '    *) echo "no such network" >&2; exit 1 ;;\n'
+        "  esac\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+    oci = OciSandboxProvider(
+        company_id="cmp_net", image="sourdough-agent:local", docker_bin=str(fake_docker)
+    )
+    await oci.verify_network("none")
+    await oci.verify_network("ok-net")
+    with pytest.raises(ForbiddenError) as exc_open:
+        await oci.verify_network("open-net")
+    assert exc_open.value.code == "oci_network_not_internal"
+    with pytest.raises(InvariantError) as exc_miss:
+        await oci.verify_network("missing-net")
+    assert exc_miss.value.code == "oci_network_inspect_failed"

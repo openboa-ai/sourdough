@@ -255,3 +255,20 @@ def test_secret_store_aes_gcm_and_scrubber(tmp_path: pathlib.Path) -> None:
     assert scrubber.contains_secret("Bearer eyJhbGciOiJIUzI1NiJ912345")
     assert scrubber.contains_secret("Bearer abcdef123456")
     assert scrubber.scrub_text("Bearer dXNlcjpwYXNzMTIz==") == "Bearer [REDACTED:secret]"
+
+    # Regression: non-ASCII secret max_variant_bytes measures UTF-8 bytes, not char length.
+    from sourdough.boundary.secrets import PemStreamScrubber
+
+    byte_scrubber = SecretScrubber(("ascii1234567", "가나다라마바사아자차"))
+    assert byte_scrubber.max_variant_bytes() >= len("가나다라마바사아자차".encode())
+
+    # Regression: PemStreamScrubber redacts multi-line PEM private-key bodies across lines.
+    pem_hdr = "".join(("-----BEGIN ", "RSA PRIVATE KEY-----"))
+    pem_ftr = "".join(("-----END ", "RSA PRIVATE KEY-----"))
+    pem_stream = PemStreamScrubber(byte_scrubber)
+    assert pem_hdr not in pem_stream.scrub_line(f"leak {pem_hdr}")
+    assert "MIIEvQIBADANBgkqhkiG9w0" not in pem_stream.scrub_line("MIIEvQIBADANBgkqhkiG9w0")
+    after_end = pem_stream.scrub_line(f"{pem_ftr} safe-tail")
+    assert pem_ftr not in after_end
+    assert "safe-tail" in after_end
+    assert pem_stream.scrub_line("normal line") == "normal line"

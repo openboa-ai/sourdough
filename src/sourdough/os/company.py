@@ -339,6 +339,8 @@ class CompanyService:
                 str(row["company_id"]),
                 {"policy": json.loads(policy_to_json(parsed))},
             )
+            company_id = str(row["company_id"])
+        self.emit_event("company.policy_updated", {"company_id": company_id})
         return self.get_company()
 
     async def _await_shielded[T](self, coro: Coroutine[object, object, T]) -> tuple[T, bool]:
@@ -596,6 +598,7 @@ class CompanyService:
     def _retire_agent_tx(self, tx: SqlTx, agent_id: str, now: str) -> None:
         checks = (
             "SELECT COUNT(*) AS c FROM tasks WHERE agent_id = ? AND status = 'running'",
+            "SELECT COUNT(*) AS c FROM tasks WHERE agent_id = ? AND pending_merge_id IS NOT NULL",
             "SELECT COUNT(*) AS c FROM sessions WHERE agent_id = ? AND status = 'running'",
             (
                 "SELECT COUNT(*) AS c FROM external_actions "
@@ -623,12 +626,21 @@ class CompanyService:
             "WHERE agent_id = ? AND status = 'held'",
             (now, agent_id),
         )
-        open_tasks, _ = tx.fetch_bounded(
-            "SELECT task_id, parent_task_id, mode FROM tasks "
-            "WHERE agent_id = ? AND status IN ('queued', 'waiting_children', 'blocked_proposal')",
-            (agent_id,),
-            limit=5000,
-        )
+        open_tasks: list[dict[str, object]] = []
+        cursor_id = ""
+        while True:
+            page, trunc = tx.fetch_bounded(
+                "SELECT task_id, parent_task_id, mode FROM tasks "
+                "WHERE agent_id = ? "
+                "AND status IN ('queued', 'waiting_children', 'blocked_proposal') "
+                "AND task_id > ? ORDER BY task_id ASC LIMIT ?",
+                (agent_id, cursor_id, 501),
+                limit=500,
+            )
+            open_tasks.extend(page)
+            if not trunc or not page:
+                break
+            cursor_id = str(page[-1]["task_id"])
         tx.execute(
             "UPDATE tasks SET status = 'cancelled', completed_at = ?, updated_at = ? "
             "WHERE agent_id = ? AND status IN ('queued', 'waiting_children', 'blocked_proposal')",
@@ -691,6 +703,7 @@ class CompanyService:
             for pause_hook in tuple(self._agent_pause_hooks):
                 with contextlib.suppress(RuntimeError, OSError, ValueError):
                     pause_hook(agent_id)
+        self.emit_event("agent.updated", {"agent_id": agent_id, "status": new_status})
         return v.require_row(updated, "agent")
 
     def _check_secret_scope(
@@ -869,8 +882,9 @@ class CompanyService:
             )
         return v.require_row(created, "connector")
 
-    def record_finding(
+    def record_finding_tx(
         self,
+        tx: SqlTx,
         *,
         severity: kt.FindingSeverity,
         title: str,
@@ -881,7 +895,7 @@ class CompanyService:
         agent_id: str | None = None,
         dedup_key: str | None = None,
     ) -> dict[str, object]:
-        """Persist or owner-safely deduplicate an evidence-backed `Finding`."""
+        """Persist or deduplicate one `Finding` inside an existing write transaction."""
         if severity not in v.VALID_FINDING_SEVERITIES:
             raise err.ValidationError("invalid_finding", f"Invalid severity: {severity!r}")
         clean_title = self.scrubber.scrub_text(title.strip())
@@ -897,59 +911,91 @@ class CompanyService:
             v.scrub_json_value(self.scrubber, dict(evidence or {})), sort_keys=True
         )
         now = now_utc_str(self.clock)
-        with self.db.write_tx() as tx:
-            if clean_dedup is not None:
-                existing = tx.fetchone(
-                    "SELECT * FROM findings WHERE dedup_key = ? AND status = 'open'", (clean_dedup,)
+        if clean_dedup is not None:
+            existing = tx.fetchone(
+                "SELECT * FROM findings WHERE dedup_key = ? AND status = 'open'", (clean_dedup,)
+            )
+            if existing is not None:
+                if existing["agent_id"] != agent_id or (
+                    task_id is not None and existing["task_id"] != task_id
+                ):
+                    raise err.ForbiddenError(
+                        "finding_dedup_owner_mismatch",
+                        "Cannot overwrite an open finding owned by another agent or task.",
+                    )
+                cur_sev = str(existing["severity"])
+                eff_sev = (
+                    severity
+                    if _SEVERITY_RANK.get(severity, 0) >= _SEVERITY_RANK.get(cur_sev, 0)
+                    else cur_sev
                 )
-                if existing is not None:
-                    if existing["agent_id"] != agent_id or (
-                        task_id is not None and existing["task_id"] != task_id
-                    ):
-                        raise err.ForbiddenError(
-                            "finding_dedup_owner_mismatch",
-                            "Cannot overwrite an open finding owned by another agent or task.",
-                        )
-                    cur_sev = str(existing["severity"])
-                    eff_sev = (
-                        severity
-                        if _SEVERITY_RANK.get(severity, 0) >= _SEVERITY_RANK.get(cur_sev, 0)
-                        else cur_sev
-                    )
-                    tx.execute(
-                        "UPDATE findings SET severity = ?, summary = ?, evidence_json = ?, "
-                        "updated_at = ? WHERE finding_id = ?",
-                        (eff_sev, clean_summary, ev_json, now, str(existing["finding_id"])),
-                    )
-                    return v.require_row(
-                        tx.fetchone(
-                            "SELECT * FROM findings WHERE finding_id = ?",
-                            (str(existing["finding_id"]),),
-                        ),
-                        "finding",
-                    )
-            finding_id = self.ids.new_id("finding")
-            f_params = (
-                finding_id,
-                task_id,
-                session_id,
-                agent_id,
-                clean_dedup,
-                severity,
-                clean_title,
-                clean_summary,
-                ev_json,
-                now,
-                now,
-            )
-            tx.execute(
-                "INSERT INTO findings (finding_id, task_id, session_id, agent_id, dedup_key, "
-                "severity, title, summary, evidence_json, status, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)",
-                f_params,
-            )
-            created = tx.fetchone("SELECT * FROM findings WHERE finding_id = ?", (finding_id,))
+                tx.execute(
+                    "UPDATE findings SET severity = ?, summary = ?, evidence_json = ?, "
+                    "updated_at = ? WHERE finding_id = ?",
+                    (eff_sev, clean_summary, ev_json, now, str(existing["finding_id"])),
+                )
+                updated_row = tx.fetchone(
+                    "SELECT * FROM findings WHERE finding_id = ?",
+                    (str(existing["finding_id"]),),
+                )
+                return v.require_row(updated_row, "finding")
+        finding_id = self.ids.new_id("finding")
+        f_params = (
+            finding_id,
+            task_id,
+            session_id,
+            agent_id,
+            clean_dedup,
+            severity,
+            clean_title,
+            clean_summary,
+            ev_json,
+            now,
+            now,
+        )
+        tx.execute(
+            "INSERT INTO findings (finding_id, task_id, session_id, agent_id, dedup_key, "
+            "severity, title, summary, evidence_json, status, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)",
+            f_params,
+        )
+        created = tx.fetchone("SELECT * FROM findings WHERE finding_id = ?", (finding_id,))
         return v.require_row(created, "finding")
+
+    def record_finding(
+        self,
+        *,
+        severity: kt.FindingSeverity,
+        title: str,
+        summary: str,
+        evidence: Mapping[str, object] | None = None,
+        task_id: str | None = None,
+        session_id: str | None = None,
+        agent_id: str | None = None,
+        dedup_key: str | None = None,
+    ) -> dict[str, object]:
+        """Persist or owner-safely deduplicate an evidence-backed `Finding` and emit SSE."""
+        with self.db.write_tx() as tx:
+            result = self.record_finding_tx(
+                tx,
+                severity=severity,
+                title=title,
+                summary=summary,
+                evidence=evidence,
+                task_id=task_id,
+                session_id=session_id,
+                agent_id=agent_id,
+                dedup_key=dedup_key,
+            )
+        self.emit_event(
+            "finding.recorded",
+            {
+                "finding_id": str(result["finding_id"]),
+                "severity": str(result["severity"]),
+                "task_id": task_id,
+            },
+        )
+        return result
 
     def update_finding_status(self, finding_id: str, status: kt.FindingStatus) -> dict[str, object]:
         """Acknowledge or dismiss one finding with founder audit logging."""
@@ -968,6 +1014,7 @@ class CompanyService:
             self._audit_founder(
                 tx, "finding.status_updated", "finding", finding_id, {"status": status}
             )
+        self.emit_event("finding.updated", {"finding_id": finding_id, "status": status})
         return updated
 
     def list_findings(

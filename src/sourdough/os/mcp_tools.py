@@ -304,7 +304,7 @@ class McpToolServer:
         self._lock = threading.RLock()
         self._by_hash: dict[str, McpSessionBinding] = {}
         self._by_session: dict[str, str] = {}
-        self._company.register_pause_hook(self.revoke_all)
+        self._company.register_pause_hook(self.revoke_all, urgent=True)
 
     def issue_session_token(
         self,
@@ -716,7 +716,10 @@ class McpToolServer:
     ) -> dict[str, object]:
         evidence: dict[str, object] = dict(args.evidence) if args.evidence is not None else {}
         if args.reviewed_sha is not None:
-            clean_sha = args.reviewed_sha.strip()
+            evidence["reviewed_sha"] = args.reviewed_sha
+        raw_rsha = evidence.get("reviewed_sha")
+        if isinstance(raw_rsha, str):
+            clean_sha = raw_rsha.strip()
             evidence["reviewed_sha"] = (
                 clean_sha.lower() if _HEX_40_RE.fullmatch(clean_sha) else clean_sha
             )
@@ -724,7 +727,8 @@ class McpToolServer:
             evidence["outcome"] = args.outcome
         with self._company.db.write_tx() as tx:
             self._require_running_session_tx(tx, binding, tok_hash)
-            return self._company.record_finding(
+            result = self._company.record_finding_tx(
+                tx,
                 severity=args.severity,
                 title=args.title,
                 summary=args.summary,
@@ -734,6 +738,15 @@ class McpToolServer:
                 agent_id=binding.agent_id,
                 dedup_key=args.dedup_key,
             )
+        self._company.emit_event(
+            "finding.recorded",
+            {
+                "finding_id": str(result["finding_id"]),
+                "severity": str(result["severity"]),
+                "task_id": binding.task_id,
+            },
+        )
+        return result
 
     def _tool_schedule_trigger(
         self, tok_hash: str, binding: McpSessionBinding, args: _ScheduleTriggerArgs

@@ -28,6 +28,7 @@ from sourdough.kernel.ids import Uuid7IdGenerator
 from sourdough.os.company import CompanyService
 from sourdough.os.merge_gate import MergeGate
 from sourdough.os.proposals import ProposalService
+from tests.sandbox_helpers import LocalSubprocessSandbox
 
 if TYPE_CHECKING:
     import pathlib
@@ -857,6 +858,125 @@ async def test_proposals_cross_task_unknown_financial_guard_and_pagination(
         )
         assert ok["status"] == "approved"
         assert ok["fulfillment_status"] == "completed"
+    finally:
+        await gw.aclose()
+        db.close()
+
+
+async def test_reject_proposal_guards_executing_actions_and_supersedes_siblings(
+    tmp_path: pathlib.Path,
+) -> None:
+    clock = FixedClock(datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC))
+    db = CompanyDatabase(tmp_path)
+    gw = OutboundGateway(scrubber=SecretScrubber(), is_production=False, allow_dev_loopback=True)
+    try:
+        svc = CompanyService(
+            db=db,
+            git_ws=GitWorkspace(tmp_path),
+            secret_store=LocalAesGcmSecretStore(tmp_path),
+            scrubber=SecretScrubber(),
+            clock=clock,
+            ids=Uuid7IdGenerator(clock),
+        )
+        await svc.init_company(name="RejectGuardCo", charter_md="# Charter\n")
+        ag = svc.create_agent(slug="lead", name="Lead", harness="scripted", model="m1")
+        aid = str(ag["agent_id"])
+        con = svc.create_connector(
+            slug="broker",
+            kind="http",
+            base_url="http://127.0.0.1:9999",
+            allowed_hosts=("127.0.0.1",),
+            allowed_methods=("POST",),
+            allowed_paths=("/orders",),
+        )
+        cid = str(con["connector_id"])
+        now = now_utc_str(clock)
+        with db.write_tx() as tx:
+            tx.execute(
+                "INSERT INTO tasks (task_id, agent_id, mode, priority, depth, title, "
+                "instructions, status, created_at, updated_at) "
+                "VALUES ('tsk_r', ?, 'standard', 2, 0, 'T', 'I', 'blocked_proposal', ?, ?)",
+                (aid, now, now),
+            )
+            tx.execute(
+                "INSERT INTO sessions (session_id, task_id, agent_id, harness, model, mode, "
+                "status, started_at, cost_basis, log_path) "
+                "VALUES ('ses_r', 'tsk_r', ?, 'scripted', 'm1', 'standard', 'completed', ?, "
+                "'unknown_killed', 'logs/ses_r.jsonl')",
+                (aid, now),
+            )
+            tx.execute(
+                "INSERT INTO external_actions (external_action_id, idempotency_key, task_id, "
+                "session_id, agent_id, connector_id, action_risk, method, path, request_sha256, "
+                "request_json, status, created_at, updated_at) "
+                "VALUES ('act_exec', 'k_exec', 'tsk_r', 'ses_r', ?, ?, 'external_write', 'POST', "
+                "'/orders', ?, '{}', 'executing', ?, ?)",
+                (aid, cid, "a" * 64, now, now),
+            )
+            tx.execute(
+                "INSERT INTO external_actions (external_action_id, idempotency_key, task_id, "
+                "session_id, agent_id, connector_id, action_risk, method, path, request_sha256, "
+                "request_json, status, created_at, updated_at) "
+                "VALUES ('act_held', 'k_held', 'tsk_r', 'ses_r', ?, ?, 'external_write', 'POST', "
+                "'/orders', ?, '{}', 'held', ?, ?)",
+                (aid, cid, "b" * 64, now, now),
+            )
+            tx.execute(
+                "INSERT INTO proposals (proposal_id, task_id, agent_id, stop_kind, action_kind, "
+                "title, summary, payload_sha256, payload_json, status, created_at) "
+                "VALUES ('prp_main', 'tsk_r', ?, 'unresolvable_deadlock', 'decision', 'Main', "
+                "'S', ?, '{}', 'pending', ?)",
+                (aid, "c" * 64, now),
+            )
+            tx.execute(
+                "INSERT INTO proposals (proposal_id, task_id, agent_id, external_action_id, "
+                "stop_kind, action_kind, title, summary, payload_sha256, payload_json, status, "
+                "created_at) VALUES ('prp_sib', 'tsk_r', ?, 'act_held', 'irreversible_external', "
+                "'external_action', 'Sib', 'S', ?, '{}', 'pending', ?)",
+                (aid, "d" * 64, now),
+            )
+        gate = MergeGate(company=svc, sandbox=LocalSubprocessSandbox())
+        props = ProposalService(company=svc, merge_gate=gate, egress=gw)
+        with pytest.raises(ConflictError) as exec_err:
+            await props.resolve_proposal(
+                proposal_id="prp_main", action="reject", expected_payload_sha256="c" * 64
+            )
+        assert exec_err.value.code == "external_action_executing"
+        with db.write_tx() as tx:
+            tx.execute(
+                "UPDATE external_actions SET status = 'succeeded' WHERE external_action_id = ?",
+                ("act_exec",),
+            )
+            tx.execute(
+                "INSERT INTO proposals (proposal_id, task_id, agent_id, stop_kind, action_kind, "
+                "title, summary, payload_sha256, payload_json, status, fulfillment_status, "
+                "created_at, resolved_at) VALUES ('prp_fulf', 'tsk_r', ?, 'authority_expansion', "
+                "'gated_merge', 'Merge', 'S', ?, '{}', 'approved', 'pending', ?, ?)",
+                (aid, "e" * 64, now, now),
+            )
+        with pytest.raises(ConflictError) as fulf_err:
+            await props.resolve_proposal(
+                proposal_id="prp_main", action="reject", expected_payload_sha256="c" * 64
+            )
+        assert fulf_err.value.code == "proposal_fulfillment_in_flight"
+        with db.write_tx() as tx:
+            tx.execute(
+                "UPDATE proposals SET fulfillment_status = 'completed' "
+                "WHERE proposal_id = 'prp_fulf'"
+            )
+        rej = await props.resolve_proposal(
+            proposal_id="prp_main", action="reject", expected_payload_sha256="c" * 64
+        )
+        assert rej["status"] == "rejected"
+        with db.read_tx() as tx:
+            sib = tx.fetchone("SELECT status FROM proposals WHERE proposal_id = 'prp_sib'")
+            held = tx.fetchone(
+                "SELECT status FROM external_actions WHERE external_action_id = 'act_held'"
+            )
+        assert sib is not None
+        assert sib["status"] == "superseded"
+        assert held is not None
+        assert held["status"] == "cancelled"
     finally:
         await gw.aclose()
         db.close()

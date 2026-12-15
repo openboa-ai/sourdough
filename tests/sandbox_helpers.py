@@ -37,6 +37,9 @@ class LocalSubprocessSandbox:
     async def kill_worker(self, sandbox_id: str) -> None:
         _ = sandbox_id
 
+    async def verify_network(self, internal_network: str) -> None:
+        _ = internal_network
+
     async def run_airgapped_command(
         self,
         *,

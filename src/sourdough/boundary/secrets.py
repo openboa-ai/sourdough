@@ -28,6 +28,12 @@ REDACTED_TOKEN: Final[str] = "[REDACTED:secret]"
 _REDACTED_BYTES: Final[bytes] = REDACTED_TOKEN.encode("ascii")
 _MIN_SECRET_LEN: Final[int] = 6
 _PCT_HEX_RE: Final[re.Pattern[str]] = re.compile(r"%[0-9A-F]{2}")
+_PEM_BEGIN_RE: Final[re.Pattern[str]] = re.compile(
+    r"-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY(?: BLOCK)?-----"
+)
+_PEM_END_RE: Final[re.Pattern[str]] = re.compile(
+    r"-----END [A-Z0-9 ]{0,32}PRIVATE KEY(?: BLOCK)?-----"
+)
 
 _STATIC_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     # Single linear O(n) pattern for complete or truncated PEM private key blocks.
@@ -212,7 +218,8 @@ class LocalAesGcmSecretStore:
         """Serialize vault operations across threads, instances, and processes via `vault.lock`."""
         with self._lock:
             self._company_dir.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(self._lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(self._lock_path), flags, 0o600)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 try:
@@ -388,7 +395,9 @@ class SecretScrubber:
             merged = set(self._variants)
             merged.update(_expand_secret_variants(secret))
             self._variants = tuple(sorted(merged, key=len, reverse=True))
-            self._variant_bytes = tuple(v.encode("utf-8") for v in self._variants)
+            self._variant_bytes = tuple(
+                sorted((v.encode("utf-8") for v in self._variants), key=len, reverse=True)
+            )
 
     def max_variant_bytes(self) -> int:
         """Return byte length of the longest registered secret variant, or 0 if none."""
@@ -454,3 +463,53 @@ class SecretScrubber:
             return scrubbed_latin.encode("latin-1")
         scrubbed = self.scrub_text(decoded)
         return data if scrubbed == decoded else scrubbed.encode("utf-8")
+
+
+class PemStreamScrubber:
+    """Stateful cross-line / cross-frame PEM private-key scrubber for streaming outputs."""
+
+    def __init__(self, *scrubbers: SecretScrubber) -> None:
+        """Initialize with one or more `SecretScrubber` instances applied in order."""
+        self._scrubbers = scrubbers
+        self._in_pem = False
+
+    def _scrub_pem_body(self, body: str, *, full_redaction: str) -> tuple[str, bool]:
+        if self._in_pem:
+            end_m = _PEM_END_RE.search(body)
+            if end_m is None:
+                return full_redaction, True
+            body = REDACTED_TOKEN + body[end_m.end() :]
+            self._in_pem = False
+        pos = 0
+        while (begin_m := _PEM_BEGIN_RE.search(body, pos)) is not None:
+            end_m = _PEM_END_RE.search(body, begin_m.end())
+            if end_m is None:
+                self._in_pem = True
+                break
+            pos = end_m.end()
+        return body, False
+
+    def scrub_line(self, line: str) -> str:
+        """Scrub one streamed text line while redacting multi-line PEM private-key bodies."""
+        body, fully_redacted = self._scrub_pem_body(line, full_redaction=REDACTED_TOKEN)
+        if fully_redacted:
+            return body
+        out = body
+        for scrubber in self._scrubbers:
+            out = scrubber.scrub_text(out)
+        return out
+
+    def scrub_sse_frame(self, frame_bytes: bytes) -> bytes:
+        """Scrub one raw SSE frame preserving delimiters while redacting split PEM blocks."""
+        text = frame_bytes.decode("latin-1")
+        sep = "\r\n\r\n" if text.endswith("\r\n\r\n") else "\n\n" if text.endswith("\n\n") else ""
+        body = text[: len(text) - len(sep)]
+        redacted_body, fully_redacted = self._scrub_pem_body(
+            body, full_redaction=f": {REDACTED_TOKEN}{sep or '\n\n'}"
+        )
+        if fully_redacted:
+            return redacted_body.encode("ascii")
+        out = redacted_body.encode("latin-1")
+        for scrubber in self._scrubbers:
+            out = scrubber.scrub_bytes(out)
+        return out + sep.encode("latin-1")

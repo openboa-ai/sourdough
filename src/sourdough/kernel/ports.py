@@ -49,6 +49,9 @@ class SandboxProvider(Protocol):
     async def kill_worker(self, sandbox_id: str) -> None:
         """Immediately terminate an active worker sandbox (container kill for OCI, no-op host)."""
 
+    async def verify_network(self, internal_network: str) -> None:
+        """Fail-closed verify that `internal_network` is strictly isolated before launch."""
+
     async def run_airgapped_command(
         self,
         *,

@@ -84,6 +84,8 @@ def _mint_host_token_atomic(dir_fd: int) -> str:
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp_name, "host.token", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            with contextlib.suppress(OSError):
+                os.fsync(dir_fd)
             replaced = True
             return token
         finally:
@@ -208,7 +210,14 @@ def read_session_log_file(
     """Read a bounded, symlink/FIFO-safe, boundary-scrubbed chunk of one session log file."""
     if not SESSION_ID_RE.fullmatch(session_id):
         raise ValidationError("invalid_session_id", f"Invalid session_id: {session_id!r}")
-    if offset < 0 or offset > MAX_LOG_OFFSET or limit < 1 or limit > MAX_LOG_READ_BYTES:
+    if (
+        isinstance(offset, bool)
+        or isinstance(limit, bool)
+        or offset < 0
+        or offset > MAX_LOG_OFFSET
+        or limit < 1
+        or limit > MAX_LOG_READ_BYTES
+    ):
         raise ValidationError(
             "invalid_log_range",
             f"offset in 0..{MAX_LOG_OFFSET} and limit in 1..{MAX_LOG_READ_BYTES} required.",
