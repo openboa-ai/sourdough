@@ -52,7 +52,7 @@ def _seed_running_task_and_session(
 
 async def test_company_lifecycle_briefing_secrets_and_pause(tmp_path: pathlib.Path) -> None:
     clock = FixedClock(datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC))
-    ids = Uuid7IdGenerator(clock)
+    ids = Uuid7IdGenerator()
     db = CompanyDatabase(tmp_path)
     try:
         git_ws = GitWorkspace(tmp_path)
@@ -284,6 +284,37 @@ async def test_company_lifecycle_briefing_secrets_and_pause(tmp_path: pathlib.Pa
                 summary="clean",
                 dedup_key="key:live-secret-restart-9911",
             )
+        # System dedup finding (update_if_exists=False) scrubs secrets, skips owner collision,
+        # and does not roll back when a short registered secret overlaps a system dedup_key.
+        scrubber.register("budget")
+        open_ag_f = svc.record_finding(
+            severity="info",
+            title="Agent open",
+            summary="Owned by lead",
+            agent_id=lead_id,
+            dedup_key="agent-open-1",
+        )
+        with db.write_tx() as tx:
+            sys_f = svc.record_finding_tx(
+                tx,
+                severity="warning",
+                title="Err live-secret-restart-9911",
+                summary="Detail live-secret-restart-9911",
+                dedup_key="budget_exhausted:sys:scrub-check",
+                update_if_exists=False,
+            )
+            assert "live-secret-restart-9911" not in str(sys_f["title"])
+            assert "live-secret-restart-9911" not in str(sys_f["summary"])
+            same_f = svc.record_finding_tx(
+                tx,
+                severity="critical",
+                title="Ignored overwrite",
+                summary="Ignored",
+                dedup_key="agent-open-1",
+                update_if_exists=False,
+            )
+            assert same_f["finding_id"] == open_ag_f["finding_id"]
+            assert same_f["severity"] == "info"
 
         resumed = await svc.resume_company()
         assert resumed["status"] == "active"

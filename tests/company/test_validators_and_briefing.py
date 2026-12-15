@@ -10,6 +10,7 @@ import pytest
 
 from sourdough.company.briefing import build_briefing
 from sourdough.company.validators import (
+    parse_operation_rules,
     policy_from_mapping,
     policy_to_json,
     scrub_json_value,
@@ -21,7 +22,7 @@ from sourdough.company.validators import (
     validate_timer_schedule,
 )
 from sourdough.domain.clock import FixedClock, now_utc_str
-from sourdough.domain.errors import ConflictError, ValidationError
+from sourdough.domain.errors import ConflictError, InvariantError, ValidationError
 from sourdough.platform.db import CompanyDatabase
 from sourdough.platform.git_cli import GitWorkspace
 from sourdough.platform.secrets import SecretScrubber
@@ -125,6 +126,15 @@ def test_validators_cron_timer_connector_and_policy_guards() -> None:
         )
     with pytest.raises(ValidationError):
         policy_from_mapping({"daily_budget_micros": 10**25})
+    for corrupt_rules in (
+        "{not-json",
+        "{}",
+        "[123]",
+        '[{"action_risk": "bad_risk"}]',
+    ):
+        with pytest.raises(InvariantError) as corrupt_err:
+            parse_operation_rules(corrupt_rules)
+        assert corrupt_err.value.code == "corrupt_operation_rules"
 
 
 def test_briefing_presence_and_git_cli_cas_and_check_pinning(tmp_path: pathlib.Path) -> None:

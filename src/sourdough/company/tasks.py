@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import json
-import re
 from typing import TYPE_CHECKING, Final
 
 from sourdough.company.validators import (
+    HEX_40_RE,
+    assert_no_inflight_task_work_tx,
     count_open_children_tx,
     require_row,
+    supersede_task_proposals_and_held_actions_tx,
     validate_page_bounds,
 )
 from sourdough.domain.clock import now_utc_str
@@ -30,7 +30,6 @@ if TYPE_CHECKING:
     from sourdough.domain.types import HarnessKind, TaskMode
     from sourdough.platform.db import ReadSqlTx, SqlTx
 
-_HEX_40_ANY_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-fA-F]{40}\Z")
 _MAX_TASK_DEPTH: Final[int] = 3
 _TERMINAL_TASK_STATUSES: Final[frozenset[str]] = frozenset({"done", "failed", "cancelled"})
 
@@ -165,7 +164,7 @@ async def resolve_task_shas(
     """Validate optional `target_sha` (required for `review`) and resolve live `base_sha`."""
     norm_sha: str | None = None
     if mode == "review":
-        if raw_sha is None or not _HEX_40_ANY_RE.fullmatch(raw_sha.strip()):
+        if raw_sha is None or not HEX_40_RE.fullmatch(raw_sha.strip()):
             raise ValidationError(
                 "invalid_target_sha", "review task requires a 40-char hex target_sha."
             )
@@ -381,38 +380,15 @@ async def cancel_task(
                 raise NotFoundError("task_not_found", f"Task not found: {task_id}")
             if str(task["status"]) in _TERMINAL_TASK_STATUSES:
                 raise ConflictError("task_terminal", f"Task already terminal ({task['status']}).")
-            has_pend_prop = tx.fetchone(
-                "SELECT 1 FROM proposals WHERE task_id = ? AND fulfillment_status = 'pending'",
-                (task_id,),
+            assert_no_inflight_task_work_tx(
+                tx, task_id=task_id, pending_merge_id=task["pending_merge_id"], verb="cancel task"
             )
-            has_exec_ext = tx.fetchone(
-                "SELECT 1 FROM external_actions WHERE task_id = ? AND status = 'executing'",
-                (task_id,),
-            )
-            if task["pending_merge_id"] is not None or has_pend_prop or has_exec_ext:
-                raise ConflictError(
-                    "task_has_inflight_work",
-                    "Cannot cancel task with in-flight merge, fulfillment, or outbound call.",
-                )
             tx.execute(
                 "UPDATE tasks SET status = 'cancelled', completed_at = ?, updated_at = ? "
                 "WHERE task_id = ?",
                 (now, now, task_id),
             )
-            tx.execute(
-                "UPDATE proposals SET status = 'superseded', resolved_at = ? "
-                "WHERE task_id = ? AND status = 'pending' AND NOT EXISTS ("
-                "  SELECT 1 FROM external_actions ea "
-                "  WHERE ea.external_action_id = proposals.external_action_id "
-                "  AND ea.status = 'unknown'"
-                ")",
-                (now, task_id),
-            )
-            tx.execute(
-                "UPDATE external_actions SET status = 'cancelled', updated_at = ? "
-                "WHERE task_id = ? AND status = 'held'",
-                (now, task_id),
-            )
+            supersede_task_proposals_and_held_actions_tx(tx, task_id=task_id, now=now)
             company.notify_parent_task_tx(tx, child_row=task, outcome_text="cancelled", now=now)
             company.record_audit(
                 tx,
@@ -439,103 +415,68 @@ def has_required_finding_tx(
     tx: SqlTx, *, task_id: str, agent_id: str, mode: TaskMode, target_sha: str | None
 ) -> dict[str, object] | None:
     """Return qualifying non-dismissed agent finding for `review` / `blind_research` completion."""
-    if mode == "review" and not target_sha:
+    if mode != "review":
+        return tx.fetchone(
+            "SELECT finding_id, created_at, title, evidence_json FROM findings "
+            "WHERE task_id = ? AND agent_id = ? AND status != 'dismissed' "
+            "ORDER BY created_at DESC, finding_id DESC LIMIT 1",
+            (task_id, agent_id),
+        )
+    if not target_sha:
         return None
-    cursor: tuple[str, str] | None = None
-    while True:
-        if cursor is None:
-            rows, trunc = tx.fetch_bounded(
-                "SELECT finding_id, created_at, title, evidence_json FROM findings "
-                "WHERE task_id = ? AND agent_id = ? AND status != 'dismissed' "
-                "ORDER BY created_at DESC, finding_id DESC",
-                (task_id, agent_id),
-                limit=100,
-            )
-        else:
-            rows, trunc = tx.fetch_bounded(
-                "SELECT finding_id, created_at, title, evidence_json FROM findings "
-                "WHERE task_id = ? AND agent_id = ? AND status != 'dismissed' "
-                "AND (created_at < ? OR (created_at = ? AND finding_id < ?)) "
-                "ORDER BY created_at DESC, finding_id DESC",
-                (task_id, agent_id, cursor[0], cursor[0], cursor[1]),
-                limit=100,
-            )
-        if mode != "review":
-            return rows[0] if rows else None
-        for row in rows:
-            cursor = (str(row["created_at"]), str(row["finding_id"]))
-            with contextlib.suppress(json.JSONDecodeError, TypeError):
-                ev = json.loads(str(row["evidence_json"]))
-                if (
-                    isinstance(ev, dict)
-                    and ev.get("reviewed_sha") == target_sha
-                    and ev.get("outcome") in {"approved", "changes_requested"}
-                ):
-                    return {
-                        "finding_id": row["finding_id"],
-                        "outcome": ev["outcome"],
-                        "reviewed_sha": ev["reviewed_sha"],
-                    }
-        if not rows or not trunc:
-            return None
+    row = tx.fetchone(
+        "SELECT finding_id, json_extract(evidence_json, '$.outcome') AS outcome, "
+        "json_extract(evidence_json, '$.reviewed_sha') AS reviewed_sha FROM findings "
+        "WHERE task_id = ? AND agent_id = ? AND status != 'dismissed' "
+        "AND json_type(evidence_json) = 'object' "
+        "AND json_type(evidence_json, '$.reviewed_sha') = 'text' "
+        "AND json_extract(evidence_json, '$.reviewed_sha') = ? "
+        "AND json_type(evidence_json, '$.outcome') = 'text' "
+        "AND json_extract(evidence_json, '$.outcome') IN ('approved', 'changes_requested') "
+        "ORDER BY created_at DESC, finding_id DESC LIMIT 1",
+        (task_id, agent_id, target_sha),
+    )
+    if row is None:
+        return None
+    return {
+        "finding_id": row["finding_id"],
+        "outcome": row["outcome"],
+        "reviewed_sha": row["reviewed_sha"],
+    }
 
 
 def wake_ready_parents(company: CompanyService, now: str) -> int:
-    """Keyset-paginated wakeup of all `waiting_children` parents with zero open children."""
+    """Atomically wake all `waiting_children` parents with zero open children."""
     with company.db.read_tx() as rtx:
         if rtx.fetchone("SELECT 1 FROM tasks WHERE status = 'waiting_children' LIMIT 1") is None:
             return 0
-    woken, cursor = 0, ""
-    while True:
-        with company.db.write_tx() as tx:
-            rows, trunc = tx.fetch_bounded(
-                "SELECT task_id FROM tasks WHERE status = 'waiting_children' "
-                "AND task_id > ? AND NOT EXISTS ("
-                "  SELECT 1 FROM tasks c WHERE c.parent_task_id = tasks.task_id "
-                "  AND c.status IN ('queued','running','waiting_children','blocked_proposal')"
-                ") ORDER BY task_id ASC",
-                (cursor,),
-                limit=200,
-            )
-            for row in rows:
-                tid = str(row["task_id"])
-                cursor = tid
-                cur = tx.execute(
-                    "UPDATE tasks SET status = 'queued', updated_at = ? "
-                    "WHERE task_id = ? AND status = 'waiting_children'",
-                    (now, tid),
-                )
-                woken += cur.rowcount
-        if not rows or not trunc:
-            return woken
+    with company.db.write_tx() as tx:
+        cur = tx.execute(
+            "UPDATE tasks SET status = 'queued', updated_at = ? "
+            "WHERE status = 'waiting_children' AND NOT EXISTS ("
+            "  SELECT 1 FROM tasks c WHERE c.parent_task_id = tasks.task_id "
+            "  AND c.status IN ('queued','running','waiting_children','blocked_proposal')"
+            ")",
+            (now,),
+        )
+        return cur.rowcount
 
 
 def recover_orphaned_running_tasks(company: CompanyService, now: str) -> int:
     """Requeue any task stranded in `running` without an active running session row."""
-    requeued, cursor = 0, ""
-    while True:
-        with company.db.write_tx() as tx:
-            rows, trunc = tx.fetch_bounded(
-                "SELECT task_id FROM tasks WHERE status = 'running' AND task_id > ? "
-                "AND NOT EXISTS ("
-                "  SELECT 1 FROM sessions s WHERE s.task_id = tasks.task_id "
-                "  AND s.status = 'running'"
-                ") ORDER BY task_id ASC",
-                (cursor,),
-                limit=500,
-            )
-            for row in rows:
-                tid = str(row["task_id"])
-                cursor = tid
-                nxt = "waiting_children" if count_open_children_tx(tx, tid) > 0 else "queued"
-                cur = tx.execute(
-                    "UPDATE tasks SET status = ?, updated_at = ? "
-                    "WHERE task_id = ? AND status = 'running'",
-                    (nxt, now, tid),
-                )
-                requeued += cur.rowcount
-        if not rows or not trunc:
-            return requeued
+    with company.db.write_tx() as tx:
+        cur = tx.execute(
+            "UPDATE tasks SET status = CASE WHEN EXISTS ("
+            "  SELECT 1 FROM tasks c WHERE c.parent_task_id = tasks.task_id "
+            "  AND c.status IN ('queued','running','waiting_children','blocked_proposal')"
+            ") THEN 'waiting_children' ELSE 'queued' END, updated_at = ? "
+            "WHERE status = 'running' AND NOT EXISTS ("
+            "  SELECT 1 FROM sessions s WHERE s.task_id = tasks.task_id "
+            "  AND s.status = 'running'"
+            ")",
+            (now,),
+        )
+        return cur.rowcount
 
 
 __all__ = (

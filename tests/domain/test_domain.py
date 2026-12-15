@@ -49,7 +49,7 @@ _UUID7_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}
 
 def test_ids_and_clock_invariants() -> None:
     clock = FixedClock(datetime(2026, 6, 15, 12, 30, 0, tzinfo=UTC))
-    gen = Uuid7IdGenerator(clock)
+    gen = Uuid7IdGenerator()
     for kind, prefix in ENTITY_PREFIXES.items():
         generated = gen.new_id(kind)
         assert generated.startswith(f"{prefix}_")
@@ -217,7 +217,18 @@ def test_policy_globs_skills_checks_and_budgets() -> None:
     assert classify_connector_operation(
         connector_kind=cast("ConnectorKind", "grpc"), rules=rules, method="GET", path="/v1/health"
     ) == ("external_write", True, None)
-    # Default Uuid7IdGenerator keeps thread-safe monotonic ordering without custom Clock overhead.
+    # Multi-instance Uuid7IdGenerator keeps strict monotonicity across concurrent threads.
+    import concurrent.futures
+
+    def _gen_batch(_: int) -> list[str]:
+        g = Uuid7IdGenerator()
+        return [g.new_id("task") for _ in range(500)]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        batches = list(pool.map(_gen_batch, range(4)))
+    for batch in batches:
+        assert batch == sorted(batch)
+        assert len(set(batch)) == len(batch)
     sys_gen = Uuid7IdGenerator()
     a, b = sys_gen.new_id("task"), sys_gen.new_id("task")
     assert a.startswith("tsk_")

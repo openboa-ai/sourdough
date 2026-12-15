@@ -684,6 +684,7 @@ class CompanyService:
         session_id: str | None = None,
         agent_id: str | None = None,
         dedup_key: str | None = None,
+        update_if_exists: bool = True,
     ) -> dict[str, object]:
         """Persist or deduplicate one `Finding` inside an existing write transaction."""
         if severity not in v.VALID_FINDING_SEVERITIES:
@@ -693,7 +694,12 @@ class CompanyService:
             raise err.ValidationError("invalid_finding", "Finding title cannot be blank.")
         clean_summary = self.scrubber.scrub_text(summary.strip())
         clean_dedup = dedup_key.strip() or None if dedup_key is not None else None
-        if clean_dedup is not None and self.scrubber.contains_secret(clean_dedup):
+        is_system_idempotent = agent_id is None and not update_if_exists
+        if (
+            not is_system_idempotent
+            and clean_dedup is not None
+            and self.scrubber.contains_secret(clean_dedup)
+        ):
             raise err.ValidationError(
                 "secret_leak_detected", "Finding dedup_key cannot contain secret."
             )
@@ -706,6 +712,8 @@ class CompanyService:
                 "SELECT * FROM findings WHERE dedup_key = ? AND status = 'open'", (clean_dedup,)
             )
             if existing is not None:
+                if not update_if_exists:
+                    return dict(existing)
                 if existing["agent_id"] != agent_id or (
                     task_id is not None and existing["task_id"] != task_id
                 ):

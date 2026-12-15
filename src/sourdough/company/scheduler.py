@@ -16,7 +16,7 @@ from sourdough.company import tasks as tk
 from sourdough.company import triggers as tr
 from sourdough.company.session_ops import McpSessionRegistry
 from sourdough.company.triggers import TriggerEvaluator
-from sourdough.company.validators import policy_from_mapping
+from sourdough.company.validators import await_shielded, policy_from_mapping
 from sourdough.domain.clock import format_utc, now_utc_str, utc_day_key, utc_month_key
 from sourdough.domain.errors import SourdoughError
 from sourdough.domain.types import WorkerSessionRequest, WorkerSessionResult
@@ -109,6 +109,17 @@ def _can_checkpoint_active_session_tx(
     )
 
 
+@dataclass(slots=True)
+class _ActiveSession:
+    task_id: str
+    agent_id: str
+    run_task: asyncio.Task[None]
+    worker: WorkerPort | None = None
+    proxy_metered: bool = False
+    interrupt_reason: InterruptReason | None = None
+    settled: bool = False
+
+
 class Scheduler:
     """Priority worker dispatcher, live budget guard, `0ms` Pause hook, and `start == recover`."""
 
@@ -134,12 +145,7 @@ class Scheduler:
         self._tick_interval = tick_interval_seconds
         self._triggers = TriggerEvaluator(company=company, sandbox=sandbox)
         self._lock = threading.RLock()
-        self._active_tasks: dict[str, asyncio.Task[None]] = {}
-        self._active_workers: dict[str, WorkerPort] = {}
-        self._session_meta: dict[str, tuple[str, str]] = {}
-        self._proxy_metered_sessions: set[str] = set()
-        self._interrupt_reasons: dict[str, InterruptReason] = {}
-        self._settled_sessions: set[str] = set()
+        self._sessions: dict[str, _ActiveSession] = {}
         self._bg_cancels: set[asyncio.Task[None]] = set()
         self._loop_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
@@ -155,12 +161,14 @@ class Scheduler:
         """Immediately revoke tokens and schedule background kill for a paused agent."""
         with self._lock:
             targets = [
-                (sid, r_task)
-                for sid, r_task in self._active_tasks.items()
-                if self._session_meta.get(sid, ("", ""))[1] == agent_id
+                (sid, sess.run_task)
+                for sid, sess in self._sessions.items()
+                if sess.agent_id == agent_id
             ]
             for sid, _ in targets:
-                self._interrupt_reasons.setdefault(sid, "pause")
+                sess = self._sessions[sid]
+                if sess.interrupt_reason is None:
+                    sess.interrupt_reason = "pause"
         for sid, r_task in targets:
             self._revoke_session_tokens(sid)
             if not r_task.done():
@@ -171,21 +179,20 @@ class Scheduler:
         if self._llm_proxy is not None:
             self._llm_proxy.revoke_session(session_id)
 
-    def _log_budget_hit_tx(self, tx: SqlTx, hit: tuple[str, str], now: str) -> None:
-        sop.record_dedup_system_finding_tx(
-            self._company,
+    def _log_budget_hit_tx(self, tx: SqlTx, hit: tuple[str, str]) -> None:
+        self._company.record_finding_tx(
             tx,
             dedup_key=hit[0],
             severity="warning",
             title="Operating budget limit reached",
             summary=hit[1],
-            now=now,
+            update_if_exists=False,
         )
 
     def active_session_ids(self) -> tuple[str, ...]:
         """Return currently running session IDs."""
         with self._lock:
-            return tuple(self._active_tasks)
+            return tuple(self._sessions)
 
     def _schedule_bg_cancel(
         self, session_id: str, run_task: asyncio.Task[None], *, reason: InterruptReason = "budget"
@@ -208,10 +215,11 @@ class Scheduler:
     async def cancel_session(self, session_id: str, *, reason: InterruptReason = "cancel") -> None:
         """Immediately revoke session tokens, kill the worker, and await clean settlement."""
         with self._lock:
-            if session_id in self._active_tasks:
-                self._interrupt_reasons.setdefault(session_id, reason)
-            worker = self._active_workers.get(session_id)
-            run_task = self._active_tasks.get(session_id)
+            sess = self._sessions.get(session_id)
+            if sess is not None and sess.interrupt_reason is None:
+                sess.interrupt_reason = reason
+            worker = sess.worker if sess is not None else None
+            run_task = sess.run_task if sess is not None else None
         self._revoke_session_tokens(session_id)
         if worker is not None:
             with contextlib.suppress(SourdoughError, OSError, RuntimeError):
@@ -226,7 +234,7 @@ class Scheduler:
     ) -> int:
         """Cancel any active worker session bound to `task_id`."""
         with self._lock:
-            sids = [sid for sid, (tid, _) in self._session_meta.items() if tid == task_id]
+            sids = [sid for sid, sess in self._sessions.items() if sess.task_id == task_id]
         for sid in sids:
             await self.cancel_session(sid, reason=reason)
         return len(sids)
@@ -237,9 +245,11 @@ class Scheduler:
         if self._llm_proxy is not None:
             self._llm_proxy.revoke_all()
         with self._lock:
-            sids = list(self._active_tasks)
+            sids = list(self._sessions)
             for sid in sids:
-                self._interrupt_reasons.setdefault(sid, reason)
+                sess = self._sessions[sid]
+                if sess.interrupt_reason is None:
+                    sess.interrupt_reason = reason
         await asyncio.gather(
             self._triggers.cancel_all_prechecks(),
             *(self.cancel_session(sid, reason=reason) for sid in sids),
@@ -253,7 +263,7 @@ class Scheduler:
         hit: tuple[str, str] | None = None
         agent_id = ""
         with self._lock:
-            is_active = session_id in self._active_tasks
+            is_active = session_id in self._sessions
         with self._company.db.write_tx() as tx:
             ses = tx.fetchone(
                 "SELECT agent_id, status FROM sessions WHERE session_id = ?", (session_id,)
@@ -261,7 +271,9 @@ class Scheduler:
             if ses is None or (ses["status"] != "running" and not is_active):
                 return
             with self._lock:
-                self._proxy_metered_sessions.add(session_id)
+                active = self._sessions.get(session_id)
+                if active is not None:
+                    active.proxy_metered = True
             agent_id = str(ses["agent_id"])
             comp = self._company.require_company_row(tx)
             cid, policy = (
@@ -300,7 +312,7 @@ class Scheduler:
                 month_key=month_key,
             )
             if hit is not None:
-                self._log_budget_hit_tx(tx, hit, now)
+                self._log_budget_hit_tx(tx, hit)
         if hit is not None:
             self._enforce_budget_cap(hit[0], trigger_session_id=session_id, agent_id=agent_id)
 
@@ -310,14 +322,14 @@ class Scheduler:
         is_company = dedup_key.startswith(_COMPANY_BUDGET_PREFIXES)
         with self._lock:
             targets = [
-                (sid, r_task)
-                for sid, r_task in self._active_tasks.items()
-                if is_company
-                or sid == trigger_session_id
-                or self._session_meta.get(sid, ("", ""))[1] == agent_id
+                (sid, sess.run_task)
+                for sid, sess in self._sessions.items()
+                if is_company or sid == trigger_session_id or sess.agent_id == agent_id
             ]
             for sid, _ in targets:
-                self._interrupt_reasons.setdefault(sid, "budget")
+                sess = self._sessions[sid]
+                if sess.interrupt_reason is None:
+                    sess.interrupt_reason = "budget"
         if not any(sid == trigger_session_id for sid, _ in targets):
             self._revoke_session_tokens(trigger_session_id)
         for sid, r_task in targets:
@@ -448,7 +460,7 @@ class Scheduler:
                 policy_from_mapping(json.loads(str(comp["policy_json"]))),
             )
         with self._lock:
-            slots = max(0, policy.max_concurrent_sessions - len(self._active_tasks))
+            slots = max(0, policy.max_concurrent_sessions - len(self._sessions))
         if slots == 0:
             return 0
         main_sha: str | None = None
@@ -486,15 +498,9 @@ class Scheduler:
     ) -> Callable[[asyncio.Task[None]], None]:
         def _cleanup(_task: asyncio.Task[None]) -> None:
             with self._lock:
-                self._active_tasks.pop(session_id, None)
-                self._active_workers.pop(session_id, None)
-                self._session_meta.pop(session_id, None)
-                self._proxy_metered_sessions.discard(session_id)
-                settled = session_id in self._settled_sessions
-                self._settled_sessions.discard(session_id)
-                reason = self._interrupt_reasons.pop(session_id, None)
-            if not settled:
-                self._settle_prestart_cancelled(session_id, task_id, reason)
+                sess = self._sessions.pop(session_id, None)
+            if sess is not None and not sess.settled:
+                self._settle_prestart_cancelled(session_id, task_id, sess.interrupt_reason)
 
         return _cleanup
 
@@ -559,7 +565,7 @@ class Scheduler:
                 month_key=month_key,
             )
             if hit is not None:
-                self._log_budget_hit_tx(tx, hit, now)
+                self._log_budget_hit_tx(tx, hit)
                 return False
             if tx.fetchone(
                 "SELECT 1 FROM external_actions WHERE task_id = ? AND status = 'unknown'", (tid,)
@@ -594,8 +600,7 @@ class Scheduler:
         )
         run_task = asyncio.create_task(self._run_session(spec))
         with self._lock:
-            self._active_tasks[sid] = run_task
-            self._session_meta[sid] = (tid, aid)
+            self._sessions[sid] = _ActiveSession(task_id=tid, agent_id=aid, run_task=run_task)
         run_task.add_done_callback(self._on_run_task_done(sid, tid))
         self._company.emit_event(
             "session.started", {"session_id": sid, "task_id": tid, "agent_id": aid}
@@ -616,7 +621,7 @@ class Scheduler:
             return await asyncio.shield(prep_task)
         except asyncio.CancelledError:
             with contextlib.suppress(SourdoughError, OSError, RuntimeError, ValueError):
-                await sop.await_uninterruptible(prep_task)
+                await await_shielded(prep_task)
             raise
 
     def _build_worker_request(
@@ -676,7 +681,8 @@ class Scheduler:
                 else await asyncio.to_thread(sop.read_charter_sync, self._company)
             )
             with self._lock:
-                aborted = sid in self._interrupt_reasons
+                sess = self._sessions.get(sid)
+                aborted = sess is not None and sess.interrupt_reason is not None
             if aborted or not sop.is_session_launch_allowed(self._company, sid):
                 result = WorkerSessionResult(
                     exit_code=-9, summary="Aborted before token issue.", killed=True
@@ -685,7 +691,9 @@ class Scheduler:
             req = self._build_worker_request(spec, clone_dir, charter_md)
             worker = self._worker_factory(spec.harness)
             with self._lock:
-                self._active_workers[sid] = worker
+                sess = self._sessions.get(sid)
+                if sess is not None:
+                    sess.worker = worker
             result = await worker.run_session(req)
         except asyncio.CancelledError:
             result = WorkerSessionResult(
@@ -706,9 +714,10 @@ class Scheduler:
                 if cand.exists():
                     clone_dir = cand
             with self._lock:
-                used_proxy = sid in self._proxy_metered_sessions
-                interrupt_reason = self._interrupt_reasons.get(sid)
-            settle_task = asyncio.create_task(
+                sess = self._sessions.get(sid)
+                used_proxy = sess.proxy_metered if sess is not None else False
+                interrupt_reason = sess.interrupt_reason if sess is not None else None
+            await await_shielded(
                 self._settle_session(
                     spec,
                     clone_dir,
@@ -718,10 +727,8 @@ class Scheduler:
                     interrupt_reason=interrupt_reason,
                 )
             )
-            await sop.await_uninterruptible(settle_task)
             if clone_dir is not None:
-                rm_task = asyncio.create_task(asyncio.to_thread(sop.remove_path_sync, clone_dir))
-                await sop.await_uninterruptible(rm_task)
+                await await_shielded(asyncio.to_thread(sop.remove_path_sync, clone_dir))
 
     async def _settle_session(
         self,
@@ -791,7 +798,9 @@ class Scheduler:
                 (ses_status, now, result.exit_code, result.sandbox_id, safe_summary, sid),
             )
         with self._lock:
-            self._settled_sessions.add(sid)
+            sess = self._sessions.get(sid)
+            if sess is not None:
+                sess.settled = True
         self._company.emit_event(
             "session.finished", {"session_id": sid, "task_id": tid, "exit_code": result.exit_code}
         )
@@ -954,7 +963,12 @@ class Scheduler:
             while True:
                 with self._lock:
                     pending = [
-                        t for t in (*self._active_tasks.values(), *self._bg_cancels) if not t.done()
+                        t
+                        for t in (
+                            *(s.run_task for s in self._sessions.values()),
+                            *self._bg_cancels,
+                        )
+                        if not t.done()
                     ]
                 if not pending:
                     return
@@ -988,18 +1002,18 @@ class Scheduler:
                 if err_key != self._last_tick_error:
                     self._last_tick_error = err_key
                     _LOGGER.warning("Scheduler tick failed: %s", err_key)
-                    with contextlib.suppress(DatabaseError, SourdoughError, OSError, RuntimeError):
-                        now = now_utc_str(self._company.clock)
-                        with self._company.db.write_tx() as tx:
-                            sop.record_dedup_system_finding_tx(
-                                self._company,
-                                tx,
-                                dedup_key="scheduler:tick_error",
-                                severity="warning",
-                                title="Scheduler tick encountered an error",
-                                summary=err_key,
-                                now=now,
-                            )
+                    with (
+                        contextlib.suppress(DatabaseError, SourdoughError, OSError, RuntimeError),
+                        self._company.db.write_tx() as tx,
+                    ):
+                        self._company.record_finding_tx(
+                            tx,
+                            dedup_key="scheduler:tick_error",
+                            severity="warning",
+                            title="Scheduler tick encountered an error",
+                            summary=err_key,
+                            update_if_exists=False,
+                        )
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._stop_event.wait(), timeout=self._tick_interval)
 

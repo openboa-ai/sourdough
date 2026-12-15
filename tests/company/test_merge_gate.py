@@ -67,7 +67,7 @@ async def test_merge_gate_isolated_checks_proposals_peer_review_crash_and_undo(
     tmp_path: pathlib.Path,
 ) -> None:
     clock = FixedClock(datetime(2026, 6, 2, 10, 0, 0, tzinfo=UTC))
-    ids = Uuid7IdGenerator(clock)
+    ids = Uuid7IdGenerator()
     db = CompanyDatabase(tmp_path)
     try:
         git_ws = GitWorkspace(tmp_path)
@@ -364,7 +364,7 @@ async def test_merge_gate_live_policy_revalidation_and_conflict_base_advance(
     tmp_path: pathlib.Path,
 ) -> None:
     clock = FixedClock(datetime(2026, 6, 2, 12, 0, 0, tzinfo=UTC))
-    ids = Uuid7IdGenerator(clock)
+    ids = Uuid7IdGenerator()
     db = CompanyDatabase(tmp_path)
     try:
         git_ws = GitWorkspace(tmp_path)
@@ -598,7 +598,7 @@ async def test_approved_gated_merge_notifies_parent_resets_trigger_and_emits_pro
             secret_store=store,
             scrubber=scrubber,
             clock=clock,
-            ids=Uuid7IdGenerator(clock),
+            ids=Uuid7IdGenerator(),
             on_event=lambda et, payload: events.append((et, payload)),
         )
         await svc.init_company(name="GatedNotifyCo", charter_md="# Charter\n")

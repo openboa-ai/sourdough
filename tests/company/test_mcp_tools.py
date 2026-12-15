@@ -118,7 +118,7 @@ async def test_mcp_protocol_modes_tools_caps_and_zero_ms_revocation(
     tmp_path: pathlib.Path,
 ) -> None:
     clock = FixedClock(datetime(2026, 6, 1, 10, 0, 0, tzinfo=UTC))
-    ids = Uuid7IdGenerator(clock)
+    ids = Uuid7IdGenerator()
     db = CompanyDatabase(tmp_path)
     secret_val = "sk-" + "mcp-secret-value-8888888888"
     scrubber = SecretScrubber((secret_val,))
@@ -531,7 +531,7 @@ async def test_mcp_protocol_auth_external_call_and_validation_edge_cases(
     tmp_path: pathlib.Path,
 ) -> None:
     clock = FixedClock(datetime(2026, 6, 1, 10, 0, 0, tzinfo=UTC))
-    ids = Uuid7IdGenerator(clock)
+    ids = Uuid7IdGenerator()
     db = CompanyDatabase(tmp_path)
     secret_val = "sk-" + "mcp-edge-secret-99999999"
     scrubber = SecretScrubber((secret_val,))

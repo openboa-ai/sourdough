@@ -121,7 +121,7 @@ async def test_worker_plane_isolation_auth_mcp_and_llm_proxy_guards(
     assert await asyncio.wait_for(sub1[1].get(), timeout=1.0) is None
     hub.unsubscribe(sub1)
     clock = FixedClock(datetime(2026, 7, 1, 10, 0, 0, tzinfo=UTC))
-    ids = Uuid7IdGenerator(clock)
+    ids = Uuid7IdGenerator()
     db = CompanyDatabase(tmp_path)
     gw = OutboundGateway(scrubber=SecretScrubber(), is_production=False, allow_dev_loopback=True)
     try:
@@ -287,7 +287,7 @@ async def test_worker_plane_asgi_streaming_headers_and_0ms_pause_abort(
             secret_store=vault,
             scrubber=scrubber,
             clock=clock,
-            ids=Uuid7IdGenerator(clock),
+            ids=Uuid7IdGenerator(),
         )
         gate = MergeGate(company=svc, sandbox=_LocalSubprocessSandbox())
         outbound = OutboundExecutor(company=svc, egress=gw)

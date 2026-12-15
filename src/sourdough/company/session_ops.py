@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import json
 import shutil
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
 
 from sourdough.company.validators import CRASH_COST_BASIS_SQL
 from sourdough.domain.errors import InvariantError, NotFoundError, SourdoughError
@@ -83,13 +82,6 @@ def clean_dir_children_sync(root: pathlib.Path) -> None:
         return
     for child in list(root.iterdir()):
         remove_path_sync(child)
-
-
-async def await_uninterruptible[T](fut: asyncio.Future[T]) -> None:
-    """Await a shielded future/task to completion even under overlapping CancelledError."""
-    while not fut.done():
-        with contextlib.suppress(asyncio.CancelledError):
-            await asyncio.shield(fut)
 
 
 def build_worker_prompt(*, task: dict[str, object], mode: TaskMode, charter_md: str) -> str:
@@ -223,30 +215,6 @@ def budget_exhaustion_reason_tx(
     )
 
 
-def record_dedup_system_finding_tx(
-    company: CompanyService,
-    tx: SqlTx,
-    *,
-    dedup_key: str,
-    severity: Literal["info", "warning", "critical"],
-    title: str,
-    summary: str,
-    now: str,
-) -> None:
-    """Idempotently create one system-owned open `Finding` keyed by `dedup_key`."""
-    existing = tx.fetchone(
-        "SELECT finding_id FROM findings WHERE status = 'open' AND dedup_key = ?", (dedup_key,)
-    )
-    if existing is not None:
-        return
-    fid = company.ids.new_id("finding")
-    tx.execute(
-        "INSERT INTO findings (finding_id, severity, title, summary, dedup_key, status, "
-        "created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'open', ?, ?)",
-        (fid, severity, title, summary, dedup_key, now, now),
-    )
-
-
 def should_checkpoint_standard_tx(tx: ReadSqlTx, task_id: str, task_status: str) -> bool:
     """True when a standard task clone holds unsubmitted WIP (running or non-gated block)."""
     if task_status == "running":
@@ -324,7 +292,6 @@ __all__ = (
     "CRASH_COST_BASIS_SQL",
     "MODE_TOOLS",
     "McpSessionRegistry",
-    "await_uninterruptible",
     "budget_exhaustion_reason_tx",
     "build_worker_prompt",
     "checkpoint_clone_sync",
@@ -333,7 +300,6 @@ __all__ = (
     "is_session_launch_allowed",
     "prepare_session_clone_sync",
     "read_charter_sync",
-    "record_dedup_system_finding_tx",
     "remove_path_sync",
     "should_checkpoint_standard_tx",
 )

@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Final, Literal
+from typing import Annotated, Final
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import Field, field_validator
 
 from sourdough.company.proposals import ProposalAction, ReconcileOutcome
+from sourdough.company.validators import (
+    StrictModel,
+    TaskPriority,
+    TriggerTaskTemplate,
+    require_non_blank,
+    strip_if_str,
+)
 from sourdough.domain.types import (
     AgentStatus,
     ConnectorKind,
@@ -21,31 +28,9 @@ _MIN_INT64: Final[int] = -(1 << 63)
 _MAX_INT64: Final[int] = (1 << 63) - 1
 
 Int64 = Annotated[int, Field(ge=_MIN_INT64, le=_MAX_INT64)]
-TaskPriority = Annotated[int, Field(ge=1, le=3)]
 
 
-class _StrictRequest(BaseModel):
-    """Base frozen, extra-forbidding, strict, finite-number HTTP request model."""
-
-    model_config = ConfigDict(
-        frozen=True,
-        extra="forbid",
-        strict=True,
-        allow_inf_nan=False,
-    )
-
-
-def _require_non_blank(value: str) -> str:
-    if not value.strip():
-        raise ValueError("Field must be a non-empty string.")
-    return value
-
-
-def _strip_if_str(value: object) -> object:
-    return value.strip() if isinstance(value, str) else value
-
-
-class InitCompanyRequest(_StrictRequest):
+class InitCompanyRequest(StrictModel):
     """Payload for `POST /api/v1/company/init`."""
 
     name: str
@@ -56,16 +41,16 @@ class InitCompanyRequest(_StrictRequest):
     @field_validator("name", "charter_md")
     @classmethod
     def _non_blank(cls, value: str) -> str:
-        return _require_non_blank(value)
+        return require_non_blank(value)
 
 
-class PauseCompanyRequest(_StrictRequest):
+class PauseCompanyRequest(StrictModel):
     """Optional payload for `POST /api/v1/company/pause`."""
 
     reason: str | None = None
 
 
-class PutProtectedFileRequest(_StrictRequest):
+class PutProtectedFileRequest(StrictModel):
     """Payload for `PUT /api/v1/workspace/protected-file`."""
 
     path: str
@@ -76,10 +61,10 @@ class PutProtectedFileRequest(_StrictRequest):
     @field_validator("path")
     @classmethod
     def _non_blank(cls, value: str) -> str:
-        return _require_non_blank(value)
+        return require_non_blank(value)
 
 
-class CreateAgentRequest(_StrictRequest):
+class CreateAgentRequest(StrictModel):
     """Payload for `POST /api/v1/agents`."""
 
     slug: str
@@ -93,15 +78,15 @@ class CreateAgentRequest(_StrictRequest):
     @field_validator("harness", mode="before")
     @classmethod
     def _strip_harness(cls, value: object) -> object:
-        return _strip_if_str(value)
+        return strip_if_str(value)
 
     @field_validator("slug", "model")
     @classmethod
     def _non_blank(cls, value: str) -> str:
-        return _require_non_blank(value)
+        return require_non_blank(value)
 
 
-class PatchAgentRequest(_StrictRequest):
+class PatchAgentRequest(StrictModel):
     """Payload for `PATCH /api/v1/agents/{agent_id}`."""
 
     status: AgentStatus | None = None
@@ -113,24 +98,10 @@ class PatchAgentRequest(_StrictRequest):
     @field_validator("status", mode="before")
     @classmethod
     def _strip_status(cls, value: object) -> object:
-        return _strip_if_str(value)
+        return strip_if_str(value)
 
 
-class TriggerTaskTemplate(_StrictRequest):
-    """Validated task template embedded inside a cron/timer trigger."""
-
-    title: str | None = None
-    instructions: str | None = None
-    mode: Literal["standard", "blind_research"] | None = None
-    priority: TaskPriority | None = None
-
-    @field_validator("mode", mode="before")
-    @classmethod
-    def _strip_mode(cls, value: object) -> object:
-        return _strip_if_str(value)
-
-
-class CreateTriggerRequest(_StrictRequest):
+class CreateTriggerRequest(StrictModel):
     """Payload for `POST /api/v1/triggers`."""
 
     agent_id: str
@@ -143,22 +114,22 @@ class CreateTriggerRequest(_StrictRequest):
     @field_validator("kind", mode="before")
     @classmethod
     def _strip_kind(cls, value: object) -> object:
-        return _strip_if_str(value)
+        return strip_if_str(value)
 
     @field_validator("agent_id", "schedule_expr", "next_fire_at")
     @classmethod
     def _non_blank(cls, value: str) -> str:
-        return _require_non_blank(value)
+        return require_non_blank(value)
 
 
-class PatchTriggerRequest(_StrictRequest):
+class PatchTriggerRequest(StrictModel):
     """Payload for `PATCH /api/v1/triggers/{trigger_id}`."""
 
     enabled: bool | None = None
     reset_failures: bool | None = None
 
 
-class CreateTaskRequest(_StrictRequest):
+class CreateTaskRequest(StrictModel):
     """Payload for `POST /api/v1/tasks`."""
 
     agent_id: str | None = None
@@ -172,15 +143,15 @@ class CreateTaskRequest(_StrictRequest):
     @field_validator("mode", mode="before")
     @classmethod
     def _strip_mode(cls, value: object) -> object:
-        return _strip_if_str(value)
+        return strip_if_str(value)
 
     @field_validator("title", "instructions")
     @classmethod
     def _non_blank(cls, value: str) -> str:
-        return _require_non_blank(value)
+        return require_non_blank(value)
 
 
-class SteerTaskRequest(_StrictRequest):
+class SteerTaskRequest(StrictModel):
     """Payload for `POST /api/v1/tasks/{task_id}/steer`."""
 
     note: str
@@ -188,16 +159,16 @@ class SteerTaskRequest(_StrictRequest):
     @field_validator("note")
     @classmethod
     def _non_blank(cls, value: str) -> str:
-        return _require_non_blank(value)
+        return require_non_blank(value)
 
 
-class UndoTaskRequest(_StrictRequest):
+class UndoTaskRequest(StrictModel):
     """Optional payload for `POST /api/v1/tasks/{task_id}/undo`."""
 
     reason: str | None = None
 
 
-class ResolveProposalRequest(_StrictRequest):
+class ResolveProposalRequest(StrictModel):
     """Payload for `POST /api/v1/proposals/{proposal_id}/resolve`."""
 
     action: ProposalAction
@@ -208,15 +179,15 @@ class ResolveProposalRequest(_StrictRequest):
     @field_validator("action", "reconcile_outcome", mode="before")
     @classmethod
     def _strip_enums(cls, value: object) -> object:
-        return _strip_if_str(value)
+        return strip_if_str(value)
 
     @field_validator("expected_payload_sha256")
     @classmethod
     def _non_blank(cls, value: str) -> str:
-        return _require_non_blank(value)
+        return require_non_blank(value)
 
 
-class PatchFindingRequest(_StrictRequest):
+class PatchFindingRequest(StrictModel):
     """Payload for `PATCH /api/v1/findings/{finding_id}`."""
 
     status: FindingStatus
@@ -224,10 +195,10 @@ class PatchFindingRequest(_StrictRequest):
     @field_validator("status", mode="before")
     @classmethod
     def _strip_status(cls, value: object) -> object:
-        return _strip_if_str(value)
+        return strip_if_str(value)
 
 
-class SetSecretRequest(_StrictRequest):
+class SetSecretRequest(StrictModel):
     """Payload for `POST /api/v1/secrets`."""
 
     slug: str
@@ -237,15 +208,15 @@ class SetSecretRequest(_StrictRequest):
     @field_validator("scope", mode="before")
     @classmethod
     def _strip_scope(cls, value: object) -> object:
-        return _strip_if_str(value)
+        return strip_if_str(value)
 
     @field_validator("slug")
     @classmethod
     def _non_blank(cls, value: str) -> str:
-        return _require_non_blank(value)
+        return require_non_blank(value)
 
 
-class CreateConnectorRequest(_StrictRequest):
+class CreateConnectorRequest(StrictModel):
     """Payload for `POST /api/v1/connectors`."""
 
     slug: str
@@ -262,15 +233,15 @@ class CreateConnectorRequest(_StrictRequest):
     @field_validator("kind", mode="before")
     @classmethod
     def _strip_kind(cls, value: object) -> object:
-        return _strip_if_str(value)
+        return strip_if_str(value)
 
     @field_validator("slug", "base_url")
     @classmethod
     def _non_blank(cls, value: str) -> str:
-        return _require_non_blank(value)
+        return require_non_blank(value)
 
 
-class PatchConnectorRequest(_StrictRequest):
+class PatchConnectorRequest(StrictModel):
     """Payload for `PATCH /api/v1/connectors/{connector_id}`."""
 
     enabled: bool

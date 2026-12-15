@@ -8,9 +8,8 @@ import json
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Annotated, Final, Literal, get_args
 
 from cronsim import CronSim, CronSimError
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -33,23 +32,38 @@ from sourdough.domain.policy import (
     normalize_http_path,
     parse_auth_injection,
 )
-from sourdough.domain.types import ActionRisk, BasicAuth, CompanyPolicy, HeaderAuth
+from sourdough.domain.types import (
+    ActionRisk,
+    AgentStatus,
+    BasicAuth,
+    CompanyPolicy,
+    ConnectorKind,
+    ConnectorOperationRule,
+    FindingSeverity,
+    FindingStatus,
+    HarnessKind,
+    HeaderAuth,
+    SecretScope,
+    TriggerKind,
+    validate_glob_sequence,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Coroutine, Sequence
 
     from sourdough.domain.types import TaskMode
-    from sourdough.platform.db import ReadSqlTx
+    from sourdough.platform.db import ReadSqlTx, SqlTx
     from sourdough.platform.secrets import SecretScrubber
 
-VALID_HARNESSES: Final[frozenset[str]] = frozenset({"codex", "claude", "gemini", "scripted"})
-VALID_AGENT_STATUSES: Final[frozenset[str]] = frozenset({"active", "paused", "retired"})
-VALID_SECRET_SCOPES: Final[frozenset[str]] = frozenset({"connector", "llm_provider"})
-VALID_CONNECTOR_KINDS: Final[frozenset[str]] = frozenset({"http", "mcp"})
-VALID_TRIGGER_KINDS: Final[frozenset[str]] = frozenset({"cron", "timer"})
-VALID_FINDING_STATUSES: Final[frozenset[str]] = frozenset({"open", "acknowledged", "dismissed"})
-VALID_FINDING_SEVERITIES: Final[frozenset[str]] = frozenset({"info", "warning", "critical"})
+VALID_HARNESSES: Final[frozenset[str]] = frozenset(get_args(HarnessKind))
+VALID_AGENT_STATUSES: Final[frozenset[str]] = frozenset(get_args(AgentStatus))
+VALID_SECRET_SCOPES: Final[frozenset[str]] = frozenset(get_args(SecretScope))
+VALID_CONNECTOR_KINDS: Final[frozenset[str]] = frozenset(get_args(ConnectorKind))
+VALID_TRIGGER_KINDS: Final[frozenset[str]] = frozenset(get_args(TriggerKind))
+VALID_FINDING_STATUSES: Final[frozenset[str]] = frozenset(get_args(FindingStatus))
+VALID_FINDING_SEVERITIES: Final[frozenset[str]] = frozenset(get_args(FindingSeverity))
 HTTP_METHOD_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Z]{2,16}\Z")
+HEX_40_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-fA-F]{40}\Z")
 MAX_JSON_DEPTH: Final[int] = 64
 CRASH_COST_BASIS_SQL: Final[str] = (
     "CASE WHEN cost_micros IS NULL THEN 'unknown_killed' "
@@ -57,7 +71,45 @@ CRASH_COST_BASIS_SQL: Final[str] = (
     "WHEN cost_basis = 'harness_reported' THEN 'unknown_killed' "
     "ELSE cost_basis END"
 )
-_MAX_INT64: Final[int] = (1 << 63) - 1
+NonNegInt = Annotated[int, Field(ge=0)]
+TaskPriority = Annotated[int, Field(ge=1, le=3)]
+
+
+class StrictModel(BaseModel):
+    """Base frozen, extra-forbidding, strict, finite-number Pydantic v2 model."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
+
+
+def require_non_blank(value: str) -> str:
+    """Reject blank or whitespace-only strings inside Pydantic validators."""
+    if not value.strip():
+        raise ValueError("Field must be a non-empty string.")
+    return value
+
+
+def strip_if_str(value: object) -> object:
+    """Strip surrounding whitespace when `value` is a `str`, otherwise return unchanged."""
+    return value.strip() if isinstance(value, str) else value
+
+
+class TriggerTaskTemplate(StrictModel):
+    """Validated task template embedded inside a cron/timer trigger."""
+
+    title: str
+    instructions: str | None = None
+    mode: Literal["standard", "blind_research"] | None = None
+    priority: TaskPriority | None = None
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _v_mode(cls, value: object) -> object:
+        return strip_if_str(value)
+
+    @field_validator("title")
+    @classmethod
+    def _v_title(cls, value: str) -> str:
+        return require_non_blank(value)
 
 
 def _reject_non_finite(token: str) -> object:
@@ -95,15 +147,75 @@ def parse_finite_json(raw: bytes, *, max_depth: int = MAX_JSON_DEPTH) -> object:
     return parsed
 
 
-async def await_shielded[T](coro: Coroutine[object, object, T]) -> tuple[T, bool]:
-    """Run `coro` shielded from outer cancellation, returning `(result, cancelled)`."""
-    task, cancelled = asyncio.create_task(coro), False
+async def await_shielded[T](
+    awaitable: Coroutine[object, object, T] | asyncio.Future[T],
+) -> tuple[T, bool]:
+    """Run `awaitable` shielded from outer cancellation, returning `(result, cancelled)`."""
+    task: asyncio.Future[T] = (
+        awaitable if isinstance(awaitable, asyncio.Future) else asyncio.create_task(awaitable)
+    )
+    cancelled = False
     while not task.done():
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError:
             cancelled = True
     return task.result(), cancelled
+
+
+def assert_no_inflight_task_work_tx(
+    tx: ReadSqlTx, *, task_id: str, pending_merge_id: object, verb: str
+) -> None:
+    """Fail closed if `task_id` has an unrecovered merge, executing egress, or pending fulfill."""
+    if pending_merge_id is not None:
+        raise ConflictError(
+            "merge_in_flight", f"Cannot {verb} while task has an unrecovered pending merge."
+        )
+    if tx.fetchone(
+        "SELECT 1 FROM external_actions WHERE task_id = ? AND status = 'executing'", (task_id,)
+    ):
+        raise ConflictError(
+            "external_action_executing",
+            f"Cannot {verb} while an external action is executing.",
+        )
+    if tx.fetchone(
+        "SELECT 1 FROM proposals WHERE task_id = ? AND fulfillment_status = 'pending'", (task_id,)
+    ):
+        raise ConflictError(
+            "proposal_fulfillment_in_flight",
+            f"Cannot {verb} while a proposal fulfillment is in flight.",
+        )
+
+
+def supersede_task_proposals_and_held_actions_tx(
+    tx: SqlTx, *, task_id: str, now: str, exclude_proposal_id: str | None = None
+) -> None:
+    """Supersede pending non-unknown proposals and cancel held external actions for `task_id`."""
+    if exclude_proposal_id is None:
+        tx.execute(
+            "UPDATE proposals SET status = 'superseded', resolved_at = ? "
+            "WHERE task_id = ? AND status = 'pending' AND NOT EXISTS ("
+            "  SELECT 1 FROM external_actions ea "
+            "  WHERE ea.external_action_id = proposals.external_action_id "
+            "  AND ea.status = 'unknown'"
+            ")",
+            (now, task_id),
+        )
+    else:
+        tx.execute(
+            "UPDATE proposals SET status = 'superseded', resolved_at = ? "
+            "WHERE task_id = ? AND proposal_id != ? AND status = 'pending' AND NOT EXISTS ("
+            "  SELECT 1 FROM external_actions ea "
+            "  WHERE ea.external_action_id = proposals.external_action_id "
+            "  AND ea.status = 'unknown'"
+            ")",
+            (now, task_id, exclude_proposal_id),
+        )
+    tx.execute(
+        "UPDATE external_actions SET status = 'cancelled', updated_at = ? "
+        "WHERE task_id = ? AND status = 'held'",
+        (now, task_id),
+    )
 
 
 def require_company_row(tx: ReadSqlTx) -> dict[str, object]:
@@ -173,11 +285,6 @@ def require_running_worker_tx(
     return task
 
 
-def has_ctl(text: str) -> bool:
-    """Return True if `text` contains any ASCII control character."""
-    return has_ascii_ctl(text)
-
-
 def scrub_json_value(scrubber: SecretScrubber, value: object) -> object:
     """Recursively scrub all strings and dict keys BEFORE JSON serialization."""
     if isinstance(value, str):
@@ -191,84 +298,21 @@ def scrub_json_value(scrubber: SecretScrubber, value: object) -> object:
     return value
 
 
-class _CompanyPolicyModel(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
-
-    daily_budget_micros: int = Field(default=25_000_000, ge=0, le=_MAX_INT64)
-    monthly_budget_micros: int = Field(default=500_000_000, ge=0, le=_MAX_INT64)
-    financial_auto_approve_micros: int = Field(default=0, ge=0, le=_MAX_INT64)
-    financial_monthly_limit_micros: int = Field(default=0, ge=0, le=_MAX_INT64)
-    max_concurrent_sessions: int = Field(default=3, ge=1)
-    session_timeout_seconds: int = Field(default=900, ge=10)
-    max_submit_attempts_per_session: int = Field(default=5, ge=1)
-    max_children_per_task: int = Field(default=8, ge=1)
-    max_failure_retries: int = Field(default=1, ge=0)
-    max_triggers_per_agent: int = Field(default=16, ge=1)
-    min_trigger_interval_seconds: int = Field(default=300, ge=1)
-    allow_agent_precheck_cmds: bool = False
-    require_owner_approval_paths: tuple[str, ...] = ()
-    require_non_author_review_paths: tuple[str, ...] = ()
-
-    @field_validator(
-        "require_owner_approval_paths", "require_non_author_review_paths", mode="before"
-    )
-    @classmethod
-    def _coerce_globs(cls, value: object) -> tuple[str, ...]:
-        try:
-            return validate_glob_sequence(value, "policy_paths")
-        except ValidationError as exc:
-            raise ValueError(exc.message) from exc
-
-
-def validate_glob_sequence(raw: object, label: str) -> tuple[str, ...]:
-    """Validate a sequence of repo-relative glob patterns without NUL or traversal."""
-    if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple)):
-        raise ValidationError("invalid_glob", f"{label} must be a list/tuple of glob strings.")
-    out: list[str] = []
-    for item in raw:
-        if not isinstance(item, str) or not item.strip():
-            raise ValidationError("invalid_glob", f"{label} entries must be non-blank strings.")
-        cleaned = item.strip()
-        if "\x00" in cleaned or ".." in cleaned.replace("\\", "/").split("/"):
-            raise ValidationError("invalid_glob", f"Traversal/NUL rejected in {label}: {item!r}")
-        out.append(cleaned)
-    return tuple(out)
-
-
 def policy_from_mapping(data: Mapping[str, object] | None) -> CompanyPolicy:
     """Strictly parse and validate `CompanyPolicy` via Pydantic v2 (fail-closed on typos)."""
     if not data:
         return CompanyPolicy()
     try:
-        m = _CompanyPolicyModel.model_validate(dict(data))
+        return CompanyPolicy.model_validate(dict(data))
     except PydanticValidationError as exc:
         raise ValidationError(
             "invalid_policy", f"Invalid policy configuration: {format_pydantic_errors(exc)}"
         ) from exc
-    return CompanyPolicy(
-        daily_budget_micros=m.daily_budget_micros,
-        monthly_budget_micros=m.monthly_budget_micros,
-        financial_auto_approve_micros=m.financial_auto_approve_micros,
-        financial_monthly_limit_micros=m.financial_monthly_limit_micros,
-        max_concurrent_sessions=m.max_concurrent_sessions,
-        session_timeout_seconds=m.session_timeout_seconds,
-        max_submit_attempts_per_session=m.max_submit_attempts_per_session,
-        max_children_per_task=m.max_children_per_task,
-        max_failure_retries=m.max_failure_retries,
-        max_triggers_per_agent=m.max_triggers_per_agent,
-        min_trigger_interval_seconds=m.min_trigger_interval_seconds,
-        allow_agent_precheck_cmds=m.allow_agent_precheck_cmds,
-        require_owner_approval_paths=m.require_owner_approval_paths,
-        require_non_author_review_paths=m.require_non_author_review_paths,
-    )
 
 
 def policy_to_json(policy: CompanyPolicy) -> str:
     """Serialize `CompanyPolicy` canonically to JSON."""
-    raw = asdict(policy)
-    raw["require_owner_approval_paths"] = list(policy.require_owner_approval_paths)
-    raw["require_non_author_review_paths"] = list(policy.require_non_author_review_paths)
-    return json.dumps(raw, sort_keys=True)
+    return json.dumps(policy.model_dump(mode="json"), sort_keys=True)
 
 
 def validate_slug(slug: str, label: str) -> str:
@@ -427,7 +471,7 @@ def validate_connector_path_glob(raw_path: str) -> str:
     p = raw_path.strip()
     if (
         not p.startswith("/")
-        or has_ctl(p)
+        or has_ascii_ctl(p)
         or any(c.isspace() for c in p)
         or any(ch in p for ch in ("#", "\\", "\x00"))
         or ".." in p.split("/")
@@ -439,9 +483,7 @@ def validate_connector_path_glob(raw_path: str) -> str:
     return p
 
 
-class _OperationRuleModel(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
-
+class _OperationRuleModel(StrictModel):
     action_risk: ActionRisk
     requires_approval: bool = False
     methods: list[str] | None = None
@@ -486,7 +528,7 @@ class _OperationRuleModel(BaseModel):
     @field_validator("amount_field")
     @classmethod
     def _check_amount_field(cls, value: str | None) -> str | None:
-        if value is not None and (not value.strip() or has_ctl(value)):
+        if value is not None and (not value.strip() or has_ascii_ctl(value)):
             raise ValueError("rule.amount_field must be None or non-blank str.")
         return value
 
@@ -507,6 +549,45 @@ def validate_operation_rules(rules: Sequence[Mapping[str, object]]) -> list[dict
     return out
 
 
+def parse_operation_rules(raw_json: str) -> tuple[ConnectorOperationRule, ...]:
+    """Parse stored connector `operation_rules_json` via canonical `_OperationRuleModel`."""
+    try:
+        raw = json.loads(raw_json)
+    except (TypeError, ValueError) as exc:
+        raise InvariantError(
+            "corrupt_operation_rules", "Stored connector operation_rules_json is malformed JSON."
+        ) from exc
+    if not isinstance(raw, list):
+        raise InvariantError(
+            "corrupt_operation_rules", "Stored connector operation_rules_json must be a JSON list."
+        )
+    out: list[ConnectorOperationRule] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise InvariantError(
+                "corrupt_operation_rules",
+                f"Stored connector operation rule #{idx} must be a JSON object.",
+            )
+        try:
+            m = _OperationRuleModel.model_validate(item)
+        except PydanticValidationError as exc:
+            raise InvariantError(
+                "corrupt_operation_rules",
+                f"Stored connector operation rule #{idx} is invalid: {format_pydantic_errors(exc)}",
+            ) from exc
+        out.append(
+            ConnectorOperationRule(
+                action_risk=m.action_risk,
+                requires_approval=m.requires_approval,
+                methods=tuple(m.methods or ()),
+                path_globs=tuple(m.path_globs or ()),
+                tool_names=tuple(m.tool_names or ()),
+                amount_field=m.amount_field.strip() if m.amount_field else None,
+            )
+        )
+    return tuple(out)
+
+
 def validate_auth_injection(
     auth: Mapping[str, object] | None, *, has_secret: bool, scrubber: SecretScrubber
 ) -> dict[str, object]:
@@ -521,3 +602,48 @@ def validate_auth_injection(
     if isinstance(parsed, HeaderAuth) and parsed.prefix and scrubber.contains_secret(parsed.prefix):
         raise ValidationError("invalid_auth_injection", "Invalid auth header prefix.")
     return auth_injection_to_dict(parsed)
+
+
+__all__ = (
+    "CRASH_COST_BASIS_SQL",
+    "HEX_40_RE",
+    "HTTP_METHOD_RE",
+    "MAX_JSON_DEPTH",
+    "VALID_AGENT_STATUSES",
+    "VALID_CONNECTOR_KINDS",
+    "VALID_FINDING_SEVERITIES",
+    "VALID_FINDING_STATUSES",
+    "VALID_HARNESSES",
+    "VALID_SECRET_SCOPES",
+    "VALID_TRIGGER_KINDS",
+    "NonNegInt",
+    "StrictModel",
+    "TaskPriority",
+    "TriggerTaskTemplate",
+    "assert_no_inflight_task_work_tx",
+    "await_shielded",
+    "check_json_depth",
+    "count_open_children_tx",
+    "parse_finite_json",
+    "parse_operation_rules",
+    "policy_from_mapping",
+    "policy_to_json",
+    "require_company_row",
+    "require_non_blank",
+    "require_row",
+    "require_running_worker_tx",
+    "scrub_json_value",
+    "strip_if_str",
+    "supersede_task_proposals_and_held_actions_tx",
+    "validate_allowed_hosts",
+    "validate_auth_injection",
+    "validate_connector_path_glob",
+    "validate_cron_min_interval",
+    "validate_glob_sequence",
+    "validate_operation_rules",
+    "validate_page_bounds",
+    "validate_precheck_cmd",
+    "validate_slug",
+    "validate_str_list",
+    "validate_timer_schedule",
+)

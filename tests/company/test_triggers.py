@@ -98,7 +98,7 @@ async def test_trigger_evaluator_pagination_overlap_circuit_breaker_and_pause(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clock = FixedClock(datetime(2026, 6, 1, 10, 0, 0, tzinfo=UTC))
-    ids = Uuid7IdGenerator(clock)
+    ids = Uuid7IdGenerator()
     db = CompanyDatabase(tmp_path)
     try:
         ws = GitWorkspace(tmp_path)
@@ -369,7 +369,7 @@ async def test_corrupt_trigger_trips_circuit_without_starving_later_triggers(
             secret_store=LocalAesGcmSecretStore(tmp_path),
             scrubber=SecretScrubber(),
             clock=clock,
-            ids=Uuid7IdGenerator(clock),
+            ids=Uuid7IdGenerator(),
             on_event=lambda et, payload: events.append((et, payload)),
         )
         await svc.init_company(name="TrgDbErrCo", charter_md="# Charter\n")

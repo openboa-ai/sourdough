@@ -190,7 +190,7 @@ def build_runtime(
                 "OCI sandbox mode requires a container-reachable non-loopback worker_url.",
             )
     clk: Clock = clock if clock is not None else SystemClock()
-    ids = Uuid7IdGenerator(clk)
+    ids = Uuid7IdGenerator()
     db = CompanyDatabase(resolved_dir)
     egress: OutboundGateway | None = None
     try:

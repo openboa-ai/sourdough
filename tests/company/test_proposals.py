@@ -167,7 +167,7 @@ async def test_proposals_financial_stop_reconciliation_decision_and_gated_merge(
 ) -> None:
     venue_url, calls = paper_venue
     clock = FixedClock(datetime(2026, 6, 15, 10, 0, 0, tzinfo=UTC))
-    ids = Uuid7IdGenerator(clock)
+    ids = Uuid7IdGenerator()
     db = CompanyDatabase(tmp_path)
     gw = OutboundGateway(scrubber=SecretScrubber(), is_production=False, allow_dev_loopback=True)
     try:
@@ -445,7 +445,7 @@ async def test_outbound_security_pause_drain_cross_month_mcp_and_startup_recover
 ) -> None:
     venue_url, _ = paper_venue
     clock = FixedClock(datetime(2026, 6, 30, 23, 55, 0, tzinfo=UTC))
-    ids = Uuid7IdGenerator(clock)
+    ids = Uuid7IdGenerator()
     db = CompanyDatabase(tmp_path)
     gw = OutboundGateway(scrubber=SecretScrubber(), is_production=False, allow_dev_loopback=True)
     try:
@@ -741,7 +741,7 @@ async def test_proposals_cross_task_unknown_financial_guard_and_pagination(
 ) -> None:
     venue_url, _ = paper_venue
     clock = FixedClock(datetime(2026, 7, 1, 9, 0, 0, tzinfo=UTC))
-    ids = Uuid7IdGenerator(clock)
+    ids = Uuid7IdGenerator()
     db = CompanyDatabase(tmp_path)
     gw = OutboundGateway(scrubber=SecretScrubber(), is_production=False, allow_dev_loopback=True)
     try:
@@ -886,7 +886,7 @@ async def test_reject_proposal_guards_executing_actions_and_supersedes_siblings(
             secret_store=LocalAesGcmSecretStore(tmp_path),
             scrubber=SecretScrubber(),
             clock=clock,
-            ids=Uuid7IdGenerator(clock),
+            ids=Uuid7IdGenerator(),
         )
         await svc.init_company(name="RejectGuardCo", charter_md="# Charter\n")
         ag = svc.create_agent(slug="lead", name="Lead", harness="scripted", model="m1")

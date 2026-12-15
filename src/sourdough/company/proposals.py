@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Final, Literal, get_args
+
+from pydantic import ValidationError as PydanticValidationError
+from pydantic import field_validator
 
 from sourdough.company.outbound import (
     OutboundExecutor,
@@ -14,8 +17,13 @@ from sourdough.company.outbound import (
     upsert_unknown_reconciliation_proposal_tx,
 )
 from sourdough.company.validators import (
+    NonNegInt,
+    StrictModel,
+    assert_no_inflight_task_work_tx,
+    require_non_blank,
     require_row,
     require_running_worker_tx,
+    supersede_task_proposals_and_held_actions_tx,
     validate_page_bounds,
 )
 from sourdough.domain.clock import format_utc, now_utc_str, utc_month_key
@@ -25,6 +33,7 @@ from sourdough.domain.errors import (
     NotFoundError,
     PausedError,
     ValidationError,
+    format_pydantic_errors,
 )
 from sourdough.domain.ids import canonical_json_sha256
 
@@ -37,10 +46,21 @@ if TYPE_CHECKING:
 
 ProposalAction = Literal["approve", "steer", "reject", "reconcile"]
 ReconcileOutcome = Literal["succeeded", "failed"]
-_VALID_PROPOSAL_ACTIONS: Final[frozenset[str]] = frozenset(
-    {"approve", "steer", "reject", "reconcile"}
-)
-_VALID_RECONCILE_OUTCOMES: Final[frozenset[str]] = frozenset({"succeeded", "failed"})
+_VALID_PROPOSAL_ACTIONS: Final[frozenset[str]] = frozenset(get_args(ProposalAction))
+_VALID_RECONCILE_OUTCOMES: Final[frozenset[str]] = frozenset(get_args(ReconcileOutcome))
+
+
+class _GatedMergePayload(StrictModel):
+    model_config = StrictModel.model_config | {"extra": "ignore"}
+
+    checked_sha: str
+    expected_update_seq: NonNegInt
+    summary: str | None = None
+
+    @field_validator("checked_sha")
+    @classmethod
+    def _v_sha(cls, value: str) -> str:
+        return require_non_blank(value).strip()
 
 
 class ProposalService:
@@ -246,38 +266,16 @@ class ProposalService:
                     "FROM tasks WHERE task_id = ?",
                     (task_id,),
                 )
-                if child_row is not None and child_row["pending_merge_id"] is not None:
-                    raise ConflictError(
-                        "merge_in_flight",
-                        "Cannot reject proposal while task has an unrecovered pending merge.",
-                    )
-                if tx.fetchone(
-                    "SELECT 1 FROM external_actions WHERE task_id = ? AND status = 'executing'",
-                    (task_id,),
-                ):
-                    raise ConflictError(
-                        "external_action_executing",
-                        "Cannot reject proposal while an external action is executing.",
-                    )
-                if tx.fetchone(
-                    "SELECT 1 FROM proposals WHERE task_id = ? AND fulfillment_status = 'pending'",
-                    (task_id,),
-                ):
-                    raise ConflictError(
-                        "proposal_fulfillment_in_flight",
-                        "Cannot reject proposal while another proposal fulfillment is in flight.",
-                    )
-                tx.execute(
-                    "UPDATE proposals SET status = 'superseded', resolved_at = ? "
-                    "WHERE task_id = ? AND proposal_id != ? AND status = 'pending' "
-                    "AND (external_action_id IS NULL OR external_action_id NOT IN "
-                    "(SELECT external_action_id FROM external_actions WHERE status = 'unknown'))",
-                    (now, task_id, prop_id),
+                assert_no_inflight_task_work_tx(
+                    tx,
+                    task_id=task_id,
+                    pending_merge_id=(
+                        child_row["pending_merge_id"] if child_row is not None else None
+                    ),
+                    verb="reject proposal",
                 )
-                tx.execute(
-                    "UPDATE external_actions SET status = 'cancelled', updated_at = ? "
-                    "WHERE task_id = ? AND status = 'held'",
-                    (now, task_id),
+                supersede_task_proposals_and_held_actions_tx(
+                    tx, task_id=task_id, now=now, exclude_proposal_id=prop_id
                 )
                 cur = tx.execute(
                     "UPDATE tasks SET status = 'cancelled', completed_at = ?, updated_at = ? "
@@ -316,20 +314,20 @@ class ProposalService:
 
     def _parse_gated_merge_payload(self, prop: Mapping[str, object]) -> tuple[str, int, str]:
         try:
-            payload = json.loads(str(prop["payload_json"]))
-        except (TypeError, ValueError) as exc:
-            raise InvariantError(
-                "invalid_proposal_payload", "Malformed gated_merge payload."
-            ) from exc
-        if not isinstance(payload, dict):
-            raise InvariantError("invalid_proposal_payload", "gated_merge payload must be object.")
-        sha = payload.get("checked_sha")
-        seq = payload.get("expected_update_seq")
-        if not isinstance(sha, str) or not sha.strip():
-            raise InvariantError("invalid_proposal_payload", "gated_merge missing checked_sha.")
-        if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
-            raise InvariantError("invalid_proposal_payload", "gated_merge bad expected_update_seq.")
-        return sha.strip(), seq, str(payload.get("summary") or prop["summary"])
+            raw = json.loads(str(prop["payload_json"]))
+            parsed = _GatedMergePayload.model_validate(raw)
+        except (TypeError, ValueError, PydanticValidationError) as exc:
+            msg = (
+                format_pydantic_errors(exc)
+                if isinstance(exc, PydanticValidationError)
+                else "Malformed gated_merge payload."
+            )
+            raise InvariantError("invalid_proposal_payload", msg) from exc
+        return (
+            parsed.checked_sha,
+            parsed.expected_update_seq,
+            str(parsed.summary or prop["summary"]),
+        )
 
     def _recover_failed_gated_merge_tx(self, *, prop_id: str, task_id: str, reason: str) -> None:
         now = now_utc_str(self._company.clock)

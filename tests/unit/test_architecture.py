@@ -30,7 +30,6 @@ PURE_CORE_LAYERS: frozenset[str] = frozenset({"domain", "company"})
 CLOCK_EXEMPT_FILES: frozenset[pathlib.Path] = frozenset(
     {
         SRC_ROOT / "domain" / "clock.py",
-        SRC_ROOT / "domain" / "ids.py",
     }
 )
 

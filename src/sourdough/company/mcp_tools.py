@@ -10,20 +10,27 @@ import secrets
 import threading
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Final, Literal
+from typing import TYPE_CHECKING, Final, Literal
 
 import mcp.types as mtypes
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import Field, field_validator
 from pydantic import ValidationError as PydanticValidationError
 
 from sourdough.company.session_ops import MODE_TOOLS
 from sourdough.company.tasks import spawn_child_task
 from sourdough.company.triggers import create_trigger
 from sourdough.company.validators import (
+    HEX_40_RE,
+    NonNegInt,
+    StrictModel,
+    TaskPriority,
+    TriggerTaskTemplate,
     parse_finite_json,
     policy_from_mapping,
+    require_non_blank,
     require_running_worker_tx,
     scrub_json_value,
+    strip_if_str,
 )
 from sourdough.domain.clock import parse_utc
 from sourdough.domain.errors import (
@@ -49,38 +56,20 @@ if TYPE_CHECKING:
 _MCP_PROTOCOL_VERSION: Final[str] = "2025-03-26"
 _MAX_MCP_BODY_BYTES: Final[int] = 4 * 1024 * 1024
 _HEX_64_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}\Z")
-_HEX_40_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-fA-F]{40}\Z")
 _TOOL_FORBIDDEN_CODE: Final[int] = -32003
 
-NonNegInt = Annotated[int, Field(ge=0)]
-TaskPriority = Annotated[int, Field(ge=1, le=3)]
 
-
-class _StrictToolArgs(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
-
-
-def _non_blank(val: str) -> str:
-    if not val.strip():
-        raise ValueError("Argument must be a non-empty string.")
-    return val
-
-
-def _strip_if_str(val: object) -> object:
-    return val.strip() if isinstance(val, str) else val
-
-
-class _SubmitArgs(_StrictToolArgs):
+class _SubmitArgs(StrictModel):
     summary: str
     expected_update_seq: NonNegInt
 
     @field_validator("summary")
     @classmethod
     def _v_summary(cls, v: str) -> str:
-        return _non_blank(v)
+        return require_non_blank(v)
 
 
-class _ExternalCallArgs(_StrictToolArgs):
+class _ExternalCallArgs(StrictModel):
     connector_slug: str
     client_call_id: str
     method: str | None = None
@@ -93,15 +82,15 @@ class _ExternalCallArgs(_StrictToolArgs):
     @field_validator("connector_slug", "client_call_id")
     @classmethod
     def _v_req(cls, v: str) -> str:
-        return _non_blank(v)
+        return require_non_blank(v)
 
     @field_validator("method", "path")
     @classmethod
     def _v_opt_non_blank(cls, v: str | None) -> str | None:
-        return _non_blank(v) if v is not None else None
+        return require_non_blank(v) if v is not None else None
 
 
-class _RequestDecisionArgs(_StrictToolArgs):
+class _RequestDecisionArgs(StrictModel):
     title: str
     summary: str
     options: list[str] = Field(default_factory=list)
@@ -109,10 +98,10 @@ class _RequestDecisionArgs(_StrictToolArgs):
     @field_validator("title", "summary")
     @classmethod
     def _v_req(cls, v: str) -> str:
-        return _non_blank(v)
+        return require_non_blank(v)
 
 
-class _SpawnTaskArgs(_StrictToolArgs):
+class _SpawnTaskArgs(StrictModel):
     agent_slug: str
     title: str
     instructions: str
@@ -123,15 +112,15 @@ class _SpawnTaskArgs(_StrictToolArgs):
     @field_validator("mode", mode="before")
     @classmethod
     def _v_mode(cls, v: object) -> object:
-        return _strip_if_str(v)
+        return strip_if_str(v)
 
     @field_validator("agent_slug", "title", "instructions")
     @classmethod
     def _v_req(cls, v: str) -> str:
-        return _non_blank(v)
+        return require_non_blank(v)
 
 
-class _RecordFindingArgs(_StrictToolArgs):
+class _RecordFindingArgs(StrictModel):
     severity: FindingSeverity
     title: str
     summary: str
@@ -143,54 +132,37 @@ class _RecordFindingArgs(_StrictToolArgs):
     @field_validator("severity", "outcome", mode="before")
     @classmethod
     def _v_enums(cls, v: object) -> object:
-        return _strip_if_str(v)
+        return strip_if_str(v)
 
     @field_validator("title", "summary")
     @classmethod
     def _v_req(cls, v: str) -> str:
-        return _non_blank(v)
+        return require_non_blank(v)
 
 
-class _TriggerTemplateArgs(_StrictToolArgs):
-    title: str
-    instructions: str | None = None
-    mode: Literal["standard", "blind_research"] = "standard"
-    priority: TaskPriority = 3
-
-    @field_validator("mode", mode="before")
-    @classmethod
-    def _v_mode(cls, v: object) -> object:
-        return _strip_if_str(v)
-
-    @field_validator("title")
-    @classmethod
-    def _v_title(cls, v: str) -> str:
-        return _non_blank(v)
-
-
-class _ScheduleTriggerArgs(_StrictToolArgs):
+class _ScheduleTriggerArgs(StrictModel):
     kind: TriggerKind
     schedule_expr: str
     next_fire_at: str
-    task_template: _TriggerTemplateArgs
+    task_template: TriggerTaskTemplate
     precheck_cmd: list[str] | None = None
 
     @field_validator("kind", mode="before")
     @classmethod
     def _v_kind(cls, v: object) -> object:
-        return _strip_if_str(v)
+        return strip_if_str(v)
 
     @field_validator("schedule_expr", "next_fire_at")
     @classmethod
     def _v_req(cls, v: str) -> str:
-        return _non_blank(v)
+        return require_non_blank(v)
 
 
-class _CompanyStateArgs(_StrictToolArgs):
+class _CompanyStateArgs(StrictModel):
     pass
 
 
-_TOOL_REGISTRY: Final[Mapping[str, tuple[str, type[_StrictToolArgs]]]] = MappingProxyType(
+_TOOL_REGISTRY: Final[Mapping[str, tuple[str, type[StrictModel]]]] = MappingProxyType(
     {
         "sourdough_submit": (
             "Submit completed workspace changes to the deterministic Merge Gate.",
@@ -492,7 +464,7 @@ class McpToolServer:
         tok_hash: str,
         binding: McpSessionBinding,
         name: str,
-        args: _StrictToolArgs,
+        args: StrictModel,
     ) -> dict[str, object]:
         if isinstance(args, _CompanyStateArgs):
             return self._tool_company_state(tok_hash, binding)
@@ -616,7 +588,7 @@ class McpToolServer:
         if isinstance(raw_rsha, str):
             clean_sha = raw_rsha.strip()
             evidence["reviewed_sha"] = (
-                clean_sha.lower() if _HEX_40_RE.fullmatch(clean_sha) else clean_sha
+                clean_sha.lower() if HEX_40_RE.fullmatch(clean_sha) else clean_sha
             )
         if args.outcome is not None:
             evidence["outcome"] = args.outcome
@@ -657,14 +629,14 @@ class McpToolServer:
                     "invalid_trigger", "Agent cron trigger next_fire_at cannot be in the past."
                 )
         tpl = args.task_template.model_dump(exclude_none=True)
+        eff_prio = 3 if args.task_template.priority is None else args.task_template.priority
         with self._company.db.write_tx() as tx:
             task = self._require_running_session_tx(tx, binding, tok_hash)
             parent_prio = int(str(task["priority"]))
-            if args.task_template.priority < parent_prio:
+            if eff_prio < parent_prio:
                 raise ValidationError(
                     "invalid_priority",
-                    f"Trigger task priority ({args.task_template.priority}) cannot preempt caller "
-                    f"({parent_prio}).",
+                    f"Trigger task priority ({eff_prio}) cannot preempt caller ({parent_prio}).",
                 )
             return create_trigger(
                 self._company,
