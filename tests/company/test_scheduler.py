@@ -416,7 +416,7 @@ async def test_scheduler_negative_edge_cases_and_blockers(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Guard Blockers 1-9: proxy URL, live budget kill, prestart cancel, stop, pagination, gates."""
-    from sourdough.platform.workers import _build_worker_env
+    from sourdough.platform.harness_cli import build_worker_env
 
     clock = FixedClock(datetime(2026, 6, 2, 10, 0, 0, tzinfo=UTC))
     ids = Uuid7IdGenerator(clock)
@@ -498,7 +498,7 @@ async def test_scheduler_negative_edge_cases_and_blockers(
         assert await sched.tick_dispatch() == 1
         await sched.wait_idle()
         assert seen_reqs[-1].llm_proxy_url == "http://127.0.0.1:4311/llm-proxy"
-        env_map = _build_worker_env(seen_reqs[-1], for_oci=False)
+        env_map = build_worker_env(seen_reqs[-1], for_oci=False)
         assert env_map["OPENAI_BASE_URL"] == "http://127.0.0.1:4311/llm-proxy/openai/v1"
 
         # 2. Blocker 4: gated_submit preserves checked_sha (no clobber on session exit)!

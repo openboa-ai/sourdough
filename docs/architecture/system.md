@@ -90,7 +90,7 @@ Core enforces a flat, unidirectional 4-layer dependency graph verified mechanica
 flowchart TD
     L3["api/ · cli.py · server.py (L3)\nControl Plane (/api/v1, /api/v1/events) · Worker Plane (/mcp, /llm-proxy) · sourdough CLI · server.py Composition Root"]
     L2["company/ (L2 · Unique 0->1 Company OS)\ncompany.py · tasks.py · session_ops.py · triggers.py · merge_gate.py · proposals.py · scheduler.py · mcp_tools.py"]
-    L1["platform/ (L1 · Concrete Adapters & Containment)\ndb.py & schema.sql · git_cli.py · host_files.py · secrets.py · egress.py · containment.py · workers.py · llm_codec.py · llm_proxy.py"]
+    L1["platform/ (L1 · Concrete Adapters & Containment)\ndb.py & schema.sql · git_cli.py · host_files.py · secrets.py · egress.py · containment.py · harness_cli.py · workers.py · llm_codec.py · llm_proxy.py"]
     L0["domain/ (L0 · 100% Pure, Zero I/O)\nids.py · clock.py · errors.py · types.py · policy.py · ports.py"]
 
     L3 --> L2
