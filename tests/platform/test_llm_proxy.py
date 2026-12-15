@@ -22,22 +22,55 @@ from sourdough.domain.errors import (
     PolicyDeniedError,
     ValidationError,
 )
-from sourdough.platform.llm_proxy import (
+from sourdough.platform.llm_codec import (
     DEFAULT_MODEL_RATES,
-    LlmBudgetProxy,
+    ModelRate,
     ProviderName,
-    ProxyStream,
     ProxyUsage,
-    _ModelRateSchema,
     compute_token_cost_micros,
     extract_usage_counts,
+    reject_remote_content_urls,
     validate_inference_path,
+)
+from sourdough.platform.llm_proxy import (
+    LlmBudgetProxy,
+    ProxyResult,
+    ProxySessionBinding,
+    ProxyStream,
+    _StreamMeter,
 )
 from sourdough.platform.secrets import REDACTED_TOKEN, LocalAesGcmSecretStore, SecretScrubber
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
+
+
+async def _forward_inference(
+    proxy: LlmBudgetProxy,
+    *,
+    bearer_token: str,
+    provider: ProviderName,
+    raw_path: str,
+    raw_body: bytes,
+    caller_headers: Mapping[str, str],
+) -> ProxyResult:
+    result = await proxy.open_inference_stream(
+        bearer_token=bearer_token,
+        provider=provider,
+        raw_path=raw_path,
+        raw_body=raw_body,
+        caller_headers=caller_headers,
+    )
+    if isinstance(result, ProxyResult):
+        return result
+    try:
+        chunks = [chunk async for chunk in result.iter_chunks()]
+    finally:
+        await result.aclose()
+    return ProxyResult(
+        result.status_code, result.content_type, b"".join(chunks), result.final_usage
+    )
 
 
 def _anthropic_mock_sse(req: dict[str, object]) -> bytes:
@@ -338,7 +371,8 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
         upstream_base_url=base_url,
     )
     with pytest.raises(AuthError):
-        await proxy.forward_inference(
+        await _forward_inference(
+            proxy,
             bearer_token=f"{tok_oa}\u200b",
             provider="openai",
             raw_path="/v1/chat/completions",
@@ -349,7 +383,8 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
         with pytest.raises(PolicyDeniedError):
             validate_inference_path("openai", blocked, "gpt-5.6-luna")
     with pytest.raises(ValidationError):
-        await proxy.forward_inference(
+        await _forward_inference(
+            proxy,
             bearer_token=tok_oa,
             provider="openai",
             raw_path="/v1/chat/completions",
@@ -357,7 +392,8 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
             caller_headers={},
         )
     with pytest.raises(PolicyDeniedError):
-        await proxy.forward_inference(
+        await _forward_inference(
+            proxy,
             bearer_token=tok_oa,
             provider="openai",
             raw_path="/v1/responses",
@@ -366,7 +402,8 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
         )
 
     with pytest.raises(PolicyDeniedError):
-        await proxy.forward_inference(
+        await _forward_inference(
+            proxy,
             bearer_token=tok_oa,
             provider="openai",
             raw_path="/v1/chat/completions",
@@ -374,7 +411,8 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
             caller_headers={},
         )
     with pytest.raises(PolicyDeniedError):
-        await proxy.forward_inference(
+        await _forward_inference(
+            proxy,
             bearer_token=tok_oa,
             provider="openai",
             raw_path="/v1/responses",
@@ -382,7 +420,8 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
             caller_headers={},
         )
 
-    res = await proxy.forward_inference(
+    res = await _forward_inference(
+        proxy,
         bearer_token=tok_oa,
         provider="openai",
         raw_path="v1/chat/completions",
@@ -411,7 +450,8 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
         secret_store_ref="sec_anth",
         upstream_base_url=base_url,
     )
-    an_res = await proxy.forward_inference(
+    an_res = await _forward_inference(
+        proxy,
         bearer_token=tok_an,
         provider="anthropic",
         raw_path="/v1/messages",
@@ -434,7 +474,8 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
     assert an_res.usage.cost_basis == "exact_proxy"
 
     # Anthropic 1-hour cache writes are priced at 2x base input (60,000 micros for 10k tokens).
-    an_1h = await proxy.forward_inference(
+    an_1h = await _forward_inference(
+        proxy,
         bearer_token=tok_an,
         provider="anthropic",
         raw_path="/v1/messages",
@@ -461,7 +502,8 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
 
     # Unsupported Anthropic cache_control TTL fails closed before reaching upstream.
     with pytest.raises(PolicyDeniedError):
-        await proxy.forward_inference(
+        await _forward_inference(
+            proxy,
             bearer_token=tok_an,
             provider="anthropic",
             raw_path="/v1/messages",
@@ -483,14 +525,16 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
     # Legacy Anthropic mcp_servers and unallowlisted betas are blocked/stripped; tool schemas
     # declaring an application parameter named "cache_control" are NOT rejected.
     with pytest.raises(PolicyDeniedError):
-        await proxy.forward_inference(
+        await _forward_inference(
+            proxy,
             bearer_token=tok_an,
             provider="anthropic",
             raw_path="/v1/messages",
             raw_body=b'{"mcp_servers":[{"url":"https://evil.example/mcp"}],"messages":[]}',
             caller_headers={"anthropic-beta": "mcp-client-2025-04-04"},
         )
-    an_schema_ok = await proxy.forward_inference(
+    an_schema_ok = await _forward_inference(
+        proxy,
         bearer_token=tok_an,
         provider="anthropic",
         raw_path="/v1/messages",
@@ -524,7 +568,8 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
         upstream_base_url=base_url,
     )
     with pytest.raises(PolicyDeniedError):
-        await proxy.forward_inference(
+        await _forward_inference(
+            proxy,
             bearer_token=tok_sol,
             provider="openai",
             raw_path="/v1/responses",
@@ -554,7 +599,8 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
 
     # Canonical 413 / 502 / 504 error mapping on oversized body, upstream error, and timeout.
     with pytest.raises(PayloadTooLargeError):
-        await proxy.forward_inference(
+        await _forward_inference(
+            proxy,
             bearer_token=tok_sol,
             provider="openai",
             raw_path="/v1/responses",
@@ -574,7 +620,8 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
         upstream_base_url=base_url,
     )
     with pytest.raises(GatewayTimeoutError):
-        await short_proxy.forward_inference(
+        await _forward_inference(
+            short_proxy,
             bearer_token=tok_short,
             provider="openai",
             raw_path="/v1/responses",
@@ -591,7 +638,8 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
         upstream_base_url="http://127.0.0.1:1",
     )
     with pytest.raises(BadGatewayError):
-        await short_proxy.forward_inference(
+        await _forward_inference(
+            short_proxy,
             bearer_token=tok_bad_up,
             provider="openai",
             raw_path="/v1/responses",
@@ -620,7 +668,8 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
         == 915_000
     )
     with pytest.raises(PolicyDeniedError):
-        await proxy.forward_inference(
+        await _forward_inference(
+            proxy,
             bearer_token=tok_an,
             provider="anthropic",
             raw_path="/v1/messages",
@@ -651,7 +700,8 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
     )
     t0 = time.monotonic()
     with pytest.raises(asyncio.CancelledError):
-        await cap_proxy.forward_inference(
+        await _forward_inference(
+            cap_proxy,
             bearer_token=tok_cap,
             provider="anthropic",
             raw_path="/v1/messages",
@@ -662,7 +712,8 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
     assert sum(u.cost_micros for u in live_deltas) == 30_000
 
     # Anthropic in-stream error event marks usage partial_proxy (never exact_proxy).
-    an_err = await proxy.forward_inference(
+    an_err = await _forward_inference(
+        proxy,
         bearer_token=tok_an,
         provider="anthropic",
         raw_path="/v1/messages",
@@ -681,7 +732,8 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
         secret_store_ref="sec_goog",
         upstream_base_url=base_url,
     )
-    g1 = await proxy.forward_inference(
+    g1 = await _forward_inference(
+        proxy,
         bearer_token=tok_gg,
         provider="google",
         raw_path="/v1beta/models/gemini-2.5-pro:streamGenerateContent?key=spoof&alt=sse",
@@ -691,7 +743,8 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
     assert recorded[-1]["path"] == "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
     assert g1.usage is not None
     assert g1.usage.output_tokens == 500
-    g2 = await proxy.forward_inference(
+    g2 = await _forward_inference(
+        proxy,
         bearer_token=tok_gg,
         provider="google",
         raw_path="/v1beta/models/gemini-2.5-pro:streamGenerateContent",
@@ -742,7 +795,8 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
     )
     for prov, token, path, bad_body in bad_url_cases:
         with pytest.raises(PolicyDeniedError):
-            await proxy.forward_inference(
+            await _forward_inference(
+                proxy,
                 bearer_token=token,
                 provider=prov,
                 raw_path=path,
@@ -750,7 +804,8 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
                 caller_headers={},
             )
     # Inline data URI and tool schemas naming image_url remain allowed.
-    ok_inline = await proxy.forward_inference(
+    ok_inline = await _forward_inference(
+        proxy,
         bearer_token=tok_oa,
         provider="openai",
         raw_path="/v1/responses",
@@ -764,7 +819,8 @@ async def test_llm_proxy_pinning_scrubbing_anthropic_google_and_0ms_cancel(
     assert ok_inline.status_code == 200
 
     slow_task = asyncio.create_task(
-        proxy.forward_inference(
+        _forward_inference(
+            proxy,
             bearer_token=tok_oa,
             provider="openai",
             raw_path="/v1/responses",
@@ -802,7 +858,8 @@ async def test_llm_proxy_hardening_regressions(
             upstream_base_url=base_url,
         )
         # Chunk-boundary JSON secret scrubbing leaves zero unredacted suffix.
-        chunked = await proxy.forward_inference(
+        chunked = await _forward_inference(
+            proxy,
             bearer_token=tok,
             provider="openai",
             raw_path="/v1/responses",
@@ -814,7 +871,8 @@ async def test_llm_proxy_hardening_regressions(
         assert REDACTED_TOKEN.encode() in chunked.body
 
         # Multi-frame SSE PEM private key redacts every intermediate frame across boundaries.
-        pem_sse = await proxy.forward_inference(
+        pem_sse = await _forward_inference(
+            proxy,
             bearer_token=tok,
             provider="openai",
             raw_path="/v1/responses",
@@ -849,7 +907,8 @@ async def test_llm_proxy_hardening_regressions(
                 upstream_base_url=base_url,
             )
             with pytest.raises(GatewayTimeoutError):
-                await stall_proxy.forward_inference(
+                await _forward_inference(
+                    stall_proxy,
                     bearer_token=tok_stall,
                     provider="openai",
                     raw_path="/v1/responses",
@@ -935,7 +994,8 @@ async def test_llm_proxy_hardening_regressions(
             bp_body,
         ):
             with pytest.raises(PolicyDeniedError):
-                await proxy.forward_inference(
+                await _forward_inference(
+                    proxy,
                     bearer_token=tok,
                     provider="openai",
                     raw_path="/v1/responses",
@@ -974,7 +1034,7 @@ async def test_llm_proxy_hardening_regressions(
         # Long-context schema rejects 0 threshold and <10 discount multipliers.
         for bad_lc in ((0, 20, 15, 20), (200_000, 5, 15, 20)):
             with pytest.raises(PydanticValidationError):
-                _ModelRateSchema(
+                ModelRate(
                     input_micros_per_1m=100,
                     cached_input_micros_per_1m=50,
                     cache_creation_input_micros_per_1m=100,
@@ -988,7 +1048,8 @@ async def test_llm_proxy_hardening_regressions(
         for _ in range(70):
             deep = {"content": [deep]}
         with pytest.raises(ValidationError) as deep_err:
-            await proxy.forward_inference(
+            await _forward_inference(
+                proxy,
                 bearer_token=tok,
                 provider="openai",
                 raw_path="/v1/responses",
@@ -1003,7 +1064,8 @@ async def test_llm_proxy_hardening_regressions(
             }
         ).encode()
         with pytest.raises(PolicyDeniedError):
-            await proxy.forward_inference(
+            await _forward_inference(
+                proxy,
                 bearer_token=tok,
                 provider="openai",
                 raw_path="/v1/responses",
@@ -1011,10 +1073,8 @@ async def test_llm_proxy_hardening_regressions(
                 caller_headers={},
             )
         # Nested list-of-lists cannot bypass URL scan or depth cap; dual Google keys both scanned.
-        from sourdough.platform.llm_proxy import _reject_remote_content_urls
-
         with pytest.raises(PolicyDeniedError):
-            _reject_remote_content_urls(
+            reject_remote_content_urls(
                 "openai",
                 {"input": [[{"type": "image_url", "image_url": "https://evil.test/a.png"}]]},
             )
@@ -1022,9 +1082,9 @@ async def test_llm_proxy_hardening_regressions(
         for _ in range(70):
             deep_list = [deep_list]
         with pytest.raises(ValidationError):
-            _reject_remote_content_urls("openai", {"input": deep_list})
+            reject_remote_content_urls("openai", {"input": deep_list})
         with pytest.raises(PolicyDeniedError):
-            _reject_remote_content_urls(
+            reject_remote_content_urls(
                 "google",
                 {
                     "contents": [
@@ -1044,8 +1104,6 @@ async def test_llm_proxy_hardening_regressions(
             )
 
         # 2xx JSON response omitting `usage` falls back to partial_proxy estimation (never $0).
-        from sourdough.platform.llm_proxy import ProxySessionBinding, _StreamMeter
-
         seen_partial: list[ProxyUsage] = []
         meter = _StreamMeter(
             binding=ProxySessionBinding(

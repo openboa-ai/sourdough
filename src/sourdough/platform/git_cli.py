@@ -9,6 +9,7 @@ import stat
 import subprocess
 import uuid
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 from sourdough.domain.errors import ConflictError, InvariantError, NotFoundError, ValidationError
@@ -16,7 +17,9 @@ from sourdough.domain.policy import normalize_repo_path, parse_checks_config
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
+
+    from sourdough.domain.types import TaskMode
 
 _GIT_TIMEOUT_SECONDS: Final[int] = 60
 _MAX_STAGE_FILES: Final[int] = 5_000
@@ -28,17 +31,18 @@ _REF_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{
 _HFS_IGNORABLE_RE: Final[re.Pattern[str]] = re.compile(
     r"[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]"
 )
-_VALID_MODES: Final[frozenset[str]] = frozenset({"standard", "review", "blind_research"})
-_GIT_ENV_BASE: Final[dict[str, str]] = {
-    "GIT_TERMINAL_PROMPT": "0",
-    "GIT_CONFIG_NOSYSTEM": "1",
-    "GIT_CONFIG_GLOBAL": "/dev/null",
-    "GIT_ALLOW_PROTOCOL": "file",
-    "GIT_AUTHOR_NAME": "Sourdough",
-    "GIT_AUTHOR_EMAIL": "sourdough@local",
-    "GIT_COMMITTER_NAME": "Sourdough",
-    "GIT_COMMITTER_EMAIL": "sourdough@local",
-}
+_GIT_ENV_BASE: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_ALLOW_PROTOCOL": "file",
+        "GIT_AUTHOR_NAME": "Sourdough",
+        "GIT_AUTHOR_EMAIL": "sourdough@local",
+        "GIT_COMMITTER_NAME": "Sourdough",
+        "GIT_COMMITTER_EMAIL": "sourdough@local",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,28 +58,6 @@ def _git_env() -> dict[str, str]:
     env = dict(_GIT_ENV_BASE)
     env["PATH"] = os.environ.get("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
     return env
-
-
-def _run_git(
-    args: Sequence[str],
-    *,
-    cwd: pathlib.Path,
-    timeout_seconds: int = _GIT_TIMEOUT_SECONDS,
-) -> subprocess.CompletedProcess[str]:
-    try:
-        return subprocess.run(
-            ["git", *args],
-            cwd=str(cwd),
-            env=_git_env(),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_seconds,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise InvariantError("git_timeout", f"git {' '.join(args[:2])} timed out.") from exc
 
 
 def _run_git_bytes(
@@ -96,6 +78,21 @@ def _run_git_bytes(
         )
     except subprocess.TimeoutExpired as exc:
         raise InvariantError("git_timeout", f"git {' '.join(args[:2])} timed out.") from exc
+
+
+def _run_git(
+    args: Sequence[str],
+    *,
+    cwd: pathlib.Path,
+    timeout_seconds: int = _GIT_TIMEOUT_SECONDS,
+) -> subprocess.CompletedProcess[str]:
+    proc = _run_git_bytes(args, cwd=cwd, timeout_seconds=timeout_seconds)
+    return subprocess.CompletedProcess(
+        proc.args,
+        proc.returncode,
+        proc.stdout.decode("utf-8", errors="replace"),
+        proc.stderr.decode("utf-8", errors="replace"),
+    )
 
 
 def _run_git_ok(args: Sequence[str], *, cwd: pathlib.Path) -> str:
@@ -550,10 +547,10 @@ class GitWorkspace:
             shutil.rmtree(staging, ignore_errors=True)
 
     def prepare_worker_clone(
-        self, session_id: str, *, mode: str, ref_sha: str | None = None
+        self, session_id: str, *, mode: TaskMode, ref_sha: str | None = None
     ) -> pathlib.Path:
         """Materialize an isolated worker clone containing only reachable objects of `ref_sha`."""
-        if mode not in _VALID_MODES:
+        if mode not in {"standard", "review", "blind_research"}:
             raise ValidationError("invalid_task_mode", f"Unsupported clone mode: {mode!r}")
         safe_sid = _validate_ref_token(session_id, "session_id")
         self._clones_root.mkdir(parents=True, exist_ok=True)

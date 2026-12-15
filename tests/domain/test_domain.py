@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime, timedelta
+from typing import cast
 
 import pytest
 
@@ -23,11 +25,9 @@ from sourdough.domain.errors import (
 )
 from sourdough.domain.ids import (
     ENTITY_PREFIXES,
+    SLUG_PATTERN,
     Uuid7IdGenerator,
     canonical_json_sha256,
-    is_valid_id,
-    is_valid_slug,
-    new_id,
 )
 from sourdough.domain.policy import (
     classify_connector_operation,
@@ -42,20 +42,22 @@ from sourdough.domain.policy import (
     parse_checks_config,
     validate_skill_frontmatter,
 )
-from sourdough.domain.types import CompanyPolicy, ConnectorOperationRule
+from sourdough.domain.types import CompanyPolicy, ConnectorKind, ConnectorOperationRule
+
+_UUID7_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z")
 
 
 def test_ids_and_clock_invariants() -> None:
-    for kind in ENTITY_PREFIXES:
-        generated = new_id(kind)
-        assert is_valid_id(generated, kind)
-        assert not is_valid_id("bad_id", kind)
-
     clock = FixedClock(datetime(2026, 6, 15, 12, 30, 0, tzinfo=UTC))
     gen = Uuid7IdGenerator(clock)
+    for kind, prefix in ENTITY_PREFIXES.items():
+        generated = gen.new_id(kind)
+        assert generated.startswith(f"{prefix}_")
+        assert _UUID7_RE.fullmatch(generated[len(prefix) + 1 :])
+
     assert gen.new_id("task") < gen.new_id("task")
-    assert is_valid_slug("lead-quant-1")
-    assert not is_valid_slug("Bad_Slug")
+    assert SLUG_PATTERN.fullmatch("lead-quant-1")
+    assert not SLUG_PATTERN.fullmatch("Bad_Slug")
     assert canonical_json_sha256({"b": 1, "a": 2}) == canonical_json_sha256({"a": 2, "b": 1})
 
     ts = now_utc_str(clock)
@@ -212,9 +214,14 @@ def test_policy_globs_skills_checks_and_budgets() -> None:
             classify_connector_operation(
                 connector_kind="http", rules=rules, method="GET", path=smuggled
             )
+    assert classify_connector_operation(
+        connector_kind=cast("ConnectorKind", "grpc"), rules=rules, method="GET", path="/v1/health"
+    ) == ("external_write", True, None)
     # Default Uuid7IdGenerator keeps thread-safe monotonic ordering without custom Clock overhead.
     sys_gen = Uuid7IdGenerator()
     a, b = sys_gen.new_id("task"), sys_gen.new_id("task")
-    assert is_valid_id(a, "task")
-    assert is_valid_id(b, "task")
+    assert a.startswith("tsk_")
+    assert _UUID7_RE.fullmatch(a[4:])
+    assert b.startswith("tsk_")
+    assert _UUID7_RE.fullmatch(b[4:])
     assert a < b

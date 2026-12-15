@@ -301,7 +301,7 @@ def test_zero_any_and_zero_lint_suppressions() -> None:
             ):
                 violations.append(
                     f"{_rel(py_file)}:{node.lineno}: [Principle #1] disallowed Any import "
-                    "-> HOW TO FIX: Use `object`, explicit TypedDict/dataclass, or JsonValue."
+                    "-> HOW TO FIX: Use `object` or explicit TypedDict/dataclass."
                 )
             elif (
                 isinstance(node, ast.Attribute)
@@ -311,7 +311,7 @@ def test_zero_any_and_zero_lint_suppressions() -> None:
             ):
                 violations.append(
                     f"{_rel(py_file)}:{node.lineno}: [Principle #1] disallowed "
-                    f"`{node.value.id}.Any` -> HOW TO FIX: Use `object` or JsonValue."
+                    f"`{node.value.id}.Any` -> HOW TO FIX: Use `object` or explicit dataclass."
                 )
     assert violations == [], "\n".join(violations)
 

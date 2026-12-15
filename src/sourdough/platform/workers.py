@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 
 from sourdough.domain.errors import InvariantError, PolicyDeniedError, ValidationError
 from sourdough.domain.types import CostBasis, HarnessKind, WorkerSessionRequest, WorkerSessionResult
-from sourdough.platform.llm_proxy import (
+from sourdough.platform.llm_codec import (
     DEFAULT_MODEL_RATES,
     ProviderName,
     compute_token_cost_micros,
@@ -31,7 +31,7 @@ from sourdough.platform.secrets import PemStreamScrubber, SecretScrubber
 
 if TYPE_CHECKING:
     from sourdough.domain.ports import SandboxProvider
-    from sourdough.platform.llm_proxy import ModelRate
+    from sourdough.platform.llm_codec import ModelRate
 
 type ScriptedHandler = Callable[[WorkerSessionRequest], Awaitable[WorkerSessionResult]]
 _SAFE_CLI_ENV_KEYS: Final[tuple[str, ...]] = ("PATH", "HOME", "LANG", "LC_ALL", "TERM", "USER")

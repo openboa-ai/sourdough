@@ -33,7 +33,8 @@ from sourdough.platform.db import CompanyDatabase
 from sourdough.platform.egress import OutboundGateway
 from sourdough.platform.git_cli import GitWorkspace
 from sourdough.platform.host_files import ensure_host_token
-from sourdough.platform.llm_proxy import DEFAULT_MODEL_RATES, LlmBudgetProxy, ProxyUsage
+from sourdough.platform.llm_codec import DEFAULT_MODEL_RATES, ProxyUsage
+from sourdough.platform.llm_proxy import LlmBudgetProxy
 from sourdough.platform.secrets import LocalAesGcmSecretStore, SecretScrubber
 from sourdough.platform.workers import ScriptedHandler, ScriptedWorker, SubprocessHarnessWorker
 

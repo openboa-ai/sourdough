@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import re
-import time
 from datetime import UTC, datetime, timedelta
 from typing import Final, Protocol
 
-CANONICAL_TS_RE: Final[re.Pattern[str]] = re.compile(
+_CANONICAL_TS_RE: Final[re.Pattern[str]] = re.compile(
     r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z\Z"
 )
 _RFC3339_RE: Final[re.Pattern[str]] = re.compile(
@@ -28,54 +27,37 @@ class Clock(Protocol):
     def now_utc(self) -> datetime:
         """Return current timezone-aware UTC datetime."""
 
-    def monotonic(self) -> float:
-        """Return monotonic seconds for elapsed duration measurements."""
-
 
 class SystemClock:
-    """Production wall-clock and monotonic clock implementation."""
+    """Production UTC wall-clock implementation."""
 
     def now_utc(self) -> datetime:
         """Return current UTC datetime."""
         return datetime.now(tz=UTC)
 
-    def monotonic(self) -> float:
-        """Return current monotonic seconds."""
-        return time.monotonic()
-
 
 class FixedClock:
     """Mutable deterministic clock for unit, contract, and longevity tests."""
 
-    def __init__(self, initial: datetime | None = None, *, monotonic_start: float = 0.0) -> None:
+    def __init__(self, initial: datetime | None = None) -> None:
         """Initialize fixed clock at an explicit UTC instant."""
         base = initial if initial is not None else datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
         self._now = _require_aware_utc(base)
-        self._mono = monotonic_start
 
     def now_utc(self) -> datetime:
         """Return current deterministic UTC instant."""
         return self._now
 
-    def monotonic(self) -> float:
-        """Return deterministic monotonic seconds."""
-        return self._mono
-
     def advance(self, delta: timedelta) -> datetime:
-        """Advance UTC wall clock and monotonic clock forward by non-negative `delta`."""
+        """Advance UTC wall clock forward by non-negative `delta`."""
         if delta < timedelta(0):
             raise ValueError("FixedClock.advance requires a non-negative timedelta.")
         self._now = self._now + delta
-        self._mono += delta.total_seconds()
         return self._now
 
     def set(self, target: datetime) -> None:
-        """Set wall clock explicitly to a timezone-aware UTC instant without reversing monotonic."""
-        new_utc = _require_aware_utc(target)
-        delta_s = (new_utc - self._now).total_seconds()
-        self._now = new_utc
-        if delta_s > 0:
-            self._mono += delta_s
+        """Set wall clock explicitly to a timezone-aware UTC instant."""
+        self._now = _require_aware_utc(target)
 
 
 def format_utc(dt: datetime) -> str:
@@ -98,7 +80,7 @@ def parse_utc(raw: str) -> datetime:
 
 def is_canonical_utc_str(raw: str) -> bool:
     """Return True when `raw` is a valid 27-char canonical UTC timestamp."""
-    if len(raw) != 27 or CANONICAL_TS_RE.fullmatch(raw) is None:
+    if len(raw) != 27 or _CANONICAL_TS_RE.fullmatch(raw) is None:
         return False
     try:
         parse_utc(raw)

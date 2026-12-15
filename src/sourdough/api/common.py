@@ -368,13 +368,20 @@ def read_session_log_bounded(
             f"offset in 0..{MAX_LOG_OFFSET} and limit in 1..{MAX_LOG_READ_BYTES} required.",
         )
     company.require_session_exists(session_id)
-    return read_session_log_file(
+    chunk = read_session_log_file(
         company.db.company_dir,
         company.scrubber,
         session_id=session_id,
         offset=offset,
         limit=limit,
     )
+    return {
+        "session_id": chunk.session_id,
+        "offset": chunk.offset,
+        "next_offset": chunk.next_offset,
+        "truncated": chunk.truncated,
+        "content": chunk.content,
+    }
 
 
 __all__ = (

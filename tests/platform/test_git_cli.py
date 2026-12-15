@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import shutil
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
@@ -12,6 +12,8 @@ from sourdough.platform.git_cli import GitWorkspace
 
 if TYPE_CHECKING:
     import pathlib
+
+    from sourdough.domain.types import TaskMode
 
 
 def test_git_workspace_zero_trust_staging_deletions_merge_and_revert(
@@ -31,7 +33,7 @@ def test_git_workspace_zero_trust_staging_deletions_merge_and_revert(
     with pytest.raises(NotFoundError):
         ws.read_file_at_ref("main", "notes")
     with pytest.raises(ValidationError):
-        ws.prepare_worker_clone("ses_bad", mode="invalid_mode")
+        ws.prepare_worker_clone("ses_bad", mode=cast("TaskMode", "invalid_mode"))
 
     blind_dir = ws.prepare_worker_clone("ses_blind", mode="blind_research")
     assert list(blind_dir.iterdir()) == []

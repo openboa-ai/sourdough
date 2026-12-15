@@ -15,7 +15,7 @@ import pytest
 from sourdough.domain.errors import ValidationError
 from sourdough.domain.types import WorkerSessionRequest, WorkerSessionResult
 from sourdough.platform.containment import HostOsSandboxProvider, OciSandboxProvider
-from sourdough.platform.llm_proxy import compute_token_cost_micros
+from sourdough.platform.llm_codec import compute_token_cost_micros
 from sourdough.platform.secrets import SecretScrubber
 from sourdough.platform.workers import (
     ScriptedWorker,

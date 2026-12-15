@@ -96,11 +96,6 @@ class PinnedTarget:
         suffix = f"?{self.query}" if self.query else ""
         return f"{self.scheme}://{ip_host}:{self.port}{safe_path}{suffix}"
 
-    @property
-    def connect_url(self) -> str:
-        """Return primary pinned-IP connection URL with wire-safe percent-encoded path."""
-        return self.connect_url_for(self.pinned_ip)
-
 
 @dataclass(frozen=True, slots=True)
 class OutboundResponse:
@@ -404,6 +399,35 @@ def _build_attempt_timeout(total_seconds: float, n_candidates: int) -> httpx.Tim
     return httpx.Timeout(total_seconds)
 
 
+async def _send_with_ip_fallback(
+    *,
+    transport: httpx.AsyncHTTPTransport,
+    target: PinnedTarget,
+    candidates: Sequence[str],
+    method: str,
+    headers: dict[str, str],
+    content: bytes | None,
+    extensions: dict[str, object],
+) -> tuple[httpx.Response, str]:
+    """Dispatch one pinned request across validated candidate IPs, failing closed on TLS errors."""
+    for idx, ip_str in enumerate(candidates):
+        req = httpx.Request(
+            method,
+            target.connect_url_for(ip_str),
+            headers=headers,
+            content=content,
+            extensions=extensions,
+        )
+        try:
+            resp = await transport.handle_async_request(req)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            if _is_tls_cert_error(exc) or idx + 1 >= len(candidates):
+                raise
+        else:
+            return resp, ip_str
+    raise httpx.ConnectError("No reachable upstream candidate IP.")
+
+
 class _PinnedMcpTransport(httpx.AsyncBaseTransport):
     """SSRF-pinned, GET-blocking, byte-bounded `httpx` transport for the official MCP SDK."""
 
@@ -447,23 +471,17 @@ class _PinnedMcpTransport(httpx.AsyncBaseTransport):
             attempt_ext["timeout"] = _build_attempt_timeout(
                 self._http_timeout_seconds, len(candidates)
             ).as_dict()
-        for idx, ip_str in enumerate(candidates):
-            pinned_req = httpx.Request(
-                method,
-                self._target.connect_url_for(ip_str),
-                headers=headers,
-                content=body if body else None,
-                extensions=attempt_ext,
-            )
-            try:
-                resp = await self._inner.handle_async_request(pinned_req)
-            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
-                if _is_tls_cert_error(exc) or idx + 1 >= len(candidates):
-                    raise
-            else:
-                self._pinned_ip = ip_str
-                return resp
-        raise httpx.ConnectError("No reachable MCP upstream candidate IP.")
+        resp, winning_ip = await _send_with_ip_fallback(
+            transport=self._inner,
+            target=self._target,
+            candidates=candidates,
+            method=method,
+            headers=headers,
+            content=body if body else None,
+            extensions=attempt_ext,
+        )
+        self._pinned_ip = winning_ip
+        return resp
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
@@ -893,20 +911,7 @@ class OutboundGateway:
         ordered = (*validated_v4, *validated_v6)
         return ordered[:4]
 
-    async def _send_pinned_http_once(
-        self,
-        *,
-        transport: httpx.AsyncHTTPTransport,
-        method: str,
-        connect_url: str,
-        headers: dict[str, str],
-        content_bytes: bytes | None,
-        extensions: dict[str, object],
-    ) -> OutboundResponse:
-        req = httpx.Request(
-            method, connect_url, headers=headers, content=content_bytes, extensions=extensions
-        )
-        resp = await transport.handle_async_request(req)
+    async def _read_http_response(self, resp: httpx.Response) -> OutboundResponse:
         try:
             body_text, truncated, enc_err = await _read_bounded_response(
                 resp, scrubber=self._scrubber, max_bytes=self._max_response_bytes
@@ -971,25 +976,16 @@ class OutboundGateway:
                 asyncio.timeout(self._http_timeout_seconds),
                 self._borrow_transport(target) as transport,
             ):
-                for idx, ip_str in enumerate(candidates):
-                    try:
-                        return await self._send_pinned_http_once(
-                            transport=transport,
-                            method=upper_method,
-                            connect_url=target.connect_url_for(ip_str),
-                            headers=headers,
-                            content_bytes=content_bytes,
-                            extensions=ext,
-                        )
-                    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
-                        if _is_tls_cert_error(exc) or idx + 1 >= len(candidates):
-                            raise
-                return OutboundResponse(
-                    outcome="unknown",
-                    status_code=None,
-                    body_text="",
-                    error_code="upstream_transport",
+                resp, _ = await _send_with_ip_fallback(
+                    transport=transport,
+                    target=target,
+                    candidates=candidates,
+                    method=upper_method,
+                    headers=headers,
+                    content=content_bytes,
+                    extensions=ext,
                 )
+                return await self._read_http_response(resp)
         except httpx.InvalidURL as exc:
             raise ValidationError("invalid_url", "Invalid outbound URL.") from exc
         except httpx.TimeoutException, TimeoutError:
