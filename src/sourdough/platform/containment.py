@@ -539,8 +539,14 @@ class OciSandboxProvider:
         return argv, _docker_client_env(worker_env), cname
 
     async def kill_worker(self, sandbox_id: str) -> None:
-        """Immediately kill a managed OCI worker container by name."""
-        await self.kill_container(sandbox_id)
+        """Immediately kill a validated managed OCI worker container by name."""
+        cname = _validate_oci_token(sandbox_id, "container_name")
+        with contextlib.suppress(TimeoutError, OSError):
+            await _run_control_cmd(
+                (self._docker_bin, "kill", "--", cname),
+                timeout=10.0,
+                env=_docker_client_env(None),
+            )
 
     async def verify_network(self, internal_network: str) -> None:
         """Fail-closed verify that a non-`none` OCI network has Docker `Internal=true`."""
@@ -597,16 +603,6 @@ class OciSandboxProvider:
             on_timeout_kill=(self._docker_bin, "rm", "-f", "--", cname),
             kill_env=docker_env,
         )
-
-    async def kill_container(self, container_name: str) -> None:
-        """Immediately kill a validated managed OCI container by name."""
-        cname = _validate_oci_token(container_name, "container_name")
-        with contextlib.suppress(TimeoutError, OSError):
-            await _run_control_cmd(
-                (self._docker_bin, "kill", "--", cname),
-                timeout=10.0,
-                env=_docker_client_env(None),
-            )
 
     async def _list_managed_container_ids(self, docker_env: Mapping[str, str]) -> list[str]:
         try:

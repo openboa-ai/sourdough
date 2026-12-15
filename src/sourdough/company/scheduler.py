@@ -31,7 +31,8 @@ if TYPE_CHECKING:
     from sourdough.domain.ports import SandboxProvider, WorkerPort
     from sourdough.domain.types import CompanyPolicy, HarnessKind, TaskMode
     from sourdough.platform.db import ReadSqlTx, SqlTx
-    from sourdough.platform.llm_proxy import LlmBudgetProxy, ProviderName, ProxyUsage
+    from sourdough.platform.llm_codec import ProviderName, ProxyUsage
+    from sourdough.platform.llm_proxy import LlmBudgetProxy
 
 InterruptReason = Literal["pause", "shutdown", "budget", "cancel"]
 SessionEndStatus = Literal["completed", "failed", "cancelled", "interrupted"]

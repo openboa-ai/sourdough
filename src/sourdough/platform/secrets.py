@@ -9,7 +9,6 @@ import fcntl
 import json
 import os
 import re
-import secrets
 import stat
 import threading
 import urllib.parse
@@ -19,6 +18,11 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from sourdough.domain.errors import InvariantError, NotFoundError, ValidationError
+from sourdough.platform.host_files import (
+    fsync_dir,
+    write_atomic_file_0600,
+    write_temp_file_0600,
+)
 
 if TYPE_CHECKING:
     import pathlib
@@ -66,48 +70,6 @@ _STATIC_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
         r"(?!\[REDACTED:secret\](?:[&\s\"'<]|$))[^&\s\"'<]+"
     ),
 )
-
-
-def _fsync_dir(directory: pathlib.Path) -> None:
-    fd = os.open(str(directory), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    try:
-        with contextlib.suppress(OSError):
-            os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def _write_temp_0600(directory: pathlib.Path, prefix: str, data: bytes) -> pathlib.Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    tmp = directory / f".{prefix}.{secrets.token_hex(8)}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(tmp), flags, 0o600)
-    owned_fd: int | None = fd
-    try:
-        os.fchmod(fd, 0o600)
-        handle = os.fdopen(fd, "wb")
-        owned_fd = None
-        with handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-    except BaseException:
-        if owned_fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(owned_fd)
-        tmp.unlink(missing_ok=True)
-        raise
-    return tmp
-
-
-def _atomic_write_0600(path: pathlib.Path, data: bytes) -> None:
-    tmp = _write_temp_0600(path.parent, path.name, data)
-    try:
-        tmp.replace(path)
-        _fsync_dir(path.parent)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
 
 
 def _validate_vault_stat(st: os.stat_result, name: str, *, require_0600: bool) -> None:
@@ -245,11 +207,11 @@ class LocalAesGcmSecretStore:
         if existing_vault:
             raise InvariantError("missing_vault_key", "vault.enc exists without vault.key.")
         key = os.urandom(32)
-        tmp = _write_temp_0600(self._company_dir, "vault.key", key)
+        tmp = write_temp_file_0600(self._company_dir, "vault.key", key)
         try:
             try:
                 os.link(str(tmp), str(self._key_path))
-                _fsync_dir(self._company_dir)
+                fsync_dir(self._company_dir)
             except FileExistsError:
                 winner = self._read_existing_key()
                 if winner is None:
@@ -311,7 +273,9 @@ class LocalAesGcmSecretStore:
                 "c": base64.b64encode(ct).decode("ascii"),
             }
             self._invalidate_cache()
-            _atomic_write_0600(self._enc_path, json.dumps(vault, sort_keys=True).encode("utf-8"))
+            write_atomic_file_0600(
+                self._enc_path, json.dumps(vault, sort_keys=True).encode("utf-8")
+            )
 
     def get(self, store_ref: str) -> str:
         """Decrypt and return `plaintext` in server memory strictly for outbound injection."""
@@ -365,13 +329,10 @@ class LocalAesGcmSecretStore:
             if store_ref not in vault:
                 return False
             del vault[store_ref]
-            _atomic_write_0600(self._enc_path, json.dumps(vault, sort_keys=True).encode("utf-8"))
+            write_atomic_file_0600(
+                self._enc_path, json.dumps(vault, sort_keys=True).encode("utf-8")
+            )
             return True
-
-    def list_refs(self) -> tuple[str, ...]:
-        """Return sorted encrypted secret references currently stored on disk."""
-        with self._vault_lock():
-            return tuple(sorted(self._load_map()))
 
 
 class SecretScrubber:

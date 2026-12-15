@@ -28,6 +28,7 @@ from sourdough.domain.types import (
     BasicAuth,
     BearerAuth,
     CompanyPolicy,
+    ConnectorKind,
     ConnectorOperationRule,
     HeaderAuth,
     PolicyEvaluation,
@@ -486,19 +487,19 @@ def _rule_matches_path(norm_path: str, stripped_path: str, rule: ConnectorOperat
 
 def classify_connector_operation(
     *,
-    connector_kind: str,
+    connector_kind: ConnectorKind,
     rules: Sequence[ConnectorOperationRule],
     method: str,
     path: str,
     tool_name: str | None = None,
 ) -> tuple[ActionRisk, bool, str | None]:
     """Determine `(action_risk, requires_approval, amount_field)` from server-owned rules."""
+    if connector_kind not in {"http", "mcp"}:
+        return "external_write", True, None
     if connector_kind == "mcp":
         for rule in rules:
             if tool_name and tool_name in rule.tool_names:
                 return rule.action_risk, rule.requires_approval, rule.amount_field
-        return "external_write", True, None
-    if connector_kind != "http":
         return "external_write", True, None
     upper_method = method.strip().upper()
     norm_path = normalize_http_path(path)

@@ -8,7 +8,6 @@ import os
 import re
 import threading
 import time
-import uuid
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol
 
@@ -50,11 +49,7 @@ ENTITY_PREFIXES: Final[Mapping[EntityKind, str]] = MappingProxyType(
 )
 
 SLUG_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}\Z")
-_UUID_HEX_RE: Final[re.Pattern[str]] = re.compile(
-    r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z"
-)
 _MAX_UUID7_MS: Final[int] = (1 << 48) - 1
-_STDLIB_UUID7_LOCK: Final[threading.Lock] = threading.Lock()
 
 
 def _encode_uuidv7(ms: int, seq: int) -> str:
@@ -107,33 +102,6 @@ class Uuid7IdGenerator:
     def new_id(self, kind: EntityKind) -> str:
         """Generate a strictly monotonic `<prefix>_<uuidv7>` identifier for `kind`."""
         return f"{ENTITY_PREFIXES[kind]}_{self.generate_uuidv7()}"
-
-
-def generate_uuidv7_str(*, timestamp_ms: int | None = None) -> str:
-    """Generate an RFC 9562 UUIDv7 string via lock-guarded Python 3.14 stdlib `uuid.uuid7()`."""
-    if timestamp_ms is None:
-        with _STDLIB_UUID7_LOCK:
-            return str(uuid.uuid7())
-    if isinstance(timestamp_ms, bool) or not (0 <= timestamp_ms <= _MAX_UUID7_MS):
-        raise ValueError(f"timestamp_ms must be in 0..{_MAX_UUID7_MS}, got {timestamp_ms!r}.")
-    seq = int.from_bytes(os.urandom(2), "big") & 0xFFF
-    return _encode_uuidv7(timestamp_ms, seq)
-
-
-def new_id(kind: EntityKind, *, timestamp_ms: int | None = None) -> str:
-    """Generate a stateless canonical `<prefix>_<uuidv7>` identifier for `kind`."""
-    return f"{ENTITY_PREFIXES[kind]}_{generate_uuidv7_str(timestamp_ms=timestamp_ms)}"
-
-
-def is_valid_id(value: str, kind: EntityKind) -> bool:
-    """Return True when `value` matches `<prefix>_<uuidv7>` for `kind`."""
-    prefix = f"{ENTITY_PREFIXES[kind]}_"
-    return value.startswith(prefix) and bool(_UUID_HEX_RE.fullmatch(value[len(prefix) :]))
-
-
-def is_valid_slug(value: str) -> bool:
-    """Return True when `value` matches lowercase alphanumeric-hyphen slug rules."""
-    return bool(SLUG_PATTERN.fullmatch(value))
 
 
 def canonical_json_sha256(payload: object) -> str:

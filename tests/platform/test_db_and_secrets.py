@@ -10,8 +10,9 @@ from typing import TYPE_CHECKING
 import pytest
 
 from sourdough.domain.errors import ConflictError, InvariantError, NotFoundError, ValidationError
-from sourdough.domain.ids import new_id
+from sourdough.domain.ids import Uuid7IdGenerator
 from sourdough.platform.db import CompanyDatabase
+from sourdough.platform.host_files import write_exclusive_file
 from sourdough.platform.secrets import REDACTED_TOKEN, LocalAesGcmSecretStore, SecretScrubber
 
 if TYPE_CHECKING:
@@ -26,9 +27,14 @@ def test_sqlite_wal_lock_schema_and_audit_immutability(tmp_path: pathlib.Path) -
             CompanyDatabase(company_dir)
 
         ts = "2026-06-15T12:00:00.000000Z"
-        cid, aid, tid = new_id("company"), new_id("agent"), new_id("task")
-        sid1, sid2, con_id = new_id("session"), new_id("session"), new_id("connector")
-        act_id, aud_id = new_id("external_action"), new_id("audit")
+        ids = Uuid7IdGenerator()
+        cid, aid, tid = ids.new_id("company"), ids.new_id("agent"), ids.new_id("task")
+        sid1, sid2, con_id = (
+            ids.new_id("session"),
+            ids.new_id("session"),
+            ids.new_id("connector"),
+        )
+        act_id, aud_id = ids.new_id("external_action"), ids.new_id("audit")
 
         with db.write_tx() as tx:
             tx.execute(
@@ -121,6 +127,10 @@ def test_sqlite_wal_lock_schema_and_audit_immutability(tmp_path: pathlib.Path) -
             rows, truncated = rtx.fetch_bounded("SELECT audit_id FROM audit_log", limit=1)
             assert len(rows) == 1
             assert not truncated
+            assert rtx.fetch_int("SELECT COUNT(*) FROM audit_log") == 1
+            assert rtx.fetch_int("SELECT NULL", default=7) == 7
+            with pytest.raises(InvariantError):
+                rtx.fetch_int("SELECT 'not-an-int'")
             ver_row = rtx.fetchone("PRAGMA user_version;")
             assert ver_row is not None
             assert int(str(next(iter(ver_row.values())))) == 1
@@ -167,9 +177,13 @@ def test_secret_store_aes_gcm_and_scrubber(tmp_path: pathlib.Path) -> None:
     assert store.get("sec_1:v1") == "rotated-secret-val"  # cache invalidated on put
     store.put("sec_1:v1", secret_val)
     assert store.get("sec_1:v1") == secret_val
-    assert store.list_refs() == ("sec_1:v1",)
     assert ((tmp_path / "company" / "vault.key").stat().st_mode & 0o777) == 0o600
     assert ((tmp_path / "company" / "vault.enc").stat().st_mode & 0o777) == 0o600
+    ro_file = tmp_path / "company" / "readonly.cfg"
+    write_exclusive_file(ro_file, b'{"ok":true}', mode=0o444, sync=True)
+    assert (ro_file.stat().st_mode & 0o777) == 0o444
+    with pytest.raises(FileExistsError):
+        write_exclusive_file(ro_file, b"dup", mode=0o444, sync=False)
 
     enc_path = tmp_path / "company" / "vault.enc"
     raw_enc = enc_path.read_text(encoding="utf-8")
@@ -233,7 +247,6 @@ def test_secret_store_aes_gcm_and_scrubber(tmp_path: pathlib.Path) -> None:
         f2 = pool.submit(s2.put, "sec_b:v1", "beta-secret-val")
         f1.result()
         f2.result()
-    assert s1.list_refs() == ("sec_a:v1", "sec_b:v1")
     assert s2.get("sec_a:v1") == "alpha-secret-val"
     assert s1.get("sec_b:v1") == "beta-secret-val"
 

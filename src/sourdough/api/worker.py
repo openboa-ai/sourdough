@@ -21,7 +21,8 @@ if TYPE_CHECKING:
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
     from sourdough.company.mcp_tools import McpToolServer
-    from sourdough.platform.llm_proxy import LlmBudgetProxy, ProviderName, ProxyStream
+    from sourdough.platform.llm_codec import ProviderName
+    from sourdough.platform.llm_proxy import LlmBudgetProxy, ProxyStream
     from sourdough.platform.secrets import SecretScrubber
 
 _MAX_MCP_HTTP_BYTES: Final[int] = 4 * 1024 * 1024

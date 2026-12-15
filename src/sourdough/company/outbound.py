@@ -27,7 +27,7 @@ from sourdough.domain.policy import (
     evaluate_external_action_policy,
     validate_http_allowlist,
 )
-from sourdough.domain.types import ActionRisk, ConnectorOperationRule, StopKind
+from sourdough.domain.types import ActionRisk, ConnectorKind, ConnectorOperationRule, StopKind
 
 if TYPE_CHECKING:
     from sourdough.company.company import CompanyService
@@ -632,7 +632,12 @@ class OutboundExecutor:
                 method=method,
                 path=path,
             )
-            connector_id, conn_kind = str(conn["connector_id"]), str(conn["kind"])
+            connector_id, raw_kind = str(conn["connector_id"]), str(conn["kind"])
+            if raw_kind not in {"http", "mcp"}:
+                raise InvariantError(
+                    "invalid_connector_kind", f"Corrupt connector kind: {raw_kind!r}"
+                )
+            conn_kind: ConnectorKind = "mcp" if raw_kind == "mcp" else "http"
             risk, req_app, amt_field = classify_connector_operation(
                 connector_kind=conn_kind,
                 rules=parse_operation_rules(str(conn["operation_rules_json"])),

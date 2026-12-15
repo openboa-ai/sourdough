@@ -26,7 +26,8 @@ from sourdough.domain.types import (
 from sourdough.platform.db import CompanyDatabase
 from sourdough.platform.egress import OutboundGateway
 from sourdough.platform.git_cli import GitWorkspace
-from sourdough.platform.llm_proxy import LlmBudgetProxy, ProxyUsage
+from sourdough.platform.llm_codec import ProxyUsage
+from sourdough.platform.llm_proxy import LlmBudgetProxy
 from sourdough.platform.secrets import LocalAesGcmSecretStore, SecretScrubber
 from sourdough.platform.workers import ScriptedWorker
 
@@ -741,7 +742,8 @@ async def test_scheduler_negative_edge_cases_and_blockers(
 
 async def test_scheduler_round2_regressions(tmp_path: pathlib.Path) -> None:
     """Guard Round-2 Blockers 1-4: pause during precheck, decision WIP checkpoint, SSE upgrade."""
-    from sourdough.platform.llm_proxy import DEFAULT_MODEL_RATES, ProxySessionBinding, _StreamMeter
+    from sourdough.platform.llm_codec import DEFAULT_MODEL_RATES
+    from sourdough.platform.llm_proxy import ProxySessionBinding, _StreamMeter
 
     clock = FixedClock(datetime(2026, 6, 4, 10, 0, 0, tzinfo=UTC))
     ids = Uuid7IdGenerator(clock)
@@ -890,7 +892,8 @@ async def test_scheduler_round2_regressions(tmp_path: pathlib.Path) -> None:
             "data: [DONE]",
         )
         for blk in sse_blocks:
-            await meter.observe_sse_block(blk)
+            meter.record_sse_block_sync(blk)
+            await meter.flush_live_partial()
         with db.read_tx() as rtx:
             mid = rtx.fetchone("SELECT cost_basis FROM sessions WHERE session_id = 'ses_sse_ok'")
         assert mid is not None

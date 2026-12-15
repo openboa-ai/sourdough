@@ -38,6 +38,17 @@ class ReadSqlTx:
             row = cursor.fetchone()
             return dict(row) if row is not None else None
 
+    def fetch_int(self, sql: str, params: Sequence[object] = (), *, default: int = 0) -> int:
+        """Execute a scalar query and return column 0 as an int (or `default` if None/no row)."""
+        with contextlib.closing(self._conn.execute(sql, params)) as cursor:
+            row = cursor.fetchone()
+            if row is None or row[0] is None:
+                return default
+            val = row[0]
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise InvariantError("non_int_scalar", f"Expected integer SQL scalar, got {val!r}.")
+            return val
+
     def fetch_bounded(
         self,
         sql: str,
@@ -104,11 +115,6 @@ class CompanyDatabase:
         """Return resolved root directory of the bound Sovereign Company."""
         return self._company_dir
 
-    @property
-    def db_path(self) -> pathlib.Path:
-        """Return path to `<company_dir>/state.db`."""
-        return self._db_path
-
     def _acquire_node_lock(self) -> None:
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(str(self._lock_path), flags, 0o600)
@@ -155,8 +161,7 @@ class CompanyDatabase:
         conn = self._require_conn()
         ddl = SCHEMA_PATH.read_text(encoding="utf-8")
         with self._write_lock:
-            row = conn.execute("PRAGMA user_version;").fetchone()
-            cur_version = int(row[0]) if row is not None else 0
+            cur_version = ReadSqlTx(conn).fetch_int("PRAGMA user_version;")
             if cur_version < 0 or cur_version > SCHEMA_VERSION:
                 raise InvariantError(
                     "schema_version_unsupported",

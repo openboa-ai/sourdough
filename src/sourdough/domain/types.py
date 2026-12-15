@@ -5,24 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal
 
-JsonScalar = str | int | float | bool | None
-JsonValue = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
-JsonObject = dict[str, JsonValue]
-
-CompanyStatus = Literal["active", "paused"]
 AgentStatus = Literal["active", "paused", "retired"]
 HarnessKind = Literal["codex", "claude", "gemini", "scripted"]
 TaskMode = Literal["standard", "review", "blind_research"]
-TaskStatus = Literal[
-    "queued",
-    "running",
-    "waiting_children",
-    "blocked_proposal",
-    "done",
-    "failed",
-    "cancelled",
-]
-SessionStatus = Literal["running", "completed", "failed", "cancelled", "interrupted"]
 CostBasis = Literal["exact_proxy", "partial_proxy", "harness_reported", "unknown_killed"]
 TriggerKind = Literal["cron", "timer"]
 FindingSeverity = Literal["info", "warning", "critical"]
@@ -33,23 +18,9 @@ StopKind = Literal[
     "irreversible_external",
     "unresolvable_deadlock",
 ]
-ProposalActionKind = Literal["gated_merge", "external_action", "decision"]
-ProposalStatus = Literal["pending", "approved", "steered", "rejected", "reconciled", "superseded"]
-FulfillmentStatus = Literal["none", "pending", "completed", "failed"]
 ConnectorKind = Literal["http", "mcp"]
 SecretScope = Literal["connector", "llm_provider"]
-SecretStatus = Literal["active", "revoked"]
 ActionRisk = Literal["read", "external_write", "financial"]
-ExternalActionStatus = Literal[
-    "held",
-    "executing",
-    "succeeded",
-    "failed",
-    "unknown",
-    "reconciled",
-    "cancelled",
-]
-BudgetWindowKind = Literal["company_daily", "company_monthly", "agent_daily"]
 ActorType = Literal["founder", "agent", "system"]
 PresenceState = Literal["waiting_on_you", "working", "quiet"]
 
@@ -84,18 +55,6 @@ class StandingCheckSpec:
 
 
 @dataclass(frozen=True, slots=True)
-class StandingCheckResult:
-    """Observed exit status and scrubbed output of one standing check execution."""
-
-    name: str
-    passed: bool
-    exit_code: int
-    stdout: str
-    stderr: str
-    duration_ms: int
-
-
-@dataclass(frozen=True, slots=True)
 class ConnectorOperationRule:
     """Server-owned risk classification rule for one HTTP route or MCP tool."""
 
@@ -108,13 +67,14 @@ class ConnectorOperationRule:
 
 
 @dataclass(frozen=True, slots=True)
-class TaskUpdate:
-    """Chronologically ordered update or steering note attached to a `Task`."""
+class SessionLogChunk:
+    """Bounded scrubbed chunk returned when reading one session JSONL log file."""
 
-    seq: int
-    received_at: str
-    source: str
-    text: str
+    session_id: str
+    offset: int
+    next_offset: int
+    truncated: bool
+    content: str
 
 
 @dataclass(frozen=True, slots=True)
