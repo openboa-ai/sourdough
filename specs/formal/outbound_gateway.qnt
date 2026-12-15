@@ -480,8 +480,11 @@ module outbound_gateway {
     hasUnknown(actionStatus) and
     ACTIONS.exists(a => actionStatus.get(a) == SHeld)
 
-  val reachedApprovedFulfilled: bool =
-    actionStatus.get("a2") == SSucceeded or actionStatus.get("a2") == SFailed
+  val reachedApprovedSucceeded: bool =
+    actionStatus.get("a2") == SSucceeded
+
+  val reachedAutoSucceeded: bool =
+    actionStatus.get("a1") == SSucceeded
 
   val reachedMonthlyCapHold: bool =
     actionStatus.get("a1") == SHeld

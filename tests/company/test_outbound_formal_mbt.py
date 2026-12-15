@@ -542,6 +542,43 @@ class _OutboundMbtHarness:
 ITF_FILES: Final[tuple[pathlib.Path, ...]] = tuple(
     sorted(TRACES_DIR.glob("outbound_gateway_*.itf.json"))
 )
+EXPECTED_OP_KINDS: Final[frozenset[str]] = frozenset(
+    {
+        "agent_submit_auto",
+        "agent_submit_held",
+        "idempotent_retry",
+        "founder_approve_held",
+        "founder_reject_held",
+        "complete_success",
+        "complete_failure",
+        "timeout_or_drop",
+        "pause_company",
+        "resume_company",
+        "server_crash_recover",
+        "month_rollover",
+        "founder_reconcile",
+    }
+)
+
+
+def test_outbound_gateway_itf_traces_cover_all_protocol_ops() -> None:
+    """Anti-gaming coverage guard: committed ITF traces must exercise all 13 protocol ops."""
+    seen_ops: set[str] = set()
+    saw_approved_succeeded = False
+    for path in ITF_FILES:
+        states = json.loads(path.read_text(encoding="utf-8"))["states"]
+        approved_targets: set[str] = set()
+        for state in states[1:]:
+            op = state["lastOp"]
+            kind = str(op["kind"])
+            target = str(op["target"])
+            seen_ops.add(kind)
+            if kind == "founder_approve_held":
+                approved_targets.add(target)
+            elif kind == "complete_success" and target in approved_targets:
+                saw_approved_succeeded = True
+    assert seen_ops == EXPECTED_OP_KINDS, f"Missing op kinds: {EXPECTED_OP_KINDS - seen_ops}"
+    assert saw_approved_succeeded, "Expected at least one founder_approve_held -> complete_success"
 
 
 @pytest.mark.parametrize("trace_path", ITF_FILES, ids=[p.stem for p in ITF_FILES])
