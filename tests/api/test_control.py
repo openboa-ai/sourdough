@@ -126,7 +126,7 @@ async def test_control_and_worker_plane_security_crud_mcp_undo_and_sse(
     tmp_path: pathlib.Path,
 ) -> None:
     clock = FixedClock(datetime(2026, 6, 2, 10, 0, 0, tzinfo=UTC))
-    ids = Uuid7IdGenerator(clock)
+    ids = Uuid7IdGenerator()
     db = CompanyDatabase(tmp_path)
     secret_val = "sk-" + "http-secret-value-7777777777"
     scrubber = SecretScrubber((secret_val,))
@@ -521,7 +521,7 @@ async def test_interface_hardening_cancel_proposals_triggers_logs_and_sse(
     tmp_path: pathlib.Path,
 ) -> None:
     clock = FixedClock(datetime(2026, 6, 2, 10, 0, 0, tzinfo=UTC))
-    ids = Uuid7IdGenerator(clock)
+    ids = Uuid7IdGenerator()
     db = CompanyDatabase(tmp_path)
     secret_val = "sk-" + "hardening-secret-5555555555"
     scrubber = SecretScrubber((secret_val,))

@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, Literal
 
 from sourdough.company.validators import (
-    has_ctl,
+    parse_operation_rules,
     require_running_worker_tx,
     scrub_json_value,
 )
@@ -29,47 +29,18 @@ from sourdough.domain.policy import (
     classify_connector_operation,
     compute_task_idempotency_key,
     evaluate_external_action_policy,
+    has_ascii_ctl,
     validate_http_allowlist,
 )
-from sourdough.domain.types import ActionRisk, ConnectorKind, ConnectorOperationRule, StopKind
 
 if TYPE_CHECKING:
     from sourdough.company.company import CompanyService
+    from sourdough.domain.types import ActionRisk, ConnectorKind, StopKind
     from sourdough.platform.db import SqlTx
     from sourdough.platform.egress import OutboundGateway, OutboundResponse
 
 _MAX_CALL_ID_LEN: Final[int] = 128
 _MAX_INT64: Final[int] = (1 << 63) - 1
-
-
-def parse_operation_rules(raw_json: str) -> tuple[ConnectorOperationRule, ...]:
-    """Parse stored connector `operation_rules_json` into immutable kernel rules."""
-    raw = json.loads(raw_json)
-    if not isinstance(raw, list):
-        return ()
-    out: list[ConnectorOperationRule] = []
-    for item in raw:
-        if not isinstance(item, dict):
-            continue
-        risk = item.get("action_risk", "external_write")
-        if risk not in {"read", "external_write", "financial"}:
-            risk = "external_write"
-        af = item.get("amount_field")
-        out.append(
-            ConnectorOperationRule(
-                action_risk=risk,
-                requires_approval=bool(item.get("requires_approval", False)),
-                methods=tuple(str(m) for m in (item.get("methods") or ()) if isinstance(m, str)),
-                path_globs=tuple(
-                    str(p) for p in (item.get("path_globs") or ()) if isinstance(p, str)
-                ),
-                tool_names=tuple(
-                    str(t) for t in (item.get("tool_names") or ()) if isinstance(t, str)
-                ),
-                amount_field=af.strip() if isinstance(af, str) and af.strip() else None,
-            )
-        )
-    return tuple(out)
 
 
 def _extract_dotted_field(obj: object, field_path: str) -> object:
@@ -799,7 +770,7 @@ class OutboundExecutor:
     ) -> dict[str, object]:
         """Classify, gate, reserve, and dispatch one server-controlled outbound call."""
         clean_cid = client_call_id.strip()
-        if not clean_cid or len(clean_cid) > _MAX_CALL_ID_LEN or has_ctl(clean_cid):
+        if not clean_cid or len(clean_cid) > _MAX_CALL_ID_LEN or has_ascii_ctl(clean_cid):
             raise ValidationError("invalid_client_call_id", "Invalid client_call_id.")
         clean_tool = tool_name.strip() if tool_name is not None else None
         raw_req_str, req_sha, snap_body, snap_args = self._serialize_request(

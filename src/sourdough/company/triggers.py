@@ -9,22 +9,27 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final
 
 from cronsim import CronSim, CronSimError
+from pydantic import ValidationError as PydanticValidationError
 
 from sourdough.company import validators as v
-from sourdough.company.session_ops import (
-    await_uninterruptible,
-    record_dedup_system_finding_tx,
-    remove_path_sync,
-)
+from sourdough.company.session_ops import remove_path_sync
 from sourdough.company.tasks import coerce_task_mode, insert_task_tx
 from sourdough.company.validators import (
+    TriggerTaskTemplate,
+    await_shielded,
     policy_from_mapping,
     require_row,
     validate_page_bounds,
     validate_precheck_cmd,
 )
 from sourdough.domain.clock import format_utc, is_canonical_utc_str, parse_utc
-from sourdough.domain.errors import ConflictError, NotFoundError, SourdoughError, ValidationError
+from sourdough.domain.errors import (
+    ConflictError,
+    NotFoundError,
+    SourdoughError,
+    ValidationError,
+    format_pydantic_errors,
+)
 from sourdough.platform.db import DatabaseError
 
 if TYPE_CHECKING:
@@ -94,10 +99,11 @@ def create_trigger(
     if not clean_expr or not is_canonical_utc_str(next_fire_at):
         raise ValidationError("invalid_trigger", "Valid schedule_expr and UTC next_fire_at req.")
     clean_pre = validate_precheck_cmd(precheck_cmd)
-    tpl_title = task_template.get("title")
-    if not isinstance(tpl_title, str) or not tpl_title.strip():
-        raise ValidationError("invalid_trigger", "task_template.title must be non-empty str.")
-    scrubbed_tpl = v.scrub_json_value(company.scrubber, dict(task_template))
+    try:
+        validated_tpl = TriggerTaskTemplate.model_validate(dict(task_template))
+    except PydanticValidationError as exc:
+        raise ValidationError("invalid_trigger", format_pydantic_errors(exc)) from exc
+    scrubbed_tpl = v.scrub_json_value(company.scrubber, validated_tpl.model_dump(exclude_none=True))
     now_dt, trigger_id = company.clock.now_utc(), company.ids.new_id("trigger")
     now = format_utc(now_dt)
     with company.db.write_tx() as tx:
@@ -252,15 +258,13 @@ def record_trigger_failure_tx(
         (fails, disable, now, trigger_id),
     )
     if disable:
-        safe_reason = company.scrubber.scrub_text(reason)
-        record_dedup_system_finding_tx(
-            company,
+        company.record_finding_tx(
             tx,
             dedup_key=f"trigger_circuit:{trigger_id}",
             severity="warning",
             title=f"Trigger {trigger_id} circuit breaker tripped",
-            summary=f"Disabled after {fails} consecutive failures: {safe_reason}",
-            now=now,
+            summary=f"Disabled after {fails} consecutive failures: {reason}",
+            update_if_exists=False,
         )
 
 
@@ -288,30 +292,25 @@ class TriggerEvaluator:
         snap_dir: pathlib.Path | None = None
         try:
             head_sha = await asyncio.to_thread(self._company.git_ws.main_sha)
-            clone_task = asyncio.create_task(
-                asyncio.to_thread(
-                    self._company.git_ws.prepare_worker_clone,
-                    snap_id,
-                    mode="review",
-                    ref_sha=head_sha,
-                )
-            )
-            cancelled = False
-            while not clone_task.done():
-                try:
-                    await asyncio.shield(clone_task)
-                except asyncio.CancelledError:
-                    cancelled = True
             try:
-                snap_dir = clone_task.result()
+                cloned_dir, cancelled = await await_shielded(
+                    asyncio.to_thread(
+                        self._company.git_ws.prepare_worker_clone,
+                        snap_id,
+                        mode="review",
+                        ref_sha=head_sha,
+                    )
+                )
             except SourdoughError, OSError:
-                if cancelled:
+                cur = asyncio.current_task()
+                if cur is not None and cur.cancelling() > 0:
                     raise asyncio.CancelledError from None
                 return "error"
+            snap_dir = cloned_dir
             if cancelled:
                 raise asyncio.CancelledError
             res = await self._sandbox.run_airgapped_command(
-                work_dir=snap_dir,
+                work_dir=cloned_dir,
                 command=precheck_cmd,
                 timeout_seconds=_PRECHECK_TIMEOUT_SECONDS,
             )
@@ -323,8 +322,7 @@ class TriggerEvaluator:
             return "ok" if res.exit_code == 0 else "skip"
         finally:
             if snap_dir is not None:
-                rm_task = asyncio.create_task(asyncio.to_thread(remove_path_sync, snap_dir))
-                await await_uninterruptible(rm_task)
+                await await_shielded(asyncio.to_thread(remove_path_sync, snap_dir))
 
     async def _run_precheck(self, trigger_id: str, precheck_cmd: list[str]) -> str:
         task = asyncio.create_task(self._run_precheck_inner(trigger_id, precheck_cmd))

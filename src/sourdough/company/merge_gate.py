@@ -271,39 +271,26 @@ class MergeGate:
     def _has_peer_approval_tx(
         self, tx: ReadSqlTx, task_id: str, author_agent_id: str, checked_sha: str
     ) -> bool:
-        seen_reviewers: set[str] = set()
-        c_upd, c_fid = "", ""
-        while True:
-            rows, trunc = tx.fetch_bounded(
-                "SELECT f.finding_id, f.updated_at, f.agent_id, f.evidence_json "
-                "FROM findings f JOIN tasks rt ON rt.task_id = f.task_id "
-                "JOIN agents a ON a.agent_id = f.agent_id "
-                "WHERE rt.parent_task_id = ? AND rt.mode = 'review' AND rt.target_sha = ? "
-                "AND f.agent_id = rt.agent_id AND f.agent_id != ? "
-                "AND a.status = 'active' AND f.status != 'dismissed' "
-                "AND (? = '' OR f.updated_at < ? OR (f.updated_at = ? AND f.finding_id < ?)) "
-                "ORDER BY f.updated_at DESC, f.finding_id DESC",
-                (task_id, checked_sha, author_agent_id, c_upd, c_upd, c_upd, c_fid),
-                limit=200,
-            )
-            for row in rows:
-                c_upd, c_fid = str(row["updated_at"]), str(row["finding_id"])
-                reviewer_id = str(row["agent_id"])
-                if reviewer_id in seen_reviewers:
-                    continue
-                try:
-                    ev = json.loads(str(row["evidence_json"]))
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(ev, dict) or ev.get("reviewed_sha") != checked_sha:
-                    continue
-                outcome = ev.get("outcome")
-                if outcome in {"approved", "changes_requested"}:
-                    seen_reviewers.add(reviewer_id)
-                    if outcome == "approved":
-                        return True
-            if not rows or not trunc:
-                return False
+        row = tx.fetchone(
+            "WITH ranked AS ("
+            "  SELECT json_extract(f.evidence_json, '$.outcome') AS outcome, "
+            "  ROW_NUMBER() OVER ("
+            "    PARTITION BY f.agent_id ORDER BY f.updated_at DESC, f.finding_id DESC"
+            "  ) AS rn "
+            "  FROM findings f JOIN tasks rt ON rt.task_id = f.task_id "
+            "  JOIN agents a ON a.agent_id = f.agent_id "
+            "  WHERE rt.parent_task_id = ? AND rt.mode = 'review' AND rt.target_sha = ? "
+            "  AND f.agent_id = rt.agent_id AND f.agent_id != ? "
+            "  AND a.status = 'active' AND f.status != 'dismissed' "
+            "  AND json_type(f.evidence_json) = 'object' "
+            "  AND json_type(f.evidence_json, '$.reviewed_sha') = 'text' "
+            "  AND json_extract(f.evidence_json, '$.reviewed_sha') = ? "
+            "  AND json_type(f.evidence_json, '$.outcome') = 'text' "
+            "  AND json_extract(f.evidence_json, '$.outcome') IN ('approved', 'changes_requested')"
+            ") SELECT 1 FROM ranked WHERE rn = 1 AND outcome = 'approved' LIMIT 1",
+            (task_id, checked_sha, author_agent_id, checked_sha),
+        )
+        return row is not None
 
     def _has_peer_approval(self, task_id: str, author_agent_id: str, checked_sha: str) -> bool:
         with self._company.db.read_tx() as tx:

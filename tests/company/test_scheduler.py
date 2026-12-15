@@ -78,7 +78,7 @@ async def test_scheduler_triggers_priority_modes_budget_pause_and_recovery(
     tmp_path: pathlib.Path,
 ) -> None:
     clock = FixedClock(datetime(2026, 6, 1, 10, 0, 0, tzinfo=UTC))
-    ids = Uuid7IdGenerator(clock)
+    ids = Uuid7IdGenerator()
     db = CompanyDatabase(tmp_path)
     gw = OutboundGateway(scrubber=SecretScrubber(), is_production=False, allow_dev_loopback=True)
     try:
@@ -416,7 +416,7 @@ async def test_scheduler_negative_edge_cases_and_blockers(
     from sourdough.platform.harness_cli import build_worker_env
 
     clock = FixedClock(datetime(2026, 6, 2, 10, 0, 0, tzinfo=UTC))
-    ids = Uuid7IdGenerator(clock)
+    ids = Uuid7IdGenerator()
     db = CompanyDatabase(tmp_path)
     gw = OutboundGateway(scrubber=SecretScrubber(), is_production=False, allow_dev_loopback=True)
     try:
@@ -744,7 +744,7 @@ async def test_scheduler_round2_regressions(tmp_path: pathlib.Path) -> None:
     from sourdough.platform.llm_proxy import ProxySessionBinding, _StreamMeter
 
     clock = FixedClock(datetime(2026, 6, 4, 10, 0, 0, tzinfo=UTC))
-    ids = Uuid7IdGenerator(clock)
+    ids = Uuid7IdGenerator()
     db = CompanyDatabase(tmp_path)
     gw = OutboundGateway(scrubber=SecretScrubber(), is_production=False, allow_dev_loopback=True)
     try:
@@ -1007,7 +1007,7 @@ async def test_scheduler_pause_order_multi_budget_clone_cancel_post_submit_and_d
     import pathlib as _pl
 
     clock = FixedClock(datetime(2026, 6, 15, 11, 0, 0, tzinfo=UTC))
-    ids = Uuid7IdGenerator(clock)
+    ids = Uuid7IdGenerator()
     db = CompanyDatabase(tmp_path)
     gw = OutboundGateway(scrubber=SecretScrubber(), is_production=False, allow_dev_loopback=True)
     try:

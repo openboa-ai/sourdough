@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Final, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from sourdough.domain.errors import ValidationError
+
+_MAX_INT64: Final[int] = (1 << 63) - 1
 
 AgentStatus = Literal["active", "paused", "retired"]
 HarnessKind = Literal["codex", "claude", "gemini", "scripted"]
@@ -25,24 +31,50 @@ ActorType = Literal["founder", "agent", "system"]
 PresenceState = Literal["waiting_on_you", "working", "quiet"]
 
 
-@dataclass(frozen=True, slots=True)
-class CompanyPolicy:
+def validate_glob_sequence(raw: object, label: str) -> tuple[str, ...]:
+    """Validate a sequence of repo-relative glob patterns without NUL or traversal."""
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple)):
+        raise ValidationError("invalid_glob", f"{label} must be a list/tuple of glob strings.")
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise ValidationError("invalid_glob", f"{label} entries must be non-blank strings.")
+        cleaned = item.strip()
+        if "\x00" in cleaned or ".." in cleaned.replace("\\", "/").split("/"):
+            raise ValidationError("invalid_glob", f"Traversal/NUL rejected in {label}: {item!r}")
+        out.append(cleaned)
+    return tuple(out)
+
+
+class CompanyPolicy(BaseModel):
     """Deterministic server-enforced company policy and exact-integer ceilings."""
 
-    daily_budget_micros: int = 25_000_000
-    monthly_budget_micros: int = 500_000_000
-    financial_auto_approve_micros: int = 0
-    financial_monthly_limit_micros: int = 0
-    max_concurrent_sessions: int = 3
-    session_timeout_seconds: int = 900
-    max_submit_attempts_per_session: int = 5
-    max_children_per_task: int = 8
-    max_failure_retries: int = 1
-    max_triggers_per_agent: int = 16
-    min_trigger_interval_seconds: int = 300
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
+
+    daily_budget_micros: int = Field(default=25_000_000, ge=0, le=_MAX_INT64)
+    monthly_budget_micros: int = Field(default=500_000_000, ge=0, le=_MAX_INT64)
+    financial_auto_approve_micros: int = Field(default=0, ge=0, le=_MAX_INT64)
+    financial_monthly_limit_micros: int = Field(default=0, ge=0, le=_MAX_INT64)
+    max_concurrent_sessions: int = Field(default=3, ge=1)
+    session_timeout_seconds: int = Field(default=900, ge=10)
+    max_submit_attempts_per_session: int = Field(default=5, ge=1)
+    max_children_per_task: int = Field(default=8, ge=1)
+    max_failure_retries: int = Field(default=1, ge=0)
+    max_triggers_per_agent: int = Field(default=16, ge=1)
+    min_trigger_interval_seconds: int = Field(default=300, ge=1)
     allow_agent_precheck_cmds: bool = False
     require_owner_approval_paths: tuple[str, ...] = ()
     require_non_author_review_paths: tuple[str, ...] = ()
+
+    @field_validator(
+        "require_owner_approval_paths", "require_non_author_review_paths", mode="before"
+    )
+    @classmethod
+    def _coerce_globs(cls, value: object) -> tuple[str, ...]:
+        try:
+            return validate_glob_sequence(value, "policy_paths")
+        except ValidationError as exc:
+            raise ValueError(exc.message) from exc
 
 
 @dataclass(frozen=True, slots=True)

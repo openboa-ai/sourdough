@@ -4,19 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import threading
-import time
+import uuid
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, Protocol
-
-from sourdough.domain.clock import SystemClock
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
-
-    from sourdough.domain.clock import Clock
 
 EntityKind = Literal[
     "company",
@@ -49,14 +44,6 @@ ENTITY_PREFIXES: Final[Mapping[EntityKind, str]] = MappingProxyType(
 )
 
 SLUG_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}\Z")
-_MAX_UUID7_MS: Final[int] = (1 << 48) - 1
-
-
-def _encode_uuidv7(ms: int, seq: int) -> str:
-    rand_b = int.from_bytes(os.urandom(8), "big") & ((1 << 62) - 1)
-    value = (ms << 80) | (0x7 << 76) | (seq << 64) | (0x2 << 62) | rand_b
-    raw = f"{value:032x}"
-    return f"{raw[0:8]}-{raw[8:12]}-{raw[12:16]}-{raw[16:20]}-{raw[20:32]}"
 
 
 class IdGenerator(Protocol):
@@ -67,37 +54,16 @@ class IdGenerator(Protocol):
 
 
 class Uuid7IdGenerator:
-    """Thread-safe monotonic RFC 9562 UUIDv7 generator owned by an injected service instance."""
+    """Thread-safe monotonic RFC 9562 UUIDv7 generator backed by Python 3.14 `uuid.uuid7()`."""
 
-    __slots__ = ("_clock", "_last_ms", "_last_seq", "_lock")
-
-    def __init__(self, clock: Clock | None = None) -> None:
-        """Initialize generator using fast wall clock unless a custom `Clock` is injected."""
-        self._clock = None if (clock is None or type(clock) is SystemClock) else clock
-        self._lock = threading.Lock()
-        self._last_ms = 0
-        self._last_seq = 0
+    __slots__ = ()
+    # CPython's stdlib `uuid.uuid7()` mutates unlocked process-global state across `os.urandom`.
+    _LOCK: ClassVar[threading.Lock] = threading.Lock()
 
     def generate_uuidv7(self) -> str:
         """Allocate one thread-safe strictly monotonic RFC 9562 UUIDv7 string."""
-        rand_seed = int.from_bytes(os.urandom(2), "big") & 0x7FF
-        with self._lock:
-            ms = (
-                time.time_ns() // 1_000_000
-                if self._clock is None
-                else int(self._clock.now_utc().timestamp() * 1000)
-            )
-            if ms <= self._last_ms:
-                ms = self._last_ms
-                self._last_seq = (self._last_seq + 1) & 0xFFF
-                if self._last_seq == 0:
-                    ms += 1
-            else:
-                self._last_seq = rand_seed
-            if ms > _MAX_UUID7_MS:
-                raise OverflowError("UUIDv7 48-bit millisecond timestamp exhausted.")
-            self._last_ms = ms
-            return _encode_uuidv7(ms, self._last_seq)
+        with self._LOCK:
+            return str(uuid.uuid7())
 
     def new_id(self, kind: EntityKind) -> str:
         """Generate a strictly monotonic `<prefix>_<uuidv7>` identifier for `kind`."""

@@ -110,7 +110,7 @@ ignore = [
 ban-relative-imports = "all"
 
 [tool.ruff.lint.flake8-type-checking]
-runtime-evaluated-base-classes = ["pydantic.BaseModel"]
+runtime-evaluated-base-classes = ["pydantic.BaseModel", "sourdough.company.validators.StrictModel"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"

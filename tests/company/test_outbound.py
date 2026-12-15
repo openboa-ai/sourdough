@@ -72,7 +72,7 @@ async def test_outbound_executor_idempotency_financial_stop_unknown_and_pause(
 ) -> None:
     srv = _OrderServer()
     clock = FixedClock(datetime(2026, 6, 3, 12, 0, 0, tzinfo=UTC))
-    ids = Uuid7IdGenerator(clock)
+    ids = Uuid7IdGenerator()
     db = CompanyDatabase(tmp_path)
     secret_tok = "broker-live-" + "token-77665544"
     scrubber = SecretScrubber((secret_tok,))
