@@ -3,21 +3,21 @@
 
 *Language-Specific Coding Rules & Mechanically Verifiable Gates Derived from root `PRINCIPLES.md`*
 
-> This contract is **project- and framework-agnostic**—reusable across any TypeScript repository (services, libraries, CLIs, or web applications). Concrete compiler and linter options live authoritatively in each repository's `tsconfig.json` and `biome.json` (seeded from `templates/coding/typescript-tsconfig.json` and `typescript-biome.json`) plus any domain-specific structural tests owned by that repository.
+> This contract is **project- and framework-agnostic**—reusable across any TypeScript repository (services, libraries, CLIs, or web applications). Concrete compiler and linter options live authoritatively in each repository's `tsconfig.json` and `biome.json` plus any domain-specific structural tests owned by that repository—never duplicated in prose.
 
 ---
 
 ## 1. Zero Escape Hatches & Schema-Driven Types *(Principles 1, 2)*
 
-- **Maximum Compiler Strictness:** Configure `tsconfig.json` for full strict type safety (`strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `verbatimModuleSyntax`, `erasableSyntaxOnly`, `noImplicitOverride`, `noImplicitReturns`, `noUnusedLocals`, `noUnusedParameters`, `noFallthroughCasesInSwitch`).
+- **Maximum Compiler Strictness:** Configure `tsconfig.json` for full strict type safety—covering checked indexed access, exact optional properties, explicit type-only imports, erasable runtime syntax, explicit method overrides, and exhaustive control-flow and unused-symbol checks—keeping exact compiler options solely in `tsconfig.json`.
 - **No Unsound Shortcuts:** Forbid `any`, non-`const` type assertions (`as Type` / `<Type>expr`), non-null assertions (`!`) in production code, `namespace`, and untyped `Record<string, unknown>` bags. Parse untrusted external data once at the trust boundary via schema validators or explicit type guards.
-- **Plain Unions, Readonly Data & Named Exports:** Prefer `interface` for object contracts and `type` for unions; ban TypeScript `enum` (use `as const` objects and string literal unions for zero runtime codegen). Mark domain data `readonly` by default and use named exports exclusively in `src/` (`noDefaultExport`) so symbols never drift across multi-file edits. Derive wire/API types directly from canonical schema generators rather than maintaining hand-written shadow DTOs.
+- **Plain Unions, Readonly Data & Named Exports:** Prefer `interface` for object contracts and `type` for unions; ban TypeScript `enum` (use `as const` objects and string literal unions for zero runtime codegen). Mark domain data `readonly` by default and use named exports exclusively in `src/` (enforced in `biome.json`) so symbols never drift across multi-file edits. Derive wire/API types directly from canonical schema generators rather than maintaining hand-written shadow DTOs.
 
 ---
 
 ## 2. Focused Functions, Cohesive Modules & Clean Semantics *(Principles 1, 3, 6)*
 
-- **Focused Functions & Cohesive Modules:** Keep functions readable and bounded, enforcing cognitive complexity authoritatively in `biome.json` (`noExcessiveCognitiveComplexity`) rather than hardcoding numeric thresholds or per-file line ceilings in prose. Decompose multi-concern files along real feature seams—never slice one cohesive deep module into shallow pass-through barrels.
+- **Focused Functions & Cohesive Modules:** Keep functions readable and bounded, enforcing cognitive complexity authoritatively in `biome.json` rather than hardcoding numeric thresholds or per-file line ceilings in prose. Decompose multi-concern files along real feature seams—never slice one cohesive deep module into shallow pass-through barrels.
 - **Safe Idiomatic TypeScript:** Default to `const` (never `var`), strict equality (`===` / `!==`), explicit block braces, immutable array transforms (`.toSorted()` / `.toReversed()`), explicit `import type` / `export type`, and JSDoc on exported hooks/contracts explaining intent and invariants without duplicating TypeScript types.
 - **Zero Suppression Escape Hatches:** Fix root typing and lint defects directly; forbid inline `@ts-ignore`, `@ts-expect-error`, `@ts-nocheck`, `biome-ignore`, and `eslint-disable` suppressions in production code.
 
@@ -32,7 +32,7 @@
 
 ## 4. Explicit Async Safety, Bounds & Honest States *(Principles 4, 5, 7)*
 
-- **Zero Floating or Misused Promises:** Every async call MUST be awaited, returned, or explicitly handled (`noFloatingPromises`, `noMisusedPromises`)—never silently dropping unhandled rejections or passing Promises into boolean conditions.
+- **Zero Floating or Misused Promises:** Every async call MUST be awaited, returned, or explicitly handled—never silently dropping unhandled rejections or passing Promises into boolean conditions.
 - **Structured Errors, Bounds & Honest Missing Values:** Always `throw new Error(...)` (or a typed domain error subclass)—never throw strings or plain objects, and never leave empty `catch {}` blocks. Bound retries, buffers, and stream frames explicitly; represent unavailable, partial, or unknown states honestly (`null` / explicit status discriminants)—never coercing missing values to synthetic `0`. Log once at the owning boundary (zero stray `console.log` in production code).
 - **Exact Money Math:** Represent monetary values as exact integer minor/micro units or exact decimal strings—never IEEE-754 floating-point arithmetic.
 
@@ -50,9 +50,9 @@ Repositories shipping interactive web UIs enforce four additional structural gua
 ## 6. Three Wired Verification Layers *(Principles 6, 7, 8)*
 
 Every TypeScript repository enforces this contract through one automated local/CI command combining:
-1. **Strict Type Check, Fast Lint/Format & Dead-Code/SCA Floor (`tsconfig.json`, `biome.json`):** `tsc --noEmit` + `biome check` (zero warnings/errors, type-aware async safety, `noSkippedTests`/`noFocusedTests`, bounded cognitive complexity, WCAG `a11y`) + `knip` (dead files/exports/deps) + `osv-scanner` (lockfile CVEs).
+1. **Strict Type Check, Fast Lint/Format & Dependency Hygiene (`tsconfig.json`, `biome.json`):** Strict type checking, zero-warning formatting and lint checks (bounded cognitive complexity, async safety, and WCAG `a11y`), and locked dependency vulnerability scanning—with exact enabled rules and options defined solely in `tsconfig.json` and `biome.json`.
 2. **Self-Teaching Structural Fitness Suite (`architecture.test.ts`):** Enforces repository-owned structural invariants (unidirectional feature-slice DAG, isolated transport/routing/styles, and zero escape hatches)—emitting `<file>:<line>: [Principle #N] <violation> -> HOW TO FIX: <repair>`.
-3. **Public-Boundary & Visual Verification Suites:** Verify real routing, state isolation, resilience, and accessibility across public boundaries (plus live browser rendering/console verification when shipping UI and Tier-3 `Stryker` mutation testing on critical cores).
+3. **Public-Boundary & Visual Verification Suites:** Verify real routing, state isolation, resilience, and accessibility across public boundaries (plus live browser rendering/console verification when shipping UI).
 <!-- coding:typescript:managed:end -->
 
 ---
