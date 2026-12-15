@@ -9,10 +9,10 @@ import posixpath
 import re
 import urllib.parse
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Annotated, Final, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
 from pydantic import ValidationError as PydanticValidationError
 
 from sourdough.kernel.errors import (
@@ -24,8 +24,12 @@ from sourdough.kernel.errors import (
 from sourdough.kernel.ids import canonical_json_sha256
 from sourdough.kernel.types import (
     ActionRisk,
+    AuthInjection,
+    BasicAuth,
+    BearerAuth,
     CompanyPolicy,
     ConnectorOperationRule,
+    HeaderAuth,
     PolicyEvaluation,
     StandingCheckSpec,
 )
@@ -321,7 +325,26 @@ def evaluate_external_action_policy(
     return PolicyEvaluation(allowed=True)
 
 
-def _has_ascii_ctl(text: str) -> bool:
+HEADER_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,64}\Z")
+FRAMING_HEADERS: Final[frozenset[str]] = frozenset(
+    {
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "te",
+        "upgrade",
+        "trailer",
+        "proxy-connection",
+        "keep-alive",
+        "expect",
+        "accept-encoding",
+    }
+)
+
+
+def has_ascii_ctl(text: str) -> bool:
+    """Return True if `text` contains any ASCII control character."""
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
 
 
@@ -339,7 +362,7 @@ def canonical_ascii_host(raw_host: str) -> str:
         clean = clean[1:-1]
     else:
         clean = clean.removesuffix(".")
-    if not clean or len(clean) > 253 or _has_ascii_ctl(clean) or any(ch.isspace() for ch in clean):
+    if not clean or len(clean) > 253 or has_ascii_ctl(clean) or any(ch.isspace() for ch in clean):
         raise ValidationError("invalid_url", f"Invalid hostname: {raw_host!r}")
     if (addr := _parse_ip_literal(clean)) is not None:
         if isinstance(addr, ipaddress.IPv6Address) and addr.scope_id is not None:
@@ -361,7 +384,7 @@ def canonical_ascii_host(raw_host: str) -> str:
 
 def parse_connector_base_url(base_url: str) -> tuple[str, str, int, str]:
     """Parse and validate a connector `base_url` into `(scheme, ascii_host, port, base_path)`."""
-    if _has_ascii_ctl(base_url):
+    if has_ascii_ctl(base_url):
         raise ValidationError("invalid_url", "Connector base_url contains control characters.")
     clean = base_url.strip()
     if any(ch.isspace() for ch in clean) or "?" in clean or "#" in clean:
@@ -390,7 +413,7 @@ def parse_connector_base_url(base_url: str) -> tuple[str, str, int, str]:
 def normalize_http_path_glob(raw_pattern: str) -> str:
     """Normalize a server-owned HTTP path glob preserving trailing-slash shape."""
     pat = raw_pattern.strip()
-    if not pat.startswith("/") or _has_ascii_ctl(pat) or "\\" in pat or "/../" in f"{pat}/":
+    if not pat.startswith("/") or has_ascii_ctl(pat) or "\\" in pat or "/../" in f"{pat}/":
         raise ValidationError("invalid_http_path", f"Invalid HTTP path glob: {raw_pattern!r}")
     if pat.endswith("/**"):
         pat = f"{pat[:-3].rstrip('/')}/*"
@@ -414,7 +437,7 @@ def validate_http_allowlist(
         raise PolicyDeniedError("method_not_allowlisted", f"Method '{upper_method}' denied.")
     if (
         not req_path
-        or _has_ascii_ctl(req_path)
+        or has_ascii_ctl(req_path)
         or "#" in req_path
         or any(ch.isspace() for ch in req_path)
     ):
@@ -489,6 +512,80 @@ def classify_connector_operation(
     if upper_method in {"GET", "HEAD"}:
         return "read", False, None
     return "external_write", True, None
+
+
+class _BearerAuthModel(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
+    kind: Literal["bearer"]
+
+
+class _BasicAuthModel(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
+    kind: Literal["basic"]
+    username: str
+
+    @field_validator("username")
+    @classmethod
+    def _check_username(cls, value: str) -> str:
+        if not value.strip() or ":" in value or has_ascii_ctl(value):
+            raise ValueError("Invalid Basic auth username.")
+        return value
+
+
+class _HeaderAuthModel(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
+    kind: Literal["header"]
+    name: str
+    prefix: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _check_name(cls, value: str) -> str:
+        clean = value.strip()
+        if not HEADER_NAME_RE.fullmatch(clean) or clean.lower() in FRAMING_HEADERS:
+            raise ValueError("Invalid or forbidden auth header name.")
+        return clean
+
+    @field_validator("prefix")
+    @classmethod
+    def _check_prefix(cls, value: str | None) -> str | None:
+        if value is not None and (has_ascii_ctl(value) or not value.isascii()):
+            raise ValueError("Auth header prefix must be printable ASCII.")
+        return value
+
+
+_AUTH_INJECTION_ADAPTER: Final[
+    TypeAdapter[_BearerAuthModel | _BasicAuthModel | _HeaderAuthModel]
+] = TypeAdapter(
+    Annotated[_BearerAuthModel | _BasicAuthModel | _HeaderAuthModel, Field(discriminator="kind")]
+)
+
+
+def parse_auth_injection(raw: Mapping[str, object]) -> AuthInjection:
+    """Parse and validate server-owned connector `auth_injection` into a closed domain union."""
+    try:
+        parsed = _AUTH_INJECTION_ADAPTER.validate_python(dict(raw))
+    except PydanticValidationError as exc:
+        raise ValidationError(
+            "invalid_auth_injection", f"Invalid auth_injection: {format_pydantic_errors(exc)}"
+        ) from exc
+    if isinstance(parsed, _BearerAuthModel):
+        return BearerAuth()
+    if isinstance(parsed, _BasicAuthModel):
+        return BasicAuth(username=parsed.username)
+    return HeaderAuth(name=parsed.name, prefix=parsed.prefix or "")
+
+
+def auth_injection_to_dict(auth: AuthInjection) -> dict[str, object]:
+    """Serialize a validated `AuthInjection` union into canonical JSON-ready dict form."""
+    if isinstance(auth, BearerAuth):
+        return {"kind": "bearer"}
+    if isinstance(auth, BasicAuth):
+        return {"kind": "basic", "username": auth.username}
+    out: dict[str, object] = {"kind": "header", "name": auth.name}
+    if auth.prefix:
+        out["prefix"] = auth.prefix
+    return out
 
 
 def compute_task_idempotency_key(task_id: str, connector_id: str, client_call_id: str) -> str:

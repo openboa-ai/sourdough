@@ -698,3 +698,99 @@ def test_codex_home_never_exposes_host_auth_when_llm_proxy_configured(
     finally:
         for d in (*proxy_dirs, *local_dirs):
             shutil.rmtree(d, ignore_errors=True)
+
+
+async def test_worker_oci_staging_path_proxy_url_validation_and_multiline_pem_scrub(
+    tmp_path: pathlib.Path,
+) -> None:
+    comp_dir = tmp_path / "company"
+    clone_dir = comp_dir / "clones" / "ses_oci"
+    clone_dir.mkdir(parents=True)
+    c_req = WorkerSessionRequest(
+        session_id="ses_oci",
+        task_id="tsk_1",
+        agent_id="agt_1",
+        harness="claude",
+        model="claude-sonnet-4-6",
+        mode="standard",
+        clone_dir=str(clone_dir),
+        log_path=str(tmp_path / "oci.jsonl"),
+        prompt="hello",
+        mcp_url="http://127.0.0.1:4311/mcp",
+        mcp_token="a" * 64,
+        allowed_mcp_tools=("sourdough_submit",),
+        timeout_seconds=10,
+    )
+    with pytest.raises(ValidationError):
+        build_harness_argv(c_req, for_oci=True, temp_files=[], extra_env_out={})
+    tfiles: list[pathlib.Path] = []
+    tdirs: list[pathlib.Path] = []
+    mounts: list[tuple[pathlib.Path, str]] = []
+    build_harness_argv(
+        c_req,
+        for_oci=True,
+        temp_files=tfiles,
+        temp_dirs=tdirs,
+        extra_env_out={},
+        ro_mounts_out=mounts,
+    )
+    try:
+        # Staged under <company_dir>/runtime (Colima/Docker VM-shared), never /tmp.
+        assert mounts[0][0].is_relative_to((comp_dir / "runtime").resolve())
+    finally:
+        for d in tdirs:
+            shutil.rmtree(d, ignore_errors=True)
+
+    bad_proxy = WorkerSessionRequest(
+        session_id="ses_bad_px",
+        task_id="tsk_1",
+        agent_id="agt_1",
+        harness="codex",
+        model="gpt-5.6-luna",
+        mode="standard",
+        clone_dir=str(clone_dir),
+        log_path=str(tmp_path / "bad.jsonl"),
+        prompt="hi",
+        mcp_url="http://127.0.0.1:4311/mcp",
+        mcp_token="a" * 64,
+        llm_proxy_url="http://127.0.0.1:4311/llm\r\nX: 1",
+        llm_proxy_token="b" * 64,
+        allowed_mcp_tools=("sourdough_submit",),
+        timeout_seconds=10,
+    )
+    with pytest.raises(ValidationError):
+        build_harness_argv(bad_proxy, for_oci=False, temp_files=[], extra_env_out={})
+
+    # Multi-line PEM private key body emitted on stdout is redacted across lines in log file.
+    from sourdough.boundary.workers import (
+        _session_scrubbers,
+        _stream_process_output,
+        _UsageAccumulator,
+    )
+
+    pem_hdr = "".join(("-----BEGIN ", "PRIVATE KEY-----"))
+    pem_ftr = "".join(("-----END ", "PRIVATE KEY-----"))
+    stream = asyncio.StreamReader()
+    stream.feed_data(f"{pem_hdr}\nSUPERSECRETBASE64BODY12345\n{pem_ftr}\nok-after\n".encode())
+    stream.feed_eof()
+    out_buf: list[str] = []
+
+    class _BufWriter:
+        def write(self, s: str) -> int:
+            out_buf.append(s)
+            return len(s)
+
+        def flush(self) -> None:
+            pass
+
+    acc = _UsageAccumulator("codex", model="gpt-5.6-luna", rate_cards={})
+    _, stream_scrub = _session_scrubbers(SecretScrubber(), c_req)
+    await _stream_process_output(
+        stream,
+        log_fh=_BufWriter(),
+        scrub=stream_scrub,
+        acc=acc,
+    )
+    joined = "".join(out_buf)
+    assert "SUPERSECRETBASE64BODY12345" not in joined
+    assert "ok-after" in joined

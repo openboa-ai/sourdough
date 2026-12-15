@@ -58,6 +58,9 @@ class _StubSandbox:
     async def kill_worker(self, sandbox_id: str) -> None:
         _ = sandbox_id
 
+    async def verify_network(self, internal_network: str) -> None:
+        _ = internal_network
+
     async def run_airgapped_command(
         self,
         *,
@@ -347,3 +350,59 @@ def test_cron_min_interval_and_canonical_host_edge_cases() -> None:
     for bad in ("fe80::1%eth0", "api.example.com..", "bad_host/path", "host\\x"):
         with pytest.raises(ValidationError):
             canonical_ascii_host(bad)
+
+
+async def test_corrupt_trigger_trips_circuit_without_starving_later_triggers(
+    tmp_path: pathlib.Path,
+) -> None:
+    clock = FixedClock(datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC))
+    events: list[tuple[str, dict[str, object]]] = []
+    db = CompanyDatabase(tmp_path)
+    try:
+        ws = GitWorkspace(tmp_path)
+        svc = CompanyService(
+            db=db,
+            git_ws=ws,
+            secret_store=LocalAesGcmSecretStore(tmp_path),
+            scrubber=SecretScrubber(),
+            clock=clock,
+            ids=Uuid7IdGenerator(clock),
+            on_event=lambda et, payload: events.append((et, payload)),
+        )
+        await svc.init_company(name="TrgDbErrCo", charter_md="# Charter\n")
+        ag = svc.create_agent(slug="a1", name="A1", harness="scripted", model="m1")
+        aid = str(ag["agent_id"])
+        t_bad = svc.create_trigger(
+            agent_id=aid,
+            kind="timer",
+            schedule_expr="2026-06-01T12:10:00.000000Z",
+            task_template={"title": "Will corrupt", "instructions": "Bad"},
+            next_fire_at="2026-06-01T12:10:00.000000Z",
+        )
+        t_good = svc.create_trigger(
+            agent_id=aid,
+            kind="timer",
+            schedule_expr="2026-06-01T12:11:00.000000Z",
+            task_template={"title": "Healthy trigger", "instructions": "Run"},
+            next_fire_at="2026-06-01T12:11:00.000000Z",
+        )
+        bad_id, good_id = str(t_bad["trigger_id"]), str(t_good["trigger_id"])
+        # Corrupt the first trigger row to blank title directly in SQLite.
+        with db.write_tx() as tx:
+            tx.execute(
+                "UPDATE triggers SET task_template_json = ? WHERE trigger_id = ?",
+                ('{"title": "   ", "instructions": "bad"}', bad_id),
+            )
+        clock.set(datetime(2026, 6, 1, 12, 15, 0, tzinfo=UTC))
+        ev = TriggerEvaluator(company=svc, sandbox=_StubSandbox())
+        fired = await ev.tick()
+        assert fired == 1
+        assert any(et == "task.created" and p.get("trigger_id") == good_id for et, p in events)
+        with db.read_tx() as tx:
+            bad_row = tx.fetchone(
+                "SELECT consecutive_failures FROM triggers WHERE trigger_id = ?", (bad_id,)
+            )
+        assert bad_row is not None
+        assert int(str(bad_row["consecutive_failures"])) == 1
+    finally:
+        db.close()

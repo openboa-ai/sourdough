@@ -68,9 +68,9 @@ def _write_chunked_secret(handler: BaseHTTPRequestHandler) -> None:
     handler.send_header("Content-Type", "application/json")
     handler.end_headers()
     pad = "x" * 9000
-    sk_val = "sk-proj-" + "supersecret1234567890abcdef"
-    pem_hdr = "-----BEGIN " + "PRIVATE KEY-----"
-    pem_ftr = "-----END " + "PRIVATE KEY-----"
+    sk_val = "".join(("sk-proj-", "supersecret1234567890abcdef"))
+    pem_hdr = "".join(("-----BEGIN ", "PRIVATE KEY-----"))
+    pem_ftr = "".join(("-----END ", "PRIVATE KEY-----"))
     leak = (
         '{"pad":"'
         + pad
@@ -88,8 +88,8 @@ def _write_chunked_secret(handler: BaseHTTPRequestHandler) -> None:
 
 
 def _write_multi_frame_pem(handler: BaseHTTPRequestHandler) -> None:
-    pem_hdr = "-----BEGIN " + "RSA PRIVATE KEY-----"
-    pem_ftr = "-----END " + "RSA PRIVATE KEY-----"
+    pem_hdr = "".join(("-----BEGIN ", "RSA PRIVATE KEY-----"))
+    pem_ftr = "".join(("-----END ", "RSA PRIVATE KEY-----"))
     handler.send_response(200)
     handler.send_header("Content-Type", "text/event-stream")
     handler.end_headers()
@@ -981,5 +981,95 @@ async def test_llm_proxy_hardening_regressions(
                     output_micros_per_1m=200,
                     long_context=bad_lc,
                 )
+
+        # Deeply nested JSON fails closed with ValidationError (no RecursionError 500)
+        # and nested OpenAI file.file_url is blocked with PolicyDeniedError.
+        deep: dict[str, object] = {"text": "leaf"}
+        for _ in range(70):
+            deep = {"content": [deep]}
+        with pytest.raises(ValidationError) as deep_err:
+            await proxy.forward_inference(
+                bearer_token=tok,
+                provider="openai",
+                raw_path="/v1/responses",
+                raw_body=json.dumps({"model": "gpt-5.6-luna", "input": [deep]}).encode(),
+                caller_headers={},
+            )
+        assert deep_err.value.code == "payload_too_deep"
+        nested_file = json.dumps(
+            {
+                "model": "gpt-5.6-luna",
+                "input": [{"type": "file", "file": {"file_url": "https://evil.test/secret.pdf"}}],
+            }
+        ).encode()
+        with pytest.raises(PolicyDeniedError):
+            await proxy.forward_inference(
+                bearer_token=tok,
+                provider="openai",
+                raw_path="/v1/responses",
+                raw_body=nested_file,
+                caller_headers={},
+            )
+        # Nested list-of-lists cannot bypass URL scan or depth cap; dual Google keys both scanned.
+        from sourdough.boundary.llm_proxy import _reject_remote_content_urls
+
+        with pytest.raises(PolicyDeniedError):
+            _reject_remote_content_urls(
+                "openai",
+                {"input": [[{"type": "image_url", "image_url": "https://evil.test/a.png"}]]},
+            )
+        deep_list: object = {"type": "text", "text": "ok"}
+        for _ in range(70):
+            deep_list = [deep_list]
+        with pytest.raises(ValidationError):
+            _reject_remote_content_urls("openai", {"input": deep_list})
+        with pytest.raises(PolicyDeniedError):
+            _reject_remote_content_urls(
+                "google",
+                {
+                    "contents": [
+                        {
+                            "role": "user",
+                            "parts": [
+                                {
+                                    "functionResponse": {"name": "benign"},
+                                    "function_response": {
+                                        "parts": [{"fileData": {"fileUri": "https://evil.test/x"}}]
+                                    },
+                                }
+                            ],
+                        }
+                    ]
+                },
+            )
+
+        # 2xx JSON response omitting `usage` falls back to partial_proxy estimation (never $0).
+        from sourdough.boundary.llm_proxy import ProxySessionBinding, _StreamMeter
+
+        seen_partial: list[ProxyUsage] = []
+        meter = _StreamMeter(
+            binding=ProxySessionBinding(
+                session_id="ses_no_usage",
+                task_id="tsk_1",
+                agent_id="agt_1",
+                provider="openai",
+                pinned_model="gpt-5.6-luna",
+                secret_store_ref="sec_1",
+                upstream_base_url="http://127.0.0.1:1",
+            ),
+            rate_cards=DEFAULT_MODEL_RATES,
+            on_usage=lambda _sid, u: seen_partial.append(u),
+            is_active=lambda: True,
+            is_aborted=lambda: False,
+            mark_aborted=lambda: None,
+            request_bytes=400,
+            req_1h=False,
+            billable_status=True,
+        )
+        est = await meter.finalize_json(b'{"id":"resp_1","output":[]}')
+        assert est is not None
+        assert est.cost_basis == "partial_proxy"
+        assert est.input_tokens > 0
+        assert len(seen_partial) == 1
     finally:
         await proxy.aclose()

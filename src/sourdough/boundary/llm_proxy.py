@@ -21,7 +21,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from sourdough.boundary.db import DatabaseError
-from sourdough.boundary.secrets import REDACTED_TOKEN, SecretScrubber
+from sourdough.boundary.secrets import PemStreamScrubber, SecretScrubber
 from sourdough.kernel.errors import (
     AuthError,
     BadGatewayError,
@@ -32,6 +32,7 @@ from sourdough.kernel.errors import (
     SourdoughError,
     ValidationError,
 )
+from sourdough.kernel.policy import parse_connector_base_url
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
@@ -214,6 +215,9 @@ class ProxyStream:
         await self._close_fn()
 
 
+_MAX_URL_SCAN_DEPTH: Final[int] = 64
+
+
 def _is_data_uri(val: object) -> bool:
     return isinstance(val, str) and val.strip().lower().startswith("data:")
 
@@ -224,8 +228,27 @@ def _dicts(node: object) -> list[dict[str, object]]:
     return [node] if isinstance(node, dict) else []
 
 
+def _walk_bounded_dicts(
+    root: object, child_keys: Callable[[dict[str, object]], tuple[object, ...]]
+) -> list[dict[str, object]]:
+    out: list[dict[str, object]] = []
+    stack: list[tuple[object, int]] = [(root, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > _MAX_URL_SCAN_DEPTH:
+            raise ValidationError("payload_too_deep", "LLM request JSON exceeds max nesting depth.")
+        if isinstance(cur, list):
+            stack.extend((elem, depth + 1) for elem in cur if elem is not None)
+        elif isinstance(cur, dict):
+            out.append(cur)
+            stack.extend((child, depth + 1) for child in child_keys(cur) if child is not None)
+    return out
+
+
 def _reject_openai_remote_urls(node: object) -> None:
-    for d in _dicts(node):
+    for d in _walk_bounded_dicts(
+        node, lambda item: (item.get("content"), item.get("output"), item.get("file"))
+    ):
         if d.get("file_url") is not None:
             raise PolicyDeniedError("remote_content_url_denied", "Remote file_url is denied.")
         for k in ("image_url", "audio_url", "video_url"):
@@ -240,27 +263,25 @@ def _reject_openai_remote_urls(node: object) -> None:
             and not _is_data_uri(url)
         ):
             raise PolicyDeniedError("remote_content_url_denied", "Remote url is denied.")
-        _reject_openai_remote_urls(d.get("content"))
-        _reject_openai_remote_urls(d.get("output"))
 
 
 def _reject_anthropic_remote_urls(node: object) -> None:
-    for d in _dicts(node):
+    for d in _walk_bounded_dicts(node, lambda item: (item.get("content"),)):
         src = d.get("source")
         if isinstance(src, dict) and (src.get("type") == "url" or src.get("url") is not None):
             raise PolicyDeniedError("remote_content_url_denied", "Anthropic URL source denied.")
         if d.get("type") in {"image", "document", "url"} and d.get("url") is not None:
             raise PolicyDeniedError("remote_content_url_denied", "Anthropic remote url denied.")
-        _reject_anthropic_remote_urls(d.get("content"))
+
+
+def _google_children(item: dict[str, object]) -> tuple[object, ...]:
+    return (item.get("parts"), item.get("functionResponse"), item.get("function_response"))
 
 
 def _reject_google_remote_urls(node: object) -> None:
-    for d in _dicts(node):
+    for d in _walk_bounded_dicts(node, _google_children):
         if d.get("fileData") is not None or d.get("file_data") is not None:
             raise PolicyDeniedError("remote_content_url_denied", "Gemini fileData is denied.")
-        _reject_google_remote_urls(d.get("parts"))
-        if isinstance(fr := (d.get("functionResponse") or d.get("function_response")), dict):
-            _reject_google_remote_urls(fr.get("parts"))
 
 
 def _reject_remote_content_urls(provider: ProviderName, payload: dict[str, object]) -> None:
@@ -323,19 +344,18 @@ def compute_token_cost_micros(
 
 
 def _validate_base_url(raw_url: str) -> str:
-    p = urllib.parse.urlsplit(raw_url.strip())
-    bad = (
-        p.scheme not in {"http", "https"}
-        or not p.hostname
-        or p.username is not None
-        or p.password is not None
-        or p.path not in {"", "/"}
-        or p.query
-        or p.fragment
-    )
-    if bad:
+    try:
+        scheme, host, port, base_path = parse_connector_base_url(raw_url)
+    except SourdoughError as exc:
+        raise ValidationError(
+            "invalid_upstream_url", f"Invalid upstream base URL: {raw_url!r}"
+        ) from exc
+    if base_path:
         raise ValidationError("invalid_upstream_url", f"Invalid upstream base URL: {raw_url!r}")
-    return f"{p.scheme}://{p.netloc}"
+    host_fmt = f"[{host}]" if ":" in host else host
+    default_port = 443 if scheme == "https" else 80
+    netloc = host_fmt if port == default_port else f"{host_fmt}:{port}"
+    return f"{scheme}://{netloc}"
 
 
 def _validate_google_path(decoded: str, query_part: str, pinned_model: str) -> tuple[str, str]:
@@ -534,43 +554,6 @@ def _extract_json_body_usage(
     return counts, ok
 
 
-_PEM_BEGIN_RE: Final[re.Pattern[str]] = re.compile(
-    r"-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY(?: BLOCK)?-----"
-)
-_PEM_END_RE: Final[re.Pattern[str]] = re.compile(
-    r"-----END [A-Z0-9 ]{0,32}PRIVATE KEY(?: BLOCK)?-----"
-)
-
-
-class _SseFrameScrubber:
-    """Stateful cross-frame SSE scrubber preserving PEM private-key redaction across events."""
-
-    def __init__(self, base_scrubber: SecretScrubber, api_scrubber: SecretScrubber) -> None:
-        self._base = base_scrubber
-        self._api = api_scrubber
-        self._in_pem = False
-
-    def scrub_frame(self, frame_bytes: bytes) -> bytes:
-        text = frame_bytes.decode("latin-1")
-        sep = "\r\n\r\n" if text.endswith("\r\n\r\n") else "\n\n" if text.endswith("\n\n") else ""
-        body = text[: len(text) - len(sep)]
-        if self._in_pem:
-            end_m = _PEM_END_RE.search(body)
-            if end_m is None:
-                return f": {REDACTED_TOKEN}{sep or '\n\n'}".encode("ascii")
-            body = REDACTED_TOKEN + body[end_m.end() :]
-            self._in_pem = False
-        pos = 0
-        while (begin_m := _PEM_BEGIN_RE.search(body, pos)) is not None:
-            end_m = _PEM_END_RE.search(body, begin_m.end())
-            if end_m is None:
-                self._in_pem = True
-                break
-            pos = end_m.end()
-        scrubbed = self._base.scrub_bytes(self._api.scrub_bytes(body.encode("latin-1")))
-        return scrubbed + sep.encode("latin-1")
-
-
 def _find_sse_separator(buf: bytearray, start: int = 0) -> tuple[int, int] | None:
     lf_i, crlf_i = buf.find(b"\n\n", start), buf.find(b"\r\n\r\n", start)
     if lf_i < 0 and crlf_i < 0:
@@ -720,14 +703,6 @@ class _StreamMeter:
             self._commit_delta_sync(e, total, delta)
         return total
 
-    def emit_sync_abort(self, counts: UsageCounts) -> None:
-        """Best-effort synchronous partial delta emit used during `CancelledError` unwind."""
-        e, total, delta = self._compute_delta(counts, basis="partial_proxy")
-        if delta is not None:
-            if self._on_usage is not None:
-                self._on_usage(self._binding.session_id, delta)
-            self._commit_delta_sync(e, total, delta)
-
     def record_sse_block_sync(self, block: str) -> None:
         is_done, evt = _parse_sse_block_json(block)
         if is_done:
@@ -789,19 +764,29 @@ class _StreamMeter:
         counts, ok = _extract_json_body_usage(
             self._binding.provider, raw_body, requested_1h_cache=self._req_1h
         )
-        return None if counts is None else await self._finalize_with(counts, ok=ok)
+        if counts is None:
+            est = self._effective_partial_counts()
+            return None if est is None else await self._finalize_with(est, ok=False)
+        return await self._finalize_with(counts, ok=ok)
 
-    async def _drain_inflight_emit(self) -> None:
+    async def _drain_inflight_emit(self) -> bool:
         pending = self._inflight_emit
         if pending is None:
-            return
+            return False
         task, e, total, delta = pending
         self._inflight_emit = None
-        try:
-            await asyncio.shield(task)
-        except SourdoughError, DatabaseError, ValueError, RuntimeError, OSError:
-            return
+        cancelled = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+            except SourdoughError, DatabaseError, ValueError, RuntimeError, OSError:
+                return cancelled
+        if task.cancelled() or task.exception() is not None:
+            return cancelled
         self._commit_delta_sync(e, total, delta)
+        return cancelled
 
     def _absorb_buffered_sse_sync(self, sse_buf: bytearray) -> None:
         if not sse_buf:
@@ -816,10 +801,29 @@ class _StreamMeter:
             sse_buf.clear()
             self.record_sse_block_sync(tail)
 
+    async def _emit_abort_offloop(self, final_counts: UsageCounts) -> bool:
+        e, total, delta = self._compute_delta(final_counts, basis="partial_proxy")
+        if delta is None:
+            return False
+        cancelled = False
+        if self._on_usage is not None:
+            emit_task = asyncio.create_task(
+                asyncio.to_thread(self._on_usage, self._binding.session_id, delta)
+            )
+            while not emit_task.done():
+                try:
+                    await asyncio.shield(emit_task)
+                except asyncio.CancelledError:
+                    cancelled = True
+            if emit_task.cancelled() or emit_task.exception() is not None:
+                return cancelled
+        self._commit_delta_sync(e, total, delta)
+        return cancelled
+
     async def finalize_partial_on_abort(self, raw_chunks: list[bytes], sse_buf: bytearray) -> None:
         if self._finalized_exact:
             return
-        await self._drain_inflight_emit()
+        cancelled = await self._drain_inflight_emit()
         self._mark_aborted()
         with contextlib.suppress(SourdoughError, DatabaseError, ValueError, RuntimeError, OSError):
             self._absorb_buffered_sse_sync(sse_buf)
@@ -832,7 +836,9 @@ class _StreamMeter:
                 self._running = _merge_usage(self._running, counts)
             final_counts = self._effective_partial_counts()
             if final_counts is not None:
-                self.emit_sync_abort(final_counts)
+                cancelled = (await self._emit_abort_offloop(final_counts)) or cancelled
+        if cancelled:
+            raise asyncio.CancelledError
 
 
 class LlmBudgetProxy:
@@ -867,8 +873,16 @@ class LlmBudgetProxy:
     ) -> None:
         def _spawn() -> None:
             task = loop.create_task(client.aclose())
-            self._stale_close_tasks.add(task)
-            task.add_done_callback(self._stale_close_tasks.discard)
+            with self._lock:
+                self._stale_close_tasks.add(task)
+
+            def _done(done_task: asyncio.Task[None]) -> None:
+                with self._lock:
+                    self._stale_close_tasks.discard(done_task)
+                with contextlib.suppress(asyncio.CancelledError, RuntimeError, OSError):
+                    done_task.exception()
+
+            task.add_done_callback(_done)
 
         with contextlib.suppress(RuntimeError):
             loop.call_soon_threadsafe(_spawn)
@@ -894,11 +908,15 @@ class LlmBudgetProxy:
 
     async def aclose(self) -> None:
         """Close the pooled upstream `httpx.AsyncClient` idempotently."""
+        loop = asyncio.get_running_loop()
         with self._lock:
             client, self._client = self._client, None
-            self._client_loop = None
+            client_loop, self._client_loop = self._client_loop, None
         if client is not None and not client.is_closed:
-            await client.aclose()
+            if client_loop is None or client_loop is loop:
+                await client.aclose()
+            elif client_loop.is_running():
+                self._schedule_close_on_loop(client, client_loop)
 
     def issue_token(
         self,
@@ -1236,7 +1254,7 @@ class LlmBudgetProxy:
         sse_buf: bytearray,
         stream_ref: ProxyStream,
     ) -> AsyncIterator[bytes]:
-        frame_scrubber = _SseFrameScrubber(self._scrubber, api_scrubber)
+        frame_scrubber = PemStreamScrubber(api_scrubber, self._scrubber)
         async for data in self._iter_decompressed_bounded(resp, decomp):
             scan_start = max(0, len(sse_buf) - 3)
             sse_buf.extend(data)
@@ -1253,13 +1271,13 @@ class LlmBudgetProxy:
             if ready:
                 await meter.flush_live_partial()
             for _, frame_bytes in ready:
-                yield frame_scrubber.scrub_frame(frame_bytes)
+                yield frame_scrubber.scrub_sse_frame(frame_bytes)
         if sse_buf:
             tail = bytes(sse_buf)
             sse_buf.clear()
             meter.record_sse_block_sync(tail.decode("utf-8", errors="ignore").replace("\r\n", "\n"))
             await meter.flush_live_partial()
-            yield frame_scrubber.scrub_frame(tail)
+            yield frame_scrubber.scrub_sse_frame(tail)
         stream_ref.final_usage = await meter.finalize_sse()
 
     async def _read_json_result(

@@ -110,7 +110,8 @@ class CompanyDatabase:
         return self._db_path
 
     def _acquire_node_lock(self) -> None:
-        fd = os.open(str(self._lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(self._lock_path), flags, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:

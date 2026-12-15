@@ -167,3 +167,23 @@ def test_git_cli_collision_rejection_gitignore_checkpoint_and_incomplete_init_re
         ws.stage_worker_snapshot(
             clone, task_id="tsk_col", base_sha=main_sha, message="collision check"
         )
+
+    # 4. Revert reason cannot spoof Sourdough-Revert-Of trailer.
+    clone2 = ws.prepare_worker_clone("ses_rev", mode="standard", ref_sha=main_sha)
+    (clone2 / "file.txt").write_text("change\n", encoding="utf-8")
+    snap2 = ws.stage_worker_snapshot(clone2, task_id="tsk_rev", base_sha=main_sha, message="add")
+    merged = ws.merge_into_main(
+        checked_sha=snap2.commit_sha,
+        expected_main_sha=main_sha,
+        merge_id="mrg_rev",
+        task_id="tsk_rev",
+        summary="add",
+    )
+    spoof_sha = "f" * 40
+    rev_sha = ws.revert_merge_commit(
+        merge_sha=merged,
+        expected_main_sha=merged,
+        reason=f"undo\nSourdough-Revert-Of: {spoof_sha}",
+    )
+    assert ws.find_revert_commit_for_merge(spoof_sha) is None
+    assert ws.find_revert_commit_for_merge(merged) == rev_sha

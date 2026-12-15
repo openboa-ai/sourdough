@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import json
 import os
@@ -10,6 +11,7 @@ import pathlib
 import re
 import shutil
 import signal
+import stat
 import tempfile
 import urllib.parse
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -23,7 +25,7 @@ from sourdough.boundary.llm_proxy import (
     compute_token_cost_micros,
     extract_usage_counts,
 )
-from sourdough.boundary.secrets import SecretScrubber
+from sourdough.boundary.secrets import PemStreamScrubber, SecretScrubber
 from sourdough.kernel.errors import InvariantError, PolicyDeniedError, ValidationError
 from sourdough.kernel.types import CostBasis, HarnessKind, WorkerSessionRequest, WorkerSessionResult
 
@@ -83,6 +85,18 @@ _TOOL_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
 _SESSION_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]{1,80}\Z")
 _MAX_LINE_BYTES: Final[int] = 2 * 1024 * 1024
 _MAX_LOG_BYTES: Final[int] = 16 * 1024 * 1024
+_MAX_AUTH_FILE_BYTES: Final[int] = 2 * 1024 * 1024
+_MAX_KILLED_TRACKED: Final[int] = 1024
+
+
+def _validate_http_url(raw: str, *, code: str, label: str) -> None:
+    parsed = urllib.parse.urlsplit(raw)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw)
+    ):
+        raise ValidationError(code, f"Invalid {label}: {raw!r}")
 
 
 def _validate_request_fields(request: WorkerSessionRequest) -> None:
@@ -93,13 +107,11 @@ def _validate_request_fields(request: WorkerSessionRequest) -> None:
     for tool in request.allowed_mcp_tools:
         if not _TOOL_RE.fullmatch(tool):
             raise ValidationError("invalid_mcp_tool", f"Invalid MCP tool name: {tool!r}")
-    parsed = urllib.parse.urlsplit(request.mcp_url)
-    if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.hostname
-        or any(ch.isspace() or ord(ch) < 32 for ch in request.mcp_url)
-    ):
-        raise ValidationError("invalid_mcp_url", f"Invalid MCP URL: {request.mcp_url!r}")
+    _validate_http_url(request.mcp_url, code="invalid_mcp_url", label="MCP URL")
+    if request.llm_proxy_url is not None:
+        _validate_http_url(
+            request.llm_proxy_url, code="invalid_llm_proxy_url", label="LLM proxy URL"
+        )
     if isinstance(request.timeout_seconds, bool) or request.timeout_seconds <= 0:
         raise ValidationError("invalid_timeout", "timeout_seconds must be positive.")
 
@@ -151,16 +163,33 @@ def _build_worker_env(request: WorkerSessionRequest, *, for_oci: bool) -> dict[s
     return env
 
 
-def _session_scrubber(base: SecretScrubber, request: WorkerSessionRequest) -> Callable[[str], str]:
+def _ephemeral_session_scrubber(request: WorkerSessionRequest) -> SecretScrubber:
     tokens = [request.mcp_token]
     if request.llm_proxy_token:
         tokens.append(request.llm_proxy_token)
-    ephemeral = SecretScrubber(tokens)
+    return SecretScrubber(tokens)
 
-    def _scrub(text: str) -> str:
+
+def _session_scrubbers(
+    base: SecretScrubber, request: WorkerSessionRequest
+) -> tuple[Callable[[str], str], Callable[[str], str]]:
+    ephemeral = _ephemeral_session_scrubber(request)
+
+    def _scrub_single(text: str) -> str:
         return base.scrub_text(ephemeral.scrub_text(text))
 
-    return _scrub
+    return _scrub_single, PemStreamScrubber(ephemeral, base).scrub_line
+
+
+def _session_scrubber(base: SecretScrubber, request: WorkerSessionRequest) -> Callable[[str], str]:
+    return _session_scrubbers(base, request)[0]
+
+
+def _record_bounded_kill(killed: collections.OrderedDict[str, None], session_id: str) -> None:
+    killed[session_id] = None
+    killed.move_to_end(session_id)
+    while len(killed) > _MAX_KILLED_TRACKED:
+        killed.popitem(last=False)
 
 
 def _parse_usd_micros(value: object) -> int | None:
@@ -404,6 +433,60 @@ def _cleanup_temp_paths(
         shutil.rmtree(tdir, ignore_errors=True)
 
 
+def _copy_auth_file_0600(src: pathlib.Path, dst: pathlib.Path) -> None:
+    rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        rfd = os.open(str(src), rflags)
+    except OSError:
+        return
+    try:
+        st = os.fstat(rfd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_AUTH_FILE_BYTES:
+            return
+        with os.fdopen(rfd, "rb") as rfh:
+            rfd = -1
+            data = rfh.read(_MAX_AUTH_FILE_BYTES + 1)
+    except OSError:
+        return
+    finally:
+        if rfd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(rfd)
+    if len(data) > _MAX_AUTH_FILE_BYTES:
+        return
+    wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    owned_wfd: int | None = None
+    wrote = False
+    try:
+        owned_wfd = os.open(str(dst), wflags, 0o600)
+        os.fchmod(owned_wfd, 0o600)
+        with os.fdopen(owned_wfd, "wb") as wfh:
+            owned_wfd = None
+            wfh.write(data)
+            wfh.flush()
+            wrote = True
+    except OSError:
+        pass
+    finally:
+        if owned_wfd is not None:
+            with contextlib.suppress(OSError):
+                os.close(owned_wfd)
+        if not wrote:
+            with contextlib.suppress(OSError):
+                dst.unlink(missing_ok=True)
+
+
+def _oci_cfg_root(clone_dir: str) -> pathlib.Path:
+    clone_path = pathlib.Path(clone_dir).resolve()
+    root = (
+        clone_path.parent.parent / "runtime"
+        if clone_path.parent.name == "clones"
+        else clone_path.parent
+    )
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return root
+
+
 def _stage_harness_home(
     temp_dirs: list[pathlib.Path],
     *,
@@ -422,12 +505,7 @@ def _stage_harness_home(
         target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     if allow_host_auth:
         for fname in auth_files:
-            src = src_dir / fname
-            if src.is_file() and not src.is_symlink():
-                with contextlib.suppress(OSError):
-                    dst = target_dir / fname
-                    dst.write_bytes(src.read_bytes())
-                    dst.chmod(0o600)
+            _copy_auth_file_0600(src_dir / fname, target_dir / fname)
     return str(home_dir)
 
 
@@ -448,6 +526,7 @@ def _write_sandbox_json(
     payload: dict[str, object],
     *,
     for_oci: bool,
+    clone_dir: str,
     filename: str,
     temp_files: list[pathlib.Path],
     temp_dirs: list[pathlib.Path] | None,
@@ -456,7 +535,13 @@ def _write_sandbox_json(
         cfg = _write_temp_json_0600(payload)
         temp_files.append(cfg)
         return cfg
-    cfg_dir = pathlib.Path(tempfile.mkdtemp(prefix="sd-oci-cfg-", dir="/tmp"))
+    if temp_dirs is None:
+        raise ValidationError(
+            "missing_temp_dirs",
+            "OCI harness staging requires a temp_dirs cleanup list.",
+        )
+    cfg_root = _oci_cfg_root(clone_dir)
+    cfg_dir = pathlib.Path(tempfile.mkdtemp(prefix="sd-oci-cfg-", dir=str(cfg_root)))
     cfg_path = cfg_dir / filename
     owned_fd: int | None = None
     try:
@@ -475,8 +560,7 @@ def _write_sandbox_json(
                 os.close(owned_fd)
         shutil.rmtree(cfg_dir, ignore_errors=True)
         raise
-    if temp_dirs is not None:
-        temp_dirs.append(cfg_dir)
+    temp_dirs.append(cfg_dir)
     temp_files.append(cfg_path)
     return cfg_path
 
@@ -512,6 +596,7 @@ def _build_claude_argv(
             }
         },
         for_oci=for_oci,
+        clone_dir=request.clone_dir,
         filename="claude-mcp.json",
         temp_files=temp_files,
         temp_dirs=temp_dirs,
@@ -578,6 +663,7 @@ def _build_gemini_argv(
             "hooks": {"enabled": False},
         },
         for_oci=for_oci,
+        clone_dir=request.clone_dir,
         filename="gemini-settings.json",
         temp_files=temp_files,
         temp_dirs=temp_dirs,
@@ -744,7 +830,7 @@ class SubprocessHarnessWorker:
         self._rate_cards = dict(rate_cards) if rate_cards is not None else dict(DEFAULT_MODEL_RATES)
         self._active_procs: dict[str, asyncio.subprocess.Process] = {}
         self._active_containers: dict[str, str] = {}
-        self._killed_sessions: set[str] = set()
+        self._killed_sessions: collections.OrderedDict[str, None] = collections.OrderedDict()
 
     def _prepare_launch(
         self,
@@ -791,15 +877,26 @@ class SubprocessHarnessWorker:
                 with contextlib.suppress(TimeoutError, OSError):
                     await asyncio.wait_for(proc.wait(), timeout=2.0)
 
-    async def run_session(self, request: WorkerSessionRequest) -> WorkerSessionResult:
-        """Spawn native harness with stdin prompt, stream scrubbed logs, enforce timeout & reap."""
-        _validate_request_fields(request)
-        scrub = _session_scrubber(self._scrubber, request)
-        if request.session_id in self._killed_sessions:
-            self._killed_sessions.discard(request.session_id)
+    async def _verify_and_check_prestart_kill(self, session_id: str) -> WorkerSessionResult | None:
+        if session_id in self._killed_sessions:
+            self._killed_sessions.pop(session_id, None)
             return WorkerSessionResult(
                 exit_code=-9, summary="Session killed before launch.", killed=True
             )
+        await self._sandbox.verify_network(self._internal_network)
+        if session_id in self._killed_sessions:
+            self._killed_sessions.pop(session_id, None)
+            return WorkerSessionResult(
+                exit_code=-9, summary="Session killed before launch.", killed=True
+            )
+        return None
+
+    async def run_session(self, request: WorkerSessionRequest) -> WorkerSessionResult:
+        """Spawn native harness with stdin prompt, stream scrubbed logs, enforce timeout & reap."""
+        _validate_request_fields(request)
+        scrub, stream_scrub = _session_scrubbers(self._scrubber, request)
+        if (pre := await self._verify_and_check_prestart_kill(request.session_id)) is not None:
+            return pre
         temp_files: list[pathlib.Path] = []
         temp_dirs: list[pathlib.Path] = []
         acc = _UsageAccumulator(request.harness, model=request.model, rate_cards=self._rate_cards)
@@ -834,7 +931,7 @@ class SubprocessHarnessWorker:
                             await asyncio.gather(
                                 _write_stdin_safe(proc.stdin, request.prompt.encode("utf-8")),
                                 _stream_process_output(
-                                    proc.stdout, log_fh=log_fh, scrub=scrub, acc=acc
+                                    proc.stdout, log_fh=log_fh, scrub=stream_scrub, acc=acc
                                 ),
                             )
                             await proc.wait()
@@ -859,7 +956,7 @@ class SubprocessHarnessWorker:
                 await asyncio.shield(self._terminate_resources(proc, cname))
             self._active_procs.pop(request.session_id, None)
             self._active_containers.pop(request.session_id, None)
-            self._killed_sessions.discard(request.session_id)
+            self._killed_sessions.pop(request.session_id, None)
             _cleanup_temp_paths(temp_files, temp_dirs)
         return self._finalize_result(
             proc=proc,
@@ -904,7 +1001,7 @@ class SubprocessHarnessWorker:
 
     async def kill_session(self, session_id: str) -> None:
         """Immediately kill OCI container (first) and `SIGKILL` live process group."""
-        self._killed_sessions.add(session_id)
+        _record_bounded_kill(self._killed_sessions, session_id)
         cname = self._active_containers.get(session_id)
         if cname is not None:
             with contextlib.suppress(OSError, TimeoutError, ValidationError, InvariantError):
@@ -923,13 +1020,13 @@ class ScriptedWorker:
         self._handler = handler
         self._scrubber = scrubber if scrubber is not None else SecretScrubber()
         self._tasks: dict[str, asyncio.Task[WorkerSessionResult]] = {}
-        self._killed: set[str] = set()
+        self._killed: collections.OrderedDict[str, None] = collections.OrderedDict()
 
     async def run_session(self, request: WorkerSessionRequest) -> WorkerSessionResult:
         """Execute scripted handler with timeout, explicit kill vs outer cancel, and scrubbing."""
         scrub = _session_scrubber(self._scrubber, request)
         if request.session_id in self._killed:
-            self._killed.discard(request.session_id)
+            self._killed.pop(request.session_id, None)
             return WorkerSessionResult(
                 exit_code=-9,
                 summary="Scripted session killed.",
@@ -979,7 +1076,7 @@ class ScriptedWorker:
                 raise
         finally:
             self._tasks.pop(request.session_id, None)
-            self._killed.discard(request.session_id)
+            self._killed.pop(request.session_id, None)
         safe_result = replace(result, summary=scrub(result.summary))
         log_fd = _open_log_0600(pathlib.Path(request.log_path))
         with os.fdopen(log_fd, "w", encoding="utf-8") as fh:
@@ -990,7 +1087,7 @@ class ScriptedWorker:
 
     async def kill_session(self, session_id: str) -> None:
         """Cancel an active scripted session immediately."""
-        self._killed.add(session_id)
+        _record_bounded_kill(self._killed, session_id)
         task = self._tasks.get(session_id)
         if task is not None and not task.done():
             task.cancel()

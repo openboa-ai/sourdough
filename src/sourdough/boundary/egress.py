@@ -9,7 +9,6 @@ import concurrent.futures
 import contextlib
 import ipaddress
 import json
-import re
 import socket
 import ssl
 import threading
@@ -28,10 +27,15 @@ from pydantic import ValidationError as PydanticValidationError
 
 from sourdough.kernel.errors import ForbiddenError, PolicyDeniedError, ValidationError
 from sourdough.kernel.policy import (
+    FRAMING_HEADERS,
+    HEADER_NAME_RE,
     canonical_ascii_host,
+    has_ascii_ctl,
+    parse_auth_injection,
     parse_connector_base_url,
     validate_http_allowlist,
 )
+from sourdough.kernel.types import BasicAuth, BearerAuth
 
 if TYPE_CHECKING:
     from sourdough.boundary.secrets import SecretScrubber
@@ -44,24 +48,8 @@ _NAT64_NETS: Final[tuple[ipaddress.IPv6Network, ...]] = (
     ipaddress.IPv6Network("64:ff9b::/96"),
     ipaddress.IPv6Network("64:ff9b:1::/48"),
 )
-_HEADER_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z")
 _WIRE_PATH_SAFE: Final[str] = "/:@!$&'()*+,;=-._~"
-_FRAMING_HEADERS: Final[frozenset[str]] = frozenset(
-    {
-        "host",
-        "content-length",
-        "transfer-encoding",
-        "connection",
-        "te",
-        "upgrade",
-        "trailer",
-        "proxy-connection",
-        "keep-alive",
-        "expect",
-        "accept-encoding",
-    }
-)
-_STRIPPED_CALLER_HEADERS: Final[frozenset[str]] = _FRAMING_HEADERS | frozenset(
+_STRIPPED_CALLER_HEADERS: Final[frozenset[str]] = FRAMING_HEADERS | frozenset(
     {
         "authorization",
         "proxy-authorization",
@@ -123,10 +111,6 @@ class OutboundResponse:
     body_text: str
     truncated: bool = False
     error_code: str | None = None
-
-
-def _has_ascii_ctl(text: str) -> bool:
-    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
 
 
 def is_globally_routable_ip(ip_str: str) -> bool:
@@ -207,9 +191,9 @@ def _validate_base_url(
 
 def _validate_header_kv(name: str, value: str) -> tuple[str, str]:
     clean_k = name.strip()
-    if not clean_k or _HEADER_NAME_RE.fullmatch(clean_k) is None:
+    if not clean_k or HEADER_NAME_RE.fullmatch(clean_k) is None:
         raise ValidationError("invalid_header", f"Invalid header name: {name!r}")
-    if _has_ascii_ctl(value) or not value.isascii():
+    if has_ascii_ctl(value) or not value.isascii():
         raise ValidationError("invalid_header", f"Header '{clean_k}' value must be safe ASCII.")
     return clean_k, value
 
@@ -247,33 +231,19 @@ def _inject_auth_header(
     *,
     scrubber: SecretScrubber,
 ) -> None:
-    kind = auth_injection.get("kind", "bearer")
-    if not isinstance(kind, str):
-        raise ValidationError("invalid_auth_injection", "Auth injection kind must be a string.")
-    kind_low = kind.lower()
-    if kind_low == "bearer":
+    parsed = parse_auth_injection(auth_injection)
+    if isinstance(parsed, BearerAuth):
         _, val = _validate_header_kv("Authorization", f"Bearer {secret_value}")
         _set_header_ci(headers, "Authorization", val)
-    elif kind_low == "header":
-        hname = auth_injection.get("name")
-        prefix = auth_injection.get("prefix", "")
-        if not isinstance(hname, str) or not isinstance(prefix, str):
-            raise ValidationError("invalid_auth_injection", "Header name/prefix must be strings.")
-        clean_k, val = _validate_header_kv(hname, f"{prefix}{secret_value}")
-        if clean_k.lower() in _FRAMING_HEADERS:
-            raise ValidationError("invalid_auth_injection", f"Forbidden auth header: {clean_k!r}")
-        if prefix:
-            scrubber.register(val)
-        _set_header_ci(headers, clean_k, val)
-    elif kind_low == "basic":
-        user = auth_injection.get("username", "")
-        if not isinstance(user, str) or ":" in user or _has_ascii_ctl(user):
-            raise ValidationError("invalid_auth_injection", "Invalid Basic auth username.")
-        token = base64.b64encode(f"{user}:{secret_value}".encode()).decode("ascii")
+    elif isinstance(parsed, BasicAuth):
+        token = base64.b64encode(f"{parsed.username}:{secret_value}".encode()).decode("ascii")
         scrubber.register(token)
         _set_header_ci(headers, "Authorization", f"Basic {token}")
     else:
-        raise ValidationError("invalid_auth_injection", f"Unsupported auth kind: {kind!r}")
+        clean_k, val = _validate_header_kv(parsed.name, f"{parsed.prefix}{secret_value}")
+        if parsed.prefix:
+            scrubber.register(val)
+        _set_header_ci(headers, clean_k, val)
 
 
 def _encode_request_body(body: object | None, headers: dict[str, str]) -> bytes | None:
@@ -372,7 +342,7 @@ def _is_jsonrpc_request_body(body: bytes) -> bool:
 
 def _sanitize_mcp_response_headers(headers: httpx.Headers) -> httpx.Headers:
     sid = headers.get("mcp-session-id")
-    if sid is None or (not _has_ascii_ctl(sid) and sid.isascii()):
+    if sid is None or (not has_ascii_ctl(sid) and sid.isascii()):
         return headers
     cleaned = httpx.Headers(headers.multi_items())
     del cleaned["mcp-session-id"]
@@ -555,10 +525,12 @@ class _PinnedMcpTransport(httpx.AsyncBaseTransport):
                 )
             )
         if not (200 <= resp.status_code < 300):
-            body_text, truncated, _ = await _read_bounded_response(
-                resp, scrubber=self._scrubber, max_bytes=self._max_response_bytes
-            )
-            await resp.aclose()
+            try:
+                body_text, truncated, _ = await _read_bounded_response(
+                    resp, scrubber=self._scrubber, max_bytes=self._max_response_bytes
+                )
+            finally:
+                await resp.aclose()
             self._abort_with(
                 OutboundResponse(
                     outcome=_classify_http_status(resp.status_code),
@@ -752,9 +724,45 @@ class OutboundGateway:
         self._transports: collections.OrderedDict[tuple[int, str, str, int], _PooledTransport] = (
             collections.OrderedDict()
         )
+        self._stale_close_tasks: set[asyncio.Task[None]] = set()
         self._dns_pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=8, thread_name_prefix="sourdough-dns"
         )
+
+    def _schedule_foreign_close(self, entry: _PooledTransport) -> None:
+        if entry.loop.is_closed() or not entry.loop.is_running():
+            return
+
+        def _spawn() -> None:
+            task = entry.loop.create_task(entry.transport.aclose())
+            with self._pool_lock:
+                self._stale_close_tasks.add(task)
+
+            def _done(done_task: asyncio.Task[None]) -> None:
+                with self._pool_lock:
+                    self._stale_close_tasks.discard(done_task)
+                with contextlib.suppress(asyncio.CancelledError, RuntimeError, OSError):
+                    done_task.exception()
+
+            task.add_done_callback(_done)
+
+        with contextlib.suppress(RuntimeError):
+            entry.loop.call_soon_threadsafe(_spawn)
+
+    async def _close_entry(
+        self, entry: _PooledTransport, *, current_loop: asyncio.AbstractEventLoop
+    ) -> None:
+        if entry.loop is current_loop:
+            with contextlib.suppress(RuntimeError, OSError):
+                await entry.transport.aclose()
+        else:
+            self._schedule_foreign_close(entry)
+
+    def _prune_closed_loops_locked(self) -> None:
+        stale_keys = [k for k, v in self._transports.items() if v.loop.is_closed()]
+        for k in stale_keys:
+            evicted = self._transports.pop(k)
+            evicted.retired = True
 
     @contextlib.asynccontextmanager
     async def _borrow_transport(
@@ -765,6 +773,7 @@ class OutboundGateway:
         key = (id(loop), target.scheme, target.host, target.port)
         evicted_idle: _PooledTransport | None = None
         with self._pool_lock:
+            self._prune_closed_loops_locked()
             entry = self._transports.get(key)
             if entry is not None:
                 self._transports.move_to_end(key)
@@ -780,18 +789,16 @@ class OutboundGateway:
                     if evicted.refcount == 0:
                         evicted_idle = evicted
             entry.refcount += 1
-        if evicted_idle is not None and evicted_idle.loop is loop:
-            with contextlib.suppress(RuntimeError, OSError):
-                await evicted_idle.transport.aclose()
         try:
+            if evicted_idle is not None:
+                await self._close_entry(evicted_idle, current_loop=loop)
             yield entry.transport
         finally:
             with self._pool_lock:
                 entry.refcount -= 1
                 close_now = entry.retired and entry.refcount == 0
-            if close_now and entry.loop is loop:
-                with contextlib.suppress(RuntimeError, OSError):
-                    await entry.transport.aclose()
+            if close_now:
+                await self._close_entry(entry, current_loop=loop)
 
     async def aclose(self) -> None:
         """Close idle per-host HTTP transports on this loop (active ones close on release)."""
@@ -806,9 +813,7 @@ class OutboundGateway:
                     if entry.refcount == 0:
                         to_close.append(entry)
             for entry in to_close:
-                if entry.loop is loop:
-                    with contextlib.suppress(RuntimeError, OSError):
-                        await entry.transport.aclose()
+                await self._close_entry(entry, current_loop=loop)
         finally:
             self.close()
 

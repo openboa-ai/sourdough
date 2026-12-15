@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Final
 
 from cronsim import CronSim, CronSimError
 
+from sourdough.boundary.db import DatabaseError
 from sourdough.kernel.clock import format_utc, parse_utc
 from sourdough.kernel.errors import ConflictError, NotFoundError, SourdoughError, ValidationError
 from sourdough.os.session_ops import (
@@ -276,7 +277,13 @@ class TriggerEvaluator:
                 try:
                     if await self._evaluate_one(trig, now_dt=now_dt, now=now):
                         fired += 1
-                except (SourdoughError, ValueError, OSError, json.JSONDecodeError) as exc:
+                except (
+                    SourdoughError,
+                    DatabaseError,
+                    ValueError,
+                    OSError,
+                    json.JSONDecodeError,
+                ) as exc:
                     self._record_corrupt_trigger_failure(cursor_id, str(exc), now)
             if not trunc:
                 return fired
@@ -302,13 +309,13 @@ class TriggerEvaluator:
         precheck_status: str,
         main_sha: str | None,
         now: str,
-    ) -> bool:
+    ) -> str | None:
         tid = str(trig["trigger_id"])
         aid = str(trig["agent_id"])
         comp = tx.fetchone("SELECT status FROM company WHERE singleton_slot = 1")
         ag = tx.fetchone("SELECT status FROM agents WHERE agent_id = ?", (aid,))
         if comp is None or comp["status"] != "active" or ag is None or ag["status"] != "active":
-            return False
+            return None
         cur_row = tx.fetchone(
             "SELECT enabled, next_fire_at FROM triggers WHERE trigger_id = ?", (tid,)
         )
@@ -317,7 +324,7 @@ class TriggerEvaluator:
             or int(str(cur_row["enabled"])) != 1
             or str(cur_row["next_fire_at"]) > now
         ):
-            return False
+            return None
         if precheck_status in {"overlap_skip", "error"}:
             tx.execute(
                 "UPDATE triggers SET next_fire_at = ?, enabled = ?, updated_at = ? "
@@ -332,7 +339,7 @@ class TriggerEvaluator:
                     reason="Precheck command timed out or errored.",
                     now=now,
                 )
-            return False
+            return None
         open_row = tx.fetchone(
             "SELECT COUNT(*) AS c FROM tasks WHERE trigger_id = ? "
             "AND status IN ('queued','running','waiting_children','blocked_proposal')",
@@ -344,7 +351,7 @@ class TriggerEvaluator:
                 "updated_at = ? WHERE trigger_id = ?",
                 (next_fire, new_enabled, now, tid),
             )
-            return False
+            return None
         tpl = json.loads(str(trig["task_template_json"]))
         if not isinstance(tpl, dict):
             raise ValidationError("invalid_trigger", "task_template_json must be a JSON object.")
@@ -362,6 +369,9 @@ class TriggerEvaluator:
             )
             else 3
         )
+        raw_title = str(tpl.get("title", f"Trigger {tid}")).strip()
+        if not raw_title:
+            raise ValidationError("invalid_trigger", "Trigger task title cannot be blank.")
         task_id = self._company.ids.new_id("task")
         tx.execute(
             "UPDATE triggers SET next_fire_at = ?, last_fired_at = ?, enabled = ?, "
@@ -376,7 +386,7 @@ class TriggerEvaluator:
             mode=mode,
             priority=prio,
             depth=0,
-            title=str(tpl.get("title", f"Trigger {tid}")),
+            title=raw_title,
             instructions=str(tpl.get("instructions", "")),
             base_sha=None if mode == "blind_research" else main_sha,
             now=now,
@@ -390,7 +400,7 @@ class TriggerEvaluator:
             resource_id=tid,
             detail={"task_id": task_id},
         )
-        return True
+        return task_id
 
     async def _evaluate_one(self, trig: dict[str, object], *, now_dt: datetime, now: str) -> bool:
         tid, kind = str(trig["trigger_id"]), str(trig["kind"])
@@ -429,7 +439,7 @@ class TriggerEvaluator:
             if tpl.get("mode", "standard") != "blind_research":
                 main_sha = await asyncio.to_thread(self._company.git_ws.main_sha)
         with self._company.db.write_tx() as tx:
-            return self._enqueue_from_trigger_tx(
+            fired_task_id = self._enqueue_from_trigger_tx(
                 tx,
                 trig=trig,
                 next_fire=next_fire,
@@ -438,6 +448,10 @@ class TriggerEvaluator:
                 main_sha=main_sha,
                 now=now,
             )
+        if fired_task_id is not None:
+            self._company.emit_event("task.created", {"task_id": fired_task_id, "trigger_id": tid})
+            return True
+        return False
 
 
 __all__ = (

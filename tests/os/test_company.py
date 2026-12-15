@@ -230,7 +230,7 @@ async def test_company_lifecycle_briefing_secrets_and_pause(tmp_path: pathlib.Pa
         async def _kill() -> None:
             hook_calls.append("async_kill")
 
-        pem_hdr = "-----BEGIN " + "PRIVATE KEY-----"
+        pem_hdr = "".join(("-----BEGIN ", "PRIVATE KEY-----"))
         paused = await svc.pause_company(
             reason=f"Emergency stop {pem_hdr}\nABCDEF", on_pause_kill=_kill
         )
@@ -298,8 +298,29 @@ async def test_company_lifecycle_briefing_secrets_and_pause(tmp_path: pathlib.Pa
         await asyncio.wait_for(p_task, timeout=2.0)
         await svc.resume_company()
 
+        # Retiring an agent with an unrecovered pending_merge_id MUST fail closed (409).
+        with db.write_tx() as tx:
+            tx.execute("UPDATE tasks SET pending_merge_id = 'mrg_pend' WHERE task_id = ?", (tid,))
+        with pytest.raises(ConflictError):
+            svc.update_agent(lead_id, status="retired")
+        with db.write_tx() as tx:
+            tx.execute("UPDATE tasks SET pending_merge_id = NULL WHERE task_id = ?", (tid,))
+
+        # Presence-driving mutations emit SSE events (`policy_updated`, `finding.*`, `agent.*`).
+        seen_events: list[str] = []
+        svc._on_event = lambda et, _p: seen_events.append(et)
+        svc.update_policy({"daily_budget_micros": 20_000_000})
+        fnd_ev = svc.record_finding(severity="critical", title="SSE fnd", summary="Check")
+        svc.update_finding_status(str(fnd_ev["finding_id"]), "acknowledged")
+
         # Retiring agent disables triggers and cancels queued tasks.
         svc.update_agent(lead_id, status="retired")
+        assert {
+            "company.policy_updated",
+            "finding.recorded",
+            "finding.updated",
+            "agent.updated",
+        }.issubset(set(seen_events))
         with db.read_tx() as tx:
             t_after = tx.fetchone("SELECT status FROM tasks WHERE task_id = ?", (tid,))
             tr_after = tx.fetchone("SELECT enabled FROM triggers WHERE agent_id = ?", (lead_id,))

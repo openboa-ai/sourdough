@@ -74,6 +74,7 @@ class SourdoughRuntime:
 
     async def shutdown(self) -> None:
         """Stop scheduler, drain active sessions and outbound egress, then close pools & DB."""
+        self.event_hub.close_all()
         try:
             try:
                 await self.scheduler.stop()
@@ -159,7 +160,7 @@ def build_runtime(
     control_url: str,
     worker_url: str,
     sandbox_mode: SandboxMode = "auto",
-    oci_image: str = "python:3.14-slim",
+    oci_image: str = "sourdough-agent:local",
     oci_internal_network: str = "sourdough-internal",
     production: bool = False,
     allow_dev_loopback: bool = False,
@@ -325,7 +326,7 @@ async def serve_company(
     worker_host: str = "127.0.0.1",
     worker_port: int = 4311,
     sandbox_mode: SandboxMode = "auto",
-    oci_image: str = "python:3.14-slim",
+    oci_image: str = "sourdough-agent:local",
     oci_internal_network: str = "sourdough-internal",
     production: bool = False,
     allow_dev_loopback: bool = False,
@@ -416,7 +417,7 @@ def add_server_run_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--worker-host", default="127.0.0.1")
     parser.add_argument("--worker-port", type=int, default=4311)
     parser.add_argument("--sandbox", choices=("auto", "oci", "host"), default="auto")
-    parser.add_argument("--oci-image", default="python:3.14-slim")
+    parser.add_argument("--oci-image", default="sourdough-agent:local")
     parser.add_argument("--oci-network", default="sourdough-internal")
     parser.add_argument("--allow-dev-loopback", action="store_true")
     parser.add_argument("--log-level", default="warning")

@@ -238,6 +238,11 @@ def build_briefing(
             "open_critical_findings": counts["open_critical_findings"],
             "stranded_paused_agent_tasks": counts["stranded_paused_agent_tasks"],
             "stranded_budget_agent_tasks": counts["stranded_budget_agent_tasks"],
+            "blocked_tasks": counts["blocked_tasks"],
+            "unknown_external_actions": counts["unknown_external_actions"],
+            "active_tasks": counts["active_tasks"],
+            "pending_fulfillments": counts["pending_fulfillments"],
+            "executing_external_actions": counts["executing_external_actions"],
         },
         "budget": {
             "day_key": day_key,

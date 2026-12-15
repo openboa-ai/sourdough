@@ -1022,6 +1022,49 @@ async def test_mcp_protocol_auth_external_call_and_validation_edge_cases(
         )
         assert stale_res is not None
         assert _as_dict(stale_res["result"])["isError"] is True
+
+        # 8. Standalone McpToolServer registers revoke_all as urgent (0ms) and lowercases
+        #    uppercase 40-char reviewed_sha passed inside evidence.
+        assert mcp.revoke_all in svc._urgent_pause_hooks
+        _seed_running_session(
+            db,
+            task_id="tsk_rev_case",
+            session_id="ses_rev_case",
+            agent_id=peer_id,
+            mode="review",
+            base_sha=base_sha,
+            now=now,
+        )
+        tok_rc = mcp.issue_session_token(
+            session_id="ses_rev_case",
+            task_id="tsk_rev_case",
+            agent_id=peer_id,
+            mode="review",
+            clone_dir=tmp_path,
+        )
+        _, fnd_res = await _rpc(
+            mcp,
+            tok_rc,
+            {
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {
+                    "name": "sourdough_record_finding",
+                    "arguments": {
+                        "severity": "info",
+                        "title": "Case normalized review",
+                        "summary": "Looks good",
+                        "evidence": {"reviewed_sha": "A" * 40, "outcome": "approved"},
+                    },
+                },
+            },
+        )
+        assert fnd_res is not None
+        ev_stored = json.loads(
+            str(_as_dict(_as_dict(fnd_res["result"])["structuredContent"])["evidence_json"])
+        )
+        assert ev_stored["reviewed_sha"] == "a" * 40
     finally:
         srv.shutdown()
         srv.server_close()

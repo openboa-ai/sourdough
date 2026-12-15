@@ -24,7 +24,7 @@ RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && apt-get install -y --no-install-recommends ca-certificates git jq \
     && npm install -g --no-audit --no-fund "@openai/codex@${CODEX_VERSION}" \
     && rm -rf /var/lib/apt/lists/* /tmp/.npm \
-    && useradd --create-home --shell /bin/sh --uid 10002 sandbox \
+    && useradd --create-home --shell /bin/sh --uid 65532 sandbox \
     && mkdir -p /workspace /tmp /run/sourdough \
     && chown -R sandbox:sandbox /workspace /tmp /run/sourdough
 

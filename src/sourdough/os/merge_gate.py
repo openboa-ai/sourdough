@@ -381,14 +381,14 @@ class MergeGate:
         self._audit(
             tx,
             ("agent", agent_id),
-            "proposal.opened",
+            "proposal.created",
             ("proposal", pid),
             {"stop_kind": "authority_expansion", "checked_sha": req.checked_sha},
         )
         return pid
 
     def _emit_prop(self, pid: str, tid: str, sha: str, msg: str) -> MergeGateResult:
-        self._company.emit_event("proposal.opened", {"proposal_id": pid, "task_id": tid})
+        self._company.emit_event("proposal.created", {"proposal_id": pid, "task_id": tid})
         return MergeGateResult("proposal_opened", sha, proposal_id=pid, message=msg)
 
     async def _open_gated_merge_proposal(self, req: _GatedReq, title: str) -> MergeGateResult:
@@ -474,6 +474,10 @@ class MergeGate:
                 req.checked_sha,
                 "No distinct active peer/slot available; opened founder Proposal.",
             )
+        if review_task_id is not None:
+            self._company.emit_event(
+                "task.created", {"task_id": review_task_id, "parent_task_id": req.task_id}
+            )
         return MergeGateResult(
             "review_requested",
             req.checked_sha,
@@ -554,6 +558,24 @@ class MergeGate:
             raise ConflictError("merge_in_flight", "Task has an unrecovered pending merge intent.")
         return None
 
+    def _notify_merged_child_tx(
+        self, tx: SqlTx, *, task_id: str, outcome_text: str, now: str
+    ) -> str | None:
+        child_row = tx.fetchone(
+            "SELECT task_id, parent_task_id, mode, trigger_id FROM tasks WHERE task_id = ?",
+            (task_id,),
+        )
+        if child_row is None:
+            return None
+        if child_row["trigger_id"] is not None:
+            tx.execute(
+                "UPDATE triggers SET consecutive_failures = 0, updated_at = ? WHERE trigger_id = ?",
+                (now, str(child_row["trigger_id"])),
+            )
+        return self._company.notify_parent_task_tx(
+            tx, child_row=child_row, outcome_text=outcome_text, now=now
+        )
+
     def _commit_phase_c_tx(self, req: _PublishReq, merge_id: str, merge_sha: str) -> None:
         now_c = now_utc_str(self._company.clock)
         receipt = json.dumps(
@@ -564,13 +586,19 @@ class MergeGate:
                 "summary": req.summary,
             }
         )
+        woken_parent: str | None = None
         with self._company.db.write_tx() as tx:
-            tx.execute(
+            cur = tx.execute(
                 "UPDATE tasks SET status = 'done', head_sha = ?, rollback_sha = ?, "
                 "pending_merge_id = NULL, merge_receipt_json = ?, completed_at = ?, "
-                "updated_at = ? WHERE task_id = ?",
+                "updated_at = ? WHERE task_id = ? AND status != 'done'",
                 (req.checked_sha, merge_sha, receipt, now_c, now_c, req.task_id),
             )
+            if cur.rowcount == 0:
+                tx.execute(
+                    "UPDATE tasks SET pending_merge_id = NULL, updated_at = ? WHERE task_id = ?",
+                    (now_c, req.task_id),
+                )
             if req.session_id is not None:
                 self._complete_session_tx(tx, now_c, sid=req.session_id)
             if req.proposal_id is not None:
@@ -579,6 +607,10 @@ class MergeGate:
                     "WHERE proposal_id = ? AND status = 'approved'",
                     (req.proposal_id,),
                 )
+            if cur.rowcount == 1:
+                woken_parent = self._notify_merged_child_tx(
+                    tx, task_id=req.task_id, outcome_text=f"merged ({merge_sha[:12]})", now=now_c
+                )
             self._audit(
                 tx,
                 ("system", "merge_gate"),
@@ -586,6 +618,8 @@ class MergeGate:
                 ("task", req.task_id),
                 {"merge_sha": merge_sha, "checked_sha": req.checked_sha},
             )
+        if woken_parent is not None:
+            self._company.emit_event("task.woken", {"task_id": woken_parent})
 
     async def _three_phase_publish(self, req: _PublishReq) -> tuple[MergeGateResult, bool]:
         """3-phase separately committed write-ahead intent + shielded CAS Git merge + completion."""
@@ -888,6 +922,7 @@ class MergeGate:
 
     def _reconcile_one_tx(self, tid: str, mid: str, checked: str, merge_sha: str | None) -> int:
         now = now_utc_str(self._company.clock)
+        woken_parent: str | None = None
         with self._company.db.write_tx() as tx:
             if merge_sha is None:
                 tx.execute(
@@ -898,9 +933,8 @@ class MergeGate:
             receipt = json.dumps(
                 {"merge_id": mid, "merge_sha": merge_sha, "checked_sha": checked, "recovered": True}
             )
-            child_row = tx.fetchone(
-                "SELECT task_id, parent_task_id, mode FROM tasks WHERE task_id = ?", (tid,)
-            )
+            was_row = tx.fetchone("SELECT status FROM tasks WHERE task_id = ?", (tid,))
+            was_done = was_row is not None and was_row["status"] == "done"
             tx.execute(
                 "UPDATE tasks SET status = 'done', rollback_sha = ?, pending_merge_id = NULL, "
                 "merge_receipt_json = COALESCE(merge_receipt_json, ?), "
@@ -914,9 +948,9 @@ class MergeGate:
                 "AND fulfillment_status = 'pending'",
                 (tid,),
             )
-            if child_row is not None:
-                self._company.notify_parent_task_tx(
-                    tx, child_row=child_row, outcome_text="done (recovered merge)", now=now
+            if not was_done:
+                woken_parent = self._notify_merged_child_tx(
+                    tx, task_id=tid, outcome_text="done (recovered merge)", now=now
                 )
             self._audit(
                 tx,
@@ -925,7 +959,9 @@ class MergeGate:
                 ("task", tid),
                 {"merge_id": mid, "merge_sha": merge_sha},
             )
-            return 1
+        if woken_parent is not None:
+            self._company.emit_event("task.woken", {"task_id": woken_parent})
+        return 1
 
     async def reconcile_pending_merges(self) -> int:
         """Converge tasks & approved gated_merge proposals interrupted between Phase B & C."""

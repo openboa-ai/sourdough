@@ -8,17 +8,23 @@ import re
 from collections.abc import Mapping
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Annotated, Final, Literal
+from typing import TYPE_CHECKING, Final
 
 from cronsim import CronSim, CronSimError
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic import ValidationError as PydanticValidationError
 
 from sourdough.kernel.clock import parse_utc
 from sourdough.kernel.errors import InvariantError, ValidationError, format_pydantic_errors
 from sourdough.kernel.ids import SLUG_PATTERN
-from sourdough.kernel.policy import canonical_ascii_host, normalize_http_path
-from sourdough.kernel.types import ActionRisk, CompanyPolicy
+from sourdough.kernel.policy import (
+    auth_injection_to_dict,
+    canonical_ascii_host,
+    has_ascii_ctl,
+    normalize_http_path,
+    parse_auth_injection,
+)
+from sourdough.kernel.types import ActionRisk, BasicAuth, CompanyPolicy, HeaderAuth
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -33,27 +39,12 @@ VALID_TRIGGER_KINDS: Final[frozenset[str]] = frozenset({"cron", "timer"})
 VALID_FINDING_STATUSES: Final[frozenset[str]] = frozenset({"open", "acknowledged", "dismissed"})
 VALID_FINDING_SEVERITIES: Final[frozenset[str]] = frozenset({"info", "warning", "critical"})
 HTTP_METHOD_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Z]{2,16}\Z")
-_HEADER_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,64}\Z")
-_FORBIDDEN_AUTH_HEADERS: Final[frozenset[str]] = frozenset(
-    {
-        "host",
-        "content-length",
-        "transfer-encoding",
-        "connection",
-        "te",
-        "upgrade",
-        "trailer",
-        "proxy-connection",
-        "keep-alive",
-        "expect",
-        "accept-encoding",
-    }
-)
+_MAX_INT64: Final[int] = (1 << 63) - 1
 
 
 def has_ctl(text: str) -> bool:
     """Return True if `text` contains any ASCII control character."""
-    return any(ord(c) < 32 or ord(c) == 127 for c in text)
+    return has_ascii_ctl(text)
 
 
 def scrub_json_value(scrubber: SecretScrubber, value: object) -> object:
@@ -72,10 +63,10 @@ def scrub_json_value(scrubber: SecretScrubber, value: object) -> object:
 class _CompanyPolicyModel(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
 
-    daily_budget_micros: int = Field(default=25_000_000, ge=0)
-    monthly_budget_micros: int = Field(default=500_000_000, ge=0)
-    financial_auto_approve_micros: int = Field(default=0, ge=0)
-    financial_monthly_limit_micros: int = Field(default=0, ge=0)
+    daily_budget_micros: int = Field(default=25_000_000, ge=0, le=_MAX_INT64)
+    monthly_budget_micros: int = Field(default=500_000_000, ge=0, le=_MAX_INT64)
+    financial_auto_approve_micros: int = Field(default=0, ge=0, le=_MAX_INT64)
+    financial_monthly_limit_micros: int = Field(default=0, ge=0, le=_MAX_INT64)
     max_concurrent_sessions: int = Field(default=3, ge=1)
     session_timeout_seconds: int = Field(default=900, ge=10)
     max_submit_attempts_per_session: int = Field(default=5, ge=1)
@@ -92,7 +83,10 @@ class _CompanyPolicyModel(BaseModel):
     )
     @classmethod
     def _coerce_globs(cls, value: object) -> tuple[str, ...]:
-        return validate_glob_sequence(value, "policy_paths")
+        try:
+            return validate_glob_sequence(value, "policy_paths")
+        except ValidationError as exc:
+            raise ValueError(exc.message) from exc
 
 
 def validate_glob_sequence(raw: object, label: str) -> tuple[str, ...]:
@@ -327,24 +321,36 @@ class _OperationRuleModel(BaseModel):
     @field_validator("methods", mode="before")
     @classmethod
     def _check_methods(cls, value: object) -> list[str]:
-        cleaned = validate_str_list(value, "rule.methods", allow_empty=True)
+        try:
+            cleaned = validate_str_list(value, "rule.methods", allow_empty=True)
+        except ValidationError as exc:
+            raise ValueError(exc.message) from exc
+        out: list[str] = []
         for m in cleaned:
-            if not HTTP_METHOD_RE.fullmatch(m.upper()):
+            upper = m.upper()
+            if not HTTP_METHOD_RE.fullmatch(upper):
                 raise ValueError("Invalid HTTP method in rule.methods.")
-        return cleaned
+            out.append(upper)
+        return out
 
     @field_validator("path_globs", mode="before")
     @classmethod
     def _check_path_globs(cls, value: object) -> list[str]:
-        return [
-            validate_connector_path_glob(p)
-            for p in validate_str_list(value, "rule.path_globs", allow_empty=True)
-        ]
+        try:
+            return [
+                validate_connector_path_glob(p)
+                for p in validate_str_list(value, "rule.path_globs", allow_empty=True)
+            ]
+        except ValidationError as exc:
+            raise ValueError(exc.message) from exc
 
     @field_validator("tool_names", mode="before")
     @classmethod
     def _check_tool_names(cls, value: object) -> list[str]:
-        return validate_str_list(value, "rule.tool_names", allow_empty=True)
+        try:
+            return validate_str_list(value, "rule.tool_names", allow_empty=True)
+        except ValidationError as exc:
+            raise ValueError(exc.message) from exc
 
     @field_validator("amount_field")
     @classmethod
@@ -370,73 +376,17 @@ def validate_operation_rules(rules: Sequence[Mapping[str, object]]) -> list[dict
     return out
 
 
-class _BearerAuthModel(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
-    kind: Literal["bearer"]
-
-
-class _BasicAuthModel(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
-    kind: Literal["basic"]
-    username: str
-
-    @field_validator("username")
-    @classmethod
-    def _check_username(cls, value: str) -> str:
-        if not value.strip() or ":" in value or has_ctl(value):
-            raise ValueError("Invalid Basic auth username.")
-        return value
-
-
-class _HeaderAuthModel(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
-    kind: Literal["header"]
-    name: str
-    prefix: str | None = None
-
-    @field_validator("name")
-    @classmethod
-    def _check_name(cls, value: str) -> str:
-        clean = value.strip()
-        if not _HEADER_NAME_RE.fullmatch(clean) or clean.lower() in _FORBIDDEN_AUTH_HEADERS:
-            raise ValueError("Invalid or forbidden auth header name.")
-        return clean
-
-    @field_validator("prefix")
-    @classmethod
-    def _check_prefix(cls, value: str | None) -> str | None:
-        if value is not None and has_ctl(value):
-            raise ValueError("Invalid auth header prefix.")
-        return value
-
-
-_AUTH_INJECTION_ADAPTER: Final[
-    TypeAdapter[_BearerAuthModel | _BasicAuthModel | _HeaderAuthModel]
-] = TypeAdapter(
-    Annotated[_BearerAuthModel | _BasicAuthModel | _HeaderAuthModel, Field(discriminator="kind")]
-)
-
-
 def validate_auth_injection(
     auth: Mapping[str, object] | None, *, has_secret: bool, scrubber: SecretScrubber
 ) -> dict[str, object]:
-    """Validate per-kind connector `auth_injection` config via Pydantic discriminated union."""
+    """Validate per-kind connector `auth_injection` via canonical `kernel/policy.py` parser."""
     if not auth:
         return {}
     if not has_secret:
         raise ValidationError("invalid_auth_injection", "auth_injection requires active secret_id.")
-    try:
-        parsed = _AUTH_INJECTION_ADAPTER.validate_python(dict(auth))
-    except PydanticValidationError as exc:
-        raise ValidationError(
-            "invalid_auth_injection", f"Invalid auth_injection: {format_pydantic_errors(exc)}"
-        ) from exc
-    if isinstance(parsed, _BasicAuthModel) and scrubber.contains_secret(parsed.username):
+    parsed = parse_auth_injection(auth)
+    if isinstance(parsed, BasicAuth) and scrubber.contains_secret(parsed.username):
         raise ValidationError("invalid_auth_injection", "Invalid Basic auth username.")
-    if (
-        isinstance(parsed, _HeaderAuthModel)
-        and parsed.prefix is not None
-        and scrubber.contains_secret(parsed.prefix)
-    ):
+    if isinstance(parsed, HeaderAuth) and parsed.prefix and scrubber.contains_secret(parsed.prefix):
         raise ValidationError("invalid_auth_injection", "Invalid auth header prefix.")
-    return parsed.model_dump(exclude_none=True)
+    return auth_injection_to_dict(parsed)

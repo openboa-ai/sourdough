@@ -114,6 +114,17 @@ def test_validators_cron_timer_connector_and_policy_guards() -> None:
     assert validate_operation_rules([{"action_risk": "read", "methods": (" GET ",)}]) == [
         {"action_risk": "read", "requires_approval": False, "methods": ["GET"]}
     ]
+    assert validate_operation_rules([{"action_risk": "read", "methods": ("get",)}]) == [
+        {"action_risk": "read", "requires_approval": False, "methods": ["GET"]}
+    ]
+    with pytest.raises(ValidationError):
+        validate_auth_injection(
+            {"kind": "header", "name": "X-Auth", "prefix": "토큰 "},
+            has_secret=True,
+            scrubber=scrubber,
+        )
+    with pytest.raises(ValidationError):
+        policy_from_mapping({"daily_budget_micros": 10**25})
 
 
 def test_briefing_presence_and_git_cli_cas_and_check_pinning(tmp_path: pathlib.Path) -> None:
@@ -175,6 +186,11 @@ def test_briefing_presence_and_git_cli_cas_and_check_pinning(tmp_path: pathlib.P
         assert isinstance(totals, dict)
         assert totals["open_findings"] == 56
         assert totals["open_critical_findings"] == 1
+        assert totals["pending_fulfillments"] == 1
+        assert totals["blocked_tasks"] == 0
+        assert totals["unknown_external_actions"] == 0
+        assert totals["active_tasks"] == 0
+        assert totals["executing_external_actions"] == 0
         findings_page1 = brief["open_findings"]
         assert isinstance(findings_page1, list)
         assert len(findings_page1) == 50

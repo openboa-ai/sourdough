@@ -500,11 +500,12 @@ class Scheduler:
         now = now_utc_str(self._company.clock)
         self._revoke_session_tokens(session_id)
         with self._company.db.write_tx() as tx:
+            ses_status = "cancelled" if reason == "cancel" else "interrupted"
             tx.execute(
-                "UPDATE sessions SET status = 'interrupted', finished_at = ?, exit_code = -9, "
+                "UPDATE sessions SET status = ?, finished_at = ?, exit_code = -9, "
                 "cost_basis = 'unknown_killed', summary = ? "
                 "WHERE session_id = ? AND status = 'running'",
-                (now, f"Cancelled before launch ({reason or 'cancel'}).", session_id),
+                (ses_status, now, f"Cancelled before launch ({reason or 'cancel'}).", session_id),
             )
             nxt = "waiting_children" if tk.count_open_children_tx(tx, task_id) > 0 else "queued"
             tx.execute(
@@ -593,6 +594,9 @@ class Scheduler:
             self._active_tasks[sid] = run_task
             self._session_meta[sid] = (tid, aid)
         run_task.add_done_callback(self._on_run_task_done(sid, tid))
+        self._company.emit_event(
+            "session.started", {"session_id": sid, "task_id": tid, "agent_id": aid}
+        )
         return True
 
     async def _prepare_clone_shielded(self, spec: _SessionSpec) -> tuple[pathlib.Path, str]:
@@ -798,11 +802,7 @@ class Scheduler:
         if cur_status == "running":
             return self._settle_still_running_task_tx(tx, ctx, task)
         if cur_status == "done":
-            woken = self._company.notify_parent_task_tx(
-                tx, child_row=task, outcome_text="done", now=ctx.now
-            )
-            self._reset_trigger_failures_tx(tx, task, ctx.now)
-            return "completed", woken
+            return "completed", None
         if cur_status == "cancelled":
             return "cancelled", None
         return ("interrupted" if ctx.result.killed else "completed"), None
