@@ -794,3 +794,30 @@ async def test_worker_oci_staging_path_proxy_url_validation_and_multiline_pem_sc
     joined = "".join(out_buf)
     assert "SUPERSECRETBASE64BODY12345" not in joined
     assert "ok-after" in joined
+
+    # Regression: an unterminated PEM marker redacts persisted logs without dropping usage JSON.
+    unterm_stream = asyncio.StreamReader()
+    usage_line = json.dumps(
+        {"type": "turn.completed", "usage": {"input_tokens": 120, "output_tokens": 30}}
+    )
+    unterm_stream.feed_data(f"explaining {pem_hdr}\n{usage_line}\n".encode())
+    unterm_stream.feed_eof()
+    unterm_buf: list[str] = []
+
+    class _UntermWriter:
+        def write(self, s: str) -> int:
+            unterm_buf.append(s)
+            return len(s)
+
+        def flush(self) -> None:
+            pass
+
+    acc2 = _UsageAccumulator("codex", model="gpt-5.6-luna", rate_cards={})
+    _, stream_scrub2 = _session_scrubbers(SecretScrubber(), c_req)
+    await _stream_process_output(
+        unterm_stream, log_fh=_UntermWriter(), scrub=stream_scrub2, acc=acc2
+    )
+    assert acc2.saw_usage is True
+    assert acc2.input_tokens == 120
+    assert acc2.output_tokens == 30
+    assert "turn.completed" not in "".join(unterm_buf)

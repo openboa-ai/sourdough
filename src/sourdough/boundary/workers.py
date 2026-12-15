@@ -771,8 +771,11 @@ async def _stream_process_output(
 
     def _emit_line(raw: bytes) -> None:
         nonlocal written
-        clean = scrub(raw.decode("utf-8", errors="replace"))
-        acc.ingest_line(clean)
+        decoded = raw.decode("utf-8", errors="replace")
+        # Parse structured usage/cost from the raw line so cross-line PEM log redaction
+        # never swallows subsequent usage JSON events; summary is scrubbed on finalization.
+        acc.ingest_line(decoded)
+        clean = scrub(decoded)
         if written < _MAX_LOG_BYTES:
             line_bytes = (clean + "\n").encode("utf-8")
             rem = _MAX_LOG_BYTES - written
