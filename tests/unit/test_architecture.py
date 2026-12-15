@@ -90,7 +90,9 @@ _BANNED_CLOCK_ENV_PAIRS: frozenset[tuple[str, str]] = frozenset(
         ("os", "getenvb"),
     }
 )
-_MUTABLE_CTOR_NAMES: frozenset[str] = frozenset({"dict", "list", "set"})
+_MUTABLE_CTOR_NAMES: frozenset[str] = frozenset(
+    {"dict", "list", "set", "bytearray", "defaultdict", "deque", "Counter", "OrderedDict"}
+)
 FORBIDDEN_CORE_TERMS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("sqlalchemy", re.compile(r"\bsqlalchemy\b", re.IGNORECASE)),
     ("alembic", re.compile(r"\balembic\b", re.IGNORECASE)),
@@ -366,7 +368,7 @@ def _collect_clock_env_imports(tree: ast.AST) -> tuple[dict[str, str], dict[str,
 
 
 def test_pure_core_no_direct_wall_clock_or_env() -> None:
-    """Keep pure domain cores deterministic by banning wall-clock and `os.environ` reads."""
+    """Keep pure core layers (`domain/`, `company/`) free of wall-clock and `os.environ` reads."""
     violations: list[str] = []
     for py_file in _iter_py_files(SRC_ROOT):
         layer = _layer_of(py_file)
@@ -380,7 +382,7 @@ def test_pure_core_no_direct_wall_clock_or_env() -> None:
                 if (resolved, node.attr) in _BANNED_CLOCK_ENV_PAIRS:
                     violations.append(
                         f"{_rel(py_file)}:{node.lineno}: [Principle #3] direct "
-                        f"`{resolved}.{node.attr}` in pure domain layer "
+                        f"`{resolved}.{node.attr}` in pure core layer `{layer}/` "
                         "-> HOW TO FIX: Inject `Clock` or explicit config."
                     )
             elif (
@@ -395,13 +397,13 @@ def test_pure_core_no_direct_wall_clock_or_env() -> None:
                 ):
                     violations.append(
                         f"{_rel(py_file)}:{node.lineno}: [Principle #3] direct "
-                        f"`datetime.{node.value.attr}.{node.attr}` in pure domain layer "
+                        f"`datetime.{node.value.attr}.{node.attr}` in pure core layer `{layer}/` "
                         "-> HOW TO FIX: Inject `Clock` or explicit config."
                     )
             elif isinstance(node, ast.Name) and node.id in direct_banned:
                 violations.append(
                     f"{_rel(py_file)}:{node.lineno}: [Principle #3] direct "
-                    f"`{direct_banned[node.id]}` in pure domain layer "
+                    f"`{direct_banned[node.id]}` in pure core layer `{layer}/` "
                     "-> HOW TO FIX: Inject `Clock` or explicit config."
                 )
     assert violations == [], "\n".join(violations)
@@ -430,36 +432,87 @@ def test_zero_broad_contextlib_suppress() -> None:
 
 
 def _is_mutable_initializer(value: ast.AST | None) -> bool:
-    if isinstance(value, (ast.List, ast.Set, ast.Dict)):
+    if isinstance(value, (ast.List, ast.Set, ast.Dict, ast.ListComp, ast.SetComp, ast.DictComp)):
         return True
-    return (
-        isinstance(value, ast.Call)
-        and isinstance(value.func, ast.Name)
-        and value.func.id in _MUTABLE_CTOR_NAMES
-    )
+    if isinstance(value, ast.Tuple):
+        return any(_is_mutable_initializer(elt) for elt in value.elts)
+    if isinstance(value, ast.Call):
+        if isinstance(value.func, ast.Name) and value.func.id in _MUTABLE_CTOR_NAMES:
+            return True
+        if (
+            isinstance(value.func, ast.Attribute)
+            and isinstance(value.func.value, ast.Name)
+            and value.func.value.id == "dict"
+            and value.func.attr == "fromkeys"
+        ):
+            return True
+    return False
+
+
+def _assign_target_names(target: ast.AST) -> list[str]:
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return [name for elt in target.elts for name in _assign_target_names(elt)]
+    return []
+
+
+def _find_mutable_module_globals(tree: ast.Module, *, rel_path: str) -> list[str]:
+    violations: list[str] = []
+    for stmt in tree.body:
+        if (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and _is_mutable_initializer(stmt.value)
+        ):
+            violations.append(
+                f"{rel_path}:{stmt.lineno}: [Principle #3] mutable module global "
+                f"'{stmt.target.id}' -> HOW TO FIX: Use `tuple`/`frozenset`/`MappingProxyType` "
+                "or instance state."
+            )
+        elif isinstance(stmt, ast.Assign) and _is_mutable_initializer(stmt.value):
+            violations.extend(
+                f"{rel_path}:{stmt.lineno}: [Principle #3] mutable module global '{name}' "
+                "-> HOW TO FIX: Use `tuple`/`frozenset`/`MappingProxyType` or instance state."
+                for tgt in stmt.targets
+                for name in _assign_target_names(tgt)
+            )
+    return violations
 
 
 def test_zero_mutable_module_globals_in_src() -> None:
-    """Ban mutable module-level global lists/sets/dicts across production packages."""
+    """Ban ALL mutable module-level globals (including UPPERCASE) across `src/sourdough/`."""
     violations: list[str] = []
     for py_file in _iter_py_files(SRC_ROOT):
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        for stmt in tree.body:
-            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-                name = stmt.target.id
-                if _is_mutable_initializer(stmt.value) and not name.isupper():
-                    violations.append(
-                        f"{_rel(py_file)}:{stmt.lineno}: [Principle #3] mutable module global "
-                        f"'{name}' -> HOW TO FIX: Use `tuple`/`frozenset` or instance state."
-                    )
-            elif isinstance(stmt, ast.Assign) and _is_mutable_initializer(stmt.value):
-                violations.extend(
-                    f"{_rel(py_file)}:{stmt.lineno}: [Principle #3] mutable module "
-                    f"global '{tgt.id}' -> HOW TO FIX: Use immutable constant or class."
-                    for tgt in stmt.targets
-                    if isinstance(tgt, ast.Name) and not tgt.id.isupper()
-                )
+        violations.extend(_find_mutable_module_globals(tree, rel_path=_rel(py_file)))
     assert violations == [], "\n".join(violations)
+
+    for bad_code in (
+        "UPPER_MAP = {'a': 1}",
+        "UPPER_LIST: list[int] = [1, 2]",
+        "UPPER_SET = {x for x in (1, 2)}",
+        "UPPER_COMP = [x for x in (1, 2)]",
+        "UPPER_DCOMP = {k: k for k in ('a',)}",
+        "CACHE = dict()",
+        "A, B = [], {}",
+        "BUF = bytearray()",
+        "KEYS = dict.fromkeys(('a', 'b'))",
+        "DD = defaultdict(list)",
+    ):
+        assert _find_mutable_module_globals(ast.parse(bad_code), rel_path="src/sourdough/x.py")
+    assert (
+        _find_mutable_module_globals(
+            ast.parse(
+                "from types import MappingProxyType\n"
+                "OK_TUP = (1, 2)\n"
+                "OK_SET = frozenset({'a'})\n"
+                "OK_MAP = MappingProxyType({'a': 1})\n"
+            ),
+            rel_path="src/sourdough/x.py",
+        )
+        == []
+    )
 
 
 def test_glossary_and_schema_parity() -> None:
@@ -798,4 +851,137 @@ def test_subprocess_guard_catches_violations() -> None:
             in_platform=True,
         )
         == []
+    )
+
+
+MAX_SRC_MODULE_LINES: int = 550
+
+# Explicit Deep Module size ceilings for cohesive security/state-machine modules (> 550 LOC).
+# Any file shrinking to <= MAX_SRC_MODULE_LINES must be removed from this registry.
+DEEP_MODULE_EXCEPTIONS: dict[str, tuple[int, str]] = {
+    "src/sourdough/platform/egress.py": (
+        1130,
+        "DNS-pinned SSRF HTTP/MCP outbound gateway and TLS SNI transport seam",
+    ),
+    "src/sourdough/company/scheduler.py": (
+        1015,
+        "Concurrent session dispatcher, live budget kill, and crash convergence",
+    ),
+    "src/sourdough/company/merge_gate.py": (
+        990,
+        "Host-staged Git isolation, standing checks, and atomic CAS merge/undo",
+    ),
+    "src/sourdough/company/outbound.py": (
+        935,
+        "Idempotent external action state machine and financial budget reservation",
+    ),
+    "src/sourdough/company/proposals.py": (
+        860,
+        "Deterministic 4 Human Stops resolution and fulfillment state machine",
+    ),
+    "src/sourdough/company/company.py": (
+        850,
+        "Company lifecycle, agents, findings, and serialized 0ms pause authority",
+    ),
+    "src/sourdough/platform/containment.py": (
+        830,
+        "Fail-closed OCI container and host OS sandbox provider implementations",
+    ),
+    "src/sourdough/platform/llm_proxy.py": (
+        830,
+        "Allowlisted BYOK inference proxy with streaming usage metering and 0ms revoke",
+    ),
+    "src/sourdough/company/mcp_tools.py": (
+        780,
+        "Streamable HTTP MCP server exposing the 7 Company OS worker tools",
+    ),
+    "src/sourdough/platform/git_cli.py": (
+        760,
+        "Standard git CLI bare workspace, standalone clones, and atomic CAS refs",
+    ),
+    "src/sourdough/platform/llm_codec.py": (
+        665,
+        "Pure SSE/JSON provider codecs, rate cards, and exact integer cost math",
+    ),
+    "src/sourdough/platform/harness_cli.py": (
+        660,
+        "Pure frontier CLI argv/env builders and JSONL event parsers",
+    ),
+    "src/sourdough/domain/policy.py": (
+        605,
+        "Pure path normalization, protected-path classification, and policy rules",
+    ),
+    "src/sourdough/company/triggers.py": (
+        570,
+        "Calendar-aware $0-idle trigger creation, prechecks, and circuit breaker",
+    ),
+    "src/sourdough/company/tasks.py": (
+        565,
+        "Single-owner task lifecycle, child spawning, steering, cancellation, and parent wakeups",
+    ),
+}
+
+
+def _check_module_size_bounds(
+    line_counts: dict[str, int],
+    *,
+    max_lines: int,
+    exceptions: dict[str, tuple[int, str]],
+) -> list[str]:
+    violations: list[str] = []
+    for rel_path, count in sorted(line_counts.items()):
+        if count <= max_lines:
+            continue
+        entry = exceptions.get(rel_path)
+        if entry is None:
+            violations.append(
+                f"{rel_path}:1: [Principle #1] module has {count} lines (> {max_lines}) "
+                "-> HOW TO FIX: Split into cohesive modules or register a justified Deep Module "
+                "ceiling in `DEEP_MODULE_EXCEPTIONS`."
+            )
+            continue
+        ceiling, rationale = entry
+        if not rationale.strip():
+            violations.append(
+                f"{rel_path}:1: [Principle #1] empty rationale in `DEEP_MODULE_EXCEPTIONS`."
+            )
+        if count > ceiling:
+            violations.append(
+                f"{rel_path}:1: [Principle #1] Deep Module grew to {count} lines "
+                f"(> ceiling {ceiling}) -> HOW TO FIX: Subtract or extract cohesive seam."
+            )
+    for rel_path in sorted(exceptions):
+        actual = line_counts.get(rel_path)
+        if actual is None:
+            violations.append(
+                f"{rel_path}:1: [Principle #1] stale `DEEP_MODULE_EXCEPTIONS` entry "
+                "(file no longer exists)."
+            )
+        elif actual <= max_lines:
+            violations.append(
+                f"{rel_path}:1: [Principle #1] stale `DEEP_MODULE_EXCEPTIONS` entry "
+                f"({actual} <= {max_lines} lines) -> HOW TO FIX: Remove from exceptions table."
+            )
+    return violations
+
+
+def test_deep_module_size_bounds() -> None:
+    """Enforce bounded module size with explicit, non-stale Deep Module exceptions."""
+    line_counts = {
+        _rel(py_file): len(py_file.read_text(encoding="utf-8").splitlines())
+        for py_file in _iter_py_files(SRC_ROOT)
+    }
+    violations = _check_module_size_bounds(
+        line_counts, max_lines=MAX_SRC_MODULE_LINES, exceptions=DEEP_MODULE_EXCEPTIONS
+    )
+    assert violations == [], "\n".join(violations)
+
+    # Self-test unregistered bloat, ceiling breach, stale shrinking entry, and valid exception.
+    ex = {"src/sourdough/a.py": (700, "Cohesive state machine")}
+    assert _check_module_size_bounds({"src/sourdough/b.py": 551}, max_lines=550, exceptions={})
+    assert _check_module_size_bounds({"src/sourdough/a.py": 701}, max_lines=550, exceptions=ex)
+    assert _check_module_size_bounds({"src/sourdough/a.py": 550}, max_lines=550, exceptions=ex)
+    assert _check_module_size_bounds({}, max_lines=550, exceptions=ex)
+    assert (
+        _check_module_size_bounds({"src/sourdough/a.py": 700}, max_lines=550, exceptions=ex) == []
     )

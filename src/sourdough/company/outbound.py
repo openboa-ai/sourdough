@@ -9,7 +9,11 @@ import threading
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, Literal
 
-from sourdough.company.validators import has_ctl, scrub_json_value
+from sourdough.company.validators import (
+    has_ctl,
+    require_running_worker_tx,
+    scrub_json_value,
+)
 from sourdough.domain.clock import format_utc, now_utc_str, utc_month_key
 from sourdough.domain.errors import (
     ConflictError,
@@ -164,12 +168,12 @@ def release_financial_window(
 
 def unblock_task_if_no_open_proposals_tx(tx: SqlTx, *, task_id: str, now: str) -> bool:
     """Transition `blocked_proposal -> queued` ONLY when zero pending proposals/fulfillments."""
-    row = tx.fetchone(
-        "SELECT COUNT(*) AS c FROM proposals WHERE task_id = ? "
+    open_cnt = tx.fetch_int(
+        "SELECT COUNT(*) FROM proposals WHERE task_id = ? "
         "AND (status = 'pending' OR fulfillment_status = 'pending')",
         (task_id,),
     )
-    if row is not None and int(str(row["c"])) > 0:
+    if open_cnt > 0:
         return False
     cur = tx.execute(
         "UPDATE tasks SET status = 'queued', updated_at = ? "
@@ -177,6 +181,24 @@ def unblock_task_if_no_open_proposals_tx(tx: SqlTx, *, task_id: str, now: str) -
         (now, task_id),
     )
     return cur.rowcount == 1
+
+
+def assert_no_unknown_blocking_actions_tx(
+    tx: SqlTx, *, task_id: str, connector_id: str, action_risk: str
+) -> None:
+    """Block financial/write dispatch while an `unknown` reconciliation remains unresolved."""
+    if action_risk == "financial" and tx.fetchone(
+        "SELECT 1 FROM external_actions "
+        "WHERE connector_id = ? AND action_risk = 'financial' AND status = 'unknown' LIMIT 1",
+        (connector_id,),
+    ):
+        raise ConflictError("unknown_action_pending", "Reconcile unknown financial first.")
+    if action_risk in {"external_write", "financial"} and tx.fetchone(
+        "SELECT 1 FROM external_actions "
+        "WHERE task_id = ? AND connector_id = ? AND status = 'unknown' LIMIT 1",
+        (task_id, connector_id),
+    ):
+        raise ConflictError("unknown_action_pending", "Reconcile unknown action first.")
 
 
 def upsert_unknown_reconciliation_proposal_tx(
@@ -447,35 +469,6 @@ class OutboundExecutor:
             "reconcile_proposal_id": reconcile_prop_id,
         }
 
-    def _validate_running_caller_tx(
-        self, tx: SqlTx, *, session_id: str, task_id: str, agent_id: str
-    ) -> None:
-        ag = tx.fetchone("SELECT status FROM agents WHERE agent_id = ?", (agent_id,))
-        if ag is None:
-            raise NotFoundError("agent_not_found", f"Agent not found: {agent_id}")
-        if str(ag["status"]) != "active":
-            raise ConflictError("agent_not_active", "Paused or retired agents cannot call egress.")
-        task = tx.fetchone("SELECT agent_id, mode, status FROM tasks WHERE task_id = ?", (task_id,))
-        if task is None:
-            raise NotFoundError("task_not_found", f"Task not found: {task_id}")
-        if str(task["mode"]) == "review":
-            raise ForbiddenError("review_egress_forbidden", "Review tasks cannot call connectors.")
-        if task["status"] != "running" or str(task["agent_id"]) != agent_id:
-            raise ConflictError("task_not_running", "Only the owning running task may call.")
-        ses = tx.fetchone(
-            "SELECT task_id, agent_id, mode, status FROM sessions WHERE session_id = ?",
-            (session_id,),
-        )
-        if (
-            ses is None
-            or ses["status"] != "running"
-            or str(ses["task_id"]) != task_id
-            or str(ses["agent_id"]) != agent_id
-        ):
-            raise ConflictError("session_not_running", "Session is not actively running.")
-        if str(ses["mode"]) == "review":
-            raise ForbiddenError("review_egress_forbidden", "Review sessions cannot call egress.")
-
     def _validate_caller_and_connector(
         self,
         tx: SqlTx,
@@ -488,8 +481,13 @@ class OutboundExecutor:
         method: str,
         path: str,
     ) -> tuple[dict[str, object], str, str]:
-        self._validate_running_caller_tx(
-            tx, session_id=session_id, task_id=task_id, agent_id=agent_id
+        require_running_worker_tx(
+            tx,
+            session_id=session_id,
+            task_id=task_id,
+            agent_id=agent_id,
+            forbid_review=True,
+            missing_as_not_found=True,
         )
         conn = tx.fetchone(
             "SELECT * FROM connectors WHERE slug = ? AND enabled = 1", (connector_slug.strip(),)
@@ -600,6 +598,34 @@ class OutboundExecutor:
         )
         return {"status": "held_for_approval", "external_action_id": ext_id, "proposal_id": prop_id}
 
+    def _replay_idempotent_tx(
+        self, tx: SqlTx, *, idem_key: str, req_sha: str, amount: int | None
+    ) -> dict[str, object] | None:
+        existing = tx.fetchone(
+            "SELECT * FROM external_actions WHERE idempotency_key = ?", (idem_key,)
+        )
+        if existing is None:
+            return None
+        if str(existing["request_sha256"]) != req_sha or existing["amount_micros"] != amount:
+            raise ConflictError("idempotency_conflict", "Idempotency payload mismatch.")
+        ex_status = str(existing["status"])
+        replay_body: dict[str, object] = {
+            "status": "held_for_approval" if ex_status == "held" else ex_status,
+            "external_action_id": str(existing["external_action_id"]),
+            "status_code": existing["response_status"],
+            "response_summary": json.loads(str(existing["response_summary_json"])),
+            "deduplicated": True,
+        }
+        if ex_status == "held":
+            prop = tx.fetchone(
+                "SELECT proposal_id FROM proposals WHERE external_action_id = ? "
+                "AND status = 'pending' ORDER BY created_at DESC LIMIT 1",
+                (str(existing["external_action_id"]),),
+            )
+            if prop is not None:
+                replay_body["proposal_id"] = str(prop["proposal_id"])
+        return replay_body
+
     def _prepare_outbound_tx(
         self,
         *,
@@ -652,53 +678,14 @@ class OutboundExecutor:
                 claimed_amount_micros=claimed_amount_micros,
             )
             idem_key = compute_task_idempotency_key(task_id, connector_id, clean_cid)
-            existing = tx.fetchone(
-                "SELECT * FROM external_actions WHERE idempotency_key = ?", (idem_key,)
+            replay = self._replay_idempotent_tx(
+                tx, idem_key=idem_key, req_sha=req_sha, amount=amount
             )
-            if existing is not None:
-                if (
-                    str(existing["request_sha256"]) != req_sha
-                    or existing["amount_micros"] != amount
-                ):
-                    raise ConflictError("idempotency_conflict", "Idempotency payload mismatch.")
-                ex_status = str(existing["status"])
-                replay_body: dict[str, object] = {
-                    "status": "held_for_approval" if ex_status == "held" else ex_status,
-                    "external_action_id": str(existing["external_action_id"]),
-                    "status_code": existing["response_status"],
-                    "response_summary": json.loads(str(existing["response_summary_json"])),
-                    "deduplicated": True,
-                }
-                if ex_status == "held":
-                    prop = tx.fetchone(
-                        "SELECT proposal_id FROM proposals WHERE external_action_id = ? "
-                        "AND status = 'pending' ORDER BY created_at DESC LIMIT 1",
-                        (str(existing["external_action_id"]),),
-                    )
-                    if prop is not None:
-                        replay_body["proposal_id"] = str(prop["proposal_id"])
-                return (
-                    replay_body,
-                    company_id,
-                    "",
-                    conn,
-                    eff_method,
-                    eff_path,
-                    None,
-                )
-            if risk == "financial" and tx.fetchone(
-                "SELECT 1 FROM external_actions "
-                "WHERE connector_id = ? AND action_risk = 'financial' AND status = 'unknown' "
-                "LIMIT 1",
-                (connector_id,),
-            ):
-                raise ConflictError("unknown_action_pending", "Reconcile unknown financial first.")
-            if risk in {"external_write", "financial"} and tx.fetchone(
-                "SELECT 1 FROM external_actions "
-                "WHERE task_id = ? AND connector_id = ? AND status = 'unknown' LIMIT 1",
-                (task_id, connector_id),
-            ):
-                raise ConflictError("unknown_action_pending", "Reconcile unknown action first.")
+            if replay is not None:
+                return replay, company_id, "", conn, eff_method, eff_path, None
+            assert_no_unknown_blocking_actions_tx(
+                tx, task_id=task_id, connector_id=connector_id, action_risk=risk
+            )
             ev = evaluate_external_action_policy(
                 action_risk=risk,
                 requires_approval=req_app,

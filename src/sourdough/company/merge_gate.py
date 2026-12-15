@@ -9,13 +9,14 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal
 
 from sourdough.company.tasks import insert_task_tx
+from sourdough.company.validators import await_shielded, count_open_children_tx
 from sourdough.domain import policy as kp
 from sourdough.domain.clock import now_utc_str
 from sourdough.domain.errors import ConflictError, InvariantError, NotFoundError, ValidationError
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Coroutine, Sequence
+    from collections.abc import Sequence
 
     from sourdough.company.company import CompanyService
     from sourdough.domain.ports import SandboxProvider
@@ -140,12 +141,7 @@ class MergeGate:
         sess = tx.fetchone("SELECT * FROM sessions WHERE session_id = ?", (session_id,))
         if sess is None or sess["status"] != "running" or sess["task_id"] != task_id:
             raise ConflictError("session_not_running", "Session is not active for this task.")
-        open_kids = tx.fetchone(
-            "SELECT COUNT(*) AS c FROM tasks WHERE parent_task_id = ? "
-            "AND status NOT IN ('done', 'failed', 'cancelled')",
-            (task_id,),
-        )
-        if open_kids is not None and int(str(open_kids["c"])) > 0:
+        if count_open_children_tx(tx, task_id) > 0:
             return MergeGateResult(
                 status="unresolved_children",
                 message="Cannot submit while child tasks are still active.",
@@ -419,10 +415,9 @@ class MergeGate:
                 policy, task, _, _ = guarded
                 agent_id = str(task["agent_id"])
                 depth, priority = int(str(task["depth"])), int(str(task["priority"]))
-                kids = tx.fetchone(
-                    "SELECT COUNT(*) AS c FROM tasks WHERE parent_task_id = ?", (req.task_id,)
+                kid_cnt = tx.fetch_int(
+                    "SELECT COUNT(*) FROM tasks WHERE parent_task_id = ?", (req.task_id,)
                 )
-                kid_cnt = int(str(kids["c"])) if kids is not None else 0
                 peer = tx.fetchone(
                     "SELECT agent_id FROM agents WHERE status = 'active' AND agent_id != ? "
                     "ORDER BY created_at ASC LIMIT 1",
@@ -484,15 +479,6 @@ class MergeGate:
             review_task_id=review_task_id,
             message="Spawned clean-room peer review task.",
         )
-
-    async def _await_shielded[T](self, coro: Coroutine[object, object, T]) -> tuple[T, bool]:
-        task, cancelled = asyncio.create_task(coro), False
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                cancelled = True
-        return task.result(), cancelled
 
     def _revalidate_live_path_gates_tx(
         self,
@@ -635,7 +621,7 @@ class MergeGate:
                 if early is not None:
                     return early, False
             try:
-                merge_sha, caller_cancelled = await self._await_shielded(
+                merge_sha, caller_cancelled = await await_shielded(
                     asyncio.to_thread(
                         self._company.git_ws.merge_into_main,
                         checked_sha=req.checked_sha,
@@ -893,7 +879,7 @@ class MergeGate:
                 revert_sha = existing_rev
             else:
                 main_sha = await asyncio.to_thread(gws.main_sha)
-                revert_sha, caller_cancelled = await self._await_shielded(
+                revert_sha, caller_cancelled = await await_shielded(
                     asyncio.to_thread(
                         gws.revert_merge_commit,
                         merge_sha=rollback_sha,

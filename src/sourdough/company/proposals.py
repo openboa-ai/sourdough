@@ -7,12 +7,17 @@ from typing import TYPE_CHECKING, Final, Literal
 
 from sourdough.company.outbound import (
     OutboundExecutor,
+    assert_no_unknown_blocking_actions_tx,
     debit_financial_window,
     release_financial_window,
     unblock_task_if_no_open_proposals_tx,
     upsert_unknown_reconciliation_proposal_tx,
 )
-from sourdough.company.validators import require_row, validate_page_bounds
+from sourdough.company.validators import (
+    require_row,
+    require_running_worker_tx,
+    validate_page_bounds,
+)
 from sourdough.domain.clock import format_utc, now_utc_str, utc_month_key
 from sourdough.domain.errors import (
     ConflictError,
@@ -29,7 +34,6 @@ if TYPE_CHECKING:
     from sourdough.company.company import CompanyService
     from sourdough.company.merge_gate import MergeGate
     from sourdough.platform.db import SqlTx
-    from sourdough.platform.egress import OutboundGateway
 
 ProposalAction = Literal["approve", "steer", "reject", "reconcile"]
 ReconcileOutcome = Literal["succeeded", "failed"]
@@ -47,16 +51,12 @@ class ProposalService:
         *,
         company: CompanyService,
         merge_gate: MergeGate,
-        egress: OutboundGateway,
+        outbound: OutboundExecutor,
     ) -> None:
-        """Bind `CompanyService`, `MergeGate`, and `OutboundGateway`."""
+        """Bind `CompanyService`, `MergeGate`, and `OutboundExecutor`."""
         self._company = company
         self._merge_gate = merge_gate
-        self._outbound = OutboundExecutor(company=company, egress=egress)
-
-    async def cancel_and_drain_inflight_egress(self) -> int:
-        """Cancel all active outbound gateway tasks and await fail-closed settlement."""
-        return await self._outbound.cancel_and_drain_inflight_egress()
+        self._outbound = outbound
 
     def list_proposals(
         self, *, status: str | None = None, limit: int = 200, offset: int = 0
@@ -109,36 +109,6 @@ class ProposalService:
             )
         return {"external_actions": rows, "truncated": truncated, "limit": lim, "offset": off}
 
-    async def execute_outbound_action(
-        self,
-        *,
-        session_id: str,
-        task_id: str,
-        agent_id: str,
-        connector_slug: str,
-        client_call_id: str,
-        method: str = "POST",
-        path: str = "/",
-        tool_name: str | None = None,
-        body: object | None = None,
-        arguments: Mapping[str, object] | None = None,
-        claimed_amount_micros: int | None = None,
-    ) -> dict[str, object]:
-        """Classify, gate, reserve, and dispatch one server-controlled outbound call."""
-        return await self._outbound.execute_outbound_action(
-            session_id=session_id,
-            task_id=task_id,
-            agent_id=agent_id,
-            connector_slug=connector_slug,
-            client_call_id=client_call_id,
-            method=method,
-            path=path,
-            tool_name=tool_name,
-            body=body,
-            arguments=arguments,
-            claimed_amount_micros=claimed_amount_micros,
-        )
-
     def request_decision(
         self,
         *,
@@ -161,29 +131,13 @@ class ProposalService:
         prop_id, now = self._company.ids.new_id("proposal"), now_utc_str(self._company.clock)
         with self._company.db.write_tx() as tx:
             self._company.require_active_company(tx)
-            ag = tx.fetchone("SELECT status FROM agents WHERE agent_id = ?", (agent_id,))
-            if ag is None:
-                raise NotFoundError("agent_not_found", f"Agent not found: {agent_id}")
-            if str(ag["status"]) != "active":
-                raise ConflictError("agent_not_active", "Inactive agents cannot escalate.")
-            task = tx.fetchone("SELECT agent_id, status FROM tasks WHERE task_id = ?", (task_id,))
-            if task is None:
-                raise NotFoundError("task_not_found", f"Task not found: {task_id}")
-            if task["status"] != "running" or str(task["agent_id"]) != agent_id:
-                raise ConflictError(
-                    "task_not_running", "Only the owning running task can escalate."
-                )
-            ses = tx.fetchone(
-                "SELECT task_id, agent_id, status FROM sessions WHERE session_id = ?",
-                (session_id,),
+            require_running_worker_tx(
+                tx,
+                session_id=session_id,
+                task_id=task_id,
+                agent_id=agent_id,
+                missing_as_not_found=True,
             )
-            if (
-                ses is None
-                or ses["status"] != "running"
-                or str(ses["task_id"]) != task_id
-                or str(ses["agent_id"]) != agent_id
-            ):
-                raise ConflictError("session_not_running", "Session is not actively running.")
             tx.execute(
                 "INSERT INTO proposals (proposal_id, task_id, session_id, agent_id, "
                 "external_action_id, stop_kind, action_kind, title, summary, base_main_sha, "
@@ -561,19 +515,9 @@ class ProposalService:
                 raise ConflictError("action_not_held", "External action is no longer held.")
             risk = str(ext_row["action_risk"])
             connector_id = str(ext_row["connector_id"])
-            if risk == "financial" and tx.fetchone(
-                "SELECT 1 FROM external_actions "
-                "WHERE connector_id = ? AND action_risk = 'financial' AND status = 'unknown' "
-                "LIMIT 1",
-                (connector_id,),
-            ):
-                raise ConflictError("unknown_action_pending", "Reconcile unknown financial first.")
-            if risk in {"external_write", "financial"} and tx.fetchone(
-                "SELECT 1 FROM external_actions "
-                "WHERE task_id = ? AND connector_id = ? AND status = 'unknown' LIMIT 1",
-                (task_id, connector_id),
-            ):
-                raise ConflictError("unknown_action_pending", "Reconcile unknown action first.")
+            assert_no_unknown_blocking_actions_tx(
+                tx, task_id=task_id, connector_id=connector_id, action_risk=risk
+            )
             conn = tx.fetchone(
                 "SELECT * FROM connectors WHERE connector_id = ? AND enabled = 1",
                 (str(ext_row["connector_id"]),),

@@ -203,7 +203,6 @@ class ResolveProposalRequest(_StrictRequest):
     action: ProposalAction
     expected_payload_sha256: str
     resolution_note: str | None = None
-    note: str | None = None
     reconcile_outcome: ReconcileOutcome | None = None
 
     @field_validator("action", "reconcile_outcome", mode="before")

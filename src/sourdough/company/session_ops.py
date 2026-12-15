@@ -6,46 +6,45 @@ import asyncio
 import contextlib
 import json
 import shutil
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol
 
+from sourdough.company.validators import CRASH_COST_BASIS_SQL
 from sourdough.domain.errors import InvariantError, NotFoundError, SourdoughError
 from sourdough.domain.policy import evaluate_operating_budget
 
 if TYPE_CHECKING:
     import pathlib
+    from collections.abc import Mapping
 
     from sourdough.company.company import CompanyService
     from sourdough.domain.types import CompanyPolicy, TaskMode
     from sourdough.platform.db import ReadSqlTx, SqlTx
 
-CRASH_COST_BASIS_SQL: Final[str] = (
-    "CASE WHEN cost_micros IS NULL THEN 'unknown_killed' "
-    "WHEN cost_basis = 'exact_proxy' THEN 'partial_proxy' "
-    "WHEN cost_basis = 'harness_reported' THEN 'unknown_killed' "
-    "ELSE cost_basis END"
+MODE_TOOLS: Final[Mapping[TaskMode, tuple[str, ...]]] = MappingProxyType(
+    {
+        "standard": (
+            "sourdough_submit",
+            "sourdough_external_call",
+            "sourdough_request_decision",
+            "sourdough_spawn_task",
+            "sourdough_record_finding",
+            "sourdough_schedule_trigger",
+            "sourdough_company_state",
+        ),
+        "review": (
+            "sourdough_request_decision",
+            "sourdough_record_finding",
+            "sourdough_company_state",
+        ),
+        "blind_research": (
+            "sourdough_external_call",
+            "sourdough_request_decision",
+            "sourdough_record_finding",
+            "sourdough_company_state",
+        ),
+    }
 )
-MODE_TOOLS: Final[dict[TaskMode, tuple[str, ...]]] = {
-    "standard": (
-        "sourdough_submit",
-        "sourdough_external_call",
-        "sourdough_request_decision",
-        "sourdough_spawn_task",
-        "sourdough_record_finding",
-        "sourdough_schedule_trigger",
-        "sourdough_company_state",
-    ),
-    "review": (
-        "sourdough_request_decision",
-        "sourdough_record_finding",
-        "sourdough_company_state",
-    ),
-    "blind_research": (
-        "sourdough_external_call",
-        "sourdough_request_decision",
-        "sourdough_record_finding",
-        "sourdough_company_state",
-    ),
-}
 
 
 class McpSessionRegistry(Protocol):
@@ -163,12 +162,11 @@ def increment_budget_windows_tx(
 
 
 def _read_spent_micros(tx: ReadSqlTx, window_kind: str, scope_ref: str, window_key: str) -> int:
-    row = tx.fetchone(
+    return tx.fetch_int(
         "SELECT spent_micros FROM budget_windows "
         "WHERE window_kind = ? AND scope_ref = ? AND window_key = ?",
         (window_kind, scope_ref, window_key),
     )
-    return int(str(row["spent_micros"])) if row is not None else 0
 
 
 def budget_exhaustion_reason_tx(
@@ -181,8 +179,9 @@ def budget_exhaustion_reason_tx(
     month_key: str,
 ) -> tuple[str, str] | None:
     """Evaluate operating budgets via `evaluate_operating_budget`, returning `(dedup, reason)`."""
-    ag = tx.fetchone("SELECT daily_budget_micros FROM agents WHERE agent_id = ?", (agent_id,))
-    ag_limit = int(str(ag["daily_budget_micros"])) if ag is not None else 0
+    ag_limit = tx.fetch_int(
+        "SELECT daily_budget_micros FROM agents WHERE agent_id = ?", (agent_id,)
+    )
     c_day = _read_spent_micros(tx, "company_daily", company_id, day_key)
     c_mon = _read_spent_micros(tx, "company_monthly", company_id, month_key)
     a_day = _read_spent_micros(tx, "agent_daily", agent_id, day_key)

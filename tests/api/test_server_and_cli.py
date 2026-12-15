@@ -136,7 +136,7 @@ async def test_runtime_shutdown_drains_inflight_egress_before_closing_db(
         )
         ag = rt.company.create_agent(slug="ops", name="Ops", harness="scripted", model="m")
         aid = str(ag["agent_id"])
-        rt.company.create_connector(
+        rt.connectors.create_connector(
             slug="slow",
             kind="http",
             base_url=f"http://127.0.0.1:{port}",
@@ -169,7 +169,7 @@ async def test_runtime_shutdown_drains_inflight_egress_before_closing_db(
                 (aid, now),
             )
         call_task = asyncio.create_task(
-            rt.proposals.execute_outbound_action(
+            rt.outbound.execute_outbound_action(
                 session_id="ses_d",
                 task_id="tsk_d",
                 agent_id=aid,

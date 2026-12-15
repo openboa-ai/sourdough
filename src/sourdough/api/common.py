@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import math
 import re
 import threading
 import urllib.parse
@@ -16,7 +15,12 @@ from pydantic import BaseModel
 from pydantic import ValidationError as PydanticValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from sourdough.company.validators import scrub_json_value
+from sourdough.company.validators import (
+    MAX_JSON_DEPTH,
+    check_json_depth,
+    parse_finite_json,
+    scrub_json_value,
+)
 from sourdough.domain.errors import (
     AuthError,
     PayloadTooLargeError,
@@ -40,7 +44,6 @@ if TYPE_CHECKING:
     from sourdough.platform.secrets import SecretScrubber
 
 MAX_CONTROL_BODY_BYTES: Final[int] = 4 * 1024 * 1024
-MAX_JSON_DEPTH: Final[int] = 64
 MAX_PAGINATION_OFFSET: Final[int] = 100_000
 MAX_SSE_SUBSCRIBERS: Final[int] = 64
 SSE_QUEUE_SIZE: Final[int] = 256
@@ -49,32 +52,8 @@ _SSE_EVENT_CLEAN_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9._:-]+")
 _LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
-def _reject_non_finite(token: str) -> object:
-    raise ValueError(f"Non-finite JSON constant rejected: {token!r}")
-
-
-def _parse_finite_float(raw: str) -> float:
-    val = float(raw)
-    if not math.isfinite(val):
-        raise ValueError(f"Non-finite float literal rejected: {raw!r}")
-    return val
-
-
 def _has_unsafe_header_chars(raw: str) -> bool:
     return any(ord(c) < 32 or ord(c) >= 127 or c.isspace() for c in raw)
-
-
-def check_json_depth(value: object, *, max_depth: int = MAX_JSON_DEPTH) -> None:
-    """Iteratively reject JSON payloads nested deeper than `max_depth`."""
-    stack: list[tuple[object, int]] = [(value, 1)]
-    while stack:
-        cur, depth = stack.pop()
-        if depth > max_depth:
-            raise ValueError(f"JSON nesting depth exceeds {max_depth}.")
-        if isinstance(cur, dict):
-            stack.extend((v, depth + 1) for v in cur.values())
-        elif isinstance(cur, list):
-            stack.extend((item, depth + 1) for item in cur)
 
 
 async def read_bounded_body(request: Request, *, max_bytes: int) -> bytes:
@@ -116,12 +95,7 @@ async def read_json_obj(request: Request, *, allow_empty: bool = False) -> dict[
             "invalid_json", "Expected non-empty JSON object body.", http_status=400
         )
     try:
-        parsed = json.loads(
-            raw.decode("utf-8"),
-            parse_constant=_reject_non_finite,
-            parse_float=_parse_finite_float,
-        )
-        check_json_depth(parsed)
+        parsed = parse_finite_json(raw)
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as exc:
         raise ValidationError(
             "invalid_json", f"Invalid finite JSON body: {exc}", http_status=400

@@ -11,7 +11,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from sourdough.company.briefing import build_briefing
 from sourdough.company.company import CompanyService
+from sourdough.company.connectors import ConnectorRegistry
 from sourdough.company.outbound import OutboundExecutor
 from sourdough.domain.clock import FixedClock, now_utc_str
 from sourdough.domain.errors import PolicyDeniedError, ValidationError
@@ -92,8 +94,9 @@ async def test_outbound_executor_idempotency_financial_stop_unknown_and_pause(
         )
         ag = svc.create_agent(slug="trader", name="Trader", harness="scripted", model="test-model")
         aid = str(ag["agent_id"])
-        sec = svc.set_secret(slug="broker-key", scope="connector", plaintext=secret_tok)
-        svc.create_connector(
+        connectors = ConnectorRegistry(company=svc)
+        sec = connectors.set_secret(slug="broker-key", scope="connector", plaintext=secret_tok)
+        connectors.create_connector(
             slug="broker",
             kind="http",
             base_url=f"http://127.0.0.1:{srv.port}",
@@ -209,7 +212,7 @@ async def test_outbound_executor_idempotency_financial_stop_unknown_and_pause(
             body={"amount_micros": 250_000},
         )
         assert unk["status"] == "unknown"
-        assert svc.get_briefing()["presence"] == "waiting_on_you"
+        assert build_briefing(db, clock)["presence"] == "waiting_on_you"
 
         # 6. Verify unknown action opened reconcile_unknown_action proposal & pause hook drains.
         with db.read_tx() as rtx:

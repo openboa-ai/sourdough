@@ -11,8 +11,10 @@ from typing import TYPE_CHECKING
 import pytest
 
 from sourdough.company.company import CompanyService
+from sourdough.company.connectors import ConnectorRegistry
 from sourdough.company.mcp_tools import McpToolServer
 from sourdough.company.merge_gate import MergeGate
+from sourdough.company.outbound import OutboundExecutor
 from sourdough.company.proposals import ProposalService
 from sourdough.domain.clock import FixedClock, now_utc_str
 from sourdough.domain.errors import AuthError
@@ -129,8 +131,9 @@ async def test_mcp_protocol_modes_tools_caps_and_zero_ms_revocation(
         )
         sandbox = _LocalSubprocessSandbox()
         gate = MergeGate(company=svc, sandbox=sandbox)
-        props = ProposalService(company=svc, merge_gate=gate, egress=gw)
-        mcp = McpToolServer(company=svc, merge_gate=gate, proposals=props)
+        outbound = OutboundExecutor(company=svc, egress=gw)
+        props = ProposalService(company=svc, merge_gate=gate, outbound=outbound)
+        mcp = McpToolServer(company=svc, merge_gate=gate, proposals=props, outbound=outbound)
 
         await svc.init_company(
             name="MCP Co",
@@ -543,8 +546,9 @@ async def test_mcp_protocol_auth_external_call_and_validation_edge_cases(
         )
         sandbox = _LocalSubprocessSandbox()
         gate = MergeGate(company=svc, sandbox=sandbox)
-        props = ProposalService(company=svc, merge_gate=gate, egress=gw)
-        mcp = McpToolServer(company=svc, merge_gate=gate, proposals=props)
+        outbound = OutboundExecutor(company=svc, egress=gw)
+        props = ProposalService(company=svc, merge_gate=gate, outbound=outbound)
+        mcp = McpToolServer(company=svc, merge_gate=gate, proposals=props, outbound=outbound)
 
         await svc.init_company(
             name="Edge Co",
@@ -569,7 +573,7 @@ async def test_mcp_protocol_auth_external_call_and_validation_edge_cases(
         )
         svc.update_agent(str(paused_ag["agent_id"]), status="paused")
         lead_id, peer_id = str(lead["agent_id"]), str(peer["agent_id"])
-        svc.create_connector(
+        ConnectorRegistry(company=svc).create_connector(
             slug="broker",
             kind="http",
             base_url=base_url,

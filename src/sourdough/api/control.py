@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
     from sourdough.company.company import CompanyService
+    from sourdough.company.connectors import ConnectorRegistry
     from sourdough.company.merge_gate import MergeGate
     from sourdough.company.proposals import ProposalService
     from sourdough.company.scheduler import Scheduler
@@ -65,12 +66,14 @@ class _ControlApi:
         self,
         *,
         company: CompanyService,
+        connectors: ConnectorRegistry,
         merge_gate: MergeGate,
         proposals: ProposalService,
         scheduler: Scheduler,
         event_hub: hc.EventHub,
     ) -> None:
         self._company = company
+        self._connectors = connectors
         self._merge_gate = merge_gate
         self._proposals = proposals
         self._scheduler = scheduler
@@ -256,7 +259,8 @@ class _ControlApi:
     async def create_trigger(self, request: Request) -> dict[str, object]:
         req = await hc.read_model(request, schemas.CreateTriggerRequest)
         return self._scrub(
-            self._company.create_trigger(
+            tr.create_trigger(
+                self._company,
                 agent_id=req.agent_id,
                 kind=req.kind,
                 schedule_expr=req.schedule_expr,
@@ -350,13 +354,12 @@ class _ControlApi:
 
     async def resolve_proposal(self, proposal_id: str, request: Request) -> dict[str, object]:
         req = await hc.read_model(request, schemas.ResolveProposalRequest)
-        note = req.resolution_note if req.resolution_note is not None else (req.note or "")
         return self._scrub(
             await self._proposals.resolve_proposal(
                 proposal_id=proposal_id,
                 action=req.action,
                 expected_payload_sha256=req.expected_payload_sha256.strip(),
-                resolution_note=note,
+                resolution_note=req.resolution_note or "",
                 reconcile_outcome=req.reconcile_outcome,
             )
         )
@@ -372,25 +375,25 @@ class _ControlApi:
 
     async def list_secrets(self, request: Request) -> dict[str, object]:
         lim, off = hc.parse_pagination(request)
-        return self._scrub(self._company.list_secrets(limit=lim, offset=off))
+        return self._scrub(self._connectors.list_secrets(limit=lim, offset=off))
 
     async def set_secret(self, request: Request) -> dict[str, object]:
         req = await hc.read_model(request, schemas.SetSecretRequest)
         return self._scrub(
-            self._company.set_secret(slug=req.slug, scope=req.scope, plaintext=req.plaintext)
+            self._connectors.set_secret(slug=req.slug, scope=req.scope, plaintext=req.plaintext)
         )
 
     async def revoke_secret(self, secret_id: str) -> dict[str, object]:
-        return self._scrub(self._company.revoke_secret(secret_id))
+        return self._scrub(self._connectors.revoke_secret(secret_id))
 
     async def list_connectors(self, request: Request) -> dict[str, object]:
         lim, off = hc.parse_pagination(request)
-        return self._scrub(self._company.list_connectors(limit=lim, offset=off))
+        return self._scrub(self._connectors.list_connectors(limit=lim, offset=off))
 
     async def create_connector(self, request: Request) -> dict[str, object]:
         req = await hc.read_model(request, schemas.CreateConnectorRequest)
         return self._scrub(
-            self._company.create_connector(
+            self._connectors.create_connector(
                 slug=req.slug,
                 kind=req.kind if req.kind is not None else "http",
                 base_url=req.base_url,
@@ -408,7 +411,7 @@ class _ControlApi:
 
     async def patch_connector(self, connector_id: str, request: Request) -> dict[str, object]:
         req = await hc.read_model(request, schemas.PatchConnectorRequest)
-        return self._scrub(self._company.patch_connector(connector_id, enabled=req.enabled))
+        return self._scrub(self._connectors.patch_connector(connector_id, enabled=req.enabled))
 
     async def list_ext_actions(self, request: Request) -> dict[str, object]:
         lim, off = hc.parse_pagination(request)
@@ -475,6 +478,7 @@ class _ControlSecurityMiddleware:
 def build_control_plane_app(
     *,
     company: CompanyService,
+    connectors: ConnectorRegistry,
     merge_gate: MergeGate,
     proposals: ProposalService,
     scheduler: Scheduler,
@@ -498,6 +502,7 @@ def build_control_plane_app(
 
     _ControlApi(
         company=company,
+        connectors=connectors,
         merge_gate=merge_gate,
         proposals=proposals,
         scheduler=scheduler,

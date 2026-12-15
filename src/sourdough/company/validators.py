@@ -1,9 +1,11 @@
-"""Pure L2 validation, policy parsing, cron schedule checks, and JSON secret-scrub helpers."""
+"""Leaf L2 validation, policy parsing, JSON/SQL guard helpers, and cancellation shielding."""
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import json
+import math
 import re
 from collections.abc import Mapping
 from dataclasses import asdict
@@ -15,7 +17,14 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic import ValidationError as PydanticValidationError
 
 from sourdough.domain.clock import parse_utc
-from sourdough.domain.errors import InvariantError, ValidationError, format_pydantic_errors
+from sourdough.domain.errors import (
+    ConflictError,
+    ForbiddenError,
+    InvariantError,
+    NotFoundError,
+    ValidationError,
+    format_pydantic_errors,
+)
 from sourdough.domain.ids import SLUG_PATTERN
 from sourdough.domain.policy import (
     auth_injection_to_dict,
@@ -27,8 +36,10 @@ from sourdough.domain.policy import (
 from sourdough.domain.types import ActionRisk, BasicAuth, CompanyPolicy, HeaderAuth
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Coroutine, Sequence
 
+    from sourdough.domain.types import TaskMode
+    from sourdough.platform.db import ReadSqlTx
     from sourdough.platform.secrets import SecretScrubber
 
 VALID_HARNESSES: Final[frozenset[str]] = frozenset({"codex", "claude", "gemini", "scripted"})
@@ -39,7 +50,127 @@ VALID_TRIGGER_KINDS: Final[frozenset[str]] = frozenset({"cron", "timer"})
 VALID_FINDING_STATUSES: Final[frozenset[str]] = frozenset({"open", "acknowledged", "dismissed"})
 VALID_FINDING_SEVERITIES: Final[frozenset[str]] = frozenset({"info", "warning", "critical"})
 HTTP_METHOD_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Z]{2,16}\Z")
+MAX_JSON_DEPTH: Final[int] = 64
+CRASH_COST_BASIS_SQL: Final[str] = (
+    "CASE WHEN cost_micros IS NULL THEN 'unknown_killed' "
+    "WHEN cost_basis = 'exact_proxy' THEN 'partial_proxy' "
+    "WHEN cost_basis = 'harness_reported' THEN 'unknown_killed' "
+    "ELSE cost_basis END"
+)
 _MAX_INT64: Final[int] = (1 << 63) - 1
+
+
+def _reject_non_finite(token: str) -> object:
+    raise ValueError(f"Non-finite JSON constant rejected: {token!r}")
+
+
+def _parse_finite_float(raw: str) -> float:
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite float literal rejected: {raw!r}")
+    return val
+
+
+def check_json_depth(value: object, *, max_depth: int = MAX_JSON_DEPTH) -> None:
+    """Iteratively reject JSON payloads nested deeper than `max_depth`."""
+    stack: list[tuple[object, int]] = [(value, 1)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError(f"JSON nesting depth exceeds {max_depth}.")
+        if isinstance(cur, dict):
+            stack.extend((v, depth + 1) for v in cur.values())
+        elif isinstance(cur, list):
+            stack.extend((item, depth + 1) for item in cur)
+
+
+def parse_finite_json(raw: bytes, *, max_depth: int = MAX_JSON_DEPTH) -> object:
+    """Decode UTF-8 bytes as strictly finite, depth-bounded JSON (raises ValueError/JSON error)."""
+    parsed = json.loads(
+        raw.decode("utf-8"),
+        parse_constant=_reject_non_finite,
+        parse_float=_parse_finite_float,
+    )
+    check_json_depth(parsed, max_depth=max_depth)
+    return parsed
+
+
+async def await_shielded[T](coro: Coroutine[object, object, T]) -> tuple[T, bool]:
+    """Run `coro` shielded from outer cancellation, returning `(result, cancelled)`."""
+    task, cancelled = asyncio.create_task(coro), False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    return task.result(), cancelled
+
+
+def require_company_row(tx: ReadSqlTx) -> dict[str, object]:
+    """Fetch the singleton company row or fail closed with `404 company_not_initialized`."""
+    row = tx.fetchone("SELECT * FROM company WHERE singleton_slot = 1")
+    if row is None:
+        raise NotFoundError("company_not_initialized", "Company has not been initialized.")
+    return row
+
+
+def count_open_children_tx(tx: ReadSqlTx, task_id: str) -> int:
+    """Count non-terminal child tasks belonging to `task_id`."""
+    return tx.fetch_int(
+        "SELECT COUNT(*) FROM tasks WHERE parent_task_id = ? "
+        "AND status IN ('queued','running','waiting_children','blocked_proposal')",
+        (task_id,),
+    )
+
+
+def require_running_worker_tx(
+    tx: ReadSqlTx,
+    *,
+    session_id: str,
+    task_id: str,
+    agent_id: str,
+    expected_mode: TaskMode | None = None,
+    forbid_review: bool = False,
+    missing_as_not_found: bool = True,
+) -> dict[str, object]:
+    """Verify active agent, running owned task, and running owned session; return task row."""
+    ag = tx.fetchone("SELECT status FROM agents WHERE agent_id = ?", (agent_id,))
+    if ag is None:
+        if missing_as_not_found:
+            raise NotFoundError("agent_not_found", f"Agent not found: {agent_id}")
+        raise ConflictError("agent_not_active", "Agent is not active.")
+    if str(ag["status"]) != "active":
+        raise ConflictError("agent_not_active", "Agent is not active.")
+    task = tx.fetchone(
+        "SELECT agent_id, mode, status, priority, depth FROM tasks WHERE task_id = ?",
+        (task_id,),
+    )
+    if task is None:
+        if missing_as_not_found:
+            raise NotFoundError("task_not_found", f"Task not found: {task_id}")
+        raise ConflictError("task_not_running", "Task is not running.")
+    if forbid_review and str(task["mode"]) == "review":
+        raise ForbiddenError("review_egress_forbidden", "Review tasks cannot call connectors.")
+    if (
+        str(task["status"]) != "running"
+        or str(task["agent_id"]) != agent_id
+        or (expected_mode is not None and str(task["mode"]) != expected_mode)
+    ):
+        raise ConflictError("task_not_running", "Task is not running.")
+    ses = tx.fetchone(
+        "SELECT task_id, agent_id, mode, status FROM sessions WHERE session_id = ?",
+        (session_id,),
+    )
+    if (
+        ses is None
+        or str(ses["status"]) != "running"
+        or str(ses["task_id"]) != task_id
+        or str(ses["agent_id"]) != agent_id
+    ):
+        raise ConflictError("session_not_running", "Session is not actively running.")
+    if forbid_review and str(ses["mode"]) == "review":
+        raise ForbiddenError("review_egress_forbidden", "Review sessions cannot call egress.")
+    return task
 
 
 def has_ctl(text: str) -> bool:

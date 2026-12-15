@@ -89,7 +89,7 @@ Core enforces a flat, unidirectional 4-layer dependency graph verified mechanica
 ```mermaid
 flowchart TD
     L3["api/ · cli.py · server.py (L3)\nControl Plane (/api/v1, /api/v1/events) · Worker Plane (/mcp, /llm-proxy) · sourdough CLI · server.py Composition Root"]
-    L2["company/ (L2 · Unique 0->1 Company OS)\ncompany.py · tasks.py · session_ops.py · triggers.py · merge_gate.py · proposals.py · scheduler.py · mcp_tools.py"]
+    L2["company/ (L2 · Unique 0->1 Company OS)\nvalidators.py · company.py · connectors.py · briefing.py · tasks.py · session_ops.py\ntriggers.py · merge_gate.py · outbound.py · proposals.py · scheduler.py · mcp_tools.py"]
     L1["platform/ (L1 · Concrete Adapters & Containment)\ndb.py & schema.sql · git_cli.py · host_files.py · secrets.py · egress.py · containment.py · harness_cli.py · workers.py · llm_codec.py · llm_proxy.py"]
     L0["domain/ (L0 · 100% Pure, Zero I/O)\nids.py · clock.py · errors.py · types.py · policy.py · ports.py"]
 
@@ -101,5 +101,5 @@ flowchart TD
 ### Mandatory AST-Enforced Structural Rules
 1. **Strict Downward Acyclic Order:** `api|server|cli -> company -> platform -> domain`, with zero upward imports and zero intra-layer circular imports.
 2. **Driver & Subprocess Confinement:** `sqlite3` is confined strictly to `platform/db.py`; host subprocess execution (`subprocess` / `create_subprocess_exec`) is confined strictly to `platform/` (`git_cli.py`, `containment.py`, `workers.py`) with zero `shell=True`, `create_subprocess_shell`, `os.system`, or `pty.spawn`.
-3. **Pure Deterministic Core (`domain/`):** Zero disk/network I/O, zero `os.environ` reads, zero direct wall-clock calls (except `clock.py` / `ids.py`), zero `typing.Any`, zero inline lint/type suppressions, zero `float` money (`*_micros`, `*_bps`), and zero mutable module globals.
+3. **Pure Deterministic Cores (`domain/` & `company/`):** Zero direct `os.environ` reads and zero direct wall-clock calls (except `domain/clock.py` and `domain/ids.py`), zero `typing.Any`, zero inline lint/type suppressions, zero `float` money (`*_micros`, `*_bps`), zero mutable module-level globals (including UPPERCASE constants), and explicit Deep Module size ceilings (`MAX_SRC_MODULE_LINES` + `DEEP_MODULE_EXCEPTIONS`).
 4. **Domain & Vendor Neutrality:** Zero single-industry schemas, commercial billing logic, or cloud-vendor references anywhere in Core, and zero `evals -> src` imports.

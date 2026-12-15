@@ -8,6 +8,7 @@ import json
 import logging
 import threading
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal
 
 from sourdough.company import session_ops as sop
@@ -38,12 +39,14 @@ InterruptReason = Literal["pause", "shutdown", "budget", "cancel"]
 SessionEndStatus = Literal["completed", "failed", "cancelled", "interrupted"]
 _LOGGER: Final[logging.Logger] = logging.getLogger(__name__)
 
-_HARNESS_PROVIDER: Final[dict[HarnessKind, ProviderName | None]] = {
-    "codex": "openai",
-    "claude": "anthropic",
-    "gemini": "google",
-    "scripted": None,
-}
+_HARNESS_PROVIDER: Final[Mapping[HarnessKind, ProviderName | None]] = MappingProxyType(
+    {
+        "codex": "openai",
+        "claude": "anthropic",
+        "gemini": "google",
+        "scripted": None,
+    }
+)
 _COMPANY_BUDGET_PREFIXES: Final[tuple[str, str]] = (
     "budget_exhausted:company_daily:",
     "budget_exhausted:company_monthly:",
@@ -538,10 +541,9 @@ class Scheduler:
             if comp is None or comp["status"] != "active" or ag is None or ag["status"] != "active":
                 return False
             fresh_policy = policy_from_mapping(json.loads(str(comp["policy_json"])))
-            run_cnt = tx.fetchone("SELECT COUNT(*) AS c FROM sessions WHERE status = 'running'")
             if (
-                run_cnt is not None
-                and int(str(run_cnt["c"])) >= fresh_policy.max_concurrent_sessions
+                tx.fetch_int("SELECT COUNT(*) FROM sessions WHERE status = 'running'")
+                >= fresh_policy.max_concurrent_sessions
             ):
                 return False
             if tx.fetchone(
