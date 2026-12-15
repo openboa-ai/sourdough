@@ -29,7 +29,7 @@ When new facts, founder steering, proposal outcomes, or child-task completions a
 
 ---
 
-## 3. Deterministic `$0`-LLM `Merge Gate` & 1-Click `[Undo]` (`os/merge_gate.py`)
+## 3. Deterministic `$0`-LLM `Merge Gate` & 1-Click `[Undo]` (`company/merge_gate.py`)
 
 When a `standard` worker calls `sourdough_submit(summary, expected_update_seq)`:
 
@@ -73,7 +73,7 @@ Worker calls sourdough_submit
 
 ---
 
-## 4. `$0`-Idle Autonomy & `start == recover` (`os/scheduler.py`)
+## 4. `$0`-Idle Autonomy & `start == recover` (`company/scheduler.py`)
 
 - **Priority Dispatch (`1 > 2 > 3`):** Control actions (`Company Pause`, `Proposal` resolution) preempt background work. Queued tasks for `active` agents dispatch up to `policy.max_concurrent_sessions` in priority order (`1` urgent -> `2` operational -> `3` recurring/learning).
 - **`$0`-Idle `Triggers`:** `cron` and one-shot `timer` triggers evaluate in-process at `$0` LLM cost. Firing skips automatically if an open task from `trigger_id` already exists (preventing pile-ups). Optional `precheck_cmd_json` (`list[str]`, `shell=False`) runs air-gapped; non-zero exit skips task creation at `$0` LLM cost. Consecutive failures trip a circuit breaker and emit a deduplicated `Finding`.

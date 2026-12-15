@@ -30,8 +30,8 @@ dev = [
 ]
 
 [project.scripts]
-sourdough = "sourdough.interface.cli:main"
-sourdough-server = "sourdough.interface.server:main"
+sourdough = "sourdough.cli:main"
+sourdough-server = "sourdough.server:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
@@ -43,8 +43,8 @@ include = ["sourdough*"]
 [tool.setuptools.package-data]
 sourdough = [
     "py.typed",
-    "boundary/*.sql",
-    "boundary/*.json",
+    "platform/*.sql",
+    "platform/*.json",
 ]
 
 [tool.ruff]

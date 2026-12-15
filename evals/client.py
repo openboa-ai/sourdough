@@ -101,7 +101,7 @@ class BlackBoxNode:
         cmd = [
             sys.executable,
             "-m",
-            "sourdough.interface.server",
+            "sourdough.server",
             "--company-dir",
             str(self.company_dir),
             "--port",

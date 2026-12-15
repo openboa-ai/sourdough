@@ -18,11 +18,11 @@ flowchart TD
         Channels["External Host / Proxy Adapters"]
     end
 
-    subgraph CompanyOS["Sourdough Company OS (os/ · Unique 0->1 Layer)"]
+    subgraph CompanyOS["Sourdough Company OS (company/ · Unique 0->1 Layer)"]
         OS["Company Lifecycle · Living Agents · Single-Owner Tasks\n$0-Idle Triggers · Deterministic Merge Gate · 4 Human Stops (Proposals)\n$0-LLM Briefing · Reality Findings · 7 Company OS MCP Tools (/mcp)"]
     end
 
-    subgraph Boundary["Structural Containment & Adapters (boundary/)"]
+    subgraph Boundary["Structural Containment & Adapters (platform/)"]
         Workers["WorkerPort (Codex · Claude · Gemini · Scripted)\nNative Harness Inside Standalone Git Clone + SandboxProvider"]
         Gateway["OutboundGateway (SSRF DNS-Pin · SecretStore · Idempotent Actions)\nLlmBudgetProxy (Allowlisted Inference · Model Pin · Real-Time Costing)"]
         Stores["SQLite 3.45+ WAL (state.db · 12 Tables)\nStandard git CLI (workspace.git · Host Staging Clones)"]
@@ -44,7 +44,7 @@ flowchart TD
 
 | Runtime Tier | Responsibilities | Trust & Credential Boundary |
 |---|---|---|
-| **1. Control Plane Listener (`interface/`)** | `sourdough` CLI, headless `/api/v1` REST + `/api/v1/events` SSE, `/healthz`. | Bound **exclusively** to `127.0.0.1:<port>` with `0600` bearer `host.token`, strict loopback `Host` header check, and non-loopback CORS denial. Remote exposure or multi-user auth attaches outside Core via standard TLS/VPN proxies. |
+| **1. Control Plane Listener (`api/`)** | `sourdough` CLI, headless `/api/v1` REST + `/api/v1/events` SSE, `/healthz`. | Bound **exclusively** to `127.0.0.1:<port>` with `0600` bearer `host.token`, strict loopback `Host` header check, and non-loopback CORS denial. Remote exposure or multi-user auth attaches outside Core via standard TLS/VPN proxies. |
 | **2. Company OS & Worker Listener (`sourdough-server`)** | Single-writer async daemon owning SQLite WAL (`state.db`), canonical bare Git (`workspace.git`), encrypted `SecretStore`, `OutboundGateway`, `LlmBudgetProxy`, deterministic `Merge Gate`, `$0`-idle scheduler, and the isolated **Worker Plane Listener** (mounting **ONLY** `/mcp` and `/llm-proxy/*`; `404` on everything else, bound to the Docker `--internal` bridge IP or loopback worker port/Unix socket). | **Sole holder of company `Secrets`, `state.db`, `workspace.git`, and governance authority.** Never runs host `git` against untrusted worker `.git/` directories and never mounts secrets or `workspace.git` into worker compute. |
 | **3. Isolated Worker Compute** | Native frontier harness (`codex exec`, `claude -p`, `gemini`, or `$0` `scripted`) executing inside a standalone per-session Git clone under `SandboxProvider` containment. | **Zero company secrets, zero read/write access to `<company_dir>` (`state.db`, `vault.key`, `host.token`, `workspace.git`), and distinct per-session ephemeral Bearer tokens** (`mcp_token` for `/mcp`, `llm_proxy_token` for `/llm-proxy/*`—both revoked in `0ms`). Standing checks always run air-gapped (`--network=none` / no-network OS sandbox). |
 
@@ -63,7 +63,7 @@ flowchart TD
 
 ## 4. Open-Core Boundary & Three Swappable Infrastructure Ports
 
-Open-source Core (`openboa-ai/sourdough`) contains **zero SaaS account/login plumbing, zero multi-tenant shared-DB schemas, zero billing/subscription tables, and zero cloud-vendor SDKs**. Embedded SQLite 3.45+ WAL (`boundary/db.py`) and standard `git` CLI (`boundary/git_cli.py`) are standardized directly (`N=1`, zero speculative wrapper ports). Volatile execution and security infrastructure swap cleanly behind **three genuine swappable infrastructure ports**:
+Open-source Core (`openboa-ai/sourdough`) contains **zero SaaS account/login plumbing, zero multi-tenant shared-DB schemas, zero billing/subscription tables, and zero cloud-vendor SDKs**. Embedded SQLite 3.45+ WAL (`platform/db.py`) and standard `git` CLI (`platform/git_cli.py`) are standardized directly (`N=1`, zero speculative wrapper ports). Volatile execution and security infrastructure swap cleanly behind **three genuine swappable infrastructure ports**:
 
 | Port Boundary | Behavioral Contract | Local / Self-Host Adapter | Production / Dedicated Box Adapter |
 |---|---|---|---|
@@ -78,7 +78,7 @@ Open-source Core (`openboa-ai/sourdough`) contains **zero SaaS account/login plu
 | Clock | Architectural Assets | Evolution Rule |
 |---|---|---|
 | **Slow Durable Truth** | `COMPANY.md`, `.sourdough/**`, Git `Workspace` (`memory/`, `skills/`), 12-table SQLite WAL schema, `/api/v1` + `/mcp` contracts, and the 3 Port Protocols | Evolve additively and reversibly with mechanical schema and contract tests. |
-| **Fast Sacrificial Stack** | Specific frontier harness CLI flags (`codex`, `claude`, `gemini`), model pricing tables, container/sandbox drivers, and presentation clients | Keep thin, isolated inside `boundary/` or outside Core, and effortless to swap or delete. |
+| **Fast Sacrificial Stack** | Specific frontier harness CLI flags (`codex`, `claude`, `gemini`), model pricing tables, container/sandbox drivers, and presentation clients | Keep thin, isolated inside `platform/` or outside Core, and effortless to swap or delete. |
 
 ---
 
@@ -88,10 +88,10 @@ Core enforces a flat, unidirectional 4-layer dependency graph verified mechanica
 
 ```mermaid
 flowchart TD
-    L3["interface/ (L3)\nControl Plane (/api/v1, /api/v1/events) · Worker Plane (/mcp, /llm-proxy) · sourdough CLI · server.py Composition Root"]
-    L2["os/ (L2 · Unique 0->1 Company OS)\ncompany.py · tasks.py · session_ops.py · triggers.py · merge_gate.py · proposals.py · scheduler.py · mcp_tools.py"]
-    L1["boundary/ (L1 · Concrete Adapters & Containment)\ndb.py & schema.sql · git_cli.py · host_files.py · secrets.py · egress.py · containment.py · workers.py · llm_proxy.py"]
-    L0["kernel/ (L0 · 100% Pure, Zero I/O)\nids.py · clock.py · errors.py · types.py · policy.py · ports.py"]
+    L3["api/ · cli.py · server.py (L3)\nControl Plane (/api/v1, /api/v1/events) · Worker Plane (/mcp, /llm-proxy) · sourdough CLI · server.py Composition Root"]
+    L2["company/ (L2 · Unique 0->1 Company OS)\ncompany.py · tasks.py · session_ops.py · triggers.py · merge_gate.py · proposals.py · scheduler.py · mcp_tools.py"]
+    L1["platform/ (L1 · Concrete Adapters & Containment)\ndb.py & schema.sql · git_cli.py · host_files.py · secrets.py · egress.py · containment.py · workers.py · llm_proxy.py"]
+    L0["domain/ (L0 · 100% Pure, Zero I/O)\nids.py · clock.py · errors.py · types.py · policy.py · ports.py"]
 
     L3 --> L2
     L2 --> L1
@@ -99,7 +99,7 @@ flowchart TD
 ```
 
 ### Mandatory AST-Enforced Structural Rules
-1. **Strict Downward Acyclic Order:** `interface -> os -> boundary -> kernel`, with zero upward imports and zero intra-layer circular imports.
-2. **Driver & Subprocess Confinement:** `sqlite3` is confined strictly to `boundary/db.py`; host subprocess execution (`subprocess` / `create_subprocess_exec`) is confined strictly to `boundary/` (`git_cli.py`, `containment.py`, `workers.py`) with zero `shell=True`, `create_subprocess_shell`, `os.system`, or `pty.spawn`.
-3. **Pure Deterministic Core (`kernel/`):** Zero disk/network I/O, zero `os.environ` reads, zero direct wall-clock calls (except `clock.py` / `ids.py`), zero `typing.Any`, zero inline lint/type suppressions, zero `float` money (`*_micros`, `*_bps`), and zero mutable module globals.
+1. **Strict Downward Acyclic Order:** `api|server|cli -> company -> platform -> domain`, with zero upward imports and zero intra-layer circular imports.
+2. **Driver & Subprocess Confinement:** `sqlite3` is confined strictly to `platform/db.py`; host subprocess execution (`subprocess` / `create_subprocess_exec`) is confined strictly to `platform/` (`git_cli.py`, `containment.py`, `workers.py`) with zero `shell=True`, `create_subprocess_shell`, `os.system`, or `pty.spawn`.
+3. **Pure Deterministic Core (`domain/`):** Zero disk/network I/O, zero `os.environ` reads, zero direct wall-clock calls (except `clock.py` / `ids.py`), zero `typing.Any`, zero inline lint/type suppressions, zero `float` money (`*_micros`, `*_bps`), and zero mutable module globals.
 4. **Domain & Vendor Neutrality:** Zero single-industry schemas, commercial billing logic, or cloud-vendor references anywhere in Core, and zero `evals -> src` imports.
