@@ -1,0 +1,26 @@
+# Formal Protocol Specifications (`specs/formal/`)
+
+Single-source, machine-checked protocol specifications for Sourdough's Tier-3 high-consequence state machines (`PRINCIPLES.md` #7 and the 2-of-4 Formal Model Gate).
+
+## Architecture (Single Source of Truth — Design + Live Code Locked Together)
+
+Each protocol has **one** authoritative statically typed **Quint** model (`specs/formal/<protocol>.qnt`) and **zero** committed static trace fixtures:
+
+1. **Design Verification:** `scripts/verify_formal.py` runs Quint's Rust evaluator (`--seed=42`, `50,000` simulation traces) to typecheck the model, verify every safety invariant, prove reachability of every corner-case milestone `--observation`, and confirm every deliberate broken mutant (`--step=<mutant>`) fails strictly with `error: Invariant violated`.
+2. **Live Code Verification (Zero Stale-Trace Drift):** Immediately after the spec passes, `scripts/verify_formal.py` exports deterministic random and milestone ITF traces from the live `*.qnt` file into an ephemeral temp directory and replays every step against Sourdough's real SQLite WAL / Git / service runtime via `pytest -m formal_mbt` (enforcing `0` skipped tests). Changing either the design (`*.qnt`) or the implementation (`src/sourdough/**`) without keeping the other in sync breaks the pipeline immediately.
+
+## Specifications
+
+| Protocol | Live Implementation | Single-Source Quint Spec | Live MBT Harness |
+|---|---|---|---|
+| **OutboundGateway** (financial reservation, cross-month rollover, `UNKNOWN` circuit stop, `0ms` Pause, crash recovery, founder reconciliation) | `src/sourdough/company/outbound.py`, `src/sourdough/company/proposals.py` | `outbound_gateway.qnt` | `tests/company/test_outbound_formal_mbt.py` |
+
+## Running Locally
+
+```bash
+# Run formal design verification + ephemeral ITF export + live MBT
+python scripts/verify_formal.py --all
+
+# Also included in full local pre-flight verification
+python scripts/verify.py --all
+```

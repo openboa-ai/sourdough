@@ -97,9 +97,16 @@ def build_steps(*, run_all: bool, python_exe: str = sys.executable) -> list[Veri
     if run_all:
         steps.append(
             VerifyStep(
-                name="Python full test suite",
-                command=(python_exe, "-m", "pytest", "-q", "tests"),
+                name="Python unit & contract test suite",
+                command=(python_exe, "-m", "pytest", "-q", "-m", "not formal_mbt", "tests"),
                 timeout_seconds=600.0,
+            )
+        )
+        steps.append(
+            VerifyStep(
+                name="Formal protocol & live MBT checks",
+                command=(python_exe, "scripts/verify_formal.py", "--all"),
+                timeout_seconds=300.0,
             )
         )
         steps.append(
