@@ -11,4 +11,5 @@
 
 - List exact local checks and test commands run, observed pass/fail counts (zero skipped required tests), and confirm 1:1 parity across specs, evergreen docs, generated schemas, code, and tests.
 - For UI changes: note design-system checks and live visual verification across themes/viewports.
+- For Triggered Tier-3 protocols (`specs/formal/**`): note clean model pass, zero dead actions / reached observations, caught negative mutants, and spec-to-code conformance checks.
 - For Tier 2/3 code changes: note any pre-push fresh-context adversarial audit findings resolved before opening/updating this PR.
