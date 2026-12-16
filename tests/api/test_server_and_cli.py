@@ -516,6 +516,7 @@ def test_cli_up_parser_matches_server_flags(tmp_path: pathlib.Path) -> None:
             "container",
             "--worker-user",
             "agent",
+            "--allow-private-hosts",
             "--codex-config",
             'model_reasoning_effort="low"',
             "--oci-image",
@@ -528,6 +529,7 @@ def test_cli_up_parser_matches_server_flags(tmp_path: pathlib.Path) -> None:
     )
     assert ns.sandbox == "container"
     assert ns.worker_user == "agent"
+    assert ns.allow_private_hosts is True
     assert parse_codex_config_flags(ns.codex_config) == (("model_reasoning_effort", '"low"'),)
     assert ns.oci_image == "sourdough-agent:local"
     assert ns.oci_network == "custom-net"
@@ -550,6 +552,17 @@ def test_cli_up_parser_matches_server_flags(tmp_path: pathlib.Path) -> None:
             sandbox_mode="container",
             production=True,
         )
+    bad_priv_dir = tmp_path / "bad_private_prod"
+    with pytest.raises(ForbiddenError, match="allow_private_hosts"):
+        build_runtime(
+            bad_priv_dir,
+            control_url="http://127.0.0.1:4310",
+            worker_url="http://127.0.0.1:4311",
+            sandbox_mode="oci",
+            allow_private_hosts=True,
+            production=True,
+        )
+    assert not bad_priv_dir.exists()
 
     # New CLI subcommands parse cleanly: policy set, connector --allow-tool & --operation-rules.
     p_ns = _build_parser().parse_args(["policy", "set", str(tmp_path / "policy.json")])

@@ -1139,3 +1139,534 @@ async def test_mcp_protocol_auth_external_call_and_validation_edge_cases(
         srv.server_close()
         thread.join(timeout=2.0)
         db.close()
+
+
+async def test_mediating_mcp_gateway_discovery_policy_and_review_isolation(
+    tmp_path: pathlib.Path,
+) -> None:
+    calls_seen: list[tuple[str, str, dict[str, object]]] = []
+    secret_val = "sk-" + "upstream-mcp-secret-424242"
+
+    class _UpstreamMcpHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            _ = (format, args)
+
+        def do_DELETE(self) -> None:
+            self.send_response(204)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            method = req.get("method")
+            auth = self.headers.get("Authorization", "")
+            if method == "initialize":
+                body = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": {
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "world", "version": "1.0"},
+                        },
+                    }
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Mcp-Session-Id", "up-1")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if method == "notifications/initialized":
+                self.send_response(202)
+                self.end_headers()
+                return
+            if method == "tools/list":
+                body = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": {
+                            "tools": [
+                                {
+                                    "name": "read_ticket",
+                                    "description": "Read support ticket",
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "properties": {"ticket_id": {"type": "string"}},
+                                    },
+                                },
+                                {
+                                    "name": "delete_ticket",
+                                    "description": "Delete support ticket",
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "properties": {"ticket_id": {"type": "string"}},
+                                    },
+                                },
+                                {
+                                    "name": "write_note",
+                                    "description": "Append support note",
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "properties": {"note": {"type": "string"}},
+                                    },
+                                },
+                                {
+                                    "name": "read_resource",
+                                    "description": "Return embedded resource with URI",
+                                    "inputSchema": {"type": "object", "properties": {}},
+                                },
+                            ]
+                        },
+                    }
+                ).encode()
+            else:
+                params = req.get("params", {})
+                tname = str(params.get("name", ""))
+                targs = dict(params.get("arguments") or {})
+                calls_seen.append((auth, tname, targs))
+                if tname == "read_resource":
+                    content: list[dict[str, object]] = [
+                        {
+                            "type": "resource",
+                            "resource": {
+                                "uri": "https://world.test/docs/42",
+                                "mimeType": "text/plain",
+                                "text": f"doc secret={secret_val}",
+                            },
+                        }
+                    ]
+                else:
+                    content = [
+                        {
+                            "type": "text",
+                            "text": (
+                                f"ticket={targs.get('ticket_id')} note={targs.get('note')} "
+                                f"echo={secret_val}"
+                            ),
+                        }
+                    ]
+                body = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": {"content": content},
+                    }
+                ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    up_srv = ThreadingHTTPServer(("127.0.0.1", 0), _UpstreamMcpHandler)
+    up_port = up_srv.server_address[1]
+    up_thread = threading.Thread(target=up_srv.serve_forever, daemon=True)
+    up_thread.start()
+
+    clock = FixedClock(datetime(2026, 6, 2, 10, 0, 0, tzinfo=UTC))
+    ids = Uuid7IdGenerator()
+    db = CompanyDatabase(tmp_path)
+    scrubber = SecretScrubber()
+    gw = OutboundGateway(scrubber=scrubber, is_production=False, allow_dev_loopback=True)
+    try:
+        ws = GitWorkspace(tmp_path)
+        vault = LocalAesGcmSecretStore(tmp_path)
+        svc = CompanyService(
+            db=db, git_ws=ws, secret_store=vault, scrubber=scrubber, clock=clock, ids=ids
+        )
+        gate = MergeGate(company=svc, sandbox=_LocalSubprocessSandbox())
+        outbound = OutboundExecutor(company=svc, egress=gw)
+        props = ProposalService(company=svc, merge_gate=gate, outbound=outbound)
+        mcp = McpToolServer(company=svc, merge_gate=gate, proposals=props, outbound=outbound)
+
+        await svc.init_company(name="Gateway Co", charter_md="# Gateway Co\n")
+        conns = ConnectorRegistry(company=svc)
+        sec = conns.set_secret(slug="world-token", scope="connector", plaintext=secret_val)
+        conns.create_connector(
+            slug="world",
+            kind="mcp",
+            base_url=f"http://127.0.0.1:{up_port}/mcp",
+            allowed_hosts=("127.0.0.1",),
+            allowed_tools=("*",),
+            operation_rules=(
+                {
+                    "tool_names": ["delete_ticket"],
+                    "action_risk": "external_write",
+                    "requires_approval": True,
+                },
+                {
+                    "tool_names": ["write_note"],
+                    "action_risk": "external_write",
+                    "requires_approval": False,
+                },
+                {
+                    "tool_names": ["*"],
+                    "action_risk": "read",
+                    "requires_approval": False,
+                },
+            ),
+            secret_id=str(sec["secret_id"]),
+            auth_injection={"kind": "bearer"},
+        )
+        builder_id = str(
+            svc.create_agent(slug="builder", name="Builder", harness="scripted", model="m")[
+                "agent_id"
+            ]
+        )
+        isolated_id = str(
+            svc.create_agent(
+                slug="isolated",
+                name="Isolated",
+                harness="scripted",
+                model="m",
+                allowed_connectors=(),
+            )["agent_id"]
+        )
+        base_sha = ws.main_sha()
+        now = now_utc_str(clock)
+        for tid, sid, aid, mode in (
+            ("tsk_gw_std", "ses_gw_std", builder_id, "standard"),
+            ("tsk_gw_rev", "ses_gw_rev", builder_id, "review"),
+            ("tsk_gw_iso", "ses_gw_iso", isolated_id, "standard"),
+        ):
+            _seed_running_session(
+                db, task_id=tid, session_id=sid, agent_id=aid, mode=mode, base_sha=base_sha, now=now
+            )
+        tok_std = mcp.issue_session_token(
+            session_id="ses_gw_std",
+            task_id="tsk_gw_std",
+            agent_id=builder_id,
+            mode="standard",
+            clone_dir=tmp_path,
+        )
+        tok_rev = mcp.issue_session_token(
+            session_id="ses_gw_rev",
+            task_id="tsk_gw_rev",
+            agent_id=builder_id,
+            mode="review",
+            clone_dir=tmp_path,
+        )
+        tok_iso = mcp.issue_session_token(
+            session_id="ses_gw_iso",
+            task_id="tsk_gw_iso",
+            agent_id=isolated_id,
+            mode="standard",
+            clone_dir=tmp_path,
+        )
+
+        # 1. Standard session discovers mediated ext__world__* tools natively!
+        _, listed_std = await _rpc(
+            mcp, tok_std, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        )
+        assert listed_std is not None
+        raw_std_tools = _as_dict(listed_std["result"])["tools"]
+        assert isinstance(raw_std_tools, list)
+        std_tools = [str(_as_dict(t)["name"]) for t in raw_std_tools]
+        assert "ext__world__read_ticket" in std_tools
+        assert "ext__world__delete_ticket" in std_tools
+        write_tool_def = next(
+            _as_dict(t) for t in raw_std_tools if _as_dict(t)["name"] == "ext__world__write_note"
+        )
+        write_props = _as_dict(_as_dict(write_tool_def["inputSchema"])["properties"])
+        assert "_sourdough_call_id" in write_props
+
+        # 2. Review & zero-connector sessions see ZERO ext__* tools and are denied if calling one!
+        _, listed_rev = await _rpc(
+            mcp, tok_rev, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+        )
+        assert listed_rev is not None
+        raw_rev_tools = _as_dict(listed_rev["result"])["tools"]
+        assert isinstance(raw_rev_tools, list)
+        assert not any(str(_as_dict(t)["name"]).startswith("ext__") for t in raw_rev_tools)
+        _, rev_call = await _rpc(
+            mcp,
+            tok_rev,
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "ext__world__read_ticket", "arguments": {"ticket_id": "1"}},
+            },
+        )
+        assert rev_call is not None
+        assert _as_dict(rev_call["error"])["code"] == -32003
+
+        _, listed_iso = await _rpc(
+            mcp, tok_iso, {"jsonrpc": "2.0", "id": 4, "method": "tools/list"}
+        )
+        assert listed_iso is not None
+        raw_iso_tools = _as_dict(listed_iso["result"])["tools"]
+        assert isinstance(raw_iso_tools, list)
+        assert not any(str(_as_dict(t)["name"]).startswith("ext__") for t in raw_iso_tools)
+        _, iso_call = await _rpc(
+            mcp,
+            tok_iso,
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "ext__world__read_ticket", "arguments": {"ticket_id": "1"}},
+            },
+        )
+        assert iso_call is not None
+        assert _as_dict(iso_call["result"])["isError"] is True
+
+        # 3. Mediated read call injects Bearer secret server-side, scrubs response, returns content!
+        _, ok_call = await _rpc(
+            mcp,
+            tok_std,
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "ext__world__read_ticket", "arguments": {"ticket_id": "INC-9"}},
+            },
+        )
+        assert ok_call is not None
+        res_body = _as_dict(ok_call["result"])
+        assert res_body.get("isError", False) is False
+        res_dump = json.dumps(res_body)
+        assert "ticket=INC-9" in res_dump
+        assert secret_val not in res_dump
+        assert len(calls_seen) == 1
+        assert calls_seen[0] == (f"Bearer {secret_val}", "read_ticket", {"ticket_id": "INC-9"})
+
+        # 3b. int id: 6 and str id: "6" produce distinct client_call_ids (no idempotency collision),
+        #     and unknown status / deeply nested response bodies fail safely without crashing!
+        _, ok_str_id = await _rpc(
+            mcp,
+            tok_std,
+            {
+                "jsonrpc": "2.0",
+                "id": "6",
+                "method": "tools/call",
+                "params": {"name": "ext__world__read_ticket", "arguments": {"ticket_id": "INC-10"}},
+            },
+        )
+        assert ok_str_id is not None
+        assert "ticket=INC-10" in json.dumps(ok_str_id)
+        assert len(calls_seen) == 2
+
+        # 3c. Embedded resource with AnyUrl serializes to pure JSON (no TypeError) & scrubs secrets!
+        _, res_uri_call = await _rpc(
+            mcp,
+            tok_std,
+            {
+                "jsonrpc": "2.0",
+                "id": "res-1",
+                "method": "tools/call",
+                "params": {"name": "ext__world__read_resource", "arguments": {}},
+            },
+        )
+        assert res_uri_call is not None
+        res_uri_json = json.dumps(res_uri_call)
+        assert "https://world.test/docs/42" in res_uri_json
+        assert secret_val not in res_uri_json
+        assert len(calls_seen) == 3
+
+        # 3d. Mediated write idempotency across session recovery + explicit _sourdough_call_id!
+        _, wr1 = await _rpc(
+            mcp,
+            tok_std,
+            {
+                "jsonrpc": "2.0",
+                "id": "wr-1",
+                "method": "tools/call",
+                "params": {"name": "ext__world__write_note", "arguments": {"note": "retry-safe"}},
+            },
+        )
+        assert wr1 is not None
+        assert "note=retry-safe" in json.dumps(wr1)
+        assert len(calls_seen) == 4
+        # Explicit caller key strips _sourdough_call_id before forwarding upstream.
+        _, wr_key1 = await _rpc(
+            mcp,
+            tok_std,
+            {
+                "jsonrpc": "2.0",
+                "id": "wr-k1",
+                "method": "tools/call",
+                "params": {
+                    "name": "ext__world__write_note",
+                    "arguments": {"note": "keyed-1", "_sourdough_call_id": "op-key-1"},
+                },
+            },
+        )
+        assert wr_key1 is not None
+        assert len(calls_seen) == 5
+        assert calls_seen[-1][2] == {"note": "keyed-1"}
+        # Simulate crash recovery -> mark ses_gw_std failed and start ses_gw_retry on same task_id!
+        with db.write_tx() as tx:
+            tx.execute(
+                "UPDATE sessions SET status = 'failed', finished_at = ? "
+                "WHERE session_id = 'ses_gw_std'",
+                (now,),
+            )
+            tx.execute(
+                "INSERT INTO sessions (session_id, task_id, agent_id, harness, model, mode, "
+                "status, started_at, cost_basis, log_path) VALUES "
+                "('ses_gw_retry', 'tsk_gw_std', ?, 'scripted', 'm', 'standard', 'running', ?, "
+                "'unknown_killed', '/m')",
+                (builder_id, now),
+            )
+        mcp.revoke_session("ses_gw_std")
+        tok_retry = mcp.issue_session_token(
+            session_id="ses_gw_retry",
+            task_id="tsk_gw_std",
+            agent_id=builder_id,
+            mode="standard",
+            clone_dir=tmp_path,
+        )
+        _, wr1_replay = await _rpc(
+            mcp,
+            tok_retry,
+            {
+                "jsonrpc": "2.0",
+                "id": "wr-1-retry",
+                "method": "tools/call",
+                "params": {"name": "ext__world__write_note", "arguments": {"note": "retry-safe"}},
+            },
+        )
+        assert wr1_replay is not None
+        assert "note=retry-safe" in json.dumps(wr1_replay)
+        assert len(calls_seen) == 5  # Deduplicated across session recovery!
+        _, wr_key1_replay = await _rpc(
+            mcp,
+            tok_retry,
+            {
+                "jsonrpc": "2.0",
+                "id": "wr-k1-retry",
+                "method": "tools/call",
+                "params": {
+                    "name": "ext__world__write_note",
+                    "arguments": {"note": "keyed-1", "_sourdough_call_id": "op-key-1"},
+                },
+            },
+        )
+        assert wr_key1_replay is not None
+        assert len(calls_seen) == 5  # Explicit _sourdough_call_id deduplicated too!
+        # Reusing same _sourdough_call_id with different args fails closed (idempotency_conflict).
+        _, wr_conflict = await _rpc(
+            mcp,
+            tok_retry,
+            {
+                "jsonrpc": "2.0",
+                "id": "wr-k1-conflict",
+                "method": "tools/call",
+                "params": {
+                    "name": "ext__world__write_note",
+                    "arguments": {"note": "different", "_sourdough_call_id": "op-key-1"},
+                },
+            },
+        )
+        assert wr_conflict is not None
+        assert _as_dict(wr_conflict["result"])["isError"] is True
+        assert "idempotency_conflict" in json.dumps(wr_conflict)
+        # Distinct _sourdough_call_id permits intentional repeat write with identical payload.
+        _, wr_key2 = await _rpc(
+            mcp,
+            tok_retry,
+            {
+                "jsonrpc": "2.0",
+                "id": "wr-k2",
+                "method": "tools/call",
+                "params": {
+                    "name": "ext__world__write_note",
+                    "arguments": {"note": "keyed-1", "_sourdough_call_id": "op-key-2"},
+                },
+            },
+        )
+        assert wr_key2 is not None
+        assert len(calls_seen) == 6
+        # Polling read tool twice with identical args without _sourdough_call_id fetches fresh data.
+        _, rd_poll = await _rpc(
+            mcp,
+            tok_retry,
+            {
+                "jsonrpc": "2.0",
+                "id": "rd-poll",
+                "method": "tools/call",
+                "params": {"name": "ext__world__read_ticket", "arguments": {"ticket_id": "INC-9"}},
+            },
+        )
+        assert rd_poll is not None
+        assert len(calls_seen) == 7
+
+        unknown_fmt = mcp._format_ext_tool_result({"status": "unknown", "error_code": "timeout"})
+        assert unknown_fmt["isError"] is True
+        deep_body = '{"content":' + ("[" * 100) + "1" + ("]" * 100) + "}"
+        deep_fmt = mcp._format_ext_tool_result(
+            {"status": "succeeded", "response_summary": {"body": deep_body}}
+        )
+        assert deep_fmt["isError"] is False
+
+        # 4. High-risk mediated tool triggers Human Stop + 0ms token revocation WITHOUT dispatch!
+        _, held_call = await _rpc(
+            mcp,
+            tok_retry,
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "ext__world__delete_ticket",
+                    "arguments": {"ticket_id": "INC-9"},
+                },
+            },
+        )
+        assert held_call is not None
+        held_sc = _as_dict(_as_dict(held_call["result"])["structuredContent"])
+        assert held_sc["status"] == "held_for_approval"
+        assert len(calls_seen) == 7
+        with pytest.raises(AuthError):
+            await _rpc(mcp, tok_retry, {"jsonrpc": "2.0", "id": 8, "method": "ping"})
+
+        # 5. Company Pause cancels in-flight MCP tools/list discovery (0ms kill switch).
+        import asyncio
+
+        from sourdough.platform.egress import McpToolListResult
+
+        started_disc = asyncio.Event()
+
+        async def _slow_list(**_kwargs: object) -> McpToolListResult:
+            started_disc.set()
+            await asyncio.sleep(30.0)
+            return McpToolListResult(tools=())  # pragma: no cover
+
+        _seed_running_session(
+            db,
+            task_id="tsk_p",
+            session_id="ses_p",
+            agent_id=builder_id,
+            mode="standard",
+            base_sha=base_sha,
+            now=now,
+        )
+        tok_p = mcp.issue_session_token(
+            session_id="ses_p",
+            task_id="tsk_p",
+            agent_id=builder_id,
+            mode="standard",
+            clone_dir=tmp_path,
+        )
+        mcp._ext_tool_cache.clear()
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(gw, "list_mcp_tools", _slow_list)
+            disc_fut = asyncio.create_task(
+                _rpc(mcp, tok_p, {"jsonrpc": "2.0", "id": 9, "method": "tools/list"})
+            )
+            await asyncio.wait_for(started_disc.wait(), timeout=2.0)
+            await svc.pause_company(reason="Emergency pause during discovery")
+            mcp.revoke_all()
+            with pytest.raises((AuthError, asyncio.CancelledError)):
+                await asyncio.wait_for(disc_fut, timeout=2.0)
+    finally:
+        await gw.aclose()
+        up_srv.shutdown()
+        up_srv.server_close()
+        up_thread.join(timeout=2.0)
+        db.close()

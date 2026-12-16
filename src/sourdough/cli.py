@@ -377,6 +377,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     oci_internal_network=ns.oci_network,
                     worker_user=ns.worker_user,
                     allow_dev_loopback=bool(ns.allow_dev_loopback),
+                    allow_private_hosts=bool(ns.allow_private_hosts),
                     codex_config_overrides=overrides,
                     log_level=str(ns.log_level),
                 )

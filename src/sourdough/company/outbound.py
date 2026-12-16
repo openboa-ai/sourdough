@@ -36,11 +36,12 @@ from sourdough.domain.policy import (
     rate_limit_bucket_key,
     validate_http_allowlist,
 )
+from sourdough.platform.egress import McpToolListResult
 
 if TYPE_CHECKING:
     from sourdough.company.company import CompanyService
     from sourdough.domain.types import ActionRisk, ConnectorKind, StopKind
-    from sourdough.platform.db import SqlTx
+    from sourdough.platform.db import ReadSqlTx, SqlTx
     from sourdough.platform.egress import OutboundGateway, OutboundResponse
 
 _MAX_CALL_ID_LEN: Final[int] = 128
@@ -341,7 +342,7 @@ class OutboundExecutor:
         self._company = company
         self._egress = egress
         self._lock = threading.Lock()
-        self._inflight: dict[asyncio.Task[OutboundResponse], asyncio.Event] = {}
+        self._inflight: dict[asyncio.Task[object], asyncio.Event] = {}
         self._company.register_pause_hook(self.cancel_and_drain_inflight_egress)
 
     async def cancel_and_drain_inflight_egress(self) -> int:
@@ -358,7 +359,7 @@ class OutboundExecutor:
                 await asyncio.gather(*(ev.wait() for _, ev in entries), return_exceptions=True)
         return cancelled
 
-    def load_active_connector_secret(self, tx: SqlTx, secret_id: object) -> str | None:
+    def load_active_connector_secret(self, tx: ReadSqlTx, secret_id: object) -> str | None:
         """Load active `scope='connector'` plaintext from `SecretStore` and register scrubber."""
         if not secret_id:
             return None
@@ -369,6 +370,54 @@ class OutboundExecutor:
         val = self._company.secret_store.get(sid)
         self._company.scrubber.register(val)
         return val
+
+    async def list_connector_mcp_tools(
+        self, connector: Mapping[str, object]
+    ) -> McpToolListResult | None:
+        """Discover allowlisted upstream tools for one enabled `kind='mcp'` connector."""
+        if str(connector.get("kind")) != "mcp":
+            return None
+        allowed_tools = tuple(str(t) for t in json.loads(str(connector["allowed_tools_json"])))
+        if not allowed_tools:
+            return None
+        secret_value: str | None = None
+        if connector.get("secret_id"):
+            with self._company.db.read_tx() as tx:
+                secret_value = self.load_active_connector_secret(tx, connector["secret_id"])
+        allowed_hosts = tuple(str(h) for h in json.loads(str(connector["allowed_hosts_json"])))
+        auth_cfg = json.loads(str(connector.get("auth_injection_json") or "{}")) or None
+        done_ev = asyncio.Event()
+        disc_task: asyncio.Task[object] = asyncio.create_task(
+            self._egress.list_mcp_tools(
+                base_url=str(connector["base_url"]),
+                allowed_hosts=allowed_hosts,
+                allowed_tools=allowed_tools,
+                secret_value=secret_value,
+                auth_injection=auth_cfg,
+            )
+        )
+        with self._lock:
+            self._inflight[disc_task] = done_ev
+        try:
+            with self._company.db.read_tx() as tx:
+                self._company.require_active_company(tx)
+            res = await disc_task
+            return res if isinstance(res, McpToolListResult) else None
+        except asyncio.CancelledError:
+            disc_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, SourdoughError, OSError, ValueError):
+                await disc_task
+            raise
+        finally:
+            if not disc_task.done():
+                disc_task.cancel()
+                with contextlib.suppress(
+                    asyncio.CancelledError, SourdoughError, OSError, ValueError
+                ):
+                    await disc_task
+            done_ev.set()
+            with self._lock:
+                self._inflight.pop(disc_task, None)
 
     async def dispatch_via_gateway(
         self,
@@ -547,7 +596,7 @@ class OutboundExecutor:
             if not clean_tool:
                 raise ValidationError("invalid_mcp_call", "MCP call requires tool_name.")
             allowed_tools = {str(t).strip() for t in json.loads(str(conn["allowed_tools_json"]))}
-            if clean_tool not in allowed_tools:
+            if clean_tool not in allowed_tools and "*" not in allowed_tools:
                 raise PolicyDeniedError("tool_not_allowlisted", f"MCP tool {clean_tool!r} denied.")
             return dict(conn), "POST", f"/mcp/{clean_tool}", task_priority
         if clean_tool is not None:
@@ -681,6 +730,7 @@ class OutboundExecutor:
         agent_id: str,
         connector_slug: str,
         clean_cid: str,
+        clean_read_cid: str | None = None,
         method: str,
         path: str,
         clean_tool: str | None,
@@ -724,7 +774,10 @@ class OutboundExecutor:
                 payload_obj=arguments if conn_kind == "mcp" else body,
                 claimed_amount_micros=claimed_amount_micros,
             )
-            idem_key = compute_task_idempotency_key(task_id, connector_id, clean_cid)
+            effective_cid = (
+                clean_read_cid if (risk == "read" and clean_read_cid is not None) else clean_cid
+            )
+            idem_key = compute_task_idempotency_key(task_id, connector_id, effective_cid)
             replay = self._replay_idempotent_tx(
                 tx, idem_key=idem_key, req_sha=req_sha, amount=amount
             )
@@ -845,6 +898,7 @@ class OutboundExecutor:
         agent_id: str,
         connector_slug: str,
         client_call_id: str,
+        read_client_call_id: str | None = None,
         method: str = "POST",
         path: str = "/",
         tool_name: str | None = None,
@@ -856,6 +910,15 @@ class OutboundExecutor:
         clean_cid = client_call_id.strip()
         if not clean_cid or len(clean_cid) > _MAX_CALL_ID_LEN or has_ascii_ctl(clean_cid):
             raise ValidationError("invalid_client_call_id", "Invalid client_call_id.")
+        clean_read_cid: str | None = None
+        if read_client_call_id is not None:
+            clean_read_cid = read_client_call_id.strip()
+            if (
+                not clean_read_cid
+                or len(clean_read_cid) > _MAX_CALL_ID_LEN
+                or has_ascii_ctl(clean_read_cid)
+            ):
+                raise ValidationError("invalid_client_call_id", "Invalid read_client_call_id.")
         clean_tool = tool_name.strip() if tool_name is not None else None
         raw_req_str, req_sha, snap_body, snap_args = self._serialize_request(
             clean_tool=clean_tool, method=method, path=path, body=body, arguments=arguments
@@ -867,6 +930,7 @@ class OutboundExecutor:
                 agent_id=agent_id,
                 connector_slug=connector_slug,
                 clean_cid=clean_cid,
+                clean_read_cid=clean_read_cid,
                 method=method,
                 path=path,
                 clean_tool=clean_tool,

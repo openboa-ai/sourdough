@@ -26,7 +26,7 @@ Sourdough runs **two isolated HTTP listeners**:
 `sourdough` provides core operator lifecycle commands over loopback HTTP (`host.token` read automatically from `<company_dir>/host.token`), while `/api/v1` exposes the full headless control plane:
 
 ```sh
-sourdough up [--company-dir PATH] [--port 4310] [--worker-host 127.0.0.1] [--worker-port 4311] [--sandbox auto|oci|host|container] [--worker-user USER[:GROUP]] [--oci-image IMAGE] [--oci-network NET] [--allow-dev-loopback] [--codex-config KEY=JSON] [--log-level LEVEL]  # Boot local Sovereign Node (shares flags with sourdough-server)
+sourdough up [--company-dir PATH] [--port 4310] [--worker-host 127.0.0.1] [--worker-port 4311] [--sandbox auto|oci|host|container] [--worker-user USER[:GROUP]] [--oci-image IMAGE] [--oci-network NET] [--allow-dev-loopback] [--allow-private-hosts] [--codex-config KEY=JSON] [--log-level LEVEL]  # Boot local Sovereign Node (shares flags with sourdough-server)
 sourdough init --name "Acme" [--charter FILE]       # Initialize company workspace & DB
 sourdough policy set <policy.json>                  # Replace company autonomy policy from JSON
 sourdough agent add --slug lead --harness codex --model gpt-5.6-luna [--allow-connector SLUG]
@@ -36,7 +36,7 @@ sourdough task undo <task_id> --reason "..."
 sourdough briefing                                  # $0-LLM status, proposals, merges, spend
 sourdough proposal resolve <proposal_id> --action approve|steer|reject|reconcile --sha <payload_sha256> [--note "..."]
 sourdough secret set --slug <slug> --scope connector|llm_provider   # Reads secret from stdin (creates or rotates)
-sourdough connector add --slug <slug> [--kind http|mcp] --base-url <url> --allow-host <host> [--allow-tool NAME] [--operation-rules FILE]
+sourdough connector add --slug <slug> [--kind http|mcp] --base-url <url> --allow-host <host> [--allow-tool NAME|*] [--operation-rules FILE]
 sourdough pause --reason "..."                      # Serialized 0ms kill switch
 sourdough resume
 ```

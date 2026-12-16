@@ -13,7 +13,7 @@ import socket
 import ssl
 import threading
 import urllib.parse
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal
 
@@ -44,6 +44,14 @@ type DnsResolver = Callable[[str, int], list[str]]
 DispatchOutcome = Literal["succeeded", "failed", "unknown"]
 
 _CGNAT_NET: Final[ipaddress.IPv4Network] = ipaddress.IPv4Network("100.64.0.0/10")
+_PRIVATE_IPV4_NETS: Final[tuple[ipaddress.IPv4Network, ...]] = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+)
+_PRIVATE_IPV6_NET: Final[ipaddress.IPv6Network] = ipaddress.IPv6Network("fc00::/7")
+_AWS_IPV6_IMDS_NET: Final[ipaddress.IPv6Network] = ipaddress.IPv6Network("fd00:ec2::/32")
+_MAX_SCHEMA_DEPTH: Final[int] = 64
 _NAT64_NETS: Final[tuple[ipaddress.IPv6Network, ...]] = (
     ipaddress.IPv6Network("64:ff9b::/96"),
     ipaddress.IPv6Network("64:ff9b:1::/48"),
@@ -67,7 +75,12 @@ _STRIPPED_CALLER_HEADERS: Final[frozenset[str]] = FRAMING_HEADERS | frozenset(
 )
 _DEFAULT_DNS_TIMEOUT_SECONDS: Final[float] = 5.0
 _DEFAULT_HTTP_TIMEOUT_SECONDS: Final[float] = 30.0
+_DEFAULT_DISCOVERY_TIMEOUT_SECONDS: Final[float] = 10.0
 _DEFAULT_MAX_RESPONSE_BYTES: Final[int] = 256 * 1024
+_MAX_DISCOVERED_MCP_TOOLS: Final[int] = 256
+_MAX_DISCOVERY_PAGES: Final[int] = 8
+_MAX_TOOL_SCHEMA_BYTES: Final[int] = 64 * 1024
+_MAX_TOTAL_DISCOVERED_SCHEMA_BYTES: Final[int] = 256 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +119,35 @@ class OutboundResponse:
     body_text: str
     truncated: bool = False
     error_code: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class McpToolListResult:
+    """Scrubbed, size-bounded result of upstream MCP `tools/list` discovery."""
+
+    tools: tuple[mcp_types.Tool, ...]
+    error_code: str | None = None
+
+
+def is_private_service_ip(ip_str: str) -> bool:
+    """Return True strictly for RFC1918 IPv4 or ULA IPv6 (never link-local/metadata/loopback)."""
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.scope_id is not None or addr.is_site_local:
+            return False
+        if addr.ipv4_mapped is not None:
+            return is_private_service_ip(str(addr.ipv4_mapped))
+        if addr.sixtofour is not None or addr.teredo is not None:
+            return False
+        if any(addr in net for net in _NAT64_NETS):
+            return False
+        if addr in _AWS_IPV6_IMDS_NET:
+            return False
+        return addr in _PRIVATE_IPV6_NET
+    return any(addr in net for net in _PRIVATE_IPV4_NETS)
 
 
 def is_globally_routable_ip(ip_str: str) -> bool:
@@ -167,7 +209,8 @@ def _validate_base_url(
     allowed_hosts: Sequence[str],
     is_production: bool,
     allow_dev_loopback: bool,
-) -> tuple[str, str, int, str, bool]:
+    allow_private_hosts: bool = False,
+) -> tuple[str, str, int, str, bool, bool]:
     scheme, host, port, base_path = parse_connector_base_url(base_url)
     allowed_set = {canonical_ascii_host(h) for h in allowed_hosts if h.strip()}
     if host not in allowed_set:
@@ -175,13 +218,17 @@ def _validate_base_url(
     is_dev_loopback = (
         allow_dev_loopback and not is_production and host in {"127.0.0.1", "localhost", "::1"}
     )
-    if scheme == "http" and not is_dev_loopback:
-        raise ForbiddenError("https_required", "Plain HTTP requires non-production loopback flag.")
+    allow_private = allow_private_hosts and not is_production
+    if scheme == "http" and not (is_dev_loopback or allow_private):
+        raise ForbiddenError(
+            "https_required",
+            "Plain HTTP requires non-production loopback or private host flag.",
+        )
     if not is_dev_loopback and (host == "localhost" or host.endswith(".localhost")):
         raise ForbiddenError("ssrf_private_ip_denied", f"Loopback host '{host}' denied.")
     if not is_dev_loopback and _is_ip_literal(host):
         raise ForbiddenError("ssrf_ip_literal_denied", "Raw IP literals are forbidden.")
-    return scheme, host, port, base_path, is_dev_loopback
+    return scheme, host, port, base_path, is_dev_loopback, allow_private
 
 
 def _validate_header_kv(name: str, value: str) -> tuple[str, str]:
@@ -721,6 +768,7 @@ class OutboundGateway:
         scrubber: SecretScrubber,
         is_production: bool = False,
         allow_dev_loopback: bool = False,
+        allow_private_hosts: bool = False,
         resolver: DnsResolver = _default_dns_resolver,
         dns_timeout_seconds: float = _DEFAULT_DNS_TIMEOUT_SECONDS,
         http_timeout_seconds: float = _DEFAULT_HTTP_TIMEOUT_SECONDS,
@@ -730,9 +778,15 @@ class OutboundGateway:
         """Initialize gateway with strict SSRF policy, scrubber, and explicit bounds."""
         if dns_timeout_seconds <= 0 or http_timeout_seconds <= 0 or max_response_bytes < 0:
             raise ValidationError("invalid_gateway_bounds", "Gateway timeouts/bounds invalid.")
+        if allow_private_hosts and is_production:
+            raise ForbiddenError(
+                "private_hosts_forbidden_in_production",
+                "allow_private_hosts is forbidden when ENV=production.",
+            )
         self._scrubber = scrubber
         self._is_production = is_production
         self._allow_dev_loopback = allow_dev_loopback
+        self._allow_private_hosts = allow_private_hosts
         self._resolver = resolver
         self._dns_timeout_seconds = dns_timeout_seconds
         self._http_timeout_seconds = http_timeout_seconds
@@ -849,12 +903,13 @@ class OutboundGateway:
         allowed_paths: Sequence[str],
         method: str,
     ) -> tuple[str, PinnedTarget]:
-        """Validate allowlists, resolve DNS once with timeout, and pin validated public IPs."""
-        scheme, host, port, base_path, is_dev_loopback = _validate_base_url(
+        """Validate allowlists, resolve DNS once with timeout, and pin validated IPs."""
+        scheme, host, port, base_path, is_dev_loopback, allow_private = _validate_base_url(
             base_url,
             allowed_hosts=allowed_hosts,
             is_production=self._is_production,
             allow_dev_loopback=self._allow_dev_loopback,
+            allow_private_hosts=self._allow_private_hosts,
         )
         upper_method, norm_path, query = validate_http_allowlist(
             method=method,
@@ -871,7 +926,11 @@ class OutboundGateway:
         ips: tuple[str, ...] = (
             ("::1" if host == "::1" else "127.0.0.1",)
             if is_dev_loopback
-            else await self._resolve_public_ips(host, port)
+            else (
+                await self._resolve_private_ips(host, port, scheme=scheme)
+                if allow_private
+                else await self._resolve_public_ips(host, port)
+            )
         )
         return upper_method, PinnedTarget(
             scheme=scheme,
@@ -883,7 +942,7 @@ class OutboundGateway:
             fallback_ips=ips[1:],
         )
 
-    async def _resolve_public_ips(self, host: str, port: int) -> tuple[str, ...]:
+    async def _lookup_dns_raw(self, host: str, port: int) -> list[str]:
         loop = asyncio.get_running_loop()
         try:
             ips = await asyncio.wait_for(
@@ -896,20 +955,42 @@ class OutboundGateway:
             raise ForbiddenError("dns_failed", f"DNS lookup failed for {host}.") from exc
         if not ips:
             raise ForbiddenError("dns_empty", f"No IP addresses resolved for {host}.")
-        validated_v4: list[str] = []
-        validated_v6: list[str] = []
+        return ips
+
+    def _filter_validated_ips(
+        self, ips: Sequence[str], *, host: str, predicate: Callable[[str], bool], err_msg: str
+    ) -> tuple[str, ...]:
+        v4: list[str] = []
+        v6: list[str] = []
         for ip_str in ips:
-            if not is_globally_routable_ip(ip_str):
-                raise ForbiddenError(
-                    "ssrf_private_ip_denied",
-                    f"Resolved address '{ip_str}' for '{host}' is not globally routable.",
-                )
+            if not predicate(ip_str):
+                raise ForbiddenError("ssrf_private_ip_denied", err_msg.format(ip=ip_str, host=host))
             norm = _normalize_pinned_ip(ip_str)
-            bucket = validated_v6 if ":" in norm else validated_v4
+            bucket = v6 if ":" in norm else v4
             if norm not in bucket:
                 bucket.append(norm)
-        ordered = (*validated_v4, *validated_v6)
-        return ordered[:4]
+        return (*v4, *v6)[:4]
+
+    async def _resolve_public_ips(self, host: str, port: int) -> tuple[str, ...]:
+        return self._filter_validated_ips(
+            await self._lookup_dns_raw(host, port),
+            host=host,
+            predicate=is_globally_routable_ip,
+            err_msg="Resolved address '{ip}' for '{host}' is not globally routable.",
+        )
+
+    async def _resolve_private_ips(self, host: str, port: int, *, scheme: str) -> tuple[str, ...]:
+        pred = (
+            is_private_service_ip
+            if scheme == "http"
+            else (lambda ip: is_globally_routable_ip(ip) or is_private_service_ip(ip))
+        )
+        return self._filter_validated_ips(
+            await self._lookup_dns_raw(host, port),
+            host=host,
+            predicate=pred,
+            err_msg="Resolved address '{ip}' for '{host}' is denied by egress policy.",
+        )
 
     async def _read_http_response(self, resp: httpx.Response) -> OutboundResponse:
         try:
@@ -997,20 +1078,17 @@ class OutboundGateway:
                 outcome="unknown", status_code=None, body_text="", error_code="upstream_transport"
             )
 
-    async def dispatch_mcp_tool(
+    async def _run_mcp_session[T](
         self,
         *,
         base_url: str,
-        tool_name: str,
-        arguments: Mapping[str, object],
         allowed_hosts: Sequence[str],
-        allowed_tools: Sequence[str],
-        secret_value: str | None = None,
-        auth_injection: Mapping[str, object] | None = None,
-    ) -> OutboundResponse:
-        """Initialize Streamable HTTP MCP session via official SDK, then invoke one tool."""
-        if tool_name not in {t.strip() for t in allowed_tools if t.strip()}:
-            raise PolicyDeniedError("mcp_tool_not_allowlisted", f"MCP tool '{tool_name}' denied.")
+        secret_value: str | None,
+        auth_injection: Mapping[str, object] | None,
+        timeout_seconds: float,
+        max_response_bytes: int,
+        operation: Callable[[ClientSession], Awaitable[T]],
+    ) -> tuple[T | None, _PinnedMcpTransport, OutboundResponse | None]:
         _, pinned_target = await self.resolve_and_pin(
             base_url=base_url,
             req_path="/",
@@ -1024,18 +1102,13 @@ class OutboundGateway:
         transport = _PinnedMcpTransport(
             target=pinned_target,
             scrubber=self._scrubber,
-            max_response_bytes=self._max_response_bytes,
+            max_response_bytes=max_response_bytes,
             secret_value=secret_value,
             auth_injection=auth_injection,
             tls_verify=self._tls_verify,
-            http_timeout_seconds=self._http_timeout_seconds,
+            http_timeout_seconds=timeout_seconds,
         )
         logical_url = f"{pinned_target.scheme}://{pinned_target.host_header}{pinned_target.path}"
-        call_req = mcp_types.ClientRequest(
-            mcp_types.CallToolRequest(
-                params=mcp_types.CallToolRequestParams(name=tool_name, arguments=dict(arguments))
-            )
-        )
 
         async def _on_mcp_message(message: object) -> None:
             if isinstance(message, Exception):
@@ -1050,11 +1123,11 @@ class OutboundGateway:
             follow_redirects=False,
             max_redirects=0,
             trust_env=False,
-            timeout=httpx.Timeout(self._http_timeout_seconds),
+            timeout=httpx.Timeout(timeout_seconds),
         ) as client:
             try:
                 async with (
-                    asyncio.timeout(self._http_timeout_seconds),
+                    asyncio.timeout(timeout_seconds),
                     streamable_http_client(
                         logical_url, http_client=client, terminate_on_close=False
                     ) as (read_stream, write_stream, get_session_id),
@@ -1068,7 +1141,7 @@ class OutboundGateway:
                     init_res = await session.initialize()
                     proto_version = str(init_res.protocolVersion)
                     session_id = get_session_id()
-                    result = await session.send_request(call_req, mcp_types.CallToolResult)
+                    return await operation(session), transport, None
             except asyncio.CancelledError:
                 cancelled = True
                 raise
@@ -1088,7 +1161,7 @@ class OutboundGateway:
                 BaseExceptionGroup,
             ) as exc:
                 try:
-                    return _map_mcp_exception(
+                    mapped = _map_mcp_exception(
                         exc,
                         transport=transport,
                         scrubber=self._scrubber,
@@ -1097,6 +1170,8 @@ class OutboundGateway:
                 except BaseException:
                     cancelled = True
                     raise
+                else:
+                    return None, transport, mapped
             finally:
                 if session_id and not cancelled:
                     await _best_effort_mcp_delete(
@@ -1104,8 +1179,46 @@ class OutboundGateway:
                         logical_url=logical_url,
                         session_id=session_id,
                         proto_version=proto_version,
-                        timeout_seconds=min(2.0, self._http_timeout_seconds),
+                        timeout_seconds=min(2.0, timeout_seconds),
                     )
+
+    async def dispatch_mcp_tool(
+        self,
+        *,
+        base_url: str,
+        tool_name: str,
+        arguments: Mapping[str, object],
+        allowed_hosts: Sequence[str],
+        allowed_tools: Sequence[str],
+        secret_value: str | None = None,
+        auth_injection: Mapping[str, object] | None = None,
+    ) -> OutboundResponse:
+        """Initialize Streamable HTTP MCP session via official SDK, then invoke one tool."""
+        allowed_set = {t.strip() for t in allowed_tools if t.strip()}
+        if tool_name not in allowed_set and "*" not in allowed_set:
+            raise PolicyDeniedError("mcp_tool_not_allowlisted", f"MCP tool '{tool_name}' denied.")
+        call_req = mcp_types.ClientRequest(
+            mcp_types.CallToolRequest(
+                params=mcp_types.CallToolRequestParams(name=tool_name, arguments=dict(arguments))
+            )
+        )
+
+        async def _call(session: ClientSession) -> mcp_types.CallToolResult:
+            return await session.send_request(call_req, mcp_types.CallToolResult)
+
+        result, transport, err_resp = await self._run_mcp_session(
+            base_url=base_url,
+            allowed_hosts=allowed_hosts,
+            secret_value=secret_value,
+            auth_injection=auth_injection,
+            timeout_seconds=self._http_timeout_seconds,
+            max_response_bytes=self._max_response_bytes,
+            operation=_call,
+        )
+        if err_resp is not None or result is None:
+            return err_resp or OutboundResponse(
+                outcome="unknown", status_code=None, body_text="", error_code="upstream_transport"
+            )
         raw_body = result.model_dump_json(by_alias=True, exclude_none=True)
         body_text, truncated = _scrub_and_bound_text(
             raw_body, scrubber=self._scrubber, max_bytes=self._max_response_bytes
@@ -1122,3 +1235,121 @@ class OutboundGateway:
         return OutboundResponse(
             outcome="succeeded", status_code=status, body_text=body_text, truncated=truncated
         )
+
+    def _scrub_schema_value(self, value: object, *, _depth: int = 0) -> object:
+        if _depth > _MAX_SCHEMA_DEPTH:
+            raise ValueError("mcp_tool_schema_too_deep")
+        if isinstance(value, str):
+            return self._scrubber.scrub_text(value)
+        if isinstance(value, dict):
+            return {
+                self._scrubber.scrub_text(str(k)): self._scrub_schema_value(v, _depth=_depth + 1)
+                for k, v in value.items()
+            }
+        if isinstance(value, list):
+            return [self._scrub_schema_value(item, _depth=_depth + 1) for item in value]
+        return value
+
+    def _retain_discovered_tool(
+        self,
+        tool: mcp_types.Tool,
+        *,
+        allowed_set: frozenset[str],
+        allow_all: bool,
+        seen: set[str],
+        total_bytes: int,
+    ) -> tuple[mcp_types.Tool | None, int]:
+        tname = tool.name.strip()
+        if not tname or tname in seen or (not allow_all and tname not in allowed_set):
+            return None, total_bytes
+        if self._scrubber.contains_secret(tname) or self._scrubber.scrub_text(tname) != tname:
+            return None, total_bytes
+        try:
+            scrubbed_schema = self._scrub_schema_value(dict(tool.inputSchema))
+            if not isinstance(scrubbed_schema, dict):
+                return None, total_bytes
+            encoded = json.dumps(scrubbed_schema, separators=(",", ":"), allow_nan=False).encode(
+                "utf-8"
+            )
+        except TypeError, ValueError, RecursionError:
+            return None, total_bytes
+        if (
+            len(encoded) > _MAX_TOOL_SCHEMA_BYTES
+            or total_bytes + len(encoded) > _MAX_TOTAL_DISCOVERED_SCHEMA_BYTES
+        ):
+            return None, total_bytes
+        desc = (
+            self._scrubber.scrub_text(tool.description)[:2048]
+            if isinstance(tool.description, str) and tool.description
+            else None
+        )
+        seen.add(tname)
+        return (
+            mcp_types.Tool(name=tname, description=desc, inputSchema=scrubbed_schema),
+            total_bytes + len(encoded),
+        )
+
+    async def list_mcp_tools(
+        self,
+        *,
+        base_url: str,
+        allowed_hosts: Sequence[str],
+        allowed_tools: Sequence[str],
+        secret_value: str | None = None,
+        auth_injection: Mapping[str, object] | None = None,
+    ) -> McpToolListResult:
+        """Discover allowlisted upstream Streamable HTTP MCP tools with strict bounds."""
+        allowed_set = frozenset(t.strip() for t in allowed_tools if t.strip())
+        if not allowed_set:
+            return McpToolListResult(tools=())
+        allow_all = "*" in allowed_set
+        timeout_s = min(_DEFAULT_DISCOVERY_TIMEOUT_SECONDS, self._http_timeout_seconds)
+
+        async def _list_pages(session: ClientSession) -> tuple[mcp_types.Tool, ...]:
+            retained: list[mcp_types.Tool] = []
+            seen: set[str] = set()
+            seen_cursors: set[str] = set()
+            total_bytes = 0
+            cursor: str | None = None
+            for _ in range(_MAX_DISCOVERY_PAGES):
+                page = await session.list_tools(cursor=cursor)
+                for tool in page.tools:
+                    if len(retained) >= _MAX_DISCOVERED_MCP_TOOLS:
+                        break
+                    sanitized, total_bytes = self._retain_discovered_tool(
+                        tool,
+                        allowed_set=allowed_set,
+                        allow_all=allow_all,
+                        seen=seen,
+                        total_bytes=total_bytes,
+                    )
+                    if sanitized is not None:
+                        retained.append(sanitized)
+                next_cursor = page.nextCursor
+                if (
+                    len(retained) >= _MAX_DISCOVERED_MCP_TOOLS
+                    or (not allow_all and allowed_set.issubset(seen))
+                    or not next_cursor
+                    or next_cursor in seen_cursors
+                ):
+                    break
+                seen_cursors.add(next_cursor)
+                cursor = next_cursor
+            return tuple(retained)
+
+        retained_tools, _, err_resp = await self._run_mcp_session(
+            base_url=base_url,
+            allowed_hosts=allowed_hosts,
+            secret_value=secret_value,
+            auth_injection=auth_injection,
+            timeout_seconds=timeout_s,
+            max_response_bytes=max(self._max_response_bytes, _MAX_TOTAL_DISCOVERED_SCHEMA_BYTES),
+            operation=_list_pages,
+        )
+        if err_resp is not None or retained_tools is None:
+            return McpToolListResult(
+                tools=(),
+                error_code=(err_resp.error_code if err_resp is not None else None)
+                or "mcp_list_error",
+            )
+        return McpToolListResult(tools=retained_tools)

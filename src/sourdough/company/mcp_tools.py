@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import hashlib
 import hmac
 import json
@@ -9,6 +10,7 @@ import re
 import secrets
 import threading
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal
 
@@ -42,6 +44,7 @@ from sourdough.domain.errors import (
     ValidationError,
     format_pydantic_errors,
 )
+from sourdough.domain.ids import SLUG_PATTERN, canonical_json_sha256
 from sourdough.domain.types import FindingSeverity, TaskMode, TriggerKind
 
 if TYPE_CHECKING:
@@ -58,6 +61,11 @@ _MCP_PROTOCOL_VERSION: Final[str] = "2025-03-26"
 _MAX_MCP_BODY_BYTES: Final[int] = 4 * 1024 * 1024
 _HEX_64_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}\Z")
 _TOOL_FORBIDDEN_CODE: Final[int] = -32003
+_EXT_TOOL_PREFIX: Final[str] = "ext__"
+_EXT_CALL_ID_PARAM: Final[str] = "_sourdough_call_id"
+_UPSTREAM_TOOL_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[^\x00-\x20\x7f]{1,128}\Z")
+_EXT_TOOL_CACHE_TTL: Final[timedelta] = timedelta(seconds=60)
+_MAX_EXT_TOOL_CACHE_ENTRIES: Final[int] = 64
 
 
 class _SubmitArgs(StrictModel):
@@ -236,6 +244,19 @@ def _rpc_err(req_id: str | int | None, code: int, message: str) -> dict[str, obj
     ).model_dump(by_alias=True, exclude_none=True)
 
 
+def _parse_ext_tool_name(name: str) -> tuple[str, str] | None:
+    """Parse mediated external MCP tool name `ext__<connector_slug>__<upstream_tool>`."""
+    if not name.startswith(_EXT_TOOL_PREFIX):
+        return None
+    rest = name[len(_EXT_TOOL_PREFIX) :]
+    slug, sep, upstream_tool = rest.partition("__")
+    if not sep or not SLUG_PATTERN.fullmatch(slug):
+        return None
+    if not _UPSTREAM_TOOL_NAME_RE.fullmatch(upstream_tool):
+        return None
+    return slug, upstream_tool
+
+
 def _tool_result_dict(payload: dict[str, object], *, is_error: bool) -> dict[str, object]:
     res = mtypes.CallToolResult(
         content=[
@@ -268,6 +289,9 @@ class McpToolServer:
         self._lock = threading.RLock()
         self._by_hash: dict[str, McpSessionBinding] = {}
         self._by_session: dict[str, str] = {}
+        self._ext_tool_cache: collections.OrderedDict[
+            tuple[str, str], tuple[datetime, tuple[mtypes.Tool, ...]]
+        ] = collections.OrderedDict()
         self._company.register_pause_hook(self.revoke_all, urgent=True)
 
     def issue_session_token(
@@ -406,18 +430,269 @@ class McpToolServer:
                 capabilities=mtypes.ServerCapabilities(tools=mtypes.ToolsCapability()),
                 serverInfo=mtypes.Implementation(name="sourdough-os", version="3.0.0"),
             )
-            return 200, _rpc_ok(req_id, init.model_dump(by_alias=True, exclude_none=True))
+            return 200, _rpc_ok(
+                req_id, init.model_dump(mode="json", by_alias=True, exclude_none=True)
+            )
         if method == "ping":
             return 200, _rpc_ok(req_id, {})
         if method == "tools/list":
-            listed = mtypes.ListToolsResult(
-                tools=[_TOOL_DEFINITIONS[name] for name in MODE_TOOLS[binding.mode]]
+            tools = [_TOOL_DEFINITIONS[name] for name in MODE_TOOLS[binding.mode]]
+            tools.extend(await self._discover_proxied_tools(tok_hash, binding))
+            listed = mtypes.ListToolsResult(tools=tools)
+            return 200, _rpc_ok(
+                req_id, listed.model_dump(mode="json", by_alias=True, exclude_none=True)
             )
-            return 200, _rpc_ok(req_id, listed.model_dump(by_alias=True, exclude_none=True))
         if method == "tools/call":
             return 200, await self._handle_tool_call(tok_hash, binding, req_id, params)
         safe_method = self._company.scrubber.scrub_text(method)[:64]
         return 200, _rpc_err(req_id, mtypes.METHOD_NOT_FOUND, f"Method not found: {safe_method!r}")
+
+    async def _get_or_fetch_connector_tools(
+        self, conn: Mapping[str, object], *, now: datetime
+    ) -> tuple[mtypes.Tool, ...]:
+        cache_key = (str(conn["connector_id"]), str(conn["updated_at"]))
+        with self._lock:
+            entry = self._ext_tool_cache.get(cache_key)
+            if entry is not None and timedelta(0) <= (now - entry[0]) < _EXT_TOOL_CACHE_TTL:
+                self._ext_tool_cache.move_to_end(cache_key)
+                return entry[1]
+        try:
+            res = await self._outbound.list_connector_mcp_tools(conn)
+        except SourdoughError, OSError, ValueError:
+            return ()
+        if res is None or res.error_code is not None:
+            return ()
+        with self._lock:
+            self._ext_tool_cache[cache_key] = (now, res.tools)
+            self._ext_tool_cache.move_to_end(cache_key)
+            while len(self._ext_tool_cache) > _MAX_EXT_TOOL_CACHE_ENTRIES:
+                self._ext_tool_cache.popitem(last=False)
+        return res.tools
+
+    def _append_proxied_connector_tools(
+        self, slug: str, tools: tuple[mtypes.Tool, ...], out: list[mtypes.Tool]
+    ) -> None:
+        for tool in tools:
+            if not _UPSTREAM_TOOL_NAME_RE.fullmatch(tool.name):
+                continue
+            if (
+                self._company.scrubber.contains_secret(tool.name)
+                or self._company.scrubber.scrub_text(tool.name) != tool.name
+            ):
+                continue
+            desc = f"[{slug}] {tool.description}" if tool.description else f"[{slug}] {tool.name}"
+            schema: dict[str, object] = dict(tool.inputSchema)
+            if schema.get("type") == "object" or isinstance(schema.get("properties"), dict):
+                raw_props = schema.get("properties")
+                props: dict[str, object] = dict(raw_props) if isinstance(raw_props, dict) else {}
+                if _EXT_CALL_ID_PARAM not in props:
+                    props[_EXT_CALL_ID_PARAM] = {
+                        "type": "string",
+                        "description": (
+                            "Optional stable idempotency key preserved across task retries and "
+                            "session recovery (stripped before forwarding upstream)."
+                        ),
+                    }
+                    schema["properties"] = props
+            out.append(
+                mtypes.Tool(
+                    name=f"{_EXT_TOOL_PREFIX}{slug}__{tool.name}",
+                    description=desc[:2048],
+                    inputSchema=schema,
+                )
+            )
+
+    async def _discover_proxied_tools(
+        self, tok_hash: str, binding: McpSessionBinding
+    ) -> list[mtypes.Tool]:
+        if "sourdough_external_call" not in MODE_TOOLS[binding.mode]:
+            return []
+        with self._company.db.read_tx() as tx:
+            if not self._is_token_active(binding.session_id, tok_hash):
+                raise AuthError("invalid_mcp_token", "MCP session token was revoked.")
+            self._company.require_active_company(tx)
+            if (
+                tx.fetchone(
+                    "SELECT 1 FROM sessions WHERE session_id = ? AND status = 'running'",
+                    (binding.session_id,),
+                )
+                is None
+            ):
+                return []
+            connectors, _ = self._load_visible_connectors_tx(
+                tx, agent_id=binding.agent_id, mode=binding.mode, kind_filter="mcp"
+            )
+        if not connectors:
+            return []
+        now = self._company.clock.now_utc()
+        proxied: list[mtypes.Tool] = []
+        for conn in connectors:
+            if not self._is_token_active(binding.session_id, tok_hash):
+                raise AuthError("invalid_mcp_token", "MCP session token was revoked.")
+            slug = str(conn["slug"])
+            tools = await self._get_or_fetch_connector_tools(conn, now=now)
+            self._append_proxied_connector_tools(slug, tools, proxied)
+        if not self._is_token_active(binding.session_id, tok_hash):
+            raise AuthError("invalid_mcp_token", "MCP session token was revoked.")
+        return proxied
+
+    def _sourdough_error_result(self, req_id: str | int, exc: SourdoughError) -> dict[str, object]:
+        err_obj: dict[str, object] = {
+            "error": {
+                "code": exc.code,
+                "message": self._company.scrubber.scrub_text(exc.message),
+            }
+        }
+        return _rpc_ok(req_id, _tool_result_dict(err_obj, is_error=True))
+
+    async def _execute_mediated_outbound(
+        self,
+        binding: McpSessionBinding,
+        *,
+        connector_slug: str,
+        client_call_id: str,
+        read_client_call_id: str | None = None,
+        method: str,
+        path: str,
+        tool_name: str | None = None,
+        body: object = None,
+        arguments: dict[str, object] | None = None,
+        claimed_amount_micros: int | None = None,
+    ) -> dict[str, object]:
+        try:
+            res = await self._outbound.execute_outbound_action(
+                session_id=binding.session_id,
+                task_id=binding.task_id,
+                agent_id=binding.agent_id,
+                connector_slug=connector_slug,
+                client_call_id=client_call_id,
+                read_client_call_id=read_client_call_id,
+                method=method,
+                path=path,
+                tool_name=tool_name,
+                body=body,
+                arguments=arguments,
+                claimed_amount_micros=claimed_amount_micros,
+            )
+        except BaseException:
+            self._revoke_if_task_stopped(binding)
+            raise
+        if res.get("status") in {"held_for_approval", "held", "unknown"}:
+            self.revoke_session(binding.session_id)
+        return res
+
+    def _format_ext_tool_result(self, payload: dict[str, object]) -> dict[str, object]:
+        status = payload.get("status")
+        if status == "succeeded":
+            summary = payload.get("response_summary")
+            if isinstance(summary, dict) and isinstance(summary.get("body"), str):
+                try:
+                    raw_obj = parse_finite_json(summary["body"].encode("utf-8"))
+                except ValueError, RecursionError:
+                    raw_obj = None
+                if isinstance(raw_obj, dict) and "content" in raw_obj:
+                    try:
+                        parsed = mtypes.CallToolResult.model_validate(raw_obj)
+                    except PydanticValidationError:
+                        parsed = None
+                    if parsed is not None:
+                        dumped = parsed.model_dump(mode="json", by_alias=True, exclude_none=True)
+                        scrubbed = scrub_json_value(self._company.scrubber, dumped)
+                        if isinstance(scrubbed, dict):
+                            return scrubbed
+        safe = scrub_json_value(self._company.scrubber, payload)
+        safe_dict = safe if isinstance(safe, dict) else {"result": safe}
+        return _tool_result_dict(safe_dict, is_error=(status in {"failed", "unknown"}))
+
+    async def _handle_ext_tool_call(
+        self,
+        tok_hash: str,
+        binding: McpSessionBinding,
+        req_id: str | int,
+        *,
+        slug: str,
+        upstream_tool: str,
+        raw_args: dict[str, object],
+    ) -> dict[str, object]:
+        forwarded_args = dict(raw_args)
+        explicit_call_id = forwarded_args.pop(_EXT_CALL_ID_PARAM, None)
+        read_client_call_id: str | None = None
+        if explicit_call_id is not None:
+            if not isinstance(explicit_call_id, str):
+                return self._sourdough_error_result(
+                    req_id,
+                    ValidationError(
+                        "invalid_client_call_id", f"{_EXT_CALL_ID_PARAM} must be a string."
+                    ),
+                )
+            client_call_id = explicit_call_id
+        else:
+            try:
+                op_digest = canonical_json_sha256(
+                    {"tool_name": upstream_tool, "arguments": forwarded_args}
+                )[:32]
+            except (TypeError, ValueError) as exc:
+                return self._sourdough_error_result(
+                    req_id,
+                    ValidationError(
+                        "invalid_outbound_payload", f"Outbound payload must be finite JSON: {exc}"
+                    ),
+                )
+            client_call_id = f"ext-op-{op_digest}"
+            req_seed = f"{binding.session_id}:{type(req_id).__name__}:{req_id}"
+            req_digest = hashlib.sha256(req_seed.encode()).hexdigest()[:16]
+            read_client_call_id = f"ext-read-{binding.session_id}-{req_digest}"
+        try:
+            with self._company.db.read_tx() as tx:
+                self._require_running_session_tx(tx, binding, tok_hash)
+            res = await self._execute_mediated_outbound(
+                binding,
+                connector_slug=slug,
+                client_call_id=client_call_id,
+                read_client_call_id=read_client_call_id,
+                method="POST",
+                path="/",
+                tool_name=upstream_tool,
+                arguments=forwarded_args,
+            )
+        except AuthError:
+            raise
+        except SourdoughError as exc:
+            return self._sourdough_error_result(req_id, exc)
+        return _rpc_ok(req_id, self._format_ext_tool_result(res))
+
+    async def _route_ext_tool_call(
+        self,
+        tok_hash: str,
+        binding: McpSessionBinding,
+        req_id: str | int,
+        *,
+        name: str,
+        raw_args: dict[str, object],
+    ) -> dict[str, object]:
+        if "sourdough_external_call" not in MODE_TOOLS[binding.mode]:
+            safe_name = self._company.scrubber.scrub_text(name)[:64]
+            return _rpc_err(
+                req_id,
+                _TOOL_FORBIDDEN_CODE,
+                f"Tool {safe_name!r} forbidden in mode {binding.mode!r}.",
+            )
+        parsed_ext = _parse_ext_tool_name(name)
+        if parsed_ext is None:
+            safe_name = self._company.scrubber.scrub_text(name)[:64]
+            return _rpc_err(
+                req_id,
+                _TOOL_FORBIDDEN_CODE,
+                f"Malformed external MCP tool name {safe_name!r}.",
+            )
+        return await self._handle_ext_tool_call(
+            tok_hash,
+            binding,
+            req_id,
+            slug=parsed_ext[0],
+            upstream_tool=parsed_ext[1],
+            raw_args=raw_args,
+        )
 
     async def _handle_tool_call(
         self, tok_hash: str, binding: McpSessionBinding, req_id: str | int, params: object
@@ -429,6 +704,10 @@ class McpToolServer:
         if not isinstance(name, str) or not isinstance(raw_args, dict):
             return _rpc_err(
                 req_id, mtypes.INVALID_PARAMS, "tools/call requires string name and object args."
+            )
+        if name.startswith(_EXT_TOOL_PREFIX):
+            return await self._route_ext_tool_call(
+                tok_hash, binding, req_id, name=name, raw_args=raw_args
             )
         if name not in MODE_TOOLS[binding.mode]:
             safe_name = self._company.scrubber.scrub_text(name)[:64]
@@ -453,13 +732,7 @@ class McpToolServer:
         except AuthError:
             raise
         except SourdoughError as exc:
-            err_obj: dict[str, object] = {
-                "error": {
-                    "code": exc.code,
-                    "message": self._company.scrubber.scrub_text(exc.message),
-                }
-            }
-            return _rpc_ok(req_id, _tool_result_dict(err_obj, is_error=True))
+            return self._sourdough_error_result(req_id, exc)
         safe = scrub_json_value(self._company.scrubber, payload)
         safe_dict = safe if isinstance(safe, dict) else {"result": safe}
         return _rpc_ok(req_id, _tool_result_dict(safe_dict, is_error=False))
@@ -529,26 +802,17 @@ class McpToolServer:
     async def _tool_external_call(
         self, binding: McpSessionBinding, args: _ExternalCallArgs
     ) -> dict[str, object]:
-        try:
-            res = await self._outbound.execute_outbound_action(
-                session_id=binding.session_id,
-                task_id=binding.task_id,
-                agent_id=binding.agent_id,
-                connector_slug=args.connector_slug,
-                client_call_id=args.client_call_id,
-                method=args.method if args.method is not None else "POST",
-                path=args.path if args.path is not None else "/",
-                tool_name=args.tool_name,
-                body=args.body,
-                arguments=args.arguments,
-                claimed_amount_micros=args.claimed_amount_micros,
-            )
-        except BaseException:
-            self._revoke_if_task_stopped(binding)
-            raise
-        if res.get("status") in {"held_for_approval", "held", "unknown"}:
-            self.revoke_session(binding.session_id)
-        return res
+        return await self._execute_mediated_outbound(
+            binding,
+            connector_slug=args.connector_slug,
+            client_call_id=args.client_call_id,
+            method=args.method if args.method is not None else "POST",
+            path=args.path if args.path is not None else "/",
+            tool_name=args.tool_name,
+            body=args.body,
+            arguments=args.arguments,
+            claimed_amount_micros=args.claimed_amount_micros,
+        )
 
     def _tool_request_decision(
         self, tok_hash: str, binding: McpSessionBinding, args: _RequestDecisionArgs
@@ -660,7 +924,7 @@ class McpToolServer:
             )
 
     def _load_visible_connectors_tx(
-        self, tx: ReadSqlTx, *, agent_id: str, mode: TaskMode
+        self, tx: ReadSqlTx, *, agent_id: str, mode: TaskMode, kind_filter: str | None = None
     ) -> tuple[list[dict[str, object]], bool]:
         if mode == "review":
             return [], False
@@ -670,11 +934,17 @@ class McpToolServer:
         if ag is None:
             raise NotFoundError("agent_not_found", f"Agent not found: {agent_id}")
         allowed = parse_agent_allowed_connectors(ag["allowed_connectors_json"])
+        cols = (
+            "connector_id, slug, kind, base_url, allowed_hosts_json, allowed_methods_json, "
+            "allowed_paths_json, allowed_tools_json, operation_rules_json, secret_id, "
+            "auth_injection_json, updated_at"
+        )
+        where = "enabled = 1 AND kind = ?" if kind_filter else "enabled = 1"
+        base_params: tuple[object, ...] = (kind_filter,) if kind_filter else ()
         if allowed is None:
             return tx.fetch_bounded(
-                "SELECT slug, kind, allowed_methods_json, allowed_paths_json, "
-                "allowed_tools_json, operation_rules_json FROM connectors "
-                "WHERE enabled = 1 ORDER BY slug ASC",
+                f"SELECT {cols} FROM connectors WHERE {where} ORDER BY slug ASC",
+                base_params,
                 limit=50,
             )
         if not allowed:
@@ -682,10 +952,9 @@ class McpToolServer:
         sorted_slugs = sorted(allowed)
         placeholders = ", ".join("?" for _ in sorted_slugs)
         return tx.fetch_bounded(
-            "SELECT slug, kind, allowed_methods_json, allowed_paths_json, "
-            "allowed_tools_json, operation_rules_json FROM connectors "
-            f"WHERE enabled = 1 AND slug IN ({placeholders}) ORDER BY slug ASC",
-            tuple(sorted_slugs),
+            f"SELECT {cols} FROM connectors WHERE {where} AND slug IN ({placeholders}) "
+            "ORDER BY slug ASC",
+            (*base_params, *sorted_slugs),
             limit=50,
         )
 
