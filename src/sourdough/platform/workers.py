@@ -244,6 +244,15 @@ class SubprocessHarnessWorker:
             )
         return None
 
+    def _track_container_pid(
+        self, proc: asyncio.subprocess.Process | None, *, register: bool
+    ) -> None:
+        if proc is not None and isinstance(self._sandbox, ContainerSandboxProvider):
+            if register:
+                self._sandbox.register_worker_pid(proc.pid)
+            else:
+                self._sandbox.unregister_worker_pid(proc.pid)
+
     async def _spawn_worker_process(
         self, argv: Sequence[str], *, cwd: str, env: Mapping[str, str]
     ) -> asyncio.subprocess.Process:
@@ -289,6 +298,7 @@ class SubprocessHarnessWorker:
             log_fd = _open_log_0600(pathlib.Path(request.log_path))
             with os.fdopen(log_fd, "w", encoding="utf-8") as log_fh:
                 proc = await self._spawn_worker_process(argv, cwd=request.clone_dir, env=proc_env)
+                self._track_container_pid(proc, register=True)
                 self._active_procs[request.session_id] = proc
                 if cname is not None:
                     self._active_containers[request.session_id] = cname
@@ -325,6 +335,7 @@ class SubprocessHarnessWorker:
             if not terminated and (proc is not None or cname is not None):
                 terminated = True
                 await asyncio.shield(self._terminate_resources(proc, cname))
+            self._track_container_pid(proc, register=False)
             self._active_procs.pop(request.session_id, None)
             self._active_containers.pop(request.session_id, None)
             self._killed_sessions.pop(request.session_id, None)

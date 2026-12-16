@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import grp
+import hashlib
 import os
 import pathlib
 import posixpath
@@ -345,6 +346,7 @@ async def _exec_bounded(
     kill_env: Mapping[str, str] | None = None,
     user: int | None = None,
     group: int | None = None,
+    on_pid: tuple[Callable[[int], None], Callable[[int], None]] | None = None,
 ) -> SandboxCommandResult:
     if (
         isinstance(timeout_seconds, bool)
@@ -365,6 +367,8 @@ async def _exec_bounded(
         group=group if drop_creds else None,
         extra_groups=[] if drop_creds else None,
     )
+    if on_pid is not None:
+        on_pid[0](proc.pid)
     limit = _MAX_OUTPUT_BYTES + 1
     out_buf, err_buf = bytearray(), bytearray()
     out_task = asyncio.create_task(_drain_bounded(proc.stdout, out_buf, limit))
@@ -379,6 +383,9 @@ async def _exec_bounded(
     except BaseException:
         await asyncio.shield(_kill_and_reap(proc, readers, on_timeout_kill, kill_env))
         raise
+    finally:
+        if on_pid is not None:
+            on_pid[1](proc.pid)
     elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
     return SandboxCommandResult(
         exit_code=-9 if timed_out else (proc.returncode if proc.returncode is not None else -1),
@@ -1007,6 +1014,38 @@ def _chmod_and_chown_ro_file(path: pathlib.Path, uid: int, gid: int) -> None:
         os.close(fd)
 
 
+_CONTAINER_MARKER_ENV: Final[str] = "SOURDOUGH_CONTAINER_COMPANY_ID"
+_CONTAINER_PIDS_FILE: Final[str] = "container_workers.pids"
+_PROC_ROOT: Final[pathlib.Path] = pathlib.Path("/proc")
+
+
+def _read_proc_uids(proc_dir: pathlib.Path) -> set[int] | None:
+    try:
+        text = (proc_dir / "status").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("Uid:"):
+            parts = line.split()[1:]
+            return {int(tok) for tok in parts if tok.isdigit()}
+    return None
+
+
+def _kill_pid_or_pgid(pid: int) -> bool:
+    if pid <= 1 or pid == os.getpid():
+        return False
+    killed = False
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        pgid = os.getpgid(pid)
+        if pgid > 1 and pgid != os.getpgid(0):
+            os.killpg(pgid, signal.SIGKILL)
+            killed = True
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        os.kill(pid, signal.SIGKILL)
+        killed = True
+    return killed
+
+
 def _append_git_safe_directory(env: dict[str, str], repo_dir: pathlib.Path) -> None:
     """Grant Git read trust strictly for one server-owned read-only review clone."""
     raw_count = env.get("GIT_CONFIG_COUNT", "0").strip()
@@ -1027,8 +1066,8 @@ class ContainerSandboxProvider:
     Designed for running Sourdough inside an already-isolated non-production Linux container
     where nested user/mount namespaces (`bwrap` / Docker-in-Docker) are unavailable.
     Requires a distinct unprivileged `--worker-user` (server running as root) so POSIX
-    permissions enforce `<company_dir>` isolation and read-only review clones.
-    Hard-rejected in `ENV=production` (use `OciSandboxProvider` in production).
+    permissions enforce `<company_dir>` isolation, read-only review clones, and a separate
+    unprivileged UID/GID for standing checks. Hard-rejected in `ENV=production`.
     """
 
     def __init__(
@@ -1064,8 +1103,14 @@ class ContainerSandboxProvider:
         self._company_dir = company_dir.resolve()
         self._worker_uid = uid
         self._worker_gid = gid
+        self._check_uid = 65534 if uid != 65534 else 65533
+        self._check_gid = 65534 if gid != 65534 else 65533
         self._worker_name = name
         self._worker_home = home
+        self._company_marker = hashlib.sha256(str(self._company_dir).encode("utf-8")).hexdigest()[
+            :16
+        ]
+        self._tracked_pids: set[int] = set()
 
     @property
     def is_oci(self) -> bool:
@@ -1074,8 +1119,42 @@ class ContainerSandboxProvider:
 
     @property
     def subprocess_user_group(self) -> tuple[int, int]:
-        """Return distinct non-root `(uid, gid)` for subprocess privilege drop."""
+        """Return distinct non-root `(uid, gid)` for worker subprocess privilege drop."""
         return (self._worker_uid, self._worker_gid)
+
+    @property
+    def check_user_group(self) -> tuple[int, int]:
+        """Return non-root `(uid, gid)` for standing checks distinct from both root and worker."""
+        return (self._check_uid, self._check_gid)
+
+    def _pids_file(self) -> pathlib.Path:
+        return self._company_dir / _CONTAINER_PIDS_FILE
+
+    def _persist_tracked_pids(self) -> None:
+        if not self._company_dir.is_dir():
+            return
+        pfile = self._pids_file()
+        payload = "".join(f"{pid}\n" for pid in sorted(self._tracked_pids))
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        with contextlib.suppress(OSError):
+            fd = os.open(str(pfile), flags, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                os.write(fd, payload.encode("ascii"))
+            finally:
+                os.close(fd)
+
+    def register_worker_pid(self, pid: int) -> None:
+        """Record an active worker/check PID in `0600` server state for crash orphan reaping."""
+        if pid > 1:
+            self._tracked_pids.add(pid)
+            self._persist_tracked_pids()
+
+    def unregister_worker_pid(self, pid: int) -> None:
+        """Remove a terminated worker/check PID from persisted crash-reap tracking."""
+        if pid in self._tracked_pids:
+            self._tracked_pids.discard(pid)
+            self._persist_tracked_pids()
 
     def _harden_company_dir(self) -> None:
         if not self._company_dir.is_dir():
@@ -1114,6 +1193,7 @@ class ContainerSandboxProvider:
             env["HOME"] = self._worker_home
         if self._worker_name:
             env["USER"] = self._worker_name
+        env[_CONTAINER_MARKER_ENV] = self._company_marker
 
     def prepare_worker_launch(
         self,
@@ -1167,22 +1247,71 @@ class ContainerSandboxProvider:
         cmd = _clean_argv(command)
         resolved = _validate_work_dir(self._company_dir, work_dir)
         self._harden_company_dir()
-        user_arg, group_arg = self.subprocess_user_group
+        check_uid, check_gid = self.check_user_group
         proc_env = _clean_env(env)
-        _chown_tree_nofollow(resolved, user_arg, group_arg)
-        if self._worker_home:
-            proc_env["HOME"] = self._worker_home
-        if self._worker_name:
-            proc_env["USER"] = self._worker_name
+        proc_env["HOME"] = "/tmp"
+        proc_env[_CONTAINER_MARKER_ENV] = self._company_marker
+        _chown_tree_nofollow(resolved, check_uid, check_gid, root_mode=0o700)
         return await _exec_bounded(
             cmd,
             cwd=resolved,
             env=proc_env,
             timeout_seconds=timeout_seconds,
-            user=user_arg,
-            group=group_arg,
+            user=check_uid,
+            group=check_gid,
+            on_pid=(self.register_worker_pid, self.unregister_worker_pid),
         )
 
+    def _read_tracked_orphan_pids(
+        self, proc_root: pathlib.Path, allowed_uids: set[int]
+    ) -> set[int]:
+        out: set[int] = set()
+        pfile = self._pids_file()
+        if not (pfile.is_file() and not pfile.is_symlink()):
+            return out
+        with contextlib.suppress(OSError):
+            for line in pfile.read_text(encoding="ascii", errors="ignore").splitlines():
+                raw = line.strip()
+                if not raw.isdigit():
+                    continue
+                pid = int(raw)
+                if proc_root.is_dir():
+                    uids = _read_proc_uids(proc_root / str(pid))
+                    if uids is None or not (uids & allowed_uids):
+                        continue
+                out.add(pid)
+        return out
+
+    def _scan_proc_marked_pids(self, proc_root: pathlib.Path, allowed_uids: set[int]) -> set[int]:
+        out: set[int] = set()
+        if not proc_root.is_dir():
+            return out
+        marker = f"{_CONTAINER_MARKER_ENV}={self._company_marker}\x00".encode("ascii")
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid <= 1 or pid == os.getpid():
+                continue
+            uids = _read_proc_uids(entry)
+            if uids is None or not (uids & allowed_uids):
+                continue
+            with contextlib.suppress(OSError):
+                if marker in (entry / "environ").read_bytes():
+                    out.add(pid)
+        return out
+
+    def _collect_orphan_candidates(self, proc_root: pathlib.Path) -> set[int]:
+        allowed_uids = {self._worker_uid, self._check_uid}
+        return self._read_tracked_orphan_pids(
+            proc_root, allowed_uids
+        ) | self._scan_proc_marked_pids(proc_root, allowed_uids)
+
     async def reap_orphans(self) -> int:
-        """No-op orphan reaper for process-group-managed in-container sandboxes."""
-        return 0
+        """Reap surviving company-scoped worker/check processes from prior crashed server runs."""
+        candidates = self._collect_orphan_candidates(_PROC_ROOT)
+        reaped = sum(1 for pid in sorted(candidates) if _kill_pid_or_pgid(pid))
+        self._tracked_pids.clear()
+        with contextlib.suppress(OSError):
+            self._pids_file().unlink(missing_ok=True)
+        return reaped

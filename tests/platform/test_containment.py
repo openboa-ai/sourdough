@@ -517,6 +517,7 @@ async def test_container_sandbox_provider_production_gate_readonly_and_hardening
     captured_kwargs: list[dict[str, object]] = []
 
     class _FakeProc:
+        pid = 51001
         returncode = 0
         stdout = None
         stderr = None
@@ -530,6 +531,9 @@ async def test_container_sandbox_provider_production_gate_readonly_and_hardening
 
     chk_dir = cdir / "staging" / "chk_1"
     chk_dir.mkdir()
+    check_uid, check_gid = sb.check_user_group
+    assert check_uid not in {0, distinct_uid}
+    assert check_gid not in {0, distinct_gid}
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(os, "fchown", lambda _fd, _u, _g: None)
         mp.setattr(os, "chown", lambda *_a, **_kw: None)
@@ -540,7 +544,34 @@ async def test_container_sandbox_provider_production_gate_readonly_and_hardening
             timeout_seconds=10,
         )
     assert res_chk.exit_code == 0
-    assert captured_kwargs[-1]["user"] == distinct_uid
-    assert captured_kwargs[-1]["group"] == distinct_gid
+    assert stat.S_IMODE(chk_dir.lstat().st_mode) == 0o700
+    assert captured_kwargs[-1]["user"] == check_uid
+    assert captured_kwargs[-1]["group"] == check_gid
     assert captured_kwargs[-1]["extra_groups"] == []
-    assert await sb.reap_orphans() == 0
+
+    # Verify startup reap_orphans kills both tracked PIDs and marked /proc orphans while ignoring
+    # unrelated UIDs.
+    fake_proc = tmp_path / "fake_proc"
+    for pid_str, uid_val, env_bytes in (
+        ("42001", distinct_uid, b"PATH=/usr/bin\x00"),
+        ("42002", check_uid, f"SOURDOUGH_CONTAINER_COMPANY_ID={sb._company_marker}\x00".encode()),
+        ("42003", 99999, f"SOURDOUGH_CONTAINER_COMPANY_ID={sb._company_marker}\x00".encode()),
+    ):
+        pdir = fake_proc / pid_str
+        pdir.mkdir(parents=True)
+        (pdir / "status").write_text(f"Uid:\t{uid_val}\t{uid_val}\t{uid_val}\t{uid_val}\n")
+        (pdir / "environ").write_bytes(env_bytes)
+    sb.register_worker_pid(42001)
+    killed_pids: list[int] = []
+
+    def _record_kill(pid: int) -> bool:
+        killed_pids.append(pid)
+        return True
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("sourdough.platform.containment._PROC_ROOT", fake_proc)
+        mp.setattr("sourdough.platform.containment._kill_pid_or_pgid", _record_kill)
+        reaped = await sb.reap_orphans()
+    assert reaped == 2
+    assert set(killed_pids) == {42001, 42002}
+    assert not sb._pids_file().exists()
