@@ -660,18 +660,39 @@ def test_sqlite_v3_to_v4_migration_adds_supersedes_proposal_dedup_and_review_bud
         raw.execute(
             "INSERT INTO agents (agent_id, slug, name, harness, model, daily_budget_micros, "
             "status, created_at, updated_at) "
-            "VALUES ('agt_v3', 'v3', 'V3', 'scripted', 'm', 1000, 'active', ?, ?)",
-            (ts, ts),
+            "VALUES ('agt_v3', 'v3', 'V3', 'scripted', 'm', 1000, 'active', ?, ?), "
+            "('agt_rev', 'rev', 'Rev', 'scripted', 'm2', 1000, 'active', ?, ?)",
+            (ts, ts, ts, ts),
         )
+        sha_s = "a" * 40
         raw.execute(
-            "INSERT INTO tasks (task_id, agent_id, title, instructions, created_at, updated_at) "
-            "VALUES ('tsk_v3', 'agt_v3', 'V3 Task', 'Do', ?, ?)",
-            (ts, ts),
+            "INSERT INTO tasks (task_id, parent_task_id, agent_id, mode, target_sha, title, "
+            "instructions, created_at, updated_at) VALUES "
+            "('tsk_v3', NULL, 'agt_v3', 'standard', NULL, 'V3 Task', 'Do', ?, ?), "
+            "('tsk_rev', 'tsk_v3', 'agt_rev', 'review', ?, 'V3 Rev', 'Check', ?, ?)",
+            (ts, ts, sha_s, ts, ts),
         )
+        # Legacy v3 dedup-update: F1 at T1, F2 approved at T2, F1 dedup-updated to
+        # changes_requested at T3 > T2; backfill MUST preserve F1 > F2 after v3->v4 upgrade!
+        t1 = "2026-06-15T12:00:01.000000Z"
+        t2 = "2026-06-15T12:00:02.000000Z"
+        t3 = "2026-06-15T12:00:03.000000Z"
         raw.execute(
-            "INSERT INTO findings (finding_id, task_id, severity, title, summary, status, "
-            "created_at, updated_at) VALUES ('fnd_v3', 'tsk_v3', 'info', 'Old', 'S', 'open', ?, ?)",
-            (ts, ts),
+            "INSERT INTO findings (finding_id, task_id, agent_id, severity, title, summary, "
+            "evidence_json, status, created_at, updated_at) VALUES "
+            "('fnd_v3', 'tsk_v3', 'agt_v3', 'info', 'Old', 'S', '{}', 'open', ?, ?), "
+            "('fnd_leg_1', 'tsk_rev', 'agt_rev', 'critical', 'Dedup rej', 'Bad', ?, 'open', ?, ?), "
+            "('fnd_leg_2', 'tsk_rev', 'agt_rev', 'info', 'Stale app', 'Ok', ?, 'open', ?, ?)",
+            (
+                ts,
+                ts,
+                json.dumps({"reviewed_sha": sha_s, "outcome": "changes_requested"}),
+                t1,
+                t3,
+                json.dumps({"reviewed_sha": sha_s, "outcome": "approved"}),
+                t2,
+                t2,
+            ),
         )
         raw.execute(
             "INSERT INTO proposals (proposal_id, task_id, agent_id, stop_kind, action_kind, "
@@ -704,6 +725,39 @@ def test_sqlite_v3_to_v4_migration_adds_supersedes_proposal_dedup_and_review_bud
                 "WHERE window_kind = 'company_daily' AND scope_ref = 'cmp_1'"
             )
             assert bw == {"spent_micros": 42}
+            leg1 = rtx.fetchone("SELECT evidence_json FROM findings WHERE finding_id = 'fnd_leg_1'")
+            leg2 = rtx.fetchone("SELECT evidence_json FROM findings WHERE finding_id = 'fnd_leg_2'")
+            assert leg1 is not None
+            assert leg2 is not None
+            ev1 = json.loads(str(leg1["evidence_json"]))
+            ev2 = json.loads(str(leg2["evidence_json"]))
+            assert ev1["verdict_seq"] == 2
+            assert ev2["verdict_seq"] == 1
+            assert ev1["verdict_recorded_at"] == t3
+            assert ev2["verdict_recorded_at"] == t2
+            # Verify MergeGate's exact peer-approval ranking keeps SHA blocked after upgrade.
+            approved_rows, _ = rtx.fetch_bounded(
+                "WITH ranked AS ("
+                "  SELECT f.agent_id, f.finding_id, f.status, "
+                "  json_extract(f.evidence_json, '$.outcome') AS outcome, "
+                "  ROW_NUMBER() OVER ("
+                "    PARTITION BY f.agent_id ORDER BY "
+                "      CASE WHEN json_type(f.evidence_json, '$.verdict_seq') = 'integer' "
+                "        THEN CAST(json_extract(f.evidence_json, '$.verdict_seq') AS INTEGER) "
+                "        ELSE 0 END DESC, "
+                "      COALESCE(json_extract(f.evidence_json, '$.verdict_recorded_at'), "
+                "        f.created_at) DESC, "
+                "      f.finding_id DESC"
+                "  ) AS rn "
+                "  FROM findings f JOIN tasks rt ON rt.task_id = f.task_id "
+                "  WHERE rt.parent_task_id = 'tsk_v3' AND rt.mode = 'review' "
+                "  AND rt.target_sha = ? AND f.agent_id = rt.agent_id AND f.agent_id != 'agt_v3' "
+                ") SELECT agent_id, finding_id FROM ranked "
+                "WHERE rn = 1 AND outcome = 'approved' AND status != 'dismissed'",
+                (sha_s,),
+                limit=10,
+            )
+            assert approved_rows == []
         with migrated.write_tx() as wtx:
             wtx.execute(
                 "INSERT INTO budget_windows (window_kind, scope_ref, window_key, spent_micros, "
