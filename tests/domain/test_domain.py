@@ -236,3 +236,83 @@ def test_policy_globs_skills_checks_and_budgets() -> None:
     assert b.startswith("tsk_")
     assert _UUID7_RE.fullmatch(b[4:])
     assert a < b
+
+
+def test_commons_quota_policy_and_p1_reservation() -> None:
+    from sourdough.domain.policy import (
+        evaluate_commons_quota,
+        parse_rate_limit_policy,
+        rate_limit_bucket_key,
+    )
+
+    assert parse_rate_limit_policy(None) is None
+    assert parse_rate_limit_policy({}) is None
+    rl = parse_rate_limit_policy(
+        {
+            "window_seconds": 60,
+            "max_calls_total": 4,
+            "per_agent_max_calls": 2,
+            "p1_reserved_calls": 1,
+        }
+    )
+    assert rl is not None
+    assert rate_limit_bucket_key(125, 60) == "b2"
+    assert rate_limit_bucket_key(-10, 60) == "b0"
+
+    # Bounds fail closed.
+    for bad in (
+        {"window_seconds": 0, "max_calls_total": 4, "per_agent_max_calls": 2},
+        {"window_seconds": 60, "max_calls_total": 4, "per_agent_max_calls": 5},
+        {
+            "window_seconds": 60,
+            "max_calls_total": 4,
+            "per_agent_max_calls": 2,
+            "p1_reserved_calls": 5,
+        },
+        {"window_seconds": 60, "max_calls_total": 4, "per_agent_max_calls": 2, "extra_key": 1},
+    ):
+        with pytest.raises(ValidationError):
+            parse_rate_limit_policy(bad)
+
+    # Routine P2 allowed while below non-P1 cap (3) and per-agent cap (2).
+    assert evaluate_commons_quota(
+        priority=2, window_calls=2, agent_window_calls=1, rate_limit=rl
+    ).allowed
+    # Per-agent fairness cap blocks noisy agent even when global window has room.
+    ev_ag = evaluate_commons_quota(priority=2, window_calls=2, agent_window_calls=2, rate_limit=rl)
+    assert not ev_ag.allowed
+    assert ev_ag.code == "agent_rate_limit_exceeded"
+    # P1 emergency band blocks P2/P3 when remaining == p1_reserved_calls, but admits P1!
+    ev_res = evaluate_commons_quota(priority=3, window_calls=3, agent_window_calls=1, rate_limit=rl)
+    assert not ev_res.allowed
+    assert ev_res.code == "commons_reserved_for_p1"
+    assert evaluate_commons_quota(
+        priority=1, window_calls=3, agent_window_calls=1, rate_limit=rl
+    ).allowed
+    # Hard total window cap blocks everyone including P1.
+    ev_tot = evaluate_commons_quota(priority=1, window_calls=4, agent_window_calls=0, rate_limit=rl)
+    assert not ev_tot.allowed
+    assert ev_tot.code == "connector_rate_limit_exceeded"
+    # Emergency-only connector (p1_reserved_calls == max_calls_total) blocks P2 at 0 calls.
+    p1_only = parse_rate_limit_policy(
+        {
+            "window_seconds": 60,
+            "max_calls_total": 2,
+            "per_agent_max_calls": 2,
+            "p1_reserved_calls": 2,
+        }
+    )
+    assert p1_only is not None
+    assert (
+        evaluate_commons_quota(
+            priority=2, window_calls=0, agent_window_calls=0, rate_limit=p1_only
+        ).code
+        == "commons_reserved_for_p1"
+    )
+    assert evaluate_commons_quota(
+        priority=1, window_calls=0, agent_window_calls=0, rate_limit=p1_only
+    ).allowed
+    with pytest.raises(ValidationError):
+        evaluate_commons_quota(priority=4, window_calls=0, agent_window_calls=0, rate_limit=rl)
+    with pytest.raises(ValidationError):
+        evaluate_commons_quota(priority=2, window_calls=-1, agent_window_calls=0, rate_limit=rl)

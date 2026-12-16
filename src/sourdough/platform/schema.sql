@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS agents (
     harness TEXT NOT NULL CHECK (harness IN ('codex', 'claude', 'gemini', 'scripted')),
     model TEXT NOT NULL CHECK (length(trim(model)) > 0),
     writable_path_globs_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(writable_path_globs_json)),
+    allowed_connectors_json TEXT DEFAULT NULL CHECK (allowed_connectors_json IS NULL OR (json_valid(allowed_connectors_json) AND json_type(allowed_connectors_json) = 'array')),
     daily_budget_micros INTEGER NOT NULL CHECK (daily_budget_micros >= 0),
     status TEXT NOT NULL CHECK (status IN ('active', 'paused', 'retired')),
     created_at TEXT NOT NULL CHECK (created_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]Z'),
@@ -133,6 +134,7 @@ CREATE TABLE IF NOT EXISTS connectors (
     allowed_paths_json TEXT NOT NULL CHECK (json_valid(allowed_paths_json)),
     allowed_tools_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(allowed_tools_json)),
     operation_rules_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(operation_rules_json)),
+    rate_limit_policy_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(rate_limit_policy_json)),
     secret_id TEXT REFERENCES secrets(secret_id),
     auth_injection_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(auth_injection_json)),
     enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
@@ -190,14 +192,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_proposals_pending_external_action
     ON proposals(external_action_id) WHERE status = 'pending' AND external_action_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS budget_windows (
-    window_kind TEXT NOT NULL CHECK (window_kind IN ('company_daily', 'company_monthly', 'agent_daily')),
+    window_kind TEXT NOT NULL CHECK (window_kind IN ('company_daily', 'company_monthly', 'agent_daily', 'connector_window', 'connector_agent_window')),
     scope_ref TEXT NOT NULL CHECK (length(trim(scope_ref)) > 0),
     window_key TEXT NOT NULL CHECK (
         (window_kind = 'company_monthly' AND window_key GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]')
         OR (window_kind IN ('company_daily', 'agent_daily') AND window_key GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]')
+        OR (window_kind IN ('connector_window', 'connector_agent_window') AND window_key GLOB 'b[0-9]*' AND length(window_key) >= 2 AND substr(window_key, 2) NOT GLOB '*[^0-9]*')
     ),
     spent_micros INTEGER NOT NULL DEFAULT 0 CHECK (spent_micros >= 0),
     financial_committed_micros INTEGER NOT NULL DEFAULT 0 CHECK (financial_committed_micros >= 0),
+    call_count INTEGER NOT NULL DEFAULT 0 CHECK (call_count >= 0),
     updated_at TEXT NOT NULL CHECK (updated_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]Z'),
     PRIMARY KEY (window_kind, scope_ref, window_key)
 ) STRICT;

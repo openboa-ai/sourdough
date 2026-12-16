@@ -21,6 +21,7 @@ from sourdough.domain.errors import (
     ForbiddenError,
     InvariantError,
     NotFoundError,
+    PolicyDeniedError,
     ValidationError,
     format_pydantic_errors,
 )
@@ -31,6 +32,7 @@ from sourdough.domain.policy import (
     has_ascii_ctl,
     normalize_http_path,
     parse_auth_injection,
+    parse_rate_limit_policy,
 )
 from sourdough.domain.types import (
     ActionRisk,
@@ -39,6 +41,7 @@ from sourdough.domain.types import (
     CompanyPolicy,
     ConnectorKind,
     ConnectorOperationRule,
+    ConnectorRateLimitPolicy,
     FindingSeverity,
     FindingStatus,
     HarnessKind,
@@ -588,6 +591,97 @@ def parse_operation_rules(raw_json: str) -> tuple[ConnectorOperationRule, ...]:
     return tuple(out)
 
 
+def validate_rate_limit_policy(raw: Mapping[str, object] | None) -> dict[str, object]:
+    """Validate optional connector `rate_limit_policy` into canonical JSON-ready dict form."""
+    parsed = parse_rate_limit_policy(raw)
+    return {} if parsed is None else parsed.model_dump(mode="json")
+
+
+def parse_stored_rate_limit_policy(raw_json: str) -> ConnectorRateLimitPolicy | None:
+    """Parse stored connector `rate_limit_policy_json` failing closed on corrupt JSON/schema."""
+    try:
+        raw = json.loads(raw_json)
+    except (TypeError, ValueError) as exc:
+        raise InvariantError(
+            "corrupt_rate_limit_policy", "Stored connector rate_limit_policy_json is invalid JSON."
+        ) from exc
+    if not isinstance(raw, dict):
+        raise InvariantError(
+            "corrupt_rate_limit_policy",
+            "Stored connector rate_limit_policy_json must be an object.",
+        )
+    if not raw:
+        return None
+    try:
+        return parse_rate_limit_policy(raw)
+    except ValidationError as exc:
+        raise InvariantError("corrupt_rate_limit_policy", exc.message) from exc
+
+
+def validate_allowed_connectors(slugs: Sequence[str] | None) -> list[str] | None:
+    """Validate optional per-agent connector slug allowlist (`None`=all, `[]`=none)."""
+    if slugs is None:
+        return None
+    if isinstance(slugs, (str, bytes)):
+        raise ValidationError(
+            "invalid_allowed_connectors", "allowed_connectors must be a sequence of slugs."
+        )
+    cleaned: set[str] = set()
+    for item in slugs:
+        if not isinstance(item, str):
+            raise ValidationError(
+                "invalid_allowed_connectors", "Each allowed connector slug must be a string."
+            )
+        cleaned.add(validate_slug(item, "connector"))
+    if len(cleaned) > 128:
+        raise ValidationError(
+            "invalid_allowed_connectors", "allowed_connectors cannot exceed 128 slugs."
+        )
+    return sorted(cleaned)
+
+
+def parse_agent_allowed_connectors(raw_json: object) -> frozenset[str] | None:
+    """Parse stored `agents.allowed_connectors_json` failing closed on corrupt JSON/items."""
+    if raw_json is None:
+        return None
+    if not isinstance(raw_json, str):
+        raise InvariantError(
+            "corrupt_allowed_connectors", "Stored agent allowed_connectors_json must be text."
+        )
+    try:
+        parsed = json.loads(raw_json)
+    except ValueError as exc:
+        raise InvariantError(
+            "corrupt_allowed_connectors", "Stored agent allowed_connectors_json is invalid JSON."
+        ) from exc
+    if not isinstance(parsed, list):
+        raise InvariantError(
+            "corrupt_allowed_connectors", "Stored agent allowed_connectors_json must be a list."
+        )
+    out: set[str] = set()
+    for item in parsed:
+        if not isinstance(item, str) or not SLUG_PATTERN.fullmatch(item):
+            raise InvariantError(
+                "corrupt_allowed_connectors",
+                "Stored agent allowed_connectors_json contains an invalid connector slug.",
+            )
+        out.add(item)
+    return frozenset(out)
+
+
+def assert_agent_connector_allowed_tx(tx: ReadSqlTx, *, agent_id: str, connector_slug: str) -> None:
+    """Fail closed (`403`) when an agent's connector allowlist excludes `connector_slug`."""
+    row = tx.fetchone("SELECT allowed_connectors_json FROM agents WHERE agent_id = ?", (agent_id,))
+    if row is None:
+        raise NotFoundError("agent_not_found", f"Agent not found: {agent_id}")
+    allowed = parse_agent_allowed_connectors(row["allowed_connectors_json"])
+    if allowed is not None and connector_slug not in allowed:
+        raise PolicyDeniedError(
+            "connector_not_permitted_for_agent",
+            f"Agent {agent_id} is not permitted to call connector {connector_slug!r}.",
+        )
+
+
 def validate_auth_injection(
     auth: Mapping[str, object] | None, *, has_secret: bool, scrubber: SecretScrubber
 ) -> dict[str, object]:
@@ -620,12 +714,15 @@ __all__ = (
     "StrictModel",
     "TaskPriority",
     "TriggerTaskTemplate",
+    "assert_agent_connector_allowed_tx",
     "assert_no_inflight_task_work_tx",
     "await_shielded",
     "check_json_depth",
     "count_open_children_tx",
+    "parse_agent_allowed_connectors",
     "parse_finite_json",
     "parse_operation_rules",
+    "parse_stored_rate_limit_policy",
     "policy_from_mapping",
     "policy_to_json",
     "require_company_row",
@@ -635,6 +732,7 @@ __all__ = (
     "scrub_json_value",
     "strip_if_str",
     "supersede_task_proposals_and_held_actions_tx",
+    "validate_allowed_connectors",
     "validate_allowed_hosts",
     "validate_auth_injection",
     "validate_connector_path_glob",
@@ -643,6 +741,7 @@ __all__ = (
     "validate_operation_rules",
     "validate_page_bounds",
     "validate_precheck_cmd",
+    "validate_rate_limit_policy",
     "validate_slug",
     "validate_str_list",
     "validate_timer_schedule",

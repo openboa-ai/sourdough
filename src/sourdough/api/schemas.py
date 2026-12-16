@@ -73,6 +73,7 @@ class CreateAgentRequest(StrictModel):
     model: str
     role_summary: str | None = None
     writable_path_globs: list[str] | None = None
+    allowed_connectors: list[str] | None = None
     daily_budget_micros: Int64 | None = None
 
     @field_validator("harness", mode="before")
@@ -92,6 +93,7 @@ class PatchAgentRequest(StrictModel):
     status: AgentStatus | None = None
     model: str | None = None
     writable_path_globs: list[str] | None = None
+    allowed_connectors: list[str] | None = None
     daily_budget_micros: Int64 | None = None
     role_summary: str | None = None
 
@@ -227,6 +229,7 @@ class CreateConnectorRequest(StrictModel):
     allowed_paths: list[str] | None = None
     allowed_tools: list[str] | None = None
     operation_rules: list[dict[str, object]] | None = None
+    rate_limit_policy: dict[str, object] | None = None
     secret_id: str | None = None
     auth_injection: dict[str, object] | None = None
 
@@ -244,4 +247,5 @@ class CreateConnectorRequest(StrictModel):
 class PatchConnectorRequest(StrictModel):
     """Payload for `PATCH /api/v1/connectors/{connector_id}`."""
 
-    enabled: bool
+    enabled: bool | None = None
+    rate_limit_policy: dict[str, object] | None = None

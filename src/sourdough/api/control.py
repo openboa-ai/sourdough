@@ -16,6 +16,8 @@ from sourdough.api import schemas
 from sourdough.company import tasks as tk
 from sourdough.company import triggers as tr
 from sourdough.company.briefing import build_briefing
+from sourdough.company.company import UNSET_CONNECTORS
+from sourdough.company.connectors import UNSET_RATE_LIMIT
 from sourdough.company.validators import scrub_json_value
 from sourdough.domain.errors import AuthError, ForbiddenError, SourdoughError, ValidationError
 from sourdough.domain.policy import normalize_repo_path
@@ -233,6 +235,7 @@ class _ControlApi:
                 writable_path_globs=(
                     tuple(req.writable_path_globs) if req.writable_path_globs is not None else ()
                 ),
+                allowed_connectors=req.allowed_connectors,
                 daily_budget_micros=(
                     req.daily_budget_micros if req.daily_budget_micros is not None else 5_000_000
                 ),
@@ -247,6 +250,11 @@ class _ControlApi:
                 status=req.status,
                 model=req.model,
                 writable_path_globs=req.writable_path_globs,
+                allowed_connectors=(
+                    req.allowed_connectors
+                    if "allowed_connectors" in req.model_fields_set
+                    else UNSET_CONNECTORS
+                ),
                 daily_budget_micros=req.daily_budget_micros,
                 role_summary=req.role_summary,
             )
@@ -404,6 +412,7 @@ class _ControlApi:
                 allowed_paths=req.allowed_paths if req.allowed_paths is not None else ("/",),
                 allowed_tools=req.allowed_tools if req.allowed_tools is not None else (),
                 operation_rules=req.operation_rules if req.operation_rules is not None else (),
+                rate_limit_policy=req.rate_limit_policy,
                 secret_id=req.secret_id,
                 auth_injection=req.auth_injection,
             )
@@ -411,7 +420,17 @@ class _ControlApi:
 
     async def patch_connector(self, connector_id: str, request: Request) -> dict[str, object]:
         req = await hc.read_model(request, schemas.PatchConnectorRequest)
-        return self._scrub(self._connectors.patch_connector(connector_id, enabled=req.enabled))
+        return self._scrub(
+            self._connectors.patch_connector(
+                connector_id,
+                enabled=req.enabled,
+                rate_limit_policy=(
+                    req.rate_limit_policy
+                    if "rate_limit_policy" in req.model_fields_set
+                    else UNSET_RATE_LIMIT
+                ),
+            )
+        )
 
     async def list_ext_actions(self, request: Request) -> dict[str, object]:
         lim, off = hc.parse_pagination(request)

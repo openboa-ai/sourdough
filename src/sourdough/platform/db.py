@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
 SCHEMA_PATH: Final[pathlib.Path] = pathlib.Path(__file__).with_name("schema.sql")
-SCHEMA_VERSION: Final[int] = 1
+SCHEMA_VERSION: Final[int] = 2
 DEFAULT_MAX_ROWS: Final[int] = 500
 MAX_QUERY_ROWS: Final[int] = 5_000
 _BUSY_TIMEOUT_MS: Final[int] = 5000
@@ -157,6 +157,67 @@ class CompanyDatabase:
             raise
         return conn
 
+    def _migrate_v1_to_v2(self, conn: sqlite3.Connection) -> None:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(connectors);").fetchall()
+            }
+            if "rate_limit_policy_json" not in cols:
+                conn.execute(
+                    "ALTER TABLE connectors ADD COLUMN rate_limit_policy_json TEXT NOT NULL "
+                    "DEFAULT '{}' CHECK (json_valid(rate_limit_policy_json));"
+                )
+            agent_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(agents);").fetchall()
+            }
+            if "allowed_connectors_json" not in agent_cols:
+                conn.execute(
+                    "ALTER TABLE agents ADD COLUMN allowed_connectors_json TEXT DEFAULT NULL "
+                    "CHECK (allowed_connectors_json IS NULL OR "
+                    "(json_valid(allowed_connectors_json) AND "
+                    "json_type(allowed_connectors_json) = 'array'));"
+                )
+            conn.execute(
+                "CREATE TABLE budget_windows_v2 ("
+                "window_kind TEXT NOT NULL CHECK (window_kind IN ("
+                "'company_daily', 'company_monthly', 'agent_daily', "
+                "'connector_window', 'connector_agent_window')), "
+                "scope_ref TEXT NOT NULL CHECK (length(trim(scope_ref)) > 0), "
+                "window_key TEXT NOT NULL CHECK ("
+                "(window_kind = 'company_monthly' "
+                "AND window_key GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]') "
+                "OR (window_kind IN ('company_daily', 'agent_daily') "
+                "AND window_key GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]') "
+                "OR (window_kind IN ('connector_window', 'connector_agent_window') "
+                "AND window_key GLOB 'b[0-9]*' AND length(window_key) >= 2 "
+                "AND substr(window_key, 2) NOT GLOB '*[^0-9]*')"
+                "), "
+                "spent_micros INTEGER NOT NULL DEFAULT 0 CHECK (spent_micros >= 0), "
+                "financial_committed_micros INTEGER NOT NULL DEFAULT 0 "
+                "CHECK (financial_committed_micros >= 0), "
+                "call_count INTEGER NOT NULL DEFAULT 0 CHECK (call_count >= 0), "
+                "updated_at TEXT NOT NULL CHECK (updated_at GLOB "
+                "'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T"
+                "[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]Z'), "
+                "PRIMARY KEY (window_kind, scope_ref, window_key)"
+                ") STRICT;"
+            )
+            conn.execute(
+                "INSERT INTO budget_windows_v2 (window_kind, scope_ref, window_key, spent_micros, "
+                "financial_committed_micros, call_count, updated_at) "
+                "SELECT window_kind, scope_ref, window_key, spent_micros, "
+                "financial_committed_micros, 0, updated_at FROM budget_windows;"
+            )
+            conn.execute("DROP TABLE budget_windows;")
+            conn.execute("ALTER TABLE budget_windows_v2 RENAME TO budget_windows;")
+            conn.execute("PRAGMA user_version = 2;")
+            conn.execute("COMMIT;")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+
     def _apply_schema(self) -> None:
         conn = self._require_conn()
         ddl = SCHEMA_PATH.read_text(encoding="utf-8")
@@ -167,6 +228,8 @@ class CompanyDatabase:
                     "schema_version_unsupported",
                     f"Database user_version={cur_version} outside 0..{SCHEMA_VERSION}.",
                 )
+            if cur_version == 1:
+                self._migrate_v1_to_v2(conn)
             conn.executescript(ddl)
             if cur_version < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")

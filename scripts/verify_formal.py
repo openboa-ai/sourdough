@@ -103,6 +103,29 @@ QUINT_TARGETS: Final[tuple[QuintTarget, ...]] = (
         ),
         mbt_test="tests/company/test_merge_gate_formal_mbt.py",
     ),
+    QuintTarget(
+        name="commons_quota",
+        spec="commons_quota.qnt",
+        invariant="allInvariants",
+        observations=(
+            "reachedP1ReservedDenial",
+            "reachedAgentCapDenial",
+            "reachedTotalCapDenial",
+            "reachedP1EmergencySlotUsed",
+            "reachedRolloverRecovery",
+            "reachedRetryUnderFullWindow",
+            "reachedFailureNoRefund",
+            "reachedCrashPreservesQuota",
+            "reachedHeldOverrideAccounted",
+            "reachedHeldRejectedNoLeak",
+        ),
+        mutant_steps=(
+            "mutantStarveP1Step",
+            "mutantExceedAgentCapStep",
+            "mutantRefundOnFailureStep",
+        ),
+        mbt_test="tests/company/test_commons_quota_formal_mbt.py",
+    ),
 )
 
 

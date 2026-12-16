@@ -25,6 +25,7 @@ from sourdough.company.validators import (
     StrictModel,
     TaskPriority,
     TriggerTaskTemplate,
+    parse_agent_allowed_connectors,
     parse_finite_json,
     policy_from_mapping,
     require_non_blank,
@@ -650,6 +651,36 @@ class McpToolServer:
                 actor_id=binding.agent_id,
             )
 
+    def _load_visible_connectors_tx(
+        self, tx: ReadSqlTx, *, agent_id: str, mode: TaskMode
+    ) -> tuple[list[dict[str, object]], bool]:
+        if mode == "review":
+            return [], False
+        ag = tx.fetchone(
+            "SELECT allowed_connectors_json FROM agents WHERE agent_id = ?", (agent_id,)
+        )
+        if ag is None:
+            raise NotFoundError("agent_not_found", f"Agent not found: {agent_id}")
+        allowed = parse_agent_allowed_connectors(ag["allowed_connectors_json"])
+        if allowed is None:
+            return tx.fetch_bounded(
+                "SELECT slug, kind, allowed_methods_json, allowed_paths_json, "
+                "allowed_tools_json, operation_rules_json FROM connectors "
+                "WHERE enabled = 1 ORDER BY slug ASC",
+                limit=50,
+            )
+        if not allowed:
+            return [], False
+        sorted_slugs = sorted(allowed)
+        placeholders = ", ".join("?" for _ in sorted_slugs)
+        return tx.fetch_bounded(
+            "SELECT slug, kind, allowed_methods_json, allowed_paths_json, "
+            "allowed_tools_json, operation_rules_json FROM connectors "
+            f"WHERE enabled = 1 AND slug IN ({placeholders}) ORDER BY slug ASC",
+            tuple(sorted_slugs),
+            limit=50,
+        )
+
     def _tool_company_state(self, tok_hash: str, binding: McpSessionBinding) -> dict[str, object]:
         """Strictly read-only snapshot (zero DB mutations, live-session verified)."""
         with self._company.db.read_tx() as tx:
@@ -689,16 +720,9 @@ class McpToolServer:
                     "created_at FROM findings WHERE status = 'open' ORDER BY created_at DESC",
                     limit=30,
                 )
-            if binding.mode == "review":
-                connectors: list[dict[str, object]] = []
-                conn_trunc = False
-            else:
-                connectors, conn_trunc = tx.fetch_bounded(
-                    "SELECT slug, kind, allowed_methods_json, allowed_paths_json, "
-                    "allowed_tools_json, operation_rules_json FROM connectors "
-                    "WHERE enabled = 1 ORDER BY slug ASC",
-                    limit=50,
-                )
+            connectors, conn_trunc = self._load_visible_connectors_tx(
+                tx, agent_id=binding.agent_id, mode=binding.mode
+            )
         return {
             "company_status": comp["status"],
             "policy_limits": {

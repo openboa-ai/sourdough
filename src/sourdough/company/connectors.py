@@ -5,7 +5,8 @@ from __future__ import annotations
 import contextlib
 import json
 import threading
-from typing import TYPE_CHECKING
+from enum import Enum
+from typing import TYPE_CHECKING, Final
 
 from sourdough.company import validators as v
 from sourdough.domain import errors as err
@@ -17,6 +18,15 @@ if TYPE_CHECKING:
 
     from sourdough.company.company import CompanyService
     from sourdough.domain import types as kt
+
+
+class UnsetRateLimit(Enum):
+    """Sentinel distinguishing omitted `rate_limit_policy` from explicit `None` clear."""
+
+    UNSET = 0
+
+
+UNSET_RATE_LIMIT: Final[UnsetRateLimit] = UnsetRateLimit.UNSET
 
 
 class ConnectorRegistry:
@@ -157,6 +167,7 @@ class ConnectorRegistry:
         allowed_paths: Sequence[str] = ("/",),
         allowed_tools: Sequence[str] = (),
         operation_rules: Sequence[Mapping[str, object]] = (),
+        rate_limit_policy: Mapping[str, object] | None = None,
         secret_id: str | None = None,
         auth_injection: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
@@ -177,6 +188,7 @@ class ConnectorRegistry:
         ]
         tools = v.validate_str_list(allowed_tools, "allowed_tools", allow_empty=True)
         rules = v.validate_operation_rules(operation_rules)
+        rl_cfg = v.validate_rate_limit_policy(rate_limit_policy)
         auth_cfg = v.validate_auth_injection(
             auth_injection, has_secret=secret_id is not None, scrubber=self._company.scrubber
         )
@@ -205,6 +217,7 @@ class ConnectorRegistry:
                 json.dumps(paths),
                 json.dumps(tools),
                 json.dumps(rules),
+                json.dumps(rl_cfg, sort_keys=True),
                 secret_id,
                 json.dumps(auth_cfg),
                 now,
@@ -213,8 +226,9 @@ class ConnectorRegistry:
             tx.execute(
                 "INSERT INTO connectors (connector_id, slug, kind, base_url, allowed_hosts_json, "
                 "allowed_methods_json, allowed_paths_json, allowed_tools_json, "
-                "operation_rules_json, secret_id, auth_injection_json, enabled, created_at, "
-                "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+                "operation_rules_json, rate_limit_policy_json, secret_id, auth_injection_json, "
+                "enabled, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
                 conn_params,
             )
             self._company.record_audit(
@@ -242,14 +256,42 @@ class ConnectorRegistry:
             )
         return {"connectors": rows, "truncated": trunc, "limit": lim, "offset": off}
 
-    def patch_connector(self, connector_id: str, *, enabled: bool) -> dict[str, object]:
-        """Enable or disable one outbound connector with audit logging."""
+    def patch_connector(
+        self,
+        connector_id: str,
+        *,
+        enabled: bool | None = None,
+        rate_limit_policy: Mapping[str, object] | UnsetRateLimit | None = UNSET_RATE_LIMIT,
+    ) -> dict[str, object]:
+        """Enable/disable or update/clear commons rate-limit policy on one outbound connector."""
+        if enabled is None and isinstance(rate_limit_policy, UnsetRateLimit):
+            raise err.ValidationError(
+                "invalid_connector_patch",
+                "Provide at least one of 'enabled' or 'rate_limit_policy'.",
+            )
+        rl_json = (
+            None
+            if isinstance(rate_limit_policy, UnsetRateLimit)
+            else json.dumps(v.validate_rate_limit_policy(rate_limit_policy), sort_keys=True)
+        )
         now = now_utc_str(self._company.clock)
+        clauses: list[str] = []
+        params: list[object] = []
+        detail: dict[str, object] = {}
+        if enabled is not None:
+            clauses.append("enabled = ?")
+            params.append(1 if enabled else 0)
+            detail["enabled"] = enabled
+        if rl_json is not None:
+            clauses.append("rate_limit_policy_json = ?")
+            params.append(rl_json)
+            detail["rate_limit_policy"] = json.loads(rl_json)
+        clauses.append("updated_at = ?")
+        params.extend((now, connector_id))
         with self._company.db.write_tx() as tx:
             updated = tx.returning_one(
-                "UPDATE connectors SET enabled = ?, updated_at = ? "
-                "WHERE connector_id = ? RETURNING *",
-                (1 if enabled else 0, now, connector_id),
+                f"UPDATE connectors SET {', '.join(clauses)} WHERE connector_id = ? RETURNING *",
+                tuple(params),
             )
             if updated is None:
                 raise err.NotFoundError(
@@ -262,6 +304,6 @@ class ConnectorRegistry:
                 event_type="connector.updated",
                 resource_type="connector",
                 resource_id=connector_id,
-                detail={"enabled": enabled},
+                detail=detail,
             )
         return updated
