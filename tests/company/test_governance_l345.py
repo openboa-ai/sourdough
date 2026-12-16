@@ -975,6 +975,115 @@ async def test_governance_security_boundaries_and_recovery_provenance(
         assert audit_d["agent_id"] == a_id
         assert audit_d["session_id"] == "ses_p"
         assert audit_d["reviewed_by"] == [f"{b_id}:{f_sib1['finding_id']}"]
+
+        # 8. Older sibling review finishing late must NOT dismiss a newer review's critique!
+        with db.write_tx() as tx:
+            tx.execute("UPDATE tasks SET status = 'running' WHERE task_id = ?", (parent_id,))
+        clock.advance(timedelta(seconds=10))
+        r_old = await spawn_child_task(
+            svc,
+            parent_task_id=parent_id,
+            caller_agent_id=a_id,
+            agent_slug="b",
+            priority=None,
+            title="Old review",
+            instructions="Audit base",
+            mode="review",
+            target_sha=base_sha,
+            verify_parent_tx=lambda _tx: parent_row,
+        )
+        clock.advance(timedelta(seconds=10))
+        r_new = await spawn_child_task(
+            svc,
+            parent_task_id=parent_id,
+            caller_agent_id=a_id,
+            agent_slug="c",
+            priority=None,
+            title="New review",
+            instructions="Audit checked",
+            mode="review",
+            target_sha=checked,
+            verify_parent_tx=lambda _tx: parent_row,
+        )
+        f_new = svc.record_finding(
+            severity="critical",
+            title="Newer revision defect",
+            summary="Must stay open",
+            evidence={
+                "reviewed_sha": checked,
+                "outcome": "changes_requested",
+                "observations": _OBS,
+            },
+            task_id=str(r_new["task_id"]),
+            agent_id=c_id,
+        )
+        # Older review finishes late on base_sha; must NOT dismiss f_new on checked!
+        svc.record_finding(
+            severity="info",
+            title="Late old approval",
+            summary="Old sha ok",
+            evidence={"reviewed_sha": base_sha, "outcome": "approved", "observations": _OBS},
+            task_id=str(r_old["task_id"]),
+            agent_id=b_id,
+        )
+        with db.read_tx() as tx:
+            f_new_row = tx.fetchone(
+                "SELECT status FROM findings WHERE finding_id = ?", (f_new["finding_id"],)
+            )
+        assert f_new_row == {"status": "open"}
+
+        # 9. Upgraded v3 state (older open/acknowledged approval + newer rejection on S1) cannot
+        # have its older approval resurrected when a newer review on S2 triggers stale cleanup!
+        with db.write_tx() as tx:
+            tx.execute(
+                "UPDATE tasks SET status = 'done' WHERE task_id = ?", (str(r_old["task_id"]),)
+            )
+            ts_old_app = "2026-06-15T20:01:00.000000Z"
+            ts_old_rej = "2026-06-15T20:02:00.000000Z"
+            tx.execute(
+                "INSERT INTO findings (finding_id, task_id, session_id, agent_id, "
+                "supersedes_finding_id, dedup_key, severity, title, summary, evidence_json, "
+                "status, created_at, updated_at) VALUES "
+                "('fnd_v3_app_open', ?, NULL, ?, NULL, NULL, 'info', 'Legacy open app', 'ok', ?, "
+                "'open', ?, ?), "
+                "('fnd_v3_app_ack', ?, NULL, ?, NULL, NULL, 'info', 'Legacy ack app', 'ok', ?, "
+                "'acknowledged', ?, ?), "
+                "('fnd_v3_rej', ?, NULL, ?, NULL, NULL, 'critical', 'Legacy rej', 'bad', ?, "
+                "'open', ?, ?)",
+                (
+                    str(r_old["task_id"]),
+                    b_id,
+                    json.dumps({"reviewed_sha": base_sha, "outcome": "approved"}),
+                    ts_old_app,
+                    ts_old_app,
+                    str(r_old["task_id"]),
+                    b_id,
+                    json.dumps({"reviewed_sha": base_sha, "outcome": "approved"}),
+                    ts_old_app,
+                    ts_old_app,
+                    str(r_old["task_id"]),
+                    b_id,
+                    json.dumps({"reviewed_sha": base_sha, "outcome": "changes_requested"}),
+                    ts_old_rej,
+                    ts_old_rej,
+                ),
+            )
+        # Newer review on `checked` runs stale cleanup across prior terminal review `r_old`.
+        svc.record_finding(
+            severity="info",
+            title="Newer SHA verdict",
+            summary="Triggers prior-SHA cleanup",
+            evidence={"reviewed_sha": checked, "outcome": "approved", "observations": _OBS},
+            task_id=str(r_new["task_id"]),
+            agent_id=c_id,
+        )
+        with db.read_tx() as tx:
+            # Open legacy approval was retired AND acknowledged legacy approval stays unpromoted!
+            open_app_row = tx.fetchone(
+                "SELECT status FROM findings WHERE finding_id = 'fnd_v3_app_open'"
+            )
+            assert open_app_row == {"status": "dismissed"}
+            assert gate._load_peer_approvals_tx(tx, parent_id, a_id, base_sha) == ()
     finally:
         await egress.aclose()
         db.close()

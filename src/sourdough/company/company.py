@@ -780,6 +780,7 @@ class CompanyService:
         caller_mode: str | None,
         caller_parent_id: str | None,
         caller_target_sha: str | None,
+        caller_created_at: str | None,
         outcome: str | None,
         reviewed_sha: str | None,
         supersedes_finding_id: str | None,
@@ -795,6 +796,7 @@ class CompanyService:
             task_id is None
             or caller_mode != "review"
             or not caller_parent_id
+            or caller_created_at is None
             or outcome not in {"approved", "changes_requested"}
         ):
             return
@@ -802,10 +804,21 @@ class CompanyService:
             "UPDATE findings SET status = 'dismissed', updated_at = ? "
             "WHERE status = 'open' AND finding_id != ? AND task_id IN ("
             "  SELECT task_id FROM tasks WHERE parent_task_id = ? AND mode = 'review' "
-            "  AND task_id != ? AND COALESCE(target_sha, '') != COALESCE(?, '')"
+            "  AND task_id != ? AND status IN ('done', 'failed', 'cancelled') "
+            "  AND COALESCE(target_sha, '') != COALESCE(?, '') "
+            "  AND (created_at < ? OR (created_at = ? AND task_id < ?))"
             ") AND json_type(evidence_json) = 'object' "
-            "AND json_extract(evidence_json, '$.outcome') = 'changes_requested'",
-            (now, new_finding_id, caller_parent_id, task_id, caller_target_sha),
+            "AND json_extract(evidence_json, '$.outcome') IN ('approved', 'changes_requested')",
+            (
+                now,
+                new_finding_id,
+                caller_parent_id,
+                task_id,
+                caller_target_sha,
+                caller_created_at,
+                caller_created_at,
+                task_id,
+            ),
         )
         if agent_id is None:
             return
@@ -813,10 +826,21 @@ class CompanyService:
             tx.execute(
                 "UPDATE findings SET status = 'dismissed', updated_at = ? "
                 "WHERE status = 'open' AND finding_id != ? AND agent_id = ? AND task_id IN ("
-                "  SELECT task_id FROM tasks WHERE parent_task_id = ? AND mode = 'review'"
+                "  SELECT task_id FROM tasks WHERE parent_task_id = ? AND mode = 'review' "
+                "  AND (task_id = ? OR (status IN ('done', 'failed', 'cancelled') "
+                "    AND (created_at < ? OR (created_at = ? AND task_id < ?))))"
                 ") AND json_type(evidence_json) = 'object' "
                 "AND json_extract(evidence_json, '$.outcome') = 'changes_requested'",
-                (now, new_finding_id, agent_id, caller_parent_id),
+                (
+                    now,
+                    new_finding_id,
+                    agent_id,
+                    caller_parent_id,
+                    task_id,
+                    caller_created_at,
+                    caller_created_at,
+                    task_id,
+                ),
             )
             return
         eff_sha = reviewed_sha or caller_target_sha or ""
@@ -899,7 +923,7 @@ class CompanyService:
         """Persist or deduplicate one `Finding` inside an existing write transaction."""
         caller_task = (
             tx.fetchone(
-                "SELECT mode, parent_task_id, target_sha FROM tasks WHERE task_id = ?",
+                "SELECT mode, parent_task_id, target_sha, created_at FROM tasks WHERE task_id = ?",
                 (task_id,),
             )
             if task_id is not None
@@ -914,6 +938,11 @@ class CompanyService:
         caller_target_sha = (
             str(caller_task["target_sha"])
             if caller_task is not None and caller_task["target_sha"] is not None
+            else None
+        )
+        caller_created_at = (
+            str(caller_task["created_at"])
+            if caller_task is not None and caller_task["created_at"] is not None
             else None
         )
         clean_title, clean_summary, clean_dedup, clean_sup, outcome, rev_sha, ev_json = (
@@ -980,6 +1009,7 @@ class CompanyService:
                     caller_mode=caller_mode,
                     caller_parent_id=caller_parent_id,
                     caller_target_sha=caller_target_sha,
+                    caller_created_at=caller_created_at,
                     outcome=outcome,
                     reviewed_sha=rev_sha,
                     supersedes_finding_id=clean_sup,
@@ -1019,6 +1049,7 @@ class CompanyService:
             caller_mode=caller_mode,
             caller_parent_id=caller_parent_id,
             caller_target_sha=caller_target_sha,
+            caller_created_at=caller_created_at,
             outcome=outcome,
             reviewed_sha=rev_sha,
             supersedes_finding_id=clean_sup,

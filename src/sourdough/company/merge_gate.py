@@ -284,21 +284,23 @@ class MergeGate:
     ) -> tuple[str, ...]:
         rows, _ = tx.fetch_bounded(
             "WITH ranked AS ("
-            "  SELECT f.agent_id, f.finding_id, json_extract(f.evidence_json, '$.outcome') AS "
-            "  outcome, ROW_NUMBER() OVER ("
+            "  SELECT f.agent_id, f.finding_id, f.status, "
+            "  json_extract(f.evidence_json, '$.outcome') AS outcome, "
+            "  ROW_NUMBER() OVER ("
             "    PARTITION BY f.agent_id ORDER BY f.created_at DESC, f.finding_id DESC"
             "  ) AS rn "
             "  FROM findings f JOIN tasks rt ON rt.task_id = f.task_id "
             "  JOIN agents a ON a.agent_id = f.agent_id "
             "  WHERE rt.parent_task_id = ? AND rt.mode = 'review' AND rt.target_sha = ? "
             "  AND f.agent_id = rt.agent_id AND f.agent_id != ? "
-            "  AND a.status = 'active' AND f.status != 'dismissed' "
+            "  AND a.status = 'active' "
             "  AND json_type(f.evidence_json) = 'object' "
             "  AND json_type(f.evidence_json, '$.reviewed_sha') = 'text' "
             "  AND json_extract(f.evidence_json, '$.reviewed_sha') = ? "
             "  AND json_type(f.evidence_json, '$.outcome') = 'text' "
             "  AND json_extract(f.evidence_json, '$.outcome') IN ('approved', 'changes_requested')"
-            ") SELECT agent_id, finding_id FROM ranked WHERE rn = 1 AND outcome = 'approved' "
+            ") SELECT agent_id, finding_id FROM ranked "
+            "WHERE rn = 1 AND outcome = 'approved' AND status != 'dismissed' "
             "ORDER BY agent_id ASC, finding_id ASC",
             (task_id, checked_sha, author_agent_id, checked_sha),
             limit=50,
