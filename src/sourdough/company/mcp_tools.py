@@ -17,7 +17,7 @@ from pydantic import Field, field_validator
 from pydantic import ValidationError as PydanticValidationError
 
 from sourdough.company.session_ops import MODE_TOOLS
-from sourdough.company.tasks import spawn_child_task
+from sourdough.company.tasks import parse_stored_owned_paths, spawn_child_task
 from sourdough.company.triggers import create_trigger
 from sourdough.company.validators import (
     HEX_40_RE,
@@ -109,6 +109,8 @@ class _SpawnTaskArgs(StrictModel):
     mode: TaskMode | None = None
     priority: TaskPriority | None = None
     target_sha: str | None = None
+    claim_key: str | None = None
+    owned_paths: list[str] | None = None
 
     @field_validator("mode", mode="before")
     @classmethod
@@ -577,6 +579,8 @@ class McpToolServer:
             title=args.title,
             instructions=args.instructions,
             verify_parent_tx=lambda tx: self._require_running_session_tx(tx, binding, tok_hash),
+            claim_key=args.claim_key,
+            owned_paths=args.owned_paths,
         )
 
     def _tool_record_finding(
@@ -688,15 +692,16 @@ class McpToolServer:
             comp = self._company.require_company_row(tx)
             policy = policy_from_mapping(json.loads(str(comp["policy_json"])))
             task = tx.fetchone(
-                "SELECT task_id, mode, status, priority, depth, latest_update_seq, updates_json, "
-                "target_sha, base_sha, head_sha FROM tasks WHERE task_id = ?",
+                "SELECT task_id, mode, status, priority, depth, claim_key, owned_paths_json, "
+                "latest_update_seq, updates_json, target_sha, base_sha, head_sha "
+                "FROM tasks WHERE task_id = ?",
                 (binding.task_id,),
             )
             if task is None:
                 raise NotFoundError("task_not_found", f"Task not found: {binding.task_id}")
             children, children_trunc = tx.fetch_bounded(
-                "SELECT task_id, agent_id, mode, status, title FROM tasks "
-                "WHERE parent_task_id = ? ORDER BY created_at ASC",
+                "SELECT task_id, agent_id, mode, status, title, claim_key, owned_paths_json "
+                "FROM tasks WHERE parent_task_id = ? ORDER BY created_at ASC",
                 (binding.task_id,),
                 limit=50,
             )
@@ -723,6 +728,19 @@ class McpToolServer:
             connectors, conn_trunc = self._load_visible_connectors_tx(
                 tx, agent_id=binding.agent_id, mode=binding.mode
             )
+            task_owned = list(parse_stored_owned_paths(task["owned_paths_json"]))
+            parsed_children = [
+                {
+                    "task_id": c["task_id"],
+                    "agent_id": c["agent_id"],
+                    "mode": c["mode"],
+                    "status": c["status"],
+                    "title": c["title"],
+                    "claim_key": c["claim_key"],
+                    "owned_paths": list(parse_stored_owned_paths(c["owned_paths_json"])),
+                }
+                for c in children
+            ]
         return {
             "company_status": comp["status"],
             "policy_limits": {
@@ -737,13 +755,15 @@ class McpToolServer:
                 "status": task["status"],
                 "priority": task["priority"],
                 "depth": task["depth"],
+                "claim_key": task["claim_key"],
+                "owned_paths": task_owned,
                 "latest_update_seq": task["latest_update_seq"],
                 "updates": json.loads(str(task["updates_json"])),
                 "target_sha": task["target_sha"],
                 "base_sha": task["base_sha"],
                 "head_sha": task["head_sha"],
             },
-            "children": children,
+            "children": parsed_children,
             "unknown_external_actions": unknown_ext,
             "open_findings": findings,
             "connectors": [

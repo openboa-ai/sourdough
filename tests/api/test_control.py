@@ -427,9 +427,42 @@ async def test_control_and_worker_plane_security_crud_mcp_undo_and_sse(
             r_t = await ctrl.post(
                 "/api/v1/tasks",
                 headers=auth,
-                json={"agent_slug": "lead", "title": "Ship file", "instructions": "Create src/x"},
+                json={
+                    "agent_slug": "lead",
+                    "title": "Ship file",
+                    "instructions": "Create src/x",
+                    "claim_key": "ship/x",
+                    "owned_paths": ["src/x.txt"],
+                },
             )
             assert r_t.status_code == 201
+            assert r_t.json()["claim_key"] == "ship/x"
+            assert json.loads(str(r_t.json()["owned_paths_json"])) == ["src/x.txt"]
+            # Duplicate active claim_key and overlapping owned_paths return 409.
+            assert (
+                await ctrl.post(
+                    "/api/v1/tasks",
+                    headers=auth,
+                    json={
+                        "agent_slug": "lead",
+                        "title": "Dup claim",
+                        "instructions": "No",
+                        "claim_key": "SHIP/X",
+                    },
+                )
+            ).status_code == 409
+            assert (
+                await ctrl.post(
+                    "/api/v1/tasks",
+                    headers=auth,
+                    json={
+                        "agent_slug": "lead",
+                        "title": "Dup path",
+                        "instructions": "No",
+                        "owned_paths": ["src"],
+                    },
+                )
+            ).status_code == 409
             tid = str(r_t.json()["task_id"])
             assert (await ctrl.get("/api/v1/tasks", headers=auth)).status_code == 200
             assert (await ctrl.get(f"/api/v1/tasks/{tid}", headers=auth)).status_code == 200

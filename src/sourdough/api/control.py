@@ -313,6 +313,8 @@ class _ControlApi:
                 priority=req.priority if req.priority is not None else 2,
                 title=req.title,
                 instructions=req.instructions,
+                claim_key=req.claim_key,
+                owned_paths=req.owned_paths,
             )
         )
 

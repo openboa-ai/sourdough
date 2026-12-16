@@ -141,6 +141,8 @@ class CreateTaskRequest(StrictModel):
     priority: TaskPriority | None = None
     title: str
     instructions: str
+    claim_key: str | None = None
+    owned_paths: list[str] | None = None
 
     @field_validator("mode", mode="before")
     @classmethod

@@ -8,6 +8,7 @@ import shutil
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol
 
+from sourdough.company.tasks import parse_stored_owned_paths
 from sourdough.company.validators import CRASH_COST_BASIS_SQL
 from sourdough.domain.errors import InvariantError, NotFoundError, SourdoughError
 from sourdough.domain.policy import evaluate_operating_budget
@@ -91,8 +92,13 @@ def build_worker_prompt(*, task: dict[str, object], mode: TaskMode, charter_md: 
         f"MODE: {mode}",
         f"TITLE: {task['title']}",
         f"LATEST_UPDATE_SEQ: {task['latest_update_seq']}",
-        "",
     ]
+    if task.get("claim_key"):
+        lines.append(f"CLAIM_KEY: {task['claim_key']}")
+    owned = parse_stored_owned_paths(task.get("owned_paths_json"))
+    if owned:
+        lines.append(f"OWNED_PATHS: {json.dumps(list(owned))}")
+    lines.append("")
     if mode != "blind_research" and charter_md.strip():
         lines.extend(["## Company Charter (COMPANY.md)", charter_md.strip(), ""])
     lines.extend(["## Original Instructions", str(task["instructions"]).strip(), ""])

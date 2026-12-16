@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
 SCHEMA_PATH: Final[pathlib.Path] = pathlib.Path(__file__).with_name("schema.sql")
-SCHEMA_VERSION: Final[int] = 2
+SCHEMA_VERSION: Final[int] = 3
 DEFAULT_MAX_ROWS: Final[int] = 500
 MAX_QUERY_ROWS: Final[int] = 5_000
 _BUSY_TIMEOUT_MS: Final[int] = 5000
@@ -218,6 +218,43 @@ class CompanyDatabase:
                 conn.execute("ROLLBACK;")
             raise
 
+    def _migrate_v2_to_v3(self, conn: sqlite3.Connection) -> None:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            has_tasks = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tasks';"
+                ).fetchone()
+                is not None
+            )
+            if has_tasks:
+                cols = {
+                    str(r["name"]) for r in conn.execute("PRAGMA table_info(tasks);").fetchall()
+                }
+                if "claim_key" not in cols:
+                    conn.execute(
+                        "ALTER TABLE tasks ADD COLUMN claim_key TEXT DEFAULT NULL "
+                        "CHECK (claim_key IS NULL OR "
+                        "(length(trim(claim_key)) > 0 AND length(claim_key) <= 128));"
+                    )
+                if "owned_paths_json" not in cols:
+                    conn.execute(
+                        "ALTER TABLE tasks ADD COLUMN owned_paths_json TEXT NOT NULL DEFAULT '[]' "
+                        "CHECK (json_valid(owned_paths_json) "
+                        "AND json_type(owned_paths_json) = 'array');"
+                    )
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_active_claim_key "
+                    "ON tasks(claim_key) WHERE claim_key IS NOT NULL "
+                    "AND status IN ('queued', 'running', 'waiting_children', 'blocked_proposal');"
+                )
+            conn.execute("PRAGMA user_version = 3;")
+            conn.execute("COMMIT;")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+
     def _apply_schema(self) -> None:
         conn = self._require_conn()
         ddl = SCHEMA_PATH.read_text(encoding="utf-8")
@@ -230,6 +267,9 @@ class CompanyDatabase:
                 )
             if cur_version == 1:
                 self._migrate_v1_to_v2(conn)
+                cur_version = 2
+            if cur_version == 2:
+                self._migrate_v2_to_v3(conn)
             conn.executescript(ddl)
             if cur_version < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
