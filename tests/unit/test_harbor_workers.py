@@ -489,6 +489,46 @@ async def test_harbor_bridge_worker_enforces_merge_gate_provenance_for_host_revi
         db.close()
 
 
+class _FakeBridgeForReap:
+    def __init__(
+        self,
+        *,
+        mode: str,
+        commands: list[str],
+        staging_entered: asyncio.Event,
+        staging_release: asyncio.Event,
+    ) -> None:
+        self.mode = mode
+        self._commands = commands
+        self._entered = staging_entered
+        self._release = staging_release
+
+    async def exec_command(
+        self,
+        *,
+        command: str,
+        env: Mapping[str, str] | None = None,
+        timeout_sec: int | None = None,
+    ) -> tuple[int, str, str]:
+        _ = (env, timeout_sec)
+        self._commands.append(command)
+        if self.mode == "slow_stage" and command.startswith("rm -f"):
+            self._entered.set()
+            await self._release.wait()
+            return 0, "", ""
+        if self.mode == "timeout_exec" and "codex exec" in command:
+            return 124, "", "timed out"
+        if self.mode == "transport_drop" and "codex exec" in command:
+            return 1, "", "Bridge /exec transport error: connection closed"
+        return 0, "", ""
+
+    async def upload_toml(self, *, config: Mapping[str, object], remote_path: str) -> None:
+        _ = (config, remote_path)
+
+    async def upload_text(self, *, content: str, remote_path: str, filename: str) -> None:
+        _ = (content, remote_path, filename)
+
+
 @pytest.mark.asyncio
 async def test_harbor_bridge_worker_kill_during_staging_skips_launch_and_timeout_reaps(
     tmp_path: pathlib.Path,
@@ -510,33 +550,6 @@ async def test_harbor_bridge_worker_kill_during_staging_skips_launch_and_timeout
         staging_release = asyncio.Event()
         commands: list[str] = []
 
-        class _SlowStageBridge:
-            def __init__(self, *, mode: str) -> None:
-                self.mode = mode
-
-            async def exec_command(
-                self,
-                *,
-                command: str,
-                env: Mapping[str, str] | None = None,
-                timeout_sec: int | None = None,
-            ) -> tuple[int, str, str]:
-                _ = (env, timeout_sec)
-                commands.append(command)
-                if self.mode == "slow_stage" and command.startswith("rm -f"):
-                    staging_entered.set()
-                    await staging_release.wait()
-                    return 0, "", ""
-                if self.mode == "timeout_exec" and "codex exec" in command:
-                    return 124, "", "timed out"
-                return 0, "", ""
-
-            async def upload_toml(self, *, config: Mapping[str, object], remote_path: str) -> None:
-                _ = (config, remote_path)
-
-            async def upload_text(self, *, content: str, remote_path: str, filename: str) -> None:
-                _ = (content, remote_path, filename)
-
         class _NoApproval:
             def has_peer_approval(
                 self, task_id: str, author_agent_id: str, checked_sha: str
@@ -556,7 +569,12 @@ async def test_harbor_bridge_worker_kill_during_staging_skips_launch_and_timeout
             _make_cfg(tmp_path),
             company,
             _NoApproval(),
-            _SlowStageBridge(mode="slow_stage"),
+            _FakeBridgeForReap(
+                mode="slow_stage",
+                commands=commands,
+                staging_entered=staging_entered,
+                staging_release=staging_release,
+            ),
             _DummyHost(),
             "agt_reviewer",
             SecretScrubber([]),
@@ -574,25 +592,35 @@ async def test_harbor_bridge_worker_kill_during_staging_skips_launch_and_timeout
         assert res1.killed is True
         assert not any("codex exec" in c for c in commands)
 
-        commands.clear()
-        worker2 = HarborBridgeWorker(
-            _make_cfg(tmp_path),
-            company,
-            _NoApproval(),
-            _SlowStageBridge(mode="timeout_exec"),
-            _DummyHost(),
-            "agt_reviewer",
-            SecretScrubber([]),
-            "http://127.0.0.1:43210/mcp",
-            time.monotonic(),
-        )
-        req2 = _make_req(
-            tmp_path, session_id="ses_timeout_reap", mode="standard", agent_id="agt_builder"
-        )
-        res2 = await worker2.run_session(req2)
-        assert res2.timed_out is True
-        assert res2.cost_micros is None
-        assert any('kill -"$sig" -"$p"' in c and 'kill -0 -"$p"' in c for c in commands)
-        assert any('kill -"$sig" -"$child"' in c and "codex exec" in c for c in commands)
+        for mode_name, exp_rc, exp_to in (
+            ("timeout_exec", 124, True),
+            ("transport_drop", 1, False),
+        ):
+            commands.clear()
+            w_fail = HarborBridgeWorker(
+                _make_cfg(tmp_path),
+                company,
+                _NoApproval(),
+                _FakeBridgeForReap(
+                    mode=mode_name,
+                    commands=commands,
+                    staging_entered=staging_entered,
+                    staging_release=staging_release,
+                ),
+                _DummyHost(),
+                "agt_reviewer",
+                SecretScrubber([]),
+                "http://127.0.0.1:43210/mcp",
+                time.monotonic(),
+            )
+            req_fail = _make_req(
+                tmp_path, session_id=f"ses_{mode_name}", mode="standard", agent_id="agt_builder"
+            )
+            res_fail = await w_fail.run_session(req_fail)
+            assert res_fail.exit_code == exp_rc
+            assert res_fail.timed_out is exp_to
+            assert res_fail.cost_micros is None
+            assert any('kill -"$sig" -"$p"' in c and 'kill -0 -"$p"' in c for c in commands)
+            assert any('kill -"$sig" -"$child"' in c and "codex exec" in c for c in commands)
     finally:
         db.close()

@@ -537,13 +537,17 @@ class HarborBridgeWorker:
             f'rm -rf "$pidfile" {q_pr}; exit "$rc"'
         )
 
-    async def _reap_remote_pid(self, session_id: str) -> None:
+    async def _reap_remote_pid(self, session_id: str, *, wait_for_pid: bool = True) -> None:
         q_pf = shlex.quote(f"/tmp/sourdough-pid-{session_id}.pid")
         q_pr = shlex.quote(f"/tmp/sourdough-prompt-{session_id}.txt")
         alive = '(kill -0 -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null)'
+        wait_pid = (
+            'i=0; while [ ! -s "$pf" ] && [ "$i" -lt 10 ]; do sleep 0.05; i=$((i+1)); done; '
+            if wait_for_pid
+            else ""
+        )
         kill_cmd = (
-            f"pf={q_pf}; i=0; "
-            'while [ ! -s "$pf" ] && [ "$i" -lt 10 ]; do sleep 0.05; i=$((i+1)); done; '
+            f"pf={q_pf}; {wait_pid}"
             'if [ -s "$pf" ]; then p=$(cat "$pf"); '
             "for sig in TERM KILL; do "
             'kill -"$sig" -"$p" 2>/dev/null || true; kill -"$sig" "$p" 2>/dev/null || true; '
@@ -655,8 +659,11 @@ class HarborBridgeWorker:
             self._active_execs.pop(request.session_id, None)
             self._exec_done.pop(request.session_id, None)
             done_ev.set()
-        if rc == 124:
-            await self._reap_remote_pid(request.session_id)
+        if rc != 0:
+            await self._reap_remote_pid(
+                request.session_id,
+                wait_for_pid=(rc == 124 or stderr.startswith("Bridge /exec ")),
+            )
         res, obs = parse_and_log_output(
             request,
             rc=rc,
