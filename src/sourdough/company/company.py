@@ -797,7 +797,9 @@ class CompanyService:
             or caller_mode != "review"
             or not caller_parent_id
             or caller_created_at is None
+            or not caller_target_sha
             or outcome not in {"approved", "changes_requested"}
+            or (reviewed_sha or "").lower() != caller_target_sha.lower()
         ):
             return
         tx.execute(

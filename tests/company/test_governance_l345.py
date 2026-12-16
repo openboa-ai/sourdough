@@ -1134,6 +1134,37 @@ async def test_governance_security_boundaries_and_recovery_provenance(
         with db.read_tx() as tx:
             approvals_after = gate._load_peer_approvals_tx(tx, parent_id, a_id, checked)
         assert approvals_after == (f"{c_id}:{f_d1['finding_id']}",)
+
+        # 11. Approval with omitted or mismatched reviewed_sha must NOT dismiss valid critiques.
+        f_crit = svc.record_finding(
+            severity="critical",
+            title="Real defect on checked",
+            summary="Must remain open when mismatched approval arrives",
+            evidence={
+                "reviewed_sha": checked,
+                "outcome": "changes_requested",
+                "observations": _OBS,
+            },
+            task_id=str(r_new["task_id"]),
+            agent_id=c_id,
+        )
+        for bad_ev in (
+            {"outcome": "approved", "observations": _OBS},
+            {"reviewed_sha": "0" * 40, "outcome": "approved", "observations": _OBS},
+        ):
+            svc.record_finding(
+                severity="info",
+                title="Mismatched approval",
+                summary="Wrong or omitted SHA",
+                evidence=bad_ev,
+                task_id=str(r_new["task_id"]),
+                agent_id=c_id,
+            )
+        with db.read_tx() as tx:
+            crit_row = tx.fetchone(
+                "SELECT status FROM findings WHERE finding_id = ?", (f_crit["finding_id"],)
+            )
+        assert crit_row == {"status": "open"}
     finally:
         await egress.aclose()
         db.close()

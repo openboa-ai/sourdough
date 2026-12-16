@@ -257,38 +257,39 @@ class CompanyDatabase:
 
     @staticmethod
     def _backfill_legacy_review_verdicts(conn: sqlite3.Connection) -> None:
-        rows = conn.execute(
-            "SELECT f.finding_id, "
-            "  CASE "
-            "    WHEN json_extract(f.evidence_json, '$.outcome') = 'approved' "
-            "      AND f.status != 'open' THEN f.created_at "
-            "    ELSE f.updated_at "
-            "  END AS eff_ts, "
-            "  ROW_NUMBER() OVER ("
-            "    PARTITION BY COALESCE(rt.parent_task_id, f.task_id, ''), "
-            "      COALESCE(f.agent_id, '') "
-            "    ORDER BY "
-            "      CASE "
-            "        WHEN json_extract(f.evidence_json, '$.outcome') = 'approved' "
-            "          AND f.status != 'open' THEN f.created_at "
-            "        ELSE f.updated_at "
-            "      END ASC, "
-            "      f.finding_id ASC"
-            "  ) AS seq "
-            "FROM findings f "
-            "LEFT JOIN tasks rt ON rt.task_id = f.task_id "
-            "WHERE json_type(f.evidence_json) = 'object' "
-            "  AND json_extract(f.evidence_json, '$.outcome') "
-            "    IN ('approved', 'changes_requested') "
-            "  AND json_extract(f.evidence_json, '$.verdict_seq') IS NULL;"
-        ).fetchall()
-        if not rows:
-            return
-        conn.executemany(
-            "UPDATE findings SET evidence_json = json_set("
-            "  evidence_json, '$.verdict_recorded_at', ?, '$.verdict_seq', ?"
-            ") WHERE finding_id = ?;",
-            [(str(r["eff_ts"]), int(r["seq"]), str(r["finding_id"])) for r in rows],
+        conn.execute(
+            "UPDATE findings "
+            "SET evidence_json = json_set("
+            "  findings.evidence_json, "
+            "  '$.verdict_recorded_at', legacy.eff_ts, "
+            "  '$.verdict_seq', legacy.seq"
+            ") "
+            "FROM ("
+            "  SELECT f.finding_id, "
+            "    CASE "
+            "      WHEN json_extract(f.evidence_json, '$.outcome') = 'approved' "
+            "        AND f.status != 'open' THEN f.created_at "
+            "      ELSE f.updated_at "
+            "    END AS eff_ts, "
+            "    ROW_NUMBER() OVER ("
+            "      PARTITION BY COALESCE(rt.parent_task_id, f.task_id, ''), "
+            "        COALESCE(f.agent_id, '') "
+            "      ORDER BY "
+            "        CASE "
+            "          WHEN json_extract(f.evidence_json, '$.outcome') = 'approved' "
+            "            AND f.status != 'open' THEN f.created_at "
+            "          ELSE f.updated_at "
+            "        END ASC, "
+            "        f.finding_id ASC"
+            "    ) AS seq "
+            "  FROM findings f "
+            "  LEFT JOIN tasks rt ON rt.task_id = f.task_id "
+            "  WHERE json_type(f.evidence_json) = 'object' "
+            "    AND json_extract(f.evidence_json, '$.outcome') "
+            "      IN ('approved', 'changes_requested') "
+            "    AND json_extract(f.evidence_json, '$.verdict_seq') IS NULL"
+            ") AS legacy "
+            "WHERE findings.finding_id = legacy.finding_id;"
         )
 
     def _migrate_v3_to_v4(self, conn: sqlite3.Connection) -> None:
