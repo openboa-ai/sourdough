@@ -96,16 +96,12 @@ class _NoSignalServer(uvicorn.Server):
         return
 
 
-def _as_int(value: object, *, default: int = 0) -> int:
-    return value if isinstance(value, int) and not isinstance(value, bool) else default
-
-
 def _as_opt_int(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def _as_str(value: object, *, default: str = "") -> str:
-    return value if isinstance(value, str) else default
+def _as_str(value: object) -> str:
+    return value if isinstance(value, str) else ""
 
 
 class HarborBridgeClient:
@@ -124,19 +120,14 @@ class HarborBridgeClient:
         await self._client.aclose()
 
     async def exec_command(
-        self,
-        *,
-        command: str,
-        env: Mapping[str, str] | None = None,
-        timeout_sec: int | None = None,
+        self, *, command: str, env: Mapping[str, str] | None = None, timeout_sec: int | None = None
     ) -> tuple[int, str, str]:
         """Execute a command inside the Harbor container without raising HTTP exceptions."""
-        payload = {"command": command, "env": dict(env or {}), "timeout_sec": timeout_sec}
         read_to = float(timeout_sec + 30) if timeout_sec is not None else 600.0
         try:
             resp = await self._client.post(
                 f"{self._base}/exec",
-                json=payload,
+                json={"command": command, "env": dict(env or {}), "timeout_sec": timeout_sec},
                 timeout=httpx.Timeout(connect=10.0, read=read_to, write=30.0, pool=10.0),
             )
         except httpx.TimeoutException as exc:
@@ -151,26 +142,21 @@ class HarborBridgeClient:
             return 1, "", f"Invalid bridge /exec JSON response: {exc}"
         if not isinstance(body, dict):
             return 1, "", "Invalid bridge /exec JSON payload."
-        return (
-            _as_int(body.get("return_code"), default=1),
-            _as_str(body.get("stdout")),
-            _as_str(body.get("stderr")),
-        )
+        rc = _as_opt_int(body.get("return_code"))
+        return (1 if rc is None else rc), _as_str(body.get("stdout")), _as_str(body.get("stderr"))
 
     async def _post_ok(self, endpoint: str, payload: Mapping[str, object], label: str) -> None:
         try:
-            resp = await self._client.post(f"{self._base}{endpoint}", json=dict(payload))
-            resp.raise_for_status()
+            (
+                await self._client.post(f"{self._base}{endpoint}", json=dict(payload))
+            ).raise_for_status()
         except httpx.HTTPError as exc:
             raise RuntimeError(f"Bridge {endpoint} failed for {label}: {exc}") from exc
 
     async def upload_text(self, *, content: str, remote_path: str, filename: str) -> None:
         """Upload UTF-8 text into the container with private ownership/permissions."""
-        await self._post_ok(
-            "/upload_text",
-            {"content": content, "remote_path": remote_path, "filename": filename},
-            remote_path,
-        )
+        pl = {"content": content, "remote_path": remote_path, "filename": filename}
+        await self._post_ok("/upload_text", pl, remote_path)
 
     async def upload_toml(self, *, config: Mapping[str, object], remote_path: str) -> None:
         """Serialize and upload a TOML config dict via Harbor's native TOML encoder."""
@@ -188,9 +174,7 @@ class HarborBridgeClient:
             body = resp.json()
         except httpx.HTTPError, ValueError:
             return None
-        if not isinstance(body, dict) or body.get("exists") is not True:
-            return None
-        raw = body.get("content")
+        raw = body.get("content") if isinstance(body, dict) and body.get("exists") is True else None
         return raw if isinstance(raw, str) else None
 
 
@@ -274,11 +258,10 @@ class HarborDeliverableMergeGate(MergeGate):
         agent_id = str(row["agent_id"]) if row else ""
         base_sha = str(row["base_sha"] or "") if row else ""
         live_seq = _as_opt_int(row["latest_update_seq"]) if row else None
-        already_approved = _has_peer_approval_for_sha(
-            self._svc, task_id=task_id, author_agent_id=agent_id, checked_sha=base_sha
-        )
         if (
-            not already_approved
+            not _has_peer_approval_for_sha(
+                self._svc, task_id=task_id, author_agent_id=agent_id, checked_sha=base_sha
+            )
             and live_seq == expected_update_seq
             and not self._svc.scrubber.contains_secret(summary)
         ):
@@ -308,8 +291,8 @@ def _build_session_codex_config(
         merged["model_reasoning_effort"] = cfg.reasoning_effort
     if cfg.reasoning_summary:
         merged["model_reasoning_summary"] = cfg.reasoning_summary
-    raw_servers = merged.get("mcp_servers")
-    servers: dict[str, object] = dict(raw_servers) if isinstance(raw_servers, dict) else {}
+    raw_s = merged.get("mcp_servers")
+    servers: dict[str, object] = dict(raw_s) if isinstance(raw_s, dict) else {}
     servers["sourdough"] = {
         "url": request.mcp_url,
         "bearer_token_env_var": "SOURDOUGH_MCP_TOKEN",
@@ -342,45 +325,37 @@ def _compose_container_prompt(
     if request.mode == "review":
         with company.db.read_tx() as tx:
             row = tx.fetchone("SELECT target_sha FROM tasks WHERE task_id = ?", (request.task_id,))
-        target_sha = str(row["target_sha"] or "") if row else ""
+        sha = str(row["target_sha"] or "") if row else ""
         return (
-            f"{request.prompt.strip()}\n\n"
-            "## Original Task Specification (Audit Against Every Requirement)\n\n"
-            f"{cfg.instruction.strip()}\n\n"
-            "## Clean-Room Verifier Protocol\n"
-            f"- Read builder's submitted summary at `{_REVIEW_REMOTE_PATH}`.\n"
-            "- Audit ONLY the Original Task Specification against live container reality: inspect "
-            "generated files, run read-only checks/tests, verify read-only service/MCP state, AND "
-            "confirm every task-required hand-in/submission command or multi-step completion "
-            "criterion was actually executed.\n"
-            "- Never critique internal Sourdough task IDs or review metadata.\n"
-            "- STRICTLY READ-ONLY: Do NOT edit target deliverable files or call mutating external "
-            "write tools.\n"
-            "- If ANY requirement is missing, unsubmitted, unverified, or defective, call "
-            "`sourdough_record_finding` with `severity='critical'`, concrete reproduction/fix "
-            f"evidence in `summary`, `reviewed_sha='{target_sha}'`, and "
-            "`outcome='changes_requested'`.\n"
-            "- If and ONLY if every requirement is independently verified passing, call "
-            "`sourdough_record_finding` with `severity='info'`, verbatim verification evidence in "
-            f"`summary`, `reviewed_sha='{target_sha}'`, and `outcome='approved'`.\n"
+            f"{request.prompt.strip()}\n\n## Original Task Specification\n\n"
+            f"{cfg.instruction.strip()}\n\n## Clean-Room Verifier Protocol\n"
+            f"- Read builder summary at `{_REVIEW_REMOTE_PATH}`; ignore internal task metadata.\n"
+            "- Audit every spec requirement read-only vs live container files, tests, service/MCP "
+            "state, and required submission commands; never edit files or call write tools.\n"
+            "- Missing/defective -> `sourdough_record_finding(severity='critical', "
+            f"reviewed_sha='{sha}', outcome='changes_requested')` with concrete reproduction.\n"
+            "- Verified -> `sourdough_record_finding(severity='info', reviewed_sha='{sha}', "
+            "outcome='approved')` with verbatim evidence.\n"
         )
-    findings_lines: list[str] = []
-    if review_findings:
-        findings_lines.append("## Independent Clean-Room Review Findings (Fix Before Resubmitting)")
-        for item in review_findings:
-            findings_lines.append(f"### [{item.get('severity')}] {item.get('title')}")
-            findings_lines.append(str(item.get("summary") or "").strip())
-    findings_block = ("\n\n" + "\n".join(findings_lines) + "\n") if findings_lines else ""
+    flines = (
+        [
+            "## Independent Clean-Room Review Findings (Fix Before Resubmitting)",
+            *(
+                f"### [{it.get('severity')}] {it.get('title')}\n"
+                f"{str(it.get('summary') or '').strip()}"
+                for it in review_findings
+            ),
+        ]
+        if review_findings
+        else []
+    )
+    fblock = ("\n\n" + "\n".join(flines) + "\n") if flines else ""
     return (
-        f"{request.prompt.strip()}{findings_block}\n"
-        "## Container Execution & Submission Protocol\n"
-        "- Complete EVERY requirement of the task specification inside the container, including "
-        "all required files, all sub-tasks/days, and any task-specific submission/hand-in CLI or "
-        "API calls (`sourdough_submit` triggers peer review and does NOT replace task-specific "
-        "submissions).\n"
-        f"- Optionally write a concise verification manifest to `{_DELIVERABLE_REMOTE_PATH}`.\n"
-        "- Once verified complete, call MCP tool `sourdough_submit` with a concise factual "
-        "`summary` and the exact `expected_update_seq` shown above.\n"
+        f"{request.prompt.strip()}{fblock}\n## Container Execution & Submission Protocol\n"
+        "- Complete every requirement in the container, including all files, sub-tasks, and any "
+        "task-specific submission CLI/API calls (`sourdough_submit` does NOT replace them).\n"
+        f"- Optionally write a verification manifest to `{_DELIVERABLE_REMOTE_PATH}`.\n"
+        "- When verified complete, call `sourdough_submit` (`summary`, `expected_update_seq`).\n"
     )
 
 
@@ -392,28 +367,26 @@ def _aggregate_usage(
     cost_unknown = False
     for row in sessions:
         obs = observed.get(str(row.get("session_id") or ""))
-        s_in = _as_opt_int(row.get("input_tokens"))
-        s_cache = _as_opt_int(row.get("cached_input_tokens"))
-        s_out = _as_opt_int(row.get("output_tokens"))
-        s_cost = _as_opt_int(row.get("cost_micros"))
+        vals = [
+            _as_opt_int(row.get(k))
+            for k in ("input_tokens", "cached_input_tokens", "output_tokens", "cost_micros")
+        ]
         if obs is not None:
-            s_in = obs[0] if s_in is None else s_in
-            s_cache = obs[1] if s_cache is None else s_cache
-            s_out = obs[2] if s_out is None else s_out
-            s_cost = obs[3] if s_cost is None else s_cost
-        in_tok += s_in or 0
-        cache_tok += s_cache or 0
-        out_tok += s_out or 0
-        if s_cost is None:
+            vals = [obs[i] if vals[i] is None else vals[i] for i in range(4)]
+        in_tok, cache_tok, out_tok = (
+            in_tok + (vals[0] or 0),
+            cache_tok + (vals[1] or 0),
+            out_tok + (vals[2] or 0),
+        )
+        if vals[3] is None:
             cost_unknown = True
         else:
-            cost_sum += s_cost
+            cost_sum += vals[3]
     return in_tok, cache_tok, out_tok, (None if cost_unknown else cost_sum)
 
 
 def _collect_company_summary(
     company: CompanyService,
-    *,
     root_task_id: str,
     model: str,
     started_mono: float,
@@ -432,7 +405,7 @@ def _collect_company_summary(
             "FROM findings ORDER BY created_at ASC, finding_id ASC",
             limit=100,
         )
-    in_tok, cache_tok, out_tok, cost_micros = _aggregate_usage(sessions, observed)
+    in_tok, cache_tok, out_tok, cost_m = _aggregate_usage(sessions, observed)
     return {
         "model": model,
         "root_task_id": root_task_id,
@@ -442,8 +415,8 @@ def _collect_company_summary(
         "input_tokens": in_tok,
         "cached_input_tokens": cache_tok,
         "output_tokens": out_tok,
-        "cost_micros": cost_micros,
-        "cost_usd": round(cost_micros / 1_000_000, 6) if cost_micros is not None else None,
+        "cost_micros": cost_m,
+        "cost_usd": round(cost_m / 1_000_000, 6) if cost_m is not None else None,
         "session_count": len(sessions),
         "completed_sessions": sum(1 for s in sessions if s.get("status") != "running"),
         "builder_sessions": sum(1 for s in sessions if s.get("mode") == "standard"),
@@ -458,14 +431,12 @@ def _verify_mcp_merge_response(payload: object) -> tuple[bool, str]:
         return False, "Non-object JSON-RPC response from /mcp."
     if payload.get("error") is not None:
         return False, f"JSON-RPC error: {payload['error']}"
-    result = payload.get("result")
-    if not isinstance(result, dict):
-        return False, "Missing result object in /mcp response."
-    if result.get("isError") is True:
-        return False, f"sourdough_submit tool error: {result.get('structuredContent') or result}"
-    structured = result.get("structuredContent")
-    if not isinstance(structured, dict) or structured.get("status") != "merged":
-        return False, f"Expected merged status, got {structured!r}"
+    res = payload.get("result")
+    if not isinstance(res, dict) or res.get("isError") is True:
+        return False, f"sourdough_submit error: {res!r}"
+    st = res.get("structuredContent")
+    if not isinstance(st, dict) or st.get("status") != "merged":
+        return False, f"Expected merged status, got {st!r}"
     return True, "Finalized peer-approved deliverable into main."
 
 
@@ -474,7 +445,6 @@ class HarborBridgeWorker:
 
     def __init__(
         self,
-        *,
         cfg: HarborRunnerConfig,
         company: CompanyService,
         bridge: HarborBridgeClient,
@@ -492,7 +462,48 @@ class HarborBridgeWorker:
         self._killed: set[str] = set()
         self._active_execs: dict[str, asyncio.Task[tuple[int, str, str]]] = {}
         self._exec_done: dict[str, asyncio.Event] = {}
+        self._codex_bin, self._codex_dir, self._codex_sha = "codex", "", ""
+        self._node_bin, self._node_sha = "", ""
         self.observed_tokens: dict[str, tuple[int, int, int, int | None]] = {}
+
+    async def snapshot_codex_runtime(self) -> None:
+        """Resolve and hash container Codex/Node binaries once before any builder runs."""
+        probe = (
+            "if [ -s ~/.nvm/nvm.sh ]; then . ~/.nvm/nvm.sh; fi; "
+            "cb=$(command -v codex 2>/dev/null || true); "
+            "nb=$(command -v node 2>/dev/null || true); "
+            'cs=""; ns=""; '
+            '[ -n "$cb" ] && cs=$(sha256sum "$cb" 2>/dev/null | cut -d" " -f1 || true); '
+            '[ -n "$nb" ] && ns=$(sha256sum "$nb" 2>/dev/null | cut -d" " -f1 || true); '
+            'printf \'%s\\t%s\\t%s\\t%s\\n\' "$cb" "$cs" "$nb" "$ns"'
+        )
+        rc, out, _ = await self._bridge.exec_command(command=probe, timeout_sec=15)
+        if rc != 0 or "\t" not in out:
+            return
+        parts = [p.strip() for p in out.strip().splitlines()[-1].split("\t")]
+        if len(parts) != 4:
+            return
+        cb, cs, nb, ns = parts
+        if cb.startswith("/"):
+            self._codex_bin, self._codex_dir = cb, pathlib.PurePosixPath(cb).parent.as_posix()
+        if len(cs) == 64:
+            self._codex_sha = cs
+        if nb.startswith("/") and len(ns) == 64:
+            self._node_bin, self._node_sha = nb, ns
+
+    async def _verify_review_runtime_integrity(self) -> str | None:
+        pairs = ((self._codex_sha, self._codex_bin), (self._node_sha, self._node_bin))
+        checks = [
+            f'printf "%s  %s\\n" {shlex.quote(sha)} {shlex.quote(path)}'
+            for sha, path in pairs
+            if sha and path.startswith("/")
+        ]
+        if not checks:
+            return None
+        rc, _, err = await self._bridge.exec_command(
+            command=f"({'; '.join(checks)}) | sha256sum -c --status -", timeout_sec=15
+        )
+        return None if rc == 0 else f"Reviewer binary integrity mismatch (rc={rc}): {err[:200]}"
 
     def _check_approved_fast_path(self, request: WorkerSessionRequest) -> int | None:
         if request.mode != "standard":
@@ -509,7 +520,7 @@ class HarborBridgeWorker:
             checked_sha=str(row["base_sha"] or ""),
         ):
             return None
-        return _as_int(row["latest_update_seq"])
+        return _as_opt_int(row["latest_update_seq"]) or 0
 
     async def _finalize_peer_approved(
         self, request: WorkerSessionRequest, expected_seq: int
@@ -528,25 +539,19 @@ class HarborBridgeWorker:
         }
         try:
             async with httpx.AsyncClient(timeout=30.0) as client:
-                resp = await client.post(
-                    self._local_mcp_url,
-                    headers={"Authorization": f"Bearer {request.mcp_token}"},
-                    json=rpc,
-                )
+                hdrs = {"Authorization": f"Bearer {request.mcp_token}"}
+                resp = await client.post(self._local_mcp_url, headers=hdrs, json=rpc)
                 resp.raise_for_status()
                 parsed = resp.json()
         except (httpx.HTTPError, ValueError) as exc:
-            return WorkerSessionResult(
-                exit_code=1,
-                summary=self._scrubber.scrub_text(f"Peer-approved finalize failed: {exc}")[:2000],
-            )
+            msg = self._scrubber.scrub_text(f"Peer-approved finalize failed: {exc}")[:2000]
+            return WorkerSessionResult(exit_code=1, summary=msg)
         ok, detail = _verify_mcp_merge_response(parsed)
         safe = self._scrubber.scrub_text(detail)[:2000]
-        log_path = pathlib.Path(request.log_path)
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_path.write_text(
-            json.dumps({"event": "peer_approved_finalize", "ok": ok, "detail": safe}) + "\n",
-            encoding="utf-8",
+        lp = pathlib.Path(request.log_path)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        lp.write_text(
+            json.dumps({"event": "peer_approved_finalize", "ok": ok, "detail": safe}) + "\n"
         )
         self.observed_tokens[request.session_id] = (0, 0, 0, 0)
         return WorkerSessionResult(0 if ok else 1, safe, 0, 0, 0, 0, "harness_reported")
@@ -572,10 +577,14 @@ class HarborBridgeWorker:
         await self._bridge.upload_text(
             content=prompt, remote_path=prompt_remote, filename="prompt.txt"
         )
-        return prompt_remote, {
-            "CODEX_HOME": self._cfg.remote_codex_home,
-            "SOURDOUGH_MCP_TOKEN": request.mcp_token,
-        }
+        env = {"CODEX_HOME": self._cfg.remote_codex_home, "SOURDOUGH_MCP_TOKEN": request.mcp_token}
+        if self._codex_dir or request.mode == "review":
+            base_p = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            env["PATH"] = f"{self._codex_dir}:{base_p}" if self._codex_dir else base_p
+        if request.mode == "review":
+            env["HOME"] = f"/tmp/sourdough-home-{request.session_id}"
+            env["NODE_OPTIONS"] = env["NODE_PATH"] = ""
+        return prompt_remote, env
 
     def _parse_and_log_output(
         self, request: WorkerSessionRequest, *, rc: int, stdout: str, stderr: str
@@ -600,12 +609,12 @@ class HarborBridgeWorker:
                 fh.write(stream_scrub(line) + "\n")
             for line in stderr.splitlines():
                 fh.write(stream_scrub(line) + "\n")
-        cost: int | None = None
-        basis: CostBasis = "unknown_killed"
-        if acc.reported_cost_micros is not None:
-            cost, basis = acc.reported_cost_micros, "harness_reported"
-        elif acc.saw_usage and not acc.cost_unknown:
-            cost, basis = acc.cost_micros, "harness_reported"
+        cost = (
+            acc.reported_cost_micros
+            if acc.reported_cost_micros is not None
+            else (acc.cost_micros if acc.saw_usage and not acc.cost_unknown else None)
+        )
+        basis: CostBasis = "harness_reported" if cost is not None else "unknown_killed"
         if acc.saw_usage:
             self.observed_tokens[request.session_id] = (
                 acc.input_tokens,
@@ -613,28 +622,57 @@ class HarborBridgeWorker:
                 acc.output_tokens,
                 cost,
             )
-        summary = (_scrub(acc.last_summary) or _scrub(stderr)[-400:] or f"codex exited ({rc})")[
-            :2000
-        ]
+        raw_sum = _scrub(acc.last_summary) or _scrub(stderr)[-400:] or f"codex exited ({rc})"
+        in_t, ca_t, ou_t = (
+            (acc.input_tokens, acc.cached_tokens, acc.output_tokens)
+            if acc.saw_usage
+            else (None, None, None)
+        )
+        killed = request.session_id in self._killed
         return WorkerSessionResult(
-            rc,
-            summary,
-            acc.input_tokens if acc.saw_usage else None,
-            acc.cached_tokens if acc.saw_usage else None,
-            acc.output_tokens if acc.saw_usage else None,
-            cost,
-            basis,
-            timed_out=(rc == 124),
-            killed=(request.session_id in self._killed),
+            rc, raw_sum[:2000], in_t, ca_t, ou_t, cost, basis, rc == 124, killed
+        )
+
+    def _build_exec_cmd(
+        self, request: WorkerSessionRequest, prompt_remote: str, env: Mapping[str, str]
+    ) -> str:
+        auth_part = "".join(f"{v}= " for v in self._cfg.clear_auth_env_vars)
+        hook = "--dangerously-bypass-hook-trust " if self._cfg.dangerously_bypass_hook_trust else ""
+        q_pf, q_pr = (
+            shlex.quote(f"/tmp/sourdough-pid-{request.session_id}.pid"),
+            shlex.quote(prompt_remote),
+        )
+        c_args = (
+            f"{shlex.quote(self._codex_bin)} exec --dangerously-bypass-approvals-and-sandbox {hook}"
+            f"--skip-git-repo-check --model {shlex.quote(request.model)} --json "
+            f"--enable unified_exec -- - < {q_pr}"
+        )
+        is_rev = request.mode == "review"
+        q_home = shlex.quote(env["HOME"]) if is_rev else ""
+        prep = (
+            f"mkdir -p -m 700 {q_home}; "
+            if is_rev
+            else ("" if self._codex_dir else "if [ -s ~/.nvm/nvm.sh ]; then . ~/.nvm/nvm.sh; fi; ")
+        )
+        cleanup = f" {q_home}" if is_rev else ""
+        return (
+            f"pidfile={q_pf}; {prep}"
+            f"if command -v setsid >/dev/null 2>&1; then {auth_part}setsid {c_args} & "
+            f"else {auth_part}{c_args} & fi; "
+            'child=$!; printf \'%s\\n\' "$child" > "$pidfile"; '
+            f'wait "$child"; rc=$?; rm -rf "$pidfile" {q_pr}{cleanup}; exit "$rc"'
         )
 
     async def run_session(self, request: WorkerSessionRequest) -> WorkerSessionResult:
         """Execute one Sourdough session inside the Harbor container (or `$0` finalize)."""
         if request.session_id in self._killed:
             return WorkerSessionResult(exit_code=-9, summary="Killed before launch.", killed=True)
-        approved_seq = self._check_approved_fast_path(request)
-        if approved_seq is not None:
+        if (approved_seq := self._check_approved_fast_path(request)) is not None:
             return await self._finalize_peer_approved(request, approved_seq)
+        if request.mode == "review" and (
+            tamper_err := await self._verify_review_runtime_integrity()
+        ):
+            return WorkerSessionResult(126, self._scrubber.scrub_text(tamper_err)[:2000])
         findings = (
             _load_review_findings(self._company, request.task_id)
             if request.mode == "standard"
@@ -644,36 +682,17 @@ class HarborBridgeWorker:
             cfg=self._cfg, request=request, company=self._company, review_findings=findings
         )
         prompt_remote, env = await self._stage_session_files(request, prompt)
-        clear_parts = [f"{var}=" for var in self._cfg.clear_auth_env_vars]
-        auth_part = f"{' '.join(clear_parts)} " if clear_parts else ""
-        hook_flag = (
-            "--dangerously-bypass-hook-trust " if self._cfg.dangerously_bypass_hook_trust else ""
-        )
-        q_pidfile = shlex.quote(f"/tmp/sourdough-pid-{request.session_id}.pid")
-        q_prompt = shlex.quote(prompt_remote)
-        q_model = shlex.quote(request.model)
-        codex_args = (
-            f"codex exec --dangerously-bypass-approvals-and-sandbox {hook_flag}"
-            f"--skip-git-repo-check --model {q_model} --json "
-            f"--enable unified_exec -- - < {q_prompt}"
-        )
-        cmd = (
-            f"pidfile={q_pidfile}; "
-            "if [ -s ~/.nvm/nvm.sh ]; then . ~/.nvm/nvm.sh; fi; "
-            f"if command -v setsid >/dev/null 2>&1; then {auth_part}setsid {codex_args} & "
-            f"else {auth_part}{codex_args} & fi; "
-            'child=$!; printf \'%s\\n\' "$child" > "$pidfile"; '
-            f'wait "$child"; rc=$?; rm -f "$pidfile" {q_prompt}; exit "$rc"'
-        )
-        remaining = int(self._cfg.max_wall_seconds - (time.monotonic() - self._started_mono))
+        cmd = self._build_exec_cmd(request, prompt_remote, env)
+        rem = int(self._cfg.max_wall_seconds - (time.monotonic() - self._started_mono))
+        to_sec = max(10, min(request.timeout_seconds, rem))
         exec_task = asyncio.create_task(
-            self._bridge.exec_command(
-                command=cmd, env=env, timeout_sec=max(10, min(request.timeout_seconds, remaining))
-            )
+            self._bridge.exec_command(command=cmd, env=env, timeout_sec=to_sec)
         )
         done_ev = asyncio.Event()
-        self._active_execs[request.session_id] = exec_task
-        self._exec_done[request.session_id] = done_ev
+        self._active_execs[request.session_id], self._exec_done[request.session_id] = (
+            exec_task,
+            done_ev,
+        )
         try:
             rc, stdout, stderr = await exec_task
         except asyncio.CancelledError:
@@ -741,47 +760,42 @@ async def _wait_for_uvicorn_ready(server: uvicorn.Server, srv_task: asyncio.Task
     while not server.started:
         if srv_task.done():
             exc = srv_task.exception()
-            msg = f"Worker Plane server failed: {exc}" if exc else "Worker Plane exited early."
-            raise RuntimeError(msg) from exc
+            raise RuntimeError(f"Worker Plane server failed: {exc or 'exited early'}") from exc
         if time.monotonic() >= deadline:
             raise RuntimeError("Timed out waiting for Worker Plane server startup.")
         await asyncio.sleep(0.02)
 
 
 async def _wait_for_root_task(
-    *,
     company: CompanyService,
     scheduler: Scheduler,
     worker: HarborBridgeWorker,
     root_task_id: str,
-    model: str,
+    cfg: HarborRunnerConfig,
     summary_path: pathlib.Path,
     started_mono: float,
-    max_wall_seconds: int,
     stop_event: asyncio.Event,
 ) -> dict[str, object]:
     def _snap() -> dict[str, object]:
         return _collect_company_summary(
-            company,
-            root_task_id=root_task_id,
-            model=model,
-            started_mono=started_mono,
-            observed=worker.observed_tokens,
+            company, root_task_id, cfg.model, started_mono, worker.observed_tokens
         )
 
-    deadline = started_mono + max_wall_seconds
-    last_fp: tuple[object, ...] | None = None
+    deadline, last_fp = started_mono + cfg.max_wall_seconds, None
+    keys = (
+        "session_count",
+        "completed_sessions",
+        "input_tokens",
+        "output_tokens",
+        "cost_micros",
+        "root_task_status",
+    )
     while True:
         summary = _snap()
-        findings = summary.get("findings")
-        fp = (
-            summary.get("session_count"),
-            summary.get("completed_sessions"),
-            summary.get("input_tokens"),
-            summary.get("output_tokens"),
-            summary.get("cost_micros"),
-            summary.get("root_task_status"),
-            len(findings) if isinstance(findings, list) else 0,
+        f = summary.get("findings")
+        fp: tuple[object, ...] = (
+            *(summary.get(k) for k in keys),
+            len(f) if isinstance(f, list) else 0,
         )
         if fp != last_fp:
             _write_summary_atomic(summary_path, summary)
@@ -824,30 +838,27 @@ async def _shutdown_resources(
                 await srv_task
         except asyncio.CancelledError, OSError, RuntimeError:
             pass
-    for handle in sync_handles:
-        if handle is not None:
-            with contextlib.suppress(OSError, RuntimeError):
-                handle.close()
-    for ahandle in async_handles:
-        if ahandle is not None:
-            with contextlib.suppress(OSError, RuntimeError):
-                await ahandle.aclose()
+    for h in sync_handles:
+        with contextlib.suppress(OSError, RuntimeError):
+            if h is not None:
+                h.close()
+    for ah in async_handles:
+        with contextlib.suppress(OSError, RuntimeError):
+            if ah is not None:
+                await ah.aclose()
 
 
-async def _bootstrap_company_and_task(*, company: CompanyService, cfg: HarborRunnerConfig) -> str:
-    await company.init_company(
-        name="Harbor Trial Company",
-        charter_md=_COMPANY_CHARTER,
-        policy={
-            "daily_budget_micros": 500_000_000,
-            "monthly_budget_micros": 5_000_000_000,
-            "max_concurrent_sessions": 1,
-            "session_timeout_seconds": cfg.session_timeout_seconds,
-            "max_submit_attempts_per_session": 6,
-            "max_failure_retries": 1,
-            "require_non_author_review_paths": ["deliverable.md"] if cfg.max_review_rounds else [],
-        },
-    )
+async def _bootstrap_company_and_task(company: CompanyService, cfg: HarborRunnerConfig) -> str:
+    pol: dict[str, object] = {
+        "daily_budget_micros": 500_000_000,
+        "monthly_budget_micros": 5_000_000_000,
+        "max_concurrent_sessions": 1,
+        "session_timeout_seconds": cfg.session_timeout_seconds,
+        "max_submit_attempts_per_session": 6,
+        "max_failure_retries": 1,
+        "require_non_author_review_paths": ["deliverable.md"] if cfg.max_review_rounds else [],
+    }
+    await company.init_company(name="Harbor Trial Company", charter_md=_COMPANY_CHARTER, policy=pol)
     for slug, name, role, globs in (
         ("builder", "Builder", "Solves the task and submits verified deliverables.", ("**",)),
         ("reviewer", "Clean-Room Reviewer", "Audits deliverables read-only vs reality.", ()),
@@ -880,7 +891,6 @@ async def run_company_trial(cfg: HarborRunnerConfig, *, bridge_token: str) -> di
     company_dir = pathlib.Path(cfg.logs_dir).resolve() / "company"
     company_dir.mkdir(parents=True, exist_ok=True)
     summary_path = pathlib.Path(cfg.summary_path).resolve()
-
     sock: socket.socket | None = None
     bridge: HarborBridgeClient | None = None
     db: CompanyDatabase | None = None
@@ -895,8 +905,8 @@ async def run_company_trial(cfg: HarborRunnerConfig, *, bridge_token: str) -> di
             sigs.append(sig)
     try:
         sock, port = _bind_ephemeral_socket(cfg.worker_bind_host)
-        bind_h = cfg.worker_bind_host.strip()
-        local_host = "127.0.0.1" if bind_h in {"", "0.0.0.0"} else cfg.worker_bind_host
+        bh = cfg.worker_bind_host.strip()
+        local_host = "127.0.0.1" if bh in {"", "0.0.0.0"} else cfg.worker_bind_host
         bridge = HarborBridgeClient(bridge_url=cfg.bridge_url, bridge_token=bridge_token)
         scrubber = SecretScrubber([bridge_token])
         db, egress = (
@@ -913,34 +923,28 @@ async def run_company_trial(cfg: HarborRunnerConfig, *, bridge_token: str) -> di
             ids=Uuid7IdGenerator(),
         )
         outbound = OutboundExecutor(company=company, egress=egress)
-        merge_gate = HarborDeliverableMergeGate(
+        mg = HarborDeliverableMergeGate(
             company=company, sandbox=sandbox, bridge=bridge, max_review_rounds=cfg.max_review_rounds
         )
-        proposals = ProposalService(company=company, merge_gate=merge_gate, outbound=outbound)
-        mcp_server = McpToolServer(
-            company=company, merge_gate=merge_gate, proposals=proposals, outbound=outbound
-        )
+        proposals = ProposalService(company=company, merge_gate=mg, outbound=outbound)
+        mcp = McpToolServer(company=company, merge_gate=mg, proposals=proposals, outbound=outbound)
         worker = HarborBridgeWorker(
-            cfg=cfg,
-            company=company,
-            bridge=bridge,
-            scrubber=scrubber,
-            local_mcp_url=f"http://{local_host}:{port}/mcp",
-            started_mono=started_mono,
+            cfg, company, bridge, scrubber, f"http://{local_host}:{port}/mcp", started_mono
         )
         scheduler = Scheduler(
             company=company,
-            merge_gate=merge_gate,
+            merge_gate=mg,
             proposals=proposals,
             sandbox=sandbox,
             worker_factory=lambda _h: worker,
-            mcp_registry=mcp_server,
+            mcp_registry=mcp,
             mcp_url=f"http://{cfg.worker_advertise_host}:{port}/mcp",
             tick_interval_seconds=0.2,
         )
+        wapp = build_worker_plane_app(mcp_server=mcp, scrubber=scrubber)
         worker_srv = _NoSignalServer(
             uvicorn.Config(
-                build_worker_plane_app(mcp_server=mcp_server, scrubber=scrubber),
+                wapp,
                 host=cfg.worker_bind_host,
                 port=port,
                 log_level="warning",
@@ -952,19 +956,12 @@ async def run_company_trial(cfg: HarborRunnerConfig, *, bridge_token: str) -> di
         )
         srv_task = asyncio.create_task(worker_srv.serve(sockets=[sock]))
         await _wait_for_uvicorn_ready(worker_srv, srv_task)
-        root_task_id = await _bootstrap_company_and_task(company=company, cfg=cfg)
+        await worker.snapshot_codex_runtime()
+        root_tid = await _bootstrap_company_and_task(company, cfg)
         await scheduler.recover_on_startup()
         scheduler.start()
         return await _wait_for_root_task(
-            company=company,
-            scheduler=scheduler,
-            worker=worker,
-            root_task_id=root_task_id,
-            model=cfg.model,
-            summary_path=summary_path,
-            started_mono=started_mono,
-            max_wall_seconds=cfg.max_wall_seconds,
-            stop_event=stop_event,
+            company, scheduler, worker, root_tid, cfg, summary_path, started_mono, stop_event
         )
     finally:
         for sig in sigs:
@@ -984,9 +981,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     cfg = HarborRunnerConfig.model_validate_json(ns.config_json.read_text(encoding="utf-8"))
     summary = asyncio.run(run_company_trial(cfg, bridge_token=token))
-    stamp = datetime.datetime.now(tz=datetime.UTC).isoformat()
+    ts = datetime.datetime.now(tz=datetime.UTC).isoformat()
     sys.stdout.write(
-        f"[{stamp}] sourdough_harbor status={summary.get('root_task_status')} "
+        f"[{ts}] sourdough_harbor status={summary.get('root_task_status')} "
         f"sessions={summary.get('session_count')} cost_usd={summary.get('cost_usd')}\n"
     )
     return 0

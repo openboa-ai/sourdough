@@ -47,6 +47,19 @@ class _FakeBridgeServer:
     async def _handle_exec(self, body: dict[str, object]) -> dict[str, object]:
         self.exec_calls.append(body)
         cmd = str(body.get("command") or "")
+        if "command -v codex" in cmd and "sha256sum" in cmd:
+            return {
+                "return_code": 0,
+                "stdout": f"/opt/codex/bin/codex\t{'a' * 64}\t/opt/codex/bin/node\t{'b' * 64}\n",
+                "stderr": "",
+            }
+        if "sha256sum -c --status -" in cmd:
+            env = body.get("env")
+            assert isinstance(env, dict)
+            assert "SOURDOUGH_MCP_TOKEN" not in env
+            if self.mode == "tampered_reviewer_binary":
+                return {"return_code": 1, "stdout": "", "stderr": "checksum mismatch"}
+            return {"return_code": 0, "stdout": "", "stderr": ""}
         if cmd.startswith("rm -f /tmp/sourdough-deliverable/deliverable.md"):
             self.uploaded.pop("/tmp/sourdough-deliverable/deliverable.md", None)
             self.cleared_deliverable_count += 1
@@ -148,6 +161,12 @@ class _FakeBridgeServer:
         prompt_text = self.uploaded[prompt_match.group(1)]
 
         if "MODE: review" in prompt_text:
+            assert "nvm.sh" not in cmd
+            assert "/opt/codex/bin/codex exec" in cmd
+            assert str(env.get("HOME", "")).startswith("/tmp/sourdough-home-")
+            assert str(env.get("PATH", "")).startswith("/opt/codex/bin:/usr/local/sbin:")
+            assert env.get("NODE_OPTIONS") == ""
+            assert env.get("NODE_PATH") == ""
             return await self._simulate_review_turn(mcp_url, mcp_token, prompt_text)
         return await self._simulate_builder_turn(mcp_url, mcp_token, prompt_text)
 
@@ -540,3 +559,38 @@ async def test_harbor_company_runner_timeout_kills_remote_and_settles_unknown_co
     assert persisted["completed_sessions"] == 1
     assert persisted["cost_usd"] is None
     assert persisted["sessions"][0]["status"] == "interrupted"
+
+
+@pytest.mark.asyncio
+async def test_harbor_company_runner_blocks_review_when_codex_binary_tampered(
+    tmp_path: pathlib.Path,
+) -> None:
+    bridge = _FakeBridgeServer(
+        token="tamper-token", work_dir=tmp_path, mode="tampered_reviewer_binary"
+    )
+    await bridge.start()
+    try:
+        cfg = HarborRunnerConfig(
+            instruction="Verify review fails closed if builder tampers with Codex/Node binaries.",
+            model="gpt-5.6-luna",
+            bridge_url=bridge.url,
+            worker_bind_host="127.0.0.1",
+            worker_advertise_host="127.0.0.1",
+            logs_dir=str(tmp_path / "logs"),
+            summary_path=str(tmp_path / "summary.json"),
+            base_codex_config={"mcp_servers": {"erp": {"url": "http://erp:8000/mcp"}}},
+            max_review_rounds=1,
+            session_timeout_seconds=60,
+            max_wall_seconds=60,
+        )
+        summary = await run_company_trial(cfg, bridge_token="tamper-token")
+    finally:
+        await bridge.close()
+
+    # Reviewer MUST fail closed on checksum mismatch without ever launching codex with MCP token.
+    assert bridge.review_turns == 0
+    sessions = summary["sessions"]
+    assert isinstance(sessions, list)
+    rev_sessions = [s for s in sessions if s["mode"] == "review"]
+    assert len(rev_sessions) >= 1
+    assert all(s["exit_code"] == 126 for s in rev_sessions)
