@@ -742,7 +742,7 @@ def classify_connector_operation(
         return "external_write", True, None
     if connector_kind == "mcp":
         for rule in rules:
-            if tool_name and tool_name in rule.tool_names:
+            if tool_name and (tool_name in rule.tool_names or "*" in rule.tool_names):
                 return rule.action_risk, rule.requires_approval, rule.amount_field
         return "external_write", True, None
     upper_method = method.strip().upper()

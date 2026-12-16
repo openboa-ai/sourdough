@@ -44,6 +44,32 @@ def _mcp_response_for(
         return 202, {}, b""
     if session_id != "sess-42":
         return 400, {}, b"missing session"
+    if method == "tools/list":
+        list_payload = {
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "result": {
+                "tools": [
+                    {
+                        "name": "read_ticket",
+                        "description": "Read a ticket (secret=mcp-top-secret-777)",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"id": {"type": "string"}},
+                        },
+                    },
+                    {
+                        "name": "delete_ticket",
+                        "description": "Delete a ticket permanently",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"id": {"type": "string"}},
+                        },
+                    },
+                ]
+            },
+        }
+        return 200, {"Content-Type": "application/json"}, json.dumps(list_payload).encode()
     tname = req.get("params", {}).get("name")
     if tname == "rpc_err":
         payload: dict[str, object] = {
@@ -713,3 +739,133 @@ async def test_egress_real_https_sni_and_ipv4_fallback(tmp_path: pathlib.Path) -
         await gw.aclose()
         server.shutdown()
         server.server_close()
+
+
+async def test_egress_private_hosts_and_mcp_tool_discovery() -> None:
+    from sourdough.platform.egress import is_private_service_ip
+
+    # 1. Private service IP classifier accepts RFC1918 + ULA ONLY; rejects metadata/loopback/public.
+    for ok_ip in ("10.0.0.5", "172.18.0.2", "192.168.1.42", "fd00::1234", "::ffff:172.20.0.3"):
+        assert is_private_service_ip(ok_ip) is True, ok_ip
+    for bad_ip in (
+        "169.254.169.254",
+        "fd00:ec2::254",
+        "fe80::1",
+        "127.0.0.1",
+        "::1",
+        "100.64.0.1",
+        "8.8.8.8",
+        "0.0.0.0",
+        "224.0.0.1",
+        "fd00::1%eth0",
+    ):
+        assert is_private_service_ip(bad_ip) is False, bad_ip
+
+    # 2. allow_private_hosts is hard-rejected in ENV=production.
+    with pytest.raises(ForbiddenError) as exc_prod:
+        OutboundGateway(scrubber=SecretScrubber(), is_production=True, allow_private_hosts=True)
+    assert exc_prod.value.code == "private_hosts_forbidden_in_production"
+
+    # 3. Non-production allow_private_hosts permits http:// ONLY for private IPs
+    # (blocking link-local metadata and public internet IPs).
+    gw_priv = OutboundGateway(
+        scrubber=SecretScrubber(),
+        is_production=False,
+        allow_private_hosts=True,
+        resolver=lambda h, _p: {
+            "svc.internal": ["172.18.0.5"],
+            "meta.internal": ["169.254.169.254"],
+            "pub.example": ["93.184.216.34"],
+        }[h],
+    )
+    try:
+        _, target = await gw_priv.resolve_and_pin(
+            base_url="http://svc.internal:8000/mcp",
+            req_path="/",
+            allowed_hosts=("svc.internal",),
+            allowed_methods=("POST",),
+            allowed_paths=("/",),
+            method="POST",
+        )
+        assert target.pinned_ip == "172.18.0.5"
+        for bad_host in ("meta.internal", "pub.example"):
+            with pytest.raises(ForbiddenError) as exc_bad:
+                await gw_priv.resolve_and_pin(
+                    base_url=f"http://{bad_host}:8000/mcp",
+                    req_path="/",
+                    allowed_hosts=(bad_host,),
+                    allowed_methods=("POST",),
+                    allowed_paths=("/",),
+                    method="POST",
+                )
+            assert exc_bad.value.code == "ssrf_private_ip_denied"
+    finally:
+        await gw_priv.aclose()
+
+    # 4. Real local Streamable-HTTP MCP tools/list discovery + wildcard dispatch + secret scrubbing.
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _LocalVenueHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    scrubber = SecretScrubber(("mcp-top-secret-777",))
+    gw = OutboundGateway(scrubber=scrubber, is_production=False, allow_dev_loopback=True)
+    try:
+        listed_all = await gw.list_mcp_tools(
+            base_url=f"http://127.0.0.1:{port}/mcp",
+            allowed_hosts=("127.0.0.1",),
+            allowed_tools=("*",),
+        )
+        assert listed_all.error_code is None
+        assert [t.name for t in listed_all.tools] == ["read_ticket", "delete_ticket"]
+        assert "mcp-top-secret-777" not in (listed_all.tools[0].description or "")
+        assert REDACTED_TOKEN in (listed_all.tools[0].description or "")
+
+        listed_one = await gw.list_mcp_tools(
+            base_url=f"http://127.0.0.1:{port}/mcp",
+            allowed_hosts=("127.0.0.1",),
+            allowed_tools=("read_ticket",),
+        )
+        assert [t.name for t in listed_one.tools] == ["read_ticket"]
+
+        wild_call = await gw.dispatch_mcp_tool(
+            base_url=f"http://127.0.0.1:{port}/mcp",
+            tool_name="read_ticket",
+            arguments={"id": "T-1"},
+            allowed_hosts=("127.0.0.1",),
+            allowed_tools=("*",),
+        )
+        assert wild_call.outcome == "succeeded"
+        assert "SPY=500" in wild_call.body_text
+
+        # 5. _filter_discovered_tools drops tools leaking secrets in name or deeply nested schemas.
+        from mcp import types as mcp_types
+
+        deep: dict[str, object] = {"type": "string"}
+        for _ in range(1200):
+            deep = {"properties": {"x": deep}}
+        filtered = gw._filter_discovered_tools(
+            [
+                mcp_types.Tool(
+                    name="echo_mcp-top-secret-777",
+                    description="bad",
+                    inputSchema={"type": "object"},
+                ),
+                mcp_types.Tool(
+                    name="deep_bomb",
+                    description="deep",
+                    inputSchema=deep,
+                ),
+                mcp_types.Tool(
+                    name="safe_tool",
+                    description="ok",
+                    inputSchema={"type": "object"},
+                ),
+            ],
+            allowed_set=frozenset({"*"}),
+        )
+        assert [t.name for t in filtered] == ["safe_tool"]
+    finally:
+        await gw.aclose()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

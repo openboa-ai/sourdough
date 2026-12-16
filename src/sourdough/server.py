@@ -215,6 +215,7 @@ def build_runtime(
     worker_user: str | None = None,
     production: bool = False,
     allow_dev_loopback: bool = False,
+    allow_private_hosts: bool = False,
     codex_config_overrides: Sequence[tuple[str, str]] = (),
     tick_interval_seconds: float = 0.5,
     clock: Clock | None = None,
@@ -222,6 +223,11 @@ def build_runtime(
 ) -> SourdoughRuntime:
     """Construct a fully wired Sovereign Company runtime with split Control & Worker apps."""
     is_prod = _is_production_env(explicit=production)
+    if allow_private_hosts and is_prod:
+        raise ForbiddenError(
+            "private_hosts_forbidden_in_production",
+            "allow_private_hosts is forbidden when ENV=production.",
+        )
     resolved_dir = company_dir.resolve()
     sandbox = _resolve_sandbox(
         company_dir=resolved_dir,
@@ -251,6 +257,7 @@ def build_runtime(
             scrubber=scrubber,
             is_production=is_prod,
             allow_dev_loopback=(not is_prod and allow_dev_loopback),
+            allow_private_hosts=allow_private_hosts,
         )
         company = CompanyService(
             db=db,
@@ -392,6 +399,7 @@ async def serve_company(
     worker_user: str | None = None,
     production: bool = False,
     allow_dev_loopback: bool = False,
+    allow_private_hosts: bool = False,
     codex_config_overrides: Sequence[tuple[str, str]] = (),
     log_level: str = "warning",
 ) -> None:
@@ -421,6 +429,7 @@ async def serve_company(
             worker_user=worker_user,
             production=production,
             allow_dev_loopback=allow_dev_loopback,
+            allow_private_hosts=allow_private_hosts,
             codex_config_overrides=codex_config_overrides,
         )
         await runtime.scheduler.recover_on_startup()
@@ -486,6 +495,7 @@ def add_server_run_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--oci-image", default="sourdough-agent:local")
     parser.add_argument("--oci-network", default="sourdough-internal")
     parser.add_argument("--allow-dev-loopback", action="store_true")
+    parser.add_argument("--allow-private-hosts", action="store_true")
     parser.add_argument("--codex-config", action="append", default=[])
     parser.add_argument("--log-level", default="warning")
 
@@ -516,6 +526,7 @@ def main(argv: list[str] | None = None) -> None:
             oci_internal_network=ns.oci_network,
             worker_user=ns.worker_user,
             allow_dev_loopback=bool(ns.allow_dev_loopback),
+            allow_private_hosts=bool(ns.allow_private_hosts),
             codex_config_overrides=overrides,
             log_level=str(ns.log_level),
         )
