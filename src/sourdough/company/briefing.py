@@ -11,6 +11,7 @@ from sourdough.company.validators import (
     validate_page_bounds,
 )
 from sourdough.domain.clock import Clock, utc_day_key, utc_month_key
+from sourdough.domain.policy import review_daily_limit_micros
 
 if TYPE_CHECKING:
     from sourdough.domain.types import PresenceState
@@ -74,7 +75,15 @@ def _fetch_briefing_counts(tx: ReadSqlTx, *, day_key: str) -> dict[str, int]:
         ),
         "open_findings": tx.fetch_int("SELECT COUNT(*) FROM findings WHERE status = 'open'"),
         "open_critical_findings": tx.fetch_int(
-            "SELECT COUNT(*) FROM findings WHERE status = 'open' AND severity = 'critical'"
+            "SELECT COUNT(*) FROM findings f "
+            "LEFT JOIN tasks rt ON rt.task_id = f.task_id "
+            "LEFT JOIN tasks pt ON pt.task_id = rt.parent_task_id "
+            "WHERE f.status = 'open' AND f.severity = 'critical' AND NOT ("
+            "  COALESCE(rt.mode, '') = 'review' "
+            "  AND json_type(f.evidence_json) = 'object' "
+            "  AND COALESCE(json_extract(f.evidence_json, '$.outcome'), '') = 'changes_requested' "
+            "  AND COALESCE(pt.status, '') IN ('queued', 'running', 'waiting_children')"
+            ")"
         ),
         "active_tasks": tx.fetch_int(
             "SELECT COUNT(*) FROM tasks t JOIN agents a ON a.agent_id = t.agent_id "
@@ -91,6 +100,15 @@ def _fetch_briefing_counts(tx: ReadSqlTx, *, day_key: str) -> dict[str, int]:
             "WHERE a.status = 'active' AND t.status = 'queued' "
             "AND COALESCE(bw.spent_micros, 0) >= a.daily_budget_micros",
             (day_key,),
+        ),
+        "queued_review_tasks": tx.fetch_int(
+            "SELECT COUNT(*) FROM tasks t JOIN agents a ON a.agent_id = t.agent_id "
+            "WHERE a.status = 'active' AND t.status = 'queued' AND t.mode = 'review'"
+        ),
+        "runnable_non_review_work": tx.fetch_int(
+            "SELECT COUNT(*) FROM tasks t JOIN agents a ON a.agent_id = t.agent_id "
+            "WHERE a.status = 'active' "
+            "AND (t.status = 'running' OR (t.status = 'queued' AND t.mode != 'review'))"
         ),
         "blocked_tasks": tx.fetch_int(
             "SELECT COUNT(*) FROM tasks t WHERE t.status = 'blocked_proposal' "
@@ -166,12 +184,26 @@ def build_briefing(
             "WHERE window_kind = 'company_monthly' AND scope_ref = ? AND window_key = ?",
             (cid, month_key),
         )
+        review_day_row = tx.fetchone(
+            "SELECT spent_micros FROM budget_windows "
+            "WHERE window_kind = 'review_daily' AND scope_ref = ? AND window_key = ?",
+            (cid, day_key),
+        )
     day_spent = int(str(day_row["spent_micros"])) if day_row else 0
     month_spent = int(str(month_row["spent_micros"])) if month_row else 0
+    review_day_spent = int(str(review_day_row["spent_micros"])) if review_day_row else 0
+    review_budget_stalled = (
+        review_day_spent >= review_daily_limit_micros(policy)
+        and counts["queued_review_tasks"] > 0
+        and counts["runnable_non_review_work"] == 0
+        and counts["pending_fulfillments"] == 0
+        and counts["executing_external_actions"] == 0
+    )
     budget_blocked = (
         day_spent >= policy.daily_budget_micros
         or month_spent >= policy.monthly_budget_micros
         or counts["stranded_budget_agent_tasks"] > 0
+        or review_budget_stalled
     )
     presence: PresenceState
     if (
@@ -226,6 +258,8 @@ def build_briefing(
             "month_key": month_key,
             "company_daily_spent_micros": day_spent,
             "company_daily_limit_micros": policy.daily_budget_micros,
+            "review_daily_spent_micros": review_day_spent,
+            "review_daily_limit_micros": review_daily_limit_micros(policy),
             "company_monthly_spent_micros": month_spent,
             "company_monthly_limit_micros": policy.monthly_budget_micros,
             "financial_monthly_committed_micros": (

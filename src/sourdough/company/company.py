@@ -728,6 +728,159 @@ class CompanyService:
         self.emit_event("agent.updated", {"agent_id": agent_id, "status": new_status})
         return v.require_row(updated, "agent")
 
+    def _validate_supersedes_tx(
+        self,
+        tx: SqlTx,
+        *,
+        clean_sup: str | None,
+        agent_id: str | None,
+        task_id: str | None,
+        caller_mode: str | None,
+        caller_parent_id: str | None,
+    ) -> dict[str, object] | None:
+        if clean_sup is None:
+            return None
+        target = tx.fetchone(
+            "SELECT f.agent_id, f.task_id, f.status, f.supersedes_finding_id, "
+            "t.mode, t.parent_task_id FROM findings f "
+            "LEFT JOIN tasks t ON t.task_id = f.task_id WHERE f.finding_id = ?",
+            (clean_sup,),
+        )
+        if target is None:
+            raise err.NotFoundError(
+                "finding_not_found", f"Superseded finding not found: {clean_sup}"
+            )
+        if agent_id is None:
+            return dict(target)
+        same_task = task_id is not None and target["task_id"] == task_id
+        same_review_parent = (
+            caller_mode == "review"
+            and caller_parent_id is not None
+            and target["mode"] == "review"
+            and target["parent_task_id"] == caller_parent_id
+        )
+        if (
+            target["agent_id"] != agent_id
+            or str(target["status"]) != "open"
+            or not (same_task or same_review_parent)
+        ):
+            raise err.ForbiddenError(
+                "finding_supersede_forbidden",
+                "Cannot supersede another agent's, non-open, or out-of-scope finding.",
+            )
+        return dict(target)
+
+    def _dismiss_superseded_and_prior_review_findings_tx(
+        self,
+        tx: SqlTx,
+        *,
+        new_finding_id: str,
+        agent_id: str | None,
+        task_id: str | None,
+        caller_mode: str | None,
+        caller_parent_id: str | None,
+        caller_target_sha: str | None,
+        outcome: str | None,
+        reviewed_sha: str | None,
+        supersedes_finding_id: str | None,
+        now: str,
+    ) -> None:
+        if supersedes_finding_id is not None:
+            tx.execute(
+                "UPDATE findings SET status = 'dismissed', updated_at = ? "
+                "WHERE finding_id = ? AND status = 'open'",
+                (now, supersedes_finding_id),
+            )
+        if (
+            task_id is None
+            or caller_mode != "review"
+            or not caller_parent_id
+            or outcome not in {"approved", "changes_requested"}
+        ):
+            return
+        tx.execute(
+            "UPDATE findings SET status = 'dismissed', updated_at = ? "
+            "WHERE status = 'open' AND finding_id != ? AND task_id IN ("
+            "  SELECT task_id FROM tasks WHERE parent_task_id = ? AND mode = 'review' "
+            "  AND task_id != ? AND COALESCE(target_sha, '') != COALESCE(?, '')"
+            ") AND json_type(evidence_json) = 'object' "
+            "AND json_extract(evidence_json, '$.outcome') = 'changes_requested'",
+            (now, new_finding_id, caller_parent_id, task_id, caller_target_sha),
+        )
+        if agent_id is None:
+            return
+        if outcome == "approved":
+            tx.execute(
+                "UPDATE findings SET status = 'dismissed', updated_at = ? "
+                "WHERE status = 'open' AND finding_id != ? AND agent_id = ? AND task_id IN ("
+                "  SELECT task_id FROM tasks WHERE parent_task_id = ? AND mode = 'review'"
+                ") AND json_type(evidence_json) = 'object' "
+                "AND json_extract(evidence_json, '$.outcome') = 'changes_requested'",
+                (now, new_finding_id, agent_id, caller_parent_id),
+            )
+            return
+        eff_sha = reviewed_sha or caller_target_sha or ""
+        tx.execute(
+            "UPDATE findings SET status = 'dismissed', updated_at = ? "
+            "WHERE status = 'open' AND finding_id != ? AND agent_id = ? AND task_id IN ("
+            "  SELECT task_id FROM tasks WHERE parent_task_id = ? AND mode = 'review'"
+            ") AND json_type(evidence_json) = 'object' "
+            "AND json_extract(evidence_json, '$.outcome') = 'approved' "
+            "AND COALESCE(json_extract(evidence_json, '$.reviewed_sha'), '') = ?",
+            (now, new_finding_id, agent_id, caller_parent_id, eff_sha),
+        )
+
+    def _prepare_finding_inputs(
+        self,
+        *,
+        severity: kt.FindingSeverity,
+        title: str,
+        summary: str,
+        evidence: Mapping[str, object] | None,
+        agent_id: str | None,
+        dedup_key: str | None,
+        supersedes_finding_id: str | None,
+        update_if_exists: bool,
+        require_observations: bool,
+    ) -> tuple[str, str, str | None, str | None, str | None, str | None, str]:
+        if severity not in v.VALID_FINDING_SEVERITIES:
+            raise err.ValidationError("invalid_finding", f"Invalid severity: {severity!r}")
+        clean_title = self.scrubber.scrub_text(title.strip())
+        if not clean_title:
+            raise err.ValidationError("invalid_finding", "Finding title cannot be blank.")
+        clean_summary = self.scrubber.scrub_text(summary.strip())
+        clean_dedup = dedup_key.strip() or None if dedup_key is not None else None
+        clean_sup = (
+            supersedes_finding_id.strip() or None if supersedes_finding_id is not None else None
+        )
+        if (
+            not (agent_id is None and not update_if_exists)
+            and clean_dedup is not None
+            and self.scrubber.contains_secret(clean_dedup)
+        ):
+            raise err.ValidationError(
+                "secret_leak_detected", "Finding dedup_key cannot contain secret."
+            )
+        ev_dict: dict[str, object] = dict(evidence or {})
+        raw_out = ev_dict.get("outcome")
+        clean_out: str | None = None
+        if raw_out is not None:
+            if not isinstance(raw_out, str):
+                raise err.ValidationError("invalid_finding", "evidence.outcome must be a string.")
+            clean_out = raw_out.strip().lower()
+            if clean_out not in {"approved", "changes_requested"}:
+                raise err.ValidationError(
+                    "invalid_finding",
+                    f"evidence.outcome must be 'approved' or 'changes_requested', got {raw_out!r}.",
+                )
+            ev_dict["outcome"] = clean_out
+        if clean_out is not None or require_observations:
+            ev_dict["observations"] = list(kp.validate_review_observations(ev_dict))
+        raw_sha = ev_dict.get("reviewed_sha")
+        rev_sha = raw_sha.strip().lower() if isinstance(raw_sha, str) and raw_sha.strip() else None
+        ev_json = json.dumps(v.scrub_json_value(self.scrubber, ev_dict), sort_keys=True)
+        return clean_title, clean_summary, clean_dedup, clean_sup, clean_out, rev_sha, ev_json
+
     def record_finding_tx(
         self,
         tx: SqlTx,
@@ -740,29 +893,51 @@ class CompanyService:
         session_id: str | None = None,
         agent_id: str | None = None,
         dedup_key: str | None = None,
+        supersedes_finding_id: str | None = None,
         update_if_exists: bool = True,
     ) -> dict[str, object]:
         """Persist or deduplicate one `Finding` inside an existing write transaction."""
-        if severity not in v.VALID_FINDING_SEVERITIES:
-            raise err.ValidationError("invalid_finding", f"Invalid severity: {severity!r}")
-        clean_title = self.scrubber.scrub_text(title.strip())
-        if not clean_title:
-            raise err.ValidationError("invalid_finding", "Finding title cannot be blank.")
-        clean_summary = self.scrubber.scrub_text(summary.strip())
-        clean_dedup = dedup_key.strip() or None if dedup_key is not None else None
-        is_system_idempotent = agent_id is None and not update_if_exists
-        if (
-            not is_system_idempotent
-            and clean_dedup is not None
-            and self.scrubber.contains_secret(clean_dedup)
-        ):
-            raise err.ValidationError(
-                "secret_leak_detected", "Finding dedup_key cannot contain secret."
+        caller_task = (
+            tx.fetchone(
+                "SELECT mode, parent_task_id, target_sha FROM tasks WHERE task_id = ?",
+                (task_id,),
             )
-        ev_json = json.dumps(
-            v.scrub_json_value(self.scrubber, dict(evidence or {})), sort_keys=True
+            if task_id is not None
+            else None
+        )
+        caller_mode = str(caller_task["mode"]) if caller_task is not None else None
+        caller_parent_id = (
+            str(caller_task["parent_task_id"])
+            if caller_task is not None and caller_task["parent_task_id"] is not None
+            else None
+        )
+        caller_target_sha = (
+            str(caller_task["target_sha"])
+            if caller_task is not None and caller_task["target_sha"] is not None
+            else None
+        )
+        clean_title, clean_summary, clean_dedup, clean_sup, outcome, rev_sha, ev_json = (
+            self._prepare_finding_inputs(
+                severity=severity,
+                title=title,
+                summary=summary,
+                evidence=evidence,
+                agent_id=agent_id,
+                dedup_key=dedup_key,
+                supersedes_finding_id=supersedes_finding_id,
+                update_if_exists=update_if_exists,
+                require_observations=(caller_mode == "review"),
+            )
         )
         now = now_utc_str(self.clock)
+        sup_target = self._validate_supersedes_tx(
+            tx,
+            clean_sup=clean_sup,
+            agent_id=agent_id,
+            task_id=task_id,
+            caller_mode=caller_mode,
+            caller_parent_id=caller_parent_id,
+        )
         if clean_dedup is not None:
             existing = tx.fetchone(
                 "SELECT * FROM findings WHERE dedup_key = ? AND status = 'open'", (clean_dedup,)
@@ -777,6 +952,14 @@ class CompanyService:
                         "finding_dedup_owner_mismatch",
                         "Cannot overwrite an open finding owned by another agent or task.",
                     )
+                cur_fid = str(existing["finding_id"])
+                if clean_sup == cur_fid or (
+                    sup_target is not None and sup_target["supersedes_finding_id"] == cur_fid
+                ):
+                    raise err.ValidationError(
+                        "invalid_finding",
+                        "Finding cannot supersede itself or create a supersession cycle.",
+                    )
                 cur_sev = str(existing["severity"])
                 eff_sev = (
                     severity
@@ -785,12 +968,26 @@ class CompanyService:
                 )
                 tx.execute(
                     "UPDATE findings SET severity = ?, summary = ?, evidence_json = ?, "
-                    "updated_at = ? WHERE finding_id = ?",
-                    (eff_sev, clean_summary, ev_json, now, str(existing["finding_id"])),
+                    "supersedes_finding_id = COALESCE(?, supersedes_finding_id), updated_at = ? "
+                    "WHERE finding_id = ?",
+                    (eff_sev, clean_summary, ev_json, clean_sup, now, cur_fid),
+                )
+                self._dismiss_superseded_and_prior_review_findings_tx(
+                    tx,
+                    new_finding_id=cur_fid,
+                    agent_id=agent_id,
+                    task_id=task_id,
+                    caller_mode=caller_mode,
+                    caller_parent_id=caller_parent_id,
+                    caller_target_sha=caller_target_sha,
+                    outcome=outcome,
+                    reviewed_sha=rev_sha,
+                    supersedes_finding_id=clean_sup,
+                    now=now,
                 )
                 updated_row = tx.fetchone(
                     "SELECT * FROM findings WHERE finding_id = ?",
-                    (str(existing["finding_id"]),),
+                    (cur_fid,),
                 )
                 return v.require_row(updated_row, "finding")
         finding_id = self.ids.new_id("finding")
@@ -799,6 +996,7 @@ class CompanyService:
             task_id,
             session_id,
             agent_id,
+            clean_sup,
             clean_dedup,
             severity,
             clean_title,
@@ -808,10 +1006,23 @@ class CompanyService:
             now,
         )
         tx.execute(
-            "INSERT INTO findings (finding_id, task_id, session_id, agent_id, dedup_key, "
-            "severity, title, summary, evidence_json, status, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)",
+            "INSERT INTO findings (finding_id, task_id, session_id, agent_id, "
+            "supersedes_finding_id, dedup_key, severity, title, summary, evidence_json, status, "
+            "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)",
             f_params,
+        )
+        self._dismiss_superseded_and_prior_review_findings_tx(
+            tx,
+            new_finding_id=finding_id,
+            agent_id=agent_id,
+            task_id=task_id,
+            caller_mode=caller_mode,
+            caller_parent_id=caller_parent_id,
+            caller_target_sha=caller_target_sha,
+            outcome=outcome,
+            reviewed_sha=rev_sha,
+            supersedes_finding_id=clean_sup,
+            now=now,
         )
         created = tx.fetchone("SELECT * FROM findings WHERE finding_id = ?", (finding_id,))
         return v.require_row(created, "finding")
@@ -827,6 +1038,7 @@ class CompanyService:
         session_id: str | None = None,
         agent_id: str | None = None,
         dedup_key: str | None = None,
+        supersedes_finding_id: str | None = None,
     ) -> dict[str, object]:
         """Persist or owner-safely deduplicate an evidence-backed `Finding` and emit SSE."""
         with self.db.write_tx() as tx:
@@ -840,6 +1052,7 @@ class CompanyService:
                 session_id=session_id,
                 agent_id=agent_id,
                 dedup_key=dedup_key,
+                supersedes_finding_id=supersedes_finding_id,
             )
         self.emit_event(
             "finding.recorded",

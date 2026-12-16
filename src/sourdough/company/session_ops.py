@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 from sourdough.company.tasks import parse_stored_owned_paths
 from sourdough.company.validators import CRASH_COST_BASIS_SQL
 from sourdough.domain.errors import InvariantError, NotFoundError, SourdoughError
-from sourdough.domain.policy import evaluate_operating_budget
+from sourdough.domain.policy import evaluate_operating_budget, review_daily_limit_micros
 
 if TYPE_CHECKING:
     import pathlib
@@ -33,13 +33,11 @@ MODE_TOOLS: Final[Mapping[TaskMode, tuple[str, ...]]] = MappingProxyType(
             "sourdough_company_state",
         ),
         "review": (
-            "sourdough_request_decision",
             "sourdough_record_finding",
             "sourdough_company_state",
         ),
         "blind_research": (
             "sourdough_external_call",
-            "sourdough_request_decision",
             "sourdough_record_finding",
             "sourdough_company_state",
         ),
@@ -121,8 +119,9 @@ def build_worker_prompt(*, task: dict[str, object], mode: TaskMode, charter_md: 
     elif mode == "review":
         lines.append(
             "Clean-room review on a read-only checkout. Complete strictly by calling "
-            f"`sourdough_record_finding` with `reviewed_sha={task['target_sha']!r}` and "
-            "`outcome` in {'approved', 'changes_requested'}."
+            f"`sourdough_record_finding` with `reviewed_sha={task['target_sha']!r}`, "
+            "`outcome` in {'approved', 'changes_requested'}, and non-empty verbatim "
+            "`evidence.observations` ([{source, excerpt}])."
         )
     else:
         lines.append(
@@ -141,15 +140,19 @@ def increment_budget_windows_tx(
     month_key: str,
     cost_micros: int,
     now: str,
+    mode: TaskMode = "standard",
 ) -> None:
-    """Atomically add integer operating `cost_micros` across company/agent budget windows."""
+    """Atomically add integer operating `cost_micros` across company/agent/review windows."""
     if cost_micros <= 0:
         return
-    for wk, scope, key in (
+    windows = [
         ("company_daily", company_id, day_key),
         ("company_monthly", company_id, month_key),
         ("agent_daily", agent_id, day_key),
-    ):
+    ]
+    if mode == "review":
+        windows.append(("review_daily", company_id, day_key))
+    for wk, scope, key in windows:
         tx.execute(
             "INSERT INTO budget_windows (window_kind, scope_ref, window_key, spent_micros, "
             "financial_committed_micros, updated_at) VALUES (?, ?, ?, ?, 0, ?) "
@@ -175,8 +178,9 @@ def budget_exhaustion_reason_tx(
     policy: CompanyPolicy,
     day_key: str,
     month_key: str,
+    mode: TaskMode = "standard",
 ) -> tuple[str, str] | None:
-    """Evaluate operating budgets via `evaluate_operating_budget`, returning `(dedup, reason)`."""
+    """Evaluate operating & review budgets, returning `(dedup_key, reason)` when capped."""
     ag_limit = tx.fetch_int(
         "SELECT daily_budget_micros FROM agents WHERE agent_id = ?", (agent_id,)
     )
@@ -191,6 +195,15 @@ def budget_exhaustion_reason_tx(
         policy=policy,
     )
     if ev.allowed:
+        if mode == "review":
+            rev_limit = review_daily_limit_micros(policy)
+            rev_spent = _read_spent_micros(tx, "review_daily", company_id, day_key)
+            if rev_spent >= rev_limit:
+                msg = (
+                    f"review_daily budget cap exhausted ({rev_spent}/{rev_limit}, "
+                    f"{policy.review_budget_cap_bps} bps of daily_budget_micros)."
+                )
+                return f"review_budget_exhausted:{company_id}:{day_key}", msg
         return None
     mapping = {
         "company_daily_budget_exceeded": (

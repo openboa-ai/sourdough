@@ -166,6 +166,9 @@ async def _handle_delivery_task(
                 "severity": "info",
                 "reviewed_sha": target_sha,
                 "outcome": "approved",
+                "evidence": {
+                    "observations": [{"source": "src/critical/spec.md", "excerpt": "verified"}]
+                },
             },
         )
         assert rc == 200

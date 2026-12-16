@@ -52,6 +52,7 @@ _SKILL_SLUG_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*\
 _CLAIM_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9][a-z0-9._:/-]{0,127}\Z")
 _HOST_LABEL_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 _MAX_OWNED_PATHS: Final[int] = 64
+_MAX_REVIEW_OBSERVATIONS: Final[int] = 32
 _MAX_SKILL_SLUG_LEN: Final[int] = 64
 _MAX_SKILL_DESC_LEN: Final[int] = 1024
 FORBIDDEN_HTTP_PCT_TOKENS: Final[tuple[str, ...]] = (
@@ -276,6 +277,47 @@ def find_paths_outside_owned(
         if not any(low == o or low.startswith(f"{o}/") for o in norm_owned):
             out.add(norm)
     return tuple(sorted(out))
+
+
+def review_daily_limit_micros(policy: CompanyPolicy) -> int:
+    """Compute exact integer daily review budget ceiling from `review_budget_cap_bps`."""
+    return (policy.daily_budget_micros * policy.review_budget_cap_bps) // 10_000
+
+
+def validate_review_observations(evidence: Mapping[str, object]) -> tuple[dict[str, str], ...]:
+    """Validate non-empty symmetric `observations: [{source, excerpt}]` on review verdicts."""
+    raw = evidence.get("observations")
+    if not isinstance(raw, list) or not raw:
+        raise ValidationError(
+            "missing_verification_evidence",
+            "Review findings require non-empty evidence.observations ([{source, excerpt}]).",
+        )
+    if len(raw) > _MAX_REVIEW_OBSERVATIONS:
+        raise ValidationError(
+            "missing_verification_evidence",
+            f"evidence.observations cannot exceed {_MAX_REVIEW_OBSERVATIONS} entries.",
+        )
+    cleaned: list[dict[str, str]] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise ValidationError(
+                "missing_verification_evidence",
+                "Each review observation must be an object with non-blank source and excerpt.",
+            )
+        src = entry.get("source")
+        exc = entry.get("excerpt")
+        if (
+            not isinstance(src, str)
+            or not src.strip()
+            or not isinstance(exc, str)
+            or not exc.strip()
+        ):
+            raise ValidationError(
+                "missing_verification_evidence",
+                "Each review observation requires non-blank string 'source' and 'excerpt'.",
+            )
+        cleaned.append({"source": src.strip(), "excerpt": exc.strip()})
+    return tuple(cleaned)
 
 
 def find_paths_hitting_owned(

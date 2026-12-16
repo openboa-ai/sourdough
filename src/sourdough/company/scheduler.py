@@ -114,6 +114,7 @@ class _ActiveSession:
     task_id: str
     agent_id: str
     run_task: asyncio.Task[None]
+    mode: TaskMode = "standard"
     worker: WorkerPort | None = None
     proxy_metered: bool = False
     interrupt_reason: InterruptReason | None = None
@@ -180,11 +181,16 @@ class Scheduler:
             self._llm_proxy.revoke_session(session_id)
 
     def _log_budget_hit_tx(self, tx: SqlTx, hit: tuple[str, str]) -> None:
+        title = (
+            "Review daily budget cap reached"
+            if hit[0].startswith("review_budget_exhausted:")
+            else "Operating budget limit reached"
+        )
         self._company.record_finding_tx(
             tx,
             dedup_key=hit[0],
             severity="warning",
-            title="Operating budget limit reached",
+            title=title,
             summary=hit[1],
             update_if_exists=False,
         )
@@ -266,7 +272,7 @@ class Scheduler:
             is_active = session_id in self._sessions
         with self._company.db.write_tx() as tx:
             ses = tx.fetchone(
-                "SELECT agent_id, status FROM sessions WHERE session_id = ?", (session_id,)
+                "SELECT agent_id, mode, status FROM sessions WHERE session_id = ?", (session_id,)
             )
             if ses is None or (ses["status"] != "running" and not is_active):
                 return
@@ -275,6 +281,7 @@ class Scheduler:
                 if active is not None:
                     active.proxy_metered = True
             agent_id = str(ses["agent_id"])
+            ses_mode = tk.coerce_task_mode(ses["mode"])
             comp = self._company.require_company_row(tx)
             cid, policy = (
                 str(comp["company_id"]),
@@ -302,6 +309,7 @@ class Scheduler:
                 month_key=month_key,
                 cost_micros=usage.cost_micros,
                 now=now,
+                mode=ses_mode,
             )
             hit = sop.budget_exhaustion_reason_tx(
                 tx,
@@ -310,6 +318,7 @@ class Scheduler:
                 policy=policy,
                 day_key=day_key,
                 month_key=month_key,
+                mode=ses_mode,
             )
             if hit is not None:
                 self._log_budget_hit_tx(tx, hit)
@@ -320,11 +329,16 @@ class Scheduler:
         self, dedup_key: str, *, trigger_session_id: str, agent_id: str
     ) -> None:
         is_company = dedup_key.startswith(_COMPANY_BUDGET_PREFIXES)
+        is_review_cap = dedup_key.startswith("review_budget_exhausted:")
         with self._lock:
             targets = [
                 (sid, sess.run_task)
                 for sid, sess in self._sessions.items()
-                if is_company or sid == trigger_session_id or sess.agent_id == agent_id
+                if (
+                    (sess.mode == "review" or sid == trigger_session_id)
+                    if is_review_cap
+                    else (is_company or sid == trigger_session_id or sess.agent_id == agent_id)
+                )
             ]
             for sid, _ in targets:
                 sess = self._sessions[sid]
@@ -563,6 +577,7 @@ class Scheduler:
                 policy=fresh_policy,
                 day_key=day_key,
                 month_key=month_key,
+                mode=mode,
             )
             if hit is not None:
                 self._log_budget_hit_tx(tx, hit)
@@ -600,7 +615,9 @@ class Scheduler:
         )
         run_task = asyncio.create_task(self._run_session(spec))
         with self._lock:
-            self._sessions[sid] = _ActiveSession(task_id=tid, agent_id=aid, run_task=run_task)
+            self._sessions[sid] = _ActiveSession(
+                task_id=tid, agent_id=aid, run_task=run_task, mode=mode
+            )
         run_task.add_done_callback(self._on_run_task_done(sid, tid))
         self._company.emit_event(
             "session.started", {"session_id": sid, "task_id": tid, "agent_id": aid}
@@ -863,6 +880,7 @@ class Scheduler:
                 month_key=ctx.month_key,
                 cost_micros=result.cost_micros,
                 now=ctx.now,
+                mode=ctx.spec.mode,
             )
 
     def _settle_still_running_task_tx(
