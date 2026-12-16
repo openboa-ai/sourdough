@@ -86,6 +86,13 @@ _SAFE_CODEX_OVERRIDE_KEYS: Final[frozenset[str]] = frozenset(
         "features.code_mode",
         "features.code_mode_only",
         "features.code_mode_host",
+        "features.shell_tool",
+        "features.unified_exec",
+        "features.hooks",
+        "features.apps",
+        "features.plugins",
+        "features.browser_use",
+        "features.computer_use",
     }
 )
 _MODEL_PROVIDER_OVERRIDE_RE: Final[re.Pattern[str]] = re.compile(

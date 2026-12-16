@@ -113,6 +113,9 @@ def test_build_host_codex_overrides_and_platform_argv_strip_inherited_mcp(
     assert 'model_reasoning_effort="low"' in joined
     assert 'model_reasoning_summary="concise"' in joined
     assert 'model_provider="custom_openai"' in joined
+    assert "features.shell_tool=false" in joined
+    assert "features.unified_exec=false" in joined
+    assert "features.hooks=false" in joined
     assert "features.code_mode=false" in joined
     assert "features.code_mode_only=false" in joined
     assert "features.code_mode_host=false" in joined
@@ -359,7 +362,7 @@ async def test_load_review_findings_preserves_newest_and_truncation_notice(
 
 
 @pytest.mark.asyncio
-async def test_harbor_bridge_worker_routes_reviewer_agent_to_host_even_in_standard_mode(
+async def test_harbor_bridge_worker_enforces_merge_gate_provenance_for_host_reviews(
     tmp_path: pathlib.Path,
 ) -> None:
     company_dir = tmp_path / "company"
@@ -385,15 +388,15 @@ async def test_harbor_bridge_worker_routes_reviewer_agent_to_host_even_in_standa
                 timeout_sec: int | None = None,
             ) -> tuple[int, str, str]:
                 _ = (command, env, timeout_sec)
-                raise AssertionError("Container bridge must never be called for reviewer agent.")
+                raise AssertionError("Container bridge must never be called for reviewer/review.")
 
             async def upload_toml(self, *, config: Mapping[str, object], remote_path: str) -> None:
                 _ = (config, remote_path)
-                raise AssertionError("Container bridge must never be called for reviewer agent.")
+                raise AssertionError("Container bridge must never be called for reviewer/review.")
 
             async def upload_text(self, *, content: str, remote_path: str, filename: str) -> None:
                 _ = (content, remote_path, filename)
-                raise AssertionError("Container bridge must never be called for reviewer agent.")
+                raise AssertionError("Container bridge must never be called for reviewer/review.")
 
         class _NoApproval:
             def has_peer_approval(
@@ -423,13 +426,45 @@ async def test_harbor_bridge_worker_routes_reviewer_agent_to_host_even_in_standa
             "http://127.0.0.1:43210/mcp",
             time.monotonic(),
         )
-        req = _make_req(tmp_path, mode="standard", agent_id="agt_reviewer")
-        res = await worker.run_session(req)
-        assert res.exit_code == 0
+        # 1. Worker-selected reviewer in standard mode MUST fail closed (exit 126).
+        res_std = await worker.run_session(
+            _make_req(tmp_path, mode="standard", agent_id="agt_reviewer")
+        )
+        assert res_std.exit_code == 126
+        assert seen == []
+
+        # 2. Worker-spawned review task WITHOUT MergeGate audit provenance MUST fail closed.
+        res_untrusted_rev = await worker.run_session(
+            _make_req(tmp_path, mode="review", agent_id="agt_reviewer")
+        )
+        assert res_untrusted_rev.exit_code == 126
+        assert seen == []
+
+        # 3. Trusted MergeGate-spawned review task routes cleanly to host with inlined evidence.
+        clone = tmp_path / "clone"
+        clone.mkdir()
+        (clone / "deliverable.md").write_text("Builder draft.", encoding="utf-8")
+        (clone / "container_snapshot.txt").write_text("=== PWD ===\n/app\n", encoding="utf-8")
+        with db.write_tx() as tx:
+            company.record_audit(
+                tx,
+                actor_type="system",
+                actor_id="merge_gate",
+                event_type="task.review_spawned",
+                resource_type="task",
+                resource_id="tsk_test_01",
+                detail={"parent_task_id": "tsk_root", "checked_sha": "a" * 40},
+            )
+        req_ok = _make_req(tmp_path, mode="review", agent_id="agt_reviewer", clone_dir=str(clone))
+        res_ok = await worker.run_session(req_ok)
+        assert res_ok.exit_code == 0
         assert len(seen) == 1
         assert seen[0].mcp_url == "http://127.0.0.1:43210/mcp"
+        assert "<untrusted_deliverable>" in seen[0].prompt
+        assert "Builder draft." in seen[0].prompt
+        assert "<untrusted_container_snapshot>" in seen[0].prompt
 
-        # Exhausted wall-clock budget must return timed_out without launching any worker.
+        # 4. Exhausted wall-clock budget must return timed_out without launching any worker.
         expired_worker = HarborBridgeWorker(
             _make_cfg(tmp_path, max_wall_seconds=30),
             company,
@@ -441,7 +476,7 @@ async def test_harbor_bridge_worker_routes_reviewer_agent_to_host_even_in_standa
             "http://127.0.0.1:43210/mcp",
             time.monotonic() - 31.0,
         )
-        res_exp = await expired_worker.run_session(req)
+        res_exp = await expired_worker.run_session(req_ok)
         assert res_exp.timed_out is True
         assert res_exp.exit_code == 124
         assert res_exp.cost_micros is None
@@ -554,5 +589,6 @@ async def test_harbor_bridge_worker_kill_during_staging_skips_launch_and_timeout
         assert res2.timed_out is True
         assert res2.cost_micros is None
         assert any('kill -"$sig" -"$p"' in c and 'kill -0 -"$p"' in c for c in commands)
+        assert any('kill -"$sig" -"$child"' in c and "codex exec" in c for c in commands)
     finally:
         db.close()
