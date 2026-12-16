@@ -1007,11 +1007,27 @@ def _chmod_and_chown_ro_file(path: pathlib.Path, uid: int, gid: int) -> None:
         os.close(fd)
 
 
+def _append_git_safe_directory(env: dict[str, str], repo_dir: pathlib.Path) -> None:
+    """Grant Git read trust strictly for one server-owned read-only review clone."""
+    raw_count = env.get("GIT_CONFIG_COUNT", "0").strip()
+    try:
+        count = int(raw_count) if raw_count else 0
+    except ValueError:
+        count = 0
+    if count < 0:
+        count = 0
+    env[f"GIT_CONFIG_KEY_{count}"] = "safe.directory"
+    env[f"GIT_CONFIG_VALUE_{count}"] = str(repo_dir)
+    env["GIT_CONFIG_COUNT"] = str(count + 1)
+
+
 class ContainerSandboxProvider:
     """In-container `SandboxProvider` using POSIX UID/GID privilege drop and process groups.
 
     Designed for running Sourdough inside an already-isolated non-production Linux container
     where nested user/mount namespaces (`bwrap` / Docker-in-Docker) are unavailable.
+    Requires a distinct unprivileged `--worker-user` (server running as root) so POSIX
+    permissions enforce `<company_dir>` isolation and read-only review clones.
     Hard-rejected in `ENV=production` (use `OciSandboxProvider` in production).
     """
 
@@ -1022,29 +1038,34 @@ class ContainerSandboxProvider:
         is_production: bool,
         worker_user: str | None = None,
     ) -> None:
-        """Fail closed in production and validate optional non-root worker privilege drop."""
+        """Fail closed in production and require a distinct unprivileged worker identity."""
         if is_production:
             raise ForbiddenError(
                 "container_sandbox_forbidden_in_production",
                 "ContainerSandboxProvider is forbidden when ENV=production; "
                 "use OciSandboxProvider.",
             )
+        if worker_user is None or not worker_user.strip():
+            raise ValidationError(
+                "container_worker_user_required",
+                "ContainerSandboxProvider requires a distinct non-root --worker-user.",
+            )
+        uid, gid, name, home = _resolve_worker_identity(worker_user)
+        if uid == os.geteuid():
+            raise ForbiddenError(
+                "container_distinct_worker_uid_required",
+                "ContainerSandboxProvider requires a worker UID distinct from the server UID.",
+            )
+        if os.geteuid() != 0:
+            raise ForbiddenError(
+                "container_worker_user_requires_root",
+                "Dropping to a distinct --worker-user requires running sourdough as root.",
+            )
         self._company_dir = company_dir.resolve()
-        self._worker_uid: int | None = None
-        self._worker_gid: int | None = None
-        self._worker_name: str | None = None
-        self._worker_home: str | None = None
-        if worker_user is not None:
-            uid, gid, name, home = _resolve_worker_identity(worker_user)
-            if (uid != os.geteuid() or gid != os.getegid()) and os.geteuid() != 0:
-                raise ForbiddenError(
-                    "container_worker_user_requires_root",
-                    "Dropping to a different --worker-user requires running sourdough as root.",
-                )
-            self._worker_uid = uid
-            self._worker_gid = gid
-            self._worker_name = name
-            self._worker_home = home
+        self._worker_uid = uid
+        self._worker_gid = gid
+        self._worker_name = name
+        self._worker_home = home
 
     @property
     def is_oci(self) -> bool:
@@ -1052,16 +1073,12 @@ class ContainerSandboxProvider:
         return False
 
     @property
-    def subprocess_user_group(self) -> tuple[int, int] | None:
-        """Return `(uid, gid)` when privilege drop is active, else `None`."""
-        if self._worker_uid is None or self._worker_gid is None:
-            return None
-        if self._worker_uid == os.geteuid() and self._worker_gid == os.getegid():
-            return None
+    def subprocess_user_group(self) -> tuple[int, int]:
+        """Return distinct non-root `(uid, gid)` for subprocess privilege drop."""
         return (self._worker_uid, self._worker_gid)
 
     def _harden_company_dir(self) -> None:
-        if self.subprocess_user_group is None or not self._company_dir.is_dir():
+        if not self._company_dir.is_dir():
             return
         self._company_dir.chmod(0o711)
         for child in self._company_dir.iterdir():
@@ -1083,16 +1100,12 @@ class ContainerSandboxProvider:
         safe_rw: Sequence[pathlib.Path],
         env: dict[str, str],
     ) -> None:
-        creds = self.subprocess_user_group
-        if creds is None:
-            if not writable:
-                _set_tree_readonly_nofollow(resolved)
-            return
-        uid, gid = creds
+        uid, gid = self.subprocess_user_group
         if writable:
             _chown_tree_nofollow(resolved, uid, gid, root_mode=0o700)
         else:
             _set_tree_readonly_nofollow(resolved)
+            _append_git_safe_directory(env, resolved)
         for rw_path in safe_rw:
             _chown_tree_nofollow(rw_path, uid, gid)
         for ro_path in safe_ro:
@@ -1154,15 +1167,13 @@ class ContainerSandboxProvider:
         cmd = _clean_argv(command)
         resolved = _validate_work_dir(self._company_dir, work_dir)
         self._harden_company_dir()
-        creds = self.subprocess_user_group
+        user_arg, group_arg = self.subprocess_user_group
         proc_env = _clean_env(env)
-        user_arg, group_arg = creds if creds is not None else (None, None)
-        if user_arg is not None and group_arg is not None:
-            _chown_tree_nofollow(resolved, user_arg, group_arg)
-            if self._worker_home:
-                proc_env["HOME"] = self._worker_home
-            if self._worker_name:
-                proc_env["USER"] = self._worker_name
+        _chown_tree_nofollow(resolved, user_arg, group_arg)
+        if self._worker_home:
+            proc_env["HOME"] = self._worker_home
+        if self._worker_name:
+            proc_env["USER"] = self._worker_name
         return await _exec_bounded(
             cmd,
             cwd=resolved,

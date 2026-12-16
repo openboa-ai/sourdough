@@ -406,48 +406,101 @@ async def test_container_sandbox_provider_production_gate_readonly_and_hardening
 
     # 1. Production hard-rejects ContainerSandboxProvider.
     with pytest.raises(ForbiddenError) as exc_prod:
-        ContainerSandboxProvider(company_dir=cdir, is_production=True)
+        ContainerSandboxProvider(company_dir=cdir, is_production=True, worker_user="1000:1000")
     assert exc_prod.value.code == "container_sandbox_forbidden_in_production"
 
-    # 2. Root / malformed / unknown worker_user rejected.
-    for bad_user in ("root", "0", "0:0", "1000:0", "nonexistent-user-xyz-999"):
+    # 2. Missing, root, malformed, unknown, same-UID, or non-root-server worker_user fails closed.
+    for bad_user in (None, "", "  ", "root", "0", "0:0", "1000:0", "nonexistent-user-xyz-999"):
         with pytest.raises((ForbiddenError, ValidationError)):
             ContainerSandboxProvider(company_dir=cdir, is_production=False, worker_user=bad_user)
 
-    # 3. Same-user construction works without root; review mode makes clone read-only & removable.
     cur_pw = pwd.getpwuid(os.getuid())
-    same_user_spec = f"{cur_pw.pw_uid}:{cur_pw.pw_gid}" if os.getuid() != 0 else None
-    sb = ContainerSandboxProvider(company_dir=cdir, is_production=False, worker_user=same_user_spec)
-    assert sb.is_oci is False
-    assert sb.subprocess_user_group is None
+    distinct_uid = cur_pw.pw_uid if cur_pw.pw_uid != 0 else 65534
+    distinct_gid = cur_pw.pw_gid if cur_pw.pw_gid != 0 else 65534
+    if os.geteuid() != 0:
+        with pytest.raises(ForbiddenError) as exc_same:
+            ContainerSandboxProvider(
+                company_dir=cdir,
+                is_production=False,
+                worker_user=f"{cur_pw.pw_uid}:{cur_pw.pw_gid}",
+            )
+        assert exc_same.value.code == "container_distinct_worker_uid_required"
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(
+                "sourdough.platform.containment._resolve_worker_identity",
+                lambda _u: (distinct_uid + 1, distinct_gid, "worker", "/tmp"),
+            )
+            with pytest.raises(ForbiddenError) as exc_root:
+                ContainerSandboxProvider(
+                    company_dir=cdir, is_production=False, worker_user="worker"
+                )
+            assert exc_root.value.code == "container_worker_user_requires_root"
 
-    with pytest.raises(ForbiddenError):
-        sb.prepare_worker_launch(
-            session_id="ses_bad",
-            work_dir=cdir,
+    # 3. Root server + distinct unprivileged worker enforces hardening, RO review + safe.directory.
+    chowned: list[tuple[int, int]] = []
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(os, "geteuid", lambda: 0)
+        mp.setattr(
+            "sourdough.platform.containment._resolve_worker_identity",
+            lambda _u: (distinct_uid, distinct_gid, "worker", "/home/worker"),
+        )
+        mp.setattr(os, "fchown", lambda _fd, u, g: chowned.append((u, g)))
+        mp.setattr(os, "chown", lambda *_a, **_kw: chowned.append((distinct_uid, distinct_gid)))
+        sb = ContainerSandboxProvider(company_dir=cdir, is_production=False, worker_user="worker")
+        assert sb.is_oci is False
+        assert sb.subprocess_user_group == (distinct_uid, distinct_gid)
+
+        with pytest.raises(ForbiddenError):
+            sb.prepare_worker_launch(
+                session_id="ses_bad",
+                work_dir=cdir,
+                command=[sys.executable, "-c", "pass"],
+                worker_env={},
+                writable=True,
+            )
+
+        argv, env, sid = sb.prepare_worker_launch(
+            session_id="ses_1",
+            work_dir=work_dir,
+            command=[sys.executable, "-c", "print('ok')"],
+            worker_env={"SOURDOUGH_MCP_TOKEN": "t"},
+            writable=False,
+        )
+        assert sid is None
+        assert argv[0] == sys.executable
+        assert env["SOURDOUGH_MCP_TOKEN"] == "t"
+        assert env["USER"] == "worker"
+        assert env["HOME"] == "/home/worker"
+        assert env["GIT_CONFIG_COUNT"] == "1"
+        assert env["GIT_CONFIG_KEY_0"] == "safe.directory"
+        assert env["GIT_CONFIG_VALUE_0"] == str(work_dir.resolve())
+        assert chowned == []
+        assert stat.S_IMODE(cdir.lstat().st_mode) == 0o711
+        assert stat.S_IMODE((cdir / "clones").lstat().st_mode) == 0o711
+        assert stat.S_IMODE((cdir / "host.token").lstat().st_mode) == 0o600
+        assert (stat.S_IMODE((work_dir / "note.txt").lstat().st_mode) & 0o222) == 0
+        assert (stat.S_IMODE(work_dir.lstat().st_mode) & 0o222) == 0
+
+        # Writable standard launch chowns clone bottom-up and does NOT add safe.directory.
+        rw_dir = cdir / "clones" / "ses_rw"
+        rw_dir.mkdir()
+        (rw_dir / "a.txt").write_text("hi", encoding="utf-8")
+        _, rw_env, _ = sb.prepare_worker_launch(
+            session_id="ses_rw",
+            work_dir=rw_dir,
             command=[sys.executable, "-c", "pass"],
             worker_env={},
             writable=True,
         )
+        assert "GIT_CONFIG_COUNT" not in rw_env
+        assert stat.S_IMODE(rw_dir.lstat().st_mode) == 0o700
+        assert (distinct_uid, distinct_gid) in chowned
 
-    argv, env, sid = sb.prepare_worker_launch(
-        session_id="ses_1",
-        work_dir=work_dir,
-        command=[sys.executable, "-c", "print('ok')"],
-        worker_env={"SOURDOUGH_MCP_TOKEN": "t"},
-        writable=False,
-    )
-    assert sid is None
-    assert argv[0] == sys.executable
-    assert env["SOURDOUGH_MCP_TOKEN"] == "t"
-    assert (stat.S_IMODE((work_dir / "note.txt").lstat().st_mode) & 0o222) == 0
-    assert (stat.S_IMODE(work_dir.lstat().st_mode) & 0o222) == 0
     # remove_path_sync cleanly removes read-only review clone trees (and 0000 subdirs) without
     # following external symlinks!
     outside = tmp_path / "outside_secret.txt"
     outside.write_text("keep", encoding="utf-8")
     outside.chmod(0o600)
-    (work_dir / "note.txt").lstat()
     remove_path_sync(work_dir)
     assert not work_dir.exists()
     locked_dir = cdir / "clones" / "ses_locked"
@@ -460,7 +513,7 @@ async def test_container_sandbox_provider_production_gate_readonly_and_hardening
     assert outside.read_text(encoding="utf-8") == "keep"
     assert stat.S_IMODE(outside.lstat().st_mode) == 0o600
 
-    # Verify _exec_bounded clears supplementary groups (`extra_groups=[]`) when dropping UID/GID.
+    # Verify _exec_bounded and run_airgapped_command drop UID/GID with extra_groups=[].
     captured_kwargs: list[dict[str, object]] = []
 
     class _FakeProc:
@@ -475,37 +528,19 @@ async def test_container_sandbox_provider_production_gate_readonly_and_hardening
         captured_kwargs.append(dict(kwargs))
         return _FakeProc()
 
-    from sourdough.platform.containment import _exec_bounded
-
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(asyncio, "create_subprocess_exec", _fake_exec)
-        await _exec_bounded(
-            [sys.executable, "-c", "pass"],
-            cwd=cdir,
-            env={},
-            timeout_seconds=5,
-            user=1000,
-            group=1000,
-        )
-    assert captured_kwargs[-1]["user"] == 1000
-    assert captured_kwargs[-1]["group"] == 1000
-    assert captured_kwargs[-1]["extra_groups"] == []
-
-    # 4. Airgapped command execution enforces timeout and kills process group.
     chk_dir = cdir / "staging" / "chk_1"
     chk_dir.mkdir()
-    ok = await sb.run_airgapped_command(
-        work_dir=chk_dir,
-        command=[sys.executable, "-c", "print('checked')"],
-        timeout_seconds=10,
-    )
-    assert ok.exit_code == 0
-    assert "checked" in ok.stdout
-    to = await sb.run_airgapped_command(
-        work_dir=chk_dir,
-        command=[sys.executable, "-c", "import time; time.sleep(10)"],
-        timeout_seconds=1,
-    )
-    assert to.timed_out is True
-    assert to.exit_code == -9
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(os, "fchown", lambda _fd, _u, _g: None)
+        mp.setattr(os, "chown", lambda *_a, **_kw: None)
+        mp.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+        res_chk = await sb.run_airgapped_command(
+            work_dir=chk_dir,
+            command=[sys.executable, "-c", "print('checked')"],
+            timeout_seconds=10,
+        )
+    assert res_chk.exit_code == 0
+    assert captured_kwargs[-1]["user"] == distinct_uid
+    assert captured_kwargs[-1]["group"] == distinct_gid
+    assert captured_kwargs[-1]["extra_groups"] == []
     assert await sb.reap_orphans() == 0

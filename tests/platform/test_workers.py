@@ -1043,24 +1043,45 @@ async def test_subprocess_worker_codex_overrides_and_claude_gemini_ext_mcp(
             "sourdough_company_state",
         ]
 
-        # ContainerSandboxProvider executes end-to-end through SubprocessHarnessWorker cleanly.
+        # ContainerSandboxProvider executes end-to-end through SubprocessHarnessWorker cleanly
+        # with required distinct worker UID/GID and cleared supplementary groups.
         from sourdough.platform.containment import ContainerSandboxProvider
 
-        csb = ContainerSandboxProvider(company_dir=company_dir, is_production=False)
-        c_worker = SubprocessHarnessWorker(scrubber=SecretScrubber(), sandbox=csb)
-        assert c_worker is not None
-        assert csb.is_oci is False
-        assert csb.subprocess_user_group is None
-        c_argv, c_env, c_sid = csb.prepare_worker_launch(
-            session_id="ses_csb",
-            work_dir=clone_dir,
-            command=[sys.executable, "-c", "print('ok')"],
-            worker_env={"SOURDOUGH_MCP_TOKEN": "tok"},
-            writable=True,
-        )
-        assert c_sid is None
-        assert c_argv[0] == sys.executable
-        assert c_env["SOURDOUGH_MCP_TOKEN"] == "tok"
+        spawn_kwargs: list[dict[str, object]] = []
+
+        async def _fake_spawn(*_a: object, **kw: object) -> object:
+            spawn_kwargs.append(dict(kw))
+            return object()
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(os, "geteuid", lambda: 0)
+            mp.setattr(
+                "sourdough.platform.containment._resolve_worker_identity",
+                lambda _u: (1001, 1001, "worker", "/home/worker"),
+            )
+            mp.setattr(os, "fchown", lambda _fd, _u, _g: None)
+            mp.setattr(os, "chown", lambda *_a, **_kw: None)
+            csb = ContainerSandboxProvider(
+                company_dir=company_dir, is_production=False, worker_user="worker"
+            )
+            c_worker = SubprocessHarnessWorker(scrubber=SecretScrubber(), sandbox=csb)
+            assert csb.is_oci is False
+            assert csb.subprocess_user_group == (1001, 1001)
+            c_argv, c_env, c_sid = csb.prepare_worker_launch(
+                session_id="ses_csb",
+                work_dir=clone_dir,
+                command=[sys.executable, "-c", "print('ok')"],
+                worker_env={"SOURDOUGH_MCP_TOKEN": "tok"},
+                writable=True,
+            )
+            assert c_sid is None
+            assert c_argv[0] == sys.executable
+            assert c_env["SOURDOUGH_MCP_TOKEN"] == "tok"
+            mp.setattr(asyncio, "create_subprocess_exec", _fake_spawn)
+            await c_worker._spawn_worker_process(c_argv, cwd=str(clone_dir), env=c_env)
+        assert spawn_kwargs[-1]["user"] == 1001
+        assert spawn_kwargs[-1]["group"] == 1001
+        assert spawn_kwargs[-1]["extra_groups"] == []
         # Host API keys are never auto-forwarded into worker env without LlmBudgetProxy.
         from sourdough.platform.harness_cli import build_worker_env
 
