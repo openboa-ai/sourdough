@@ -469,6 +469,9 @@ async def test_mcp_protocol_modes_tools_caps_and_zero_ms_revocation(
                         "severity": "info",
                         "title": "Peer audit",
                         "summary": "Looks good",
+                        "evidence": {
+                            "observations": [{"source": "COMPANY.md", "excerpt": "charter ok"}]
+                        },
                         "reviewed_sha": base_sha,
                         "outcome": "approved",
                     },
@@ -692,7 +695,6 @@ async def test_mcp_protocol_auth_external_call_and_validation_edge_cases(
         rev_tools = _as_dict(rev_list["result"])["tools"]
         assert isinstance(rev_tools, list)
         assert {_as_dict(t)["name"] for t in rev_tools} == {
-            "sourdough_request_decision",
             "sourdough_record_finding",
             "sourdough_company_state",
         }
@@ -1059,7 +1061,11 @@ async def test_mcp_protocol_auth_external_call_and_validation_edge_cases(
                         "severity": "info",
                         "title": "Case normalized review",
                         "summary": "Looks good",
-                        "evidence": {"reviewed_sha": "A" * 40, "outcome": "approved"},
+                        "evidence": {
+                            "reviewed_sha": "A" * 40,
+                            "outcome": "approved",
+                            "observations": [{"source": "src/a.py", "excerpt": "verified"}],
+                        },
                     },
                 },
             },

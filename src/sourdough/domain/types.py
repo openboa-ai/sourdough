@@ -62,6 +62,9 @@ class CompanyPolicy(BaseModel):
     max_failure_retries: int = Field(default=1, ge=0)
     max_triggers_per_agent: int = Field(default=16, ge=1)
     min_trigger_interval_seconds: int = Field(default=300, ge=1)
+    max_review_rounds_per_task: int = Field(default=2, ge=0, le=10)
+    review_budget_cap_bps: int = Field(default=2500, ge=0, le=10_000)
+    max_pending_decision_proposals: int = Field(default=6, ge=1, le=100)
     allow_agent_precheck_cmds: bool = False
     require_owner_approval_paths: tuple[str, ...] = ()
     require_non_author_review_paths: tuple[str, ...] = ()

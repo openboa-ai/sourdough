@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
 SCHEMA_PATH: Final[pathlib.Path] = pathlib.Path(__file__).with_name("schema.sql")
-SCHEMA_VERSION: Final[int] = 3
+SCHEMA_VERSION: Final[int] = 4
 DEFAULT_MAX_ROWS: Final[int] = 500
 MAX_QUERY_ROWS: Final[int] = 5_000
 _BUSY_TIMEOUT_MS: Final[int] = 5000
@@ -255,6 +255,119 @@ class CompanyDatabase:
                 conn.execute("ROLLBACK;")
             raise
 
+    @staticmethod
+    def _backfill_legacy_review_verdicts(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            "UPDATE findings "
+            "SET evidence_json = json_set("
+            "  findings.evidence_json, "
+            "  '$.verdict_recorded_at', legacy.eff_ts, "
+            "  '$.verdict_seq', legacy.seq"
+            ") "
+            "FROM ("
+            "  SELECT f.finding_id, "
+            "    CASE "
+            "      WHEN json_extract(f.evidence_json, '$.outcome') = 'approved' "
+            "        AND f.status != 'open' THEN f.created_at "
+            "      ELSE f.updated_at "
+            "    END AS eff_ts, "
+            "    ROW_NUMBER() OVER ("
+            "      PARTITION BY COALESCE(rt.parent_task_id, f.task_id, ''), "
+            "        COALESCE(f.agent_id, '') "
+            "      ORDER BY "
+            "        CASE "
+            "          WHEN json_extract(f.evidence_json, '$.outcome') = 'approved' "
+            "            AND f.status != 'open' THEN f.created_at "
+            "          ELSE f.updated_at "
+            "        END ASC, "
+            "        f.finding_id ASC"
+            "    ) AS seq "
+            "  FROM findings f "
+            "  LEFT JOIN tasks rt ON rt.task_id = f.task_id "
+            "  WHERE json_type(f.evidence_json) = 'object' "
+            "    AND json_extract(f.evidence_json, '$.outcome') "
+            "      IN ('approved', 'changes_requested')"
+            ") AS legacy "
+            "WHERE findings.finding_id = legacy.finding_id;"
+        )
+
+    def _migrate_v3_to_v4(self, conn: sqlite3.Connection) -> None:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            tables = {
+                str(r["name"])
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table';"
+                ).fetchall()
+            }
+            if "findings" in tables:
+                f_cols = {
+                    str(r["name"]) for r in conn.execute("PRAGMA table_info(findings);").fetchall()
+                }
+                if "supersedes_finding_id" not in f_cols:
+                    conn.execute(
+                        "ALTER TABLE findings ADD COLUMN supersedes_finding_id TEXT "
+                        "DEFAULT NULL REFERENCES findings(finding_id) "
+                        "CHECK (supersedes_finding_id IS NULL OR "
+                        "supersedes_finding_id != finding_id);"
+                    )
+                if "tasks" in tables:
+                    self._backfill_legacy_review_verdicts(conn)
+            if "proposals" in tables:
+                p_cols = {
+                    str(r["name"]) for r in conn.execute("PRAGMA table_info(proposals);").fetchall()
+                }
+                if "dedup_key" not in p_cols:
+                    conn.execute(
+                        "ALTER TABLE proposals ADD COLUMN dedup_key TEXT DEFAULT NULL "
+                        "CHECK (dedup_key IS NULL OR (action_kind = 'decision' AND "
+                        "length(trim(dedup_key)) > 0 AND length(dedup_key) <= 128));"
+                    )
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_proposals_open_dedup "
+                    "ON proposals(dedup_key) WHERE status = 'pending' AND dedup_key IS NOT NULL;"
+                )
+            if "budget_windows" in tables:
+                conn.execute(
+                    "CREATE TABLE budget_windows_v4 ("
+                    "window_kind TEXT NOT NULL CHECK (window_kind IN ("
+                    "'company_daily', 'company_monthly', 'agent_daily', 'review_daily', "
+                    "'connector_window', 'connector_agent_window')), "
+                    "scope_ref TEXT NOT NULL CHECK (length(trim(scope_ref)) > 0), "
+                    "window_key TEXT NOT NULL CHECK ("
+                    "(window_kind = 'company_monthly' "
+                    "AND window_key GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]') "
+                    "OR (window_kind IN ('company_daily', 'agent_daily', 'review_daily') "
+                    "AND window_key GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]') "
+                    "OR (window_kind IN ('connector_window', 'connector_agent_window') "
+                    "AND window_key GLOB 'b[0-9]*' AND length(window_key) >= 2 "
+                    "AND substr(window_key, 2) NOT GLOB '*[^0-9]*')"
+                    "), "
+                    "spent_micros INTEGER NOT NULL DEFAULT 0 CHECK (spent_micros >= 0), "
+                    "financial_committed_micros INTEGER NOT NULL DEFAULT 0 "
+                    "CHECK (financial_committed_micros >= 0), "
+                    "call_count INTEGER NOT NULL DEFAULT 0 CHECK (call_count >= 0), "
+                    "updated_at TEXT NOT NULL CHECK (updated_at GLOB "
+                    "'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T"
+                    "[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]Z'), "
+                    "PRIMARY KEY (window_kind, scope_ref, window_key)"
+                    ") STRICT;"
+                )
+                conn.execute(
+                    "INSERT INTO budget_windows_v4 (window_kind, scope_ref, window_key, "
+                    "spent_micros, financial_committed_micros, call_count, updated_at) "
+                    "SELECT window_kind, scope_ref, window_key, spent_micros, "
+                    "financial_committed_micros, call_count, updated_at FROM budget_windows;"
+                )
+                conn.execute("DROP TABLE budget_windows;")
+                conn.execute("ALTER TABLE budget_windows_v4 RENAME TO budget_windows;")
+            conn.execute("PRAGMA user_version = 4;")
+            conn.execute("COMMIT;")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+
     def _apply_schema(self) -> None:
         conn = self._require_conn()
         ddl = SCHEMA_PATH.read_text(encoding="utf-8")
@@ -270,6 +383,10 @@ class CompanyDatabase:
                 cur_version = 2
             if cur_version == 2:
                 self._migrate_v2_to_v3(conn)
+                cur_version = 3
+            if cur_version == 3:
+                self._migrate_v3_to_v4(conn)
+                cur_version = 4
             conn.executescript(ddl)
             if cur_version < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")

@@ -509,6 +509,19 @@ async def spawn_child_task(
                 >= policy.max_children_per_task
             ):
                 raise ConflictError("max_children_exceeded", "Task reached max_children_per_task.")
+            if (
+                eff_mode == "review"
+                and tx.fetch_int(
+                    "SELECT COUNT(*) FROM tasks WHERE parent_task_id = ? AND mode = 'review'",
+                    (parent_task_id,),
+                )
+                >= policy.max_review_rounds_per_task
+            ):
+                raise ConflictError(
+                    "max_review_rounds_exceeded",
+                    f"Task reached max_review_rounds_per_task "
+                    f"({policy.max_review_rounds_per_task}).",
+                )
             ag = tx.fetchone(
                 "SELECT agent_id, status, writable_path_globs_json FROM agents WHERE slug = ?",
                 (clean_slug,),

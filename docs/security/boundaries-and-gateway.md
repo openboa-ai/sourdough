@@ -49,10 +49,10 @@ Every external network call via `sourdough_external_call` (`standard` and `blind
 
 All policy decisions run synchronously in pure code (`domain/policy.py`) backed by SQLite `company.policy_json` and `budget_windows`:
 
-- **Hard Spend Ceilings:** Exact integer `company_daily`, `company_monthly`, and `agent_daily` operating limits (`spent_micros`) plus monthly autonomous financial ceiling (`financial_committed_micros`). Breaching an operating ceiling blocks new sessions and records a deduplicated `Finding`.
+- **Hard Spend Ceilings:** Exact integer `company_daily`, `company_monthly`, `agent_daily`, and `review_daily` (`review_budget_cap_bps` share of `daily_budget_micros`) operating limits (`spent_micros`) plus monthly autonomous financial ceiling (`financial_committed_micros`). Breaching an operating ceiling blocks new sessions (or pauses only `review` sessions when `review_daily` is exhausted while leaving `standard` work running) and records a deduplicated `Finding`.
 - **The 4 Irreducible Human Stops (`proposals`):**
   1. **`financial_threshold`** — Any `financial` external action exceeding `financial_auto_approve_micros` or monthly autonomous cap.
-  2. **`authority_expansion`** — Any Git submission touching case-normalized protected paths (`COMPANY.md`, `.sourdough/**`, `skills/learning/SKILL.md`, `skills/verification/SKILL.md`, `require_owner_approval_paths`) or requiring peer-review fallback when no distinct active peer agent exists.
+  2. **`authority_expansion`** — Any Git submission touching case-normalized protected paths (`COMPANY.md`, `.sourdough/**`, `skills/learning/SKILL.md`, `skills/verification/SKILL.md`, `require_owner_approval_paths`), requiring peer-review fallback when no distinct active peer agent exists, or exceeding `max_review_rounds_per_task`.
   3. **`irreversible_external`** — Any `external_write` connector call whose server rule requires explicit human approval.
   4. **`unresolvable_deadlock`** — Explicit agent escalation (`sourdough_request_decision`) or any `unknown` external action requiring founder reconciliation.
 - **Proposal Resolution Contract (`POST /api/v1/proposals/{id}/resolve`):**

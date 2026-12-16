@@ -552,3 +552,246 @@ def test_sqlite_v2_to_v3_migration_adds_claim_key_index_and_owned_paths(
             wtx.execute("UPDATE tasks SET owned_paths_json = '{}' WHERE task_id = 'tsk_reused'")
     finally:
         migrated.close()
+
+
+def test_sqlite_v3_to_v4_migration_adds_supersedes_proposal_dedup_and_review_budget(
+    tmp_path: pathlib.Path,
+) -> None:
+    company_dir = tmp_path / "v3-company"
+    company_dir.mkdir(parents=True)
+    db_path = company_dir / "state.db"
+    ts = "2026-06-15T12:00:00.000000Z"
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.executescript(
+            """
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE agents (
+                agent_id TEXT PRIMARY KEY,
+                slug TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                role_summary TEXT NOT NULL DEFAULT '',
+                harness TEXT NOT NULL,
+                model TEXT NOT NULL,
+                writable_path_globs_json TEXT NOT NULL DEFAULT '[]',
+                allowed_connectors_json TEXT DEFAULT NULL,
+                daily_budget_micros INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            ) STRICT;
+            CREATE TABLE tasks (
+                task_id TEXT PRIMARY KEY,
+                parent_task_id TEXT,
+                agent_id TEXT NOT NULL REFERENCES agents(agent_id),
+                trigger_id TEXT,
+                title TEXT NOT NULL,
+                instructions TEXT NOT NULL,
+                claim_key TEXT DEFAULT NULL,
+                owned_paths_json TEXT NOT NULL DEFAULT '[]',
+                updates_json TEXT NOT NULL DEFAULT '[]',
+                latest_update_seq INTEGER NOT NULL DEFAULT 0,
+                mode TEXT NOT NULL DEFAULT 'standard',
+                priority INTEGER NOT NULL DEFAULT 2,
+                depth INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'queued',
+                target_sha TEXT,
+                base_sha TEXT,
+                head_sha TEXT,
+                pending_merge_id TEXT,
+                rollback_sha TEXT,
+                reverted_sha TEXT,
+                undone_at TEXT,
+                failure_retries INTEGER NOT NULL DEFAULT 0,
+                merge_receipt_json TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                completed_at TEXT
+            ) STRICT;
+            CREATE TABLE findings (
+                finding_id TEXT PRIMARY KEY,
+                task_id TEXT,
+                session_id TEXT,
+                agent_id TEXT,
+                dedup_key TEXT,
+                severity TEXT NOT NULL,
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                evidence_json TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            ) STRICT;
+            CREATE TABLE proposals (
+                proposal_id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL REFERENCES tasks(task_id),
+                session_id TEXT,
+                agent_id TEXT NOT NULL REFERENCES agents(agent_id),
+                external_action_id TEXT,
+                stop_kind TEXT NOT NULL,
+                action_kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                base_main_sha TEXT,
+                payload_sha256 TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                resolution_note TEXT NOT NULL DEFAULT '',
+                fulfillment_status TEXT NOT NULL DEFAULT 'none',
+                created_at TEXT NOT NULL,
+                resolved_at TEXT
+            ) STRICT;
+            CREATE TABLE budget_windows (
+                window_kind TEXT NOT NULL CHECK (window_kind IN (
+                    'company_daily', 'company_monthly', 'agent_daily',
+                    'connector_window', 'connector_agent_window'
+                )),
+                scope_ref TEXT NOT NULL,
+                window_key TEXT NOT NULL,
+                spent_micros INTEGER NOT NULL DEFAULT 0,
+                financial_committed_micros INTEGER NOT NULL DEFAULT 0,
+                call_count INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (window_kind, scope_ref, window_key)
+            ) STRICT;
+            PRAGMA user_version = 3;
+            """
+        )
+        raw.execute(
+            "INSERT INTO agents (agent_id, slug, name, harness, model, daily_budget_micros, "
+            "status, created_at, updated_at) "
+            "VALUES ('agt_v3', 'v3', 'V3', 'scripted', 'm', 1000, 'active', ?, ?), "
+            "('agt_rev', 'rev', 'Rev', 'scripted', 'm2', 1000, 'active', ?, ?)",
+            (ts, ts, ts, ts),
+        )
+        sha_s = "a" * 40
+        raw.execute(
+            "INSERT INTO tasks (task_id, parent_task_id, agent_id, mode, target_sha, title, "
+            "instructions, created_at, updated_at) VALUES "
+            "('tsk_v3', NULL, 'agt_v3', 'standard', NULL, 'V3 Task', 'Do', ?, ?), "
+            "('tsk_rev', 'tsk_v3', 'agt_rev', 'review', ?, 'V3 Rev', 'Check', ?, ?)",
+            (ts, ts, sha_s, ts, ts),
+        )
+        # Legacy v3 dedup-update: F1 at T1, F2 approved at T2, F1 dedup-updated to
+        # changes_requested at T3 > T2; backfill MUST preserve F1 > F2 after v3->v4 upgrade!
+        t1 = "2026-06-15T12:00:01.000000Z"
+        t2 = "2026-06-15T12:00:02.000000Z"
+        t3 = "2026-06-15T12:00:03.000000Z"
+        raw.execute(
+            "INSERT INTO findings (finding_id, task_id, agent_id, severity, title, summary, "
+            "evidence_json, status, created_at, updated_at) VALUES "
+            "('fnd_v3', 'tsk_v3', 'agt_v3', 'info', 'Old', 'S', '{}', 'open', ?, ?), "
+            "('fnd_leg_1', 'tsk_rev', 'agt_rev', 'critical', 'Dedup rej', 'Bad', ?, 'open', ?, ?), "
+            "('fnd_leg_2', 'tsk_rev', 'agt_rev', 'info', 'Stale app', 'Ok', ?, 'open', ?, ?)",
+            (
+                ts,
+                ts,
+                json.dumps({"reviewed_sha": sha_s, "outcome": "changes_requested"}),
+                t1,
+                t3,
+                json.dumps(
+                    {
+                        "reviewed_sha": sha_s,
+                        "outcome": "approved",
+                        "verdict_seq": 999999,
+                        "verdict_recorded_at": "2099-01-01T00:00:00.000000Z",
+                    }
+                ),
+                t2,
+                t2,
+            ),
+        )
+        raw.execute(
+            "INSERT INTO proposals (proposal_id, task_id, agent_id, stop_kind, action_kind, "
+            "title, summary, payload_sha256, payload_json, status, created_at) "
+            "VALUES ('prp_v3', 'tsk_v3', 'agt_v3', 'unresolvable_deadlock', 'decision', 'T', 'S', "
+            "?, '{}', 'pending', ?)",
+            ("a" * 64, ts),
+        )
+        raw.execute(
+            "INSERT INTO budget_windows (window_kind, scope_ref, window_key, spent_micros, "
+            "call_count, updated_at) VALUES ('company_daily', 'cmp_1', '2026-06-15', 42, 0, ?)",
+            (ts,),
+        )
+        raw.commit()
+    finally:
+        raw.close()
+
+    migrated = CompanyDatabase(company_dir)
+    try:
+        with migrated.read_tx() as rtx:
+            assert rtx.fetch_int("PRAGMA user_version;") == SCHEMA_VERSION
+            f_row = rtx.fetchone(
+                "SELECT supersedes_finding_id FROM findings WHERE finding_id = 'fnd_v3'"
+            )
+            assert f_row == {"supersedes_finding_id": None}
+            p_row = rtx.fetchone("SELECT dedup_key FROM proposals WHERE proposal_id = 'prp_v3'")
+            assert p_row == {"dedup_key": None}
+            bw = rtx.fetchone(
+                "SELECT spent_micros FROM budget_windows "
+                "WHERE window_kind = 'company_daily' AND scope_ref = 'cmp_1'"
+            )
+            assert bw == {"spent_micros": 42}
+            leg1 = rtx.fetchone("SELECT evidence_json FROM findings WHERE finding_id = 'fnd_leg_1'")
+            leg2 = rtx.fetchone("SELECT evidence_json FROM findings WHERE finding_id = 'fnd_leg_2'")
+            assert leg1 is not None
+            assert leg2 is not None
+            ev1 = json.loads(str(leg1["evidence_json"]))
+            ev2 = json.loads(str(leg2["evidence_json"]))
+            assert ev1["verdict_seq"] == 2
+            assert ev2["verdict_seq"] == 1
+            assert ev1["verdict_recorded_at"] == t3
+            assert ev2["verdict_recorded_at"] == t2
+            # Verify MergeGate's exact peer-approval ranking keeps SHA blocked after upgrade.
+            approved_rows, _ = rtx.fetch_bounded(
+                "WITH ranked AS ("
+                "  SELECT f.agent_id, f.finding_id, f.status, "
+                "  json_extract(f.evidence_json, '$.outcome') AS outcome, "
+                "  ROW_NUMBER() OVER ("
+                "    PARTITION BY f.agent_id ORDER BY "
+                "      CASE WHEN json_type(f.evidence_json, '$.verdict_seq') = 'integer' "
+                "        THEN CAST(json_extract(f.evidence_json, '$.verdict_seq') AS INTEGER) "
+                "        ELSE 0 END DESC, "
+                "      COALESCE(json_extract(f.evidence_json, '$.verdict_recorded_at'), "
+                "        f.created_at) DESC, "
+                "      f.finding_id DESC"
+                "  ) AS rn "
+                "  FROM findings f JOIN tasks rt ON rt.task_id = f.task_id "
+                "  WHERE rt.parent_task_id = 'tsk_v3' AND rt.mode = 'review' "
+                "  AND rt.target_sha = ? AND f.agent_id = rt.agent_id AND f.agent_id != 'agt_v3' "
+                ") SELECT agent_id, finding_id FROM ranked "
+                "WHERE rn = 1 AND outcome = 'approved' AND status != 'dismissed'",
+                (sha_s,),
+                limit=10,
+            )
+            assert approved_rows == []
+        with migrated.write_tx() as wtx:
+            wtx.execute(
+                "INSERT INTO budget_windows (window_kind, scope_ref, window_key, spent_micros, "
+                "updated_at) VALUES ('review_daily', 'cmp_1', '2026-06-15', 100, ?)",
+                (ts,),
+            )
+            wtx.execute("UPDATE proposals SET dedup_key = 'k1' WHERE proposal_id = 'prp_v3'")
+        with pytest.raises(sqlite3.IntegrityError), migrated.write_tx() as wtx:
+            wtx.execute(
+                "INSERT INTO proposals (proposal_id, task_id, agent_id, dedup_key, stop_kind, "
+                "action_kind, title, summary, payload_sha256, payload_json, status, created_at) "
+                "VALUES ('prp_dup', 'tsk_v3', 'agt_v3', 'k1', 'unresolvable_deadlock', 'decision', "
+                "'T2', 'S2', ?, '{}', 'pending', ?)",
+                ("b" * 64, ts),
+            )
+        # Migrated DB enforces self-supersession CHECK on findings & decision-only CHECK.
+        with pytest.raises(sqlite3.IntegrityError), migrated.write_tx() as wtx:
+            wtx.execute(
+                "UPDATE findings SET supersedes_finding_id = finding_id WHERE finding_id = 'fnd_v3'"
+            )
+        with pytest.raises(sqlite3.IntegrityError), migrated.write_tx() as wtx:
+            wtx.execute(
+                "INSERT INTO proposals (proposal_id, task_id, agent_id, dedup_key, stop_kind, "
+                "action_kind, title, summary, payload_sha256, payload_json, status, created_at) "
+                "VALUES ('prp_gm', 'tsk_v3', 'agt_v3', 'k2', 'authority_expansion', 'gated_merge', "
+                "'G', 'S', ?, '{}', 'pending', ?)",
+                ("c" * 64, ts),
+            )
+    finally:
+        migrated.close()

@@ -28,6 +28,7 @@ from sourdough.company.validators import (
     supersede_task_proposals_and_held_actions_tx,
     validate_page_bounds,
 )
+from sourdough.domain import policy as kp
 from sourdough.domain.clock import format_utc, now_utc_str, utc_month_key
 from sourdough.domain.errors import (
     ConflictError,
@@ -140,37 +141,83 @@ class ProposalService:
         title: str,
         summary: str,
         options: tuple[str, ...] = (),
+        dedup_key: str | None = None,
     ) -> dict[str, object]:
-        """Create an `unresolvable_deadlock` decision `Proposal` and block the running task."""
+        """Create a deduplicated, capped voluntary `decision` Proposal and block the task."""
         clean_title = self._company.scrubber.scrub_text(title.strip())
         clean_summary = self._company.scrubber.scrub_text(summary.strip())
         if not clean_title or not clean_summary:
             raise ValidationError("invalid_decision", "Decision title and summary are required.")
+        if dedup_key is not None and self._company.scrubber.contains_secret(dedup_key):
+            raise ValidationError(
+                "secret_leak_detected", "Proposal dedup_key cannot contain secret."
+            )
+        try:
+            clean_dedup = kp.normalize_claim_key(dedup_key)
+        except ValidationError as exc:
+            raise ValidationError("invalid_dedup_key", exc.message) from exc
+        if clean_dedup is not None and self._company.scrubber.contains_secret(clean_dedup):
+            raise ValidationError(
+                "secret_leak_detected", "Proposal dedup_key cannot contain secret."
+            )
         clean_opts = [
             self._company.scrubber.scrub_text(o.strip()) for o in options if o and o.strip()
         ]
         payload = {"title": clean_title, "summary": clean_summary, "options": clean_opts}
         prop_id, now = self._company.ids.new_id("proposal"), now_utc_str(self._company.clock)
         with self._company.db.write_tx() as tx:
-            self._company.require_active_company(tx)
+            _, policy = self._company.require_active_company(tx)
             require_running_worker_tx(
                 tx,
                 session_id=session_id,
                 task_id=task_id,
                 agent_id=agent_id,
+                expected_mode="standard",
                 missing_as_not_found=True,
             )
+            if clean_dedup is not None:
+                existing = tx.fetchone(
+                    "SELECT * FROM proposals WHERE dedup_key = ? "
+                    "AND action_kind = 'decision' AND status = 'pending'",
+                    (clean_dedup,),
+                )
+                if existing is not None:
+                    if str(existing["task_id"]) == task_id:
+                        tx.execute(
+                            "UPDATE tasks SET status = 'blocked_proposal', updated_at = ? "
+                            "WHERE task_id = ?",
+                            (now, task_id),
+                        )
+                        return dict(existing)
+                    raise ConflictError(
+                        "decision_proposal_exists",
+                        f"Pending decision proposal {existing['proposal_id']} already exists "
+                        f"for dedup_key {clean_dedup!r}.",
+                    )
+            pending_decisions = tx.fetch_int(
+                "SELECT COUNT(*) FROM proposals WHERE status = 'pending' "
+                "AND action_kind = 'decision'"
+            )
+            if pending_decisions >= policy.max_pending_decision_proposals:
+                raise ConflictError(
+                    "decision_proposal_cap_reached",
+                    f"Pending voluntary decision proposals reached cap "
+                    f"({pending_decisions}/{policy.max_pending_decision_proposals}); "
+                    "proceed with available facts or wait for founder resolution.",
+                )
             tx.execute(
                 "INSERT INTO proposals (proposal_id, task_id, session_id, agent_id, "
-                "external_action_id, stop_kind, action_kind, title, summary, base_main_sha, "
-                "payload_sha256, payload_json, status, resolution_note, fulfillment_status, "
-                "created_at, resolved_at) VALUES (?, ?, ?, ?, NULL, 'unresolvable_deadlock', "
-                "'decision', ?, ?, NULL, ?, ?, 'pending', '', 'none', ?, NULL)",
+                "external_action_id, dedup_key, stop_kind, action_kind, title, summary, "
+                "base_main_sha, payload_sha256, payload_json, status, resolution_note, "
+                "fulfillment_status, created_at, resolved_at) VALUES (?, ?, ?, ?, NULL, ?, "
+                "'unresolvable_deadlock', 'decision', ?, ?, NULL, ?, ?, 'pending', '', 'none', "
+                "?, NULL)",
                 (
                     prop_id,
                     task_id,
                     session_id,
                     agent_id,
+                    clean_dedup,
                     clean_title,
                     clean_summary,
                     canonical_json_sha256(payload),
@@ -189,7 +236,7 @@ class ProposalService:
                 event_type="proposal.decision_requested",
                 resource_type="proposal",
                 resource_id=prop_id,
-                detail={"task_id": task_id, "title": clean_title},
+                detail={"task_id": task_id, "title": clean_title, "dedup_key": clean_dedup},
             )
             created = tx.fetchone("SELECT * FROM proposals WHERE proposal_id = ?", (prop_id,))
         self._company.emit_event("proposal.created", {"proposal_id": prop_id, "task_id": task_id})

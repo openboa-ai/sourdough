@@ -664,6 +664,37 @@ class GitWorkspace:
             raise
         return check_dir
 
+    def _format_merge_trailers(
+        self,
+        *,
+        merge_id: str,
+        task_id: str,
+        agent_id: str | None,
+        session_id: str | None,
+        reviewed_by: Sequence[str],
+    ) -> list[str]:
+        trailers = [
+            f"Sourdough-Merge-Id: {_validate_ref_token(merge_id, 'merge_id')}",
+            f"Sourdough-Task-Id: {_validate_ref_token(task_id, 'task_id')}",
+        ]
+        if agent_id is not None:
+            trailers.append(f"Sourdough-Agent-Id: {_validate_ref_token(agent_id, 'agent_id')}")
+        if session_id is not None:
+            trailers.append(
+                f"Sourdough-Session-Id: {_validate_ref_token(session_id, 'session_id')}"
+            )
+        for entry in sorted(set(reviewed_by)):
+            parts = entry.split(":")
+            if len(parts) != 2:
+                raise ValidationError(
+                    "invalid_trailer",
+                    f"reviewed_by entry must be '<agent_id>:<finding_id>': {entry!r}",
+                )
+            rev_aid = _validate_ref_token(parts[0], "reviewer_agent_id")
+            rev_fid = _validate_ref_token(parts[1], "reviewer_finding_id")
+            trailers.append(f"Sourdough-Reviewed-By: {rev_aid}:{rev_fid}")
+        return trailers
+
     def merge_into_main(
         self,
         *,
@@ -672,21 +703,26 @@ class GitWorkspace:
         merge_id: str,
         task_id: str,
         summary: str,
+        agent_id: str | None = None,
+        session_id: str | None = None,
+        reviewed_by: Sequence[str] = (),
     ) -> str:
         """Merge `checked_sha` onto `expected_main_sha` via `--no-ff` + atomic CAS `update-ref`."""
         c_sha = _validate_sha(checked_sha, "checked_sha")
         old_main = _validate_sha(expected_main_sha, "expected_main_sha")
-        safe_mid = _validate_ref_token(merge_id, "merge_id")
-        safe_tid = _validate_ref_token(task_id, "task_id")
+        trailers = self._format_merge_trailers(
+            merge_id=merge_id,
+            task_id=task_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            reviewed_by=reviewed_by,
+        )
         if c_sha == old_main:
             raise ValidationError("empty_submission", "Cannot merge an unchanged commit onto main.")
         staging = self._new_staging_dir("merge")
         try:
             self._clone_bare_at(staging, old_main)
-            msg = (
-                f"{_sanitize_summary(summary)}\n\n"
-                f"Sourdough-Merge-Id: {safe_mid}\nSourdough-Task-Id: {safe_tid}"
-            )
+            msg = f"{_sanitize_summary(summary)}\n\n" + "\n".join(trailers)
             proc = _run_git(["merge", "--no-ff", "-m", msg, c_sha], cwd=staging)
             if proc.returncode != 0:
                 raise ConflictError("merge_conflict", f"Merge conflict landing {c_sha}.")
@@ -713,6 +749,36 @@ class GitWorkspace:
             merges_only=True,
             label="merge_sha",
         )
+
+    def read_merge_provenance_trailers(
+        self, commit_sha: str
+    ) -> tuple[str | None, str | None, tuple[str, ...]]:
+        """Read `Sourdough-Agent-Id`, `Sourdough-Session-Id`, and `Sourdough-Reviewed-By`."""
+        sha = _validate_sha(commit_sha, "commit_sha")
+        proc = _run_git(["log", "-1", "--format=%B", sha], cwd=self._bare_dir)
+        if proc.returncode != 0:
+            return None, None, ()
+        paragraphs = [p for p in proc.stdout.strip().split("\n\n") if p.strip()]
+        if not paragraphs:
+            return None, None, ()
+        agent_id: str | None = None
+        session_id: str | None = None
+        reviewed_by: list[str] = []
+        for raw_line in paragraphs[-1].splitlines():
+            line = raw_line.strip()
+            if line.startswith("Sourdough-Agent-Id:"):
+                val = line.split(":", 1)[1].strip()
+                if val:
+                    agent_id = val
+            elif line.startswith("Sourdough-Session-Id:"):
+                val = line.split(":", 1)[1].strip()
+                if val:
+                    session_id = val
+            elif line.startswith("Sourdough-Reviewed-By:"):
+                val = line.split(":", 1)[1].strip()
+                if val:
+                    reviewed_by.append(val)
+        return agent_id, session_id, tuple(sorted(set(reviewed_by)))
 
     def revert_merge_commit(self, *, merge_sha: str, expected_main_sha: str, reason: str) -> str:
         """Revert a `--no-ff` merge commit (`-m 1 --no-commit`) via host staging and CAS ref."""

@@ -77,6 +77,13 @@ class _PublishReq:
     proposal_id: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _MergeProvenance:
+    agent_id: str | None
+    session_id: str | None
+    reviewed_by: tuple[str, ...] = ()
+
+
 def _fail(name: str, stderr: str) -> dict[str, object]:
     return {"name": name, "passed": False, "stderr": stderr}
 
@@ -272,29 +279,44 @@ class MergeGate:
                     await asyncio.to_thread(shutil.rmtree, check_dir, ignore_errors=True)
         return failures, had_conflict
 
-    def _has_peer_approval_tx(
+    def _load_peer_approvals_tx(
         self, tx: ReadSqlTx, task_id: str, author_agent_id: str, checked_sha: str
-    ) -> bool:
-        row = tx.fetchone(
+    ) -> tuple[str, ...]:
+        rows, _ = tx.fetch_bounded(
             "WITH ranked AS ("
-            "  SELECT json_extract(f.evidence_json, '$.outcome') AS outcome, "
+            "  SELECT f.agent_id, f.finding_id, f.status, "
+            "  json_extract(f.evidence_json, '$.outcome') AS outcome, "
             "  ROW_NUMBER() OVER ("
-            "    PARTITION BY f.agent_id ORDER BY f.updated_at DESC, f.finding_id DESC"
+            "    PARTITION BY f.agent_id ORDER BY "
+            "      CASE WHEN json_type(f.evidence_json, '$.verdict_seq') = 'integer' "
+            "        THEN CAST(json_extract(f.evidence_json, '$.verdict_seq') AS INTEGER) "
+            "        ELSE 0 END DESC, "
+            "      COALESCE(json_extract(f.evidence_json, '$.verdict_recorded_at'), "
+            "        f.created_at) DESC, "
+            "      f.finding_id DESC"
             "  ) AS rn "
             "  FROM findings f JOIN tasks rt ON rt.task_id = f.task_id "
             "  JOIN agents a ON a.agent_id = f.agent_id "
             "  WHERE rt.parent_task_id = ? AND rt.mode = 'review' AND rt.target_sha = ? "
             "  AND f.agent_id = rt.agent_id AND f.agent_id != ? "
-            "  AND a.status = 'active' AND f.status != 'dismissed' "
+            "  AND a.status = 'active' "
             "  AND json_type(f.evidence_json) = 'object' "
             "  AND json_type(f.evidence_json, '$.reviewed_sha') = 'text' "
             "  AND json_extract(f.evidence_json, '$.reviewed_sha') = ? "
             "  AND json_type(f.evidence_json, '$.outcome') = 'text' "
             "  AND json_extract(f.evidence_json, '$.outcome') IN ('approved', 'changes_requested')"
-            ") SELECT 1 FROM ranked WHERE rn = 1 AND outcome = 'approved' LIMIT 1",
+            ") SELECT agent_id, finding_id FROM ranked "
+            "WHERE rn = 1 AND outcome = 'approved' AND status != 'dismissed' "
+            "ORDER BY agent_id ASC, finding_id ASC",
             (task_id, checked_sha, author_agent_id, checked_sha),
+            limit=50,
         )
-        return row is not None
+        return tuple(f"{row['agent_id']}:{row['finding_id']}" for row in rows)
+
+    def _has_peer_approval_tx(
+        self, tx: ReadSqlTx, task_id: str, author_agent_id: str, checked_sha: str
+    ) -> bool:
+        return bool(self._load_peer_approvals_tx(tx, task_id, author_agent_id, checked_sha))
 
     def _has_peer_approval(self, task_id: str, author_agent_id: str, checked_sha: str) -> bool:
         with self._company.db.read_tx() as tx:
@@ -407,22 +429,34 @@ class MergeGate:
                 )
                 if isinstance(guarded, MergeGateResult):
                     return guarded
-                policy, task, _, _ = guarded
+                policy, task, author_agent, _ = guarded
                 if owned_err := self._check_owned_path_gates_tx(
                     tx, task, req.changed_paths, req.checked_sha
                 ):
                     return owned_err
                 agent_id = str(task["agent_id"])
+                author_model = str(author_agent["model"])
                 depth, priority = int(str(task["depth"])), int(str(task["priority"]))
                 kid_cnt = tx.fetch_int(
                     "SELECT COUNT(*) FROM tasks WHERE parent_task_id = ?", (req.task_id,)
                 )
+                review_cnt = tx.fetch_int(
+                    "SELECT COUNT(*) FROM tasks WHERE parent_task_id = ? AND mode = 'review'",
+                    (req.task_id,),
+                )
                 peer = tx.fetchone(
                     "SELECT agent_id FROM agents WHERE status = 'active' AND agent_id != ? "
-                    "ORDER BY created_at ASC LIMIT 1",
-                    (agent_id,),
+                    "ORDER BY CASE WHEN lower(model) != lower(?) THEN 0 ELSE 1 END ASC, "
+                    "CASE WHEN allowed_connectors_json = '[]' THEN 0 ELSE 1 END ASC, "
+                    "created_at ASC, agent_id ASC LIMIT 1",
+                    (agent_id, author_model),
                 )
-                if peer is None or depth >= 3 or kid_cnt >= policy.max_children_per_task:
+                if (
+                    peer is None
+                    or depth >= 3
+                    or kid_cnt >= policy.max_children_per_task
+                    or review_cnt >= policy.max_review_rounds_per_task
+                ):
                     title = f"Approve peer-review-gated changes for {task['title']}"
                     proposal_id = self._insert_gated_merge_proposal_tx(tx, req, agent_id, title)
                 else:
@@ -432,8 +466,9 @@ class MergeGate:
                     )
                     instr = (
                         f"Review commit {req.checked_sha} touching {', '.join(req.gated_paths)}. "
-                        f"Record a Finding with evidence {{reviewed_sha: '{req.checked_sha}', "
-                        "outcome: 'approved' | 'changes_requested'}."
+                        f"Record a Finding with reviewed_sha='{req.checked_sha}', "
+                        "outcome in {'approved', 'changes_requested'}, and non-empty "
+                        "evidence.observations ([{source, excerpt}])."
                     )
                     insert_task_tx(
                         tx,
@@ -540,9 +575,9 @@ class MergeGate:
 
     def _phase_a_intent_tx(
         self, tx: SqlTx, req: _PublishReq, merge_id: str, now_a: str
-    ) -> MergeGateResult | None:
+    ) -> MergeGateResult | _MergeProvenance:
         if req.proposal_id is not None:
-            _, task = self._verify_approved_proposal_tx(
+            prop, task = self._verify_approved_proposal_tx(
                 tx, req.proposal_id, req.task_id, req.checked_sha
             )
             if (
@@ -560,6 +595,7 @@ class MergeGate:
                 tx, task, req.changed_paths, req.checked_sha
             ):
                 return owned_err
+            eff_sid = str(prop["session_id"]) if prop.get("session_id") else req.session_id
         else:
             if req.session_id is None or req.expected_update_seq is None:
                 raise InvariantError("missing_session", "session_id & seq required.")
@@ -571,6 +607,10 @@ class MergeGate:
             reval = self._revalidate_live_path_gates_tx(tx, guarded[0], guarded[2], guarded[1], req)
             if reval is not None:
                 return reval
+            task = guarded[1]
+            eff_sid = req.session_id
+        agent_id = str(task["agent_id"])
+        reviewed_by = self._load_peer_approvals_tx(tx, req.task_id, agent_id, req.checked_sha)
         cur = tx.execute(
             "UPDATE tasks SET pending_merge_id = ?, head_sha = ?, updated_at = ? "
             "WHERE task_id = ? AND pending_merge_id IS NULL",
@@ -578,7 +618,7 @@ class MergeGate:
         )
         if cur.rowcount != 1:
             raise ConflictError("merge_in_flight", "Task has an unrecovered pending merge intent.")
-        return None
+        return _MergeProvenance(agent_id=agent_id, session_id=eff_sid, reviewed_by=reviewed_by)
 
     def _notify_merged_child_tx(
         self, tx: SqlTx, *, task_id: str, outcome_text: str, now: str
@@ -598,7 +638,9 @@ class MergeGate:
             tx, child_row=child_row, outcome_text=outcome_text, now=now
         )
 
-    def _commit_phase_c_tx(self, req: _PublishReq, merge_id: str, merge_sha: str) -> None:
+    def _commit_phase_c_tx(
+        self, req: _PublishReq, merge_id: str, merge_sha: str, prov: _MergeProvenance
+    ) -> None:
         now_c = now_utc_str(self._company.clock)
         receipt = json.dumps(
             {
@@ -606,6 +648,9 @@ class MergeGate:
                 "merge_sha": merge_sha,
                 "checked_sha": req.checked_sha,
                 "summary": req.summary,
+                "agent_id": prov.agent_id,
+                "session_id": prov.session_id,
+                "reviewed_by": list(prov.reviewed_by),
             }
         )
         woken_parent: str | None = None
@@ -621,6 +666,14 @@ class MergeGate:
                     "UPDATE tasks SET pending_merge_id = NULL, updated_at = ? WHERE task_id = ?",
                     (now_c, req.task_id),
                 )
+            tx.execute(
+                "UPDATE findings SET status = 'dismissed', updated_at = ? "
+                "WHERE status = 'open' AND task_id IN ("
+                "  SELECT task_id FROM tasks WHERE parent_task_id = ? AND mode = 'review'"
+                ") AND json_type(evidence_json) = 'object' "
+                "AND json_extract(evidence_json, '$.outcome') = 'changes_requested'",
+                (now_c, req.task_id),
+            )
             if req.session_id is not None:
                 self._complete_session_tx(tx, now_c, sid=req.session_id)
             if req.proposal_id is not None:
@@ -638,7 +691,13 @@ class MergeGate:
                 ("system", "merge_gate"),
                 "task.merged",
                 ("task", req.task_id),
-                {"merge_sha": merge_sha, "checked_sha": req.checked_sha},
+                {
+                    "merge_sha": merge_sha,
+                    "checked_sha": req.checked_sha,
+                    "agent_id": prov.agent_id,
+                    "session_id": prov.session_id,
+                    "reviewed_by": list(prov.reviewed_by),
+                },
             )
         if woken_parent is not None:
             self._company.emit_event("task.woken", {"task_id": woken_parent})
@@ -653,9 +712,12 @@ class MergeGate:
                     "main_advanced", "main moved.", "main advanced.", req.checked_sha
                 ), False
             with self._company.db.write_tx() as tx:
-                early = self._phase_a_intent_tx(tx, req, merge_id, now_utc_str(self._company.clock))
-                if early is not None:
-                    return early, False
+                phase_a = self._phase_a_intent_tx(
+                    tx, req, merge_id, now_utc_str(self._company.clock)
+                )
+                if isinstance(phase_a, MergeGateResult):
+                    return phase_a, False
+                prov = phase_a
             try:
                 merge_sha, caller_cancelled = await await_shielded(
                     asyncio.to_thread(
@@ -665,6 +727,9 @@ class MergeGate:
                         merge_id=merge_id,
                         task_id=req.task_id,
                         summary=req.summary,
+                        agent_id=prov.agent_id,
+                        session_id=prov.session_id,
+                        reviewed_by=prov.reviewed_by,
                     )
                 )
             except (ConflictError, ValidationError) as exc:
@@ -675,7 +740,7 @@ class MergeGate:
                     tx.execute(sql, (now_utc_str(self._company.clock), req.task_id))
                 is_c = isinstance(exc, ConflictError) and exc.code == "merge_conflict"
                 return _reject(exc.code, exc.message, exc.message, req.checked_sha), is_c
-            self._commit_phase_c_tx(req, merge_id, merge_sha)
+            self._commit_phase_c_tx(req, merge_id, merge_sha, prov)
             if caller_cancelled:
                 raise asyncio.CancelledError
         self._company.emit_event("task.merged", {"task_id": req.task_id, "merge_sha": merge_sha})
@@ -959,7 +1024,14 @@ class MergeGate:
         self._company.emit_event("task.undone", {"task_id": task_id, "reverted_sha": revert_sha})
         return _undo_body(task_id, revert_sha, now, already=False)
 
-    def _reconcile_one_tx(self, tid: str, mid: str, checked: str, merge_sha: str | None) -> int:
+    def _reconcile_one_tx(
+        self,
+        tid: str,
+        mid: str,
+        checked: str,
+        merge_sha: str | None,
+        provenance: _MergeProvenance | None = None,
+    ) -> int:
         now = now_utc_str(self._company.clock)
         woken_parent: str | None = None
         with self._company.db.write_tx() as tx:
@@ -969,11 +1041,26 @@ class MergeGate:
                     (now, tid),
                 )
                 return 0
-            receipt = json.dumps(
-                {"merge_id": mid, "merge_sha": merge_sha, "checked_sha": checked, "recovered": True}
-            )
-            was_row = tx.fetchone("SELECT status FROM tasks WHERE task_id = ?", (tid,))
+            was_row = tx.fetchone("SELECT status, agent_id FROM tasks WHERE task_id = ?", (tid,))
             was_done = was_row is not None and was_row["status"] == "done"
+            eff_agent_id = (
+                provenance.agent_id
+                if provenance is not None and provenance.agent_id is not None
+                else (str(was_row["agent_id"]) if was_row is not None else None)
+            )
+            eff_session_id = provenance.session_id if provenance is not None else None
+            eff_reviewed = list(provenance.reviewed_by) if provenance is not None else []
+            receipt = json.dumps(
+                {
+                    "merge_id": mid,
+                    "merge_sha": merge_sha,
+                    "checked_sha": checked,
+                    "agent_id": eff_agent_id,
+                    "session_id": eff_session_id,
+                    "reviewed_by": eff_reviewed,
+                    "recovered": True,
+                }
+            )
             tx.execute(
                 "UPDATE tasks SET status = 'done', rollback_sha = ?, pending_merge_id = NULL, "
                 "merge_receipt_json = COALESCE(merge_receipt_json, ?), "
@@ -981,6 +1068,14 @@ class MergeGate:
                 (merge_sha, receipt, now, now, tid),
             )
             self._complete_session_tx(tx, now, tid=tid)
+            tx.execute(
+                "UPDATE findings SET status = 'dismissed', updated_at = ? "
+                "WHERE status = 'open' AND task_id IN ("
+                "  SELECT task_id FROM tasks WHERE parent_task_id = ? AND mode = 'review'"
+                ") AND json_type(evidence_json) = 'object' "
+                "AND json_extract(evidence_json, '$.outcome') = 'changes_requested'",
+                (now, tid),
+            )
             tx.execute(
                 "UPDATE proposals SET fulfillment_status = 'completed' WHERE task_id = ? "
                 "AND action_kind = 'gated_merge' AND status = 'approved' "
@@ -996,7 +1091,13 @@ class MergeGate:
                 ("system", "recovery"),
                 "task.merge_recovered",
                 ("task", tid),
-                {"merge_id": mid, "merge_sha": merge_sha},
+                {
+                    "merge_id": mid,
+                    "merge_sha": merge_sha,
+                    "agent_id": eff_agent_id,
+                    "session_id": eff_session_id,
+                    "reviewed_by": eff_reviewed,
+                },
             )
         if woken_parent is not None:
             self._company.emit_event("task.woken", {"task_id": woken_parent})
@@ -1022,7 +1123,13 @@ class MergeGate:
                     tid, mid = str(row["task_id"]), str(row["pending_merge_id"])
                     cursor, checked = tid, str(row["head_sha"] or "")
                     merge_sha = await asyncio.to_thread(gws.find_merge_commit_by_id, mid)
-                    converged += self._reconcile_one_tx(tid, mid, checked, merge_sha)
+                    prov: _MergeProvenance | None = None
+                    if merge_sha is not None:
+                        aid, sid, rev = await asyncio.to_thread(
+                            gws.read_merge_provenance_trailers, merge_sha
+                        )
+                        prov = _MergeProvenance(agent_id=aid, session_id=sid, reviewed_by=rev)
+                    converged += self._reconcile_one_tx(tid, mid, checked, merge_sha, prov)
                 if not rows or not trunc:
                     break
             with self._company.db.write_tx() as tx:

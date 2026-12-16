@@ -107,6 +107,7 @@ CREATE TABLE IF NOT EXISTS findings (
     task_id TEXT REFERENCES tasks(task_id),
     session_id TEXT REFERENCES sessions(session_id),
     agent_id TEXT REFERENCES agents(agent_id),
+    supersedes_finding_id TEXT DEFAULT NULL REFERENCES findings(finding_id),
     dedup_key TEXT,
     severity TEXT NOT NULL CHECK (severity IN ('info', 'warning', 'critical')),
     title TEXT NOT NULL CHECK (length(trim(title)) > 0),
@@ -114,7 +115,8 @@ CREATE TABLE IF NOT EXISTS findings (
     evidence_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(evidence_json)),
     status TEXT NOT NULL CHECK (status IN ('open', 'acknowledged', 'dismissed')),
     created_at TEXT NOT NULL CHECK (created_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]Z'),
-    updated_at TEXT NOT NULL CHECK (updated_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]Z')
+    updated_at TEXT NOT NULL CHECK (updated_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]Z'),
+    CHECK (supersedes_finding_id IS NULL OR supersedes_finding_id != finding_id)
 ) STRICT;
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_findings_open_dedup
@@ -179,6 +181,7 @@ CREATE TABLE IF NOT EXISTS proposals (
     session_id TEXT REFERENCES sessions(session_id),
     agent_id TEXT NOT NULL REFERENCES agents(agent_id),
     external_action_id TEXT REFERENCES external_actions(external_action_id),
+    dedup_key TEXT DEFAULT NULL CHECK (dedup_key IS NULL OR (action_kind = 'decision' AND length(trim(dedup_key)) > 0 AND length(dedup_key) <= 128)),
     stop_kind TEXT NOT NULL CHECK (stop_kind IN ('financial_threshold', 'authority_expansion', 'irreversible_external', 'unresolvable_deadlock')),
     action_kind TEXT NOT NULL CHECK (action_kind IN ('gated_merge', 'external_action', 'decision')),
     title TEXT NOT NULL CHECK (length(trim(title)) > 0),
@@ -198,12 +201,15 @@ CREATE TABLE IF NOT EXISTS proposals (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_proposals_pending_external_action
     ON proposals(external_action_id) WHERE status = 'pending' AND external_action_id IS NOT NULL;
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_proposals_open_dedup
+    ON proposals(dedup_key) WHERE status = 'pending' AND dedup_key IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS budget_windows (
-    window_kind TEXT NOT NULL CHECK (window_kind IN ('company_daily', 'company_monthly', 'agent_daily', 'connector_window', 'connector_agent_window')),
+    window_kind TEXT NOT NULL CHECK (window_kind IN ('company_daily', 'company_monthly', 'agent_daily', 'review_daily', 'connector_window', 'connector_agent_window')),
     scope_ref TEXT NOT NULL CHECK (length(trim(scope_ref)) > 0),
     window_key TEXT NOT NULL CHECK (
         (window_kind = 'company_monthly' AND window_key GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]')
-        OR (window_kind IN ('company_daily', 'agent_daily') AND window_key GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]')
+        OR (window_kind IN ('company_daily', 'agent_daily', 'review_daily') AND window_key GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]')
         OR (window_kind IN ('connector_window', 'connector_agent_window') AND window_key GLOB 'b[0-9]*' AND length(window_key) >= 2 AND substr(window_key, 2) NOT GLOB '*[^0-9]*')
     ),
     spent_micros INTEGER NOT NULL DEFAULT 0 CHECK (spent_micros >= 0),

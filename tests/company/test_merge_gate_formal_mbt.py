@@ -36,7 +36,7 @@ from sourdough.platform.secrets import LocalAesGcmSecretStore, SecretScrubber
 from tests.sandbox_helpers import LocalSubprocessSandbox
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
     from scripts.verify_formal import QuintTarget
 
@@ -191,6 +191,9 @@ class _ControllableGitWorkspace(GitWorkspace):
         merge_id: str,
         task_id: str,
         summary: str,
+        agent_id: str | None = None,
+        session_id: str | None = None,
+        reviewed_by: Sequence[str] = (),
     ) -> str:
         self.entered_before_git_merge.set()
         assert self.proceed_to_git_merge.wait(timeout=5.0), "Timed out waiting for Phase B release"
@@ -202,6 +205,9 @@ class _ControllableGitWorkspace(GitWorkspace):
             merge_id=merge_id,
             task_id=task_id,
             summary=summary,
+            agent_id=agent_id,
+            session_id=session_id,
+            reviewed_by=reviewed_by,
         )
         self.last_merge_sha = merge_sha
         self.entered_after_git_merge.set()

@@ -95,6 +95,7 @@ class _RequestDecisionArgs(StrictModel):
     title: str
     summary: str
     options: list[str] = Field(default_factory=list)
+    dedup_key: str | None = None
 
     @field_validator("title", "summary")
     @classmethod
@@ -129,6 +130,7 @@ class _RecordFindingArgs(StrictModel):
     summary: str
     evidence: dict[str, object] | None = None
     dedup_key: str | None = None
+    supersedes_finding_id: str | None = None
     reviewed_sha: str | None = None
     outcome: Literal["approved", "changes_requested"] | None = None
 
@@ -560,6 +562,7 @@ class McpToolServer:
                 title=args.title,
                 summary=args.summary,
                 options=tuple(args.options),
+                dedup_key=args.dedup_key,
             )
         self.revoke_session(binding.session_id)
         return prop
@@ -609,6 +612,7 @@ class McpToolServer:
                 session_id=binding.session_id,
                 agent_id=binding.agent_id,
                 dedup_key=args.dedup_key,
+                supersedes_finding_id=args.supersedes_finding_id,
             )
         self._company.emit_event(
             "finding.recorded",
@@ -748,6 +752,9 @@ class McpToolServer:
                 "max_submit_attempts_per_session": policy.max_submit_attempts_per_session,
                 "max_triggers_per_agent": policy.max_triggers_per_agent,
                 "min_trigger_interval_seconds": policy.min_trigger_interval_seconds,
+                "max_review_rounds_per_task": policy.max_review_rounds_per_task,
+                "review_budget_cap_bps": policy.review_budget_cap_bps,
+                "max_pending_decision_proposals": policy.max_pending_decision_proposals,
             },
             "task": {
                 "task_id": task["task_id"],
