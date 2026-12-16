@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from typing import TYPE_CHECKING, Final
 
@@ -145,6 +146,28 @@ def _validate_claim_and_owned_inputs(
     return clean_claim, clean_owned
 
 
+def _assert_no_foreign_inflight_merge_tx(tx: ReadSqlTx, *, parent_task_id: str | None) -> None:
+    ancestors = load_ancestor_task_ids_tx(tx, parent_task_id)
+    cursor_id = ""
+    while True:
+        rows, trunc = tx.fetch_bounded(
+            "SELECT task_id FROM tasks WHERE pending_merge_id IS NOT NULL "
+            f"AND status IN {_ACTIVE_STATUSES_SQL} AND task_id > ? ORDER BY task_id ASC",
+            (cursor_id,),
+            limit=500,
+        )
+        for row in rows:
+            other_id = str(row["task_id"])
+            if other_id not in ancestors:
+                raise ConflictError(
+                    "merge_in_flight",
+                    f"Cannot acquire owned_paths while task {other_id} has a merge in flight.",
+                )
+        if not trunc or not rows:
+            return
+        cursor_id = str(rows[-1]["task_id"])
+
+
 def assert_task_claim_and_paths_available_tx(
     tx: ReadSqlTx,
     *,
@@ -179,6 +202,7 @@ def assert_task_claim_and_paths_available_tx(
                 f"Active task {conflict['task_id']} already holds claim_key {claim_key!r}.",
             )
     if owned_paths:
+        _assert_no_foreign_inflight_merge_tx(tx, parent_task_id=parent_task_id)
         for other_id, other_paths in collect_foreign_active_owned_paths_tx(
             tx, task_id=None, parent_task_id=parent_task_id
         ):
@@ -368,63 +392,67 @@ async def create_task(
     clean_title = company.scrubber.scrub_text(raw_title)
     clean_instr = company.scrubber.scrub_text(raw_instr)
     task_id, now = company.ids.new_id("task"), now_utc_str(company.clock)
-    with company.db.write_tx() as tx:
-        company.require_company_row(tx)
-        ag = (
-            tx.fetchone(
-                "SELECT agent_id, status, writable_path_globs_json FROM agents WHERE agent_id = ?",
-                (agent_ref,),
+    async with contextlib.AsyncExitStack() as stack:
+        if clean_owned:
+            await stack.enter_async_context(company.workspace_git_lock)
+        with company.db.write_tx() as tx:
+            company.require_company_row(tx)
+            ag = (
+                tx.fetchone(
+                    "SELECT agent_id, status, writable_path_globs_json FROM agents "
+                    "WHERE agent_id = ?",
+                    (agent_ref,),
+                )
+                if agent_ref
+                else tx.fetchone(
+                    "SELECT agent_id, status, writable_path_globs_json FROM agents WHERE slug = ?",
+                    (slug_ref,),
+                )
             )
-            if agent_ref
-            else tx.fetchone(
-                "SELECT agent_id, status, writable_path_globs_json FROM agents WHERE slug = ?",
-                (slug_ref,),
+            if ag is None:
+                raise NotFoundError("agent_not_found", "Target agent not found.")
+            if ag["status"] != "active":
+                raise ConflictError("agent_not_active", "Target agent is not active.")
+            aid = str(ag["agent_id"])
+            globs = tuple(str(g) for g in json.loads(str(ag["writable_path_globs_json"])))
+            assert_task_claim_and_paths_available_tx(
+                tx,
+                parent_task_id=None,
+                mode=eff_mode,
+                claim_key=clean_claim,
+                owned_paths=clean_owned,
+                agent_writable_globs=globs,
             )
-        )
-        if ag is None:
-            raise NotFoundError("agent_not_found", "Target agent not found.")
-        if ag["status"] != "active":
-            raise ConflictError("agent_not_active", "Target agent is not active.")
-        aid = str(ag["agent_id"])
-        globs = tuple(str(g) for g in json.loads(str(ag["writable_path_globs_json"])))
-        assert_task_claim_and_paths_available_tx(
-            tx,
-            parent_task_id=None,
-            mode=eff_mode,
-            claim_key=clean_claim,
-            owned_paths=clean_owned,
-            agent_writable_globs=globs,
-        )
-        created = insert_task_tx(
-            tx,
-            task_id=task_id,
-            agent_id=aid,
-            mode=eff_mode,
-            priority=eff_prio,
-            depth=0,
-            title=clean_title,
-            instructions=clean_instr,
-            claim_key=clean_claim,
-            owned_paths=clean_owned,
-            target_sha=norm_sha,
-            base_sha=base_sha,
-            now=now,
-        )
-        company.record_audit(
-            tx,
-            actor_type="founder",
-            actor_id="founder",
-            event_type="task.created",
-            resource_type="task",
-            resource_id=task_id,
-            detail={
-                "agent_id": aid,
-                "mode": eff_mode,
-                "priority": eff_prio,
-                "claim_key": clean_claim,
-                "owned_paths": list(clean_owned),
-            },
-        )
+            created = insert_task_tx(
+                tx,
+                task_id=task_id,
+                agent_id=aid,
+                mode=eff_mode,
+                priority=eff_prio,
+                depth=0,
+                title=clean_title,
+                instructions=clean_instr,
+                claim_key=clean_claim,
+                owned_paths=clean_owned,
+                target_sha=norm_sha,
+                base_sha=base_sha,
+                now=now,
+            )
+            company.record_audit(
+                tx,
+                actor_type="founder",
+                actor_id="founder",
+                event_type="task.created",
+                resource_type="task",
+                resource_id=task_id,
+                detail={
+                    "agent_id": aid,
+                    "mode": eff_mode,
+                    "priority": eff_prio,
+                    "claim_key": clean_claim,
+                    "owned_paths": list(clean_owned),
+                },
+            )
     company.emit_event("task.created", {"task_id": task_id, "agent_id": aid})
     return created
 
@@ -459,73 +487,78 @@ async def spawn_child_task(
     clean_instr = company.scrubber.scrub_text(raw_instr)
     clean_slug = agent_slug.strip()
     now, child_id = now_utc_str(company.clock), company.ids.new_id("task")
-    with company.db.write_tx() as tx:
-        _, policy = company.require_active_company(tx)
-        parent = verify_parent_tx(tx)
-        child_depth = int(str(parent["depth"])) + 1
-        if child_depth > _MAX_TASK_DEPTH:
-            raise ValidationError("max_depth_exceeded", "Task nesting depth cannot exceed 3.")
-        parent_prio = int(str(parent["priority"]))
-        eff_prio = parent_prio if priority is None else priority
-        if eff_prio < parent_prio:
-            raise ValidationError(
-                "invalid_priority", f"Child priority ({eff_prio}) must be in {parent_prio}..3."
+    async with contextlib.AsyncExitStack() as stack:
+        if clean_owned:
+            await stack.enter_async_context(company.workspace_git_lock)
+        with company.db.write_tx() as tx:
+            _, policy = company.require_active_company(tx)
+            parent = verify_parent_tx(tx)
+            child_depth = int(str(parent["depth"])) + 1
+            if child_depth > _MAX_TASK_DEPTH:
+                raise ValidationError("max_depth_exceeded", "Task nesting depth cannot exceed 3.")
+            parent_prio = int(str(parent["priority"]))
+            eff_prio = parent_prio if priority is None else priority
+            if eff_prio < parent_prio:
+                raise ValidationError(
+                    "invalid_priority", f"Child priority ({eff_prio}) must be in {parent_prio}..3."
+                )
+            if (
+                tx.fetch_int(
+                    "SELECT COUNT(*) FROM tasks WHERE parent_task_id = ?", (parent_task_id,)
+                )
+                >= policy.max_children_per_task
+            ):
+                raise ConflictError("max_children_exceeded", "Task reached max_children_per_task.")
+            ag = tx.fetchone(
+                "SELECT agent_id, status, writable_path_globs_json FROM agents WHERE slug = ?",
+                (clean_slug,),
             )
-        if (
-            tx.fetch_int("SELECT COUNT(*) FROM tasks WHERE parent_task_id = ?", (parent_task_id,))
-            >= policy.max_children_per_task
-        ):
-            raise ConflictError("max_children_exceeded", "Task reached max_children_per_task.")
-        ag = tx.fetchone(
-            "SELECT agent_id, status, writable_path_globs_json FROM agents WHERE slug = ?",
-            (clean_slug,),
-        )
-        if ag is None:
-            raise NotFoundError("agent_not_found", f"Agent not found: {clean_slug!r}")
-        if str(ag["status"]) != "active":
-            raise ConflictError("agent_not_active", f"Agent {clean_slug!r} is not active.")
-        if eff_mode == "review" and str(ag["agent_id"]) == caller_agent_id:
-            raise ForbiddenError("self_review_forbidden", "Agent cannot assign review to self.")
-        globs = tuple(str(g) for g in json.loads(str(ag["writable_path_globs_json"])))
-        assert_task_claim_and_paths_available_tx(
-            tx,
-            parent_task_id=parent_task_id,
-            mode=eff_mode,
-            claim_key=clean_claim,
-            owned_paths=clean_owned,
-            agent_writable_globs=globs,
-        )
-        created = insert_task_tx(
-            tx,
-            task_id=child_id,
-            parent_task_id=parent_task_id,
-            agent_id=str(ag["agent_id"]),
-            mode=eff_mode,
-            priority=eff_prio,
-            depth=child_depth,
-            title=clean_title,
-            instructions=clean_instr,
-            claim_key=clean_claim,
-            owned_paths=clean_owned,
-            target_sha=norm_sha,
-            base_sha=base_sha,
-            now=now,
-        )
-        company.record_audit(
-            tx,
-            actor_type="agent",
-            actor_id=caller_agent_id,
-            event_type="task.spawned",
-            resource_type="task",
-            resource_id=child_id,
-            detail={
-                "parent_task_id": parent_task_id,
-                "mode": mode,
-                "depth": child_depth,
-                "claim_key": clean_claim,
-                "owned_paths": list(clean_owned),
-            },
-        )
+            if ag is None:
+                raise NotFoundError("agent_not_found", f"Agent not found: {clean_slug!r}")
+            if str(ag["status"]) != "active":
+                raise ConflictError("agent_not_active", f"Agent {clean_slug!r} is not active.")
+            if eff_mode == "review" and str(ag["agent_id"]) == caller_agent_id:
+                raise ForbiddenError("self_review_forbidden", "Agent cannot assign review to self.")
+            globs = tuple(str(g) for g in json.loads(str(ag["writable_path_globs_json"])))
+            assert_task_claim_and_paths_available_tx(
+                tx,
+                parent_task_id=parent_task_id,
+                mode=eff_mode,
+                claim_key=clean_claim,
+                owned_paths=clean_owned,
+                agent_writable_globs=globs,
+            )
+            created = insert_task_tx(
+                tx,
+                task_id=child_id,
+                parent_task_id=parent_task_id,
+                agent_id=str(ag["agent_id"]),
+                mode=eff_mode,
+                priority=eff_prio,
+                depth=child_depth,
+                title=clean_title,
+                instructions=clean_instr,
+                claim_key=clean_claim,
+                owned_paths=clean_owned,
+                target_sha=norm_sha,
+                base_sha=base_sha,
+                now=now,
+            )
+            company.record_audit(
+                tx,
+                actor_type="agent",
+                actor_id=caller_agent_id,
+                event_type="task.spawned",
+                resource_type="task",
+                resource_id=child_id,
+                detail={
+                    "parent_task_id": parent_task_id,
+                    "mode": mode,
+                    "depth": child_depth,
+                    "claim_key": clean_claim,
+                    "owned_paths": list(clean_owned),
+                },
+            )
     company.emit_event("task.created", {"task_id": child_id, "parent_task_id": parent_task_id})
     return created
 

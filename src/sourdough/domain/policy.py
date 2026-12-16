@@ -289,7 +289,9 @@ def find_paths_hitting_owned(
     for raw in changed_paths:
         norm = normalize_repo_path(raw)
         low = norm.lower()
-        if any(low == o or low.startswith(f"{o}/") for o in norm_foreign):
+        if any(
+            low == o or low.startswith(f"{o}/") or o.startswith(f"{low}/") for o in norm_foreign
+        ):
             hits.add(norm)
     return tuple(sorted(hits))
 

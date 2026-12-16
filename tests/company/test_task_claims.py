@@ -54,6 +54,8 @@ def test_claim_key_and_owned_paths_pure_domain_helpers() -> None:
     assert kp.find_paths_hitting_owned(["src/alpha/x.py", "src/alpha_v2/y.py"], ["src/alpha"]) == (
         "src/alpha/x.py",
     )
+    # Symmetric ancestor obstruction check: submitting file "src/new" blocks lease "src/new/mod.py".
+    assert kp.find_paths_hitting_owned(["src/new", "src/newer"], ["src/new/mod.py"]) == ("src/new",)
 
 
 async def test_task_claim_key_and_owned_paths_lifecycle_and_merge_gate(
@@ -532,6 +534,62 @@ async def test_task_claim_security_descendant_leases_and_mcp_contract_hardening(
         assert isinstance(res2, dict)
         assert res2["isError"] is True
         assert res2["structuredContent"]["error"]["code"] == "corrupt_owned_paths"
+
+        # 6. Active pending_merge_id blocks new non-ancestor owned_paths acquisition fail-closed,
+        # and submitting ancestor file "src/new" cannot obstruct active lease "src/new/module.py".
+        with db.write_tx() as tx:
+            tx.execute("UPDATE tasks SET owned_paths_json = '[]' WHERE task_id = ?", (gp_id,))
+            tx.execute(
+                "UPDATE tasks SET pending_merge_id = 'mrg_inflight' WHERE task_id = ?", (gp_id,)
+            )
+        with pytest.raises(ConflictError) as exc_inf:
+            await create_task(
+                svc,
+                agent_id=lead_id,
+                agent_slug=None,
+                mode="standard",
+                target_sha=None,
+                priority=2,
+                title="Blocked by inflight merge",
+                instructions="Do",
+                owned_paths=("src/new/module.py",),
+            )
+        assert exc_inf.value.code == "merge_in_flight"
+        with db.write_tx() as tx:
+            tx.execute("UPDATE tasks SET pending_merge_id = NULL WHERE task_id = ?", (gp_id,))
+
+        leased_new = await create_task(
+            svc,
+            agent_id=lead_id,
+            agent_slug=None,
+            mode="standard",
+            target_sha=None,
+            priority=2,
+            title="Lease new module",
+            instructions="Create src/new/module.py",
+            owned_paths=("src/new/module.py",),
+        )
+        assert json.loads(str(leased_new["owned_paths_json"])) == ["src/new/module.py"]
+        clone_anc = ws.prepare_worker_clone("ses_gp_anc", mode="standard", ref_sha=ws.main_sha())
+        try:
+            (clone_anc / "src").mkdir(parents=True, exist_ok=True)
+            (clone_anc / "src" / "new").write_text("file blocking dir\n", encoding="utf-8")
+            with db.read_tx() as rtx2:
+                gp_row2 = rtx2.fetchone(
+                    "SELECT latest_update_seq FROM tasks WHERE task_id = ?", (gp_id,)
+                )
+            assert gp_row2 is not None
+            rej_anc = await gate.submit_from_worker(
+                session_id="ses_gp",
+                task_id=gp_id,
+                clone_dir=clone_anc,
+                summary="obstruct leased subtree with ancestor file",
+                expected_update_seq=int(str(gp_row2["latest_update_seq"])),
+            )
+            assert rej_anc.status == "rejected"
+            assert rej_anc.failed_checks[0]["name"] == "owned_paths_conflict"
+        finally:
+            shutil.rmtree(clone_anc, ignore_errors=True)
     finally:
         await egress.aclose()
         db.close()
