@@ -178,26 +178,6 @@ class HarborBridgeClient:
         return raw if isinstance(raw, str) else None
 
 
-def _has_peer_approval_for_sha(
-    company: CompanyService, *, task_id: str, author_agent_id: str, checked_sha: str
-) -> bool:
-    if not checked_sha:
-        return False
-    sql = (
-        "WITH ranked AS (SELECT json_extract(f.evidence_json, '$.outcome') AS outcome, "
-        "ROW_NUMBER() OVER (PARTITION BY f.agent_id ORDER BY f.updated_at DESC, f.finding_id DESC) "
-        "AS rn FROM findings f JOIN tasks rt ON rt.task_id = f.task_id JOIN agents a ON a.agent_id "
-        "= f.agent_id WHERE rt.parent_task_id = ? AND rt.mode = 'review' AND rt.target_sha = ? "
-        "AND f.agent_id = rt.agent_id AND f.agent_id != ? AND a.status = 'active' "
-        "AND f.status != 'dismissed' AND json_type(f.evidence_json) = 'object' "
-        "AND json_extract(f.evidence_json, '$.reviewed_sha') = ? "
-        "AND json_extract(f.evidence_json, '$.outcome') IN ('approved', 'changes_requested')) "
-        "SELECT 1 FROM ranked WHERE rn = 1 AND outcome = 'approved' LIMIT 1"
-    )
-    with company.db.read_tx() as tx:
-        return tx.fetchone(sql, (task_id, checked_sha, author_agent_id, checked_sha)) is not None
-
-
 def _load_review_findings(company: CompanyService, parent_task_id: str) -> list[dict[str, object]]:
     sql = (
         "SELECT f.severity, f.title, f.summary, f.evidence_json FROM findings f JOIN tasks rt "
@@ -225,7 +205,13 @@ class HarborDeliverableMergeGate(MergeGate):
         self._svc, self._bridge, self._max_review_rounds = company, bridge, max_review_rounds
         self._submit_seq = 0
 
-    def _relax_peer_review_if_capped(self, task_id: str) -> None:
+    def has_peer_approval(self, task_id: str, author_agent_id: str, checked_sha: str) -> bool:
+        """Return whether a distinct active reviewer approved `checked_sha`."""
+        return bool(checked_sha) and self._has_peer_approval(task_id, author_agent_id, checked_sha)
+
+    def _escalate_if_review_cap_reached(self, task_id: str) -> None:
+        if self._max_review_rounds <= 0:
+            return
         with self._svc.db.read_tx() as tx:
             done = tx.fetch_int(
                 "SELECT COUNT(*) FROM tasks WHERE parent_task_id = ? "
@@ -238,7 +224,11 @@ class HarborDeliverableMergeGate(MergeGate):
             and isinstance(policy_obj, dict)
             and policy_obj.get("require_non_author_review_paths")
         ):
-            self._svc.update_policy({**policy_obj, "require_non_author_review_paths": []})
+            raw_own = policy_obj.get("require_owner_approval_paths")
+            own = list(raw_own) if isinstance(raw_own, list) else []
+            if "deliverable.md" not in own:
+                own.append("deliverable.md")
+                self._svc.update_policy({**policy_obj, "require_owner_approval_paths": own})
 
     async def submit_from_worker(
         self,
@@ -255,13 +245,10 @@ class HarborDeliverableMergeGate(MergeGate):
                 "SELECT agent_id, base_sha, latest_update_seq FROM tasks WHERE task_id = ?",
                 (task_id,),
             )
-        agent_id = str(row["agent_id"]) if row else ""
-        base_sha = str(row["base_sha"] or "") if row else ""
+        agent_id, base_sha = (str(row["agent_id"]), str(row["base_sha"] or "")) if row else ("", "")
         live_seq = _as_opt_int(row["latest_update_seq"]) if row else None
         if (
-            not _has_peer_approval_for_sha(
-                self._svc, task_id=task_id, author_agent_id=agent_id, checked_sha=base_sha
-            )
+            not self.has_peer_approval(task_id, agent_id, base_sha)
             and live_seq == expected_update_seq
             and not self._svc.scrubber.contains_secret(summary)
         ):
@@ -273,7 +260,7 @@ class HarborDeliverableMergeGate(MergeGate):
             if extra and extra.strip():
                 body += f"\n## Builder Evidence Note\n\n{extra.strip()}\n"
             (clone_dir / "deliverable.md").write_text(body, encoding="utf-8")
-            self._relax_peer_review_if_capped(task_id)
+            self._escalate_if_review_cap_reached(task_id)
         return await super().submit_from_worker(
             session_id=session_id,
             task_id=task_id,
@@ -286,13 +273,32 @@ class HarborDeliverableMergeGate(MergeGate):
 def _build_session_codex_config(
     cfg: HarborRunnerConfig, request: WorkerSessionRequest
 ) -> dict[str, object]:
-    merged: dict[str, object] = copy.deepcopy(cfg.base_codex_config)
+    base = cfg.base_codex_config
+    if request.mode == "review":
+        keep = (
+            "model_provider",
+            "model_providers",
+            "model_reasoning_effort",
+            "model_reasoning_summary",
+        )
+        merged: dict[str, object] = {k: copy.deepcopy(base[k]) for k in keep if k in base}
+        raw_f = base.get("features")
+        feats = {
+            k: raw_f[k]
+            for k in ("code_mode", "code_mode_only", "code_mode_host")
+            if isinstance(raw_f, dict) and k in raw_f
+        }
+        feats["use_legacy_landlock"] = True
+        merged.update({"features": feats, "sandbox_mode": "read-only", "approval_policy": "never"})
+        servers: dict[str, object] = {}
+    else:
+        merged = copy.deepcopy(base)
+        raw_s = merged.get("mcp_servers")
+        servers = dict(raw_s) if isinstance(raw_s, dict) else {}
     if cfg.reasoning_effort:
         merged["model_reasoning_effort"] = cfg.reasoning_effort
     if cfg.reasoning_summary:
         merged["model_reasoning_summary"] = cfg.reasoning_summary
-    raw_s = merged.get("mcp_servers")
-    servers: dict[str, object] = dict(raw_s) if isinstance(raw_s, dict) else {}
     servers["sourdough"] = {
         "url": request.mcp_url,
         "bearer_token_env_var": "SOURDOUGH_MCP_TOKEN",
@@ -334,22 +340,20 @@ def _compose_container_prompt(
             "state, and required submission commands; never edit files or call write tools.\n"
             "- Missing/defective -> `sourdough_record_finding(severity='critical', "
             f"reviewed_sha='{sha}', outcome='changes_requested')` with concrete reproduction.\n"
-            "- Verified -> `sourdough_record_finding(severity='info', reviewed_sha='{sha}', "
+            f"- Verified -> `sourdough_record_finding(severity='info', reviewed_sha='{sha}', "
             "outcome='approved')` with verbatim evidence.\n"
         )
-    flines = (
-        [
-            "## Independent Clean-Room Review Findings (Fix Before Resubmitting)",
-            *(
-                f"### [{it.get('severity')}] {it.get('title')}\n"
-                f"{str(it.get('summary') or '').strip()}"
-                for it in review_findings
-            ),
-        ]
-        if review_findings
-        else []
+    flines = [
+        f"### [{it.get('severity')}] {it.get('title')}\n{str(it.get('summary') or '').strip()}"
+        for it in review_findings
+    ]
+    fblock = (
+        "\n\n## Independent Clean-Room Review Findings (Fix Before Resubmitting)\n"
+        + "\n".join(flines)
+        + "\n"
+        if flines
+        else ""
     )
-    fblock = ("\n\n" + "\n".join(flines) + "\n") if flines else ""
     return (
         f"{request.prompt.strip()}{fblock}\n## Container Execution & Submission Protocol\n"
         "- Complete every requirement in the container, including all files, sub-tasks, and any "
@@ -447,13 +451,14 @@ class HarborBridgeWorker:
         self,
         cfg: HarborRunnerConfig,
         company: CompanyService,
+        merge_gate: HarborDeliverableMergeGate,
         bridge: HarborBridgeClient,
         scrubber: SecretScrubber,
         local_mcp_url: str,
         started_mono: float,
     ) -> None:
-        """Bind runner config, real `CompanyService`, container bridge, and local `/mcp` URL."""
-        self._cfg, self._company, self._bridge = cfg, company, bridge
+        """Bind runner config, real `CompanyService`, `MergeGate`, bridge, and `/mcp` URL."""
+        self._cfg, self._company, self._mg, self._bridge = cfg, company, merge_gate, bridge
         self._scrubber, self._local_mcp_url, self._started_mono = (
             scrubber,
             local_mcp_url,
@@ -513,11 +518,8 @@ class HarborBridgeWorker:
                 "SELECT base_sha, latest_update_seq FROM tasks WHERE task_id = ?",
                 (request.task_id,),
             )
-        if row is None or not _has_peer_approval_for_sha(
-            self._company,
-            task_id=request.task_id,
-            author_agent_id=request.agent_id,
-            checked_sha=str(row["base_sha"] or ""),
+        if row is None or not self._mg.has_peer_approval(
+            request.task_id, request.agent_id, str(row["base_sha"] or "")
         ):
             return None
         return _as_opt_int(row["latest_update_seq"]) or 0
@@ -525,17 +527,15 @@ class HarborBridgeWorker:
     async def _finalize_peer_approved(
         self, request: WorkerSessionRequest, expected_seq: int
     ) -> WorkerSessionResult:
+        args = {
+            "summary": "Finalizing peer-approved deliverable.",
+            "expected_update_seq": expected_seq,
+        }
         rpc = {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
-            "params": {
-                "name": "sourdough_submit",
-                "arguments": {
-                    "summary": "Finalizing peer-approved deliverable.",
-                    "expected_update_seq": expected_seq,
-                },
-            },
+            "params": {"name": "sourdough_submit", "arguments": args},
         }
         try:
             async with httpx.AsyncClient(timeout=30.0) as client:
@@ -544,8 +544,9 @@ class HarborBridgeWorker:
                 resp.raise_for_status()
                 parsed = resp.json()
         except (httpx.HTTPError, ValueError) as exc:
-            msg = self._scrubber.scrub_text(f"Peer-approved finalize failed: {exc}")[:2000]
-            return WorkerSessionResult(exit_code=1, summary=msg)
+            return WorkerSessionResult(
+                1, self._scrubber.scrub_text(f"Peer-approved finalize failed: {exc}")[:2000]
+            )
         ok, detail = _verify_mcp_merge_response(parsed)
         safe = self._scrubber.scrub_text(detail)[:2000]
         lp = pathlib.Path(request.log_path)
@@ -559,11 +560,20 @@ class HarborBridgeWorker:
     async def _stage_session_files(
         self, request: WorkerSessionRequest, prompt: str
     ) -> tuple[str, dict[str, str]]:
-        await self._bridge.upload_toml(
-            config=_build_session_codex_config(self._cfg, request),
-            remote_path=f"{self._cfg.remote_codex_home.rstrip('/')}/config.toml",
-        )
-        if request.mode == "review":
+        is_rev = request.mode == "review"
+        rev_home = f"/tmp/sourdough-home-{request.session_id}"
+        codex_home = f"{rev_home}/codex" if is_rev else self._cfg.remote_codex_home.rstrip("/")
+        if is_rev:
+            src_auth = shlex.quote(f"{self._cfg.remote_codex_home.rstrip('/')}/auth.json")
+            q_rh, q_ch = shlex.quote(rev_home), shlex.quote(codex_home)
+            await self._bridge.exec_command(
+                command=(
+                    f"mkdir -p -m 700 {q_rh} {q_ch}; "
+                    f"if [ ! -L {src_auth} ] && [ -f {src_auth} ]; then "
+                    f"cp -P {src_auth} {q_ch}/auth.json && chmod 600 {q_ch}/auth.json; fi"
+                ),
+                timeout_sec=15,
+            )
             deliv = pathlib.Path(request.clone_dir) / "deliverable.md"
             text = deliv.read_text(encoding="utf-8") if deliv.is_file() else "(empty)\n"
             await self._bridge.upload_text(
@@ -573,17 +583,20 @@ class HarborBridgeWorker:
             await self._bridge.exec_command(
                 command=f"rm -f {shlex.quote(_DELIVERABLE_REMOTE_PATH)}", timeout_sec=15
             )
+        await self._bridge.upload_toml(
+            config=_build_session_codex_config(self._cfg, request),
+            remote_path=f"{codex_home}/config.toml",
+        )
         prompt_remote = f"/tmp/sourdough-prompt-{request.session_id}.txt"
         await self._bridge.upload_text(
             content=prompt, remote_path=prompt_remote, filename="prompt.txt"
         )
-        env = {"CODEX_HOME": self._cfg.remote_codex_home, "SOURDOUGH_MCP_TOKEN": request.mcp_token}
-        if self._codex_dir or request.mode == "review":
+        env = {"CODEX_HOME": codex_home, "SOURDOUGH_MCP_TOKEN": request.mcp_token}
+        if self._codex_dir or is_rev:
             base_p = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
             env["PATH"] = f"{self._codex_dir}:{base_p}" if self._codex_dir else base_p
-        if request.mode == "review":
-            env["HOME"] = f"/tmp/sourdough-home-{request.session_id}"
-            env["NODE_OPTIONS"] = env["NODE_PATH"] = ""
+        if is_rev:
+            env["HOME"], env["NODE_OPTIONS"], env["NODE_PATH"] = rev_home, "", ""
         return prompt_remote, env
 
     def _parse_and_log_output(
@@ -609,25 +622,16 @@ class HarborBridgeWorker:
                 fh.write(stream_scrub(line) + "\n")
             for line in stderr.splitlines():
                 fh.write(stream_scrub(line) + "\n")
-        cost = (
-            acc.reported_cost_micros
-            if acc.reported_cost_micros is not None
-            else (acc.cost_micros if acc.saw_usage and not acc.cost_unknown else None)
-        )
+        cost = acc.reported_cost_micros
+        if cost is None and acc.saw_usage and not acc.cost_unknown:
+            cost = acc.cost_micros
         basis: CostBasis = "harness_reported" if cost is not None else "unknown_killed"
-        if acc.saw_usage:
-            self.observed_tokens[request.session_id] = (
-                acc.input_tokens,
-                acc.cached_tokens,
-                acc.output_tokens,
-                cost,
-            )
+        in_t: int | None = acc.input_tokens if acc.saw_usage else None
+        ca_t: int | None = acc.cached_tokens if acc.saw_usage else None
+        ou_t: int | None = acc.output_tokens if acc.saw_usage else None
+        if in_t is not None and ca_t is not None and ou_t is not None:
+            self.observed_tokens[request.session_id] = (in_t, ca_t, ou_t, cost)
         raw_sum = _scrub(acc.last_summary) or _scrub(stderr)[-400:] or f"codex exited ({rc})"
-        in_t, ca_t, ou_t = (
-            (acc.input_tokens, acc.cached_tokens, acc.output_tokens)
-            if acc.saw_usage
-            else (None, None, None)
-        )
         killed = request.session_id in self._killed
         return WorkerSessionResult(
             rc, raw_sum[:2000], in_t, ca_t, ou_t, cost, basis, rc == 124, killed
@@ -637,17 +641,20 @@ class HarborBridgeWorker:
         self, request: WorkerSessionRequest, prompt_remote: str, env: Mapping[str, str]
     ) -> str:
         auth_part = "".join(f"{v}= " for v in self._cfg.clear_auth_env_vars)
+        is_rev = request.mode == "review"
+        q_pf = shlex.quote(f"/tmp/sourdough-pid-{request.session_id}.pid")
+        q_pr = shlex.quote(prompt_remote)
         hook = "--dangerously-bypass-hook-trust " if self._cfg.dangerously_bypass_hook_trust else ""
-        q_pf, q_pr = (
-            shlex.quote(f"/tmp/sourdough-pid-{request.session_id}.pid"),
-            shlex.quote(prompt_remote),
+        rev_flags = (
+            "--sandbox read-only --ephemeral --enable use_legacy_landlock "
+            '-c approval_policy="never" '
         )
+        mode_flags = rev_flags if is_rev else f"--dangerously-bypass-approvals-and-sandbox {hook}"
         c_args = (
-            f"{shlex.quote(self._codex_bin)} exec --dangerously-bypass-approvals-and-sandbox {hook}"
+            f"{shlex.quote(self._codex_bin)} exec {mode_flags}"
             f"--skip-git-repo-check --model {shlex.quote(request.model)} --json "
             f"--enable unified_exec -- - < {q_pr}"
         )
-        is_rev = request.mode == "review"
         q_home = shlex.quote(env["HOME"]) if is_rev else ""
         prep = (
             f"mkdir -p -m 700 {q_home}; "
@@ -673,11 +680,8 @@ class HarborBridgeWorker:
             tamper_err := await self._verify_review_runtime_integrity()
         ):
             return WorkerSessionResult(126, self._scrubber.scrub_text(tamper_err)[:2000])
-        findings = (
-            _load_review_findings(self._company, request.task_id)
-            if request.mode == "standard"
-            else []
-        )
+        tid = request.task_id
+        findings = _load_review_findings(self._company, tid) if request.mode == "standard" else []
         prompt = _compose_container_prompt(
             cfg=self._cfg, request=request, company=self._company, review_findings=findings
         )
@@ -689,10 +693,8 @@ class HarborBridgeWorker:
             self._bridge.exec_command(command=cmd, env=env, timeout_sec=to_sec)
         )
         done_ev = asyncio.Event()
-        self._active_execs[request.session_id], self._exec_done[request.session_id] = (
-            exec_task,
-            done_ev,
-        )
+        self._active_execs[request.session_id] = exec_task
+        self._exec_done[request.session_id] = done_ev
         try:
             rc, stdout, stderr = await exec_task
         except asyncio.CancelledError:
@@ -715,7 +717,7 @@ class HarborBridgeWorker:
             'while [ ! -s "$pf" ] && [ "$i" -lt 10 ]; do sleep 0.05; i=$((i+1)); done; '
             'if [ -s "$pf" ]; then p=$(cat "$pf"); '
             "for sig in TERM KILL; do "
-            'kill -"$sig" -- -"$p" "$p" 2>/dev/null || kill -"$sig" "$p" 2>/dev/null || true; '
+            'kill -"$sig" -"$p" 2>/dev/null || true; kill -"$sig" "$p" 2>/dev/null || true; '
             'j=0; while kill -0 "$p" 2>/dev/null && [ "$j" -lt 20 ]; do '
             "sleep 0.1; j=$((j+1)); done; "
             'kill -0 "$p" 2>/dev/null || break; done; rm -f "$pf"; fi'
@@ -891,10 +893,8 @@ async def run_company_trial(cfg: HarborRunnerConfig, *, bridge_token: str) -> di
     company_dir = pathlib.Path(cfg.logs_dir).resolve() / "company"
     company_dir.mkdir(parents=True, exist_ok=True)
     summary_path = pathlib.Path(cfg.summary_path).resolve()
-    sock: socket.socket | None = None
-    bridge: HarborBridgeClient | None = None
-    db: CompanyDatabase | None = None
-    egress: OutboundGateway | None = None
+    sync_h: list[socket.socket | CompanyDatabase] = []
+    async_h: list[OutboundGateway | HarborBridgeClient] = []
     scheduler: Scheduler | None = None
     worker_srv: _NoSignalServer | None = None
     srv_task: asyncio.Task[None] | None = None
@@ -905,14 +905,16 @@ async def run_company_trial(cfg: HarborRunnerConfig, *, bridge_token: str) -> di
             sigs.append(sig)
     try:
         sock, port = _bind_ephemeral_socket(cfg.worker_bind_host)
+        sync_h.append(sock)
         bh = cfg.worker_bind_host.strip()
         local_host = "127.0.0.1" if bh in {"", "0.0.0.0"} else cfg.worker_bind_host
         bridge = HarborBridgeClient(bridge_url=cfg.bridge_url, bridge_token=bridge_token)
+        async_h.append(bridge)
         scrubber = SecretScrubber([bridge_token])
-        db, egress = (
-            CompanyDatabase(company_dir),
-            OutboundGateway(scrubber=scrubber, is_production=False),
-        )
+        db = CompanyDatabase(company_dir)
+        sync_h.append(db)
+        egress = OutboundGateway(scrubber=scrubber, is_production=False)
+        async_h.append(egress)
         sandbox = HostOsSandboxProvider(company_dir=company_dir, is_production=False)
         company = CompanyService(
             db=db,
@@ -929,7 +931,7 @@ async def run_company_trial(cfg: HarborRunnerConfig, *, bridge_token: str) -> di
         proposals = ProposalService(company=company, merge_gate=mg, outbound=outbound)
         mcp = McpToolServer(company=company, merge_gate=mg, proposals=proposals, outbound=outbound)
         worker = HarborBridgeWorker(
-            cfg, company, bridge, scrubber, f"http://{local_host}:{port}/mcp", started_mono
+            cfg, company, mg, bridge, scrubber, f"http://{local_host}:{port}/mcp", started_mono
         )
         scheduler = Scheduler(
             company=company,
@@ -942,18 +944,17 @@ async def run_company_trial(cfg: HarborRunnerConfig, *, bridge_token: str) -> di
             tick_interval_seconds=0.2,
         )
         wapp = build_worker_plane_app(mcp_server=mcp, scrubber=scrubber)
-        worker_srv = _NoSignalServer(
-            uvicorn.Config(
-                wapp,
-                host=cfg.worker_bind_host,
-                port=port,
-                log_level="warning",
-                lifespan="off",
-                proxy_headers=False,
-                server_header=False,
-                timeout_graceful_shutdown=2,
-            )
+        uv_cfg = uvicorn.Config(
+            wapp,
+            host=cfg.worker_bind_host,
+            port=port,
+            log_level="warning",
+            lifespan="off",
+            proxy_headers=False,
+            server_header=False,
+            timeout_graceful_shutdown=2,
         )
+        worker_srv = _NoSignalServer(uv_cfg)
         srv_task = asyncio.create_task(worker_srv.serve(sockets=[sock]))
         await _wait_for_uvicorn_ready(worker_srv, srv_task)
         await worker.snapshot_codex_runtime()
@@ -967,7 +968,7 @@ async def run_company_trial(cfg: HarborRunnerConfig, *, bridge_token: str) -> di
         for sig in sigs:
             with contextlib.suppress(NotImplementedError, RuntimeError):
                 loop.remove_signal_handler(sig)
-        await _shutdown_resources(scheduler, worker_srv, srv_task, (sock, db), (egress, bridge))
+        await _shutdown_resources(scheduler, worker_srv, srv_task, sync_h, async_h)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

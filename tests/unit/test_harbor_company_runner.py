@@ -60,6 +60,9 @@ class _FakeBridgeServer:
             if self.mode == "tampered_reviewer_binary":
                 return {"return_code": 1, "stdout": "", "stderr": "checksum mismatch"}
             return {"return_code": 0, "stdout": "", "stderr": ""}
+        if cmd.startswith("mkdir -p -m 700 /tmp/sourdough-home-"):
+            assert "[ ! -L " in cmd
+            return {"return_code": 0, "stdout": "", "stderr": ""}
         if cmd.startswith("rm -f /tmp/sourdough-deliverable/deliverable.md"):
             self.uploaded.pop("/tmp/sourdough-deliverable/deliverable.md", None)
             self.cleared_deliverable_count += 1
@@ -138,8 +141,8 @@ class _FakeBridgeServer:
             assert isinstance(parsed, dict)
             return parsed
 
-    def _extract_codex_mcp_url(self) -> tuple[str, dict[str, object]]:
-        parsed = self.uploaded_toml["/installed-agent/_codex_home/config.toml"]
+    def _extract_codex_mcp_url(self, codex_home: str) -> tuple[str, dict[str, object]]:
+        parsed = self.uploaded_toml[f"{codex_home.rstrip('/')}/config.toml"]
         mcp_servers = parsed["mcp_servers"]
         assert isinstance(mcp_servers, dict)
         sd_cfg = mcp_servers["sourdough"]
@@ -150,10 +153,10 @@ class _FakeBridgeServer:
         env = body.get("env")
         assert isinstance(env, dict)
         mcp_token = str(env["SOURDOUGH_MCP_TOKEN"])
-        mcp_url, parsed_cfg = self._extract_codex_mcp_url()
+        codex_home = str(env["CODEX_HOME"])
+        mcp_url, parsed_cfg = self._extract_codex_mcp_url(codex_home)
         mcp_servers = parsed_cfg["mcp_servers"]
         assert isinstance(mcp_servers, dict)
-        assert "erp" in mcp_servers
 
         cmd = str(body["command"])
         prompt_match = re.search(r"< (/tmp/sourdough-prompt-\S+\.txt)", cmd)
@@ -161,13 +164,24 @@ class _FakeBridgeServer:
         prompt_text = self.uploaded[prompt_match.group(1)]
 
         if "MODE: review" in prompt_text:
+            assert set(mcp_servers.keys()) == {"sourdough"}
+            assert parsed_cfg.get("sandbox_mode") == "read-only"
+            assert parsed_cfg.get("approval_policy") == "never"
+            feats = parsed_cfg.get("features")
+            assert isinstance(feats, dict)
+            assert feats.get("use_legacy_landlock") is True
+            assert codex_home.startswith("/tmp/sourdough-home-")
             assert "nvm.sh" not in cmd
+            assert "--dangerously-bypass-approvals-and-sandbox" not in cmd
+            assert "--dangerously-bypass-hook-trust" not in cmd
+            assert "--sandbox read-only" in cmd
             assert "/opt/codex/bin/codex exec" in cmd
             assert str(env.get("HOME", "")).startswith("/tmp/sourdough-home-")
             assert str(env.get("PATH", "")).startswith("/opt/codex/bin:/usr/local/sbin:")
             assert env.get("NODE_OPTIONS") == ""
             assert env.get("NODE_PATH") == ""
             return await self._simulate_review_turn(mcp_url, mcp_token, prompt_text)
+        assert "erp" in mcp_servers
         return await self._simulate_builder_turn(mcp_url, mcp_token, prompt_text)
 
     async def _simulate_builder_turn(
@@ -242,9 +256,13 @@ class _FakeBridgeServer:
             )
             return {"return_code": 0, "stdout": "", "stderr": ""}
 
-        sha_match = re.search(r"reviewed_sha='([0-9a-f]{40})'", prompt_text)
-        assert sha_match is not None
-        reviewed_sha = sha_match.group(1)
+        assert "{sha}" not in prompt_text
+        shas = re.findall(r"reviewed_sha='([0-9a-f]{40})'", prompt_text)
+        assert len(shas) >= 2
+        assert len(set(shas)) == 1
+        reviewed_sha = shas[0]
+        assert f"reviewed_sha='{reviewed_sha}', outcome='approved'" in prompt_text
+        assert f"reviewed_sha='{reviewed_sha}', outcome='changes_requested'" in prompt_text
 
         if self.mode == "always_reject" or (
             self.mode == "critique_then_approve" and self.review_turns == 1
@@ -392,14 +410,14 @@ async def test_harbor_company_runner_peer_review_critique_fix_and_zero_cost_merg
 
 
 @pytest.mark.asyncio
-async def test_harbor_company_runner_capped_merge_waits_for_final_session_settlement(
+async def test_harbor_company_runner_review_cap_fails_closed_to_proposal_and_settles(
     tmp_path: pathlib.Path,
 ) -> None:
     bridge = _FakeBridgeServer(token="cap-bridge-token", work_dir=tmp_path, mode="always_reject")
     await bridge.start()
     try:
         cfg = HarborRunnerConfig(
-            instruction="Verify capped merge waits for final session token/cost settlement.",
+            instruction="Verify exhausted review cap fails closed to a proposal and settles usage.",
             model="gpt-5.6-luna",
             bridge_url=bridge.url,
             worker_bind_host="127.0.0.1",
@@ -407,6 +425,7 @@ async def test_harbor_company_runner_capped_merge_waits_for_final_session_settle
             logs_dir=str(tmp_path / "logs"),
             summary_path=str(tmp_path / "summary.json"),
             base_codex_config={"mcp_servers": {"erp": {"url": "http://erp:8000/mcp"}}},
+            dangerously_bypass_hook_trust=True,
             max_review_rounds=1,
             session_timeout_seconds=60,
             max_wall_seconds=60,
@@ -415,7 +434,8 @@ async def test_harbor_company_runner_capped_merge_waits_for_final_session_settle
     finally:
         await bridge.close()
 
-    assert summary["root_task_status"] == "done"
+    assert summary["root_task_status"] == "blocked_proposal"
+    assert summary["rollback_sha"] is None
     assert bridge.review_turns == 1
     assert bridge.builder_turns == 2
     # Final builder turn slept 350ms post-submit; wait_idle() must capture ALL 3 sessions cleanly!
@@ -546,6 +566,8 @@ async def test_harbor_company_runner_timeout_kills_remote_and_settles_unknown_co
 
     assert summary.get("timed_out") is True
     assert len(bridge.kill_commands) == 1
+    assert 'kill -"$sig" -"$p"' in bridge.kill_commands[0]
+    assert " -- " not in bridge.kill_commands[0]
     assert summary["session_count"] == 1
     assert summary["completed_sessions"] == 1
     assert summary["cost_micros"] is None
