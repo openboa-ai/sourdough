@@ -481,10 +481,23 @@ async def test_container_sandbox_provider_production_gate_readonly_and_hardening
         assert (stat.S_IMODE((work_dir / "note.txt").lstat().st_mode) & 0o222) == 0
         assert (stat.S_IMODE(work_dir.lstat().st_mode) & 0o222) == 0
 
-        # Writable standard launch chowns clone bottom-up and does NOT add safe.directory.
+        # Concurrent second session is rejected fail-closed until ses_1 is released!
         rw_dir = cdir / "clones" / "ses_rw"
         rw_dir.mkdir()
         (rw_dir / "a.txt").write_text("hi", encoding="utf-8")
+        assert sb.max_concurrent_sessions == 1
+        with pytest.raises(ForbiddenError) as exc_conc:
+            sb.prepare_worker_launch(
+                session_id="ses_rw",
+                work_dir=rw_dir,
+                command=[sys.executable, "-c", "pass"],
+                worker_env={},
+                writable=True,
+            )
+        assert exc_conc.value.code == "container_concurrent_session_forbidden"
+        sb.release_session("ses_1")
+
+        # Writable standard launch succeeds after ses_1 release, chowns bottom-up, no safe.dir.
         _, rw_env, _ = sb.prepare_worker_launch(
             session_id="ses_rw",
             work_dir=rw_dir,
@@ -492,6 +505,7 @@ async def test_container_sandbox_provider_production_gate_readonly_and_hardening
             worker_env={},
             writable=True,
         )
+        sb.release_session("ses_rw")
         assert "GIT_CONFIG_COUNT" not in rw_env
         assert stat.S_IMODE(rw_dir.lstat().st_mode) == 0o700
         assert (distinct_uid, distinct_gid) in chowned

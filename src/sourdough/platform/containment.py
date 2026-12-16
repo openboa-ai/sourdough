@@ -15,6 +15,7 @@ import shutil
 import signal
 import stat
 import sys
+import threading
 import time
 import uuid
 from typing import TYPE_CHECKING, Final
@@ -1110,12 +1111,25 @@ class ContainerSandboxProvider:
         self._company_marker = hashlib.sha256(str(self._company_dir).encode("utf-8")).hexdigest()[
             :16
         ]
+        self._session_lock = threading.Lock()
+        self._active_session_id: str | None = None
         self._tracked_pids: set[int] = set()
 
     @property
     def is_oci(self) -> bool:
         """Return False (`ContainerSandboxProvider` runs local in-container subprocesses)."""
         return False
+
+    @property
+    def max_concurrent_sessions(self) -> int:
+        """Cap concurrency to 1 active worker session so sessions never share a live UID."""
+        return 1
+
+    def release_session(self, session_id: str) -> None:
+        """Release the single active worker session slot after process reap and temp cleanup."""
+        with self._session_lock:
+            if self._active_session_id == session_id:
+                self._active_session_id = None
 
     @property
     def subprocess_user_group(self) -> tuple[int, int]:
@@ -1207,24 +1221,36 @@ class ContainerSandboxProvider:
         extra_ro_mounts: Sequence[tuple[pathlib.Path, str]] = (),
         extra_rw_paths: Sequence[pathlib.Path] = (),
     ) -> tuple[list[str], dict[str, str], str | None]:
-        """Prepare in-container worker launch with POSIX isolation and optional UID/GID drop."""
-        _ = (session_id, internal_network)
-        cmd = _clean_argv(command)
-        resolved = _validate_work_dir(self._company_dir, work_dir)
-        safe_ro = _validate_non_overlapping_paths(
-            self._company_dir,
-            tuple(src for src, _ in extra_ro_mounts),
-            code="invalid_ro_path",
-            label="extra_ro_mounts",
-        )
-        safe_rw = _validate_non_overlapping_paths(
-            self._company_dir, extra_rw_paths, code="invalid_rw_path", label="extra_rw_paths"
-        )
-        self._harden_company_dir()
-        env = dict(worker_env)
-        self._apply_worker_permissions(
-            resolved=resolved, writable=writable, safe_ro=safe_ro, safe_rw=safe_rw, env=env
-        )
+        """Prepare one serialized in-container worker launch with POSIX UID/GID drop."""
+        _ = internal_network
+        with self._session_lock:
+            if self._active_session_id is not None and self._active_session_id != session_id:
+                raise ForbiddenError(
+                    "container_concurrent_session_forbidden",
+                    "ContainerSandboxProvider allows at most one active worker session at a time "
+                    "to prevent cross-session credential and clone exposure.",
+                )
+            self._active_session_id = session_id
+        try:
+            cmd = _clean_argv(command)
+            resolved = _validate_work_dir(self._company_dir, work_dir)
+            safe_ro = _validate_non_overlapping_paths(
+                self._company_dir,
+                tuple(src for src, _ in extra_ro_mounts),
+                code="invalid_ro_path",
+                label="extra_ro_mounts",
+            )
+            safe_rw = _validate_non_overlapping_paths(
+                self._company_dir, extra_rw_paths, code="invalid_rw_path", label="extra_rw_paths"
+            )
+            self._harden_company_dir()
+            env = dict(worker_env)
+            self._apply_worker_permissions(
+                resolved=resolved, writable=writable, safe_ro=safe_ro, safe_rw=safe_rw, env=env
+            )
+        except BaseException:
+            self.release_session(session_id)
+            raise
         return cmd, env, None
 
     async def kill_worker(self, sandbox_id: str) -> None:

@@ -458,6 +458,12 @@ class Scheduler:
         """Evaluate due `$0`-idle cron/timer triggers."""
         return await self._triggers.tick()
 
+    def _effective_max_concurrent(self, policy: CompanyPolicy) -> int:
+        cap = getattr(self._sandbox, "max_concurrent_sessions", None)
+        if isinstance(cap, int) and not isinstance(cap, bool) and cap >= 1:
+            return min(policy.max_concurrent_sessions, cap)
+        return policy.max_concurrent_sessions
+
     async def tick_dispatch(self) -> int:
         """Wake ready parents and dispatch highest-priority tasks across keyset pages."""
         now_dt = self._company.clock.now_utc()
@@ -474,7 +480,7 @@ class Scheduler:
                 policy_from_mapping(json.loads(str(comp["policy_json"]))),
             )
         with self._lock:
-            slots = max(0, policy.max_concurrent_sessions - len(self._sessions))
+            slots = max(0, self._effective_max_concurrent(policy) - len(self._sessions))
         if slots == 0:
             return 0
         main_sha: str | None = None
@@ -561,10 +567,9 @@ class Scheduler:
             if comp is None or comp["status"] != "active" or ag is None or ag["status"] != "active":
                 return False
             fresh_policy = policy_from_mapping(json.loads(str(comp["policy_json"])))
-            if (
-                tx.fetch_int("SELECT COUNT(*) FROM sessions WHERE status = 'running'")
-                >= fresh_policy.max_concurrent_sessions
-            ):
+            if tx.fetch_int(
+                "SELECT COUNT(*) FROM sessions WHERE status = 'running'"
+            ) >= self._effective_max_concurrent(fresh_policy):
                 return False
             if tx.fetchone(
                 "SELECT 1 FROM sessions WHERE task_id = ? AND status = 'running'", (tid,)
