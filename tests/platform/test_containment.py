@@ -384,3 +384,128 @@ async def test_oci_verify_network_enforces_docker_internal_flag(tmp_path: pathli
     with pytest.raises(InvariantError) as exc_miss:
         await oci.verify_network("missing-net")
     assert exc_miss.value.code == "oci_network_inspect_failed"
+
+
+async def test_container_sandbox_provider_production_gate_readonly_and_hardening(
+    tmp_path: pathlib.Path,
+) -> None:
+    import pwd
+    import stat
+
+    from sourdough.company.session_ops import remove_path_sync
+    from sourdough.platform.containment import ContainerSandboxProvider
+
+    cdir = tmp_path / "company"
+    cdir.mkdir()
+    (cdir / "host.token").write_text("x" * 64, encoding="ascii")
+    (cdir / "clones").mkdir()
+    (cdir / "staging").mkdir()
+    work_dir = cdir / "clones" / "ses_1"
+    work_dir.mkdir()
+    (work_dir / "note.txt").write_text("hello", encoding="utf-8")
+
+    # 1. Production hard-rejects ContainerSandboxProvider.
+    with pytest.raises(ForbiddenError) as exc_prod:
+        ContainerSandboxProvider(company_dir=cdir, is_production=True)
+    assert exc_prod.value.code == "container_sandbox_forbidden_in_production"
+
+    # 2. Root / malformed / unknown worker_user rejected.
+    for bad_user in ("root", "0", "0:0", "1000:0", "nonexistent-user-xyz-999"):
+        with pytest.raises((ForbiddenError, ValidationError)):
+            ContainerSandboxProvider(company_dir=cdir, is_production=False, worker_user=bad_user)
+
+    # 3. Same-user construction works without root; review mode makes clone read-only & removable.
+    cur_pw = pwd.getpwuid(os.getuid())
+    same_user_spec = f"{cur_pw.pw_uid}:{cur_pw.pw_gid}" if os.getuid() != 0 else None
+    sb = ContainerSandboxProvider(company_dir=cdir, is_production=False, worker_user=same_user_spec)
+    assert sb.is_oci is False
+    assert sb.subprocess_user_group is None
+
+    with pytest.raises(ForbiddenError):
+        sb.prepare_worker_launch(
+            session_id="ses_bad",
+            work_dir=cdir,
+            command=[sys.executable, "-c", "pass"],
+            worker_env={},
+            writable=True,
+        )
+
+    argv, env, sid = sb.prepare_worker_launch(
+        session_id="ses_1",
+        work_dir=work_dir,
+        command=[sys.executable, "-c", "print('ok')"],
+        worker_env={"SOURDOUGH_MCP_TOKEN": "t"},
+        writable=False,
+    )
+    assert sid is None
+    assert argv[0] == sys.executable
+    assert env["SOURDOUGH_MCP_TOKEN"] == "t"
+    assert (stat.S_IMODE((work_dir / "note.txt").lstat().st_mode) & 0o222) == 0
+    assert (stat.S_IMODE(work_dir.lstat().st_mode) & 0o222) == 0
+    # remove_path_sync cleanly removes read-only review clone trees (and 0000 subdirs) without
+    # following external symlinks!
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_text("keep", encoding="utf-8")
+    outside.chmod(0o600)
+    (work_dir / "note.txt").lstat()
+    remove_path_sync(work_dir)
+    assert not work_dir.exists()
+    locked_dir = cdir / "clones" / "ses_locked"
+    (locked_dir / "nested").mkdir(parents=True)
+    (locked_dir / "nested" / "f.txt").write_text("x", encoding="utf-8")
+    (locked_dir / "escape").symlink_to(outside)
+    (locked_dir / "nested").chmod(0o000)
+    remove_path_sync(locked_dir)
+    assert not locked_dir.exists()
+    assert outside.read_text(encoding="utf-8") == "keep"
+    assert stat.S_IMODE(outside.lstat().st_mode) == 0o600
+
+    # Verify _exec_bounded clears supplementary groups (`extra_groups=[]`) when dropping UID/GID.
+    captured_kwargs: list[dict[str, object]] = []
+
+    class _FakeProc:
+        returncode = 0
+        stdout = None
+        stderr = None
+
+        async def wait(self) -> int:
+            return 0
+
+    async def _fake_exec(*_args: object, **kwargs: object) -> _FakeProc:
+        captured_kwargs.append(dict(kwargs))
+        return _FakeProc()
+
+    from sourdough.platform.containment import _exec_bounded
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+        await _exec_bounded(
+            [sys.executable, "-c", "pass"],
+            cwd=cdir,
+            env={},
+            timeout_seconds=5,
+            user=1000,
+            group=1000,
+        )
+    assert captured_kwargs[-1]["user"] == 1000
+    assert captured_kwargs[-1]["group"] == 1000
+    assert captured_kwargs[-1]["extra_groups"] == []
+
+    # 4. Airgapped command execution enforces timeout and kills process group.
+    chk_dir = cdir / "staging" / "chk_1"
+    chk_dir.mkdir()
+    ok = await sb.run_airgapped_command(
+        work_dir=chk_dir,
+        command=[sys.executable, "-c", "print('checked')"],
+        timeout_seconds=10,
+    )
+    assert ok.exit_code == 0
+    assert "checked" in ok.stdout
+    to = await sb.run_airgapped_command(
+        work_dir=chk_dir,
+        command=[sys.executable, "-c", "import time; time.sleep(10)"],
+        timeout_seconds=1,
+    )
+    assert to.timed_out is True
+    assert to.exit_code == -9
+    assert await sb.reap_orphans() == 0

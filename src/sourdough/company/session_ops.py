@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import shutil
+import stat
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol
 
@@ -12,6 +13,7 @@ from sourdough.company.tasks import parse_stored_owned_paths
 from sourdough.company.validators import CRASH_COST_BASIS_SQL
 from sourdough.domain.errors import InvariantError, NotFoundError, SourdoughError
 from sourdough.domain.policy import evaluate_operating_budget, review_daily_limit_micros
+from sourdough.platform.containment import make_tree_writable_nofollow
 
 if TYPE_CHECKING:
     import pathlib
@@ -67,12 +69,19 @@ class McpSessionRegistry(Protocol):
 
 
 def remove_path_sync(path: pathlib.Path) -> None:
-    """Safely remove a file, symlink, or directory tree without raising OSError."""
-    if path.is_symlink() or (path.exists() and not path.is_dir()):
+    """Safely remove a file, symlink, or directory tree (including read-only review clones)."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         with contextlib.suppress(OSError):
             path.unlink(missing_ok=True)
-    elif path.exists():
-        shutil.rmtree(path, ignore_errors=True)
+        return
+    with contextlib.suppress(OSError):
+        make_tree_writable_nofollow(path)
+    with contextlib.suppress(OSError):
+        shutil.rmtree(path)
 
 
 def clean_dir_children_sync(root: pathlib.Path) -> None:

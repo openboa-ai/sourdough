@@ -16,11 +16,11 @@ from typing import TYPE_CHECKING, Final, Protocol
 
 from sourdough.domain.errors import InvariantError, ValidationError
 from sourdough.domain.types import CostBasis, WorkerSessionRequest, WorkerSessionResult
+from sourdough.platform.containment import ContainerSandboxProvider
 from sourdough.platform.harness_cli import (
     UsageAccumulator,
     build_harness_argv,
     build_worker_env,
-    collect_host_codex_auth_env,
     validate_codex_config_overrides,
     validate_request_fields,
 )
@@ -37,19 +37,17 @@ _MAX_LOG_BYTES: Final[int] = 16 * 1024 * 1024
 _MAX_KILLED_TRACKED: Final[int] = 1024
 
 
-def _ephemeral_session_scrubber(
-    request: WorkerSessionRequest, extra_secrets: Sequence[str] = ()
-) -> SecretScrubber:
-    tokens = [request.mcp_token, *extra_secrets]
+def _ephemeral_session_scrubber(request: WorkerSessionRequest) -> SecretScrubber:
+    tokens = [request.mcp_token]
     if request.llm_proxy_token:
         tokens.append(request.llm_proxy_token)
     return SecretScrubber(tokens)
 
 
 def _session_scrubbers(
-    base: SecretScrubber, request: WorkerSessionRequest, extra_secrets: Sequence[str] = ()
+    base: SecretScrubber, request: WorkerSessionRequest
 ) -> tuple[Callable[[str], str], Callable[[str], str]]:
-    ephemeral = _ephemeral_session_scrubber(request, extra_secrets)
+    ephemeral = _ephemeral_session_scrubber(request)
 
     def _scrub_single(text: str) -> str:
         return base.scrub_text(ephemeral.scrub_text(text))
@@ -175,44 +173,26 @@ class SubprocessHarnessWorker:
         internal_network: str = "none",
         rate_cards: Mapping[str, ModelRate] | None = None,
         codex_config_overrides: Sequence[tuple[str, str]] = (),
-        allow_host_api_keys: bool = False,
-        clear_auth_env_vars: Sequence[str] = (),
-        force_read_only: bool = False,
     ) -> None:
-        """Bind `SecretScrubber`, `SandboxProvider`, rate cards, and optional host overrides."""
+        """Bind `SecretScrubber`, `SandboxProvider`, rate cards, and optional Codex overrides."""
         self._scrubber = scrubber
         self._sandbox = sandbox
         self._internal_network = internal_network
         self._rate_cards = dict(rate_cards) if rate_cards is not None else dict(DEFAULT_MODEL_RATES)
         self._codex_config_overrides = validate_codex_config_overrides(codex_config_overrides)
-        self._allow_host_api_keys = allow_host_api_keys
-        self._clear_auth_env_vars = tuple(clear_auth_env_vars)
-        self._force_read_only = force_read_only
         self._active_procs: dict[str, asyncio.subprocess.Process] = {}
         self._active_containers: dict[str, str] = {}
         self._killed_sessions: collections.OrderedDict[str, None] = collections.OrderedDict()
-
-    def _resolve_host_auth(self, request: WorkerSessionRequest) -> tuple[dict[str, str], list[str]]:
-        if (
-            self._allow_host_api_keys
-            and not self._sandbox.is_oci
-            and request.llm_proxy_url is None
-            and request.harness == "codex"
-        ):
-            return collect_host_codex_auth_env(clear_auth_env_vars=self._clear_auth_env_vars)
-        return {}, []
 
     def _prepare_launch(
         self,
         request: WorkerSessionRequest,
         temp_files: list[pathlib.Path],
         temp_dirs: list[pathlib.Path],
-        host_auth_env: Mapping[str, str],
     ) -> tuple[list[str], dict[str, str], str | None]:
         for_oci = self._sandbox.is_oci
         extra_cfg_env: dict[str, str] = {}
         ro_mounts: list[tuple[pathlib.Path, str]] = []
-        has_api_key = any(k in host_auth_env for k in ("OPENAI_API_KEY", "CODEX_API_KEY"))
         cli_argv = build_harness_argv(
             request,
             for_oci=for_oci,
@@ -221,14 +201,10 @@ class SubprocessHarnessWorker:
             temp_dirs=temp_dirs,
             ro_mounts_out=ro_mounts,
             codex_config_overrides=self._codex_config_overrides,
-            allow_host_auth_override=(False if has_api_key else None),
         )
         worker_env = build_worker_env(request, for_oci=for_oci)
-        if host_auth_env:
-            worker_env.update(host_auth_env)
-            worker_env["SOURDOUGH_MCP_TOKEN"] = request.mcp_token
         worker_env.update(extra_cfg_env)
-        writable = (not self._force_read_only) and request.mode in {"standard", "blind_research"}
+        writable = request.mode in {"standard", "blind_research"}
         return self._sandbox.prepare_worker_launch(
             session_id=request.session_id,
             work_dir=pathlib.Path(request.clone_dir),
@@ -268,11 +244,31 @@ class SubprocessHarnessWorker:
             )
         return None
 
+    async def _spawn_worker_process(
+        self, argv: Sequence[str], *, cwd: str, env: Mapping[str, str]
+    ) -> asyncio.subprocess.Process:
+        creds = (
+            self._sandbox.subprocess_user_group
+            if isinstance(self._sandbox, ContainerSandboxProvider)
+            else None
+        )
+        return await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=cwd,
+            env=dict(env),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True,
+            user=creds[0] if creds is not None else None,
+            group=creds[1] if creds is not None else None,
+            extra_groups=[] if creds is not None else None,
+        )
+
     async def run_session(self, request: WorkerSessionRequest) -> WorkerSessionResult:
         """Spawn native harness with stdin prompt, stream scrubbed logs, enforce timeout & reap."""
         validate_request_fields(request)
-        host_auth_env, host_auth_secrets = self._resolve_host_auth(request)
-        scrub, stream_scrub = _session_scrubbers(self._scrubber, request, host_auth_secrets)
+        scrub, stream_scrub = _session_scrubbers(self._scrubber, request)
         if (pre := await self._verify_and_check_prestart_kill(request.session_id)) is not None:
             return pre
         temp_files: list[pathlib.Path] = []
@@ -289,20 +285,10 @@ class SubprocessHarnessWorker:
         killed = False
         terminated = False
         try:
-            argv, proc_env, cname = self._prepare_launch(
-                request, temp_files, temp_dirs, host_auth_env
-            )
+            argv, proc_env, cname = self._prepare_launch(request, temp_files, temp_dirs)
             log_fd = _open_log_0600(pathlib.Path(request.log_path))
             with os.fdopen(log_fd, "w", encoding="utf-8") as log_fh:
-                proc = await asyncio.create_subprocess_exec(
-                    *argv,
-                    cwd=request.clone_dir,
-                    env=proc_env,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.STDOUT,
-                    start_new_session=True,
-                )
+                proc = await self._spawn_worker_process(argv, cwd=request.clone_dir, env=proc_env)
                 self._active_procs[request.session_id] = proc
                 if cname is not None:
                     self._active_containers[request.session_id] = cname

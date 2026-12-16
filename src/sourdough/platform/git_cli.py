@@ -360,7 +360,8 @@ class GitWorkspace:
     def _new_staging_dir(self, prefix: str) -> pathlib.Path:
         self._staging_root.mkdir(parents=True, exist_ok=True)
         target = self._staging_root / f"{prefix}-{uuid.uuid4().hex[:12]}"
-        target.mkdir(parents=True, exist_ok=False)
+        target.mkdir(mode=0o700, parents=True, exist_ok=False)
+        target.chmod(0o700)
         return target
 
     def _clone_bare_at(self, dest: pathlib.Path, sha: str) -> None:

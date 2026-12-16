@@ -1,15 +1,18 @@
-"""Swappable `SandboxProvider` adapters (`OciSandboxProvider` and `HostOsSandboxProvider`)."""
+"""Swappable `SandboxProvider` adapters (`Oci`, `HostOs`, and `Container`)."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import grp
 import os
 import pathlib
 import posixpath
+import pwd
 import re
 import shutil
 import signal
+import stat
 import sys
 import time
 import uuid
@@ -19,7 +22,7 @@ from sourdough.domain.errors import ForbiddenError, InvariantError, ValidationEr
 from sourdough.domain.types import SandboxCommandResult
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
 _MAX_OUTPUT_BYTES: Final[int] = 128 * 1024
 _DEFAULT_OCI_IMAGE: Final[str] = "sourdough-agent:local"
@@ -340,6 +343,8 @@ async def _exec_bounded(
     timeout_seconds: int,
     on_timeout_kill: Sequence[str] | None = None,
     kill_env: Mapping[str, str] | None = None,
+    user: int | None = None,
+    group: int | None = None,
 ) -> SandboxCommandResult:
     if (
         isinstance(timeout_seconds, bool)
@@ -348,6 +353,7 @@ async def _exec_bounded(
     ):
         raise ValidationError("invalid_timeout", "timeout_seconds must be a positive integer.")
     started = time.monotonic()
+    drop_creds = user is not None and group is not None
     proc = await asyncio.create_subprocess_exec(
         *argv,
         cwd=str(cwd),
@@ -355,6 +361,9 @@ async def _exec_bounded(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
+        user=user if drop_creds else None,
+        group=group if drop_creds else None,
+        extra_groups=[] if drop_creds else None,
     )
     limit = _MAX_OUTPUT_BYTES + 1
     out_buf, err_buf = bytearray(), bytearray()
@@ -656,6 +665,27 @@ class OciSandboxProvider:
         return len(ids)
 
 
+def _validate_non_overlapping_paths(
+    company_dir: pathlib.Path, paths: Sequence[pathlib.Path], *, code: str, label: str
+) -> list[pathlib.Path]:
+    safe: list[pathlib.Path] = []
+    for raw_p in paths:
+        p = raw_p.resolve()
+        if p == company_dir or company_dir.is_relative_to(p) or p.is_relative_to(company_dir):
+            raise ForbiddenError(code, f"{label} cannot overlap with company_dir.")
+        safe.append(p)
+    return safe
+
+
+def _validate_work_dir(company_dir: pathlib.Path, work_dir: pathlib.Path) -> pathlib.Path:
+    if not company_dir.is_dir():
+        raise InvariantError("company_dir_missing", "Company directory must exist for sandbox.")
+    resolved = work_dir.resolve()
+    if resolved == company_dir or company_dir.is_relative_to(resolved):
+        raise ForbiddenError("invalid_work_dir", "work_dir cannot equal or enclose company_dir.")
+    return resolved
+
+
 class HostOsSandboxProvider:
     """Local-dev OS `SandboxProvider` (`sandbox-exec` / `bwrap`); hard-rejected in production."""
 
@@ -677,21 +707,6 @@ class HostOsSandboxProvider:
                 raise InvariantError("os_sandbox_missing", "Linux bwrap binary not found.")
             self._backend, self._bin = "bwrap", found
 
-    def _validate_extra_paths(
-        self, paths: Sequence[pathlib.Path], *, code: str, label: str
-    ) -> list[pathlib.Path]:
-        safe: list[pathlib.Path] = []
-        for raw_p in paths:
-            p = raw_p.resolve()
-            if (
-                p == self._company_dir
-                or self._company_dir.is_relative_to(p)
-                or p.is_relative_to(self._company_dir)
-            ):
-                raise ForbiddenError(code, f"{label} cannot overlap with company_dir.")
-            safe.append(p)
-        return safe
-
     def wrap_command(
         self,
         *,
@@ -704,18 +719,12 @@ class HostOsSandboxProvider:
     ) -> list[str]:
         """Wrap `command` inside OS containment denying `<company_dir>`."""
         cmd = _clean_argv(command)
-        if not self._company_dir.is_dir():
-            raise InvariantError("company_dir_missing", "Company directory must exist for sandbox.")
-        resolved = work_dir.resolve()
-        if resolved == self._company_dir or self._company_dir.is_relative_to(resolved):
-            raise ForbiddenError(
-                "invalid_work_dir", "work_dir cannot equal or enclose company_dir."
-            )
-        safe_ro = self._validate_extra_paths(
-            extra_ro_paths, code="invalid_ro_path", label="extra_ro_paths"
+        resolved = _validate_work_dir(self._company_dir, work_dir)
+        safe_ro = _validate_non_overlapping_paths(
+            self._company_dir, extra_ro_paths, code="invalid_ro_path", label="extra_ro_paths"
         )
-        safe_rw = self._validate_extra_paths(
-            extra_rw_paths, code="invalid_rw_path", label="extra_rw_paths"
+        safe_rw = _validate_non_overlapping_paths(
+            self._company_dir, extra_rw_paths, code="invalid_rw_path", label="extra_rw_paths"
         )
         if self._backend == "sandbox-exec":
             profile = _build_macos_sbpl(
@@ -822,4 +831,347 @@ class HostOsSandboxProvider:
 
     async def reap_orphans(self) -> int:
         """No-op orphan reaper for process-group-managed host OS sandboxes."""
+        return 0
+
+
+def _resolve_worker_identity(worker_user: str) -> tuple[int, int, str, str]:
+    """Resolve non-root `user[:group]` spec via POSIX passwd/group into `(uid, gid, name, home)`."""
+    spec = _validate_oci_user(worker_user.strip())
+    user_part, sep, group_part = spec.partition(":")
+    try:
+        pw = pwd.getpwuid(int(user_part)) if user_part.isdigit() else pwd.getpwnam(user_part)
+    except KeyError as exc:
+        raise ValidationError("invalid_worker_user", f"Unknown worker user: {user_part!r}") from exc
+    if pw.pw_uid == 0:
+        raise ForbiddenError("worker_user_root_forbidden", "worker_user must be a non-root UID.")
+    if sep:
+        try:
+            gr = grp.getgrgid(int(group_part)) if group_part.isdigit() else grp.getgrnam(group_part)
+        except KeyError as exc:
+            raise ValidationError(
+                "invalid_worker_user", f"Unknown worker group: {group_part!r}"
+            ) from exc
+        gid = gr.gr_gid
+    else:
+        gid = pw.pw_gid
+    if gid == 0:
+        raise ForbiddenError("worker_user_root_forbidden", "worker_user group must be non-root.")
+    return pw.pw_uid, gid, pw.pw_name, pw.pw_dir
+
+
+_DIR_OPEN_FLAGS: Final[int] = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_FILE_OPEN_FLAGS: Final[int] = (
+    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+)
+
+
+def _walk_dirfd_nofollow(
+    dfd: int,
+    *,
+    on_dir: Callable[[int], None],
+    on_entry: Callable[[int, str, os.stat_result], None] | None = None,
+    top_down: bool = False,
+    unlock_on_eacces: bool = False,
+) -> None:
+    if top_down:
+        on_dir(dfd)
+    for name in os.listdir(dfd):
+        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        if stat.S_ISLNK(st.st_mode):
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            try:
+                child_fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=dfd)
+            except PermissionError:
+                if not unlock_on_eacces:
+                    raise
+                os.chmod(name, 0o700, dir_fd=dfd)
+                child_fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=dfd)
+            try:
+                _walk_dirfd_nofollow(
+                    child_fd,
+                    on_dir=on_dir,
+                    on_entry=on_entry,
+                    top_down=top_down,
+                    unlock_on_eacces=unlock_on_eacces,
+                )
+            finally:
+                os.close(child_fd)
+        elif on_entry is not None:
+            on_entry(dfd, name, st)
+    if not top_down:
+        on_dir(dfd)
+
+
+def make_tree_writable_nofollow(root: pathlib.Path) -> None:
+    """Restore owner `0700` strictly on non-symlink directories inside `root` via `dir_fd`."""
+    dfd = os.open(str(root), _DIR_OPEN_FLAGS)
+    try:
+        _walk_dirfd_nofollow(
+            dfd,
+            on_dir=lambda fd: os.fchmod(fd, 0o700),
+            top_down=True,
+            unlock_on_eacces=True,
+        )
+    finally:
+        os.close(dfd)
+
+
+def _chown_tree_nofollow(
+    root: pathlib.Path, uid: int, gid: int, *, root_mode: int | None = None
+) -> None:
+    try:
+        st = root.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        return
+    if stat.S_ISDIR(st.st_mode):
+        dfd = os.open(str(root), _DIR_OPEN_FLAGS)
+
+        def _chown_dir(fd: int) -> None:
+            if fd == dfd and root_mode is not None:
+                os.fchmod(fd, root_mode)
+            os.fchown(fd, uid, gid)
+
+        def _chown_entry(pfd: int, name: str, _st: os.stat_result) -> None:
+            os.chown(name, uid, gid, dir_fd=pfd, follow_symlinks=False)
+
+        try:
+            _walk_dirfd_nofollow(dfd, on_dir=_chown_dir, on_entry=_chown_entry)
+        finally:
+            os.close(dfd)
+        return
+    fd = os.open(str(root), _FILE_OPEN_FLAGS)
+    try:
+        if root_mode is not None:
+            os.fchmod(fd, root_mode)
+        os.fchown(fd, uid, gid)
+    finally:
+        os.close(fd)
+
+
+def _set_file_ro_dirfd(pfd: int, name: str, st: os.stat_result) -> None:
+    if not stat.S_ISREG(st.st_mode):
+        return
+    ffd = os.open(name, _FILE_OPEN_FLAGS, dir_fd=pfd)
+    try:
+        fst = os.fstat(ffd)
+        if stat.S_ISREG(fst.st_mode):
+            os.fchmod(ffd, 0o555 if (fst.st_mode & 0o111) else 0o444)
+    finally:
+        os.close(ffd)
+
+
+def _set_tree_readonly_nofollow(root: pathlib.Path) -> None:
+    try:
+        st = root.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        return
+    if stat.S_ISDIR(st.st_mode):
+        dfd = os.open(str(root), _DIR_OPEN_FLAGS)
+        try:
+            _walk_dirfd_nofollow(
+                dfd, on_dir=lambda fd: os.fchmod(fd, 0o555), on_entry=_set_file_ro_dirfd
+            )
+        finally:
+            os.close(dfd)
+    elif stat.S_ISREG(st.st_mode):
+        fd = os.open(str(root), _FILE_OPEN_FLAGS)
+        try:
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                os.fchmod(fd, 0o444)
+        finally:
+            os.close(fd)
+
+
+def _chmod_and_chown_ro_file(path: pathlib.Path, uid: int, gid: int) -> None:
+    try:
+        fd = os.open(str(path), _FILE_OPEN_FLAGS)
+    except OSError:
+        return
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise ForbiddenError("unsafe_ro_mount", f"Refusing unsafe read-only mount: {path}")
+        os.fchmod(fd, 0o400)
+        os.fchown(fd, uid, gid)
+    finally:
+        os.close(fd)
+
+
+class ContainerSandboxProvider:
+    """In-container `SandboxProvider` using POSIX UID/GID privilege drop and process groups.
+
+    Designed for running Sourdough inside an already-isolated non-production Linux container
+    where nested user/mount namespaces (`bwrap` / Docker-in-Docker) are unavailable.
+    Hard-rejected in `ENV=production` (use `OciSandboxProvider` in production).
+    """
+
+    def __init__(
+        self,
+        *,
+        company_dir: pathlib.Path,
+        is_production: bool,
+        worker_user: str | None = None,
+    ) -> None:
+        """Fail closed in production and validate optional non-root worker privilege drop."""
+        if is_production:
+            raise ForbiddenError(
+                "container_sandbox_forbidden_in_production",
+                "ContainerSandboxProvider is forbidden when ENV=production; "
+                "use OciSandboxProvider.",
+            )
+        self._company_dir = company_dir.resolve()
+        self._worker_uid: int | None = None
+        self._worker_gid: int | None = None
+        self._worker_name: str | None = None
+        self._worker_home: str | None = None
+        if worker_user is not None:
+            uid, gid, name, home = _resolve_worker_identity(worker_user)
+            if (uid != os.geteuid() or gid != os.getegid()) and os.geteuid() != 0:
+                raise ForbiddenError(
+                    "container_worker_user_requires_root",
+                    "Dropping to a different --worker-user requires running sourdough as root.",
+                )
+            self._worker_uid = uid
+            self._worker_gid = gid
+            self._worker_name = name
+            self._worker_home = home
+
+    @property
+    def is_oci(self) -> bool:
+        """Return False (`ContainerSandboxProvider` runs local in-container subprocesses)."""
+        return False
+
+    @property
+    def subprocess_user_group(self) -> tuple[int, int] | None:
+        """Return `(uid, gid)` when privilege drop is active, else `None`."""
+        if self._worker_uid is None or self._worker_gid is None:
+            return None
+        if self._worker_uid == os.geteuid() and self._worker_gid == os.getegid():
+            return None
+        return (self._worker_uid, self._worker_gid)
+
+    def _harden_company_dir(self) -> None:
+        if self.subprocess_user_group is None or not self._company_dir.is_dir():
+            return
+        self._company_dir.chmod(0o711)
+        for child in self._company_dir.iterdir():
+            if child.is_symlink():
+                continue
+            if child.name in {"clones", "staging"} and child.is_dir():
+                child.chmod(0o711)
+            elif child.is_dir():
+                child.chmod(0o700)
+            elif child.is_file():
+                child.chmod(0o600)
+
+    def _apply_worker_permissions(
+        self,
+        *,
+        resolved: pathlib.Path,
+        writable: bool,
+        safe_ro: Sequence[pathlib.Path],
+        safe_rw: Sequence[pathlib.Path],
+        env: dict[str, str],
+    ) -> None:
+        creds = self.subprocess_user_group
+        if creds is None:
+            if not writable:
+                _set_tree_readonly_nofollow(resolved)
+            return
+        uid, gid = creds
+        if writable:
+            _chown_tree_nofollow(resolved, uid, gid, root_mode=0o700)
+        else:
+            _set_tree_readonly_nofollow(resolved)
+        for rw_path in safe_rw:
+            _chown_tree_nofollow(rw_path, uid, gid)
+        for ro_path in safe_ro:
+            _chmod_and_chown_ro_file(ro_path, uid, gid)
+        if self._worker_home:
+            env["HOME"] = self._worker_home
+        if self._worker_name:
+            env["USER"] = self._worker_name
+
+    def prepare_worker_launch(
+        self,
+        *,
+        session_id: str,
+        work_dir: pathlib.Path,
+        command: Sequence[str],
+        worker_env: Mapping[str, str],
+        writable: bool,
+        internal_network: str = "none",
+        extra_ro_mounts: Sequence[tuple[pathlib.Path, str]] = (),
+        extra_rw_paths: Sequence[pathlib.Path] = (),
+    ) -> tuple[list[str], dict[str, str], str | None]:
+        """Prepare in-container worker launch with POSIX isolation and optional UID/GID drop."""
+        _ = (session_id, internal_network)
+        cmd = _clean_argv(command)
+        resolved = _validate_work_dir(self._company_dir, work_dir)
+        safe_ro = _validate_non_overlapping_paths(
+            self._company_dir,
+            tuple(src for src, _ in extra_ro_mounts),
+            code="invalid_ro_path",
+            label="extra_ro_mounts",
+        )
+        safe_rw = _validate_non_overlapping_paths(
+            self._company_dir, extra_rw_paths, code="invalid_rw_path", label="extra_rw_paths"
+        )
+        self._harden_company_dir()
+        env = dict(worker_env)
+        self._apply_worker_permissions(
+            resolved=resolved, writable=writable, safe_ro=safe_ro, safe_rw=safe_rw, env=env
+        )
+        return cmd, env, None
+
+    async def kill_worker(self, sandbox_id: str) -> None:
+        """No-op for in-container workers terminated via process-group `SIGKILL`."""
+        _ = sandbox_id
+
+    async def verify_network(self, internal_network: str) -> None:
+        """No-op for in-container sandboxes where outer container enforces network boundary."""
+        _ = internal_network
+
+    async def run_airgapped_command(
+        self,
+        *,
+        work_dir: pathlib.Path,
+        command: Sequence[str],
+        timeout_seconds: int,
+        env: Mapping[str, str] | None = None,
+    ) -> SandboxCommandResult:
+        """Execute one standing check in-container with clean env and optional UID/GID drop."""
+        cmd = _clean_argv(command)
+        resolved = _validate_work_dir(self._company_dir, work_dir)
+        self._harden_company_dir()
+        creds = self.subprocess_user_group
+        proc_env = _clean_env(env)
+        user_arg, group_arg = creds if creds is not None else (None, None)
+        if user_arg is not None and group_arg is not None:
+            _chown_tree_nofollow(resolved, user_arg, group_arg)
+            if self._worker_home:
+                proc_env["HOME"] = self._worker_home
+            if self._worker_name:
+                proc_env["USER"] = self._worker_name
+        return await _exec_bounded(
+            cmd,
+            cwd=resolved,
+            env=proc_env,
+            timeout_seconds=timeout_seconds,
+            user=user_arg,
+            group=group_arg,
+        )
+
+    async def reap_orphans(self) -> int:
+        """No-op orphan reaper for process-group-managed in-container sandboxes."""
         return 0

@@ -16,7 +16,12 @@ import httpx
 
 from sourdough.domain.errors import SourdoughError, ValidationError
 from sourdough.platform.host_files import read_host_token
-from sourdough.server import SandboxMode, add_server_run_args, serve_company
+from sourdough.server import (
+    add_server_run_args,
+    coerce_sandbox_mode,
+    parse_codex_config_flags,
+    serve_company,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -89,6 +94,10 @@ def _build_parser() -> argparse.ArgumentParser:
     init.add_argument("--checks", type=pathlib.Path, default=None)
 
     sub.add_parser("briefing", help="Fetch $0-LLM Briefing & Presence.")
+    pol = sub.add_parser("policy", help="Manage company autonomy policy.")
+    pol_sub = pol.add_subparsers(dest="subcmd", required=True)
+    pol_set = pol_sub.add_parser("set", help="Replace company policy from a JSON file.")
+    pol_set.add_argument("policy_file", type=pathlib.Path)
     pause = sub.add_parser("pause", help="Engage serialized 0ms company kill switch.")
     pause.add_argument("--reason", default="Founder paused via CLI")
     sub.add_parser("resume", help="Resume paused company.")
@@ -106,6 +115,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ag_add.add_argument("--model", required=True)
     ag_add.add_argument("--role-summary", default="")
     ag_add.add_argument("--writable", action="append", default=[])
+    ag_add.add_argument("--allow-connector", action="append", default=None)
     ag_add.add_argument("--daily-budget-micros", type=int, default=None)
 
     tk = sub.add_parser("task", help="Manage company tasks.")
@@ -164,6 +174,8 @@ def _build_parser() -> argparse.ArgumentParser:
     cn_add.add_argument("--allow-host", action="append", required=True)
     cn_add.add_argument("--allow-method", action="append", default=[])
     cn_add.add_argument("--allow-path", action="append", default=[])
+    cn_add.add_argument("--allow-tool", action="append", default=[])
+    cn_add.add_argument("--operation-rules", type=pathlib.Path, default=None)
     cn_add.add_argument("--secret-id", default=None)
     return p
 
@@ -180,6 +192,17 @@ def _dispatch_core(ns: argparse.Namespace) -> object:
         )
     if ns.cmd == "briefing":
         return _api_request(company_dir=cdir, port=port, method="GET", path="/api/v1/briefing")
+    if ns.cmd == "policy":
+        parsed = json.loads(ns.policy_file.read_text(encoding="utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValidationError("invalid_policy", "Policy JSON file must contain a JSON object.")
+        return _api_request(
+            company_dir=cdir,
+            port=port,
+            method="PUT",
+            path="/api/v1/company/policy",
+            payload=parsed,
+        )
     if ns.cmd == "pause":
         return _api_request(
             company_dir=cdir,
@@ -257,6 +280,8 @@ def _dispatch_agent_or_proposal(ns: argparse.Namespace) -> object:
             "role_summary": ns.role_summary,
             "writable_path_globs": list(ns.writable),
         }
+        if ns.allow_connector is not None:
+            body["allowed_connectors"] = list(ns.allow_connector)
         if ns.daily_budget_micros is not None:
             body["daily_budget_micros"] = ns.daily_budget_micros
         return _api_request(
@@ -280,27 +305,30 @@ def _dispatch_agent_or_proposal(ns: argparse.Namespace) -> object:
     )
 
 
-def _dispatch_secret_or_connector(ns: argparse.Namespace) -> object:
+def _dispatch_secret(ns: argparse.Namespace) -> object:
     cdir, port = ns.company_dir, ns.port
-    if ns.cmd == "secret":
-        if ns.subcmd == "list":
-            return _api_request(company_dir=cdir, port=port, method="GET", path="/api/v1/secrets")
-        if ns.subcmd == "revoke":
-            sid = _safe_path_seg(ns.secret_id, "secret_id")
-            return _api_request(
-                company_dir=cdir,
-                port=port,
-                method="POST",
-                path=f"/api/v1/secrets/{sid}/revoke",
-            )
-        plaintext = sys.stdin.read().rstrip("\r\n")
+    if ns.subcmd == "list":
+        return _api_request(company_dir=cdir, port=port, method="GET", path="/api/v1/secrets")
+    if ns.subcmd == "revoke":
+        sid = _safe_path_seg(ns.secret_id, "secret_id")
         return _api_request(
             company_dir=cdir,
             port=port,
             method="POST",
-            path="/api/v1/secrets",
-            payload={"slug": ns.slug, "scope": ns.scope, "plaintext": plaintext},
+            path=f"/api/v1/secrets/{sid}/revoke",
         )
+    plaintext = sys.stdin.read().rstrip("\r\n")
+    return _api_request(
+        company_dir=cdir,
+        port=port,
+        method="POST",
+        path="/api/v1/secrets",
+        payload={"slug": ns.slug, "scope": ns.scope, "plaintext": plaintext},
+    )
+
+
+def _dispatch_connector(ns: argparse.Namespace) -> object:
+    cdir, port = ns.company_dir, ns.port
     if ns.subcmd == "list":
         return _api_request(company_dir=cdir, port=port, method="GET", path="/api/v1/connectors")
     body: dict[str, object] = {
@@ -313,6 +341,15 @@ def _dispatch_secret_or_connector(ns: argparse.Namespace) -> object:
         body["allowed_methods"] = list(ns.allow_method)
     if ns.allow_path:
         body["allowed_paths"] = list(ns.allow_path)
+    if ns.allow_tool:
+        body["allowed_tools"] = list(ns.allow_tool)
+    if ns.operation_rules is not None:
+        rules = json.loads(ns.operation_rules.read_text(encoding="utf-8"))
+        if not isinstance(rules, list):
+            raise ValidationError(
+                "invalid_connector_rule", "Operation rules file must contain a JSON array."
+            )
+        body["operation_rules"] = rules
     if ns.secret_id:
         body["secret_id"] = ns.secret_id
     return _api_request(
@@ -327,9 +364,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         ns.company_dir = _resolve_company_dir(ns.company_dir)
         ns.port = _resolve_port(ns.port, allow_zero=(ns.cmd == "up"))
         if ns.cmd == "up":
-            mode: SandboxMode = (
-                "oci" if ns.sandbox == "oci" else ("host" if ns.sandbox == "host" else "auto")
-            )
+            mode = coerce_sandbox_mode(str(ns.sandbox))
+            overrides = parse_codex_config_flags(list(ns.codex_config))
             asyncio.run(
                 serve_company(
                     ns.company_dir,
@@ -339,19 +375,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                     sandbox_mode=mode,
                     oci_image=ns.oci_image,
                     oci_internal_network=ns.oci_network,
+                    worker_user=ns.worker_user,
                     allow_dev_loopback=bool(ns.allow_dev_loopback),
+                    codex_config_overrides=overrides,
                     log_level=str(ns.log_level),
                 )
             )
             return 0
-        if ns.cmd in {"init", "briefing", "pause", "resume", "audit"}:
+        if ns.cmd in {"init", "briefing", "policy", "pause", "resume", "audit"}:
             out = _dispatch_core(ns)
         elif ns.cmd == "task":
             out = _dispatch_task(ns)
         elif ns.cmd in {"agent", "proposal"}:
             out = _dispatch_agent_or_proposal(ns)
+        elif ns.cmd == "secret":
+            out = _dispatch_secret(ns)
         else:
-            out = _dispatch_secret_or_connector(ns)
+            out = _dispatch_connector(ns)
     except (SourdoughError, RuntimeError, OSError, httpx.HTTPError, ValueError) as exc:
         sys.stderr.write(f"sourdough error: {exc}\n")
         return 1

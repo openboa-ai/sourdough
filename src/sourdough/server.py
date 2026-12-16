@@ -30,10 +30,15 @@ from sourdough.company.scheduler import Scheduler
 from sourdough.domain.clock import Clock, SystemClock
 from sourdough.domain.errors import ForbiddenError, ValidationError
 from sourdough.domain.ids import Uuid7IdGenerator
-from sourdough.platform.containment import HostOsSandboxProvider, OciSandboxProvider
+from sourdough.platform.containment import (
+    ContainerSandboxProvider,
+    HostOsSandboxProvider,
+    OciSandboxProvider,
+)
 from sourdough.platform.db import CompanyDatabase
 from sourdough.platform.egress import OutboundGateway
 from sourdough.platform.git_cli import GitWorkspace
+from sourdough.platform.harness_cli import validate_codex_config_overrides
 from sourdough.platform.host_files import ensure_host_token
 from sourdough.platform.llm_codec import DEFAULT_MODEL_RATES, ProxyUsage
 from sourdough.platform.llm_proxy import LlmBudgetProxy
@@ -41,14 +46,14 @@ from sourdough.platform.secrets import LocalAesGcmSecretStore, SecretScrubber
 from sourdough.platform.workers import ScriptedHandler, ScriptedWorker, SubprocessHarnessWorker
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from fastapi import FastAPI
 
     from sourdough.domain.ports import SandboxProvider, WorkerPort
     from sourdough.domain.types import HarnessKind, WorkerSessionRequest, WorkerSessionResult
 
-SandboxMode = Literal["auto", "oci", "host"]
+SandboxMode = Literal["auto", "oci", "host", "container"]
 
 
 @dataclass(slots=True)
@@ -132,13 +137,53 @@ def _validate_worker_host(host: str, *, require_non_loopback: bool = False) -> s
     return str(ip)
 
 
+def coerce_sandbox_mode(raw: str) -> SandboxMode:
+    """Validate and narrow CLI sandbox mode token into `SandboxMode`."""
+    if raw == "oci":
+        return "oci"
+    if raw == "host":
+        return "host"
+    if raw == "container":
+        return "container"
+    if raw == "auto":
+        return "auto"
+    raise ValidationError("invalid_sandbox_mode", f"Unsupported sandbox mode: {raw!r}")
+
+
+def parse_codex_config_flags(raw_items: Sequence[str]) -> tuple[tuple[str, str], ...]:
+    """Parse repeatable `--codex-config key=json_value` CLI flags and validate allowlist."""
+    pairs: list[tuple[str, str]] = []
+    for item in raw_items:
+        key, sep, raw_val = item.partition("=")
+        clean_key = key.strip()
+        if not sep or not clean_key:
+            raise ValidationError(
+                "invalid_codex_override",
+                f"--codex-config entries must use key=json_value format: {item!r}",
+            )
+        pairs.append((clean_key, raw_val.strip()))
+    return validate_codex_config_overrides(pairs)
+
+
 def _resolve_sandbox(
     *,
     company_dir: pathlib.Path,
     sandbox_mode: SandboxMode,
     is_production: bool,
     oci_image: str,
+    worker_user: str | None = None,
 ) -> SandboxProvider:
+    if worker_user is not None and sandbox_mode != "container":
+        raise ValidationError(
+            "invalid_worker_user",
+            "--worker-user is only valid when --sandbox container is selected.",
+        )
+    if sandbox_mode == "container":
+        return ContainerSandboxProvider(
+            company_dir=company_dir,
+            is_production=is_production,
+            worker_user=worker_user,
+        )
     if sandbox_mode == "host" and is_production:
         raise ForbiddenError(
             "production_sandbox_required",
@@ -167,8 +212,10 @@ def build_runtime(
     sandbox_mode: SandboxMode = "auto",
     oci_image: str = "sourdough-agent:local",
     oci_internal_network: str = "sourdough-internal",
+    worker_user: str | None = None,
     production: bool = False,
     allow_dev_loopback: bool = False,
+    codex_config_overrides: Sequence[tuple[str, str]] = (),
     tick_interval_seconds: float = 0.5,
     clock: Clock | None = None,
     scripted_handler: ScriptedHandler | None = None,
@@ -181,6 +228,7 @@ def build_runtime(
         sandbox_mode=sandbox_mode,
         is_production=is_prod,
         oci_image=oci_image,
+        worker_user=worker_user,
     )
     if sandbox.is_oci:
         w_hostname = (urllib.parse.urlsplit(worker_url).hostname or "").strip().lower()
@@ -236,6 +284,7 @@ def build_runtime(
             scrubber=scrubber,
             sandbox=sandbox,
             internal_network=oci_internal_network,
+            codex_config_overrides=codex_config_overrides,
         )
         script_worker = ScriptedWorker(
             scripted_handler if scripted_handler is not None else _disabled_scripted,
@@ -340,8 +389,10 @@ async def serve_company(
     sandbox_mode: SandboxMode = "auto",
     oci_image: str = "sourdough-agent:local",
     oci_internal_network: str = "sourdough-internal",
+    worker_user: str | None = None,
     production: bool = False,
     allow_dev_loopback: bool = False,
+    codex_config_overrides: Sequence[tuple[str, str]] = (),
     log_level: str = "warning",
 ) -> None:
     """Bind Control (`127.0.0.1`) & Worker sockets, run `start == recover`, and serve until stop."""
@@ -367,8 +418,10 @@ async def serve_company(
             sandbox_mode=sandbox_mode,
             oci_image=oci_image,
             oci_internal_network=oci_internal_network,
+            worker_user=worker_user,
             production=production,
             allow_dev_loopback=allow_dev_loopback,
+            codex_config_overrides=codex_config_overrides,
         )
         await runtime.scheduler.recover_on_startup()
         ctrl_sock.listen(128)
@@ -428,10 +481,12 @@ def add_server_run_args(parser: argparse.ArgumentParser) -> None:
     """Attach shared runtime listener & sandbox flags for `sourdough-server` and `sourdough up`."""
     parser.add_argument("--worker-host", default="127.0.0.1")
     parser.add_argument("--worker-port", type=int, default=4311)
-    parser.add_argument("--sandbox", choices=("auto", "oci", "host"), default="auto")
+    parser.add_argument("--sandbox", choices=("auto", "oci", "host", "container"), default="auto")
+    parser.add_argument("--worker-user", default=None)
     parser.add_argument("--oci-image", default="sourdough-agent:local")
     parser.add_argument("--oci-network", default="sourdough-internal")
     parser.add_argument("--allow-dev-loopback", action="store_true")
+    parser.add_argument("--codex-config", action="append", default=[])
     parser.add_argument("--log-level", default="warning")
 
 
@@ -448,9 +503,8 @@ def _parse_server_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> None:
     """CLI entrypoint for `sourdough-server`."""
     ns = _parse_server_args(argv)
-    mode: SandboxMode = (
-        "oci" if ns.sandbox == "oci" else ("host" if ns.sandbox == "host" else "auto")
-    )
+    mode = coerce_sandbox_mode(str(ns.sandbox))
+    overrides = parse_codex_config_flags(list(ns.codex_config))
     asyncio.run(
         serve_company(
             ns.company_dir,
@@ -460,7 +514,9 @@ def main(argv: list[str] | None = None) -> None:
             sandbox_mode=mode,
             oci_image=ns.oci_image,
             oci_internal_network=ns.oci_network,
+            worker_user=ns.worker_user,
             allow_dev_loopback=bool(ns.allow_dev_loopback),
+            codex_config_overrides=overrides,
             log_level=str(ns.log_level),
         )
     )
@@ -471,7 +527,9 @@ __all__ = (
     "SourdoughRuntime",
     "add_server_run_args",
     "build_runtime",
+    "coerce_sandbox_mode",
     "main",
+    "parse_codex_config_flags",
     "serve_company",
 )
 
