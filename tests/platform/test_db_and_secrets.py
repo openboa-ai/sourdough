@@ -689,7 +689,14 @@ def test_sqlite_v3_to_v4_migration_adds_supersedes_proposal_dedup_and_review_bud
                 json.dumps({"reviewed_sha": sha_s, "outcome": "changes_requested"}),
                 t1,
                 t3,
-                json.dumps({"reviewed_sha": sha_s, "outcome": "approved"}),
+                json.dumps(
+                    {
+                        "reviewed_sha": sha_s,
+                        "outcome": "approved",
+                        "verdict_seq": 999999,
+                        "verdict_recorded_at": "2099-01-01T00:00:00.000000Z",
+                    }
+                ),
                 t2,
                 t2,
             ),

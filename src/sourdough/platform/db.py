@@ -286,8 +286,7 @@ class CompanyDatabase:
             "  LEFT JOIN tasks rt ON rt.task_id = f.task_id "
             "  WHERE json_type(f.evidence_json) = 'object' "
             "    AND json_extract(f.evidence_json, '$.outcome') "
-            "      IN ('approved', 'changes_requested') "
-            "    AND json_extract(f.evidence_json, '$.verdict_seq') IS NULL"
+            "      IN ('approved', 'changes_requested')"
             ") AS legacy "
             "WHERE findings.finding_id = legacy.finding_id;"
         )
