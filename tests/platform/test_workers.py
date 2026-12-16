@@ -884,7 +884,14 @@ async def test_subprocess_worker_codex_overrides_host_api_keys_and_force_read_on
         clear_auth_env_vars=("OPENAI_API_KEY",)
     )
     assert "OPENAI_API_KEY" not in cleared_env
+    assert cleared_env["OPENAI_BASE_URL"] == "https://proxy.example/v1"
     assert cleared_secrets == []
+    cleared_url_env, cleared_url_secrets = collect_host_codex_auth_env(
+        clear_auth_env_vars=("OPENAI_BASE_URL",)
+    )
+    assert cleared_url_env["OPENAI_API_KEY"] == "sk-platform-test-key"
+    assert "OPENAI_BASE_URL" not in cleared_url_env
+    assert cleared_url_secrets == ["sk-platform-test-key"]
 
     company_dir = tmp_path / "company"
     company_dir.mkdir()

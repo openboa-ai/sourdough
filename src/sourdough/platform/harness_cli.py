@@ -647,7 +647,9 @@ def collect_host_codex_auth_env(
             raise ValidationError("invalid_env", f"Invalid control char in {key}.")
         auth_env[key] = val
         secrets_out.append(val)
-    if base_url := os.environ.get("OPENAI_BASE_URL", "").strip():
+    if "OPENAI_BASE_URL" not in cleared and (
+        base_url := os.environ.get("OPENAI_BASE_URL", "").strip()
+    ):
         _validate_http_url(base_url, code="invalid_env", label="OPENAI_BASE_URL")
         auth_env["OPENAI_BASE_URL"] = base_url
     return auth_env, secrets_out
