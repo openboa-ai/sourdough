@@ -1,4 +1,4 @@
-"""Harbor container bridge, host-isolated clean-room review worker, and worker routing."""
+"""Harbor container bridge, host-isolated clean-room review factory, and worker routing."""
 
 from __future__ import annotations
 
@@ -7,13 +7,9 @@ import contextlib
 import copy
 import dataclasses
 import json
-import os
 import pathlib
 import re
 import shlex
-import shutil
-import signal
-import tempfile
 import time
 from typing import TYPE_CHECKING, Final, Literal, Protocol
 
@@ -21,23 +17,23 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from sourdough.domain.types import WorkerSessionRequest, WorkerSessionResult
-from sourdough.platform.harness_cli import UsageAccumulator, validate_request_fields
+from sourdough.platform.harness_cli import UsageAccumulator
 from sourdough.platform.llm_codec import DEFAULT_MODEL_RATES
 from sourdough.platform.secrets import PemStreamScrubber, SecretScrubber
+from sourdough.platform.workers import SubprocessHarnessWorker
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from sourdough.company.company import CompanyService
-    from sourdough.domain.ports import WorkerPort
+    from sourdough.domain.ports import SandboxProvider, WorkerPort
     from sourdough.domain.types import CostBasis
-    from sourdough.platform.containment import HostOsSandboxProvider
 
 AuthEnvKey = Literal["CODEX_API_KEY", "OPENAI_API_KEY"]
 
 DELIVERABLE_REMOTE_PATH: Final[str] = "/tmp/sourdough-deliverable/deliverable.md"
 MAX_SNAPSHOT_CHARS: Final[int] = 16_384
-_SAFE_HOST_ENV_KEYS: Final[tuple[str, ...]] = ("PATH", "HOME", "LANG", "LC_ALL", "TERM", "USER")
+_REVIEW_FINDINGS_LIMIT: Final[int] = 20
 _TOML_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
 
 
@@ -203,9 +199,10 @@ def build_builder_codex_config(
     return merged
 
 
-def _append_provider_overrides(argv: list[str], raw_mp: object) -> None:
+def _collect_provider_overrides(raw_mp: object) -> list[tuple[str, str]]:
     if not isinstance(raw_mp, dict):
-        return
+        return []
+    out: list[tuple[str, str]] = []
     for pname, pcfg in raw_mp.items():
         if not (isinstance(pname, str) and _TOML_KEY_RE.fullmatch(pname)):
             continue
@@ -217,30 +214,14 @@ def _append_provider_overrides(argv: list[str], raw_mp: object) -> None:
                 and _TOML_KEY_RE.fullmatch(fk)
                 and isinstance(fv, (str, int, float, bool))
             ):
-                argv.extend(["-c", f"model_providers.{pname}.{fk}={json.dumps(fv)}"])
+                out.append((f"model_providers.{pname}.{fk}", json.dumps(fv)))
+    return out
 
 
-def build_host_review_argv(cfg: HarborRunnerConfig, request: WorkerSessionRequest) -> list[str]:
-    """Build host `codex exec` argv forwarding safe model config and Sourdough MCP only."""
-    validate_request_fields(request)
-    binary = shutil.which("codex") or "codex"
-    argv = [
-        binary,
-        "exec",
-        "--ephemeral",
-        "--ignore-user-config",
-        "--ignore-rules",
-        "--dangerously-bypass-approvals-and-sandbox",
-        "--skip-git-repo-check",
-        "--color",
-        "never",
-        "-C",
-        request.clone_dir,
-        "-m",
-        request.model,
-        "--json",
-    ]
+def build_host_codex_overrides(cfg: HarborRunnerConfig) -> tuple[tuple[str, str], ...]:
+    """Extract allowlisted Codex `-c key=value` overrides from `cfg` (never MCP/hooks)."""
     base = cfg.base_codex_config
+    out: list[tuple[str, str]] = []
     for cfg_val, key in (
         (cfg.reasoning_effort, "model_reasoning_effort"),
         (cfg.reasoning_summary, "model_reasoning_summary"),
@@ -248,53 +229,30 @@ def build_host_review_argv(cfg: HarborRunnerConfig, request: WorkerSessionReques
     ):
         val = cfg_val or (base.get(key) if isinstance(base.get(key), str) else None)
         if val:
-            argv.extend(["-c", f"{key}={json.dumps(val)}"])
+            out.append((key, json.dumps(val)))
     raw_f = base.get("features")
     if isinstance(raw_f, dict):
-        for k in ("code_mode", "code_mode_only", "code_mode_host"):
-            if isinstance(raw_f.get(k), bool):
-                argv.extend(["-c", f"features.{k}={json.dumps(raw_f[k])}"])
-    _append_provider_overrides(argv, base.get("model_providers"))
-    argv.extend(
-        [
-            "-c",
-            f"mcp_servers.sourdough.url={json.dumps(request.mcp_url)}",
-            "-c",
-            'mcp_servers.sourdough.bearer_token_env_var="SOURDOUGH_MCP_TOKEN"',
-        ]
+        out.extend(
+            (f"features.{k}", json.dumps(raw_f[k]))
+            for k in ("code_mode", "code_mode_only", "code_mode_host")
+            if isinstance(raw_f.get(k), bool)
+        )
+    out.extend(_collect_provider_overrides(base.get("model_providers")))
+    return tuple(out)
+
+
+def build_host_review_worker(
+    *, cfg: HarborRunnerConfig, sandbox: SandboxProvider, scrubber: SecretScrubber
+) -> SubprocessHarnessWorker:
+    """Build platform-owned read-only host `SubprocessHarnessWorker` for clean-room reviews."""
+    return SubprocessHarnessWorker(
+        scrubber=scrubber,
+        sandbox=sandbox,
+        codex_config_overrides=build_host_codex_overrides(cfg),
+        allow_host_api_keys=True,
+        clear_auth_env_vars=cfg.clear_auth_env_vars,
+        force_read_only=True,
     )
-    for tool_name in request.allowed_mcp_tools:
-        argv.extend(["-c", f'mcp_servers.sourdough.tools.{tool_name}.approval_mode="approve"'])
-    argv.append("-")
-    return argv
-
-
-def stage_host_review_auth(
-    cfg: HarborRunnerConfig, codex_home: pathlib.Path
-) -> tuple[dict[str, str], list[str]]:
-    """Match container auth mode: forward active API keys or stage host OAuth `auth.json`."""
-    auth_env: dict[str, str] = {}
-    secrets: list[str] = []
-    for key in ("OPENAI_API_KEY", "CODEX_API_KEY"):
-        val = os.environ.get(key, "")
-        if val.strip() and key not in cfg.clear_auth_env_vars:
-            auth_env[key] = val
-            secrets.append(val)
-    if base_url := os.environ.get("OPENAI_BASE_URL", "").strip():
-        auth_env["OPENAI_BASE_URL"] = base_url
-    if not any(k in auth_env for k in ("OPENAI_API_KEY", "CODEX_API_KEY")):
-        raw_home = os.environ.get("CODEX_HOME", "").strip()
-        src = (
-            pathlib.Path(raw_home) if raw_home else (pathlib.Path.home() / ".codex")
-        ) / "auth.json"
-        if not src.is_symlink() and src.is_file() and src.stat().st_size <= 2 * 1024 * 1024:
-            dst = codex_home / "auth.json"
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(str(dst), flags, 0o600)
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(src.read_bytes())
-            dst.chmod(0o600)
-    return auth_env, secrets
 
 
 def parse_and_log_output(
@@ -346,102 +304,6 @@ def parse_and_log_output(
     ), obs
 
 
-class HostCodexReviewWorker:
-    """Host-isolated `WorkerPort` running clean-room reviews inside `HostOsSandboxProvider`."""
-
-    def __init__(
-        self, *, cfg: HarborRunnerConfig, sandbox: HostOsSandboxProvider, scrubber: SecretScrubber
-    ) -> None:
-        """Bind runner config, host OS sandbox provider, and secret scrubber."""
-        self._cfg, self._sandbox, self._scrubber = cfg, sandbox, scrubber
-        self._killed: set[str] = set()
-        self._procs: dict[str, asyncio.subprocess.Process] = {}
-
-    async def _reap_proc(self, proc: asyncio.subprocess.Process) -> None:
-        with contextlib.suppress(ProcessLookupError, OSError):
-            os.killpg(proc.pid, signal.SIGKILL)
-        if proc.returncode is None:
-            with contextlib.suppress(TimeoutError, OSError):
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-
-    async def run_session(self, request: WorkerSessionRequest) -> WorkerSessionResult:
-        """Execute one read-only clean-room review strictly on the host."""
-        if request.session_id in self._killed:
-            return WorkerSessionResult(-9, "Killed before launch.", killed=True)
-        temp_home = pathlib.Path(tempfile.mkdtemp(prefix="sd-harbor-rev-", dir="/tmp"))
-        temp_home.chmod(0o700)
-        try:
-            auth_env, extra_secrets = stage_host_review_auth(self._cfg, temp_home)
-            argv = build_host_review_argv(self._cfg, request)
-            env = {k: os.environ[k] for k in _SAFE_HOST_ENV_KEYS if k in os.environ}
-            env.setdefault("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
-            env.update(
-                {
-                    "TMPDIR": "/tmp",
-                    "CODEX_HOME": str(temp_home),
-                    **auth_env,
-                    "SOURDOUGH_MCP_TOKEN": request.mcp_token,
-                }
-            )
-            wrapped, launch_env, _ = self._sandbox.prepare_worker_launch(
-                session_id=request.session_id,
-                work_dir=pathlib.Path(request.clone_dir),
-                command=argv,
-                worker_env=env,
-                writable=False,
-                extra_rw_paths=(temp_home,),
-            )
-            if request.session_id in self._killed:
-                return WorkerSessionResult(-9, "Killed before launch.", killed=True)
-            proc = await asyncio.create_subprocess_exec(
-                *wrapped,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=request.clone_dir,
-                env=launch_env,
-                start_new_session=True,
-            )
-            self._procs[request.session_id] = proc
-            if request.session_id in self._killed:
-                await self._reap_proc(proc)
-                return WorkerSessionResult(-9, "Killed on launch.", killed=True)
-            timed_out = False
-            try:
-                out_b, err_b = await asyncio.wait_for(
-                    proc.communicate(request.prompt.encode("utf-8")),
-                    timeout=request.timeout_seconds,
-                )
-            except TimeoutError:
-                timed_out = True
-                await self._reap_proc(proc)
-                out_b, err_b = b"", b"Host review session timed out."
-            except asyncio.CancelledError:
-                await self._reap_proc(proc)
-                raise
-            rc = 124 if timed_out else (proc.returncode if proc.returncode is not None else 1)
-            res, _ = parse_and_log_output(
-                request,
-                rc=rc,
-                stdout=out_b.decode("utf-8", errors="replace"),
-                stderr=err_b.decode("utf-8", errors="replace"),
-                scrubber=self._scrubber,
-                extra_secrets=extra_secrets,
-                killed=request.session_id in self._killed,
-                timed_out=timed_out,
-            )
-            return res
-        finally:
-            self._procs.pop(request.session_id, None)
-            shutil.rmtree(temp_home, ignore_errors=True)
-
-    async def kill_session(self, session_id: str) -> None:
-        """Force-terminate an active host review process group."""
-        self._killed.add(session_id)
-        if (proc := self._procs.get(session_id)) is not None:
-            await self._reap_proc(proc)
-
-
 def verify_mcp_merge_response(payload: object) -> tuple[bool, str]:
     """Validate that a local `/mcp` `sourdough_submit` response succeeded with `merged`."""
     if not isinstance(payload, dict):
@@ -457,16 +319,18 @@ def verify_mcp_merge_response(payload: object) -> tuple[bool, str]:
     return True, "Finalized peer-approved deliverable into main."
 
 
-def load_review_findings(company: CompanyService, parent_task_id: str) -> list[dict[str, object]]:
-    """Load non-dismissed clean-room review findings for `parent_task_id`."""
+def load_review_findings(
+    company: CompanyService, parent_task_id: str
+) -> tuple[list[dict[str, object]], bool]:
+    """Load the most recent non-dismissed review findings plus explicit truncation indicator."""
     sql = (
         "SELECT f.severity, f.title, f.summary, f.evidence_json FROM findings f JOIN tasks rt "
         "ON rt.task_id = f.task_id WHERE rt.parent_task_id = ? AND rt.mode = 'review' "
-        "AND f.status != 'dismissed' ORDER BY f.created_at ASC, f.finding_id ASC"
+        "AND f.status != 'dismissed' ORDER BY f.created_at DESC, f.finding_id DESC"
     )
     with company.db.read_tx() as tx:
-        rows, _ = tx.fetch_bounded(sql, (parent_task_id,), limit=20)
-    return rows
+        rows, truncated = tx.fetch_bounded(sql, (parent_task_id,), limit=_REVIEW_FINDINGS_LIMIT)
+    return list(reversed(rows)), truncated
 
 
 def compose_session_prompt(
@@ -475,6 +339,7 @@ def compose_session_prompt(
     request: WorkerSessionRequest,
     company: CompanyService,
     review_findings: Sequence[Mapping[str, object]],
+    findings_truncated: bool = False,
 ) -> str:
     """Compose builder container prompt or host clean-room review prompt with interpolated SHA."""
     if request.mode == "review":
@@ -497,10 +362,16 @@ def compose_session_prompt(
         f"### [{it.get('severity')}] {it.get('title')}\n{str(it.get('summary') or '').strip()}"
         for it in review_findings
     ]
+    trunc_note = (
+        f"[Truncated: showing the {_REVIEW_FINDINGS_LIMIT} most recent non-dismissed review "
+        "findings; older findings were omitted. Call `sourdough_company_state` or inspect "
+        "task updates if full history is needed.]\n"
+        if findings_truncated
+        else ""
+    )
     fblock = (
         "\n\n## Independent Clean-Room Review Findings (Fix Before Resubmitting)\n"
-        + "\n".join(flines)
-        + "\n"
+        f"{trunc_note}" + "\n".join(flines) + "\n"
         if flines
         else ""
     )
@@ -666,10 +537,17 @@ class HarborBridgeWorker:
             return WorkerSessionResult(exit_code=-9, summary="Killed before launch.", killed=True)
         if (approved_seq := self._check_approved_fast_path(request)) is not None:
             return await self._finalize_peer_approved(request, approved_seq)
-        tid = request.task_id
-        findings = load_review_findings(self._company, tid) if request.mode == "standard" else []
+        findings, truncated = (
+            load_review_findings(self._company, request.task_id)
+            if request.mode == "standard"
+            else ([], False)
+        )
         prompt = compose_session_prompt(
-            cfg=self._cfg, request=request, company=self._company, review_findings=findings
+            cfg=self._cfg,
+            request=request,
+            company=self._company,
+            review_findings=findings,
+            findings_truncated=truncated,
         )
         rem = int(self._cfg.max_wall_seconds - (time.monotonic() - self._started_mono))
         to_sec = max(10, min(request.timeout_seconds, rem))

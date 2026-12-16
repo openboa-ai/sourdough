@@ -78,6 +78,19 @@ _FORBIDDEN_EXTRA_NAMES: Final[frozenset[str]] = frozenset(
     }
 )
 _TOOL_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
+_SAFE_CODEX_OVERRIDE_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "model_reasoning_effort",
+        "model_reasoning_summary",
+        "model_provider",
+        "features.code_mode",
+        "features.code_mode_only",
+        "features.code_mode_host",
+    }
+)
+_MODEL_PROVIDER_OVERRIDE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^model_providers\.[A-Za-z0-9_-]{1,64}\.[A-Za-z0-9_-]{1,64}\Z"
+)
 _MAX_AUTH_FILE_BYTES: Final[int] = 2 * 1024 * 1024
 
 
@@ -588,6 +601,51 @@ def _build_gemini_argv(
     return [binary, "-e", "none", "--output-format", "stream-json", "--model", request.model]
 
 
+def validate_codex_config_overrides(
+    overrides: Sequence[tuple[str, str]],
+) -> tuple[tuple[str, str], ...]:
+    """Validate strict allowlisted Codex `-c key=value` scalar overrides (never MCP/hooks)."""
+    clean: list[tuple[str, str]] = []
+    for key, raw_val in overrides:
+        if key not in _SAFE_CODEX_OVERRIDE_KEYS and not _MODEL_PROVIDER_OVERRIDE_RE.fullmatch(key):
+            raise ValidationError(
+                "invalid_codex_override", f"Disallowed Codex override key: {key!r}"
+            )
+        try:
+            parsed = json.loads(raw_val)
+        except ValueError as exc:
+            raise ValidationError(
+                "invalid_codex_override", f"Invalid override JSON for {key!r}."
+            ) from exc
+        if not isinstance(parsed, (str, int, float, bool)) or (
+            isinstance(parsed, str) and any(c in parsed for c in ("\x00", "\r", "\n"))
+        ):
+            raise ValidationError("invalid_codex_override", f"Invalid override scalar for {key!r}.")
+        clean.append((key, json.dumps(parsed)))
+    return tuple(clean)
+
+
+def collect_host_codex_auth_env(
+    *, clear_auth_env_vars: Sequence[str] = ()
+) -> tuple[dict[str, str], list[str]]:
+    """Collect active host OpenAI/Codex API keys (excluding cleared vars) plus secret values."""
+    cleared = frozenset(clear_auth_env_vars)
+    auth_env: dict[str, str] = {}
+    secrets_out: list[str] = []
+    for key in ("OPENAI_API_KEY", "CODEX_API_KEY"):
+        val = os.environ.get(key, "")
+        if not val.strip() or key in cleared:
+            continue
+        if any(c in val for c in ("\x00", "\r", "\n")):
+            raise ValidationError("invalid_env", f"Invalid control char in {key}.")
+        auth_env[key] = val
+        secrets_out.append(val)
+    if base_url := os.environ.get("OPENAI_BASE_URL", "").strip():
+        _validate_http_url(base_url, code="invalid_env", label="OPENAI_BASE_URL")
+        auth_env["OPENAI_BASE_URL"] = base_url
+    return auth_env, secrets_out
+
+
 def build_harness_argv(
     request: WorkerSessionRequest,
     *,
@@ -596,17 +654,22 @@ def build_harness_argv(
     extra_env_out: dict[str, str],
     temp_dirs: list[pathlib.Path] | None = None,
     ro_mounts_out: list[tuple[pathlib.Path, str]] | None = None,
+    codex_config_overrides: Sequence[tuple[str, str]] = (),
+    allow_host_auth_override: bool | None = None,
 ) -> list[str]:
     """Construct validated native CLI argv (prompt always fed via stdin)."""
     validate_request_fields(request)
     if request.harness == "codex":
         binary = "codex" if for_oci else (shutil.which("codex") or "codex")
+        allow_auth = (
+            (request.llm_proxy_url is None)
+            if allow_host_auth_override is None
+            else (allow_host_auth_override and request.llm_proxy_url is None)
+        )
         if for_oci:
             extra_env_out["CODEX_HOME"] = "/tmp/sd-codex-home"
         elif temp_dirs is not None:
-            extra_env_out["CODEX_HOME"] = _prepare_codex_home(
-                temp_dirs, allow_host_auth=(request.llm_proxy_url is None)
-            )
+            extra_env_out["CODEX_HOME"] = _prepare_codex_home(temp_dirs, allow_host_auth=allow_auth)
         # Sourdough enforces outer OS/OCI containment (read-only mount in review, denied
         # <company_dir>, zero secrets). Nested inner Seatbelt/bwrap fails with EPERM.
         argv = [
@@ -624,11 +687,17 @@ def build_harness_argv(
             "-m",
             request.model,
             "--json",
-            "-c",
-            f"mcp_servers.sourdough.url={json.dumps(request.mcp_url)}",
-            "-c",
-            'mcp_servers.sourdough.bearer_token_env_var="SOURDOUGH_MCP_TOKEN"',
         ]
+        for key, val_json in validate_codex_config_overrides(codex_config_overrides):
+            argv.extend(["-c", f"{key}={val_json}"])
+        argv.extend(
+            [
+                "-c",
+                f"mcp_servers.sourdough.url={json.dumps(request.mcp_url)}",
+                "-c",
+                'mcp_servers.sourdough.bearer_token_env_var="SOURDOUGH_MCP_TOKEN"',
+            ]
+        )
         for tool_name in request.allowed_mcp_tools:
             argv.extend(["-c", f'mcp_servers.sourdough.tools.{tool_name}.approval_mode="approve"'])
         argv.append("-")
