@@ -349,6 +349,32 @@ def test_sqlite_v1_to_v2_migration_preserves_data_and_enables_commons_windows(
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (window_kind, scope_ref, window_key)
             ) STRICT;
+            CREATE TABLE tasks (
+                task_id TEXT PRIMARY KEY,
+                parent_task_id TEXT,
+                agent_id TEXT NOT NULL REFERENCES agents(agent_id),
+                trigger_id TEXT,
+                title TEXT NOT NULL,
+                instructions TEXT NOT NULL,
+                updates_json TEXT NOT NULL DEFAULT '[]',
+                latest_update_seq INTEGER NOT NULL DEFAULT 0,
+                mode TEXT NOT NULL DEFAULT 'standard',
+                priority INTEGER NOT NULL DEFAULT 2,
+                depth INTEGER NOT NULL DEFAULT 0,
+                target_sha TEXT,
+                base_sha TEXT,
+                head_sha TEXT,
+                rollback_sha TEXT,
+                reverted_sha TEXT,
+                undone_at TEXT,
+                pending_merge_id TEXT,
+                merge_receipt_json TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'queued',
+                failure_retries INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                completed_at TEXT
+            ) STRICT;
             PRAGMA user_version = 1;
             """
         )
@@ -356,6 +382,11 @@ def test_sqlite_v1_to_v2_migration_preserves_data_and_enables_commons_windows(
             "INSERT INTO agents (agent_id, slug, name, harness, model, daily_budget_micros, "
             "status, created_at, updated_at) "
             "VALUES ('agt_legacy', 'legacy-bot', 'Legacy', 'scripted', 'm', 1000, 'active', ?, ?)",
+            (ts, ts),
+        )
+        raw.execute(
+            "INSERT INTO tasks (task_id, agent_id, title, instructions, created_at, updated_at) "
+            "VALUES ('tsk_v1', 'agt_legacy', 'Legacy v1 Task', 'Do', ?, ?)",
             (ts, ts),
         )
         raw.execute(
@@ -394,6 +425,10 @@ def test_sqlite_v1_to_v2_migration_preserves_data_and_enables_commons_windows(
                 "WHERE window_kind = 'company_monthly' AND scope_ref = 'cmp_1'"
             )
             assert bw == {"spent_micros": 123, "financial_committed_micros": 456, "call_count": 0}
+            t_v1 = rtx.fetchone(
+                "SELECT claim_key, owned_paths_json FROM tasks WHERE task_id = 'tsk_v1'"
+            )
+            assert t_v1 == {"claim_key": None, "owned_paths_json": "[]"}
         with migrated.write_tx() as wtx:
             wtx.execute(
                 "INSERT INTO budget_windows (window_kind, scope_ref, window_key, call_count, "
@@ -410,5 +445,110 @@ def test_sqlite_v1_to_v2_migration_preserves_data_and_enables_commons_windows(
             wtx.execute(
                 "UPDATE agents SET allowed_connectors_json = '{}' WHERE agent_id = 'agt_legacy'"
             )
+    finally:
+        migrated.close()
+
+
+def test_sqlite_v2_to_v3_migration_adds_claim_key_index_and_owned_paths(
+    tmp_path: pathlib.Path,
+) -> None:
+    company_dir = tmp_path / "v2-company"
+    company_dir.mkdir(parents=True)
+    db_path = company_dir / "state.db"
+    ts = "2026-06-15T12:00:00.000000Z"
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.executescript(
+            """
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE agents (
+                agent_id TEXT PRIMARY KEY,
+                slug TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                role_summary TEXT NOT NULL DEFAULT '',
+                harness TEXT NOT NULL,
+                model TEXT NOT NULL,
+                writable_path_globs_json TEXT NOT NULL DEFAULT '[]',
+                allowed_connectors_json TEXT DEFAULT NULL,
+                daily_budget_micros INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            ) STRICT;
+            CREATE TABLE tasks (
+                task_id TEXT PRIMARY KEY,
+                parent_task_id TEXT,
+                agent_id TEXT NOT NULL REFERENCES agents(agent_id),
+                trigger_id TEXT,
+                title TEXT NOT NULL,
+                instructions TEXT NOT NULL,
+                updates_json TEXT NOT NULL DEFAULT '[]',
+                latest_update_seq INTEGER NOT NULL DEFAULT 0,
+                mode TEXT NOT NULL,
+                priority INTEGER NOT NULL,
+                depth INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                target_sha TEXT,
+                base_sha TEXT,
+                head_sha TEXT,
+                pending_merge_id TEXT,
+                rollback_sha TEXT,
+                reverted_sha TEXT,
+                undone_at TEXT,
+                failure_retries INTEGER NOT NULL DEFAULT 0,
+                merge_receipt_json TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                completed_at TEXT
+            ) STRICT;
+            PRAGMA user_version = 2;
+            """
+        )
+        raw.execute(
+            "INSERT INTO agents (agent_id, slug, name, harness, model, daily_budget_micros, "
+            "status, created_at, updated_at) "
+            "VALUES ('agt_v2', 'v2', 'V2', 'scripted', 'm', 1000, 'active', ?, ?)",
+            (ts, ts),
+        )
+        raw.execute(
+            "INSERT INTO tasks (task_id, agent_id, title, instructions, mode, priority, depth, "
+            "status, created_at, updated_at) "
+            "VALUES ('tsk_v2', 'agt_v2', 'Old', 'Do', 'standard', 2, 0, 'queued', ?, ?)",
+            (ts, ts),
+        )
+        raw.commit()
+    finally:
+        raw.close()
+
+    migrated = CompanyDatabase(company_dir)
+    try:
+        with migrated.read_tx() as rtx:
+            assert rtx.fetch_int("PRAGMA user_version;") == SCHEMA_VERSION
+            row = rtx.fetchone(
+                "SELECT claim_key, owned_paths_json FROM tasks WHERE task_id = 'tsk_v2'"
+            )
+            assert row == {"claim_key": None, "owned_paths_json": "[]"}
+        with migrated.write_tx() as wtx:
+            wtx.execute("UPDATE tasks SET claim_key = 'job-1' WHERE task_id = 'tsk_v2'")
+        with pytest.raises(sqlite3.IntegrityError), migrated.write_tx() as wtx:
+            wtx.execute(
+                "INSERT INTO tasks (task_id, agent_id, title, instructions, claim_key, mode, "
+                "priority, depth, status, created_at, updated_at) "
+                "VALUES ('tsk_dup', 'agt_v2', 'Dup', 'Do', 'job-1', 'standard', 2, 0, 'running', "
+                "?, ?)",
+                (ts, ts),
+            )
+        # Terminal status releases partial UNIQUE index for reuse.
+        with migrated.write_tx() as wtx:
+            wtx.execute("UPDATE tasks SET status = 'done' WHERE task_id = 'tsk_v2'")
+            wtx.execute(
+                "INSERT INTO tasks (task_id, agent_id, title, instructions, claim_key, mode, "
+                "priority, depth, status, created_at, updated_at) "
+                "VALUES ('tsk_reused', 'agt_v2', 'Reused', 'Do', 'job-1', 'standard', 2, 0, "
+                "'queued', ?, ?)",
+                (ts, ts),
+            )
+        with pytest.raises(sqlite3.IntegrityError), migrated.write_tx() as wtx:
+            wtx.execute("UPDATE tasks SET owned_paths_json = '{}' WHERE task_id = 'tsk_reused'")
     finally:
         migrated.close()

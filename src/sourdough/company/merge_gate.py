@@ -8,7 +8,11 @@ import shutil
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal
 
-from sourdough.company.tasks import insert_task_tx
+from sourdough.company.tasks import (
+    collect_foreign_active_owned_paths_tx,
+    insert_task_tx,
+    parse_stored_owned_paths,
+)
 from sourdough.company.validators import await_shielded, count_open_children_tx
 from sourdough.domain import policy as kp
 from sourdough.domain.clock import now_utc_str
@@ -382,6 +386,10 @@ class MergeGate:
                 )
                 if isinstance(guarded, MergeGateResult):
                     return guarded
+                if owned_err := self._check_owned_path_gates_tx(
+                    tx, guarded[1], req.changed_paths, req.checked_sha
+                ):
+                    return owned_err
                 pid = self._insert_gated_merge_proposal_tx(
                     tx, req, str(guarded[1]["agent_id"]), title
                 )
@@ -400,6 +408,10 @@ class MergeGate:
                 if isinstance(guarded, MergeGateResult):
                     return guarded
                 policy, task, _, _ = guarded
+                if owned_err := self._check_owned_path_gates_tx(
+                    tx, task, req.changed_paths, req.checked_sha
+                ):
+                    return owned_err
                 agent_id = str(task["agent_id"])
                 depth, priority = int(str(task["depth"])), int(str(task["priority"]))
                 kid_cnt = tx.fetch_int(
@@ -467,6 +479,35 @@ class MergeGate:
             message="Spawned clean-room peer review task.",
         )
 
+    def _check_owned_path_gates_tx(
+        self,
+        tx: ReadSqlTx,
+        task: dict[str, object],
+        changed_paths: Sequence[str],
+        checked_sha: str,
+    ) -> MergeGateResult | None:
+        owned = parse_stored_owned_paths(task.get("owned_paths_json"))
+        if outside := kp.find_paths_outside_owned(changed_paths, owned):
+            return _reject(
+                "owned_paths",
+                f"Paths outside task owned_paths: {', '.join(outside)}",
+                "Submission modified files outside task owned_paths.",
+                checked_sha,
+            )
+        parent_id = str(task["parent_task_id"]) if task.get("parent_task_id") else None
+        foreign_leases = collect_foreign_active_owned_paths_tx(
+            tx, task_id=str(task["task_id"]), parent_task_id=parent_id
+        )
+        foreign_paths = tuple(p for _, paths in foreign_leases for p in paths)
+        if hits := kp.find_paths_hitting_owned(changed_paths, foreign_paths):
+            return _reject(
+                "owned_paths_conflict",
+                f"Paths collide with active task lease: {', '.join(hits)}",
+                "Submission modified files leased by another active task.",
+                checked_sha,
+            )
+        return None
+
     def _revalidate_live_path_gates_tx(
         self,
         tx: ReadSqlTx,
@@ -480,6 +521,10 @@ class MergeGate:
             return _reject(
                 "writable_path_globs", str(unw), "writable_path_globs tightened.", req.checked_sha
             )
+        if owned_err := self._check_owned_path_gates_tx(
+            tx, task, req.changed_paths, req.checked_sha
+        ):
+            return owned_err
         if prot := kp.find_protected_paths(req.changed_paths, policy):
             return _reject(
                 "policy_changed", str(prot), "Protected path policy tightened.", req.checked_sha
@@ -511,6 +556,10 @@ class MergeGate:
                     missed_updates=self._missed_updates(task, req.expected_update_seq),
                     message="Task received updates after proposal was opened.",
                 )
+            if owned_err := self._check_owned_path_gates_tx(
+                tx, task, req.changed_paths, req.checked_sha
+            ):
+                return owned_err
         else:
             if req.session_id is None or req.expected_update_seq is None:
                 raise InvariantError("missing_session", "session_id & seq required.")
@@ -671,6 +720,22 @@ class MergeGate:
             if cur.rowcount == 1:
                 self._company.append_task_update(tx, task_id=task_id, source="system", text=msg)
 
+    async def _run_static_and_lease_gates(
+        self,
+        *,
+        task: dict[str, object],
+        checked_sha: str,
+        changed: Sequence[str],
+        writable_globs: Sequence[str],
+    ) -> MergeGateResult | None:
+        static_failures = await asyncio.to_thread(
+            self._check_static_tree_gates, checked_sha, changed, writable_globs
+        )
+        if static_failures:
+            return _reject_many(static_failures, "Static checks failed.", checked_sha)
+        with self._company.db.read_tx() as rtx:
+            return self._check_owned_path_gates_tx(rtx, task, changed, checked_sha)
+
     async def submit_from_worker(
         self,
         *,
@@ -712,11 +777,11 @@ class MergeGate:
             return _reject(
                 "empty_submission", "No changes vs main.", "No file changes detected.", checked_sha
             )
-        static_failures = await asyncio.to_thread(
-            self._check_static_tree_gates, checked_sha, changed, writable_globs
+        pre_err = await self._run_static_and_lease_gates(
+            task=task, checked_sha=checked_sha, changed=changed, writable_globs=writable_globs
         )
-        if static_failures:
-            return _reject_many(static_failures, "Static checks failed.", checked_sha)
+        if pre_err is not None:
+            return pre_err
         check_failures, check_conflict = await self._run_standing_checks(checked_sha, main_sha)
         if check_failures:
             if check_conflict:
@@ -773,19 +838,19 @@ class MergeGate:
     ) -> MergeGateResult:
         """Re-verify an approved `gated_merge` SHA against current `main` and publish or requeue."""
         with self._company.db.read_tx() as tx:
-            self._verify_approved_proposal_tx(tx, proposal_id, task_id, checked_sha)
+            _, task = self._verify_approved_proposal_tx(tx, proposal_id, task_id, checked_sha)
         clean_summary = self._company.scrubber.scrub_text(
             summary.strip() or f"approved proposal {proposal_id}"
         )
         gws = self._company.git_ws
         main_sha = await asyncio.to_thread(gws.main_sha)
         changed = await asyncio.to_thread(gws.list_changed_paths, main_sha, checked_sha)
-        static_failures = await asyncio.to_thread(
-            self._check_static_tree_gates, checked_sha, changed, ()
+        pre_err = await self._run_static_and_lease_gates(
+            task=task, checked_sha=checked_sha, changed=changed, writable_globs=()
         )
         had_conflict = False
-        if static_failures:
-            check_failures = static_failures
+        if pre_err is not None:
+            check_failures = list(pre_err.failed_checks)
         else:
             check_failures, had_conflict = await self._run_standing_checks(checked_sha, main_sha)
         if not check_failures:
@@ -796,6 +861,7 @@ class MergeGate:
                     main_sha,
                     expected_update_seq,
                     clean_summary,
+                    changed_paths=changed,
                     proposal_id=proposal_id,
                 )
             )

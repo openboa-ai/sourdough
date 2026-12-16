@@ -126,6 +126,26 @@ QUINT_TARGETS: Final[tuple[QuintTarget, ...]] = (
         ),
         mbt_test="tests/company/test_commons_quota_formal_mbt.py",
     ),
+    QuintTarget(
+        name="task_claim",
+        spec="task_claim.qnt",
+        invariant="allInvariants",
+        observations=(
+            "reachedDuplicateClaimDenied",
+            "reachedOverlappingPathDenied",
+            "reachedParentChildSublease",
+            "reachedOutOfScopeMergeDenied",
+            "reachedForeignLeaseMergeDenied",
+            "reachedReclaimAfterTerminal",
+        ),
+        mutant_steps=(
+            "mutantDuplicateClaimStep",
+            "mutantOverlappingPathsStep",
+            "mutantOutOfScopeMergeStep",
+            "mutantForeignLeaseMergeStep",
+        ),
+        mbt_test="tests/company/test_task_claim_formal_mbt.py",
+    ),
 )
 
 

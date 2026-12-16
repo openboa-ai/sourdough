@@ -49,7 +49,9 @@ BUILTIN_PROTECTED_PATH_GLOBS: Final[tuple[str, ...]] = (
 _MAX_CHECK_TIMEOUT_SECONDS: Final[int] = 900
 _MAX_CHECKS_COUNT: Final[int] = 32
 _SKILL_SLUG_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*\Z")
+_CLAIM_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9][a-z0-9._:/-]{0,127}\Z")
 _HOST_LABEL_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+_MAX_OWNED_PATHS: Final[int] = 64
 _MAX_SKILL_SLUG_LEN: Final[int] = 64
 _MAX_SKILL_DESC_LEN: Final[int] = 1024
 FORBIDDEN_HTTP_PCT_TOKENS: Final[tuple[str, ...]] = (
@@ -85,10 +87,10 @@ def normalize_repo_path(raw_path: str) -> str:
     return norm
 
 
-def _glob_matches_ci(normalized_path: str, pattern: str) -> bool:
+def _normalize_glob_parts(pattern: str) -> list[str] | None:
     raw = pattern.replace("\\", "/").strip()
     if not raw or "\x00" in raw:
-        return False
+        return None
     if raw.endswith("/"):
         raw = f"{raw}**"
     parts: list[str] = []
@@ -96,11 +98,16 @@ def _glob_matches_ci(normalized_path: str, pattern: str) -> bool:
         if seg in {"", "."}:
             continue
         if seg == "..":
-            return False
+            return None
         if seg == "**" and parts and parts[-1] == "**":
             continue
         parts.append(seg)
-    if not parts:
+    return parts or None
+
+
+def _glob_matches_ci(normalized_path: str, pattern: str) -> bool:
+    parts = _normalize_glob_parts(pattern)
+    if parts is None:
         return False
     path = PurePosixPath(normalized_path)
     if path.full_match("/".join(parts), case_sensitive=False):
@@ -112,9 +119,37 @@ def _glob_matches_ci(normalized_path: str, pattern: str) -> bool:
     )
 
 
+def _glob_covers_subtree_ci(normalized_prefix: str, pattern: str) -> bool:
+    parts = _normalize_glob_parts(pattern)
+    if parts is None:
+        return False
+    is_recursive = parts[-1] == "**" or (len(parts) >= 2 and parts[-2] == "**" and parts[-1] == "*")
+    return is_recursive and _glob_matches_ci(normalized_prefix, pattern)
+
+
 def matches_any_glob(normalized_path: str, patterns: Sequence[str]) -> bool:
     """Return True when `normalized_path` matches at least one case-insensitive segment glob."""
     return any(_glob_matches_ci(normalized_path, pat) for pat in patterns)
+
+
+def find_unwritable_owned_prefixes(
+    owned_paths: Sequence[str], writable_path_globs: Sequence[str]
+) -> tuple[str, ...]:
+    """Return `owned_paths` prefixes not recursively covered by `writable_path_globs`."""
+    if not writable_path_globs:
+        return ()
+    return tuple(
+        sorted(
+            {
+                norm
+                for raw in owned_paths
+                if not any(
+                    _glob_covers_subtree_ci((norm := normalize_repo_path(raw)), pat)
+                    for pat in writable_path_globs
+                )
+            }
+        )
+    )
 
 
 def find_protected_paths(changed_paths: Sequence[str], policy: CompanyPolicy) -> tuple[str, ...]:
@@ -163,6 +198,100 @@ def find_peer_review_paths(changed_paths: Sequence[str], policy: CompanyPolicy) 
             }
         )
     )
+
+
+def normalize_claim_key(raw: str | None) -> str | None:
+    """Normalize and validate an optional task deduplication `claim_key` (case-insensitive)."""
+    if raw is None:
+        return None
+    clean = raw.strip().lower()
+    if not clean or ".." in clean or not _CLAIM_KEY_RE.fullmatch(clean):
+        raise ValidationError(
+            "invalid_claim_key",
+            "claim_key must be 1..128 ASCII chars ([a-z0-9._:/-]), starting with alphanumeric.",
+        )
+    return clean
+
+
+def validate_owned_paths(raw_paths: Sequence[str] | None) -> tuple[str, ...]:
+    """Validate concrete repo-relative path prefixes for exclusive task path leasing."""
+    if raw_paths is None:
+        return ()
+    if isinstance(raw_paths, (str, bytes)):
+        raise ValidationError("invalid_owned_paths", "owned_paths must be a sequence of paths.")
+    seen_lower: set[str] = set()
+    cleaned: list[str] = []
+    for raw in raw_paths:
+        if not isinstance(raw, str):
+            raise ValidationError("invalid_owned_paths", "Each owned_path must be a string.")
+        if any(ch in raw for ch in ("*", "?", "[")):
+            raise ValidationError(
+                "invalid_owned_paths",
+                f"owned_paths must be exact path prefixes without wildcards: {raw!r}",
+            )
+        norm = normalize_repo_path(raw)
+        key = norm.lower()
+        if key not in seen_lower:
+            seen_lower.add(key)
+            cleaned.append(norm)
+    if len(cleaned) > _MAX_OWNED_PATHS:
+        raise ValidationError(
+            "invalid_owned_paths", f"owned_paths cannot exceed {_MAX_OWNED_PATHS} entries."
+        )
+    return tuple(sorted(cleaned, key=str.lower))
+
+
+def path_prefix_covers(owner_prefix: str, target_path: str) -> bool:
+    """Return True when normalized `owner_prefix` equals or is a directory ancestor of target."""
+    owner = normalize_repo_path(owner_prefix).lower()
+    target = normalize_repo_path(target_path).lower()
+    return target == owner or target.startswith(f"{owner}/")
+
+
+def paths_overlap(path_a: str, path_b: str) -> bool:
+    """Return True when two normalized repo-relative path prefixes overlap on a segment boundary."""
+    return path_prefix_covers(path_a, path_b) or path_prefix_covers(path_b, path_a)
+
+
+def owned_paths_overlap(paths_a: Sequence[str], paths_b: Sequence[str]) -> tuple[str, str] | None:
+    """Return first overlapping `(a, b)` prefix pair across two owned-path sets, or `None`."""
+    for a in paths_a:
+        for b in paths_b:
+            if paths_overlap(a, b):
+                return a, b
+    return None
+
+
+def find_paths_outside_owned(
+    changed_paths: Sequence[str], owned_paths: Sequence[str]
+) -> tuple[str, ...]:
+    """Return changed paths falling outside a task's declared `owned_paths` (empty = unscoped)."""
+    if not owned_paths:
+        return ()
+    norm_owned = tuple(normalize_repo_path(o).lower() for o in owned_paths)
+    out: set[str] = set()
+    for raw in changed_paths:
+        norm = normalize_repo_path(raw)
+        low = norm.lower()
+        if not any(low == o or low.startswith(f"{o}/") for o in norm_owned):
+            out.add(norm)
+    return tuple(sorted(out))
+
+
+def find_paths_hitting_owned(
+    changed_paths: Sequence[str], foreign_owned_paths: Sequence[str]
+) -> tuple[str, ...]:
+    """Return changed paths overlapping any foreign active task's exclusive `owned_paths`."""
+    if not foreign_owned_paths:
+        return ()
+    norm_foreign = tuple(normalize_repo_path(o).lower() for o in foreign_owned_paths)
+    hits: set[str] = set()
+    for raw in changed_paths:
+        norm = normalize_repo_path(raw)
+        low = norm.lower()
+        if any(low == o or low.startswith(f"{o}/") for o in norm_foreign):
+            hits.add(norm)
+    return tuple(sorted(hits))
 
 
 def _extract_skill_dir_slug(path: str) -> str:

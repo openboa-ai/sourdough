@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import TYPE_CHECKING, Final
 
 from sourdough.company.validators import (
@@ -13,6 +14,7 @@ from sourdough.company.validators import (
     supersede_task_proposals_and_held_actions_tx,
     validate_page_bounds,
 )
+from sourdough.domain import policy as kp
 from sourdough.domain.clock import now_utc_str
 from sourdough.domain.errors import (
     ConflictError,
@@ -24,7 +26,7 @@ from sourdough.domain.errors import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Sequence
 
     from sourdough.company.company import CompanyService
     from sourdough.domain.types import HarnessKind, TaskMode
@@ -32,6 +34,7 @@ if TYPE_CHECKING:
 
 _MAX_TASK_DEPTH: Final[int] = 3
 _TERMINAL_TASK_STATUSES: Final[frozenset[str]] = frozenset({"done", "failed", "cancelled"})
+_ACTIVE_STATUSES_SQL: Final[str] = "('queued', 'running', 'waiting_children', 'blocked_proposal')"
 
 
 def coerce_task_mode(raw: object) -> TaskMode:
@@ -58,6 +61,135 @@ def coerce_harness_kind(raw: object) -> HarnessKind:
     raise InvariantError("invalid_persisted_harness", f"Unexpected agent harness: {raw!r}")
 
 
+def parse_stored_owned_paths(raw_json: object) -> tuple[str, ...]:
+    """Parse stored `tasks.owned_paths_json`, failing closed on corrupt JSON or invalid entries."""
+    if raw_json is None:
+        return ()
+    if not isinstance(raw_json, str):
+        raise InvariantError("corrupt_owned_paths", "Stored tasks.owned_paths_json must be text.")
+    try:
+        parsed = json.loads(raw_json)
+    except ValueError as exc:
+        raise InvariantError(
+            "corrupt_owned_paths", "Stored tasks.owned_paths_json is malformed JSON."
+        ) from exc
+    if not isinstance(parsed, list):
+        raise InvariantError(
+            "corrupt_owned_paths", "Stored tasks.owned_paths_json must be a JSON array."
+        )
+    try:
+        return kp.validate_owned_paths(parsed)
+    except ValidationError as exc:
+        raise InvariantError("corrupt_owned_paths", exc.message) from exc
+
+
+def load_ancestor_task_ids_tx(tx: ReadSqlTx, parent_task_id: str | None) -> frozenset[str]:
+    """Return all ancestor task IDs reachable upward from `parent_task_id` (bounded by depth)."""
+    ancestors: set[str] = set()
+    cur = parent_task_id
+    for _ in range(_MAX_TASK_DEPTH + 1):
+        if not cur or cur in ancestors:
+            break
+        ancestors.add(cur)
+        row = tx.fetchone("SELECT parent_task_id FROM tasks WHERE task_id = ?", (cur,))
+        cur = str(row["parent_task_id"]) if row is not None and row["parent_task_id"] else None
+    return frozenset(ancestors)
+
+
+def collect_foreign_active_owned_paths_tx(
+    tx: ReadSqlTx, *, task_id: str | None, parent_task_id: str | None
+) -> list[tuple[str, tuple[str, ...]]]:
+    """Return `(other_task_id, owned_paths)` for active non-ancestor tasks."""
+    ancestors = load_ancestor_task_ids_tx(tx, parent_task_id)
+    out: list[tuple[str, tuple[str, ...]]] = []
+    cursor_id = ""
+    while True:
+        rows, trunc = tx.fetch_bounded(
+            "SELECT task_id, owned_paths_json FROM tasks "
+            f"WHERE status IN {_ACTIVE_STATUSES_SQL} AND owned_paths_json != '[]' "
+            "AND task_id > ? ORDER BY task_id ASC",
+            (cursor_id,),
+            limit=500,
+        )
+        for row in rows:
+            other_id = str(row["task_id"])
+            if other_id == task_id or other_id in ancestors:
+                continue
+            other_paths = parse_stored_owned_paths(row["owned_paths_json"])
+            if other_paths:
+                out.append((other_id, other_paths))
+        if not trunc or not rows:
+            return out
+        cursor_id = str(rows[-1]["task_id"])
+
+
+def _validate_claim_and_owned_inputs(
+    company: CompanyService,
+    *,
+    claim_key: str | None,
+    owned_paths: Sequence[str] | None,
+) -> tuple[str | None, tuple[str, ...]]:
+    if claim_key is not None and company.scrubber.contains_secret(claim_key):
+        raise ValidationError("secret_leak_detected", "claim_key cannot contain a secret.")
+    clean_claim = kp.normalize_claim_key(claim_key)
+    if clean_claim is not None and company.scrubber.contains_secret(clean_claim):
+        raise ValidationError("secret_leak_detected", "claim_key cannot contain a secret.")
+    if owned_paths is not None and not isinstance(owned_paths, (str, bytes)):
+        for raw_path in owned_paths:
+            if isinstance(raw_path, str) and company.scrubber.contains_secret(raw_path):
+                raise ValidationError("secret_leak_detected", "owned_paths cannot contain secrets.")
+    clean_owned = kp.validate_owned_paths(owned_paths)
+    for norm_path in clean_owned:
+        if company.scrubber.contains_secret(norm_path):
+            raise ValidationError("secret_leak_detected", "owned_paths cannot contain secrets.")
+    return clean_claim, clean_owned
+
+
+def assert_task_claim_and_paths_available_tx(
+    tx: ReadSqlTx,
+    *,
+    parent_task_id: str | None,
+    mode: TaskMode,
+    claim_key: str | None,
+    owned_paths: Sequence[str],
+    agent_writable_globs: Sequence[str],
+) -> None:
+    """Enforce active `claim_key` uniqueness and non-ancestor `owned_paths` disjointness."""
+    if owned_paths and mode != "standard":
+        raise ValidationError(
+            "invalid_owned_paths", "owned_paths may only be declared on standard tasks."
+        )
+    if owned_paths and agent_writable_globs:
+        unw = kp.find_unwritable_owned_prefixes(owned_paths, agent_writable_globs)
+        if unw:
+            raise ValidationError(
+                "owned_paths_outside_writable",
+                f"owned_paths not recursively covered by agent writable_path_globs: "
+                f"{', '.join(unw)}",
+            )
+    if claim_key is not None:
+        conflict = tx.fetchone(
+            f"SELECT task_id FROM tasks WHERE claim_key = ? AND status IN {_ACTIVE_STATUSES_SQL} "
+            "LIMIT 1",
+            (claim_key,),
+        )
+        if conflict is not None:
+            raise ConflictError(
+                "claim_key_active",
+                f"Active task {conflict['task_id']} already holds claim_key {claim_key!r}.",
+            )
+    if owned_paths:
+        for other_id, other_paths in collect_foreign_active_owned_paths_tx(
+            tx, task_id=None, parent_task_id=parent_task_id
+        ):
+            hit = kp.owned_paths_overlap(owned_paths, other_paths)
+            if hit is not None:
+                raise ConflictError(
+                    "owned_paths_conflict",
+                    f"Owned path {hit[0]!r} overlaps active task {other_id} lease {hit[1]!r}.",
+                )
+
+
 def insert_task_tx(
     tx: SqlTx,
     *,
@@ -73,12 +205,16 @@ def insert_task_tx(
     parent_task_id: str | None = None,
     trigger_id: str | None = None,
     target_sha: str | None = None,
+    claim_key: str | None = None,
+    owned_paths: Sequence[str] = (),
 ) -> dict[str, object]:
     """Single canonical `INSERT INTO tasks ... RETURNING *` writer across all L2/L3 callers."""
+    owned_json = json.dumps(list(owned_paths))
     row = tx.returning_one(
         "INSERT INTO tasks (task_id, parent_task_id, agent_id, trigger_id, mode, priority, "
-        "depth, title, instructions, target_sha, base_sha, status, created_at, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?) RETURNING *",
+        "depth, title, instructions, claim_key, owned_paths_json, target_sha, base_sha, status, "
+        "created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?) RETURNING *",
         (
             task_id,
             parent_task_id,
@@ -89,6 +225,8 @@ def insert_task_tx(
             depth,
             title,
             instructions,
+            claim_key,
+            owned_json,
             target_sha,
             base_sha,
             now,
@@ -208,6 +346,8 @@ async def create_task(
     priority: int,
     title: str,
     instructions: str,
+    claim_key: str | None = None,
+    owned_paths: Sequence[str] | None = None,
 ) -> dict[str, object]:
     """Validate and enqueue a founder-created task using canonical `insert_task_tx`."""
     with company.db.read_tx() as tx:
@@ -221,6 +361,9 @@ async def create_task(
     eff_mode, eff_prio, raw_title, raw_instr = _validate_task_inputs(
         mode=mode, priority=priority, title=title, instructions=instructions
     )
+    clean_claim, clean_owned = _validate_claim_and_owned_inputs(
+        company, claim_key=claim_key, owned_paths=owned_paths
+    )
     norm_sha, base_sha = await resolve_task_shas(company, eff_mode, target_sha)
     clean_title = company.scrubber.scrub_text(raw_title)
     clean_instr = company.scrubber.scrub_text(raw_instr)
@@ -228,15 +371,30 @@ async def create_task(
     with company.db.write_tx() as tx:
         company.require_company_row(tx)
         ag = (
-            tx.fetchone("SELECT agent_id, status FROM agents WHERE agent_id = ?", (agent_ref,))
+            tx.fetchone(
+                "SELECT agent_id, status, writable_path_globs_json FROM agents WHERE agent_id = ?",
+                (agent_ref,),
+            )
             if agent_ref
-            else tx.fetchone("SELECT agent_id, status FROM agents WHERE slug = ?", (slug_ref,))
+            else tx.fetchone(
+                "SELECT agent_id, status, writable_path_globs_json FROM agents WHERE slug = ?",
+                (slug_ref,),
+            )
         )
         if ag is None:
             raise NotFoundError("agent_not_found", "Target agent not found.")
         if ag["status"] != "active":
             raise ConflictError("agent_not_active", "Target agent is not active.")
         aid = str(ag["agent_id"])
+        globs = tuple(str(g) for g in json.loads(str(ag["writable_path_globs_json"])))
+        assert_task_claim_and_paths_available_tx(
+            tx,
+            parent_task_id=None,
+            mode=eff_mode,
+            claim_key=clean_claim,
+            owned_paths=clean_owned,
+            agent_writable_globs=globs,
+        )
         created = insert_task_tx(
             tx,
             task_id=task_id,
@@ -246,6 +404,8 @@ async def create_task(
             depth=0,
             title=clean_title,
             instructions=clean_instr,
+            claim_key=clean_claim,
+            owned_paths=clean_owned,
             target_sha=norm_sha,
             base_sha=base_sha,
             now=now,
@@ -257,7 +417,13 @@ async def create_task(
             event_type="task.created",
             resource_type="task",
             resource_id=task_id,
-            detail={"agent_id": aid, "mode": eff_mode, "priority": eff_prio},
+            detail={
+                "agent_id": aid,
+                "mode": eff_mode,
+                "priority": eff_prio,
+                "claim_key": clean_claim,
+                "owned_paths": list(clean_owned),
+            },
         )
     company.emit_event("task.created", {"task_id": task_id, "agent_id": aid})
     return created
@@ -275,6 +441,8 @@ async def spawn_child_task(
     title: str,
     instructions: str,
     verify_parent_tx: Callable[[ReadSqlTx], dict[str, object]],
+    claim_key: str | None = None,
+    owned_paths: Sequence[str] | None = None,
 ) -> dict[str, object]:
     """Validate and enqueue a depth-bounded child task on behalf of a running parent session."""
     eff_mode, _, raw_title, raw_instr = _validate_task_inputs(
@@ -282,6 +450,9 @@ async def spawn_child_task(
         priority=3 if priority is None else priority,
         title=title,
         instructions=instructions,
+    )
+    clean_claim, clean_owned = _validate_claim_and_owned_inputs(
+        company, claim_key=claim_key, owned_paths=owned_paths
     )
     norm_sha, base_sha = await resolve_task_shas(company, eff_mode, target_sha)
     clean_title = company.scrubber.scrub_text(raw_title)
@@ -305,13 +476,25 @@ async def spawn_child_task(
             >= policy.max_children_per_task
         ):
             raise ConflictError("max_children_exceeded", "Task reached max_children_per_task.")
-        ag = tx.fetchone("SELECT agent_id, status FROM agents WHERE slug = ?", (clean_slug,))
+        ag = tx.fetchone(
+            "SELECT agent_id, status, writable_path_globs_json FROM agents WHERE slug = ?",
+            (clean_slug,),
+        )
         if ag is None:
             raise NotFoundError("agent_not_found", f"Agent not found: {clean_slug!r}")
         if str(ag["status"]) != "active":
             raise ConflictError("agent_not_active", f"Agent {clean_slug!r} is not active.")
         if eff_mode == "review" and str(ag["agent_id"]) == caller_agent_id:
             raise ForbiddenError("self_review_forbidden", "Agent cannot assign review to self.")
+        globs = tuple(str(g) for g in json.loads(str(ag["writable_path_globs_json"])))
+        assert_task_claim_and_paths_available_tx(
+            tx,
+            parent_task_id=parent_task_id,
+            mode=eff_mode,
+            claim_key=clean_claim,
+            owned_paths=clean_owned,
+            agent_writable_globs=globs,
+        )
         created = insert_task_tx(
             tx,
             task_id=child_id,
@@ -322,6 +505,8 @@ async def spawn_child_task(
             depth=child_depth,
             title=clean_title,
             instructions=clean_instr,
+            claim_key=clean_claim,
+            owned_paths=clean_owned,
             target_sha=norm_sha,
             base_sha=base_sha,
             now=now,
@@ -333,7 +518,13 @@ async def spawn_child_task(
             event_type="task.spawned",
             resource_type="task",
             resource_id=child_id,
-            detail={"parent_task_id": parent_task_id, "mode": mode, "depth": child_depth},
+            detail={
+                "parent_task_id": parent_task_id,
+                "mode": mode,
+                "depth": child_depth,
+                "claim_key": clean_claim,
+                "owned_paths": list(clean_owned),
+            },
         )
     company.emit_event("task.created", {"task_id": child_id, "parent_task_id": parent_task_id})
     return created
@@ -480,15 +671,19 @@ def recover_orphaned_running_tasks(company: CompanyService, now: str) -> int:
 
 
 __all__ = (
+    "assert_task_claim_and_paths_available_tx",
     "cancel_task",
     "coerce_harness_kind",
     "coerce_task_mode",
+    "collect_foreign_active_owned_paths_tx",
     "count_open_children_tx",
     "create_task",
     "get_task_detail",
     "has_required_finding_tx",
     "insert_task_tx",
     "list_tasks",
+    "load_ancestor_task_ids_tx",
+    "parse_stored_owned_paths",
     "recover_orphaned_running_tasks",
     "resolve_task_shas",
     "spawn_child_task",

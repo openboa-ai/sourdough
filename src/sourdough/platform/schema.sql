@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     trigger_id TEXT REFERENCES triggers(trigger_id),
     title TEXT NOT NULL CHECK (length(trim(title)) > 0),
     instructions TEXT NOT NULL,
+    claim_key TEXT DEFAULT NULL CHECK (claim_key IS NULL OR (length(trim(claim_key)) > 0 AND length(claim_key) <= 128)),
+    owned_paths_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(owned_paths_json) AND json_type(owned_paths_json) = 'array'),
     updates_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(updates_json)),
     latest_update_seq INTEGER NOT NULL DEFAULT 0 CHECK (latest_update_seq >= 0),
     mode TEXT NOT NULL CHECK (mode IN ('standard', 'review', 'blind_research')),
@@ -69,6 +71,11 @@ CREATE TABLE IF NOT EXISTS tasks (
     CHECK (parent_task_id IS NULL OR parent_task_id != task_id),
     CHECK ((parent_task_id IS NULL AND depth = 0) OR (parent_task_id IS NOT NULL AND depth > 0))
 ) STRICT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_active_claim_key
+    ON tasks(claim_key)
+    WHERE claim_key IS NOT NULL
+      AND status IN ('queued', 'running', 'waiting_children', 'blocked_proposal');
 
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,

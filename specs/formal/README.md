@@ -16,6 +16,7 @@ Each protocol has **one** authoritative statically typed **Quint** model (`specs
 | **OutboundGateway** (financial reservation, cross-month rollover, `UNKNOWN` circuit stop, `0ms` Pause, crash recovery, founder reconciliation) | `src/sourdough/company/outbound.py`, `src/sourdough/company/proposals.py` | `outbound_gateway.qnt` | `tests/company/test_outbound_formal_mbt.py` |
 | **MergeGate** (3-phase SQLite + bare Git publish, `expected_update_seq` freshness, `gated_merge` SHA pinning, `start == recover` convergence, `0ms` Pause barrier, idempotent 1-click `[Undo]`) | `src/sourdough/company/merge_gate.py`, `src/sourdough/company/proposals.py`, `src/sourdough/company/scheduler.py` | `merge_gate.qnt` | `tests/company/test_merge_gate_formal_mbt.py` |
 | **CommonsQuota** (shared connector window cap, per-agent fairness cap, P1 emergency capacity reservation, window rollover, idempotent retry & failure non-refund conservation, founder override accounting) | `src/sourdough/domain/policy.py`, `src/sourdough/company/outbound.py`, `src/sourdough/company/proposals.py` | `commons_quota.qnt` | `tests/company/test_commons_quota_formal_mbt.py` |
+| **TaskClaim** (active `claim_key` deduplication, non-ancestor `owned_paths` prefix disjointness, parent-to-child sub-lease delegation, `MergeGate` scope & foreign-lease protection, terminal auto-release) | `src/sourdough/domain/policy.py`, `src/sourdough/company/tasks.py`, `src/sourdough/company/merge_gate.py` | `task_claim.qnt` | `tests/company/test_task_claim_formal_mbt.py` |
 
 ## Running Locally
 
